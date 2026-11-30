@@ -52,8 +52,12 @@
 
 namespace ruvia::detail {
 
+bool http_client_response_memory_domain::try_charge_in_flight(std::size_t bytes_value) noexcept {
+    return bytes_value == 0 || result_budget_domain_->reserve_in_flight(bytes_value);
+}
+
 void http_client_response_memory_domain::charge_in_flight(std::size_t bytes_value) {
-    if (bytes_value != 0 && !result_budget_domain_->reserve_in_flight(bytes_value)) {
+    if (!try_charge_in_flight(bytes_value)) {
         throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
     }
 }
@@ -213,6 +217,11 @@ http_client_response_state::http_client_response_state(http_client_response_memo
     head_signal_(memory_domain.worker()),
     body_signal_(memory_domain.worker()),
     space_signal_(memory_domain.worker()),
+    body_reservation_(&memory_domain),
+    headers_reservation_(&memory_domain),
+    trailers_reservation_(&memory_domain),
+    informational_reservation_(&memory_domain),
+    datagram_reservation_(&memory_domain),
     memory_domain_(memory_domain) {
     body_operation_scope_.bind_worker(memory_domain.worker());
 }
@@ -372,17 +381,23 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
             // catch path discards them on failure: reuse their owned storage.
             state_value.buffered_.erase(0, state_value.offset_);
             state_value.offset_ = 0;
+            state_value.body_reservation_.resize_to(saturating_add(http_client_response_state::string_heap_bytes(state_value.pending_), state_value.buffered_.size() + state_value.pending_.size()));
             state_value.buffered_.append(state_value.pending_);
+            state_value.body_reservation_.resize_to(saturating_add(http_client_response_state::string_heap_bytes(state_value.buffered_), http_client_response_state::string_heap_bytes(state_value.pending_)));
             encoded = state_value.buffered_;
         }
 
         const auto decoded_limit = std::min(max_decoded_bytes, state_value.buffered_limit_);
         auto decoded = decode_http_content(parsed_coding.codings(), encoded, {.max_decoded_bytes_ = decoded_limit});
         if (auto* decoded_body = std::get_if<std::string>(&decoded)) {
-            std::string empty_buffered;
-            std::string empty_pending;
-            state_value.buffered_.swap(empty_buffered);
-            state_value.pending_.swap(empty_pending);
+            {
+                std::string empty_buffered;
+                std::string empty_pending;
+                state_value.buffered_.swap(empty_buffered);
+                state_value.pending_.swap(empty_pending);
+            }
+            state_value.body_reservation_.clear();
+            state_value.body_reservation_.resize_to(http_client_response_state::string_heap_bytes(*decoded_body));
             state_value.buffered_.swap(*decoded_body);
             state_value.offset_ = 0;
             state_value.body_decode_required_ = false;
@@ -390,6 +405,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
             std::erase_if(state_value.headers_, [](const http_header& field) noexcept {
                 return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");
             });
+            state_value.headers_reservation_.shrink_to(http_client_response_state::headers_heap_bytes(state_value.headers_, state_value.headers_.capacity()));
             state_value.notify_producer_space();
             return;
         }
@@ -416,8 +432,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
 void retain_http_client_binary_response_head(http_client_response_state& state_value, http_client_response_head&& head) {
     const auto status = head.status();
     state_value.content_length_ = head.content_length();
-    auto fields = std::move(head).take_headers();
-    state_value.headers_ = std::move(fields);
+    state_value.set_headers(std::move(head).take_headers());
     const auto body_plan = plan_http_response_body(state_value.request_method_, status);
     state_value.framing_ = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel
         ? http_client_response_framing::tunnel
@@ -765,7 +780,9 @@ std::span<const http_header> http_client_response::headers() const& {
 std::vector<http_header> http_client_response::take_headers() && {
     auto& state_value = require_response_state(state_);
     check_response_operation_affinity(&state_value);
-    return std::exchange(state_value.headers_, {});
+    auto extracted = std::exchange(state_value.headers_, {});
+    state_value.headers_reservation_.clear();
+    return extracted;
 }
 std::span<const http_header> http_client_response::trailers() const& {
     return require_response_state(state_).trailers_;
@@ -773,7 +790,9 @@ std::span<const http_header> http_client_response::trailers() const& {
 std::vector<http_header> http_client_response::take_trailers() && {
     auto& state_value = require_response_state(state_);
     check_response_operation_affinity(&state_value);
-    return std::exchange(state_value.trailers_, {});
+    auto extracted = std::exchange(state_value.trailers_, {});
+    state_value.trailers_reservation_.clear();
+    return extracted;
 }
 
 void detail::http_client_response_state::retain_reference() noexcept {
@@ -954,6 +973,7 @@ void detail::http_client_response_state::discard_response_body() noexcept {
         buffered_.swap(empty_buffered);
         pending_.swap(empty_pending);
     }
+    body_reservation_.clear();
     offset_ = 0;
     notify_producer_space();
 }
@@ -977,6 +997,7 @@ void detail::http_client_response_state::release_consumed_body_prefix() {
         return;
     }
     http_clear_string_retaining_small(buffered_, response_body_read_chunk_bytes);
+    shrink_body_in_flight();
     offset_ = 0;
     if (pending_.empty() && buffered_.capacity() > pending_.capacity()) {
         pending_.swap(buffered_);
@@ -993,6 +1014,7 @@ void detail::http_client_response_state::promote_pending_body() {
         state_value.pool_->release_response_data(state_value);
     }
     http_clear_string_retaining_small(state_value.buffered_, response_body_read_chunk_bytes);
+    state_value.shrink_body_in_flight();
     state_value.offset_ = 0;
     state_value.buffered_.swap(state_value.pending_);
     state_value.notify_producer_space();

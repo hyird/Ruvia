@@ -26,7 +26,6 @@
 // once and deadlock -- the queue would drain only once a running task returns,
 // and none can. Submitting without waiting is fine; waiting is not.
 
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>

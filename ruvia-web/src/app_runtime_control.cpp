@@ -446,6 +446,14 @@ task<void> add_app_listener(std::shared_ptr<detail::app_state> state, worker_ref
         std::lock_guard lock(state->mutex_);
         (void)running_runtime(*state, "listeners can be added only while the app is running");
         detail::ensure_new_listener_endpoints(state->listeners_, added);
+    }
+    if (candidate.routes_) {
+        co_await enable_runtime_routes(caller, runtime, *candidate.routes_);
+    }
+    {
+        std::lock_guard lock(state->mutex_);
+        (void)running_runtime(*state, "listeners can be added only while the app is running");
+        detail::ensure_new_listener_endpoints(state->listeners_, added);
         state->listeners_.reserve(state->listeners_.size() + added.size());
         http3_slots.reserve(added.size());
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -459,9 +467,6 @@ task<void> add_app_listener(std::shared_ptr<detail::app_state> state, worker_ref
         for (const auto& definition : prepared) {
             http3_slots.push_back(definition.http3_.has_value() ? std::optional<std::size_t>(runtime.http3_slot_count_++) : std::nullopt);
         }
-    }
-    if (candidate.routes_) {
-        co_await enable_runtime_routes(caller, runtime, *candidate.routes_);
     }
     const auto discard = [first_slot, count = prepared.size()](auto& target, const std::shared_ptr<void>& receipt) noexcept {
         for (std::size_t index = 0; index < count; ++index) {
@@ -711,12 +716,25 @@ public:
 #endif
     http_server_stats stats() const override {
         auto& state_value = *state_;
-        std::lock_guard lock(state_value.mutex_);
-        http_server_stats total;
-        if (!state_value.runtime_) {
-            return total;
+        detail::app_runtime_graph* runtime = nullptr;
+        {
+            std::lock_guard lock(state_value.mutex_);
+            if (!state_value.runtime_) {
+                return {};
+            }
+            runtime = state_value.runtime_.get();
+            ++state_value.runtime_controls_;
         }
-        for (const auto& worker : state_value.runtime_->workers_) {
+        struct control_pin final {
+            detail::app_state& state_;
+            ~control_pin() {
+                std::lock_guard lock(state_.mutex_);
+                --state_.runtime_controls_;
+                state_.lifecycle_changed_.notify_all();
+            }
+        } pin{state_value};
+        http_server_stats total;
+        for (const auto& worker : runtime->workers_) {
             const auto stats = worker.runtime_->stats();
             total.active_connections_ += stats.active_connections_;
             total.connections_refused_ += stats.connections_refused_;
@@ -727,12 +745,12 @@ public:
         }
 #if defined(_WIN32)
         // The acceptor refuses and fails accepts before any worker sees them.
-        total.connections_refused_ += state_value.runtime_->acceptor_->refused();
-        total.accept_failures_ += state_value.runtime_->acceptor_->accept_failures();
+        total.connections_refused_ += runtime->acceptor_->refused();
+        total.accept_failures_ += runtime->acceptor_->accept_failures();
 #endif
         // One application-wide refresher owns the count; workers only adopt.
-        if (state_value.runtime_->document_root_) {
-            total.document_root_refresh_failures_ = state_value.runtime_->document_root_->failures();
+        if (runtime->document_root_) {
+            total.document_root_refresh_failures_ = runtime->document_root_->failures();
         }
         return total;
     }

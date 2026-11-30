@@ -157,11 +157,20 @@ public:
             source_.target_ = make_worker_cancellation_target(source_, worker_value);
         }
         if (options.timeout_.has_value()) {
-            (void)timer_.schedule(worker_value, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [this](worker_timer_status outcome) noexcept {
+            const auto now = std::chrono::steady_clock::now();
+            const auto deadline = options.timeout_->deadline_from(now);
+            if (deadline <= now) {
+                throw_cause(operation_interrupt_cause::timed_out, operation_name_);
+            }
+            if (!timer_.schedule(worker_value, deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     fire(operation_interrupt_cause::timed_out);
+                } else if (outcome == worker_timer_status::cancelled) {
+                    fire(operation_interrupt_cause::cancelled);
                 }
-            });
+            })) {
+                throw_cause(operation_interrupt_cause::cancelled, operation_name_);
+            }
         }
         // Linked before arming: a stop requested meanwhile is delivered inline.
         next_ = source_.running_;

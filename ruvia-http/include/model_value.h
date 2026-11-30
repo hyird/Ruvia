@@ -648,14 +648,18 @@ public:
 
     constexpr decimal() noexcept = default;
 
-    explicit constexpr decimal(std::int64_t integer) noexcept {
-        if (integer < 0) {
-            negative_ = true;
-            const auto magnitude = static_cast<std::uint64_t>(-(integer + 1)) + 1ULL;
-            lo_ = magnitude;
-        } else {
-            lo_ = static_cast<std::uint64_t>(integer);
+    template <std::integral integer_type>
+        requires detail::is_model_integer<integer_type>
+    explicit constexpr decimal(integer_type integer) noexcept {
+        if constexpr (std::is_signed_v<integer_type>) {
+            if (integer < 0) {
+                negative_ = true;
+                const auto signed_value = static_cast<std::int64_t>(integer);
+                lo_ = static_cast<std::uint64_t>(-(signed_value + 1)) + 1ULL;
+                return;
+            }
         }
+        lo_ = static_cast<std::uint64_t>(integer);
     }
 
     explicit decimal(std::string_view text) {
@@ -723,12 +727,8 @@ public:
                 ++int_digits;
             }
             if (hi != 0 || lo != 0 || digit != 0 || in_fraction) {
-                if (hi != 0 || lo != 0 || digit != 0) {
-                    ++significant_digits;
-                } else if (in_fraction) {
-                    // Leading fractional zeros after 0. still consume scale.
-                    ++significant_digits;
-                }
+                // Leading fractional zeros after 0. still consume scale.
+                ++significant_digits;
             }
             if (frac_digits > max_digits || significant_digits > max_digits) {
                 return std::nullopt;
@@ -817,11 +817,15 @@ public:
         strip_trailing_zeros(l_hi, l_lo, l_scale);
         strip_trailing_zeros(r_hi, r_lo, r_scale);
         while (l_scale < r_scale) {
-            multiply_add_10(l_hi, l_lo, 0);
+            if (!try_multiply_10(l_hi, l_lo)) {
+                return left.negative_ ? std::strong_ordering::less : std::strong_ordering::greater;
+            }
             ++l_scale;
         }
         while (r_scale < l_scale) {
-            multiply_add_10(r_hi, r_lo, 0);
+            if (!try_multiply_10(r_hi, r_lo)) {
+                return left.negative_ ? std::strong_ordering::greater : std::strong_ordering::less;
+            }
             ++r_scale;
         }
         const auto mag = l_hi != r_hi ? (l_hi <=> r_hi) : (l_lo <=> r_lo);
@@ -847,6 +851,19 @@ private:
         const std::uint64_t lo_high = (lo >> 32) * 10ULL + (lo_low >> 32);
         lo = (lo_high << 32) | (lo_low & 0xFFFFFFFFULL);
         hi = hi * 10ULL + (lo_high >> 32);
+    }
+
+    [[nodiscard]] static constexpr bool try_multiply_10(std::uint64_t& hi, std::uint64_t& lo) noexcept {
+        constexpr std::uint64_t max_u64 = (std::numeric_limits<std::uint64_t>::max)();
+        const std::uint64_t lo_low = (lo & 0xFFFFFFFFULL) * 10ULL;
+        const std::uint64_t lo_high = (lo >> 32) * 10ULL + (lo_low >> 32);
+        const std::uint64_t carry = lo_high >> 32;
+        if (hi > (max_u64 - carry) / 10ULL) {
+            return false;
+        }
+        lo = (lo_high << 32) | (lo_low & 0xFFFFFFFFULL);
+        hi = hi * 10ULL + carry;
+        return true;
     }
 
     [[nodiscard]] static constexpr std::uint32_t divide_10(std::uint64_t& hi, std::uint64_t& lo) noexcept {
@@ -1061,12 +1078,10 @@ inline void append_padded_uint(std::string& out, unsigned value, std::size_t wid
 
 inline void append_civil_date(std::string& out, civil_date ymd) {
     const int y = static_cast<int>(ymd.year());
-    if (y < 0) {
-        out.push_back('-');
-        append_padded_uint(out, static_cast<unsigned>(-y), 4);
-    } else {
-        append_padded_uint(out, static_cast<unsigned>(y), 4);
+    if (!ymd.ok() || y < 0 || y > 9999) {
+        throw std::invalid_argument("civil_date must be a valid date in years 0000..9999");
     }
+    append_padded_uint(out, static_cast<unsigned>(y), 4);
     out.push_back('-');
     append_padded_uint(out, static_cast<unsigned>(ymd.month()), 2);
     out.push_back('-');
@@ -1094,33 +1109,11 @@ inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type
         }
     }();
     std::array<char, rfc3339_utc_max_size> buffer{};
-    if (const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision)) {
-        out.append(*formatted);
-        return;
+    const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision);
+    if (!formatted.has_value()) {
+        throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
     }
-    const auto dp = std::chrono::floor<std::chrono::days>(tp);
-    const civil_date ymd{dp};
-    append_civil_date(out, ymd);
-    out.push_back('T');
-    const auto time_of_day = tp - dp;
-    const auto hh = std::chrono::duration_cast<std::chrono::hours>(time_of_day);
-    const auto mm = std::chrono::duration_cast<std::chrono::minutes>(time_of_day - hh);
-    const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
-    append_padded_uint(out, static_cast<unsigned>(hh.count()), 2);
-    out.push_back(':');
-    append_padded_uint(out, static_cast<unsigned>(mm.count()), 2);
-    out.push_back(':');
-    append_padded_uint(out, static_cast<unsigned>(ss.count()), 2);
-    if constexpr (std::same_as<duration_type, std::chrono::milliseconds>) {
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(time_of_day - hh - mm - ss);
-        out.push_back('.');
-        append_padded_uint(out, static_cast<unsigned>(ms.count()), 3);
-    } else if constexpr (std::same_as<duration_type, std::chrono::microseconds>) {
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
-        out.push_back('.');
-        append_padded_uint(out, static_cast<unsigned>(us.count()), 6);
-    }
-    out.push_back('Z');
+    out.append(*formatted);
 }
 
 template <typename t_type>

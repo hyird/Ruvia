@@ -300,12 +300,6 @@ http_client_ip_result http_client_ip_extractor::resolve(const ip_address& peer_i
         return {.address_ = normalized_peer, .from_forwarded_header_ = false};
     }
     for (const auto& header_spec : headers_) {
-        const bool present = std::ranges::any_of(headers, [&](http_header_view field) noexcept {
-            return http_ascii_equals_ignore_case(field.name(), header_spec.name_);
-        });
-        if (!present) {
-            continue;
-        }
         if (const auto extracted = resolve_from_header(*this, normalized_peer, header_spec.name_, header_spec.kind_, headers)) {
             return *extracted;
         }

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <functional>
 #include <istream>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 #endif
 
+#include "function_ref.h"
 #include "http_header.h"
 #include "utf8.h"
 
@@ -43,6 +45,55 @@ struct env_state final {
 // prefix followed by path in UTF-8. path::string() narrows a Windows wide path
 // through the ANSI code page, which throws or yields non-UTF-8 error text.
 [[nodiscard]] std::string dotenv_path_message(std::string_view prefix, const std::filesystem::path& path);
+
+struct env_access final {
+    [[nodiscard]] static std::optional<std::vector<env_variable>> parse_dotenv(dotenv_options options) {
+        return parse_dotenv(dotenv_executable_directory() / ".env", options);
+    }
+
+    [[nodiscard]] static std::optional<std::vector<env_variable>> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
+        if (options.existing_variables_ != dotenv_existing_variable_policy::preserve && options.existing_variables_ != dotenv_existing_variable_policy::override) {
+            throw std::invalid_argument("dotenv existing variable policy is invalid");
+        }
+        if (options.missing_file_ != dotenv_missing_file_policy::ignore && options.missing_file_ != dotenv_missing_file_policy::require) {
+            throw std::invalid_argument("dotenv missing file policy is invalid");
+        }
+        std::ifstream input(path);
+        if (!input) {
+            std::error_code error;
+            if (std::filesystem::exists(path, error) || error) {
+                throw std::runtime_error(dotenv_path_message("failed to read dotenv file: ", path).c_str());
+            }
+            if (options.missing_file_ == dotenv_missing_file_policy::require) {
+                throw std::runtime_error(dotenv_path_message("dotenv file not found: ", path).c_str());
+            }
+            return std::nullopt;
+        }
+        return read_dotenv_entries(input, path);
+    }
+
+    static void commit_dotenv(env& target, std::vector<env_variable>& entries, dotenv_options options, std::vector<std::string>& retired) {
+        auto& variables = target.state_->variables_;
+        if (!entries.empty()) {
+            variables.reserve(variables.size() + entries.size());
+            retired.reserve(entries.size());
+        }
+        for (auto& entry : entries) {
+            auto it = std::ranges::lower_bound(variables, std::string_view(entry.name_), std::ranges::less{}, [](const env_variable& variable) noexcept {
+                return std::string_view(variable.name_);
+            });
+            if (it != variables.end() && std::string_view(it->name_) == std::string_view(entry.name_)) {
+                if (options.existing_variables_ == dotenv_existing_variable_policy::override) {
+                    retired.push_back(std::move(it->value_));
+                    it->value_ = std::move(entry.value_);
+                }
+                continue;
+            }
+            variables.insert(it, std::move(entry));
+        }
+        target.state_->loaded_ = true;
+    }
+};
 
 }  // namespace ruvia::detail
 
@@ -143,45 +194,37 @@ env& env::load_dotenv(dotenv_options options) & {
 }
 
 env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options) & {
-    if (options.existing_variables_ != dotenv_existing_variable_policy::preserve && options.existing_variables_ != dotenv_existing_variable_policy::override) {
-        throw std::invalid_argument("dotenv existing variable policy is invalid");
-    }
-    if (options.missing_file_ != dotenv_missing_file_policy::ignore && options.missing_file_ != dotenv_missing_file_policy::require) {
-        throw std::invalid_argument("dotenv missing file policy is invalid");
-    }
-    std::ifstream input(path);
-    if (!input) {
-        std::error_code error;
-        if (std::filesystem::exists(path, error) || error) {
-            throw std::runtime_error(detail::dotenv_path_message("failed to read dotenv file: ", path).c_str());
-        }
-        if (options.missing_file_ == dotenv_missing_file_policy::require) {
-            throw std::runtime_error(detail::dotenv_path_message("dotenv file not found: ", path).c_str());
-        }
+    auto entries = detail::env_access::parse_dotenv(path, options);
+    if (!entries.has_value()) {
         return *this;
     }
-
-    auto entries = detail::read_dotenv_entries(input, path);
-    auto& variables = state_->variables_;
-    if (!entries.empty()) {
-        variables.reserve(variables.size() + entries.size());
-    }
-
-    for (auto& entry : entries) {
-        auto it = find_variable_slot(variables, entry.name_);
-        if (it != variables.end() && std::string_view(it->name_) == std::string_view(entry.name_)) {
-            if (options.existing_variables_ == dotenv_existing_variable_policy::override) {
-                it->value_ = std::move(entry.value_);
-            }
-            continue;
-        }
-
-        variables.insert(it, std::move(entry));
-    }
-
-    state_->loaded_ = true;
+    std::vector<std::string> retired;
+    detail::env_access::commit_dotenv(*this, *entries, options, retired);
     return *this;
 }
+
+namespace detail {
+
+void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem::path* path, dotenv_options options, function_ref<void()> ensure_stopped) {
+    {
+        std::lock_guard lock(mutex);
+        ensure_stopped();
+    }
+    auto entries = path != nullptr ? env_access::parse_dotenv(*path, options) : env_access::parse_dotenv(options);
+    if (!entries.has_value()) {
+        std::lock_guard lock(mutex);
+        ensure_stopped();
+        return;
+    }
+    std::vector<std::string> retired;
+    {
+        std::lock_guard lock(mutex);
+        ensure_stopped();
+        env_access::commit_dotenv(target, *entries, options, retired);
+    }
+}
+
+}  // namespace detail
 
 }  // namespace ruvia
 

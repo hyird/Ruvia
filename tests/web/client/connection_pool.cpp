@@ -50,6 +50,7 @@
 #include "worker_task_fixture.h"
 
 namespace {
+using namespace ruvia::http_client_test;
 // Answers one request per connection with the next scripted response head and
 // records every request head.
 class scripted_head_peer final {
@@ -1087,4 +1088,45 @@ TEST(Ruvia, http1_client_closes_an_idle_connection_its_peer_ended_or_wrote_to) {
         };
         run_operation(worker, io, operation);
     }
+}
+
+TEST(Ruvia, http_client_enforces_max_in_flight_bytes_across_retained_responses) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    const std::string body_chunk(16384, 'm');
+    const auto script = [&]() -> asio::awaitable<void> {
+        for (int i = 0; i < 2; ++i) {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            origin.watch(socket.lowest_layer());
+            asio::streambuf request;
+            co_await asio::async_read_until(socket, request, "\r\n\r\n", asio::use_awaitable);
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n" + body_chunk;
+            co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
+        }
+    };
+    origin.start(script());
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
+    auto config = local_http_client_config(config_url);
+    ruvia::http_client client(worker.attachment_.loop(), config, {.result_budget_ = {.max_in_flight_bytes_ = 28000}});
+    ruvia::task_scope requests(worker.handle_);
+    auto operation = [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            // Retain the first response's unread 16 KiB body in flight, so the
+            // second 16 KiB response exceeds the 28000B client-wide in-flight budget.
+            auto first = co_await client.ref().get("/one").send();
+            EXPECT_EQ(first.status(), ruvia::http_status::ok);
+            std::optional<std::error_code> second_error;
+            try {
+                auto second = co_await client.ref().get("/two").send();
+                (void)co_await second.collect_body();
+            } catch (const ruvia::http_client_error& error) {
+                second_error = error.code();
+            }
+            EXPECT_EQ(second_error, ruvia::make_error_code(ruvia::http_client_errc::result_budget_exceeded));
+            EXPECT_EQ(response_text(co_await first.collect_body()), body_chunk);
+        });
+    };
+    run_operation(worker, io, operation);
 }

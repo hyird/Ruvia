@@ -508,6 +508,8 @@ template <typename param_type>
         return db_value_access::owned_bytes(std::move(param));
     } else if constexpr (std::same_as<param_type&&, std::vector<std::byte>&&>) {
         return db_value_access::owned_bytes(ruvia::bytes(std::move(param)));
+    } else if constexpr (std::same_as<param_type&&, db_value&&>) {
+        return db_value_access::own(std::move(param));
     } else if constexpr (std::same_as<std::remove_cvref_t<param_type>, db_value>) {
         if (param.type() == db_value_type::string) {
             return db_value(param.text());
@@ -870,7 +872,7 @@ public:
     db_rows(const db_rows&) = delete;
     db_rows& operator=(const db_rows&) = delete;
     db_rows(db_rows&& other) noexcept;
-    db_rows& operator=(db_rows&& other);
+    db_rows& operator=(db_rows&& other) noexcept;
     ~db_rows();
 
     [[nodiscard]] bool empty() const noexcept;
@@ -1084,6 +1086,9 @@ struct db_result_access final {
     }
 
     static void reserve_result(db_rows& result_value, std::size_t row_count, std::size_t field_count) {
+        if (field_count != 0 && row_count > std::numeric_limits<std::size_t>::max() / field_count) {
+            throw std::length_error("database result dimensions overflow");
+        }
         result_value.rows_.reserve(row_count);
         result_value.fields_.reserve(row_count * field_count);
         result_value.column_names_.reserve(field_count);

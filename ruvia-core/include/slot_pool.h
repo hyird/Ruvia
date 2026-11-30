@@ -9,6 +9,7 @@
 #include <optional>
 #include <utility>
 
+#include "lifetimebound.h"
 #include "operation_options.h"
 #include "pool_lease.h"
 #include "stop_token.h"
@@ -56,7 +57,7 @@ public:
     using deadline_kind_type = typename policy_type::deadline_kind_type;
     using cancellation_target_type = worker_cancellation_target<slot_pool>;
 
-    slot_pool(owner_type& owner_value, std::size_t slot_count, const worker_ref& worker_value) :
+    slot_pool(owner_type& owner_value RUVIA_LIFETIMEBOUND, std::size_t slot_count, const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
         owner_(owner_value),
         worker_(worker_value),
         slots_(slot_count),
@@ -64,6 +65,7 @@ public:
         cancellation_target_(make_worker_cancellation_target(*this, worker_)) {}
 
     slot_pool(owner_type&, std::size_t, worker_ref&&) = delete;
+    slot_pool(owner_type&, std::size_t, const worker_ref&&) = delete;
 
     ~slot_pool() {
         cancellation_target_->detach(*this);
@@ -74,9 +76,10 @@ public:
     slot_pool(slot_pool&&) = delete;
     slot_pool& operator=(slot_pool&&) = delete;
 
-    [[nodiscard]] const worker_ref& worker() const noexcept {
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_;
     }
+    const worker_ref& worker() const&& = delete;
 
     class acquire_awaiter final {
     public:
@@ -251,20 +254,36 @@ public:
         }
         const auto deadline_value = *deadline;
         state.deadline_.arm(deadline_value, kind);
+        bool scheduled = false;
         try {
-            (void)state.deadline_timer_.schedule(worker_, deadline_value, [this, slot](worker_timer_status outcome) noexcept {
-                if (outcome != worker_timer_status::expired) {
+            scheduled = state.deadline_timer_.schedule(worker_, deadline_value, [this, slot](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired) {
+                    const auto expired = slots_[slot].deadline_.expire(std::chrono::steady_clock::now());
+                    if (expired.has_value()) {
+                        policy_type::expire_slot(owner_, slot, *expired);
+                    }
                     return;
                 }
-                const auto expired = slots_[slot].deadline_.expire(std::chrono::steady_clock::now());
-                if (expired.has_value()) {
-                    policy_type::expire_slot(owner_, slot, *expired);
+                if (outcome == worker_timer_status::cancelled) {
+                    auto& current = slots_[slot];
+                    if (current.abort_reason_ == pool_slot_abort_reason::none) {
+                        current.abort_reason_ = pool_slot_abort_reason::closing;
+                        policy_type::cancel_slot(owner_, slot);
+                    }
+                    current.deadline_.reset();
                 }
             });
         } catch (...) {
             state.deadline_timer_.cancel();
             state.deadline_.reset();
             throw;
+        }
+        if (!scheduled) {
+            state.deadline_.reset();
+            if (state.abort_reason_ == pool_slot_abort_reason::none) {
+                state.abort_reason_ = pool_slot_abort_reason::closing;
+            }
+            policy_type::throw_aborted(owner_, state.abort_reason_);
         }
         return true;
     }
@@ -283,9 +302,10 @@ public:
         return deadline.expire(std::chrono::steady_clock::now()).has_value() || deadline.expired();
     }
 
-    [[nodiscard]] const deadline_kind_type* deadline_kind(std::size_t slot) const noexcept {
+    [[nodiscard]] const deadline_kind_type* deadline_kind(std::size_t slot) const& noexcept RUVIA_LIFETIMEBOUND {
         return slots_[slot].deadline_.kind();
     }
+    const deadline_kind_type* deadline_kind(std::size_t) const&& = delete;
 
 private:
     struct slot_state final {
@@ -298,7 +318,7 @@ private:
     class slot_array final {
     public:
         explicit slot_array(std::size_t slot_count) :
-            data_(std::make_unique<slot_state[]>(slot_count)),
+            entries_(std::make_unique<slot_state[]>(slot_count)),
             size_(slot_count) {}
         slot_array(const slot_array&) = delete;
         slot_array& operator=(const slot_array&) = delete;
@@ -307,20 +327,20 @@ private:
             return size_;
         }
         [[nodiscard]] slot_state& operator[](std::size_t index) noexcept {
-            return data_[index];
+            return entries_[index];
         }
         [[nodiscard]] const slot_state& operator[](std::size_t index) const noexcept {
-            return data_[index];
+            return entries_[index];
         }
         [[nodiscard]] slot_state* begin() noexcept {
-            return data_.get();
+            return entries_.get();
         }
         [[nodiscard]] slot_state* end() noexcept {
-            return data_.get() + size_;
+            return entries_.get() + size_;
         }
 
     private:
-        std::unique_ptr<slot_state[]> data_;
+        std::unique_ptr<slot_state[]> entries_;
         std::size_t size_;
     };
 

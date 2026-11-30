@@ -829,10 +829,13 @@ TEST(Ruvia, db_query_result_cache_remove_detaches_inflight_fills) {
         (void)co_await store.get("barrier");
         database_peer.release_replies();
         co_await readers.join();
+        // A third read must hit "fresh", proving the detached "stale" fill did not overwrite Redis.
+        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("fresh")}));
     };
     query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario);
     EXPECT_TRUE(!before.error_.has_value());
     EXPECT_TRUE(before.value_ == "stale");
     EXPECT_TRUE(!after.error_.has_value());
     EXPECT_TRUE(after.value_ == "fresh");
+    EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
 }

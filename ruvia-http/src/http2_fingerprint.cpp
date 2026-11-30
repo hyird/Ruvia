@@ -125,7 +125,11 @@ void http2_fingerprint_collector::observe_header(const http2_header_metadata& he
                     return;
                 }
                 bytes_seen_ += field_bytes;
-                if (!saw_regular_header_ && !header.name_.empty() && header.name_.front() == ':') {
+                if (!header.name_.empty() && header.name_.front() == ':') {
+                    if (saw_regular_header_) {
+                        phase_ = phase::failed;
+                        return;
+                    }
                     std::string_view token{};
                     if (header.name_ == ":method") {
                         token = "m";

@@ -238,6 +238,11 @@ TEST(RuviaHttp, ip_prefix_parses_masks_detects_host_bits_and_matches_same_family
     EXPECT_FALSE(ruvia::ip_prefix::try_from(ruvia::ip_address("fe80::1%2"), 64));
     EXPECT_THROW((void)ruvia::ip_prefix("192.0.2.1"), std::invalid_argument);
     EXPECT_THROW((void)ruvia::ip_prefix(ruvia::ip_address("10.1.2.3"), 33), std::invalid_argument);
+    // Checked in original integral domain before narrowing to uint8_t (e.g. 256 + 8 == 264 must not wrap to /8).
+    EXPECT_FALSE(ruvia::ip_prefix::try_from(ruvia::ip_address("10.1.2.3"), 264));
+    EXPECT_FALSE(ruvia::ip_prefix::try_from(ruvia::ip_address("10.1.2.3"), -1));
+    EXPECT_THROW((void)ruvia::ip_prefix(ruvia::ip_address("10.1.2.3"), 264), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::ip_prefix(ruvia::ip_address("10.1.2.3"), -1), std::invalid_argument);
 
     for (const std::string_view invalid : {"", "192.0.2.1", "192.0.2.0/", "192.0.2.0/00", "192.0.2.0/08", "192.0.2.0/33", "192.0.2.0/-1", "192.0.2.0/+1", "192.0.2.0/24/1", "192.0.2.0/24 ", "::1", "::/129", "::/064", "fe80::%0/10", "fe80::1%2/64"}) {
         SCOPED_TRACE(invalid);

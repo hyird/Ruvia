@@ -1,14 +1,29 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <coroutine>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
+#include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
 
 #include "asio_bridge.h"
 #include "channel.h"
@@ -17,8 +32,12 @@
 #include "move_only_function.h"
 #include "operation_interrupt.h"
 #include "slot_pool.h"
+#include "stop_token.h"
+#include "task.h"
 #include "worker_cancellation.h"
+#include "worker_ref.h"
 #include "worker_runtime.h"
+#include "worker_task_fixture.h"
 #include "worker_wait.h"
 TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     struct reposting_task final {
@@ -148,28 +167,6 @@ TEST(Ruvia, worker_cancellation_registration_handles_precancel_and_exception_unw
     EXPECT_TRUE(unwound);
     EXPECT_EQ(state.cancelled_, 1u);
 }
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <coroutine>
-#include <cstddef>
-#include <exception>
-#include <future>
-#include <mutex>
-#include <system_error>
-#include <utility>
-#include <vector>
-
-#include <asio/co_spawn.hpp>
-#include <asio/steady_timer.hpp>
-
-#include "stop_token.h"
-#include "task.h"
-#include "worker_ref.h"
-#include "worker_task_fixture.h"
 
 namespace worker_resume_test {
 
@@ -667,4 +664,55 @@ TEST(Ruvia, public_core_primitives_compose_interrupt_slot_pool_and_executor) {
     auto verify = loop.submit(verify_core_public_primitives(loop)).take_value();
     EXPECT_TRUE(std::move(verify).take_value());
     loops.join();
+}
+
+TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_interrupts_fail_immediately) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    bool matched_inside_raw_run = false;
+    bool expired_timed_out = false;
+    bool stopping_fired = false;
+    bool stopping_cancelled = false;
+    bool post_stop_rejected = false;
+    ruvia::operation_interrupt_source stopping_source;
+    std::optional<ruvia::operation_interrupt> stopping;
+    asio::post(io, [&] {
+        const auto current = ruvia::worker_ref::current();
+        matched_inside_raw_run = current.valid() && current.id() == worker.id() && worker.is_current();
+        ruvia::operation_interrupt_source expired_source;
+        const ruvia::operation_options past_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))};
+        try {
+            bool unused = false;
+            ruvia::operation_interrupt expired(expired_source, worker, past_deadline, &unused, [](void*) noexcept {}, "past deadline");
+        } catch (const std::system_error& error) {
+            expired_timed_out = error.code() == std::errc::timed_out;
+        }
+        const ruvia::operation_options future_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))};
+        stopping.emplace(stopping_source, worker, future_deadline, &stopping_fired, [](void* raw) noexcept {
+            *static_cast<bool*>(raw) = true;
+        }, "stopping timer queue");
+        attachment.request_stop();
+        // Runs after attachment.request_stop()'s posted control callback has retired the timer queue.
+        asio::post(io, [&] {
+            stopping_cancelled = stopping_fired && stopping->cause() == ruvia::operation_interrupt_cause::cancelled;
+            stopping.reset();
+            const ruvia::operation_options after_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))};
+            try {
+                ruvia::operation_interrupt_source after_source;
+                bool unused = false;
+                ruvia::operation_interrupt after_stop(after_source, worker, after_deadline, &unused, [](void*) noexcept {}, "stopped timer queue");
+            } catch (const std::system_error& error) {
+                post_stop_rejected = error.code() == std::errc::operation_canceled;
+            }
+        });
+    });
+    io.run();
+    stopping.reset();
+    EXPECT_TRUE(matched_inside_raw_run);
+    EXPECT_TRUE(expired_timed_out);
+    EXPECT_TRUE(stopping_cancelled);
+    EXPECT_TRUE(post_stop_rejected);
+    EXPECT_FALSE(ruvia::worker_ref::current().valid());
 }

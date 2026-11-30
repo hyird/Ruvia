@@ -325,10 +325,15 @@ public:
                 outbound_deflated_.clear();
                 if (position == websocket_fragment_position::whole) {
                     // A whole message is sent uncompressed unless deflate shrinks it.
-                    if (deflate_->compress(payload_value, outbound_deflated_) && outbound_deflated_.size() < payload_value.size()) {
+                    // RFC 1951 + RFC 7692 sync-flushed output is at least 4 bytes
+                    // for 1..4-byte inputs (2 bytes for empty), so <= 4 bytes can
+                    // never shrink; skipping avoids wiping a takeover dictionary.
+                    if (payload_value.size() > 4 && deflate_->compress(payload_value, outbound_deflated_) && outbound_deflated_.size() < payload_value.size()) {
                         payload_value = outbound_deflated_;
                     } else {
-                        deflate_->discard_compression();
+                        if (payload_value.size() > 4) {
+                            deflate_->discard_compression();
+                        }
                         compressed = false;
                     }
                 } else if (deflate_->compress_fragment(payload_value, first, final, outbound_deflated_)) {

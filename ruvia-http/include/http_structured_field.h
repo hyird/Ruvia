@@ -80,14 +80,15 @@ struct http_structured_item final {
         if (!has_escapes_) {
             return raw;
         }
-        storage.clear();
-        storage.reserve(raw.size());
+        std::string unescaped;
+        unescaped.reserve(raw.size());
         for (std::size_t index = 0; index < raw.size(); ++index) {
             if (raw[index] == '\\' && index + 1 < raw.size()) {
                 ++index;
             }
-            storage.push_back(raw[index]);
+            unescaped.push_back(raw[index]);
         }
+        storage = std::move(unescaped);
         return storage;
     }
     std::string_view unescape(std::string&) const&& = delete;
@@ -240,14 +241,19 @@ struct http_structured_parser final {
         if (input_.empty()) {
             return false;
         }
-        value = {};
+        http_structured_item candidate;
         if (consume('?')) {
-            value.kind_ = http_structured_item::kind_type::boolean;
+            candidate.kind_ = http_structured_item::kind_type::boolean;
             if (consume('1')) {
-                value.boolean_ = true;
+                candidate.boolean_ = true;
+                value = std::move(candidate);
                 return true;
             }
-            return consume('0');
+            if (!consume('0')) {
+                return false;
+            }
+            value = std::move(candidate);
+            return true;
         }
         if (consume('"')) {
             const char* chunk = input_.data();
@@ -273,14 +279,15 @@ struct http_structured_parser final {
             while (!input_.empty()) {
                 const auto ch = static_cast<unsigned char>(input_.peek());
                 if (ch == '"') {
-                    value.kind_ = http_structured_item::kind_type::string;
+                    candidate.kind_ = http_structured_item::kind_type::string;
                     if (fragmented) {
                         fragmented->append(chunk, length);
-                        value.text_ = std::move(*fragmented);
+                        candidate.text_ = std::move(*fragmented);
                     } else if (retain_text) {
-                        value.text_ = std::string_view(chunk, length);
+                        candidate.text_ = std::string_view(chunk, length);
                     }
                     input_.advance();
+                    value = std::move(candidate);
                     return true;
                 }
                 if (ch == '\\') {
@@ -288,7 +295,7 @@ struct http_structured_parser final {
                     if (input_.empty() || (input_.peek() != '\\' && input_.peek() != '"')) {
                         return false;
                     }
-                    value.has_escapes_ = true;
+                    candidate.has_escapes_ = true;
                     advance_text();
                 } else if (ch < 0x20 || ch > 0x7e) {
                     return false;
@@ -340,9 +347,10 @@ struct http_structured_parser final {
                 if (data_remainder == 3) {
                     decoded.push_back(static_cast<std::byte>((quartet[1] << 4) | (quartet[2] >> 2)));
                 }
-                value.bytes_ = std::move(decoded);
+                candidate.bytes_ = std::move(decoded);
             }
-            value.kind_ = http_structured_item::kind_type::byte_sequence;
+            candidate.kind_ = http_structured_item::kind_type::byte_sequence;
+            value = std::move(candidate);
             return true;
         }
         if (input_.peek() == '-' || (input_.peek() >= '0' && input_.peek() <= '9')) {
@@ -379,12 +387,14 @@ struct http_structured_parser final {
                     fraction *= 10;
                 }
                 const auto scaled = number * 1000 + fraction;
-                value.kind_ = http_structured_item::kind_type::decimal;
-                value.decimal_ = http_structured_decimal{negative ? -scaled : scaled};
+                candidate.kind_ = http_structured_item::kind_type::decimal;
+                candidate.decimal_ = http_structured_decimal{negative ? -scaled : scaled};
+                value = std::move(candidate);
                 return true;
             }
-            value.kind_ = http_structured_item::kind_type::integer;
-            value.integer_ = negative ? -number : number;
+            candidate.kind_ = http_structured_item::kind_type::integer;
+            candidate.integer_ = negative ? -number : number;
+            value = std::move(candidate);
             return true;
         }
         const auto* const start = input_.data();
@@ -403,10 +413,11 @@ struct http_structured_parser final {
             ++length;
             input_.advance();
         }
-        value.kind_ = http_structured_item::kind_type::token;
+        candidate.kind_ = http_structured_item::kind_type::token;
         if (retain_text) {
-            value.text_ = std::string_view(start, length);
+            candidate.text_ = std::string_view(start, length);
         }
+        value = std::move(candidate);
         return true;
     }
 

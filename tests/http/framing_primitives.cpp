@@ -14,6 +14,7 @@
 
 #include "borrowed_text.h"
 #include "byte_view.h"
+#include "decimal_text.h"
 #include "http1_chunked_body.h"
 #include "http1_server_response.h"
 #include "http_connection_advertisement.h"
@@ -189,14 +190,14 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
 
     ASSERT_TRUE(parser.consume(','));
     parser.ows();
-    std::vector<std::string> inner_Kinds;
+    std::vector<std::string> inner_kinds;
     bool list_param_true = false;
     ASSERT_TRUE(parser.inner_list(
         [&](const ruvia::http_structured_item& elem) {
         if (elem.kind_ == ruvia::http_structured_item::kind_type::string) {
-            inner_Kinds.emplace_back(elem.unescaped_string());
+            inner_kinds.emplace_back(elem.unescaped_string());
         } else if (elem.kind_ == ruvia::http_structured_item::kind_type::integer) {
-            inner_Kinds.push_back(std::to_string(elem.integer_));
+            inner_kinds.push_back(std::to_string(elem.integer_));
         }
         return true;
     },
@@ -206,9 +207,9 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
         }
         return true;
     }));
-    ASSERT_EQ(inner_Kinds.size(), std::size_t{2});
-    EXPECT_EQ(inner_Kinds[0], "a");
-    EXPECT_EQ(inner_Kinds[1], "42");
+    ASSERT_EQ(inner_kinds.size(), std::size_t{2});
+    EXPECT_EQ(inner_kinds[0], "a");
+    EXPECT_EQ(inner_kinds[1], "42");
     EXPECT_TRUE(list_param_true);
     EXPECT_TRUE(parser.empty());
 
@@ -378,4 +379,46 @@ TEST(RuviaHttpPrimitives, scan_utf8_sequence_accepts_ascii_and_classifies_multib
     const auto surrogate = ruvia::scan_utf8_sequence("\xED\xA0\x80", 0);
     EXPECT_EQ(surrogate.length_, std::size_t{1});
     EXPECT_FALSE(surrogate.well_formed_);
+
+    // SWAR ASCII fast-forward across > 8-byte runs and multibyte/malformed tails.
+    const std::string long_utf8 = std::string(37, 'a') + "\xE4\xB8\xAD" + std::string(19, 'z');
+    EXPECT_TRUE(ruvia::is_valid_utf8(long_utf8));
+    EXPECT_EQ(ruvia::utf8_codepoint_count(long_utf8), std::size_t{57});
+    EXPECT_EQ(ruvia::utf8_prefix(long_utf8, 39), std::string_view(long_utf8).substr(0, 37));
+    EXPECT_EQ(ruvia::utf8_prefix(long_utf8, 40), std::string_view(long_utf8).substr(0, 40));
+    const std::string bad_tail = std::string(25, 'x') + "\xE2\x82";
+    EXPECT_FALSE(ruvia::is_valid_utf8(bad_tail));
+    EXPECT_EQ(ruvia::utf8_prefix(bad_tail, bad_tail.size()), std::string_view(bad_tail).substr(0, 25));
+
+    // Constant-time decimal_size across every power-of-10 boundary.
+    static_assert(ruvia::decimal_size(0) == 1U);
+    static_assert(ruvia::decimal_size(9) == 1U);
+    static_assert(ruvia::decimal_size(10) == 2U);
+    static_assert(ruvia::decimal_size(9999999999999999999ULL) == 19U);
+    static_assert(ruvia::decimal_size(10000000000000000000ULL) == 20U);
+    static_assert(ruvia::decimal_size((std::numeric_limits<std::uint64_t>::max)()) == 20U);
+    std::uint64_t power = 1;
+    for (std::size_t digits = 1; digits <= 19; ++digits) {
+        EXPECT_EQ(ruvia::decimal_size(power), digits);
+        if (power > 1) {
+            EXPECT_EQ(ruvia::decimal_size(power - 1), digits - 1);
+        }
+        power *= 10;
+    }
+    EXPECT_EQ(ruvia::decimal_size(power), std::size_t{20});
+
+    // Self-aliasing safety on editable_http_headers::remove and http_structured_item::unescape.
+    std::vector<ruvia::http_header> raw_headers;
+    raw_headers.emplace_back("X-Custom-Long-Header-Name-Exceeding-SSO", "first");
+    raw_headers.emplace_back("X-Keep", "kept");
+    raw_headers.emplace_back("x-custom-long-header-name-exceeding-sso", "second");
+    ruvia::editable_http_headers(raw_headers).remove(raw_headers.front().name());
+    ASSERT_EQ(raw_headers.size(), std::size_t{1});
+    EXPECT_EQ(raw_headers.front().name(), "X-Keep");
+
+    std::string sf_buffer = R"("escaped\"value\\ok")";
+    ruvia::http_structured_parser sf_parser{ruvia::http_structured_text_input{sf_buffer}};
+    ruvia::http_structured_item sf_item;
+    ASSERT_TRUE(sf_parser.item(sf_item));
+    EXPECT_EQ(sf_item.unescape(sf_buffer), "escaped\"value\\ok");
 }

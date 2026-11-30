@@ -2218,7 +2218,7 @@ db_query& db_query::combine(db_set_operation operation, db_query&& query) {
     s.set_operations_.push_back({operation, index});
     return *this;
 }
-db_statement& db_statement::operator=(db_statement&& other) {
+db_statement& db_statement::operator=(db_statement&& other) noexcept {
     if (this != &other) {
         sql_ = std::move(other.sql_);
         params_ = std::move(other.params_);

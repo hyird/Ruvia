@@ -2358,3 +2358,19 @@ TEST(Ruvia, http2_frame_observer_preserves_enabled_origin_and_alternative_servic
         }
     }
 }
+
+TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_is_disabled) {
+    auto server = ruvia::http2_connection::server({.enable_connect_protocol_ = false});
+    (void)ruvia::test::drain_output(server);
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::hpack_encoder::encode_header(block, ":protocol", "websocket");
+    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+    ruvia::hpack_encoder::encode_header(block, ":path", "/ws");
+    auto wire = opening_wire();
+    append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
+    EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(take_request_head(server).has_value());
+    EXPECT_TRUE(server.stream_aborted(1));
+}

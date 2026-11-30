@@ -77,6 +77,7 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
         .rate_limiter_ = &rate_limiter_,
         .env_ = options_.env_,
         .max_decoded_body_bytes_ = options_.max_decoded_body_bytes_,
+        .request_target_policy_ = options_.request_target_policy_,
         .states_ = &worker_states_,
         .precompressed_static_files_ = options_.precompressed_static_files_,
         .file_io_timeout_ = options_.file_io_timeout_,

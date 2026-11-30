@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cassert>
-#include <chrono>
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
@@ -362,10 +361,17 @@ public:
     void operator&() const = delete;
 
     ~channel_send_operation() {
-        // A frame destroyed while suspended must not leave a dangling waiter.
-        if (queued_) {
+        stop_registration_.reset();
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+        // Clean up any pre-suspend waiter attachment or reserved slot under the lock.
+        if (state_ && phase_ == phase::started) {
             auto lock = state_->lock_state();
             (void)state_->send_waiters_.remove(*this);
+            if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->slot_ != nullptr) {
+                state_->release_reserved(unconsumed->slot_);
+            }
         }
     }
 

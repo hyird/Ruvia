@@ -43,24 +43,17 @@ struct named_capability_definition final {
 // Replaces the definition registered under replacement.alias_ in place, so
 // existing aliases preserve registration order, or appends a new alias.
 template <typename definition_type>
-void upsert_named_capability_definition(std::vector<definition_type>& definitions, definition_type&& replacement) {
+void upsert_named_capability_definition(std::vector<definition_type>& definitions, definition_type&& replacement, std::optional<definition_type>& retired) {
     const std::string_view alias = replacement.alias_;
     for (auto& definition : definitions) {
         if (std::string_view(definition.alias_) == alias) {
+            retired.emplace(std::move(definition));
             std::destroy_at(&definition);
             std::construct_at(&definition, std::move(replacement));
             return;
         }
     }
     definitions.push_back(std::move(replacement));
-}
-
-// Validates and normalizes the replacement before mutating retained application
-// state; the new definition takes one owned copy of the name and configuration.
-template <typename definition_type, typename source_config_type>
-void upsert_named_capability_definition(std::vector<definition_type>& definitions, std::string_view alias, const source_config_type& source_config, const char* empty_message) {
-    validate_capability_alias(alias, empty_message);
-    upsert_named_capability_definition(definitions, definition_type{std::string(alias), typename definition_type::config_storage_type(source_config)});
 }
 
 // Validates the complete startup alias set without allocating. Capability

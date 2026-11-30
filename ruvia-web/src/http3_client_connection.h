@@ -45,6 +45,7 @@ public:
     void forget_endpoints() noexcept;
 
     asio::ssl::context context_;
+    bool ticket_cb_installed_{false};
 
 private:
     std::vector<ticket> tickets_;

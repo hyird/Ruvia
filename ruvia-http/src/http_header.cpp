@@ -205,9 +205,24 @@ http_header_range_view editable_http_headers::headers() const noexcept {
 void editable_http_headers::remove(std::string_view name) noexcept {
     std::visit([name](auto target) noexcept {
         if constexpr (http_header_vector_target<decltype(target)>) {
-            std::erase_if(*target, [name](const http_header& field) noexcept {
-                return http_ascii_equals_ignore_case(field.name(), name);
-            });
+            auto& fields = *target;
+            auto matched_name = name;
+            std::optional<http_header> retired;
+            std::size_t write_index = 0;
+            for (std::size_t read_index = 0; read_index < fields.size(); ++read_index) {
+                if (http_ascii_equals_ignore_case(fields[read_index].name(), matched_name)) {
+                    if (!retired.has_value()) {
+                        retired.emplace(std::move(fields[read_index]));
+                        matched_name = retired->name();
+                    }
+                    continue;
+                }
+                if (write_index != read_index) {
+                    fields[write_index] = std::move(fields[read_index]);
+                }
+                ++write_index;
+            }
+            fields.erase(fields.begin() + static_cast<std::ptrdiff_t>(write_index), fields.end());
         } else if constexpr (std::same_as<decltype(target), custom_target>) {
             target.remove_(target.object_, name);
         } else if (is_valid_http_header_name(name) && detail::response_header_storage_size_fits(name.size(), 0)) {

@@ -284,18 +284,28 @@ void http2_engine::finish_header_block(const nghttp2_frame& frame) {
                 reject_header_block(stream.id(), true);
                 return;
             }
+            ++received_stream_progress_;
+            refund_non_progress_frames(0);
             emit_request_headers(stream);
             return;
         case header_block_kind::response:
             if (!finish_response_head(stream, block)) {
                 reject_header_block(stream.id(), false);
+                return;
+            }
+            ++received_stream_progress_;
+            if (!block.status_->status().is_informational()) {
+                refund_non_progress_frames(0);
             }
             return;
         case header_block_kind::request_trailers:
         case header_block_kind::response_trailers:
             if (!finish_trailers(stream)) {
                 reject_header_block(stream.id(), false);
+                return;
             }
+            ++received_stream_progress_;
+            refund_non_progress_frames(0);
             return;
         case header_block_kind::push_promise:
             finish_push_promise(frame, block);
@@ -310,7 +320,7 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
     if (stream.has_protocol()) {
         // RFC 8441 §4: Extended CONNECT requires our SETTINGS_ENABLE_CONNECT_PROTOCOL.
         const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_origin_form_target(stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
-        if (!peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !valid_path || !http2_connect_content_length_acceptable(stream)) {
+        if (local_settings_.enable_connect_protocol_ == 0 || !peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !valid_path || !http2_connect_content_length_acceptable(stream)) {
             return false;
         }
         // RFC 8441 defines websocket extended CONNECT only for HTTP(S) URI
@@ -464,6 +474,8 @@ void http2_engine::finish_push_promise(const nghttp2_frame& frame, header_block_
     stream->begin_local_content_forbidden();
     (void)stream->commit_local_head_end_stream();
     stream->reserve_push(http2_push_reservation::remote);
+    ++received_stream_progress_;
+    refund_non_progress_frames(0);
     publish_event(http2_queued_event(http2_push_promise_event{associated_id, promised_id, std::move(request)}));
 }
 

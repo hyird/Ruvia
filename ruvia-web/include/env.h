@@ -21,6 +21,7 @@ namespace ruvia {
 namespace detail {
 
 struct env_state;
+struct env_access;
 
 }  // namespace detail
 
@@ -104,6 +105,8 @@ private:
 
     template <typename>
     static constexpr bool unsupported_typed_env_value = false;
+
+    friend struct detail::env_access;
 
     std::unique_ptr<detail::env_state> state_;
 };

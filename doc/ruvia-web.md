@@ -668,6 +668,7 @@ ruvia::app()
 | `http_client_worker_` | `http_client_worker_config`（[`"http_client_types.h"`](#api-http-client-types-h)） | `{}` | 每 worker 所有注册出站客户端别名共享的配置 |
 | `compression_` | `std::optional<compression_config>` | `{}` | 响应压缩；有值时也启用索引预压缩静态变体的协商 |
 | `cors_` | `std::optional<http_cors_policy_options>` | `{}` | CORS 策略 |
+| `request_target_policy_` | `http_request_target_policy`（[`"http_uri.h"`](ruvia-http.md#api-http-uri-h)） | `http_request_target_policy::strict_rfc3986` | 入站 HTTP/1、HTTP/2 与 HTTP/3 请求目标校验策略 |
 
 #### 5.1.3 `trusted_proxy_config`
 
@@ -4487,7 +4488,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `db_rows(const db_rows&) = delete` | 不可拷贝构造 |
 | `db_rows& operator=(const db_rows&) = delete` | 不可拷贝赋值 |
 | `db_rows(db_rows&& other) noexcept` | 移动构造 |
-| `db_rows& operator=(db_rows&& other)` | 移动赋值（非 `noexcept`：先释放自身存储） |
+| `db_rows& operator=(db_rows&& other) noexcept` | 移动赋值（释放旧存储并转移所有权） |
 | `~db_rows()` | 释放存储（含驱动原生结果） |
 | `bool empty() const noexcept` | 是否无行 |
 | `std::size_t size() const noexcept` | 行数 |
@@ -4706,7 +4707,7 @@ co_await client.shutdown();
 - **单语句**：每个 `db_migration::sql()` 恰为一条语句（允许尾随 `;`，注释按所选后端语法）；需要多条语句的变更拆成多个迁移。
 - **id**：在 schema 生命周期内标识一次已应用迁移；按迁移表排序规则比较，因此仅大小写不同的 id 直接拒绝。
 - **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB DDL 隐式提交，两者是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（`CREATE TABLE IF NOT EXISTS` 等）。
-- **摘要校验**：每个已应用迁移必须有与 SQL 相符的 SHA-256 摘要；摘要列缺失、`NULL` / 空、不符都拒绝，不从当前源码补记。升级旧历史须先独立核实实际执行的 SQL 再显式写入其摘要。
+- **摘要与只追加校验**：在执行任何未应用 DDL 前，先对全部已应用迁移校验 SHA-256 摘要及严格前缀顺序（禁止中间插入、删除或乱序修改已应用历史）；摘要列缺失、`NULL` / 空、不符或历史偏离只追加前缀一律拒绝，不从当前源码补记。升级旧历史须先独立核实实际执行的 SQL 再显式写入其摘要。
 - **期限**：`db_config` 的各超时作用于每一步；无 `connect_timeout_` / `command_timeout_` 时，停滞的后端会无限阻塞，除非运行自身的 `operation_options` 限定。超时关闭客户端连接，不等于服务端已取消 SQL；MariaDB 自动提交迁移可能在超时后仍成功却未记录，重试前须核对。
 - **会话不可替换**：锁归属会话，迁移器连接中断后不重连，后续迁移以 `db_error(io_error)` 失败；失败时关闭会话使锁释放。
 - **生成迁移**：DDL 可由 [`db_schema::compile(id)`](#api-db-schema-h) 生成 `std::vector<db_migration>`。
@@ -4771,7 +4772,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 | `db_migration_report(const db_migration_report&) = delete` | 不可拷贝构造 |
 | `db_migration_report& operator=(const db_migration_report&) = delete` | 不可拷贝赋值 |
 | `db_migration_report(db_migration_report&&) noexcept = default` | 移动构造 |
-| `db_migration_report& operator=(db_migration_report&& other)` | 移动赋值 |
+| `db_migration_report& operator=(db_migration_report&& other) noexcept` | 移动赋值 |
 | `std::span<const std::string> applied() const& noexcept` | 本次应用的 id |
 | `std::span<const std::string> applied() const&& = delete` | 禁止从临时报告取出悬垂的 id 视图 |
 | `std::vector<std::string> take_applied() && noexcept` | 移出本次应用的 id 列表，源置空 |
@@ -5132,7 +5133,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `db_statement(const db_statement&) = delete` | 不可拷贝构造 |
 | `db_statement& operator=(const db_statement&) = delete` | 不可拷贝赋值 |
 | `db_statement(db_statement&&) noexcept = default` | 移动构造 |
-| `db_statement& operator=(db_statement&& other)` | 移动赋值 |
+| `db_statement& operator=(db_statement&& other) noexcept` | 移动赋值 |
 | `std::string_view sql() const& noexcept` | SQL 文本 |
 | `std::string_view sql() const&& = delete` | 禁止从临时语句取视图：SQL 视图不得超过语句寿命 |
 | `std::string take_sql() && noexcept` | 移出 SQL 文本，源置空 |
@@ -7231,7 +7232,7 @@ auto reply = co_await redis.command(std::move(command));
 | `redis_search_mapping(const redis_search_mapping& other)` | 拷贝构造（深拷贝） |
 | `redis_search_mapping& operator=(const redis_search_mapping& other)` | 拷贝赋值（深拷贝） |
 | `redis_search_mapping(redis_search_mapping&&) noexcept = default` | 移动；被移出的 mapping 再使用抛 `std::logic_error` |
-| `redis_search_mapping& operator=(redis_search_mapping&& other)` | 移动赋值（交换内容） |
+| `redis_search_mapping& operator=(redis_search_mapping&& other) noexcept` | 移动赋值（交换内容） |
 | `redis_compiled_command compile_find(const redis_find_options& options = {}, redis_search_mode mode = redis_search_mode::rows) const` | 编译 `FT.SEARCH <prefix>:idx <query> LIMIT … [SORTBY col ASC\|DESC] DIALECT 2`；谓词/排序误用抛 `std::invalid_argument` |
 | `redis_compiled_command compile_create_index() const` | 编译 `FT.CREATE <prefix>:idx ON HASH PREFIX 1 ruvia:orm:<hex(prefix)>: SCHEMA …`；没有索引列抛 `std::invalid_argument` |
 | `redis_compiled_command compile_drop_index() const` | 编译 `FT.DROPINDEX <prefix>:idx`；只删除索引，从不删除文档 |

@@ -342,7 +342,7 @@ struct request_head_write_plan final {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
     }
     http_known_method known_method = http_known_method::unknown;
-    if (const auto error = validate_non_connect_request_line("GET", request.target_, known_method)) {
+    if (const auto error = validate_non_connect_request_line("GET", request.target_, known_method, policy.request_target_policy_)) {
         return detail::http1_client_request_prepare_result_access::failure(*error);
     }
     const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);

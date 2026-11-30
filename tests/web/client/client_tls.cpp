@@ -46,6 +46,7 @@
 #include "worker_wait.h"
 
 namespace {
+using namespace ruvia::http_client_test;
 void exercise_tls_response_retirement(bool join_before_reuse) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

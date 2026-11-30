@@ -1435,7 +1435,7 @@ inline void retire_backend_attachment(event_loop_attachment& attachment) {
 // Startup and public client operations share the attached owner. Shutdown is
 // awaited before propagating a callback failure.
 template <typename client_type, typename callback_type>
-task<void> exercise_backend_client(client_type& client, callback_type& callback) {
+inline task<void> exercise_backend_client(client_type& client, callback_type& callback) {
     std::exception_ptr failure;
     try {
         co_await client.connect();
@@ -1450,7 +1450,7 @@ task<void> exercise_backend_client(client_type& client, callback_type& callback)
 }
 
 template <typename client_type, typename callback_type>
-void drive_backend_client(event_loop_attachment& attachment, client_type& client, callback_type&& callback) {
+inline void drive_backend_client(event_loop_attachment& attachment, client_type& client, callback_type&& callback) {
     try {
         drive_backend_task(attachment, exercise_backend_client(client, callback));
     } catch (...) {
@@ -1462,7 +1462,7 @@ void drive_backend_client(event_loop_attachment& attachment, client_type& client
 
 #ifdef RUVIA_ENABLE_DATABASE
 template <typename callback_type>
-void with_connected_db_client(event_loop_attachment& attachment, db_config config, backend_startup_peer::after_startup behavior, callback_type&& callback) {
+inline void with_connected_db_client(event_loop_attachment& attachment, db_config config, backend_startup_peer::after_startup behavior, callback_type&& callback) {
     backend_startup_peer peer(config.driver_ == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior, {}, config.pool_size_per_worker_);
     config.host_ = "127.0.0.1";
     config.port_ = peer.port();
@@ -1475,14 +1475,14 @@ void with_connected_db_client(event_loop_attachment& attachment, db_config confi
 }
 
 template <typename callback_type>
-void with_connected_db_client(event_loop_attachment& attachment, db_config config, callback_type&& callback) {
+inline void with_connected_db_client(event_loop_attachment& attachment, db_config config, callback_type&& callback) {
     with_connected_db_client(attachment, std::move(config), backend_startup_peer::after_startup::idle, std::forward<callback_type>(callback));
 }
 #endif
 
 #ifdef RUVIA_ENABLE_REDIS
 template <typename callback_type>
-void with_connected_redis_client(event_loop_attachment& attachment, redis_config config, callback_type&& callback) {
+inline void with_connected_redis_client(event_loop_attachment& attachment, redis_config config, callback_type&& callback) {
     backend_startup_peer peer(backend_startup_peer::protocol::redis, false);
     config.host_ = "127.0.0.1";
     config.port_ = peer.port();

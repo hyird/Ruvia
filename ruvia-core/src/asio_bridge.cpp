@@ -1,3 +1,5 @@
+#include "asio_bridge.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,8 +10,6 @@
 #include <system_error>
 
 #include <asio/ip/address.hpp>
-
-#include "asio_bridge.h"
 
 namespace ruvia {
 

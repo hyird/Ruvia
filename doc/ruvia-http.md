@@ -916,6 +916,56 @@ IPv4 或 IPv6 CIDR 前缀块（或不带前缀的单个地址，视为全宽前�
 | `network()` / `prefix_bits()` | 原地址族的网络地址与前缀位数，无需重新切分文本。 |
 | `first_address()` / `last_address()` | 包含两端的完整地址区间，不扣除网络地址或广播地址；`/0` 与全宽前缀同样适用。 |
 
+#### 4.7.5 `class ip_prefix`
+
+```cpp
+namespace ruvia {
+class ip_prefix final {
+public:
+    constexpr ip_prefix() noexcept = default;
+    [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
+    explicit ip_prefix(std::string_view text);
+
+    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, std::uint8_t prefix_length) noexcept;
+    template <std::integral integer_type>
+        requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
+    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, integer_type prefix_length) noexcept;
+
+    ip_prefix(const ip_address& address, std::uint8_t prefix_length);
+    template <std::integral integer_type>
+        requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
+    ip_prefix(const ip_address& address, integer_type prefix_length);
+    ip_prefix(const ip_address&, bool) = delete;
+    static std::optional<ip_prefix> try_from(const ip_address&, bool) = delete;
+
+    [[nodiscard]] constexpr ip_address address() const noexcept;
+    [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept;
+    [[nodiscard]] bool has_host_bits() const noexcept;
+    [[nodiscard]] ip_prefix masked() const noexcept;
+    [[nodiscard]] bool contains(const ip_address& address) const noexcept;
+    [[nodiscard]] bool contains(std::string_view address_text) const noexcept;
+
+    static constexpr std::size_t max_text_size = ip_address::max_text_size + 4;
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] std::string to_string() const;
+
+    friend constexpr bool operator==(const ip_prefix&, const ip_prefix&) noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<ip_prefix>);
+}
+```
+
+带显式 `/<prefix_length>` 且保留主机位的 IPv4 / IPv6 前缀表示（如 PostgreSQL `inet` / `cidr` 值类型）。
+
+| 成员 | 语义 |
+| --- | --- |
+| 默认构造 | `0.0.0.0/0`。 |
+| `try_parse(text)` / `ip_prefix(text)` | 要求显式 `address/prefix_length` 后缀，保留非零主机位，拒绝全部 IPv6 zone 拼写（含 `%0`）；非法时 `try_parse` 返回 `nullopt`，构造函数抛 `std::invalid_argument`。 |
+| `try_from(address, prefix_length)` / `ip_prefix(address, prefix_length)` | 受检整数前缀宽度构造（拒绝无 scope 外的 IPv6 zone、`bool` 及越界或负整数）；非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
+| `address()` / `prefix_length()` / `has_host_bits()` / `masked()` | 原始地址、前缀长度、是否含非零主机位、主机位清零后的规范网络前缀。 |
+| `contains(address)` / `contains(address_text)` | 同地址族前缀包含判定（忽略本前缀主机位与对端 IPv6 scope；IPv4-mapped IPv6 若需匹配 IPv4 前缀须先调 `address.normalized_ipv4()`）。 |
+| `format_to(output)` / `to_string()` | 格式化为 `<address>/<prefix_length>` 规范文本。 |
+
 ---
 
 ### 4.8 `"decode_step.h"`
@@ -9087,6 +9137,7 @@ public:
     [[nodiscard]] std::optional<http3_datagram_prefix> datagram_prefix(std::int64_t stream_id) const noexcept;
     [[nodiscard]] std::optional<http3_peer_settings> peer_settings() const noexcept;
     [[nodiscard]] bool header_block_in_progress() const noexcept;
+    [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
 
     [[nodiscard]] http_submit_status submit_origin_advertisement(std::span<const std::string_view> origins);
     [[nodiscard]] http_submit_status submit_priority_update(std::int64_t stream_id, http_priority_fields fields);
@@ -9174,6 +9225,7 @@ public:
 | `datagram_prefix(stream_id)` | 该流 HTTP/3 Datagram 的 Quarter Stream ID 前缀；仅当双方均启用（RFC 9297 §2.1.1）且该流是本编解码器仍在跟踪的客户端双向流时有值。 |
 | `peer_settings()` | 对端 SETTINGS 到达前为 `std::nullopt`。 |
 | `header_block_in_progress()` | 是否有接收字段节已开始 QPACK 解码（`begin`）而尚未完成或被放弃；实现为活动接收字段节计数非零。 |
+| `received_stream_progress()` | 单调递增的入站应用流进展计数（完成接收一个合法字段节或交付非空流载荷时递增），供驱动判定连接是否有真实应用进展。 |
 | `submit_origin_advertisement(origins)` | 仅服务端：在已绑定的控制流上排队一个 RFC 9412 ORIGIN 帧。 |
 | `submit_priority_update(stream_id, fields)` | 仅客户端：为开启中的客户端双向请求流在控制流上排队 RFC 9218 PRIORITY_UPDATE 帧；`http_priority_fields` 见 [`"http_priority.h"`](#api-http-priority-h)。服务端的响应优先级通过响应 `Priority` 字段表达。 |
 | `stream_priority(stream_id)` | 仅服务端：开启中请求流当前的 RFC 9218 优先级（综合请求 `Priority` 字段与 PRIORITY_UPDATE）。 |
@@ -10351,11 +10403,11 @@ namespace ruvia {
 [[nodiscard]] std::variant<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
 [[nodiscard]] std::variant<http_connect_udp_target, http_connect_udp_error> parse_http_connect_udp_path(std::string_view path);
 
-[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request) noexcept;
-[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request) noexcept;
-[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, std::uint16_t status, const http_header_range_view& headers) noexcept;
+[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept;
 [[nodiscard]] bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept;
-[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request(const http_request& request) noexcept;
+[[nodiscard]] std::optional<http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
 [[nodiscard]] http1_response_head_plan prepare_http1_connect_udp_response_head(const http_response& response);
 }
@@ -10365,11 +10417,11 @@ namespace ruvia {
 | --- | --- |
 | `format_http_connect_udp_path(target)` | 按 RFC 9298 默认 URI 模板生成 `/.well-known/masque/udp/{host}/{port}/`：主机中所有非 unreserved 字节百分号编码（IPv6 的 `:` 编码为 `%3A`），端口为十进制。主机非法或端口为 0 返回 `invalid_target`；分配失败抛异常 |
 | `parse_http_connect_udp_path(path)` | 逆操作：前缀、两段与结尾 `/` 不符返回 `invalid_path`；主机段含未转义 `:`、端口非 `1..65535` 十进制、解码后主机非法返回 `invalid_target`；成功返回拥有型目标 |
-| `validate_http_connect_udp_request(version, request)` | 接收方检查。HTTP/1.1：方法 `GET`，`Upgrade` 含 `connect-udp`、`Connection` 含 `upgrade`，有 `Host`；HTTP/2、HTTP/3：方法 `CONNECT`、`protocol_` 为 `connect-udp`、`scheme_` 为 `http` / `https`，不带连接专用字段。两者都要求非空 `authority_`（HTTP/1.1 为 Host，且与 Host 一致）与 origin-form `target_`；HTTP/1.0 拒绝。`connect-udp` token 本身选择 Capsule Protocol，因此 `Capsule-Protocol` 可选，非 Boolean、`?0` 或重复的字段按缺失处理（RFC 9297 §3.4）。失败返回 `invalid_request` |
-| `validate_http_connect_udp_request_to_send(version, request)` | 本端发出的请求：接收方规则之外，必须恰好一个 `Capsule-Protocol: ?1`（RFC 9297 §3.4 的 SHOULD，对 Ruvia 发送方强制），否则 `invalid_capsule_protocol` |
+| `validate_http_connect_udp_request(version, request, target_policy)` | 接收方检查。HTTP/1.1：方法 `GET`，`Upgrade` 含 `connect-udp`、`Connection` 含 `upgrade`，有 `Host`；HTTP/2、HTTP/3：方法 `CONNECT`、`protocol_` 为 `connect-udp`、`scheme_` 为 `http` / `https`，不带连接专用字段。两者都要求非空 `authority_`（HTTP/1.1 为 Host，且与 Host 一致）与按 `target_policy` 校验的 origin-form `target_`；HTTP/1.0 拒绝。`connect-udp` token 本身选择 Capsule Protocol，因此 `Capsule-Protocol` 可选，非 Boolean、`?0` 或重复的字段按缺失处理（RFC 9297 §3.4）。失败返回 `invalid_request` |
+| `validate_http_connect_udp_request_to_send(version, request, target_policy)` | 本端发出的请求：接收方规则之外，必须恰好一个 `Capsule-Protocol: ?1`（RFC 9297 §3.4 的 SHOULD，对 Ruvia 发送方强制），否则 `invalid_capsule_protocol` |
 | `validate_http_connect_udp_response(version, status, headers)` | 客户端校验响应：HTTP/1.1 须为 `101` 且带 `Upgrade` / `Connection: Upgrade`；HTTP/2、HTTP/3 须为 2xx 且不是 204/205/206（RFC 9297 §3.2 视为畸形），不带 `Upgrade` / `Connection` 或连接专用字段；HTTP/1.0 拒绝。失败返回 `invalid_response` |
 | `is_http_connect_udp_upgrade_request(request)` | 只按 HTTP/1.1 `GET` 与 `Upgrade` token 分类是否为 CONNECT-UDP 升级请求；完整校验仍须调用 |
-| `validate_http_connect_udp_request(request)` | 从已解析的 [`http_request`](#api-http-request-h) 取出方法、协议、scheme、authority（缺失时用 Host）、路径与首部，执行上面的接收方检查；absolute-form 目标的查询串非法时返回 `invalid_request` |
+| `validate_http_connect_udp_request(request, target_policy)` | 从已解析的 [`http_request`](#api-http-request-h) 取出方法、协议、scheme、authority（缺失时用 Host）、路径与首部，执行上面的接收方检查；absolute-form 目标的查询串非法时返回 `invalid_request` |
 | `prepare_http_connect_udp_response(response, version)` | 接收应用响应元数据并校验：须为 2xx 且不是 204/205/206，无正文或文件正文，不带 `Upgrade` / `Connection` 等受控字段，否则 `invalid_response`；应用自带的 `Capsule-Protocol` 必须是单个 `?1`，否则 `invalid_capsule_protocol`。缺失时补 `Capsule-Protocol: ?1`；HTTP/1.1 下把状态改为 `101` 并补 `Connection: Upgrade`、`Upgrade: connect-udp`。HTTP/1 的 101 只能经此专用边界产生 |
 | `prepare_http1_connect_udp_response_head(response)` | 对 `prepare_http_connect_udp_response()` 产出的 HTTP/1.1 响应生成 [`http1_response_head_plan`](#api-http1-server-response-h)（连接按关闭分帧，后续字节属于隧道）；其他响应抛 `http1_response_head_error` |
 
@@ -10426,8 +10478,8 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2 加速原地掩码、Close �
 | `ruvia::string` | 仅移动（显式 `.clone()` 深拷贝）；支持借用切片（`parse_json_borrowed`）与自有 `std::string` 存储，`assign` / `take_string() &&` / `view() const&`（`const&& = delete`） |
 | `ruvia::bytes` + `enum class bytes_encoding { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BASE64URL_BYTES` 或 `RUVIA_HEX_BYTES` |
 | `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`from_bytes(std::span<const std::byte, 16>)`、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
-| `ruvia::decimal` | 128 位定点十进制值类型（最高 38 位有效数字，指数标度 `0..28`，精确比较正规化尾随零）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`from_integer(int64_t / uint64_t)`、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`；JSON 输出规范十进制字符串并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
-| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）；JSON 与 Form 均支持 |
+| `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，指数标度 `0..28`，精确比较正规化尾随零）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`（全部非 `bool` 整数标量）、`from_scaled(unscaled, scale)`、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`；JSON 输出规范十进制字符串并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
+| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）；JSON 与 Form 均支持 |
 | `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`、`to_enum_string(val)`；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测自包含防 UB）：`array<T>` 连续存储并支持 `std::vector<T>&&` 零拷贝接管与 `take_items() &&`；`boxed_array<T>` 支持未完成类型的自引用递归模型；Form / Query / Header 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::map<V>` | 保序唯一键映射（JSON 对象动态键值字典，仅移动，提供 `.clone()`）：`find(key)`、`contains(key)`、`insert_or_assign(key, ...)`、`erase(key)`、`entries() const&`、`take_entries() &&` |

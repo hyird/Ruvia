@@ -1308,6 +1308,7 @@ public:
     task<redis_value> command(std::initializer_list<std::string_view> args) const = delete;
     // Takes ownership synchronously, before the returned cold task can suspend.
     [[nodiscard]] task<redis_value> command(redis_compiled_command command) const {
+        registration_.require_active();
         if (command.arguments().empty()) {
             throw std::invalid_argument("Redis compiled command has been consumed");
         }

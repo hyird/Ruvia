@@ -244,6 +244,19 @@ TEST(Ruvia, streamed_request_body_reads_count_against_the_connection_inbound_bud
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, inbound_memory_config());
     {
+        // Uncoded chunked buffered body charges the connection inbound budget.
+        test_client client(io, server.endpoint());
+        const std::string chunk_payload(8192, 'c');
+        client.send(
+            "POST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "2000\r\n" +
+            chunk_payload + "\r\n0\r\n\r\n");
+        const auto response = client.read_to_end();
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 503 "));
+        EXPECT_NE(response.find("inbound_buffer_limit"), std::string::npos);
+        client.close();
+    }
+    {
         // A body that arrives with its head needs no reader buffer.
         test_client client(io, server.endpoint());
         client.send(

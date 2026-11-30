@@ -387,11 +387,13 @@ namespace {
         target_view.scheme_ = explicit_scheme.view();
     }
     if (!explicit_authority.empty()) {
-        if (!detail::is_valid_uri_authority(explicit_authority.view())) {
+        const bool http_or_default_scheme = target_view.scheme_.empty() || http_ascii_equals_ignore_case(target_view.scheme_, "http") || http_ascii_equals_ignore_case(target_view.scheme_, "https");
+        if (http_or_default_scheme ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
             throw make_http_protocol_error(http_parse_error::invalid_host);
         }
         target_view.authority_ = explicit_authority.view();
     }
+    const bool rebind_host = target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority || !explicit_authority.empty();
     if (binary_framing) {
         target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
     }
@@ -418,6 +420,9 @@ namespace {
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
             throw make_http_protocol_error(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
+        if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, http_trim_ows(header.value()), detail::http_uri_scheme_default_port(target_view.scheme_))) {
+            throw make_http_protocol_error(http_parse_error::invalid_host);
+        }
     }
 
     apply_parsed_request_target(request, target_view);
@@ -428,8 +433,8 @@ namespace {
     for (std::size_t i = 0; i < headers.size(); ++i) {
         auto field = headers[i];
         const auto kind = i < inline_kind_capacity ? inline_kinds[i] : detail::classify_http_field(field.name());
-        if (kind == detail::http_field_kind::host) {
-            field = http_header_view{field.name(), bound_host_field_value(target_view, field.value())};
+        if (kind == detail::http_field_kind::host && rebind_host) {
+            field = http_header_view{field.name(), target_view.authority_};
         }
         if (!http_request_access::add_header(request, field, kind)) {
             throw make_http_protocol_error(http_parse_error::header_too_large);

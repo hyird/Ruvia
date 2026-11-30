@@ -758,7 +758,7 @@ redis_search_mapping& redis_search_mapping::operator=(const redis_search_mapping
     return *this;
 }
 
-redis_search_mapping& redis_search_mapping::operator=(redis_search_mapping&& other) {
+redis_search_mapping& redis_search_mapping::operator=(redis_search_mapping&& other) noexcept {
     if (this != &other) {
         swap(other);
     }

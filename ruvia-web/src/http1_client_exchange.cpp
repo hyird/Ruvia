@@ -96,7 +96,7 @@ template <typename prepare_type>
             return prepare_http1_websocket_client_request(origin, source.target_.view(), websocket->key_, websocket->negotiation_, headers, buffer, request.options_.field_source_, target_policy);
         }
         if (connect_udp) {
-            return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = source.target_, .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer);
+            return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = source.target_, .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer, {.request_target_policy_ = target_policy});
         }
         if (request.is_tunnel() && !request.is_upgrade()) {
             return prepare_http1_client_request(origin, {.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer);
@@ -164,11 +164,7 @@ void publish_body_progress(http_client_response_state& state_value, const http1_
             throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
         }
     } else if (const auto* trailers = decoded.get_if<http1_body_trailers>()) {
-        const auto fields = trailers->fields();
-        state_value.trailers_.reserve(state_value.trailers_.size() + fields.size());
-        for (const auto& field : fields) {
-            state_value.trailers_.emplace_back(field.name(), field.value());
-        }
+        state_value.append_trailers(trailers->fields());
     } else if (const auto* failure = decoded.get_if<http1_body_decode_failure>()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
     }
@@ -431,7 +427,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     }
     const http_client_final_head final_head{.status_ = head->head().received_status(), .protocol_version_ = head->head().protocol_version(), .request_content_signal_ = plan.request_content_signal(), .origin_target_ = pool_.policy().addresses_origin(request) ? std::optional(request.target()) : std::nullopt, .opens_tunnel_ = tunnel_opened};
     // Parsed fields already use the response resource: transfer, not copy.
-    state_value.headers_ = std::move(*head).take_head().take_headers();
+    state_value.set_headers(std::move(*head).take_head().take_headers());
     read_buffer.consume(head_bytes);
     publish_http_client_final_head(state_value, pool_.policy(), final_head, false);
     bool head_notified = false;
@@ -670,7 +666,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
             const auto room = max_response_bytes - state_value.pending_.size();
             if (!read_buffer.empty()) {
                 const auto count = std::min(read_buffer.size(), room);
-                state_value.pending_.append(read_buffer.data(), count);
+                state_value.append_in_flight_body(std::string_view(read_buffer.data(), count));
                 read_buffer.consume(count);
                 state_value.body_signal_.notify();
                 continue;

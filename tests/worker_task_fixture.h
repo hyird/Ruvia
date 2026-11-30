@@ -88,8 +88,8 @@ private:
 
 // Start roots on their handle's owner and drain every root. The roots use
 // their own stop sources when exercising cancellation.
-template <std::size_t Count>
-task<void> join_worker_tasks(const worker_ref& worker, std::array<task<void>, Count> tasks) {
+template <std::size_t count>
+task<void> join_worker_tasks(const worker_ref& worker, std::array<task<void>, count> tasks) {
     task_scope scope(worker);
     std::exception_ptr failure;
     try {
@@ -107,8 +107,8 @@ task<void> join_worker_tasks(const worker_ref& worker, std::array<task<void>, Co
 
 // The root task holds the loop's retirement open, so a test may stop the
 // attachment while its roots still run; the loop retires once they joined.
-template <std::size_t Count>
-task<void> join_worker_tasks_then_stop(event_loop_attachment& attachment, const worker_ref& worker, std::array<task<void>, Count> tasks, bool& joined) {
+template <std::size_t count>
+task<void> join_worker_tasks_then_stop(event_loop_attachment& attachment, const worker_ref& worker, std::array<task<void>, count> tasks, bool& joined) {
     std::exception_ptr failure;
     try {
         co_await join_worker_tasks(worker, std::move(tasks));
@@ -124,11 +124,11 @@ task<void> join_worker_tasks_then_stop(event_loop_attachment& attachment, const 
 
 // Runs the roots on the attached loop, stops the attachment once they have
 // joined, and drives the context until the loop retires.
-template <typename... Tasks>
-void run_worker_tasks(event_loop_attachment& attachment, Tasks&&... tasks) {
+template <typename... task_types>
+void run_worker_tasks(event_loop_attachment& attachment, task_types&&... tasks) {
     bool joined = false;
     const auto loop = attachment.loop();
-    auto root = loop.submit(join_worker_tasks_then_stop(attachment, loop.worker(), std::array<task<void>, sizeof...(Tasks)>{std::forward<Tasks>(tasks)...}, joined)).take_value();
+    auto root = loop.submit(join_worker_tasks_then_stop(attachment, loop.worker(), std::array<task<void>, sizeof...(task_types)>{std::forward<task_types>(tasks)...}, joined)).take_value();
     attachment.run();
     if (!joined) {
         throw std::logic_error("worker owner stopped before root tasks joined");

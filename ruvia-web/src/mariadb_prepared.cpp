@@ -737,7 +737,6 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
     while (cache.columns_.size() < count) {
         cache.columns_.emplace_back(mariadb_column{std::vector<char>()});
     }
-    cache.column_needed_ = 0;
     for (std::size_t index = 0; index < count; ++index) {
         auto& bind = binds[index];
         auto& column = cache.columns_[index];
@@ -772,12 +771,19 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
                 break;
             default:
                 bind.buffer_type = MYSQL_TYPE_STRING;
+                if (field.max_length >= (std::numeric_limits<unsigned long>::max)() || static_cast<std::size_t>(field.max_length) > (std::numeric_limits<std::size_t>::max)() - 1 - alignof(MYSQL_TIME)) {
+                    throw std::length_error("MariaDB column buffer size overflow");
+                }
                 size = static_cast<std::size_t>(field.max_length) + 1;
                 break;
         }
-        // Aligned for every bound C type.
+        // Aligned for every bound C type. Track capacity incrementally so a
+        // partial allocation failure still triggers wide-buffer reclamation.
+        const auto previous_capacity = column.buffer_.capacity();
         column.buffer_.resize(std::max(size, sizeof(MYSQL_TIME)) + alignof(MYSQL_TIME));
-        cache.column_needed_ += column.buffer_.size();
+        if (column.buffer_.capacity() > previous_capacity) {
+            cache.column_bytes_ = saturating_add(cache.column_bytes_, column.buffer_.capacity() - previous_capacity);
+        }
         auto* storage = column.buffer_.data();
         auto space = column.buffer_.size();
         void* aligned = storage;
@@ -790,7 +796,7 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
     }
     cache.column_bytes_ = 0;
     for (const auto& column : cache.columns_) {
-        cache.column_bytes_ += column.buffer_.capacity();
+        cache.column_bytes_ = saturating_add(cache.column_bytes_, column.buffer_.capacity());
     }
     return binds;
 }

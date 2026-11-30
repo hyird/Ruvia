@@ -482,4 +482,17 @@ TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
     EXPECT_FALSE(rejected.allowed());
     EXPECT_EQ(rejected.retry_after_ms(), 1U);
     EXPECT_TRUE(wide_limiter.decide("key", wide_window, 1, first_available).allowed());
+
+    // Scope 0 is isolated from scope 2 (and from the default unscoped bucket).
+    ruvia::sliding_window_rate_limiter scoped_limiter({
+        .rule_ = {.max_requests_ = 1, .window_ = seconds{10}},
+        .capacity_per_worker_ = 16,
+    });
+    const auto now = steady_clock::now();
+    EXPECT_TRUE(scoped_limiter.decide("client-a", now).allowed());
+    EXPECT_FALSE(scoped_limiter.decide("client-a", now).allowed());
+    EXPECT_TRUE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 0, now).allowed());
+    EXPECT_FALSE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 0, now).allowed());
+    EXPECT_TRUE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 2, now).allowed());
+    EXPECT_FALSE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 2, now).allowed());
 }

@@ -2,16 +2,24 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <filesystem>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -19,6 +27,7 @@
 #include "blocking_pool.h"
 #include "borrowed_text.h"
 #include "connection_lifecycle.h"
+#include "context.h"
 #include "context_access.h"
 #include "controller.h"
 #include "event_loop.h"
@@ -31,36 +40,24 @@
 #include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "middleware.h"
+#include "model.h"
 #include "rate_limit.h"
 #include "request_stream.h"
 #include "route_table.h"
 #include "static_root_index.h"
+#include "stop_token.h"
 #include "streaming.h"
+#include "task.h"
 #include "task_scope.h"
+#include "websocket_handshake.h"
 #include "worker_capabilities.h"
 #include "worker_ref.h"
-
 #ifdef RUVIA_ENABLE_DATABASE
 #include "db_executor.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_orm.h"
 #endif
-
-#include <chrono>
-#include <compare>
-#include <cstring>
-#include <filesystem>
-#include <iterator>
-#include <limits>
-#include <random>
-#include <type_traits>
-
-#include "context.h"
-#include "model.h"
-#include "stop_token.h"
-#include "task.h"
-#include "websocket_handshake.h"
 
 namespace ruvia::detail {
 namespace {

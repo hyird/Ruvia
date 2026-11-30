@@ -559,6 +559,7 @@ void http3_session::on_datagram(const http3_datagram_event& event) {
     if (stream == nullptr || stream->aborted() || stream->handler_done() || !stream->head().connect()) {
         return;
     }
+    scanner_entry_.touch();
     stream->note_request_body_progress(scanner_entry_.last_active_ms());
     stream->store_datagram(event.payload(), services_.options_.server_.max_buffered_body_bytes_);
 }
@@ -569,7 +570,8 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
         // The closing period absorbs late packets (RFC 9000 §10.2).
         return;
     }
-    scanner_entry_.touch();
+    const bool initial = !connection_->handshake_completed() || !connection_->http3_started() || !codec().peer_settings().has_value() || codec().header_block_in_progress();
+    const auto progress = connection_->http3_started() ? codec().received_stream_progress() : 0;
     path_remote_ = remote;
     path_local_ = local;
     path_interface_index_ = interface_index;
@@ -583,6 +585,9 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
     } catch (...) {
         services_.options_.connection_failure_.invoke(remote_address_, std::current_exception());
         connection_->close(http3_error_code::internal_error);
+    }
+    if (initial || (connection_->http3_started() && codec().received_stream_progress() != progress)) {
+        scanner_entry_.touch();
     }
     drain_events();
     // Acknowledgements may have freed stream output budget.
@@ -807,7 +812,7 @@ void http3_session::on_stream_abort(const http3_transport_action_event& event) n
     // Counted here, where HTTP/2 counts in its core: a QUIC stream reset is a transport action, not an HTTP/3 frame the core reads.
     if (event.origin() == http3_transport_action_origin::peer && abandons && (stream == nullptr || stream->note_peer_abandoned())) {
         ++peer_reset_streams_;
-        if (lifecycle_ == lifecycle_type::open && !connection_->closed() && peer_reset_streams_ > completed_responses_ + max_unprocessed_stream_resets) {
+        if (lifecycle_ == lifecycle_type::open && !connection_->closed() && peer_reset_streams_ > saturating_add(completed_responses_, std::uint64_t{max_unprocessed_stream_resets})) {
             connection_lifecycle_.set_reason(connection_close_reason::protocol_error);
             connection_->close(http3_error_code::excessive_load);
             return;
@@ -1202,10 +1207,13 @@ task<void> http3_session::flush() {
             }
 #else
             auto error = endpoint_.send(destination, datagram_.bytes_, source, interface_index);
+            std::optional<connection_scanner::entry::write_scope> write_stall_clock;
             while (error == asio::error::would_block || error == asio::error::try_again) {
                 // Only a full socket send buffer stalls the writer; the scanner's
                 // write clock bounds it like a blocked TCP write.
-                const connection_scanner::entry::write_scope write_stall_clock(scanner_entry_);
+                if (!write_stall_clock) {
+                    write_stall_clock.emplace(scanner_entry_);
+                }
                 if (const auto wait_error = co_await endpoint_.wait_writable()) {
                     // The socket closed: the datagram is lost, as UDP may lose any.
                     error = wait_error;

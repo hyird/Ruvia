@@ -118,7 +118,7 @@ task<db_rows> db_cache_query::operator()(operation_options options) && {
 // entry size before it allocates.
 constexpr char db_cache_row_marker = '\2';
 
-std::string encode_db_cache_rows(const db_rows& rows) {
+[[nodiscard]] std::size_t encoded_db_cache_rows_size(const db_rows& rows) {
     const auto names = rows.column_names();
     std::size_t total_bytes = db_cache_entry_magic.size() + 8U + 8U;
     for (const auto& name : names) {
@@ -135,7 +135,11 @@ std::string encode_db_cache_rows(const db_rows& rows) {
             }
         }
     }
-    std::string out;
+    return total_bytes;
+}
+
+void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, std::string& out) {
+    const auto names = rows.column_names();
     out.reserve(total_bytes);
     out.append(db_cache_entry_magic);
     number(out, rows.size());
@@ -153,6 +157,12 @@ std::string encode_db_cache_rows(const db_rows& rows) {
             }
         }
     }
+}
+
+std::string encode_db_cache_rows(const db_rows& rows) {
+    const auto total_bytes = encoded_db_cache_rows_size(rows);
+    std::string out;
+    write_encoded_db_cache_rows(rows, total_bytes, out);
     return out;
 }
 template <typename attach_storage_type>
@@ -163,7 +173,7 @@ db_rows decode_db_cache_rows_impl(std::string_view raw_bytes, attach_storage_typ
     reader reader_value{raw_bytes.substr(db_cache_entry_magic.size())};
     const auto count = reader_value.number();
     const auto columns = reader_value.number();
-    if (columns > reader_value.bytes_.size() / 8) {
+    if (!std::in_range<std::size_t>(columns) || !std::in_range<std::size_t>(count) || columns > reader_value.bytes_.size() / 8) {
         invalid_cache();
     }
     auto result_value = db_result_access::make_result();
@@ -218,8 +228,6 @@ db_rows decode_db_cache_rows_impl(std::string_view raw_bytes, attach_storage_typ
 
 db_rows decode_db_cache_rows(std::string bytes_value) {
     return decode_db_cache_rows_impl(bytes_value, [&](db_rows& result_value, std::size_t consumed) {
-        // Rebind to the result's resource when Redis and the database use
-        // different worker pools.
         auto storage = std::make_unique<std::string>(std::move(bytes_value));
         const auto remaining = std::string_view(*storage).substr(consumed);
         db_result_access::own_raw_result(result_value, storage.release(), &release_cache_storage);
@@ -503,11 +511,18 @@ void db_query_cache_state::unlist_fill(const fill& ended) noexcept {
 
 void db_query_cache_state::unlist_fills(std::span<const std::string> keys) noexcept {
     std::erase_if(fills_, [keys](const fill_pointer& listed) noexcept {
-        return std::ranges::find(keys, listed->key_) != keys.end();
+        if (std::ranges::find(keys, listed->key_) != keys.end()) {
+            listed->invalidated_ = true;
+            return true;
+        }
+        return false;
     });
 }
 
 void db_query_cache_state::unlist_all_fills() noexcept {
+    for (const auto& listed : fills_) {
+        listed->invalidated_ = true;
+    }
     fills_.clear();
 }
 
@@ -592,15 +607,21 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     }
     const auto elapsed = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     auto& filled = lead.get();
-    const bool store = elapsed < duration;
-    if (!store && !filled.awaited_) {
+    const bool store = !filled.invalidated_ && elapsed < duration;
+    const bool publish_waiters = !filled.invalidated_ && filled.awaited_;
+    if (!store && !publish_waiters) {
         co_return rows;
     }
-    auto encoded_bytes = encode_db_cache_rows(rows);
+    const auto total_bytes = encoded_db_cache_rows_size(rows);
     // An entry whose GET reply would exceed the store's reply limit would fail
     // every hit and cost a Redis connection each time; like Pingora's
     // ResponseTooLarge, the result stays valid but is not cached.
-    const bool fits = !max_entry_reply_bytes_.has_value() || resp_bulk_serialized_size(encoded_bytes.size()) <= *max_entry_reply_bytes_;
+    const bool fits = !max_entry_reply_bytes_.has_value() || resp_bulk_serialized_size(total_bytes) <= *max_entry_reply_bytes_;
+    if ((!store || !fits) && !publish_waiters) {
+        co_return rows;
+    }
+    std::string encoded_bytes;
+    write_encoded_db_cache_rows(rows, total_bytes, encoded_bytes);
     std::optional<task<redis_set_result>> write;
     if (store && fits) {
         try {
@@ -612,7 +633,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     }
     // Waiters take the result from memory; neither the key nor the serialized
     // rows are retained here while the SET waits on IO.
-    if (filled.awaited_) {
+    if (publish_waiters) {
         filled.result_.reset(new shared_cache_bytes(std::move(encoded_bytes)));
     }
     std::string().swap(encoded_bytes);

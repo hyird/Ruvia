@@ -48,6 +48,8 @@
 // machine and the runtime graph of one run.
 namespace ruvia::detail {
 
+void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem::path* path, dotenv_options options, function_ref<void()> ensure_stopped);
+
 enum class app_lifecycle_state : std::uint8_t {
     stopped,
     preparing,

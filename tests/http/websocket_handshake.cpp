@@ -2021,3 +2021,43 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
         EXPECT_LE(budget.held_, budget.limit_);
     }
 }
+
+TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_frame_preserves_takeover_window) {
+    const client_handshake handshake;
+    const auto duplicate_upgrade = handshake.parse(valid_response("Upgrade: websocket\r\n"));
+    const auto upgrade_result = handshake.validate(duplicate_upgrade);
+    ASSERT_NE(upgrade_result.index(), std::size_t{0});
+    EXPECT_EQ(std::get<1>(upgrade_result), ruvia::websocket_client_handshake_error::upgrade);
+
+    // Sending a <= 4-byte uncompressed whole frame between repetitive messages
+    // must not wipe the sender's LZ77 context-takeover window.
+    const websocket_compression takeover{.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false};
+    http_io_buffer server_in;
+    http_io_buffer client_in;
+    mask_source mask;
+    websocket_connection server(server_in, {.compression_ = takeover});
+    websocket_connection client(client_in, {.compression_ = takeover, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+
+    const std::string pattern =
+        "context-takeover-dictionary-seed-9876543210-context-takeover-dictionary-seed-9876543210-"
+        "context-takeover-dictionary-seed-9876543210!";
+    ASSERT_EQ(server.submit_frame(websocket_opcode::text, pattern), websocket_frame_submit_status::accepted);
+    const auto first_wire = drain(server);
+    client_in.append(first_wire);
+    const auto first_msg = client.next_event();
+    ASSERT_TRUE(first_msg && first_msg->message() && first_msg->message()->payload() == pattern);
+
+    ASSERT_EQ(server.submit_frame(websocket_opcode::text, "ok"), websocket_frame_submit_status::accepted);
+    client_in.append(drain(server));
+    const auto tiny_msg = client.next_event();
+    ASSERT_TRUE(tiny_msg && tiny_msg->message() && tiny_msg->message()->payload() == "ok");
+
+    ASSERT_EQ(server.submit_frame(websocket_opcode::text, pattern), websocket_frame_submit_status::accepted);
+    const auto second_wire = drain(server);
+    // Back-referencing the preserved sliding window makes the second frame
+    // substantially smaller than the first compressed emission.
+    EXPECT_LT(second_wire.size() + 20, first_wire.size());
+    client_in.append(second_wire);
+    const auto second_msg = client.next_event();
+    ASSERT_TRUE(second_msg && second_msg->message() && second_msg->message()->payload() == pattern);
+}

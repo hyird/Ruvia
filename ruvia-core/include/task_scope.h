@@ -5,6 +5,7 @@
 #include <exception>
 #include <variant>
 
+#include "lifetimebound.h"
 #include "stop_token.h"
 #include "task.h"
 #include "worker_ref.h"
@@ -14,7 +15,7 @@ class task_scope final {
 public:
     // The worker is borrowed: the scope must not outlive the caller's
     // address-stable worker_ref, matching the borrow-only hot-path rule.
-    explicit task_scope(const worker_ref& worker_value);
+    explicit task_scope(const worker_ref& worker_value RUVIA_LIFETIMEBOUND);
     task_scope(worker_ref&&) = delete;
     task_scope(const worker_ref&&) = delete;
     // Destruction requires that no child is active and no join is pending;

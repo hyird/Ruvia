@@ -13,7 +13,7 @@
 - **少即是多（Less is More）**：能删则删、能简则简，至少两个真实调用方共享才提取抽象；严禁预设扩展点、单用法泛型/策略层、无状态包装或将同步/非事务操作伪装成异步/事务。
 - **遵循标准与借鉴权威**：严格遵守现行 RFC（HTTP 参照 RFC 9110–9114，QUIC 参照 RFC 9000，TLS 1.3 参照 RFC 9846）及勘误，区分 MUST/SHOULD/MAY 与收发/代理义务（不把发送方限制当接收方拒绝规则、不以主观“更严格”代替标准），优先借鉴 Pingora 等权威项目成熟机制。
 - **分层清楚**：底层能力下沉至对应 target；顶层 API 仅作便捷封装，不强制绑定宿主、注册机制或预设流程。
-- **边界清晰**：模块正交内聚，核心入口头优先前置声明；各 target `include/` 公开头直接平铺，公开 API（非 `detail` 符号）与 `src/` 内部头严格隔离，未经允许不改变公开契约；唯一例外：`ruvia-core/src` 仅经构建期 `ruvia_core_internal` 向 `ruvia-web` 与测试暴露 `asio_completion.h`、`asio_ip_address.h`（不安装、不导出）。
+- **边界清晰**：模块正交内聚，核心入口头优先前置声明；各 target `include/` 公开头直接平铺，公开 API（非 `detail` 符号）与 `src/` 内部头严格隔离，未经允许不改变公开契约；跨库非公开原语仅置于根 `internal/`（如 `fnv1a.h`，置于 `ruvia::detail`，不安装、不导出）。
 - **文件职责**：源码、公开头、内部头、测试与示例按子模块和功能边界组织，一个文件承载一个内聚职责；三个 target 同一尺度，不设行数阈值，以高内聚、低耦合、依赖单向、改动局部为判断依据；巨型单文件与碎片化小文件同等违规。
 - **默认保持**：拆分须同时满足：命中下述信号；拆后各文件可独立修改与验证；消除真实的依赖传染或无关改动扩散。任一不满足或存在争议时保持原状，优先改名或补注释说明范围。
 - **名实相符**：文件名覆盖其主职责即可，附属的同域辅助、私有类型与少量配套声明不算越界；名实冲突时优先改名，其次才拆分。
@@ -167,7 +167,7 @@ sequenceDiagram
 - **HTTP/1.x 分帧与语义**：强制绑定 `Host` 至 `target.authority_`，裸 `LF` 即拒，`chunked` 必消费终止零块，同时收 `Upgrade` 与 `100-continue` 先发 `100`；客户端交换状态与请求存储寿命解耦，非 `HEAD` 的 `205` 消费分帧但不产出正文，未声明长度的 `HEAD` 响应省略 `Content-Length`。
 - **内容编码、Range 与 Cookie**：传输解压逆序级联零内部暂存，内容编码限制层数与中间块上限（Zstd 锁定 8 MiB 窗口），应用编码自动弱化强 `ETag` 并合并 `Vary`；`Range` 单遍原地归并，多段 `Range` 遇已编码表示回退完整表示；`Set-Cookie` 按 `(name, domain, path, partitioned)` 四元键原地去重。
 - **HTTP/2 流控与防洪（RFC 9113）**：`DATA` 先预留容量再扣窗口，丢弃帧立即归还窗口，移除流时 `flush_window_debt` 防连接窗口萎缩；内置 `PING / SETTINGS`、Rapid-Reset 净差值（防 CVE-2023-44487）、畸形流与空闲流优先级防洪预算；入站正文采用双缓冲队列，未决流租约登记至定长账本随流控确认解锁。
-- **HPACK 状态同步**：首部块异常与出站编码均支持 `checkpoint` 原子回滚，移除等待 `CONTINUATION` 的流转入 `discarded_header_stream_` 保同步，敏感首部标 `never_indexed`。
+- **HPACK 状态同步**：出站编码支持 `checkpoint` 原子回滚，入站首部块异常继续消费当前块并转入 `discarded_header_stream_` 保持动态表同步，敏感首部标 `never_indexed`。
 - **HTTP/3 与 QUIC（RFC 9000 / RFC 9114）**：`ruvia-http` 封装 `nghttp3` / `ngtcp2` 状态机，`ruvia-web` 驱动 Retry 地址验证、无状态重置、连接迁移与 0-RTT 重放防线（非安全方法拒绝早期数据）；多路复用流与 HTTP/2 共享连接终止、流唤醒与流控信用回收契约。
 - **全双工会话（WebSocket / SSE / Capsule）**：读、写、心跳与关闭保持单向线性通道互斥（读活跃驱动心跳超时，写超期独立判定失活），任一方向出错或关闭协同唤醒排空另一方向；WebSocket 写通道仅在完整消息边界间轮询控制帧，`permessage-deflate` 禁用单帧压缩时绕过字典更新；`CONNECT-UDP`（RFC 9298）强制 `Capsule-Protocol: ?1`，未知 Capsule 零缓冲流式跳过。
 

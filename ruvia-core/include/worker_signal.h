@@ -94,7 +94,7 @@ private:
     using awaiter_type = wait_operation;
 
 public:
-    explicit worker_signal(const worker_ref& worker_value) :
+    explicit worker_signal(const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
         worker_(require_worker(worker_value)) {}
     worker_signal(worker_ref&&) = delete;
     worker_signal(const worker_ref&&) = delete;

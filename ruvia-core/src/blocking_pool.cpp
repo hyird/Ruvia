@@ -335,7 +335,10 @@ struct blocking_pool::impl_type final {
     void retire_threads() noexcept {
         std::vector<detail::runtime_thread> retiring_threads;
         {
-            std::lock_guard lock(mutex_);
+            std::unique_lock lock(mutex_);
+            condition_.wait(lock, [this] {
+                return stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id();
+            });
             retiring_threads.swap(threads_);
             busy_at_retirement_ = busy_;
         }

@@ -245,9 +245,8 @@ public:
     std::vector<std::max_align_t> binds_;
     std::vector<mariadb_param_value> values_;
     std::vector<mariadb_column> columns_;
-    // The bytes the column buffers hold, and those the last result needed.
+    // The bytes the column buffers hold.
     std::size_t column_bytes_{0};
-    std::size_t column_needed_{0};
 };
 
 // The system variables a statement's parse or result depends on, as

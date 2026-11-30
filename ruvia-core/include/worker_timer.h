@@ -235,10 +235,10 @@ class sleep_operation;
 // completes or is dropped cold. This is the same borrow-only boundary the
 // request hot path applies everywhere else; a temporary worker_ref would dangle in
 // the cold operation.
-[[nodiscard]] sleep_operation sleep_for(const worker_ref& worker_value, timeout_duration duration, stop_token stop_token_value = {});
+[[nodiscard]] sleep_operation sleep_for(const worker_ref& worker_value RUVIA_LIFETIMEBOUND, timeout_duration duration, stop_token stop_token_value = {});
 sleep_operation sleep_for(worker_ref&&, timeout_duration, stop_token = {}) = delete;
 sleep_operation sleep_for(const worker_ref&&, timeout_duration, stop_token = {}) = delete;
-[[nodiscard]] sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value = {});
+[[nodiscard]] sleep_operation sleep_until(const worker_ref& worker_value RUVIA_LIFETIMEBOUND, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value = {});
 sleep_operation sleep_until(worker_ref&&, std::chrono::steady_clock::time_point, stop_token = {}) = delete;
 sleep_operation sleep_until(const worker_ref&&, std::chrono::steady_clock::time_point, stop_token = {}) = delete;
 

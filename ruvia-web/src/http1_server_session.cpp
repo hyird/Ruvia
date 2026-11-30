@@ -865,7 +865,7 @@ public:
                     if (body_limit_.addition_exceeds(body.size(), chunk->size())) {
                         throw_request_body_too_large();
                     }
-                    body.append(::ruvia::as_chars(*chunk));
+                    inbound_append(body, body_reservation, ::ruvia::as_chars(*chunk));
                 }
             }
             mark_finished();

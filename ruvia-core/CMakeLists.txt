@@ -1,5 +1,5 @@
 set(ruvia_core_sources
-    src/asio_ip_address.cpp
+    src/asio_bridge.cpp
     src/blocking_pool.cpp
     src/event_loop.cpp
     src/failure_report.cpp
@@ -37,7 +37,8 @@ else()
         message(FATAL_ERROR "Ruvia non-Windows core requires a real mimalloc-static STATIC_LIBRARY")
     endif()
     # Sanitizers interpose malloc themselves; whole-archive mimalloc would override them, so link it as an ordinary archive.
-    if("${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=([^ ]*address|[^ ]*thread|[^ ]*memory|[^ ]*hwaddress)")
+    set(_ruvia_sanitizer_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_DEBUG} ${CMAKE_CXX_FLAGS_RELEASE} ${CMAKE_CXX_FLAGS_RELWITHDEBINFO} ${CMAKE_CXX_FLAGS_MINSIZEREL} ${CMAKE_EXE_LINKER_FLAGS}")
+    if(_ruvia_sanitizer_flags MATCHES "-fsanitize=([^ ]*address|[^ ]*thread|[^ ]*memory|[^ ]*hwaddress)")
         target_link_libraries(ruvia-core PRIVATE mimalloc-static)
     else()
         target_link_libraries(ruvia-core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")

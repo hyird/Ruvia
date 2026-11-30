@@ -596,6 +596,14 @@ struct jwt_decoded_section final {
         return heap_.empty() ? std::string_view(inline_.data(), size_) : std::string_view(heap_);
     }
     std::string_view view() const&& = delete;
+
+    void assign_to(std::string& out) && {
+        if (!heap_.empty()) {
+            out = std::move(heap_);
+        } else {
+            out.assign(inline_.data(), size_);
+        }
+    }
 };
 
 [[nodiscard]] hmac_digest jwt_hmac_digest(jwt_algorithm algorithm) {
@@ -1012,7 +1020,7 @@ namespace {
         return access::result(code_type::claim_mismatch);
     }
     if (raw_payload_out != nullptr) {
-        raw_payload_out->assign(payload_json.view());
+        std::move(payload_json).assign_to(*raw_payload_out);
     }
     return access::result(std::move(*payload_value));
 }

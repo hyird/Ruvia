@@ -169,6 +169,7 @@ public:
         return worker_;
     }
 
+    [[nodiscard]] bool try_charge_in_flight(std::size_t bytes_value) noexcept;
     void charge_in_flight(std::size_t bytes_value);
     void release_in_flight(std::size_t bytes_value) noexcept;
 
@@ -222,6 +223,21 @@ public:
             bytes_ = std::exchange(other.bytes_, 0);
         }
         return *this;
+    }
+
+    [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept {
+        if (domain_ == nullptr || target_bytes == bytes_) {
+            return true;
+        }
+        if (target_bytes > bytes_) {
+            if (!domain_->try_charge_in_flight(target_bytes - bytes_)) {
+                return false;
+            }
+        } else {
+            domain_->release_in_flight(bytes_ - target_bytes);
+        }
+        bytes_ = target_bytes;
+        return true;
     }
 
     void resize_to(std::size_t target_bytes) {
@@ -646,6 +662,90 @@ public:
             failure_ = failure;
         }
     }
+    [[nodiscard]] static constexpr std::size_t saturating_mul(std::size_t left, std::size_t right) noexcept {
+        return right != 0 && left > (std::numeric_limits<std::size_t>::max)() / right ? (std::numeric_limits<std::size_t>::max)() : left * right;
+    }
+    [[nodiscard]] static std::size_t string_heap_bytes(const std::string& value) noexcept {
+        static const std::size_t sso_capacity = std::string{}.capacity();
+        return value.capacity() > sso_capacity ? value.capacity() : 0;
+    }
+    [[nodiscard]] static std::size_t headers_heap_bytes(std::span<const http_header> fields, std::size_t capacity) noexcept {
+        static const std::size_t sso_capacity = std::string{}.capacity();
+        std::size_t total = saturating_mul(capacity, sizeof(http_header));
+        for (const auto& field : fields) {
+            if (field.name().size() > sso_capacity) {
+                total = saturating_add(total, field.name().size());
+            }
+            if (field.value().size() > sso_capacity) {
+                total = saturating_add(total, field.value().size());
+            }
+        }
+        return total;
+    }
+    void shrink_body_in_flight() noexcept {
+        body_reservation_.shrink_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
+    }
+    void append_in_flight_body(std::string_view bytes_value) {
+        if (bytes_value.empty()) {
+            return;
+        }
+        if (bytes_value.size() > pending_.max_size() - pending_.size()) {
+            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+        }
+        const auto needed = pending_.size() + bytes_value.size();
+        if (needed > pending_.capacity()) {
+            const auto doubled = pending_.capacity() > pending_.max_size() / 2 ? pending_.max_size() : pending_.capacity() * 2;
+            const auto target = (std::max)(needed, doubled);
+            static const std::size_t sso_capacity = std::string{}.capacity();
+            const auto buffered_heap = string_heap_bytes(buffered_);
+            const auto next_pending_heap = target > sso_capacity ? target : 0;
+            if (next_pending_heap > std::numeric_limits<std::size_t>::max() - buffered_heap) {
+                throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+            }
+            body_reservation_.resize_to(buffered_heap + next_pending_heap);
+            try {
+                pending_.reserve(target);
+            } catch (...) {
+                shrink_body_in_flight();
+                throw;
+            }
+        }
+        pending_.append(bytes_value);
+        body_reservation_.resize_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
+    }
+    void set_headers(std::vector<http_header>&& fields) {
+        const auto bytes_value = headers_heap_bytes(fields, fields.capacity());
+        headers_reservation_.resize_to(bytes_value);
+        headers_ = std::move(fields);
+    }
+    void append_trailers(std::span<const http_header> fields) {
+        if (fields.empty()) {
+            return;
+        }
+        std::vector<http_header> candidate = std::move(trailers_);
+        try {
+            candidate.reserve(candidate.size() + fields.size());
+            for (const auto& field : fields) {
+                candidate.emplace_back(field.name(), field.value());
+            }
+            const auto bytes_value = headers_heap_bytes(candidate, candidate.capacity());
+            trailers_reservation_.resize_to(bytes_value);
+            trailers_ = std::move(candidate);
+        } catch (...) {
+            trailers_ = std::move(candidate);
+            trailers_reservation_.shrink_to(headers_heap_bytes(trailers_, trailers_.capacity()));
+            throw;
+        }
+    }
+    void reset_for_retry() noexcept {
+        headers_.clear();
+        headers_reservation_.shrink_to(headers_heap_bytes(headers_, headers_.capacity()));
+        trailers_.clear();
+        trailers_reservation_.shrink_to(headers_heap_bytes(trailers_, trailers_.capacity()));
+        informational_.clear();
+        informational_budget_ = {};
+        informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
+    }
     void release_consumed_body_prefix();
     void promote_pending_body();
     [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept {
@@ -662,7 +762,7 @@ public:
         }
         // The consumer's last borrowed view lives in buffered, not pending.
         // Appending producer output must never relocate that view.
-        pending_.append(bytes_value);
+        append_in_flight_body(bytes_value);
         body_signal_.notify();
         return true;
     }
@@ -705,9 +805,18 @@ public:
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
             }
         }
+        const auto next_count = informational_.size() + 1;
+        const auto target_capacity = (std::max)(informational_.capacity(), next_count);
+        informational_reservation_.resize_to(saturating_add(saturating_mul(target_capacity, sizeof(http_client_informational_response)), budget.bytes()));
         head.headers_ = std::move(fields_value);
-        informational_.push_back(std::move(head));
+        try {
+            informational_.push_back(std::move(head));
+        } catch (...) {
+            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)), informational_budget_.bytes()));
+            throw;
+        }
         informational_budget_ = budget;
+        informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)), informational_budget_.bytes()));
         if (upload_ && request_content_signal == http_client_request_content_signal::continue_) {
             upload_->content_released_ = true;
             upload_->output_.notify_chunk();
@@ -787,6 +896,11 @@ public:
     std::optional<std::deque<std::string>> http3_datagrams_;
     std::size_t http3_datagram_bytes_{0};
     bool http3_native_datagrams_{false};
+    http_client_in_flight_reservation body_reservation_;
+    http_client_in_flight_reservation headers_reservation_;
+    http_client_in_flight_reservation trailers_reservation_;
+    http_client_in_flight_reservation informational_reservation_;
+    http_client_in_flight_reservation datagram_reservation_;
     // Pool position and pool-unique serial of the connection owner carrying
     // this response; positions are reused once their owner is reclaimed.
     std::size_t connection_index_{0};
@@ -818,11 +932,13 @@ private:
 // Stores a received HTTP/2 or HTTP/3 trailer section in the state, replacing
 // any earlier one.
 inline void retain_http_client_trailers(http_client_response_state& state_value, std::span<const http_header> trailers) {
-    state_value.trailers_.clear();
-    state_value.trailers_.reserve(trailers.size());
+    std::vector<http_header> replacement;
+    replacement.reserve(trailers.size());
     for (const auto& trailer : trailers) {
-        state_value.trailers_.emplace_back(trailer.name(), trailer.value());
+        replacement.emplace_back(trailer.name(), trailer.value());
     }
+    state_value.trailers_reservation_.resize_to(http_client_response_state::headers_heap_bytes(replacement, replacement.capacity()));
+    state_value.trailers_ = std::move(replacement);
 }
 
 enum class http_client_operation_lane : std::uint8_t {

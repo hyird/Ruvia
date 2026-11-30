@@ -307,7 +307,20 @@ public:
         const auto lower = detail::http_lower_header_name(name, [this](std::size_t size) {
             const auto offset = names_.size();
             if (names_.empty()) {
-                names_.reserve(name_bytes_);
+                names_.reserve((std::max)(name_bytes_, size));
+            } else if (size > names_.capacity() - offset) {
+                const auto old_begin = reinterpret_cast<std::uintptr_t>(names_.data());
+                const auto old_size = names_.size();
+                detail::reserve_geometric(names_, offset + size);
+                const auto new_begin = reinterpret_cast<std::uintptr_t>(names_.data());
+                if (new_begin != old_begin && old_size != 0) {
+                    for (auto& entry : fields_.mutable_view()) {
+                        const auto addr = reinterpret_cast<std::uintptr_t>(entry.name);
+                        if (addr >= old_begin && addr - old_begin < old_size) {
+                            entry.name = reinterpret_cast<std::uint8_t*>(names_.data() + (addr - old_begin));
+                        }
+                    }
+                }
             }
             names_.resize(offset + size);
             return names_.data() + offset;
@@ -497,6 +510,8 @@ public:
         // Client: the final response carries no content semantics (a HEAD
         // response, 204 or 304).
         bool metadata_only_{false};
+        // Client: a non-HEAD 205 response whose framed DATA is consumed and discarded.
+        bool discard_content_{false};
         bool early_data_{false};
         bool read_aborted_{false};
         bool write_aborted_{false};
@@ -800,10 +815,22 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool validate_received_request_trailers(stream_state& stream, const std::vector<http_header>& fields) noexcept {
+        if (!stream.received_head_ || stream.connect_ || fields.size() > max_http_header_fields) {
+            return false;
+        }
+        for (const auto& field : fields) {
+            if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value()) || detail::is_forbidden_http_binary_connection_field(field.name())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Validates a received response head and queues its event. False rejects
     // the response as malformed (RFC 9114 §4.1.2).
     [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended) {
-        if (stream.received_head_ || status_invalid || !status || status->status() == http_status::switching_protocols || (status->status().is_informational() && stream_ended)) {
+        if (stream.received_head_ || status_invalid || !status || status->status() == http_status::switching_protocols || (status->status().is_informational() && stream_ended) || fields.size() > max_http_header_fields) {
             return false;
         }
         const auto plan = plan_http_response_body(stream.request_method_, status->status());
@@ -836,7 +863,7 @@ public:
         auto content = stream.remote_content_;
         if (plan.content_semantics() == http_response_content_semantics::connect_tunnel) {
             content.begin_unbounded();
-        } else if (plan.body_suppressed()) {
+        } else if (plan.content_semantics() == http_response_content_semantics::without_content) {
             content.begin_forbidden();
         } else if (has_length) {
             content.begin_known_length(*length.value());
@@ -860,6 +887,7 @@ public:
         stream.remote_content_ = content;
         stream.received_head_ = true;
         stream.metadata_only_ = plan.content_semantics() == http_response_content_semantics::without_content;
+        stream.discard_content_ = status->status() == http_status::reset_content && plan.content_semantics() == http_response_content_semantics::with_content;
         if (plan.content_semantics() == http_response_content_semantics::connect_tunnel) {
             stream.local_content_.begin_unbounded();
         }
@@ -914,6 +942,9 @@ public:
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void*) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
+            if (size != 0) {
+                ++self.received_stream_progress_;
+            }
             auto* stream = self.find_stream(stream_id);
             if (stream == nullptr || stream->read_aborted_) {
                 self.publish(http3_deferred_consume_event(stream_id, size));
@@ -926,6 +957,10 @@ public:
                     return;
                 }
                 stream->remote_content_.commit(size);
+                if (stream->discard_content_) {
+                    self.publish(http3_deferred_consume_event(stream_id, size));
+                    return;
+                }
             }
             self.publish(detail::http_stream_event_access::make<http3_data_event>(stream_id, std::string_view(reinterpret_cast<const char*>(data), size), self.own_data_events_, detail::http_received_data_credit_access::make(self.credit_ledger_.ledger_, static_cast<std::uint64_t>(stream_id), size)));
         });
@@ -1004,6 +1039,11 @@ public:
             }
             if (stream->building_request_slices_) {
                 auto& storage = stream->building_request_storage_;
+                constexpr auto max_u32 = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
+                if (name_view.size() > max_u32 - storage.size() || value_view.size() > max_u32 - storage.size() - name_view.size()) {
+                    self.connection_error_ = http3_error_code::excessive_load;
+                    throw std::length_error("HTTP/3 request field storage exceeds uint32_t range");
+                }
                 detail::reserve_geometric(storage, storage.size() + name_view.size() + value_view.size());
                 const auto name_offset = static_cast<std::uint32_t>(storage.size());
                 storage.append(name_view);
@@ -1038,11 +1078,19 @@ public:
             const bool valid = trailers ? validate_received_response_trailers(stream, fields) : publish_received_response_head(stream_id, stream, fields, status, status_invalid, stream_ended);
             if (!valid) {
                 reject_received_message(stream_id, stream);
-            } else if (trailers) {
-                stream.received_trailers_ = std::move(fields);
+            } else {
+                ++received_stream_progress_;
+                if (trailers) {
+                    stream.received_trailers_ = std::move(fields);
+                }
             }
             return;
         }
+        if (!validate_received_request_trailers(stream, fields)) {
+            reject_received_message(stream_id, stream);
+            return;
+        }
+        ++received_stream_progress_;
         stream.received_trailers_ = std::move(fields);
     }
 
@@ -1056,6 +1104,7 @@ public:
             reject_received_message(stream_id, stream);
             return;
         }
+        ++received_stream_progress_;
         // RFC 9220 uses the extended CONNECT request in place of the HTTP/1
         // key exchange.
         stream.websocket_bootstrap_ = head->connect() && http_canonical_extended_connect_protocol(head->protocol()) == "websocket" && !head->stream_ended() && (!head->declared_content_length().has_value() || *head->declared_content_length() == 0);
@@ -1118,6 +1167,7 @@ public:
                 self.reject_received_message(stream_id, *stream);
                 return;
             }
+            ++self.received_stream_progress_;
             auto trailers = std::exchange(stream->received_trailers_, std::vector<http_header>{});
             self.publish(detail::http_stream_event_access::make<http3_message_end_event>(stream_id, std::move(trailers), stream->metadata_only_ ? http_message_content_semantics::metadata_only : http_message_content_semantics::content));
         });
@@ -1457,6 +1507,7 @@ public:
     detail::http3_control_extension_output control_output_;
     std::optional<http_origin_advertisement> building_origins_;
     std::uint64_t building_origin_bytes_{0};
+    std::uint64_t received_stream_progress_{0};
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;
     std::exception_ptr callback_error_;
@@ -2038,7 +2089,11 @@ std::variant<websocket_extended_connect_negotiation, http_response_head_error> h
     const auto compression = detail::websocket_negotiate_permessage_deflate(request, options.deflate_);
     const detail::websocket_compression_extension extensions(compression);
     detail::validate_websocket_response_headers(options.response_headers_, subprotocol, extensions.view());
-    outbound_field_section section(256, options.response_headers_.size() + 4);
+    std::size_t name_bytes = 0;
+    for (const auto& header : options.response_headers_) {
+        name_bytes += header.name().size();
+    }
+    outbound_field_section section(name_bytes, options.response_headers_.size() + 4);
     if (!detail::append_http_binary_websocket_response_fields(section, subprotocol, extensions.view(), options.response_headers_, impl_->outbound_field_limit())) {
         return http_response_head_error::invalid_message;
     }
@@ -2095,6 +2150,10 @@ std::optional<http3_peer_settings> http3_connection::peer_settings() const noexc
 
 bool http3_connection::header_block_in_progress() const noexcept {
     return impl_->active_header_blocks_ != 0;
+}
+
+std::uint64_t http3_connection::received_stream_progress() const noexcept {
+    return impl_->received_stream_progress_;
 }
 
 http_submit_status http3_connection::submit_origin_advertisement(std::span<const std::string_view> origins) {

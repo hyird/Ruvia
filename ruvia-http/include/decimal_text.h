@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <concepts>
@@ -77,12 +78,31 @@ template <std::unsigned_integral value_type>
 inline constexpr std::size_t max_decimal_size = 20;
 
 [[nodiscard]] constexpr std::size_t decimal_size(std::uint64_t value) noexcept {
-    std::size_t size = 1;
-    while (value >= 10) {
-        value /= 10;
-        ++size;
-    }
-    return size;
+    constexpr std::array<std::uint64_t, max_decimal_size> powers_of_10{
+        1ULL,
+        10ULL,
+        100ULL,
+        1000ULL,
+        10000ULL,
+        100000ULL,
+        1000000ULL,
+        10000000ULL,
+        100000000ULL,
+        1000000000ULL,
+        10000000000ULL,
+        100000000000ULL,
+        1000000000000ULL,
+        10000000000000ULL,
+        100000000000000ULL,
+        1000000000000000ULL,
+        10000000000000000ULL,
+        100000000000000000ULL,
+        1000000000000000000ULL,
+        10000000000000000000ULL,
+    };
+    const auto non_zero = value | 1ULL;
+    const auto approx = (static_cast<unsigned>(std::bit_width(non_zero)) * 1233U) >> 12U;
+    return static_cast<std::size_t>(approx + 1U) - static_cast<std::size_t>(non_zero < powers_of_10[approx]);
 }
 
 // The single integer formatter: writes the decimal form of `value` at the start

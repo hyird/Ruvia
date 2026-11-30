@@ -310,6 +310,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
             .route_rate_limits_ = routes_.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
             .rate_limit_capacity_ = options_.rate_limit_capacity_per_worker_,
             .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
+            .request_target_policy_ = options_.server_.request_target_policy_,
             .http_client_worker_ = options_.server_.http_client_worker_,
             .env_ = options_.env_,
             .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,

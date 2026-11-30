@@ -97,7 +97,7 @@ struct rate_decision final {
     std::size_t suppressed_{0};
 };
 
-[[nodiscard]] rate_decision admit() noexcept {
+[[nodiscard]] rate_decision admit(std::size_t occurrences) noexcept {
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard guard(rate_mutex());
     auto& state_value = get_rate_state();
@@ -108,7 +108,8 @@ struct rate_decision final {
         state_value.emitted_ = 0;
     }
     if (state_value.emitted_ >= burst) {
-        ++state_value.suppressed_;
+        constexpr auto max_count = (std::numeric_limits<std::size_t>::max)();
+        state_value.suppressed_ = occurrences > max_count - state_value.suppressed_ ? max_count : state_value.suppressed_ + occurrences;
         return {};
     }
     ++state_value.emitted_;
@@ -222,10 +223,10 @@ std::string system_error_text(const std::system_error& error) {
     return error.what();
 }
 void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences) noexcept {
-    if (exception == nullptr) {
+    if (exception == nullptr || occurrences == 0) {
         return;
     }
-    const auto decision = admit();
+    const auto decision = admit(occurrences);
     if (!decision.emit_) {
         return;
     }

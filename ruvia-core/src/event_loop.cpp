@@ -139,7 +139,7 @@ struct event_loop_pool::impl_type final {
     worker_group group_;
     std::mutex failure_mutex_;
     bool joined_{false};
-    std::atomic<std::size_t> next_index_{0};
+    alignas(64) std::atomic<std::size_t> next_index_{0};
 };
 
 event_loop_pool::event_loop_pool(event_loop_pool_options options) :
@@ -203,7 +203,7 @@ event_loop event_loop_pool::loop_for(std::uint64_t key) const noexcept {
 }
 
 std::uint64_t worker_selection_hash(std::string_view key) noexcept {
-    return fnv1a_accumulate(fnv1a_offset_basis, key);
+    return detail::fnv1a_accumulate(detail::fnv1a_offset_basis, key);
 }
 
 event_loop event_loop_pool::loop_for(std::string_view key) const noexcept {

@@ -225,7 +225,7 @@ void db_pool<driver_type>::slot_policy::expire_slot(db_pool& pool, std::size_t i
             return;
         case db_deadline_kind::sleep:
             if (auto handle = std::exchange(slot.deadline_continuation_, {})) {
-                handle.resume();
+                (void)pool.worker_.defer_resume(handle);
             }
             return;
     }
@@ -437,7 +437,7 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
         const auto* kind = leases_.deadline_kind(index);
         if (kind != nullptr && *kind == db_deadline_kind::sleep) {
             if (auto handle = std::exchange(slot.deadline_continuation_, {})) {
-                handle.resume();
+                (void)worker_.defer_resume(handle);
             }
         } else {
             // The wait handlers borrow the wrapper and the driver connection.

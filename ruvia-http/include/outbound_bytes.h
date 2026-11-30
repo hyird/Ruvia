@@ -30,6 +30,7 @@ struct outbound_bytes_access;
 class outbound_bytes final {
 public:
     outbound_bytes() noexcept = default;
+    outbound_bytes(std::nullptr_t) = delete;
 
     template <std::same_as<std::string> string_type>
     outbound_bytes(string_type&& owned) noexcept :
@@ -98,12 +99,13 @@ public:
         if (auto* text = std::get_if<std::string>(&storage_)) {
             return std::move(*text);
         }
-        auto raw = std::move(std::get<std::vector<std::byte>>(storage_));
-        storage_.emplace<std::string>();
-        if (raw.empty()) {
-            return {};
+        const auto& raw = std::get<std::vector<std::byte>>(storage_);
+        std::string copied;
+        if (!raw.empty()) {
+            copied.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
         }
-        return std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
+        storage_.emplace<std::string>();
+        return copied;
     }
     std::string take_string() & = delete;
 
@@ -113,12 +115,13 @@ public:
             storage_.emplace<std::string>();
             return moved;
         }
-        auto text = std::move(std::get<std::string>(storage_));
-        if (text.empty()) {
-            return {};
+        const auto& text = std::get<std::string>(storage_);
+        std::vector<std::byte> copied;
+        if (!text.empty()) {
+            copied.resize(text.size());
+            std::memcpy(copied.data(), text.data(), text.size());
         }
-        std::vector<std::byte> copied(text.size());
-        std::memcpy(copied.data(), text.data(), text.size());
+        std::get<std::string>(storage_) = {};
         return copied;
     }
     std::vector<std::byte> take_vector() & = delete;

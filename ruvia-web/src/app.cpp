@@ -241,15 +241,21 @@ application& application::blocking_pool(std::nullptr_t) & {
 }
 
 application& application::load_dotenv(dotenv_options options) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot load dotenv while app is running", [&](detail::app_state& state_value) {
-        state_value.env_.load_dotenv(options);
-    });
+    auto& state_value = *state_;
+    auto ensure_stopped = [&state_value] {
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot load dotenv while app is running");
+    };
+    detail::load_dotenv_unlocked(state_value.mutex_, state_value.env_, nullptr, options, ensure_stopped);
+    return *this;
 }
 
 application& application::load_dotenv(const std::filesystem::path& path, dotenv_options options) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot load dotenv while app is running", [&](detail::app_state& state_value) {
-        state_value.env_.load_dotenv(path, options);
-    });
+    auto& state_value = *state_;
+    auto ensure_stopped = [&state_value] {
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot load dotenv while app is running");
+    };
+    detail::load_dotenv_unlocked(state_value.mutex_, state_value.env_, &path, options, ensure_stopped);
+    return *this;
 }
 
 application& application::workers(application_worker_config config) & {
@@ -318,50 +324,72 @@ application& application::callbacks(http_server_callbacks callbacks) & {
 
 #ifdef RUVIA_ENABLE_DATABASE
 application& application::db(db_registration_config config) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure database while app is running", [&](detail::app_state& state_value) {
-        detail::validate_capability_alias(config.alias_.view(), "database alias must not be empty");
-        detail::db_definition replacement{std::string(config.alias_.view()), detail::db_config_storage(config.config_)};
-        if (config.query_cache_) {
+    {
+        std::lock_guard lock(state_->mutex_);
+        detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure database while app is running");
+    }
+    detail::validate_capability_alias(config.alias_.view(), "database alias must not be empty");
+    detail::db_definition replacement{std::string(config.alias_.view()), detail::db_config_storage(config.config_)};
+    if (config.query_cache_) {
 #ifdef RUVIA_ENABLE_REDIS
-            replacement.query_cache_.emplace(*config.query_cache_);
+        replacement.query_cache_.emplace(*config.query_cache_);
 #else
-            throw std::invalid_argument("database query cache requires Redis support");
+        throw std::invalid_argument("database query cache requires Redis support");
 #endif
-        }
-        detail::upsert_named_capability_definition(state_value.databases_, std::move(replacement));
+    }
+    std::optional<detail::db_definition> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure database while app is running", [&replacement, &retired](detail::app_state& state_value) {
+        detail::upsert_named_capability_definition(state_value.databases_, std::move(replacement), retired);
     });
 }
 
 application& application::db(std::nullptr_t) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure database while app is running", [](detail::app_state& state_value) {
-        state_value.databases_.clear();
+    std::vector<detail::db_definition> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure database while app is running", [&retired](detail::app_state& state_value) {
+        retired.swap(state_value.databases_);
     });
 }
 #endif
 
 #ifdef RUVIA_ENABLE_REDIS
 application& application::redis(redis_registration_config config) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure redis while app is running", [&](detail::app_state& state_value) {
-        detail::upsert_named_capability_definition(state_value.redis_, config.alias_.view(), config.config_, "redis alias must not be empty");
+    {
+        std::lock_guard lock(state_->mutex_);
+        detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure redis while app is running");
+    }
+    detail::validate_capability_alias(config.alias_.view(), "redis alias must not be empty");
+    detail::redis_definition_type replacement{std::string(config.alias_.view()), detail::redis_config_storage(config.config_)};
+    std::optional<detail::redis_definition_type> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure redis while app is running", [&replacement, &retired](detail::app_state& state_value) {
+        detail::upsert_named_capability_definition(state_value.redis_, std::move(replacement), retired);
     });
 }
 
 application& application::redis(std::nullptr_t) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure redis while app is running", [](detail::app_state& state_value) {
-        state_value.redis_.clear();
+    std::vector<detail::redis_definition_type> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure redis while app is running", [&retired](detail::app_state& state_value) {
+        retired.swap(state_value.redis_);
     });
 }
 #endif
 
 application& application::http_client(http_client_config config) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&](detail::app_state& state_value) {
-        detail::upsert_named_capability_definition(state_value.http_clients_, config.alias_.view(), config, "HTTP client alias must not be empty");
+    {
+        std::lock_guard lock(state_->mutex_);
+        detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure HTTP client while app is running");
+    }
+    detail::validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
+    detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
+    std::optional<detail::http_client_definition_type> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&replacement, &retired](detail::app_state& state_value) {
+        detail::upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
     });
 }
 
 application& application::http_client(std::nullptr_t) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [](detail::app_state& state_value) {
-        state_value.http_clients_.clear();
+    std::vector<detail::http_client_definition_type> retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&retired](detail::app_state& state_value) {
+        retired.swap(state_value.http_clients_);
     });
 }
 

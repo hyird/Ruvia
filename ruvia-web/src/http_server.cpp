@@ -223,7 +223,7 @@ public:
         controllers_(std::span<const controller_registrar>{}),
         routes_(plan_, controllers_),
         tasks_(worker_),
-        capabilities_(loop_.io_context(), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
+        capabilities_(loop_.io_context(), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
         connections_(loop_.io_context(), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
             ,
@@ -749,10 +749,12 @@ public:
         staged_.push_back(std::move(input));
     }
     void trusted_proxies(trusted_proxy_config config) {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
+        {
+            std::lock_guard lock(config_mutex_);
+            require_open();
+            if (startup_requested_) {
+                throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
+            }
         }
         http_server_options validated;
         validated.set_trusted_proxies(config);
@@ -762,8 +764,14 @@ public:
             candidates.emplace_back();
             candidates.back() = validated.trusted_proxies_;
         }
-        for (std::size_t index = 0; index != workers_.size(); ++index) {
-            workers_[index]->options_.trusted_proxies_ = std::move(candidates[index]);
+        std::optional<std::vector<http_client_ip_extractor>> retired;
+        {
+            std::lock_guard lock(config_mutex_);
+            require_open();
+            if (startup_requested_) {
+                throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
+            }
+            retired = std::exchange(staged_trusted_proxies_, std::move(candidates));
         }
     }
     task<void> start(worker_ref caller) {
@@ -1011,6 +1019,7 @@ private:
         auto lease = co_await self->gate_.acquire(caller);
         self->require_open();
         std::vector<std::shared_ptr<owned_listen_configs>> inputs;
+        std::optional<std::vector<http_client_ip_extractor>> trusted_proxies;
         {
             std::lock_guard lock(self->config_mutex_);
             if (self->startup_requested_) {
@@ -1018,6 +1027,7 @@ private:
             }
             self->startup_requested_ = true;
             inputs.swap(self->staged_);
+            trusted_proxies.swap(self->staged_trusted_proxies_);
         }
         std::exception_ptr failure;
         try {
@@ -1050,8 +1060,11 @@ private:
             for (auto index = first; index != existing->definitions_.size(); ++index) {
                 added->push_back(existing->definitions_[index].clone());
             }
-            for (const auto& worker : self->workers_) {
-                co_await control(caller, worker, [added](http_server_state& state) {
+            for (std::size_t index = 0; index != self->workers_.size(); ++index) {
+                co_await control(caller, self->workers_[index], [added, &trusted_proxies, index](http_server_state& state) {
+                    if (trusted_proxies) {
+                        state.options_.trusted_proxies_ = std::move((*trusted_proxies)[index]);
+                    }
                     state.append(*added, false);
                 });
             }
@@ -1353,9 +1366,11 @@ private:
         }
 #endif
         std::vector<std::shared_ptr<owned_listen_configs>> staged;
+        std::optional<std::vector<http_client_ip_extractor>> staged_proxies;
         {
             std::lock_guard lock(config_mutex_);
             staged.swap(staged_);
+            staged_proxies.swap(staged_trusted_proxies_);
         }
     }
     std::exception_ptr observe_failure() noexcept {
@@ -1403,6 +1418,7 @@ private:
     runtime_control_gate gate_;
     std::mutex config_mutex_;
     std::vector<std::shared_ptr<owned_listen_configs>> staged_;
+    std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
     bool startup_requested_{};
     std::atomic<bool> closing_{};
     std::mutex failure_mutex_;

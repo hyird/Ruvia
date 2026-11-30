@@ -1,22 +1,16 @@
 #pragma once
 
-#include <cerrno>
-#include <system_error>
-#include <utility>
-
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-
 #if defined(_WIN32)
 #include <windows.h>
 
 #include <cwchar>
-#include <memory>
 #endif
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -27,17 +21,22 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/error.hpp>
 #include <asio/executor_work_guard.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/post.hpp>
 #include <asio/read.hpp>
@@ -61,18 +60,19 @@
 #include "middleware.h"
 #include "test_app.h"
 #include "worker_task_fixture.h"
-
-#if defined(_WIN32)
-#include <windows.h>
-
-#include <cwchar>
-#include <memory>
-#endif
-#include <optional>
-
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "http2_connection.h"
+#endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_executor.h"
+#endif
+#if defined(RUVIA_TEST_CLIENT_OPERATIONS)
+#include "controller.h"
+#include "http_client.h"
+#include "stop_token.h"
+#include "streaming.h"
+#include "task.h"
+#include "task_scope.h"
 #endif
 
 namespace ruvia::test {
@@ -119,13 +119,31 @@ public:
             break;
         }
 #else
-        socket_.bind({asio::ip::address_v4::loopback(), 0});
-        endpoint_ = socket_.local_endpoint();
-        socket_.set_option(asio::socket_base::reuse_address(true));
 #if defined(SO_REUSEPORT)
-        const int enabled = 1;
-        if (::setsockopt(socket_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
-            throw std::system_error(errno, asio::system_category(), "failed to share reserved TCP test port");
+        static std::mutex selection_mutex;
+        std::lock_guard selection_lock(selection_mutex);
+        for (;;) {
+            asio::ip::tcp::acceptor probe(io);
+            probe.open(asio::ip::tcp::v4());
+            probe.bind({asio::ip::address_v4::loopback(), 0});
+            const auto selected = probe.local_endpoint();
+            probe.close();
+            socket_.close();
+            socket_.open(asio::ip::tcp::v4());
+            socket_.set_option(asio::socket_base::reuse_address(true));
+            const int enabled = 1;
+            if (::setsockopt(socket_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
+                throw std::system_error(errno, asio::system_category(), "failed to share reserved TCP test port");
+            }
+            asio::error_code bind_error;
+            socket_.bind(selected, bind_error);
+            if (!bind_error) {
+                endpoint_ = selected;
+                break;
+            }
+            if (bind_error != asio::error::address_in_use) {
+                throw std::system_error(bind_error, "failed to bind reserved TCP test port");
+            }
         }
 #else
         throw std::system_error(asio::error::operation_not_supported, "TCP test reservations require SO_REUSEPORT");
@@ -199,13 +217,31 @@ public:
             break;
         }
 #else
-        socket_.bind({asio::ip::address_v4::any(), 0});
-        endpoint_ = {asio::ip::address_v4::loopback(), socket_.local_endpoint().port()};
-        socket_.set_option(asio::socket_base::reuse_address(true));
 #if defined(SO_REUSEPORT)
-        const int enabled = 1;
-        if (::setsockopt(socket_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
-            throw std::system_error(errno, asio::system_category(), "failed to share reserved UDP test port");
+        static std::mutex selection_mutex;
+        std::lock_guard selection_lock(selection_mutex);
+        for (;;) {
+            asio::ip::udp::socket probe(io);
+            probe.open(asio::ip::udp::v4());
+            probe.bind({asio::ip::address_v4::any(), 0});
+            const auto selected = probe.local_endpoint();
+            probe.close();
+            socket_.close();
+            socket_.open(asio::ip::udp::v4());
+            socket_.set_option(asio::socket_base::reuse_address(true));
+            const int enabled = 1;
+            if (::setsockopt(socket_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
+                throw std::system_error(errno, asio::system_category(), "failed to share reserved UDP test port");
+            }
+            asio::error_code bind_error;
+            socket_.bind(selected, bind_error);
+            if (!bind_error) {
+                endpoint_ = {asio::ip::address_v4::loopback(), selected.port()};
+                break;
+            }
+            if (bind_error != asio::error::address_in_use) {
+                throw std::system_error(bind_error, "failed to bind reserved UDP test port");
+            }
         }
 #else
         throw std::system_error(asio::error::operation_not_supported, "UDP test reservations require SO_REUSEPORT");
@@ -319,6 +355,7 @@ public:
                 std::lock_guard lock(mutex_);
                 failure_ = std::current_exception();
             }
+            exited_.store(true, std::memory_order_release);
         }) {}
 
     app_run(const app_run&) = delete;
@@ -326,7 +363,9 @@ public:
 
     ~app_run() {
         if (thread_.joinable()) {
-            app_.request_stop();
+            if (!exited_.load(std::memory_order_acquire)) {
+                app_.request_stop();
+            }
             thread_.join();
         }
     }
@@ -353,6 +392,7 @@ private:
     application& app_;
     mutable std::mutex mutex_;
     std::exception_ptr failure_;
+    std::atomic<bool> exited_{false};
     std::thread thread_;
 };
 
@@ -734,12 +774,6 @@ template <typename stream_type>
 #endif
 
 #if defined(RUVIA_TEST_CLIENT_OPERATIONS)
-#include "controller.h"
-#include "http_client.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
 
 // Per-operation timeouts and stop tokens of the public outbound client, driven
 // against the application's own routes over each protocol's real transport.

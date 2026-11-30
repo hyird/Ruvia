@@ -39,21 +39,18 @@ void validate_sse_line_value(std::string_view value, bool is_id) {
     }
 }
 
-// Validate UTF-8 while finding line boundaries, then copy each validated line
-// as a block. In an event stream CRLF counts as a single line ending.
-void append_sse_data_lines(std::string_view data, std::string& frame) {
-    std::size_t begin = 0;
+// Validate UTF-8 and count SSE data lines in one pass. In an event stream CRLF
+// counts as a single line ending.
+[[nodiscard]] std::size_t validate_and_count_sse_data_lines(std::string_view data) {
+    std::size_t lines = 1;
     for (std::size_t index = 0; index < data.size();) {
         const auto byte = static_cast<unsigned char>(data[index]);
         if (byte == '\r' || byte == '\n') {
-            frame.append("data: ");
-            frame.append(data.substr(begin, index - begin));
-            frame.push_back('\n');
+            ++lines;
             ++index;
             if (byte == '\r' && index < data.size() && data[index] == '\n') {
                 ++index;
             }
-            begin = index;
         } else if (byte < 0x80) {
             ++index;
         } else {
@@ -62,6 +59,24 @@ void append_sse_data_lines(std::string_view data, std::string& frame) {
                 throw std::invalid_argument("SSE fields must be valid UTF-8");
             }
             index += sequence.length_;
+        }
+    }
+    return lines;
+}
+
+void append_sse_data_lines(std::string_view data, std::string& frame) {
+    std::size_t begin = 0;
+    for (;;) {
+        const auto newline = data.find_first_of("\r\n", begin);
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        frame.append("data: ");
+        frame.append(data.substr(begin, newline - begin));
+        frame.push_back('\n');
+        begin = newline + 1;
+        if (data[newline] == '\r' && begin < data.size() && data[begin] == '\n') {
+            ++begin;
         }
     }
     frame.append("data: ");
@@ -403,9 +418,7 @@ void append_sse_message(std::string& output, const sse_message& message) {
     if (message.retry_.has_value() && message.retry_->count() < 0) {
         throw std::invalid_argument("SSE retry delay must not be negative");
     }
-    if (message.data_.has_value() && !is_valid_utf8(message.data_->view())) {
-        throw std::invalid_argument("SSE fields must be valid UTF-8");
-    }
+    const std::size_t data_lines = message.data_.has_value() ? validate_and_count_sse_data_lines(message.data_->view()) : 0;
 
     std::array<char, max_decimal_size> retry_buffer{};
     std::string_view retry_digits{};
@@ -435,20 +448,8 @@ void append_sse_message(std::string& output, const sse_message& message) {
         add_size(retry_digits.size());
         add_size(1U);
     }
-    std::size_t data_lines = 0;
     if (message.data_.has_value()) {
-        const auto data = message.data_->view();
-        add_size(data.size());
-        data_lines = 1;
-        for (std::size_t index = 0; index < data.size(); ++index) {
-            const char ch = data[index];
-            if (ch == '\r' || ch == '\n') {
-                ++data_lines;
-                if (ch == '\r' && index + 1 < data.size() && data[index + 1] == '\n') {
-                    ++index;
-                }
-            }
-        }
+        add_size(message.data_->size());
         if (data_lines > (output.max_size() - total_size) / 7U) {
             throw std::length_error("SSE frame exceeds string capacity");
         }

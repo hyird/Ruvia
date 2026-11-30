@@ -1021,7 +1021,7 @@ public:
     redis_search_mapping(const redis_search_mapping& other);
     redis_search_mapping(redis_search_mapping&&) noexcept = default;
     redis_search_mapping& operator=(const redis_search_mapping& other);
-    redis_search_mapping& operator=(redis_search_mapping&& other);
+    redis_search_mapping& operator=(redis_search_mapping&& other) noexcept;
 
     // rows uses limit_ or redis_find_default_limit; first caps that page at one.
     // count validates all options but counts all matches, ignoring pagination.

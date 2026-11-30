@@ -1668,6 +1668,29 @@ TEST(Ruvia, db_migrator_requires_a_valid_loop_and_runs_only_on_it) {
     without_lookups.join();
     EXPECT_THROW((void)std::move(run).take_value(), std::logic_error);
 }
+
+TEST(Ruvia, db_migrator_rejects_out_of_order_history_before_executing_earlier_pending_ddl) {
+    using peer_type = ruvia::test::backend_startup_peer;
+    const std::array migrations{
+        ruvia::db_migration({.id_ = "001", .sql_ = "CREATE TABLE t1(id INT)", .atomicity_ = ruvia::db_migration_atomicity::unwrapped}),
+        ruvia::db_migration({.id_ = "002", .sql_ = "CREATE TABLE t2(id INT)", .atomicity_ = ruvia::db_migration_atomicity::unwrapped}),
+    };
+    // "001" is absent, while "002" is already recorded: must reject before running "001" DDL.
+    peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>({std::vector<peer_type::postgres_reply>({
+        {.column_ = "", .command_ = "SET"},
+        {.column_ = "pg_advisory_lock", .rows_ = {""}},
+        {.column_ = "", .command_ = "RESET"},
+        {.column_ = "", .command_ = "CREATE TABLE"},
+        {.column_ = "?column?", .type_ = 23, .rows_ = {"1"}},
+        {.column_ = "checksum"},
+        {.column_ = "checksum", .rows_ = {"any-recorded-digest"}},
+        {.column_ = "pg_advisory_unlock", .type_ = 16, .rows_ = {"t"}},
+    })}));
+    EXPECT_THROW((void)ruvia::db_migrator::run(scripted_config(peer, ruvia::db_driver::postgresql), migrations), std::runtime_error);
+    for (const auto& parse : peer.postgres_parses()) {
+        EXPECT_EQ(parse.sql_.find("CREATE TABLE t1"), std::string::npos);
+    }
+}
 #endif
 
 #ifdef RUVIA_ENABLE_MARIADB

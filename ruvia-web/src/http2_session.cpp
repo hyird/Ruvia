@@ -1895,7 +1895,7 @@ task<http_connection_close> run_http2_sans_io_session_impl(stream_type& stream, 
         engine.wake_writer();
 
         if (!engine.connection_failed() && !engine.terminated()) {
-            std::array<char, 4096> read_buffer;
+            std::array<char, 16384> read_buffer;
             for (;;) {
                 engine.set_inactivity_phase();
                 auto read_completion = co_await ruvia::async_asio<std::size_t>([&stream, &read_buffer](auto handler) mutable {

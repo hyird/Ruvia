@@ -1068,7 +1068,7 @@ public:
     db_statement(const db_statement&) = delete;
     db_statement& operator=(const db_statement&) = delete;
     db_statement(db_statement&&) noexcept = default;
-    db_statement& operator=(db_statement&& other);
+    db_statement& operator=(db_statement&& other) noexcept;
     [[nodiscard]] std::string_view sql() const& noexcept RUVIA_LIFETIMEBOUND {
         return sql_;
     }

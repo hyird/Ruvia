@@ -240,6 +240,19 @@ bool tls_session_ticket_key_ring::copy_to(std::chrono::steady_clock::time_point 
     std::optional<tls_session_ticket_key> retired_current;
     std::optional<tls_session_ticket_key> retired_target_current;
     std::optional<tls_session_ticket_key> retired_target_previous;
+    std::optional<tls_session_ticket_key> candidate;
+    bool needs_generation = false;
+    {
+        const std::lock_guard lock(mutex_);
+        const auto epoch = epoch_at(now);
+        needs_generation = epoch > epoch_ || !current_.has_value();
+        if (!needs_generation) {
+            retired_target_current = std::exchange(target.current_, current_);
+            retired_target_previous = std::exchange(target.previous_, previous_);
+            return current_.has_value();
+        }
+    }
+    candidate = generate_ticket_key();
     bool has_current = false;
     {
         const std::lock_guard lock(mutex_);
@@ -256,8 +269,8 @@ bool tls_session_ticket_key_ring::copy_to(std::chrono::steady_clock::time_point 
             current_.reset();
             epoch_ = epoch;
         }
-        if (!current_.has_value()) {
-            current_ = generate_ticket_key();
+        if (!current_.has_value() && candidate.has_value()) {
+            current_ = std::exchange(candidate, std::nullopt);
         }
         retired_target_current = std::exchange(target.current_, current_);
         retired_target_previous = std::exchange(target.previous_, previous_);

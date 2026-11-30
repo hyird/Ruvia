@@ -254,7 +254,7 @@ db_rows::~db_rows() {
     }
 }
 
-db_rows& db_rows::operator=(db_rows&& other) {
+db_rows& db_rows::operator=(db_rows&& other) noexcept {
     if (this == &other) {
         return *this;
     }

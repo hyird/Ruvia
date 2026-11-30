@@ -18,6 +18,7 @@
 #include "http_client_pool.h"
 #include "http_connect_udp.h"
 #include "inbound_buffer.h"
+#include "inbound_buffer_ops.h"
 #include "io_operation.h"
 #include "task.h"
 #include "task_scope.h"
@@ -31,6 +32,7 @@ public:
         decoder_(config),
         config_(config),
         inbound_(tunnel.inbound_),
+        input_reservation_(inbound_),
         payload_reservation_(inbound_) {
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
@@ -89,7 +91,11 @@ public:
     }
     void clear_input() noexcept {
         input_ = {};
-        owned_input_.reset();
+        if (owned_input_) {
+            std::string{}.swap(*owned_input_);
+            owned_input_.reset();
+        }
+        input_reservation_.clear();
         offset_ = 0;
         native_input_ = false;
     }
@@ -103,7 +109,11 @@ public:
         closed_ = true;
         read_scope_.close();
         output_scope_.close();
+        inbound_discard(payload_, payload_reservation_);
+        payload_reservation_.release();
         clear_input();
+        input_reservation_.release();
+        inbound_ = nullptr;
         tunnel_ = nullptr;
     }
     [[nodiscard]] bool poll_capsule(bool fin, http_capsule_retention retention) {
@@ -111,8 +121,7 @@ public:
             auto& state = *static_cast<http_capsule_stream_state*>(raw);
             state.type_ = event.type_;
             if (!event.payload_.empty()) {
-                const auto chars = as_chars(event.payload_);
-                state.payload_.append(chars.data(), chars.size());
+                inbound_append(state.payload_, state.payload_reservation_, as_chars(event.payload_));
             }
         };
         const auto bytes_value = as_bytes(input_.substr(offset_));
@@ -165,6 +174,7 @@ public:
             if (!chunk) {
                 co_return false;
             }
+            input_reservation_.resize_to(inbound_string_heap_bytes(chunk->bytes_));
             native_input_ = chunk->datagram_;
             owned_input_.emplace(std::move(chunk->bytes_));
             input_ = *owned_input_;
@@ -201,6 +211,7 @@ public:
     std::size_t offset_{};
     bool native_input_{};
     inbound_buffer_account* inbound_{nullptr};
+    inbound_buffer_reservation input_reservation_{};
     std::string payload_;
     inbound_buffer_reservation payload_reservation_{};
     std::uint64_t type_{};
@@ -316,7 +327,6 @@ http_capsule& http_capsule::operator=(http_capsule&& other) noexcept {
         release();
         state_ = std::exchange(other.state_, nullptr);
         type_ = other.type_;
-        // Reconstruct rather than propagate the previous capsule's allocator.
         if (other.payload_) {
             payload_.emplace(std::move(*other.payload_));
             other.payload_.reset();
@@ -406,6 +416,7 @@ task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsul
             if (state_value.poll_capsule(fin, http_capsule_retention::all)) {
                 auto payload_value = std::move(state_value.payload_);
                 state_value.payload_ = std::string{};
+                state_value.payload_reservation_.clear();
                 co_return http_capsule(state_value, state_value.type_, std::move(payload_value));
             }
             if (state_value.receive_ended_) {
@@ -550,7 +561,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
             }
             if (!std::get<0>(decoded)) {
                 if (!native) {
-                    owned.clear();
+                    detail::inbound_clear_retaining_small(state_value.payload_, state_value.payload_reservation_);
                 }
                 continue;
             }
@@ -564,6 +575,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
                 state_value.clear_input();
             } else {
                 state_value.payload_ = std::string{};
+                state_value.payload_reservation_.clear();
             }
             co_return http_datagram(http_capsule(state_value, http_datagram_capsule_type, std::move(result_value)), offset);
         }

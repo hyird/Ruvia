@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string_view>
+#include <type_traits>
 
 #include "borrowed_text.h"
 
@@ -58,11 +61,33 @@ struct utf8_sequence final {
     return {trail + 1, true};
 }
 
+namespace detail {
+
+[[nodiscard]] constexpr std::size_t advance_ascii_utf8(std::string_view input, std::size_t i, std::size_t limit) noexcept {
+    if (!std::is_constant_evaluated()) {
+        constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
+        while (limit - i >= sizeof(std::uint64_t)) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, input.data() + i, sizeof(word));
+            if ((word & high_bits) != 0) {
+                break;
+            }
+            i += sizeof(word);
+        }
+    }
+    while (i < limit && static_cast<unsigned char>(input[i]) < 0x80) {
+        ++i;
+    }
+    return i;
+}
+
+}  // namespace detail
+
 [[nodiscard]] constexpr bool is_valid_utf8(std::string_view value) noexcept {
     for (std::size_t i = 0; i < value.size();) {
-        if (static_cast<unsigned char>(value[i]) < 0x80) {
-            ++i;
-            continue;
+        i = detail::advance_ascii_utf8(value, i, value.size());
+        if (i == value.size()) {
+            break;
         }
         const auto sequence = scan_utf8_sequence(value, i);
         if (!sequence.well_formed_) {
@@ -78,11 +103,13 @@ struct utf8_sequence final {
 [[nodiscard]] constexpr std::size_t utf8_codepoint_count(std::string_view value) noexcept {
     std::size_t count = 0;
     for (std::size_t i = 0; i < value.size();) {
-        ++count;
-        if (static_cast<unsigned char>(value[i]) < 0x80) {
-            ++i;
-            continue;
+        const auto next_ascii_end = detail::advance_ascii_utf8(value, i, value.size());
+        count += next_ascii_end - i;
+        i = next_ascii_end;
+        if (i == value.size()) {
+            break;
         }
+        ++count;
         i += scan_utf8_sequence(value, i).length_;
     }
     return count;
@@ -96,9 +123,9 @@ struct utf8_sequence final {
     const auto limit = max_bytes < input.size() ? max_bytes : input.size();
     std::size_t size = 0;
     while (size < limit) {
-        if (static_cast<unsigned char>(input[size]) < 0x80) {
-            ++size;
-            continue;
+        size = detail::advance_ascii_utf8(input, size, limit);
+        if (size == limit) {
+            break;
         }
         const auto sequence = scan_utf8_sequence(input.substr(0, limit), size);
         if (!sequence.well_formed_) {

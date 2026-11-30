@@ -676,8 +676,6 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
         case NGHTTP2_HEADERS:
         case NGHTTP2_PUSH_PROMISE:
             header_block_in_progress_ = false;
-            ++received_stream_progress_;
-            refund_non_progress_frames(0);
             finish_header_block(frame);
             break;
         case NGHTTP2_RST_STREAM:
@@ -936,7 +934,8 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     // Rapid reset (CVE-2023-44487): a peer that keeps resetting streams far ahead
     // of the responses it lets complete is cut off.
     ++peer_reset_streams_;
-    if (peer_reset_streams_ > completed_responses_ + max_unprocessed_stream_resets) {
+    const auto allowed_resets = completed_responses_ > (std::numeric_limits<std::uint64_t>::max)() - max_unprocessed_stream_resets ? (std::numeric_limits<std::uint64_t>::max)() : completed_responses_ + max_unprocessed_stream_resets;
+    if (peer_reset_streams_ > allowed_resets) {
         fail_connection(http2_error_code::enhance_your_calm);
     }
 }
@@ -1457,7 +1456,7 @@ http2_stream_receive_status http2_engine::stream_receive_status(std::uint32_t st
     if (current == nullptr || current->is_aborted()) {
         return http2_stream_receive_status::closed;
     }
-    return current->remote_receive().end_stream() != nullptr ? http2_stream_receive_status::ended : http2_stream_receive_status::open;
+    return http2_remote_peer_half_closed(*current) ? http2_stream_receive_status::ended : http2_stream_receive_status::open;
 }
 
 std::optional<http2_server_request_view> http2_engine::server_request_view(std::uint32_t stream_id) const noexcept {

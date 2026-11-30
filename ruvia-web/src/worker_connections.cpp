@@ -372,6 +372,7 @@ void worker_connections::discard_listener(std::size_t index, std::shared_ptr<voi
     // A listener in a slot was prepared, so a task awaits its retirement.
     auto& configured = *listeners_[index];
     configured.retirement_receipt_ = std::move(receipt);
+    configured.admission_stop_.request_stop();
     gauges_[index]->serving_.store(false, std::memory_order_relaxed);
     registry_.close_listener(&configured.session_);
     close_listener_sockets(configured);
@@ -385,6 +386,7 @@ void worker_connections::remove_listener(std::size_t index, [[maybe_unused]] std
     }
     auto& configured = *listeners_[index];
     configured.admitting_ = false;
+    configured.admission_stop_.request_stop();
     gauges_[index]->serving_.store(false, std::memory_order_relaxed);
     if (options.close_connections_) {
         registry_.close_listener(&configured.session_);
@@ -462,6 +464,7 @@ void worker_connections::stop() noexcept {
     for (auto& configured : listeners_) {
         if (configured != nullptr) {
             configured->admitting_ = false;
+            configured->admission_stop_.request_stop();
         }
     }
 #if !defined(_WIN32)
@@ -837,22 +840,32 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
     if (options.prefix_.size() > options_.server_.max_inbound_buffer_bytes_per_connection_) {
         throw std::length_error("adopted prefix exceeds the connection input budget");
     }
+    if (!http_server_worker_running(state_) || index >= listeners_.size() || listeners_[index] == nullptr || !listeners_[index]->admitting_) {
+        return;
+    }
     std::vector<std::byte> prefix(options.prefix_.begin(), options.prefix_.end());
     if (listeners_[index]->session_.proxy_protocol_) {
-        listeners_[index]->tasks_.spawn(prepare_connection(index, std::move(socket), std::move(prefix), options.remote_));
+        const auto& max_connections = options_.server_.max_connections_per_worker_;
+        if (max_connections.has_value() && saturating_add(connection_count_.active(), pending_preparations_) >= *max_connections && !scanner_.evict_oldest_reusable()) {
+            refused_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        pending_preparation_lease pending(pending_preparations_);
+        listeners_[index]->tasks_.spawn(prepare_connection(index, std::move(pending), std::move(socket), std::move(prefix), options.remote_));
     } else {
         const auto bytes_read = prefix.size();
         admit_socket(index, std::move(socket), options.remote_, std::move(prefix), bytes_read);
     }
 }
 
-task<void> worker_connections::prepare_connection(std::size_t index, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote) {
+task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote) {
     try {
+        stop_group stop{stop_token_, listeners_[index]->admission_stop_.token()};
         operation_interrupt_source source;
         const auto header_completion = options_.server_.header_completion_timeout_;
         const auto request = options_.server_.request_header_timeout_;
         const auto limit = request && request->value() < header_completion.value() ? *request : header_completion;
-        operation_interrupt interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop_token_}, &socket, [](void* raw) noexcept {
+        operation_interrupt interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
             ruvia::close_socket(*static_cast<tcp_socket_type*>(raw));
         }, "PROXY protocol header");
         proxy_protocol_parser parser;
@@ -876,6 +889,7 @@ task<void> worker_connections::prepare_connection(std::size_t index, tcp_socket_
                 }
                 std::vector<std::byte> remaining(input.begin() + parsed.consumed_bytes(), input.end());
                 interrupt.throw_if_interrupted();
+                pending.release();
                 admit_socket(index, std::move(socket), remote, std::move(remaining), bytes_read);
                 co_return;
             }
@@ -898,7 +912,7 @@ task<void> worker_connections::prepare_connection(std::size_t index, tcp_socket_
 
 void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_type socket, std::optional<ip_endpoint> effective_remote, std::vector<std::byte> prefix, std::size_t bytes_read) {
     assert(worker_.is_current());
-    if (!http_server_worker_running(state_)) {
+    if (!http_server_worker_running(state_) || listener_index >= listeners_.size() || listeners_[listener_index] == nullptr || !listeners_[listener_index]->admitting_) {
         return;
     }
 
@@ -931,7 +945,7 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
         }
         const auto& max_connections = options_.server_.max_connections_per_worker_;
         // Rejected peers must not evict an existing reusable connection.
-        if (max_connections.has_value() && connection_count_.active() >= *max_connections && !scanner_.evict_oldest_reusable()) {
+        if (max_connections.has_value() && saturating_add(connection_count_.active(), pending_preparations_) >= *max_connections && !scanner_.evict_oldest_reusable()) {
             refused_.fetch_add(1, std::memory_order_relaxed);
             return;
         }

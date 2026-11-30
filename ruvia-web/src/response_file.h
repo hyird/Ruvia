@@ -327,6 +327,9 @@ inline std::atomic<bool> native_openat2_available{true};
 // ends early is shorter than the snapshot it was framed from: it changed.
 [[nodiscard]] inline std::error_code read_native_file_at(int fd, std::uint64_t offset, char* output, std::size_t size) noexcept {
     while (size != 0) {
+        if (!std::in_range<off_t>(offset)) {
+            return std::make_error_code(std::errc::value_too_large);
+        }
         const auto count = ::pread(fd, output, size, static_cast<off_t>(offset));
         if (count < 0) {
             if (errno == EINTR) {

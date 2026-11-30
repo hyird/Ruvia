@@ -112,6 +112,7 @@ struct test_app::impl_type final {
                     .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
                     .rate_limit_capacity_ = host_rate_limit ? host_rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker,
                     .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
+                    .request_target_policy_ = options_.server_.request_target_policy_,
                     .http_client_worker_ = options_.server_.http_client_worker_,
                     .env_ = &env_,
                     .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,
@@ -141,7 +142,13 @@ struct test_app::impl_type final {
         std::optional<http_protocol_error> parse_error;
         auto parsed_value = [&]() {
             try {
-                return make_http_request(request.method_, request.target_, active_headers.view(), std::as_bytes(std::span(request.body_.data(), request.body_.size())));
+                return make_http_request({
+                    .method_ = request.method_,
+                    .target_ = request.target_,
+                    .headers_ = active_headers.view(),
+                    .body_ = std::as_bytes(std::span(request.body_.data(), request.body_.size())),
+                    .request_target_policy_ = options_.server_.request_target_policy_,
+                });
             } catch (const http_protocol_error& error) {
                 parse_error = error;
                 return make_http_request("GET", "/", {}, {});

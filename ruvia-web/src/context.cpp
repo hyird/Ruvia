@@ -648,7 +648,7 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     if (runtime_services().dispatch_depth() >= 8) {
         throw std::logic_error("subrequest nesting limit exceeded");
     }
-    if (!is_valid_http_method_token(options.method_) || classify_http_method(options.method_) == http_known_method::connect || !is_valid_http_origin_form_target(options.target_)) {
+    if (!is_valid_http_method_token(options.method_) || classify_http_method(options.method_) == http_known_method::connect || !is_valid_http_origin_form_target(options.target_, runtime_services().request_target_policy())) {
         throw std::invalid_argument("dispatch requires a valid method and origin-form target");
     }
     if (options.body_.size() > runtime_services().max_decoded_body_bytes()) {
@@ -698,7 +698,13 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     active_headers.push_back(http_header_view("Content-Length", content_length));
     const auto request = [&]() {
         try {
-            return make_http_request(method, target, active_headers.view(), std::as_bytes(std::span(body.data(), body.size())));
+            return make_http_request({
+                .method_ = method,
+                .target_ = target,
+                .headers_ = active_headers.view(),
+                .body_ = std::as_bytes(std::span(body.data(), body.size())),
+                .request_target_policy_ = runtime_services().request_target_policy(),
+            });
         } catch (const http_protocol_error&) {
             throw std::invalid_argument("invalid subrequest");
         }
@@ -1338,10 +1344,34 @@ const request_name_value_list& context_request::query_fields() const {
 }
 
 std::optional<std::string_view> context_request::query(std::string_view name) const {
-    if (context_->request_.query_string().empty()) {
+    const auto raw_query = context_->request_.query_string();
+    if (raw_query.empty()) {
         return std::nullopt;
     }
     auto& storage = context_->request_storage();
+    if (storage.query_) {
+        return storage.query_->fields().get(name);
+    }
+    std::optional<std::string_view> matched;
+    bool requires_materialization = false;
+    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
+        if (has_url_encoding(key, url_decode_mode::form)) {
+            requires_materialization = true;
+            return false;
+        }
+        if (key != name) {
+            return true;
+        }
+        if (has_url_encoding(value, url_decode_mode::form)) {
+            requires_materialization = true;
+            return false;
+        }
+        matched = value;
+        return false;
+    });
+    if (!requires_materialization) {
+        return matched;
+    }
     ensure_request_query(context_->request_, storage);
     return storage.query_->fields().get(name);
 }
@@ -1356,10 +1386,34 @@ std::span<const std::string_view> context_request::queries(std::string_view name
 }
 
 http_unique_field_lookup context_request::unique_query(std::string_view name) const {
-    if (context_->request_.query_string().empty()) {
+    const auto raw_query = context_->request_.query_string();
+    if (raw_query.empty()) {
         return {};
     }
     auto& storage = context_->request_storage();
+    if (storage.query_) {
+        return storage.query_->fields().unique(name);
+    }
+    http_unique_field_lookup result;
+    bool requires_materialization = false;
+    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
+        if (has_url_encoding(key, url_decode_mode::form)) {
+            requires_materialization = true;
+            return false;
+        }
+        if (key != name) {
+            return true;
+        }
+        if (has_url_encoding(value, url_decode_mode::form)) {
+            requires_materialization = true;
+            return false;
+        }
+        result.add_occurrence(value);
+        return result.status_ != unique_lookup_status::repeated;
+    });
+    if (!requires_materialization) {
+        return result;
+    }
     ensure_request_query(context_->request_, storage);
     return storage.query_->fields().unique(name);
 }

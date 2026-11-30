@@ -66,7 +66,7 @@ namespace ruvia::detail {
         case client_transport_status::aborted:
             return http_client_abort_error(result.abort_);
         case client_transport_status::resolve_failed:
-            return make_error_code(http_client_errc::resolve_failed);
+            return result.error_ == asio::error::no_buffer_space ? make_error_code(http_client_errc::queue_full) : make_error_code(http_client_errc::resolve_failed);
         case client_transport_status::connect_failed:
             return make_error_code(http_client_errc::connect_failed);
         case client_transport_status::tls_failed:

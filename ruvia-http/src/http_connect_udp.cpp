@@ -192,10 +192,13 @@ std::variant<http_connect_udp_target, http_connect_udp_error> parse_http_connect
     return http_connect_udp_target{std::move(host), *port};
 }
 namespace {
-std::optional<http_connect_udp_error> validate_request(http_protocol_version version, const http_request_head_view& request, bool sending) noexcept {
+std::optional<http_connect_udp_error> validate_request(http_protocol_version version, const http_request_head_view& request, bool sending, http_request_target_policy target_policy) noexcept {
+    if (!detail::is_valid_http_request_target_policy(target_policy)) {
+        return http_connect_udp_error::invalid_request;
+    }
     const auto authority_text = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     const auto authority = parse_http_authority(authority_text);
-    if (!authority || authority->host().empty() || !is_valid_http_origin_form_target(request.target_)) {
+    if (!authority || authority->host().empty() || !detail::is_valid_origin_form_target(request.target_, target_policy)) {
         return http_connect_udp_error::invalid_request;
     }
     const auto parsed_value = scan_handshake_fields(request.headers_.view(), sending ? handshake_message_role::request_sender : handshake_message_role::request_recipient, http_connect_udp_error::invalid_request);
@@ -228,11 +231,11 @@ std::optional<http_connect_udp_error> validate_request(http_protocol_version ver
     return std::nullopt;
 }
 }  // namespace
-std::optional<http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request) noexcept {
-    return validate_request(version, request, false);
+std::optional<http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
+    return validate_request(version, request, false, target_policy);
 }
-std::optional<http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request) noexcept {
-    return validate_request(version, request, true);
+std::optional<http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
+    return validate_request(version, request, true, target_policy);
 }
 std::optional<http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept {
     if (version == http_protocol_version::http10) {
@@ -267,12 +270,15 @@ bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept {
     });
     return valid && upgrade_protocols.has_protocol() && connect_udp;
 }
-std::optional<http_connect_udp_error> validate_http_connect_udp_request(const http_request& request) noexcept {
-    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_component(request.query_string(), true, true)) {
+std::optional<http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy) noexcept {
+    if (!detail::is_valid_http_request_target_policy(target_policy)) {
+        return http_connect_udp_error::invalid_request;
+    }
+    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_component(request.query_string(), true, true, false, target_policy)) {
         return http_connect_udp_error::invalid_request;
     }
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();
-    return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()});
+    return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()}, target_policy);
 }
 std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version) {
     if (version == http_protocol_version::http10 || !response.status().is_successful() || forbids_capsule_protocol(response.status()) || response.file_body() || !response.body_bytes().empty()) {

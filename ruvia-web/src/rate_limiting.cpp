@@ -516,7 +516,7 @@ rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, co
     if (impl_ == nullptr || rule.max_requests_ == 0 || rule.window_.count() <= 0) {
         return rate_limit_decision{};
     }
-    return impl_->limiter_.decide_rule({.route_ = scope == 0 ? 2U : scope, .rule_ = 1U}, key, rule, now);
+    return impl_->limiter_.decide_rule({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) noexcept {

@@ -41,6 +41,7 @@
 #include "worker_task_fixture.h"
 
 namespace {
+using namespace ruvia::http_client_test;
 // One prior-knowledge HTTP/2 connection served by the sans-I/O core, which
 // answers PINGs as it reads. The mode decides each request's answer.
 class http2_liveness_peer final {
@@ -210,7 +211,12 @@ private:
     return config;
 }
 
-namespace http_client_pool_test {
+}  // namespace
+
+using namespace ruvia::http_client_test;
+
+namespace ruvia::http_client_test::http_client_pool_test {
+namespace {
 
 // One server connection of a scripted HTTP/2 origin over TCP or TLS, driven by
 // the sans-I/O core, which answers SETTINGS and PING itself. Request heads
@@ -364,9 +370,8 @@ using tcp_origin_connection = http2_origin_connection<asio::ip::tcp::socket>;
     done_signal.notify();
 }
 
-}  // namespace http_client_pool_test
-
 }  // namespace
+}  // namespace ruvia::http_client_test::http_client_pool_test
 
 TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
     auto& io = ruvia::test::new_test_io_context();

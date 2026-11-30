@@ -24,8 +24,8 @@
 #include "task_scope.h"
 #include "worker_signal.h"
 
-// Shared by the HTTP client suites; each translation unit keeps its own copy.
-namespace {
+// Shared by the HTTP client suites.
+namespace ruvia::http_client_test {
 
 class test_worker final {
 public:
@@ -47,7 +47,7 @@ public:
 }
 
 template <typename operation_type>
-void run_operation(test_worker& worker_value, asio::io_context& io, operation_type&& operation) {
+inline void run_operation(test_worker& worker_value, asio::io_context& io, operation_type&& operation) {
     std::exception_ptr failure;
     auto run = [&]() -> ruvia::task<void> {
         try {
@@ -182,7 +182,7 @@ private:
 // it spawned into `requests` and `origin`, so a failed check cannot leave the
 // origin, the client or a request pending.
 template <typename operation_type>
-[[nodiscard]] ruvia::task<void> run_against(ruvia::http_client& client, scripted_origin& origin, ruvia::task_scope& requests, operation_type&& operation) {
+[[nodiscard]] inline ruvia::task<void> run_against(ruvia::http_client& client, scripted_origin& origin, ruvia::task_scope& requests, operation_type&& operation) {
     std::exception_ptr failure;
     try {
         co_await operation();
@@ -206,4 +206,4 @@ template <typename operation_type>
 
 }  // namespace http_client_pool_test
 
-}  // namespace
+}  // namespace ruvia::http_client_test

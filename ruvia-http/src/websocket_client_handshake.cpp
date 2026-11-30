@@ -354,14 +354,29 @@ std::variant<websocket_client_negotiation_result_view, websocket_client_handshak
     detail::websocket_accept_key_type expected{};
     detail::encode_websocket_accept(expected, std::string_view(encoded_key.data(), encoded_key.size()));
     std::size_t accepts = 0;
-    bool accept_matches = false, has_upgrade = false, has_connection = false;
+    bool accept_matches = false;
+    bool upgrade_field = false;
+    bool websocket_upgraded = false;
+    http_upgrade_protocols upgrade_protocols;
+    detail::http_connection_options connection_options;
     for (const auto& header : response.head().headers()) {
         switch (detail::classify_http_field(header.name())) {
             case detail::http_field_kind::upgrade:
-                has_upgrade = has_upgrade || detail::http_has_token(header.value(), "websocket");
+                upgrade_field = true;
+                if (upgrade_protocols.parse_field(header.value(), http_field_list_role::recipient, [&](const http_upgrade_protocol& protocol) noexcept {
+                    if (!protocol.version_.empty() || !http_ascii_equals_ignore_case(protocol.name_, "websocket") || websocket_upgraded) {
+                        return false;
+                    }
+                    websocket_upgraded = true;
+                    return true;
+                }) != http_field_list_parse_status::ok) {
+                    return websocket_client_handshake_error::upgrade;
+                }
                 break;
             case detail::http_field_kind::connection:
-                has_connection = has_connection || detail::http_has_token(header.value(), detail::http_connection_upgrade_option);
+                if (connection_options.parse_field(header.value(), detail::http_connection_field_role::response_recipient) != http_field_list_parse_status::ok) {
+                    return websocket_client_handshake_error::connection;
+                }
                 break;
             case detail::http_field_kind::other:
                 if (http_ascii_equals_ignore_case(header.name(), "Sec-WebSocket-Accept")) {
@@ -376,10 +391,10 @@ std::variant<websocket_client_negotiation_result_view, websocket_client_handshak
     if (accepts != 1 || !accept_matches) {
         return websocket_client_handshake_error::accept;
     }
-    if (!has_upgrade) {
+    if (!upgrade_field || !upgrade_protocols.has_protocol() || !websocket_upgraded) {
         return websocket_client_handshake_error::upgrade;
     }
-    if (!has_connection) {
+    if (!connection_options.contains(detail::http_connection_option::upgrade)) {
         return websocket_client_handshake_error::connection;
     }
 

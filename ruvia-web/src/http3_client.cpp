@@ -244,14 +244,17 @@ public:
         socket_{},
         old_socket_{},
         packet_() {
-        SSL_CTX_sess_set_new_cb(shared_tls_.context_.native_handle(), save_ticket);
+        if (!shared_tls_.ticket_cb_installed_) {
+            SSL_CTX_sess_set_new_cb(shared_tls_.context_.native_handle(), save_ticket);
+            shared_tls_.ticket_cb_installed_ = true;
+        }
         streams_.reserve(pool.config().http3_.max_concurrent_streams_);
     }
     ~session() {
-        quic_.reset();
         if (tls_) {
             SSL_set_app_data(tls_.get(), nullptr);
         }
+        quic_.reset();
     }
     static int save_ticket(SSL* tls, SSL_SESSION* ticket) noexcept {
         auto* ref = static_cast<ngtcp2_crypto_conn_ref*>(SSL_get_app_data(tls));
@@ -318,6 +321,7 @@ public:
     }
     void close(error_code code = make_error_code(http_client_errc::io_error), const stream* preserve = nullptr) noexcept {
         open_ = false;
+        armed_expiry_ = UINT64_MAX;
         expiry_.cancel();
         idle_timer_.cancel();
         std::error_code ignored;
@@ -480,27 +484,29 @@ public:
             }
         }
     }
-    void submit_request_head(stream& item, const http_client_request_storage& request, borrowed_http_headers headers) {
+    template <typename prepared_type>
+    void submit_request_head(stream& item, const http_client_request_storage& request, const prepared_type& prepared) {
+        const borrowed_http_headers headers = prepared.headers_;
         auto& connection = quic_->http3();
         if (request.is_tunnel()) {
             if (const auto* websocket = request.websocket()) {
-                require_accepted(connection.submit_websocket_request_head(item.id_, websocket->negotiation_, "https", request.tunnel_authority(), request.target(), headers, request.options_.field_source_));
+                require_accepted(connection.submit_websocket_request_head(item.id_, websocket->negotiation_, "https", request.tunnel_authority(), prepared.target_.view(), headers, request.options_.field_source_));
             } else if (request.tunnel_protocol().empty()) {
                 const http_request_head_view head{.method_ = "CONNECT", .authority_ = request.tunnel_authority(), .headers_ = headers, .field_source_ = request.options_.field_source_};
                 require_accepted(connection.submit_request_head(item.id_, head));
             } else {
-                const http_request_head_view head{.method_ = "CONNECT", .protocol_ = request.tunnel_protocol(), .scheme_ = "https", .authority_ = request.tunnel_authority(), .target_ = request.target(), .headers_ = headers, .field_source_ = request.options_.field_source_};
+                const http_request_head_view head{.method_ = "CONNECT", .protocol_ = request.tunnel_protocol(), .scheme_ = "https", .authority_ = request.tunnel_authority(), .target_ = prepared.target_, .headers_ = headers, .field_source_ = request.options_.field_source_};
                 require_accepted(connection.submit_request_head(item.id_, head));
             }
             return;
         }
         const http_request_head_view head{
-            .method_ = request.method(),
+            .method_ = prepared.method_,
             .scheme_ = "https",
             .authority_ = std::optional<borrowed_text>(request.route().authority_),
-            .target_ = request.target(),
+            .target_ = prepared.target_,
             .headers_ = headers,
-            .content_ = request.content(),
+            .content_ = prepared.content_,
             .expectation_ = request.expectation(),
             .field_source_ = request.options_.field_source_
         };
@@ -682,7 +688,15 @@ public:
         if (response.http3_datagrams_->size() >= 64 || payload_bytes > available) {
             return;
         }
-        response.http3_datagrams_->push_back(std::move(value).take_payload());
+        if (!response.datagram_reservation_.try_resize_to(response.http3_datagram_bytes_ + payload_bytes)) {
+            return;
+        }
+        try {
+            response.http3_datagrams_->push_back(std::move(value).take_payload());
+        } catch (...) {
+            response.datagram_reservation_.shrink_to(response.http3_datagram_bytes_);
+            throw;
+        }
         response.http3_datagram_bytes_ += payload_bytes;
         response.body_signal_.notify();
     }
@@ -696,6 +710,9 @@ public:
                 owner_.changed_.notify();
                 if (owner_.race_signal_) {
                     owner_.race_signal_->notify();
+                }
+                if (owner_.borrowed_operations_ == 0) {
+                    owner_.pool_.connection_retired();
                 }
             }
         } guard{*this, response};
@@ -860,12 +877,17 @@ public:
         }
     }
     void arm_expiry() {
-        expiry_.cancel();
         const auto time = quic_->expiry();
+        if (expiry_.registered() && time == armed_expiry_) {
+            return;
+        }
+        expiry_.cancel();
+        armed_expiry_ = time;
         if (time == UINT64_MAX) {
             return;
         }
         (void)expiry_.schedule(pool_.worker(), http3_quic_steady_time(time), [this](worker_timer_status outcome) noexcept {
+            armed_expiry_ = UINT64_MAX;
             if (outcome == worker_timer_status::expired) {
                 writer_.notify();
             }
@@ -1046,6 +1068,11 @@ public:
         connect_duration_ = std::chrono::steady_clock::now() - connect_started;
         tls_started_at_ = std::chrono::steady_clock::now();
         tls_duration_ = {};
+        if (tls_) {
+            SSL_set_app_data(tls_.get(), nullptr);
+        }
+        quic_.reset();
+        crypto_.reset();
         tls_.reset(SSL_new(shared_tls_.context_.native_handle()));
         if (!tls_ || prepare_client_tls_stream(*tls_, route_.server_name_, {}) != client_tls_setup_error::none || ngtcp2_crypto_ossl_configure_client_session(tls_.get()) != 0) {
             throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 TLS setup failed");
@@ -1054,8 +1081,9 @@ public:
         if (SSL_set_alpn_protos(tls_.get(), alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
             throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 ALPN setup failed");
         }
-        reference_.get_conn = [](ngtcp2_crypto_conn_ref* ref) {
-            return static_cast<session*>(ref->user_data)->quic_->native();
+        reference_.get_conn = [](ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn* {
+            auto& owner = *static_cast<session*>(ref->user_data);
+            return owner.quic_ ? owner.quic_->native() : nullptr;
         };
         reference_.user_data = this;
         SSL_set_app_data(tls_.get(), &reference_);
@@ -1261,6 +1289,7 @@ public:
     bool open_{}, retired_{}, draining_{}, early_started_{}, early_rejected_{}, handshake_confirmed_{}, migrating_{};
     std::uint64_t migration_cancellation_id_{};
     bool migration_cancelled_{};
+    ngtcp2_tstamp armed_expiry_{UINT64_MAX};
     worker_timer_registration expiry_;
     worker_timer_registration idle_timer_;
 };
@@ -1629,7 +1658,7 @@ bool http3_client_connection::connecting() const noexcept {
     return race_->selecting_;
 }
 bool http3_client_connection::idle() const noexcept {
-    return !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty();
+    return !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty() && !session_->migrating_;
 }
 bool http3_client_connection::reclaimable() const noexcept {
     if (users_ != 0 || race_->selecting_ || race_->pending()) {
@@ -1878,7 +1907,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             client_prepared_request_scratch scratch;
             const auto prepared = self.pool_.policy().prepare_request(request, scratch);
             try {
-                self.submit_request_head(item, request, prepared.headers_);
+                self.submit_request_head(item, request, prepared);
                 response.request_written_ = true;
                 co_await self.flush_stream(item);
                 if (!request.body().empty()) {
@@ -1959,10 +1988,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         item.request_end_flushed_ = false;
         item.stop_sending_error_.reset();
         item.error_.reset();
-        response.headers_.clear();
-        response.trailers_.clear();
-        response.informational_.clear();
-        response.informational_budget_ = {};
+        response.reset_for_retry();
         self.release(response);
         response.discard_response_body();
         if (!self.usable()) {
@@ -1991,11 +2017,12 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
     }
     self.migrating_ = true;
     struct migration_guard {
-        bool& flag_;
+        session& owner_;
         ~migration_guard() {
-            flag_ = false;
+            owner_.migrating_ = false;
+            owner_.migration_cancellation_id_ = 0;
         }
-    } guard{self.migrating_};
+    } guard{self};
     self.migration_cancelled_ = false;
     worker_cancellation_registration cancellation(self.pool_.cancellation_target(), self.migration_cancellation_id_);
     cancellation.arm(stop);
@@ -2031,9 +2058,11 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
         throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration socket setup failed");
     }
     worker_timer_registration timer;
-    (void)timer.schedule(self.pool_.worker(), *timeout.deadline(), [&self](worker_timer_status) noexcept {
-        self.changed_.notify();
-    });
+    if (const auto deadline = timeout.deadline()) {
+        (void)timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status) noexcept {
+            self.changed_.notify();
+        });
+    }
     for (;;) {
         check();
         if (!self.handshake_confirmed_) {

@@ -1683,6 +1683,7 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
         if (state.offset_ < state.buffered_.size()) {
             http_tunnel_input result{{}, false};
             result.bytes_.swap(state.buffered_);
+            state.shrink_body_in_flight();
             result.bytes_.erase(0, std::exchange(state.offset_, 0));
             state.notify_producer_space();
             co_return result;
@@ -1690,12 +1691,14 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
         if (!state.pending_.empty()) {
             http_tunnel_input result{{}, false};
             result.bytes_.swap(state.pending_);
+            state.shrink_body_in_flight();
             release_response_data(state);
             co_return result;
         }
         if (state.http3_datagrams_ && !state.http3_datagrams_->empty()) {
             http_tunnel_input result{std::move(state.http3_datagrams_->front()), true};
             state.http3_datagram_bytes_ -= result.bytes_.size();
+            state.datagram_reservation_.shrink_to(state.http3_datagram_bytes_);
             state.http3_datagrams_->pop_front();
             co_return result;
         }

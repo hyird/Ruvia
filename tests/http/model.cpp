@@ -295,3 +295,42 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     EXPECT_EQ((*form.value().get<"tag">())[0].view(), "alpha");
     EXPECT_EQ((*form.value().get<"tag">())[1].view(), "beta");
 }
+
+namespace {
+
+RUVIA_MODEL(large_unsigned_bound_model, RUVIA_REQUIRED_FIELD(token, std::uint64_t, RUVIA_MIN(10, "must be >= 10")));
+
+RUVIA_MODEL(variant_alpha, RUVIA_REQUIRED_FIELD(text, ruvia::string));
+RUVIA_MODEL(variant_beta, RUVIA_REQUIRED_FIELD(count, std::int64_t));
+
+using test_tagged_union = ruvia::tagged_variant<
+    "kind",
+    ruvia::tagged_case<"alpha", variant_alpha>,
+    ruvia::tagged_case<"beta", variant_beta>>;
+
+}  // namespace
+
+TEST(Ruvia, model_decimal_scale_overflow_uint64_bounds_tagged_variant_self_move_and_rfc3339_year_bounds) {
+    const auto high_scale = ruvia::decimal::try_parse("0.0000000000000000000000000001");
+    const auto large_int = ruvia::decimal::try_parse("9999999999999999999999999999");
+    ASSERT_TRUE(high_scale.has_value());
+    ASSERT_TRUE(large_int.has_value());
+    EXPECT_LT(*high_scale, *large_int);
+    EXPECT_GT(*large_int, *high_scale);
+
+    const auto big_u64 = ruvia::parse_json<large_unsigned_bound_model>(R"({"token": 18446744073709551615})");
+    ASSERT_TRUE(big_u64.has_value());
+    EXPECT_EQ(big_u64.value().get<"token">(), (std::numeric_limits<std::uint64_t>::max)());
+
+    variant_alpha initial{};
+    initial.set<"text">(ruvia::string("self-owned-payload-exceeding-sso-buffer"));
+    test_tagged_union tagged(std::move(initial));
+    auto& current_alpha = tagged.get_if<variant_alpha>()->get<"text">();
+    EXPECT_NE(current_alpha.view(), "");
+    tagged.emplace<variant_alpha>(std::move(*tagged.get_if<variant_alpha>()));
+    ASSERT_NE(tagged.get_if<variant_alpha>(), nullptr);
+    EXPECT_EQ(tagged.get_if<variant_alpha>()->get<"text">().view(), "self-owned-payload-exceeding-sso-buffer");
+
+    EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{10000}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{-1}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
+}

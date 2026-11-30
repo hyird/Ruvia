@@ -475,12 +475,12 @@ void append_listen_config(std::vector<detail::http_server_listener_definition>& 
 
 class tls_secret_span_cleanser final {
 public:
-    explicit tls_secret_span_cleanser(std::span<const listen_config> configs) noexcept :
+    explicit tls_secret_span_cleanser(std::span<listen_config> configs) noexcept :
         configs_(configs) {}
 
     ~tls_secret_span_cleanser() {
-        for (const auto& config : configs_) {
-            detail::tls_secret_cleanser cleanser(const_cast<tls_config&>(config.tls_));
+        for (auto& config : configs_) {
+            detail::tls_secret_cleanser cleanser(config.tls_);
         }
     }
 
@@ -488,7 +488,7 @@ public:
     tls_secret_span_cleanser& operator=(const tls_secret_span_cleanser&) = delete;
 
 private:
-    std::span<const listen_config> configs_;
+    std::span<listen_config> configs_;
 };
 
 // Every listen_config::inherited_sockets_ handle of `configs`, in order.
@@ -649,7 +649,7 @@ void detail::ensure_new_listener_endpoints(std::span<const http_server_listener_
     }
 }
 
-std::vector<detail::http_server_listener_definition> detail::load_server_listeners(std::span<const listen_config> configs) {
+std::vector<detail::http_server_listener_definition> detail::load_server_listeners(std::span<listen_config> configs) {
     const tls_secret_span_cleanser secret_cleanser(configs);
     std::vector<http_server_listener_definition> listeners;
     try {
@@ -665,6 +665,7 @@ std::vector<detail::http_server_listener_definition> detail::load_server_listene
 }
 
 detail::owned_listen_configs::owned_listen_configs(listen_config config) {
+    const detail::tls_secret_cleanser input_secrets(config.tls_);
     try {
         configs_.reserve(1);
         configs_.push_back(std::move(config));
@@ -673,7 +674,6 @@ detail::owned_listen_configs::owned_listen_configs(listen_config config) {
     } catch (...) {
         close_unowned_inherited_sockets(configs_.empty() ? std::span<const listen_config>(&config, 1) : std::span<const listen_config>(configs_), {});
         const tls_secret_span_cleanser owned_secrets(configs_);
-        const detail::tls_secret_cleanser input_secrets(config.tls_);
         throw;
     }
 }
@@ -745,28 +745,35 @@ bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
     });
 }
 
-application& application::listen(listen_config config) & {
-    return listen(std::span<const listen_config>(&config, 1));
-}
+namespace {
 
-application& application::listen(std::span<const listen_config> configs) & {
-    const tls_secret_span_cleanser secret_cleanser(configs);
-    auto replacement = std::make_unique<detail::owned_listen_configs>(configs);
+application& stage_application_listeners(application& app_value, detail::app_state& state, std::unique_ptr<detail::owned_listen_configs> replacement) {
     for (auto& config : replacement->configs_) {
         if (!config.dispatch_) {
             config.dispatch_ = listener_dispatch::routes;
             (void)connection_dispatch_alpn(config);
         }
     }
-    if (configs.empty()) {
+    if (replacement->configs_.empty()) {
         throw std::invalid_argument("listen config list must not be empty");
     }
     std::vector<detail::http_server_listener_definition> retired;
-    detail::mutate_stopped_app(*this, *state_, "cannot change listeners while app is running", [&replacement, &retired](detail::app_state& state_value) {
+    detail::mutate_stopped_app(app_value, state, "cannot change listeners while app is running", [&replacement, &retired](detail::app_state& state_value) {
         state_value.staged_listeners_.swap(replacement);
         retired.swap(state_value.listeners_);
     });
-    return *this;
+    return app_value;
+}
+
+}  // namespace
+
+application& application::listen(listen_config config) & {
+    const detail::tls_secret_cleanser input_secrets(config.tls_);
+    return stage_application_listeners(*this, *state_, std::make_unique<detail::owned_listen_configs>(std::move(config)));
+}
+
+application& application::listen(std::span<const listen_config> configs) & {
+    return stage_application_listeners(*this, *state_, std::make_unique<detail::owned_listen_configs>(configs));
 }
 
 application& application::listen(std::initializer_list<listen_config> configs) & {

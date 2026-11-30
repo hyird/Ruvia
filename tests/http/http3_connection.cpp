@@ -2732,3 +2732,39 @@ TEST(Ruvia, http3_request_target_policy_preserves_utf8_and_rejects_unsafe_bytes)
     EXPECT_THROW((void)ruvia::http3_connection::server({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http3_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
 }
+
+TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stream_progress) {
+    ruvia::test::http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log client_log;
+    ruvia::test::http3_event_log server_log;
+    ASSERT_TRUE(peers.to_client(client_log));
+    EXPECT_EQ(peers.server_.received_stream_progress(), std::uint64_t{0});
+
+    // Exceeds the 256B inline lowercase name buffer across many uppercase headers,
+    // forcing heap_names_ reallocations while earlier nv entries stay valid.
+    std::vector<std::string> names;
+    std::vector<ruvia::http_header_view> views;
+    names.reserve(24);
+    views.reserve(24);
+    for (std::size_t idx = 0; idx < 24; ++idx) {
+        names.push_back("X-Mixed-Case-Long-Header-Name-" + std::to_string(idx));
+        views.push_back({names.back(), "val"});
+    }
+    ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "GET", .authority_ = "example.test", .target_ = "/reset-205", .headers_ = views}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(server_log));
+    EXPECT_GT(peers.server_.received_stream_progress(), std::uint64_t{0});
+    ASSERT_EQ(server_log.headers_.size(), std::size_t{1});
+    EXPECT_EQ(server_log.headers_[0].field("x-mixed-case-long-header-name-0"), std::optional<std::string_view>("val"));
+    EXPECT_EQ(server_log.headers_[0].field("x-mixed-case-long-header-name-23"), std::optional<std::string_view>("val"));
+
+    // RFC 9110 §15.3.6: a 205 Reset Content response produces no content on the client,
+    // even if an empty DATA frame precedes stream end.
+    std::string response_wire;
+    const std::array<ruvia::test::http3_wire_field, 2> fields{{{":status", "205"}, {"content-length", "0"}}};
+    ruvia::test::append_http3_wire_headers(response_wire, fields);
+    ruvia::test::append_http3_wire_frame(response_wire, 0, "");
+    ASSERT_EQ(ruvia::test::receive_http3_wire(peers.client_, 0, response_wire, true, peers.timestamp_, client_log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(client_log.data(0).empty());
+    EXPECT_TRUE(client_log.ended(0));
+}

@@ -108,16 +108,12 @@ struct http_content_encoder::impl_type final {
     impl_type(http_content_coding coding, http_content_encoder_options options) :
         coding_(coding),
         options_(options) {
-        emplace_encoder_stream(stream_, coding_, options_);
-        std::visit([](const auto& stream) {
-            if (!stream.initialized()) {
-                throw http_content_codec_error(initialization_failure(stream));
-            }
-        }, *stream_);
+        ensure_stream();
     }
 
     // False means output would exceed `max_output_bytes` in total.
     [[nodiscard]] bool encode(std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_output_bytes) {
+        ensure_stream();
         return std::visit([&](auto& stream) {
             return encode_stream(stream, input, output, flush, finish_value, max_output_bytes);
         }, *stream_);
@@ -137,6 +133,18 @@ struct http_content_encoder::impl_type final {
                 }
                 return;
             }
+        }
+        // libbrotli has no state reset; release its multi-MiB encoder state
+        // while idle in a codec pool unless a caller tracks live codec memory.
+        stream_.reset();
+        if (options_.memory_ != nullptr) {
+            ensure_stream();
+        }
+    }
+
+    void ensure_stream() {
+        if (stream_.has_value() && !stream_->valueless_by_exception()) {
+            return;
         }
         emplace_encoder_stream(stream_, coding_, options_);
         std::visit([](const auto& stream) {

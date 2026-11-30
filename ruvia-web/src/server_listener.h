@@ -544,7 +544,7 @@ void configure_http_server_client_certificates(SSL_CTX& context_value, const std
 
 // Owns every inherited socket and cleanses every TLS secret, including when
 // configuration validation or allocation fails.
-[[nodiscard]] std::vector<http_server_listener_definition> load_server_listeners(std::span<const listen_config> configs);
+[[nodiscard]] std::vector<http_server_listener_definition> load_server_listeners(std::span<listen_config> configs);
 
 // Rejects collisions in their separate TCP and HTTP/3 UDP endpoint namespaces.
 void ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added);

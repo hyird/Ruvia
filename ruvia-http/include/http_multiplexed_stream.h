@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "borrowed_text.h"
+#include "byte_view.h"
 #include "http_client_response_head.h"
 #include "http_header.h"
 #include "http_request_head_view.h"
@@ -457,6 +459,11 @@ enum class http_stream_close_source : std::uint8_t {
 template <typename stream_id_type, typename error_code_type>
 class http_stream_closed_event final {
 public:
+    http_stream_closed_event(const http_stream_closed_event&) noexcept = default;
+    http_stream_closed_event& operator=(const http_stream_closed_event&) = delete;
+    http_stream_closed_event(http_stream_closed_event&&) noexcept = default;
+    http_stream_closed_event& operator=(http_stream_closed_event&&) = delete;
+
     [[nodiscard]] constexpr stream_id_type stream_id() const noexcept {
         return stream_id_;
     }
@@ -488,6 +495,11 @@ private:
 template <typename stream_id_type>
 class http_stream_request_unprocessed_event final {
 public:
+    http_stream_request_unprocessed_event(const http_stream_request_unprocessed_event&) noexcept = default;
+    http_stream_request_unprocessed_event& operator=(const http_stream_request_unprocessed_event&) = delete;
+    http_stream_request_unprocessed_event(http_stream_request_unprocessed_event&&) noexcept = default;
+    http_stream_request_unprocessed_event& operator=(http_stream_request_unprocessed_event&&) = delete;
+
     [[nodiscard]] constexpr stream_id_type stream_id() const noexcept {
         return stream_id_;
     }

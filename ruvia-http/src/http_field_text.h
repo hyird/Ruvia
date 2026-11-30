@@ -125,7 +125,12 @@ public:
         return size_;
     }
 
-    [[nodiscard]] std::span<const field_type> view() const& noexcept {
+    [[nodiscard]] std::span<field_type> mutable_view() & noexcept RUVIA_LIFETIMEBOUND {
+        return {overflow_ != nullptr ? overflow_ : inline_.data(), size_};
+    }
+    std::span<field_type> mutable_view() && = delete;
+
+    [[nodiscard]] std::span<const field_type> view() const& noexcept RUVIA_LIFETIMEBOUND {
         return {overflow_ != nullptr ? overflow_ : inline_.data(), size_};
     }
     std::span<const field_type> view() const&& = delete;

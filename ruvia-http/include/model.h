@@ -308,10 +308,10 @@ template <typename left_type, typename right_type>
     using r_t = std::remove_cvref_t<right_type>;
     if constexpr (is_ruvia_decimal<l_t> && is_ruvia_decimal<r_t>) {
         return left < right;
-    } else if constexpr (is_ruvia_decimal<l_t> && std::is_integral_v<r_t>) {
-        return left < decimal(static_cast<std::int64_t>(right));
-    } else if constexpr (std::is_integral_v<l_t> && is_ruvia_decimal<r_t>) {
-        return decimal(static_cast<std::int64_t>(left)) < right;
+    } else if constexpr (is_ruvia_decimal<l_t> && detail::is_model_integer<r_t>) {
+        return left < decimal(right);
+    } else if constexpr (detail::is_model_integer<l_t> && is_ruvia_decimal<r_t>) {
+        return decimal(left) < right;
     } else if constexpr (is_ruvia_decimal<l_t> && (std::same_as<r_t, std::string_view> || std::convertible_to<const r_t&, std::string_view>)) {
         return left < decimal(std::string_view(right));
     } else if constexpr (!is_validation_number<l_t> || !is_validation_number<r_t>) {
@@ -1739,7 +1739,7 @@ void assign_field_value(std::optional<field_type>& target, value_type&& value) {
     } else if constexpr (detail::is_ruvia_decimal<field_type> && std::is_convertible_v<value_type&&, std::string_view>) {
         target.emplace(decimal(std::string_view(std::forward<value_type>(value))));
     } else if constexpr (detail::is_ruvia_decimal<field_type> && detail::is_model_integer<raw_input_type>) {
-        target.emplace(decimal(detail::checked_model_integer<std::int64_t>(value)));
+        target.emplace(decimal(value));
     } else {
         if constexpr (!std::is_lvalue_reference_v<value_type&&> && !std::is_const_v<std::remove_reference_t<value_type>>) {
             if (model_value_rebind_access::owns(value, std::addressof(target))) {
@@ -3467,7 +3467,21 @@ public:
 
     template <typename alt_type, typename... args_type>
     alt_type& emplace(args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        return value_.template emplace<case_index_of<alt_type>()>(std::forward<args_type>(args)...);
+        if constexpr (sizeof...(args_type) == 1 && ((std::same_as<std::remove_cvref_t<args_type>, alt_type> && !std::is_lvalue_reference_v<args_type&&> && !std::is_const_v<std::remove_reference_t<args_type>>) && ...)) {
+            if ((detail::model_value_rebind_access::owns(args, this) || ...)) {
+                detail::throw_model_move_source_owns_destination();
+            }
+        }
+        alt_type staged = [&]() -> alt_type {
+            if constexpr (sizeof...(args_type) == 1 && (std::same_as<std::remove_cvref_t<args_type>, alt_type> && ...)) {
+                return detail::rebind_model_value(std::forward<args_type>(args)...);
+            } else {
+                alt_type constructed(std::forward<args_type>(args)...);
+                detail::model_value_rebind_access::own_in_place(constructed);
+                return constructed;
+            }
+        }();
+        return value_.template emplace<case_index_of<alt_type>()>(std::move(staged));
     }
     template <typename alt_type, typename... args_type>
     alt_type& emplace(args_type&&...) && = delete;
@@ -3606,21 +3620,19 @@ template <typename variant_type>
     }
     const auto object_begin = probe;
     const auto elem_checkpoint = budget.element_checkpoint();
-    if (!budget.skip_value(probe, depth)) {
-        return std::nullopt;
-    }
-    budget.restore_elements(elem_checkpoint);
-    const auto raw_object = object_begin.substr(0, object_begin.size() - probe.size());
 
     constexpr auto disc_name = variant_discriminator<variant_type>::name;
     const model::model_path disc_path(budget.path(), disc_name);
 
     std::size_t disc_count = 0;
     std::string_view disc_raw_value{};
-    auto scan_cursor = raw_object;
-    const bool scanned = consume_json_object_fields(scan_cursor, depth, [&](std::string_view key, std::string_view& val_cursor) -> bool {
+    const auto consume_key_allocation = [&budget](std::size_t bytes_value, bool first_chunk) noexcept {
+        return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
+    };
+    const bool scanned = consume_json_object_fields(probe, depth, [&](std::string_view key, std::string_view& val_cursor) -> bool {
+        skip_json_whitespace(val_cursor);
         const auto v_start = val_cursor;
-        if (!skip_json_value(val_cursor, depth + 1)) {
+        if (!budget.skip_value(val_cursor, depth + 1)) {
             return false;
         }
         if (key == disc_name) {
@@ -3628,10 +3640,11 @@ template <typename variant_type>
             disc_raw_value = v_start.substr(0, v_start.size() - val_cursor.size());
         }
         return true;
-    });
+    }, consume_key_allocation);
     if (!scanned) {
         return std::nullopt;
     }
+    const auto raw_object = object_begin.substr(0, object_begin.size() - probe.size());
     if (disc_count == 0) {
         if (!budget.has_issue_sink()) {
             return std::nullopt;
@@ -3655,10 +3668,14 @@ template <typename variant_type>
         return variant_type{};
     }
     std::string decoded_tag;
+    bool tag_started = false;
     auto tag_cursor = disc_raw_value;
-    const auto tag_token = parse_json_string(tag_cursor, &decoded_tag);
+    const auto tag_token = parse_json_string(tag_cursor, &decoded_tag, [&](std::size_t bytes_value) noexcept {
+        const bool first_chunk = !std::exchange(tag_started, true);
+        return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
+    });
     if (!tag_token) {
-        if (!budget.has_issue_sink()) {
+        if (budget.exhausted() || !budget.has_issue_sink()) {
             return std::nullopt;
         }
         budget.add_issue(disc_path, "invalid_type", "must be a string");
@@ -3668,11 +3685,14 @@ template <typename variant_type>
         input = probe;
         return variant_type{};
     }
+    const auto post_scan_elements = budget.element_checkpoint();
+    budget.restore_elements(elem_checkpoint);
     const auto tag_text = json_string_text(*tag_token, decoded_tag);
     auto parse_cursor = raw_object;
     bool matched_tag = false;
     auto parsed = variant_discriminator<variant_type>::parse_by_tag(tag_text, parse_cursor, depth, string_storage, budget, matched_tag);
     if (!matched_tag) {
+        budget.restore_elements(post_scan_elements);
         if (!budget.has_issue_sink()) {
             return std::nullopt;
         }

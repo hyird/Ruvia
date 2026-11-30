@@ -441,7 +441,7 @@ task<redis_value> redis_executor::command_owned(std::vector<std::string>&& args)
 
 task<redis_value> redis_executor::command_owned(detail::redis_owned_command&& command) const {
     registration_.require_active();
-    return registration_.attach(execute(pool(), std::move(command)));
+    return execute(pool(), std::move(command));
 }
 
 task<redis_value> redis_executor::execute_script(redis_script script, detail::redis_encoded_script_call&& call) const {

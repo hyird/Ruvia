@@ -102,7 +102,7 @@ public:
     db_migration_report(const db_migration_report&) = delete;
     db_migration_report& operator=(const db_migration_report&) = delete;
     db_migration_report(db_migration_report&&) noexcept = default;
-    db_migration_report& operator=(db_migration_report&& other);
+    db_migration_report& operator=(db_migration_report&& other) noexcept;
 
     [[nodiscard]] std::span<const std::string> applied() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::span<const std::string> applied() const&& = delete;

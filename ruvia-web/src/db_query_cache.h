@@ -135,6 +135,8 @@ private:
         shared_cache_bytes_ptr result_;
         // A waiter joined, so the leader publishes its result in memory.
         bool awaited_{false};
+        // Set when remove() or clear() invalidated this key while in flight.
+        bool invalidated_{false};
     };
     using fill_pointer = std::shared_ptr<fill>;
     class fill_lead;

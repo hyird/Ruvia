@@ -304,25 +304,63 @@ inline void append_json_string(string_t_type& output, std::string_view value) {
 
 template <typename output_type>
 [[nodiscard]] constexpr bool append_json_member_key(output_type& output, std::string_view name) {
+    [[maybe_unused]] const auto initial_size = [&]() constexpr noexcept {
+        if constexpr (requires { output.size(); }) {
+            return output.size();
+        } else {
+            return std::size_t{0};
+        }
+    }();
+    const auto fail = [&]() constexpr noexcept {
+        if constexpr (requires { output.resize(initial_size); }) {
+            output.resize(initial_size);
+        }
+        return false;
+    };
     output.push_back(',');
     output.push_back('"');
-    for (std::size_t i = 0; i < name.size();) {
-        const auto byte = static_cast<unsigned char>(name[i]);
-        if (byte >= 0x80) {
-            const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
-            if (!sequence.well_formed_) {
-                return false;
+    if (!std::is_constant_evaluated()) {
+        std::size_t chunk_begin = 0;
+        std::size_t i = 0;
+        while ((i = find_json_string_token_byte(name, i)) != std::string_view::npos) {
+            const auto byte = static_cast<unsigned char>(name[i]);
+            if (byte >= 0x80) {
+                const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
+                if (!sequence.well_formed_) {
+                    return fail();
+                }
+                i += sequence.length_;
+                continue;
             }
-            output.append(name.substr(i, sequence.length_));
-            i += sequence.length_;
-            continue;
-        }
-        if (json_byte_needs_escape(byte)) {
+            if (i > chunk_begin) {
+                output.append(name.substr(chunk_begin, i - chunk_begin));
+            }
             append_json_escape(output, byte);
-        } else {
-            output.push_back(name[i]);
+            chunk_begin = i + 1;
+            ++i;
         }
-        ++i;
+        if (chunk_begin < name.size()) {
+            output.append(name.substr(chunk_begin));
+        }
+    } else {
+        for (std::size_t i = 0; i < name.size();) {
+            const auto byte = static_cast<unsigned char>(name[i]);
+            if (byte >= 0x80) {
+                const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
+                if (!sequence.well_formed_) {
+                    return fail();
+                }
+                output.append(name.substr(i, sequence.length_));
+                i += sequence.length_;
+                continue;
+            }
+            if (json_byte_needs_escape(byte)) {
+                append_json_escape(output, byte);
+            } else {
+                output.push_back(name[i]);
+            }
+            ++i;
+        }
     }
     output.push_back('"');
     output.push_back(':');

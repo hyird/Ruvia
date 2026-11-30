@@ -474,7 +474,7 @@ private:
         inbound_discard(delivered_, delivered_reservation_);
         operation_interrupt interrupt(interrupts_, facade_.worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
         if (!pending_.empty()) {
-            delivered_reservation_.swap(pending_reservation_);
+            pending_reservation_.clear();
             co_return http_tunnel_input{std::exchange(pending_, std::string{}), false};
         }
         if (receive_ended_) {

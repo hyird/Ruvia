@@ -218,3 +218,26 @@ TEST(RuviaHttpPublicApi, cors_policy_rejects_credentials_with_any_origin) {
     EXPECT_EQ(response.header("Access-Control-Allow-Origin"), std::optional<std::string_view>("https://example.com"));
     EXPECT_EQ(response.header("Access-Control-Allow-Credentials"), std::optional<std::string_view>("true"));
 }
+
+TEST(RuviaHttpPublicApi, cors_policy_trims_origin_ows_normalizes_default_ports_and_omits_credentials_without_origin) {
+    const ruvia::http_cors_policy suffix_policy(ruvia::http_cors_policy_options{
+        .allowed_origin_suffixes_ = {"https://*.example.com:443"},
+        .expose_headers_ = {"X-Request-Id"},
+        .allow_credentials_ = true,
+    });
+    EXPECT_TRUE(suffix_policy.allows_origin("https://api.example.com"));
+
+    ruvia::http_response matched_res;
+    EXPECT_TRUE(suffix_policy.rewrite_response_headers(" \thttps://api.example.com\t ", matched_res));
+    EXPECT_EQ(matched_res.header("Access-Control-Allow-Origin"), std::optional<std::string_view>("https://api.example.com"));
+    EXPECT_EQ(matched_res.header("Access-Control-Allow-Credentials"), std::optional<std::string_view>("true"));
+    EXPECT_EQ(matched_res.header("Access-Control-Expose-Headers"), std::optional<std::string_view>("X-Request-Id"));
+
+    // Without an Origin request header, credentials and expose-headers must not be emitted.
+    const auto same_origin_req = ruvia::make_http_request("GET", "/v1", {}, {});
+    ruvia::http_response same_origin_res;
+    EXPECT_TRUE(suffix_policy.apply_response_headers(same_origin_req, same_origin_res));
+    EXPECT_FALSE(same_origin_res.header("Access-Control-Allow-Origin").has_value());
+    EXPECT_FALSE(same_origin_res.header("Access-Control-Allow-Credentials").has_value());
+    EXPECT_FALSE(same_origin_res.header("Access-Control-Expose-Headers").has_value());
+}

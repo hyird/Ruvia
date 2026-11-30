@@ -262,10 +262,16 @@ struct quic_initial_packet_header final {
 // demultiplexing and Version Negotiation (RFC 9000 §17.2, §17.3). `dcid_` and
 // `scid_` borrow `packet`.
 [[nodiscard]] quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept;
+template <typename packet_type>
+    requires detail::temporary_owning_contiguous_range<packet_type, std::byte>
+quic_packet_version_cid decode_quic_packet_version_cid(packet_type&&, std::size_t) = delete;
 
 // Validates and decodes a client Initial packet suitable for accepting a new
 // server connection (RFC 9000 §7.2, §14.1). `token_` borrows `packet`.
 [[nodiscard]] std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view packet RUVIA_LIFETIMEBOUND) noexcept;
+template <typename packet_type>
+    requires detail::temporary_owning_contiguous_range<packet_type, std::byte>
+std::optional<quic_initial_packet_header> decode_quic_initial_packet(packet_type&&) = delete;
 
 // Writes a QUIC Version Negotiation packet (RFC 9000 §17.2.1). Returns the
 // number of bytes written, or 0 if `output` cannot hold the packet.

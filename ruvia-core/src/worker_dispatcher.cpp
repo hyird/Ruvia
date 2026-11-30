@@ -91,6 +91,64 @@ namespace {
 
 std::atomic<worker_id_type> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
+std::atomic<std::size_t> g_external_runner_count{0};
+
+std::mutex& external_runner_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<std::weak_ptr<worker_dispatcher>>& external_runners() noexcept {
+    static std::vector<std::weak_ptr<worker_dispatcher>> runners;
+    return runners;
+}
+
+void register_external_runner(const std::shared_ptr<worker_dispatcher>& dispatcher) {
+    const std::lock_guard lock(external_runner_mutex());
+    auto& runners = external_runners();
+    std::erase_if(runners, [&dispatcher](const std::weak_ptr<worker_dispatcher>& entry) noexcept {
+        const auto locked = entry.lock();
+        return !locked || locked.get() == dispatcher.get();
+    });
+    runners.push_back(dispatcher);
+    g_external_runner_count.store(runners.size(), std::memory_order_release);
+}
+
+void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
+    if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    const std::lock_guard lock(external_runner_mutex());
+    auto& runners = external_runners();
+    std::erase_if(runners, [dispatcher](const std::weak_ptr<worker_dispatcher>& entry) noexcept {
+        const auto locked = entry.lock();
+        return !locked || locked.get() == dispatcher;
+    });
+    g_external_runner_count.store(runners.size(), std::memory_order_release);
+}
+
+[[nodiscard]] std::shared_ptr<worker_dispatcher> find_external_current_worker() noexcept {
+    if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::vector<std::shared_ptr<worker_dispatcher>> candidates;
+    {
+        const std::lock_guard lock(external_runner_mutex());
+        const auto& runners = external_runners();
+        candidates.reserve(runners.size());
+        for (const auto& entry : runners) {
+            if (auto locked = entry.lock()) {
+                candidates.push_back(std::move(locked));
+            }
+        }
+    }
+    for (auto& candidate : candidates) {
+        if (candidate->is_current()) {
+            return std::move(candidate);
+        }
+    }
+    return nullptr;
+}
 
 class current_worker_guard final {
 public:
@@ -146,6 +204,9 @@ worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t c
 }
 
 worker_dispatcher::~worker_dispatcher() {
+    if (external_runner_.load(std::memory_order_acquire)) {
+        unregister_external_runner(this);
+    }
     notify_waiters(idle_waiters_.take_all(), false);
     notify_waiters(shutdown_notification_waiters_.take_all(), false);
 }
@@ -533,6 +594,9 @@ void worker_dispatcher::detach_context() noexcept {
         }
     }
     detached_timer.reset();
+    if (external_runner_.load(std::memory_order_acquire)) {
+        unregister_external_runner(this);
+    }
     abandon_queued();
 }
 
@@ -650,6 +714,12 @@ bool worker_dispatcher::is_current() const noexcept {
     }
     std::lock_guard lock(mutex_);
     return context_attached_ && io_context_.get_executor().running_in_this_thread();
+}
+
+void worker_dispatcher::enable_external_runner() {
+    if (!external_runner_.exchange(true, std::memory_order_acq_rel)) {
+        register_external_runner(shared_from_this());
+    }
 }
 
 bool worker_dispatcher::accepting() const noexcept {
@@ -795,11 +865,16 @@ asio::io_context::executor_type asio_executor(const worker_ref& worker_value) {
 }
 
 worker_ref worker_ref::current() noexcept {
-    const auto* dispatcher = detail::current_worker_dispatcher();
-    if (dispatcher == nullptr) {
-        return {};
+    if (const auto* dispatcher = detail::current_worker_dispatcher(); dispatcher != nullptr) {
+        if (!dispatcher->attached()) {
+            return {};
+        }
+        return detail::worker_dispatcher::make_ref(std::const_pointer_cast<detail::worker_dispatcher>(dispatcher->shared_from_this()));
     }
-    return detail::worker_dispatcher::make_ref(std::const_pointer_cast<detail::worker_dispatcher>(dispatcher->shared_from_this()));
+    if (auto external = detail::find_external_current_worker()) {
+        return detail::worker_dispatcher::make_ref(std::move(external));
+    }
+    return {};
 }
 
 post_status worker_ref::post_factory(move_only_function<move_only_function<void()>()> factory) const {

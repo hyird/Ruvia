@@ -672,6 +672,7 @@ public:
     // nullopt until the peer's SETTINGS frame arrived.
     [[nodiscard]] std::optional<http3_peer_settings> peer_settings() const noexcept;
     [[nodiscard]] bool header_block_in_progress() const noexcept;
+    [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
 
     // Server only: queues an RFC 9412 ORIGIN frame on the bound control stream.
     [[nodiscard]] http_submit_status submit_origin_advertisement(std::span<const std::string_view> origins);

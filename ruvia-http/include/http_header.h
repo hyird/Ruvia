@@ -1018,7 +1018,7 @@ public:
     // Current field lines. Any mutation below invalidates the view.
     [[nodiscard]] http_header_range_view headers() const noexcept;
     // Erases every line named `name` (case-insensitive); a name no field can
-    // carry erases nothing. `name` must not borrow this container.
+    // carry erases nothing. `name` may borrow from one of this container's own lines.
     void remove(std::string_view name) noexcept;
     // Erases every line whose name `matches`.
     void remove_if(bool (*matches)(std::string_view field_name) noexcept) noexcept;

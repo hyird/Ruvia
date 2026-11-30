@@ -376,10 +376,10 @@ public:
         try {
             co_await registry.connect();
             ::ruvia::operation_scope operation_scope;
-            auto handle = registry.get(operation_scope, nullptr);
-            co_await acquire_lock(handle, driver, lock_name, options.lock_timeout_);
+            auto executor = registry.get(operation_scope, nullptr);
+            co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
             try {
-                co_await apply_migrations(handle, driver, migrations, options, report);
+                co_await apply_migrations(executor, driver, migrations, options, report);
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -388,7 +388,7 @@ public:
             // failed statement left; closing it below releases the lock in
             // every case, since both lock flavours end with their session.
             if (failure == nullptr) {
-                co_await release_lock(handle, driver, lock_name);
+                co_await release_lock(executor, driver, lock_name);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -413,13 +413,13 @@ private:
     // Serializes concurrent deployers. Both locks are held by the session, so
     // losing the connection releases them -- including the migration's own
     // failure path, which closes it.
-    [[nodiscard]] static task<void> acquire_lock(db_executor& handle, db_driver driver, std::string_view lock_name, timeout_duration lock_timeout) {
+    [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view lock_name, timeout_duration lock_timeout) {
         if (driver == db_driver::mariadb) {
             // Milliseconds are already bounded by int64; rounding after
             // division by 1000 keeps the SQL integer safely in range.
             const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout.value()).count();
             std::array<db_value, 2> lock_params{db_value{lock_name}, db_value{lock_seconds}};
-            auto lock_result = co_await handle.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
+            auto lock_result = co_await executor.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
             // GET_LOCK answers 0 on timeout and NULL on error rather than
             // failing the statement, so the wait has to be read out of the row.
             if (lock_result.size() != 1 || lock_result[0].empty() || lock_result[0][0].as<bool>() != true) {
@@ -438,32 +438,32 @@ private:
             timeout_sql.append("SET lock_timeout TO '");
             detail::append_db_number(timeout_sql, detail::postgres_lock_timeout_milliseconds(lock_timeout));
             timeout_sql.append("ms'");
-            return handle.execute(timeout_sql);
+            return executor.execute(timeout_sql);
         }();
         (void)co_await std::move(set_timeout);
         std::array<db_value, 1> lock_params{db_value{lock_name}};
-        (void)co_await handle.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", std::span<const db_value>(lock_params));
-        (void)co_await handle.execute("RESET lock_timeout");
+        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", std::span<const db_value>(lock_params));
+        (void)co_await executor.execute("RESET lock_timeout");
     }
 
-    [[nodiscard]] static task<void> release_lock(db_executor& handle, db_driver driver, std::string_view lock_name) {
+    [[nodiscard]] static task<void> release_lock(db_executor& executor, db_driver driver, std::string_view lock_name) {
         std::array<db_value, 1> release_params{db_value{lock_name}};
         if (driver == db_driver::mariadb) {
-            (void)co_await handle.execute("DO RELEASE_LOCK(?)", std::span<const db_value>(release_params));
+            (void)co_await executor.execute("DO RELEASE_LOCK(?)", std::span<const db_value>(release_params));
         } else {
-            (void)co_await handle.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", std::span<const db_value>(release_params));
+            (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", std::span<const db_value>(release_params));
         }
     }
 
-    [[nodiscard]] static task<void> apply_migrations(db_executor& handle, db_driver driver, std::span<const db_migration> migrations, const db_migrator_options_storage& options, db_migration_report& report) {
+    [[nodiscard]] static task<void> apply_migrations(db_executor& executor, db_driver driver, std::span<const db_migration> migrations, const db_migrator_options_storage& options, db_migration_report& report) {
         auto create_table = [&] {
             const auto sql = build_create_migrations_table_sql(options.table_, driver);
-            return handle.execute(sql);
+            return executor.execute(sql);
         }();
         (void)co_await std::move(create_table);
 
         std::array<db_value, 1> table_params{db_value{std::string_view(options.table_)}};
-        if ((co_await handle.query(checksum_column_probe_sql(driver), std::span<const db_value>(table_params))).empty()) {
+        if ((co_await executor.query(checksum_column_probe_sql(driver), std::span<const db_value>(table_params))).empty()) {
             throw std::runtime_error("database migration history has no checksum column");
         }
         if (migrations.empty()) {
@@ -472,33 +472,58 @@ private:
 
         auto find_sql = build_find_migration_sql(options.table_, driver);
         auto insert_sql = build_insert_migration_sql(options.table_, driver);
+        std::vector<std::string> checksums;
+        std::vector<bool> already_applied;
+        checksums.reserve(migrations.size());
+        already_applied.reserve(migrations.size());
+        std::optional<std::string_view> first_pending_id;
         for (const auto& migration : migrations) {
-            const auto checksum = migration_checksum(migration.sql());
+            auto checksum = migration_checksum(migration.sql());
             std::array<db_value, 1> find_params{db_value{migration.id()}};
-            auto existing = co_await handle.query(find_sql, std::span<const db_value>(find_params));
+            auto existing = co_await executor.query(find_sql, std::span<const db_value>(find_params));
             if (!existing.empty()) {
                 const auto value = existing[0][0].value();
                 if (!value || *value != std::string_view(checksum)) {
                     throw migration_drift(migration.id());
                 }
+                if (first_pending_id.has_value()) {
+                    std::string message("database migration '");
+                    message.append(*first_pending_id);
+                    message.append("' precedes already-applied migration '");
+                    message.append(migration.id());
+                    message.append("'; migrations are append-only");
+                    throw std::runtime_error(message.c_str());
+                }
+                already_applied.push_back(true);
                 append_migration_id(report.skipped_, migration.id());
+            } else {
+                if (!first_pending_id.has_value()) {
+                    first_pending_id = migration.id();
+                }
+                already_applied.push_back(false);
+            }
+            checksums.push_back(std::move(checksum));
+        }
+
+        for (std::size_t index = 0; index < migrations.size(); ++index) {
+            if (already_applied[index]) {
                 continue;
             }
-
-            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{std::string_view(checksum)}};
+            const auto& migration = migrations[index];
+            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{std::string_view(checksums[index])}};
             // On PostgreSQL the statement and the row recording it commit
             // together, so an interruption between them cannot leave the schema
             // changed and unrecorded. MariaDB commits DDL implicitly, so there
             // is no transaction to put them in and the two-statement window
             // stands.
             if (driver == db_driver::postgresql && migration.atomicity() == db_migration_atomicity::transactional) {
-                auto transaction = co_await handle.begin_transaction();
+                auto transaction = co_await executor.begin_transaction();
                 (void)co_await transaction.execute(migration.sql());
                 (void)co_await transaction.execute(insert_sql, std::span<const db_value>(insert_params));
                 co_await transaction.commit();
             } else {
-                (void)co_await handle.execute(migration.sql());
-                (void)co_await handle.execute(insert_sql, std::span<const db_value>(insert_params));
+                (void)co_await executor.execute(migration.sql());
+                (void)co_await executor.execute(insert_sql, std::span<const db_value>(insert_params));
             }
             append_migration_id(report.applied_, migration.id());
         }
@@ -507,7 +532,7 @@ private:
 
 db_migration_report::db_migration_report() noexcept = default;
 
-db_migration_report& db_migration_report::operator=(db_migration_report&& other) = default;
+db_migration_report& db_migration_report::operator=(db_migration_report&& other) noexcept = default;
 std::span<const std::string> db_migration_report::applied() const& noexcept {
     return applied_;
 }

@@ -237,6 +237,10 @@ pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_op
 }
 
 pool_lease_acquire_operation::~pool_lease_acquire_operation() {
+    stop_registration_.reset();
+    if (completion_.unconsumed_after_suspend()) {
+        std::terminate();
+    }
     if (owner_ != nullptr) {
         if (queued_) {
             cancel_registrations();

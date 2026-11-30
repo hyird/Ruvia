@@ -20,10 +20,8 @@ namespace ruvia {
 http_conditional_headers get_http_conditional_headers(const http_header_range_view& headers) noexcept {
     http_unique_field_lookup if_unmodified_since;
     http_unique_field_lookup if_modified_since;
-    std::string_view range;
-    bool has_range = false;
-    std::string_view if_range;
-    bool has_if_range = false;
+    http_unique_field_lookup range;
+    http_unique_field_lookup if_range;
     for (const auto field : headers) {
         switch (detail::classify_http_field(field.name())) {
             case detail::http_field_kind::if_unmodified_since:
@@ -33,16 +31,10 @@ http_conditional_headers get_http_conditional_headers(const http_header_range_vi
                 if_modified_since.add_occurrence(field.value());
                 break;
             case detail::http_field_kind::range:
-                if (!has_range) {
-                    range = field.value();
-                    has_range = true;
-                }
+                range.add_occurrence(field.value());
                 break;
             case detail::http_field_kind::if_range:
-                if (!has_if_range) {
-                    if_range = field.value();
-                    has_if_range = true;
-                }
+                if_range.add_occurrence(field.value());
                 break;
             default:
                 break;
@@ -51,9 +43,9 @@ http_conditional_headers get_http_conditional_headers(const http_header_range_vi
     return http_conditional_headers{
         if_unmodified_since.status_ == unique_lookup_status::found ? if_unmodified_since.value_ : std::string_view{},
         if_modified_since.status_ == unique_lookup_status::found ? if_modified_since.value_ : std::string_view{},
-        range,
-        if_range,
-        has_if_range,
+        range.status_ == unique_lookup_status::found ? range.value_ : std::string_view{},
+        if_range.status_ == unique_lookup_status::found ? if_range.value_ : std::string_view{},
+        if_range.status_ != unique_lookup_status::absent,
     };
 }
 
@@ -225,8 +217,28 @@ http_representation_response_plan plan_http_representation_response(const http_r
         return make_full();
     }
 
-    const auto headers = get_http_conditional_headers(request);
-    const auto etags = get_http_etag_preconditions(request, representation.etag_);
+    using detail::http_field_kind;
+    using detail::http_request_access;
+    const auto unique_known_header = [&](http_field_kind kind) noexcept -> std::string_view {
+        return http_request_access::has_repeated_known_header(request, kind) ? std::string_view{} : http_request_access::known_header(request, kind);
+    };
+    const bool has_if_range = http_request_access::has_known_header(request, http_field_kind::if_range);
+    const http_conditional_headers headers{
+        unique_known_header(http_field_kind::if_unmodified_since),
+        unique_known_header(http_field_kind::if_modified_since),
+        unique_known_header(http_field_kind::range),
+        unique_known_header(http_field_kind::if_range),
+        has_if_range,
+    };
+    http_etag_preconditions etags;
+    (void)http_request_access::visit_known_headers(request, http_field_kind::if_match, [&](std::string_view value) noexcept {
+        etags.if_match_.update(value, representation.etag_, true);
+        return true;
+    });
+    (void)http_request_access::visit_known_headers(request, http_field_kind::if_none_match, [&](std::string_view value) noexcept {
+        etags.if_none_match_.update(value, representation.etag_, false);
+        return true;
+    });
     if (etags.if_match_.present_) {
         if (!etags.if_match_.matches()) {
             return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});

@@ -56,6 +56,7 @@ struct worker_capability_options final {
     route_rate_limit_presence route_rate_limits_{route_rate_limit_presence::absent};
     std::size_t rate_limit_capacity_{default_rate_limit_capacity_per_worker};
     std::size_t max_decoded_body_bytes_{default_max_buffered_body_bytes};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     http_client_worker_config http_client_worker_{};
     const env* env_{nullptr};
     const http_client_ip_extractor* trusted_proxies_{nullptr};

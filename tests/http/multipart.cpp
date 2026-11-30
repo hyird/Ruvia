@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,6 +17,11 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
+#include "http1_client_request.h"
+#include "http1_server_response.h"
+#include "http_capsule.h"
+#include "http_connect_udp.h"
+#include "http_header.h"
 #include "http_multipart.h"
 #include "http_server_sent_events.h"
 
@@ -796,19 +804,6 @@ TEST(Ruvia, multipart_unfolding_preserves_wire_limits_and_field_validation) {
     }
 }
 
-#include <algorithm>
-#include <chrono>
-#include <initializer_list>
-#include <limits>
-#include <span>
-#include <variant>
-#include <vector>
-
-#include "http1_client_request.h"
-#include "http1_server_response.h"
-#include "http_capsule.h"
-#include "http_connect_udp.h"
-#include "http_header.h"
 namespace {
 
 using ruvia::http_parse_error;

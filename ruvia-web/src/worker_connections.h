@@ -234,6 +234,8 @@ private:
         // Notified once removal or the worker's stop ended admission.
         worker_signal retired_;
         worker_signal activated_;
+        // Stops un-admitted PROXY-protocol preface reads on listener removal.
+        stop_source admission_stop_;
         // 取消准备持有至该监听的全部任务已 join；强制移除不等待调用它的会话自身。
         std::shared_ptr<void> retirement_receipt_;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -274,8 +276,31 @@ private:
 #endif
     void report_accept_failure(std::exception_ptr failure, bool fatal) noexcept;
     task<void> rotate_tls_ticket_keys();
+    class pending_preparation_lease final {
+    public:
+        explicit pending_preparation_lease(std::size_t& count) noexcept :
+            count_(&count) {
+            ++*count_;
+        }
+        pending_preparation_lease(pending_preparation_lease&& other) noexcept :
+            count_(std::exchange(other.count_, nullptr)) {}
+        pending_preparation_lease(const pending_preparation_lease&) = delete;
+        pending_preparation_lease& operator=(const pending_preparation_lease&) = delete;
+        pending_preparation_lease& operator=(pending_preparation_lease&&) = delete;
+        ~pending_preparation_lease() {
+            release();
+        }
+        void release() noexcept {
+            if (auto* target = std::exchange(count_, nullptr)) {
+                --*target;
+            }
+        }
+
+    private:
+        std::size_t* count_{nullptr};
+    };
     void accept_socket(std::size_t index, tcp_socket_type socket, adopt_options options = {});
-    task<void> prepare_connection(std::size_t index, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote);
+    task<void> prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote);
     void admit_socket(std::size_t index, tcp_socket_type socket, std::optional<ip_endpoint> remote, std::vector<std::byte> prefix, std::size_t bytes_read = 0);
     // `remote` is the peer accept_socket() read before the socket moved into
     // the lease; absent when the socket no longer knew its peer.
@@ -330,6 +355,7 @@ private:
     std::atomic<std::size_t> refused_{};
     std::atomic<std::size_t> failures_{};
     std::atomic<std::size_t> accept_failures_{};
+    std::size_t pending_preparations_{0};
     bool rotating_ticket_keys_{false};
 #if defined(RUVIA_ENABLE_HTTP3)
     http3_worker_placement http3_placement_;

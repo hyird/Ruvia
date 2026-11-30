@@ -290,7 +290,7 @@ public:
     argument_list(const argument_list&) = delete;
     argument_list& operator=(const argument_list&) = delete;
 
-    [[nodiscard]] constexpr std::span<const element_type> span() const noexcept {
+    [[nodiscard]] constexpr std::span<const element_type> span() const noexcept RUVIA_LIFETIMEBOUND {
         return values_;
     }
 

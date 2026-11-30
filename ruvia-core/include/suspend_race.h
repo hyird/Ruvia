@@ -2,6 +2,7 @@
 
 #include <coroutine>
 #include <exception>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -92,6 +93,25 @@ public:
         std::terminate();
     }
     t_type take_value() && = delete;
+
+    // True once suspend() published a continuation that await_resume() has not
+    // yet consumed; destroying the awaiter in this window is a lifecycle
+    // contract violation because a completion may already have queued resume().
+    [[nodiscard]] bool unconsumed_after_suspend() const noexcept {
+        return std::holds_alternative<suspended_type>(state_) || std::holds_alternative<ready_after_suspend_type>(state_);
+    }
+
+    // Extracts a result completed before suspend() when an awaiter unwinds
+    // without entering await_suspend().
+    [[nodiscard]] std::optional<t_type> take_ready_before_suspend() & noexcept(std::is_nothrow_move_constructible_v<t_type>) {
+        if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
+            std::optional<t_type> extracted(std::move(*ready).take_value());
+            state_.template emplace<consumed_type>();
+            return extracted;
+        }
+        return std::nullopt;
+    }
+    std::optional<t_type> take_ready_before_suspend() && = delete;
 
 private:
     struct pending_type final {};

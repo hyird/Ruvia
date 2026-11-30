@@ -373,6 +373,7 @@ struct context_worker_services final {
     rate_limiter* rate_limiter_{};
     const ruvia::env* env_{};
     std::size_t max_decoded_body_bytes_{default_max_buffered_body_bytes};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     const worker_state_registry* states_{};
     bool precompressed_static_files_{};
     // Bounds each blocking-pool wait of a file response's open, as the body
@@ -492,6 +493,10 @@ public:
     context_services with_inbound_buffers(inbound_buffer_account&&) const = delete;
     [[nodiscard]] constexpr std::size_t max_decoded_body_bytes() const noexcept {
         return worker_services_->max_decoded_body_bytes_;
+    }
+
+    [[nodiscard]] constexpr http_request_target_policy request_target_policy() const noexcept {
+        return worker_services_->request_target_policy_;
     }
 
     // Ceiling for this request's decoded Content-Encoding representation. A

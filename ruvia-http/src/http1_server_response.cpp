@@ -211,7 +211,11 @@ void append_http1_response_trailers(std::string& output, const http_response_tra
         detail::append_response_trailer_snapshot(output, fields, bytes);
         return;
     }
-    output.reserve(output.size() + bytes);
+    if (output.empty()) {
+        output.reserve(bytes);
+    } else {
+        detail::reserve_geometric(output, output.size() + bytes);
+    }
     detail::http_string_wire_sink sink(output);
     detail::emit_response_trailer_fields(sink, fields);
 }
@@ -588,7 +592,7 @@ void http_response_head_buffer::reserve_additional(std::size_t size) {
         if (size > heap_.max_size() - heap_.size()) {
             throw std::length_error("HTTP response head is too large");
         }
-        heap_.reserve(heap_.size() + size);
+        detail::reserve_geometric(heap_, heap_.size() + size);
         return;
     }
     const auto used = std::get<stack_state_type>(state_).used_;

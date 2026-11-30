@@ -89,6 +89,9 @@ void* http_c_library_memory::allocate(std::size_t size, void* context) noexcept 
         return nullptr;
     }
     if (size > (std::numeric_limits<std::size_t>::max)() - allocation_prefix_bytes) {
+        if (self.throw_on_budget_exceeded_ && !self.failure_) {
+            self.failure_ = std::make_exception_ptr(std::bad_alloc{});
+        }
         return nullptr;
     }
     const auto total = size + allocation_prefix_bytes;

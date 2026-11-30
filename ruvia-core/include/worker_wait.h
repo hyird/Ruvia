@@ -161,6 +161,17 @@ public:
         bounds_(std::move(other.bounds_)) {}
     worker_single_wait_awaiter& operator=(worker_single_wait_awaiter&&) = delete;
 
+    ~worker_single_wait_awaiter() {
+        stop_registration_.reset();
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+        if (state_) {
+            auto lock = state_->lock_state();
+            (void)state_->wait_slot().detach(this);
+        }
+    }
+
     // The first step of every domain await_ready: a wait starts once, on the
     // worker its state is bound to. A moved-from awaiter has no state.
     void start(const char* affinity_message) & {

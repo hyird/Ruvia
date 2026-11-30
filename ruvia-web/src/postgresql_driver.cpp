@@ -125,8 +125,13 @@ private:
 };
 
 void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
-    const auto row_count = static_cast<std::size_t>(PQntuples(&result_value));
-    const auto field_count = static_cast<std::size_t>(PQnfields(&result_value));
+    const int raw_rows = PQntuples(&result_value);
+    const int raw_fields = PQnfields(&result_value);
+    if (raw_rows < 0 || raw_fields < 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative dimensions");
+    }
+    const auto row_count = static_cast<std::size_t>(raw_rows);
+    const auto field_count = static_cast<std::size_t>(raw_fields);
     auto& fields_value = db_result_access::fields(output);
     auto& column_names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
@@ -141,7 +146,11 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
                 continue;
             }
             const auto* raw_ptr = PQgetvalue(&result_value, row_index, field_index);
-            const auto raw_len = static_cast<std::size_t>(PQgetlength(&result_value, row_index, field_index));
+            const int raw_length = PQgetlength(&result_value, row_index, field_index);
+            if (raw_length < 0) {
+                throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative field length");
+            }
+            const auto raw_len = static_cast<std::size_t>(raw_length);
             if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
                 fields_value.push_back(db_result_access::owned_field(decode_postgresql_bytea_field(raw_ptr, raw_len)));
             } else {
@@ -153,7 +162,11 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
 }
 
 [[nodiscard]] db_row materialize_stream_single_row(PGresult& result_value, std::vector<db_field>& fields_value, std::vector<std::string>& column_names) {
-    const auto field_count = static_cast<std::size_t>(PQnfields(&result_value));
+    const int raw_fields = PQnfields(&result_value);
+    if (raw_fields < 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row reported negative field count");
+    }
+    const auto field_count = static_cast<std::size_t>(raw_fields);
     if (column_names.empty()) {
         column_names.reserve(field_count);
         populate_postgresql_column_names(column_names, result_value, field_count);
@@ -165,7 +178,11 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
             return std::nullopt;
         }
         const auto* raw_ptr = PQgetvalue(&result_value, 0, field_index);
-        const auto raw_len = static_cast<std::size_t>(PQgetlength(&result_value, 0, field_index));
+        const int raw_length = PQgetlength(&result_value, 0, field_index);
+        if (raw_length < 0) {
+            throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row reported negative field length");
+        }
+        const auto raw_len = static_cast<std::size_t>(raw_length);
         if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
             decoded_bytea = decode_postgresql_bytea_field(raw_ptr, raw_len);
             return std::string_view(decoded_bytea);

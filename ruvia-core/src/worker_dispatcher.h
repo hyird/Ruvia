@@ -154,9 +154,7 @@ public:
         return timers_stopping_.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool is_current() const noexcept;
-    void enable_external_runner() noexcept {
-        external_runner_.store(true, std::memory_order_release);
-    }
+    void enable_external_runner();
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] worker_id_type id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept {
@@ -276,7 +274,8 @@ private:
     std::mutex hooks_mutex_;
     worker_shutdown_registration* hooks_head_{nullptr};
     worker_shutdown_registration* hooks_tail_{nullptr};
-    std::vector<timer_entry> timers_;
+    // Worker-affine timer heap state isolated from cross-thread admission fields.
+    alignas(64) std::vector<timer_entry> timers_;
     std::deque<timer_slot> timer_slots_;
     std::size_t free_timer_slot_{no_timer_slot};
     std::uint64_t next_timer_sequence_{0};
