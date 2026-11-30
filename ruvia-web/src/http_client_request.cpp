@@ -409,7 +409,8 @@ http_client_request::http_client_request(const http_client_ref& client, std::str
     headers_(),
     body_() {
     client_.registration_.require_active();
-    if (!is_valid_http_method_token(method) || (!is_valid_http_origin_form_target(path) && !(method == "OPTIONS" && path == "*"))) {
+    const auto target_policy = client_.pool_->config().request_target_policy_;
+    if (!is_valid_http_method_token(method) || (!is_valid_http_origin_form_target(path, target_policy) && !(method == "OPTIONS" && path == "*"))) {
         throw std::invalid_argument("HTTP request requires a valid method and relative origin-form target");
     }
 }
@@ -602,7 +603,7 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
         }
         const std::string_view location = location_lookup.value_;
         const auto current_origin = request_origin(request.client_, request.request_options_);
-        auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = request.target_, .location_ = location});
+        auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = request.target_, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
         auto* next = std::get_if<http_client_resolved_redirect>(&resolved);
         if (next == nullptr) {
             co_return response;
@@ -788,8 +789,9 @@ task<http_client_tunnel_result> http_client_connect_request::open(http_client_tu
         }
         const std::string_view protocol = udp_ ? std::string_view("connect-udp") : std::string_view(protocol_);
         const std::string_view authority = udp_ && request_options_.authority_ ? std::string_view(*request_options_.authority_) : std::string_view(authority_);
+        const auto target_policy = client_.pool_->config().request_target_policy_;
         const http_request_head_view head{.method_ = "CONNECT", .protocol_ = protocol.empty() ? std::optional<borrowed_text>() : std::optional<borrowed_text>(protocol), .authority_ = authority, .target_ = target_, .headers_ = fields.view()};
-        if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_) || !parse_http_authority(authority)))) {
+        if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_, target_policy) || !parse_http_authority(authority)))) {
             throw std::invalid_argument("invalid CONNECT request or tunnel policy");
         }
         if (protocol == "connect-udp" && validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}).has_value()) {

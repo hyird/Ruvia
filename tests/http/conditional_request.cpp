@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <ctime>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "http_header.h"
 #include "http_representation.h"
@@ -116,5 +119,47 @@ concept conditional_headers_accepts_request = requires(request_type&& request) {
 
 static_assert(conditional_headers_accepts_request<const ruvia::http_request&>);
 static_assert(!conditional_headers_accepts_request<ruvia::http_request>);
+static_assert(conditional_headers_accepts_request<std::span<const ruvia::http_header_view>>);
+static_assert(conditional_headers_accepts_request<const std::vector<ruvia::http_header>&>);
+static_assert(!conditional_headers_accepts_request<std::vector<ruvia::http_header>>);
 
 }  // namespace
+
+TEST(Ruvia, conditional_headers_and_etag_preconditions_accept_header_range_views) {
+    using ruvia::http_header_view;
+
+    const std::array fields{
+        http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        http_header_view{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        http_header_view{"Range", "bytes=0-9"},
+        http_header_view{"If-Range", ""},
+        http_header_view{"If-Match", R"("a", "b")"},
+        http_header_view{"If-None-Match", R"(W/"x")"},
+        http_header_view{"if-none-match", R"("b")"},
+    };
+    const auto span = std::span<const http_header_view>(fields);
+    const auto headers = ruvia::get_http_conditional_headers(span);
+    EXPECT_EQ(headers.if_unmodified_since_, "Sun, 06 Nov 1994 08:49:37 GMT");
+    EXPECT_EQ(headers.if_modified_since_, "Sun, 06 Nov 1994 08:49:37 GMT");
+    EXPECT_EQ(headers.range_, "bytes=0-9");
+    EXPECT_TRUE(headers.has_if_range_);
+    EXPECT_TRUE(headers.if_range_.empty());
+
+    const auto etags = ruvia::get_http_etag_preconditions(span, R"("b")");
+    EXPECT_TRUE(etags.if_match_.present_);
+    EXPECT_TRUE(etags.if_match_.matches());
+    EXPECT_TRUE(etags.if_none_match_.present_);
+    EXPECT_TRUE(etags.if_none_match_.matches());
+
+    // Repeated date preconditions collapse to empty views per RFC 9110 §13.1.3-13.1.4.
+    const std::array repeated{
+        http_header_view{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        http_header_view{"If-Modified-Since", "Mon, 07 Nov 1994 08:49:37 GMT"},
+        http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        http_header_view{"If-Unmodified-Since", "Mon, 07 Nov 1994 08:49:37 GMT"},
+    };
+    const auto collapsed = ruvia::get_http_conditional_headers(std::span<const http_header_view>(repeated));
+    EXPECT_TRUE(collapsed.if_modified_since_.empty());
+    EXPECT_TRUE(collapsed.if_unmodified_since_.empty());
+    EXPECT_FALSE(collapsed.has_if_range_);
+}

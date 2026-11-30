@@ -509,7 +509,7 @@ task<bool> http_client_connection::ensure_connected(const operation_deadline& op
         attempt.committed_ = true;
         co_return false;
     }
-    const auto started = co_await http2_.start({.enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_}, timeout);
+    const auto started = co_await http2_.start({.enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_, .request_target_policy_ = config.request_target_policy_}, timeout);
     switch (started.status_) {
         case http2_client_session_start_status::started:
             http2_session_requests_ = 0;

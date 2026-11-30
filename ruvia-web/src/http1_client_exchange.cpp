@@ -89,10 +89,11 @@ template <typename prepare_type>
         const http_origin_options options{.host_ = authority->host(), .port_ = authority->port()};
         origin = http_origin_view(pool.config().scheme_, options);
     }
+    const auto target_policy = pool.config().request_target_policy_;
     // One preparation entry; the head's method and protocol select the kind.
     const auto prepare = [&](std::span<char> buffer) {
         if (const auto* websocket = request.websocket()) {
-            return prepare_http1_websocket_client_request(origin, source.target_.view(), websocket->key_, websocket->negotiation_, headers, buffer, request.options_.field_source_);
+            return prepare_http1_websocket_client_request(origin, source.target_.view(), websocket->key_, websocket->negotiation_, headers, buffer, request.options_.field_source_, target_policy);
         }
         if (connect_udp) {
             return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = source.target_, .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer);
@@ -100,7 +101,7 @@ template <typename prepare_type>
         if (request.is_tunnel() && !request.is_upgrade()) {
             return prepare_http1_client_request(origin, {.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer);
         }
-        return prepare_http1_client_request(origin, {.method_ = source.method_, .target_ = source.target_, .headers_ = headers, .content_ = source.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_}, buffer);
+        return prepare_http1_client_request(origin, {.method_ = source.method_, .target_ = source.target_, .headers_ = headers, .content_ = source.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_}, buffer, {.request_target_policy_ = target_policy});
     };
     return prepare_http1_request_head(write_buffer, max_client_request_head_bytes, prepare);
 }

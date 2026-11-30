@@ -1,7 +1,10 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -14,6 +17,17 @@
 #include "worker_ref.h"
 
 namespace ruvia {
+
+// Which host cancellation signal a blocking-pool task inherits in addition to
+// any caller-supplied options.stop_token_.
+enum class blocking_cancellation : std::uint8_t {
+    // Inherits the host's stop_token() (worker shutdown plus single-request
+    // disconnect or subrequest cancellation).
+    inherit,
+    // Inherits only worker shutdown cancellation, ignoring single-request
+    // disconnect or subrequest cancellation (for example, shared cache refresh).
+    worker_only,
+};
 
 class context;
 class env;
@@ -213,12 +227,22 @@ public:
 
     template <blocking_callable callable_type>
     [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type callable, operation_options options = {}) const {
-        return dispatch_blocking(std::move(callable), std::move(options), false);
+        return dispatch_blocking(std::move(callable), blocking_cancellation::inherit, std::move(options), false);
+    }
+
+    template <blocking_callable callable_type>
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type callable, blocking_cancellation cancellation, operation_options options = {}) const {
+        return dispatch_blocking(std::move(callable), cancellation, std::move(options), false);
     }
 
     template <blocking_callable callable_type>
     [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type callable, operation_options options = {}) const {
-        return dispatch_blocking(std::move(callable), std::move(options), true);
+        return dispatch_blocking(std::move(callable), blocking_cancellation::inherit, std::move(options), true);
+    }
+
+    template <blocking_callable callable_type>
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type callable, blocking_cancellation cancellation, operation_options options = {}) const {
+        return dispatch_blocking(std::move(callable), cancellation, std::move(options), true);
     }
 
     [[nodiscard]] const ruvia::env& env() const noexcept;
@@ -239,9 +263,10 @@ private:
     friend class ::ruvia::web_worker_context;
 
     // `io_metrics` is the request's counter block, null for a posted job.
-    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token, const detail::worker_state_registry* worker_states, detail::worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
+    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, detail::worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
         worker_(&worker),
         stop_token_(&stop_token),
+        worker_stop_token_(&worker_stop_token),
         worker_states_(worker_states),
         clients_(clients),
         operation_scope_(&operation_scope),
@@ -249,14 +274,25 @@ private:
         env_(env) {}
 
     template <blocking_callable callable_type>
-    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> dispatch_blocking(callable_type callable, operation_options options, bool join_started) const {
-        if (!options.stop_token_.stoppable()) {
-            options.stop_token_ = *stop_token_;
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> dispatch_blocking(callable_type callable, blocking_cancellation cancellation, operation_options options, bool join_started) const {
+        const ::ruvia::stop_token* base_token = nullptr;
+        switch (cancellation) {
+            case blocking_cancellation::inherit:
+                base_token = stop_token_;
+                break;
+            case blocking_cancellation::worker_only:
+                base_token = worker_stop_token_;
+                break;
+            default:
+                throw std::invalid_argument("invalid blocking cancellation policy");
         }
-        if (!stop_token_->stoppable() || options.stop_token_ == *stop_token_) {
+        if (!options.stop_token_.stoppable()) {
+            options.stop_token_ = *base_token;
+        }
+        if (!base_token->stoppable() || options.stop_token_ == *base_token) {
             return join_started ? ruvia::run_blocking_joined(*worker_, std::move(callable), std::move(options)) : ruvia::run_blocking(*worker_, std::move(callable), std::move(options));
         }
-        return run_blocking_combined(*worker_, *stop_token_, std::move(callable), std::move(options), join_started);
+        return run_blocking_combined(*worker_, *base_token, std::move(callable), std::move(options), join_started);
     }
 
     template <blocking_callable callable_type>
@@ -269,6 +305,7 @@ private:
 
     const worker_ref* worker_;
     const ::ruvia::stop_token* stop_token_;
+    const ::ruvia::stop_token* worker_stop_token_;
     const detail::worker_state_registry* worker_states_;
     detail::worker_client_registry_view clients_;
     ::ruvia::operation_scope* operation_scope_;
@@ -315,6 +352,15 @@ public:
     template <blocking_callable callable_type>
     task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type, operation_options = {}) const&& = delete;
 
+    // Selects whether this task inherits the host's request cancellation or only
+    // worker shutdown cancellation (combined with any explicit options.stop_token_).
+    template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type callable, cancellation_type cancellation, operation_options options = {}) const& {
+        return services().run_blocking(std::move(callable), cancellation, std::move(options));
+    }
+    template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
+    task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type, cancellation_type, operation_options = {}) const&& = delete;
+
     // Cancels or times out only before a pool thread starts `callable`; once
     // execution has started, waits for `callable` to finish unless this worker
     // itself stops.
@@ -324,6 +370,13 @@ public:
     }
     template <blocking_callable callable_type>
     task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type, operation_options = {}) const&& = delete;
+
+    template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type callable, cancellation_type cancellation, operation_options options = {}) const& {
+        return services().run_blocking_joined(std::move(callable), cancellation, std::move(options));
+    }
+    template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
+    task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type, cancellation_type, operation_options = {}) const&& = delete;
 
     // The application's env; an empty one when the host has none.
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND {

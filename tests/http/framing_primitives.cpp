@@ -24,6 +24,7 @@
 #include "http_structured_field.h"
 #include "outbound_bytes.h"
 #include "quic_varint.h"
+#include "utf8.h"
 #include "websocket_frame.h"
 #include "websocket_handshake.h"
 
@@ -350,3 +351,31 @@ TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_helpers) {
     EXPECT_TRUE(std::ranges::equal(ruvia::byte_view(sr_buf).subspan(sr_len - token.size(), token.size()), token));
 }
 #endif
+
+TEST(RuviaHttpPrimitives, scan_utf8_sequence_accepts_ascii_and_classifies_multibyte_sequences) {
+    constexpr auto ascii_a = ruvia::scan_utf8_sequence("abc", 0);
+    static_assert(ascii_a.length_ == 1U && ascii_a.well_formed_);
+    constexpr auto utf8_zh = ruvia::scan_utf8_sequence("\xE4\xB8\xAD", 0);
+    static_assert(utf8_zh.length_ == 3U && utf8_zh.well_formed_);
+    constexpr auto bad_lead = ruvia::scan_utf8_sequence("\x80", 0);
+    static_assert(bad_lead.length_ == 1U && !bad_lead.well_formed_);
+
+    for (unsigned code = 0; code < 0x80U; ++code) {
+        const char ch = static_cast<char>(code);
+        const auto seq = ruvia::scan_utf8_sequence(std::string_view(&ch, 1), 0);
+        EXPECT_EQ(seq.length_, std::size_t{1});
+        EXPECT_TRUE(seq.well_formed_);
+    }
+    EXPECT_TRUE(ruvia::scan_utf8_sequence("\xC3\xA9", 0).well_formed_);
+    EXPECT_EQ(ruvia::scan_utf8_sequence("\xC3\xA9", 0).length_, std::size_t{2});
+    EXPECT_TRUE(ruvia::scan_utf8_sequence("\xF0\x9F\x98\x80", 0).well_formed_);
+    EXPECT_EQ(ruvia::scan_utf8_sequence("\xF0\x9F\x98\x80", 0).length_, std::size_t{4});
+    // Truncated 3-byte sequence yields maximal subpart length 2 and well_formed_ == false.
+    const auto truncated = ruvia::scan_utf8_sequence("\xE2\x82", 0);
+    EXPECT_EQ(truncated.length_, std::size_t{2});
+    EXPECT_FALSE(truncated.well_formed_);
+    // UTF-16 surrogate ED A0 80 is rejected with subpart length 1.
+    const auto surrogate = ruvia::scan_utf8_sequence("\xED\xA0\x80", 0);
+    EXPECT_EQ(surrogate.length_, std::size_t{1});
+    EXPECT_FALSE(surrogate.well_formed_);
+}

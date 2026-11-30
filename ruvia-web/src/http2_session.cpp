@@ -995,7 +995,7 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor
                                                  } : nullptr, .header_observer_ = session_.options().http2_headers_ ? +[](void* target, const http2_header_metadata& metadata) noexcept {
                                                      auto& self = *static_cast<http2_sans_io_session_engine*>(target);
                                                      self.session_.options().http2_headers_(server_observation_access::http2_headers(self.base_services_.get_connection_info().connection_id(), metadata));
-                                                 } : nullptr, .observer_context_ = this})),
+                                                 } : nullptr, .observer_context_ = this, .request_target_policy_ = session_.options().server_.request_target_policy_})),
     write_signal_(session_.services().worker()),
     output_budget_(session_.services().worker()),
     handler_finished_(session_.services().worker()),

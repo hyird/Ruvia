@@ -1710,3 +1710,44 @@ TEST(Ruvia, http_ip_literal_validation_preserves_compression_and_tail_bounds) {
     EXPECT_TRUE(ruvia::is_valid_http_ipv4_literal("0.0.0.0"));
     EXPECT_TRUE(ruvia::is_valid_http_ipv4_literal("255.255.255.255"));
 }
+
+TEST(Ruvia, http1_request_parser_honors_proxy_preserve_utf8_target_policy) {
+    constexpr std::string_view utf8_target = "/\xE6\x96\x87\xE6\xA1\xA3/[v1]?k=\xE5\x80\xBC|2";
+    EXPECT_FALSE(ruvia::is_valid_http_origin_form_target(utf8_target));
+    EXPECT_TRUE(ruvia::is_valid_http_origin_form_target(utf8_target, ruvia::http_request_target_policy::proxy_preserve_utf8));
+    EXPECT_FALSE(ruvia::parse_http_request_target(http_known_method::get, utf8_target).has_value());
+    const auto parsed_target = ruvia::parse_http_request_target(http_known_method::get, utf8_target, ruvia::http_request_target_policy::proxy_preserve_utf8);
+    ASSERT_TRUE(parsed_target.has_value());
+    EXPECT_EQ(parsed_target->path_, "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
+    EXPECT_EQ(parsed_target->query_, "k=\xE5\x80\xBC|2");
+
+    const std::string origin_wire = std::string("GET ") + std::string(utf8_target) + " HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    const std::string absolute_wire = std::string("GET https://example.test") + std::string(utf8_target) + " HTTP/1.1\r\nHost: example.test\r\n\r\n";
+
+    http1_server_request_parser strict_parser;
+    EXPECT_TRUE(is_failure(strict_parser.parse(origin_wire), http_parse_error::invalid_request_target));
+
+    EXPECT_THROW((void)http1_server_request_parser({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
+
+    http1_server_request_parser proxy_parser({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    ASSERT_TRUE(proxy_parser.parse(origin_wire).holds<ruvia::decode_complete>());
+    EXPECT_EQ(proxy_parser.request().path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
+    EXPECT_EQ(proxy_parser.request().query_string(), "k=\xE5\x80\xBC|2");
+
+    // reset() preserves the configured target policy across keep-alive requests.
+    proxy_parser.reset();
+    ASSERT_TRUE(proxy_parser.parse(absolute_wire).holds<ruvia::decode_complete>());
+    EXPECT_EQ(proxy_parser.request().target_form(), http_request_target_form::absolute);
+    EXPECT_EQ(proxy_parser.request().path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
+    EXPECT_EQ(proxy_parser.request().query_string(), "k=\xE5\x80\xBC|2");
+
+    for (const std::string_view bad_target : {"/a\\b", "/a#frag", "/%ZZ", "/%00", "/\x80", "/\xE2\x82"}) {
+        proxy_parser.reset();
+        const std::string wire = std::string("GET ") + std::string(bad_target) + " HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        EXPECT_TRUE(is_failure(proxy_parser.parse(wire), http_parse_error::invalid_request_target)) << bad_target;
+    }
+
+    const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    EXPECT_EQ(built.path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
+    EXPECT_EQ(built.query_string(), "k=\xE5\x80\xBC|2");
+}

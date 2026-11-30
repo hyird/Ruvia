@@ -484,6 +484,7 @@ struct http3_connection_options final {
     http3_frame_observer_type frame_observer_{nullptr};
     http3_field_observer_type field_observer_{nullptr};
     void* observer_context_{nullptr};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 // HTTP/3 stream codec. QUIC owns stream identifiers, retransmission, flow

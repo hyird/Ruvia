@@ -300,4 +300,152 @@ std::optional<std::time_t> parse_http_date(std::string_view value) noexcept {
     return parse_asctime_date(value);
 }
 
+namespace {
+
+[[nodiscard]] constexpr bool parse_rfc3339_digits(std::string_view text, std::size_t offset, std::size_t count, int& out) noexcept {
+    if (offset + count > text.size()) {
+        return false;
+    }
+    int value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const char ch = text[offset + i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        value = value * 10 + (ch - '0');
+    }
+    out = value;
+    return true;
+}
+
+inline void write_padded_digits(char* out, unsigned value, std::size_t width) noexcept {
+    for (std::size_t i = width; i > 0; --i) {
+        out[i - 1] = static_cast<char>('0' + (value % 10U));
+        value /= 10U;
+    }
+}
+
+}  // namespace
+
+std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept {
+    // Minimum "YYYY-MM-DDTHH:MM:SSZ" is 20 bytes.
+    if (value.size() < 20 || value[4] != '-' || value[7] != '-' || (value[10] != 'T' && value[10] != 't' && value[10] != ' ') || value[13] != ':' || value[16] != ':') {
+        return std::nullopt;
+    }
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    if (!parse_rfc3339_digits(value, 0, 4, year) || !parse_rfc3339_digits(value, 5, 2, month) || !parse_rfc3339_digits(value, 8, 2, day) || !parse_rfc3339_digits(value, 11, 2, hour) || !parse_rfc3339_digits(value, 14, 2, minute) || !parse_rfc3339_digits(value, 17, 2, second)) {
+        return std::nullopt;
+    }
+    const std::chrono::year_month_day ymd{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
+    if (!ymd.ok() || hour > 23 || minute > 59 || second > 59) {
+        return std::nullopt;
+    }
+    std::size_t pos = 19;
+    std::int64_t subsecond_micros = 0;
+    if (pos < value.size() && value[pos] == '.') {
+        ++pos;
+        std::size_t frac_digits = 0;
+        while (pos < value.size() && value[pos] >= '0' && value[pos] <= '9') {
+            if (frac_digits < 6) {
+                subsecond_micros = subsecond_micros * 10 + (value[pos] - '0');
+            }
+            ++frac_digits;
+            ++pos;
+        }
+        if (frac_digits == 0 || frac_digits > 9) {
+            return std::nullopt;
+        }
+        while (frac_digits++ < 6) {
+            subsecond_micros *= 10;
+        }
+    }
+    if (pos >= value.size()) {
+        return std::nullopt;
+    }
+    int tz_offset_seconds = 0;
+    if (value[pos] == 'Z' || value[pos] == 'z') {
+        ++pos;
+    } else if (value[pos] == '+' || value[pos] == '-') {
+        const bool negative = value[pos] == '-';
+        ++pos;
+        int tz_hour = 0;
+        int tz_minute = 0;
+        if (pos + 5 != value.size() || value[pos + 2] != ':' || !parse_rfc3339_digits(value, pos, 2, tz_hour) || !parse_rfc3339_digits(value, pos + 3, 2, tz_minute) || tz_hour > 23 || tz_minute > 59) {
+            return std::nullopt;
+        }
+        pos += 5;
+        tz_offset_seconds = (tz_hour * 3600 + tz_minute * 60) * (negative ? -1 : 1);
+    } else {
+        return std::nullopt;
+    }
+    if (pos != value.size()) {
+        return std::nullopt;
+    }
+    const auto base_seconds = std::chrono::sys_days{ymd} + std::chrono::hours{hour} + std::chrono::minutes{minute} + std::chrono::seconds{second - tz_offset_seconds};
+    return std::chrono::time_point_cast<std::chrono::microseconds>(base_seconds) + std::chrono::microseconds{subsecond_micros};
+}
+
+std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output, rfc3339_subsecond_precision precision) noexcept {
+    if (precision != rfc3339_subsecond_precision::seconds && precision != rfc3339_subsecond_precision::milliseconds && precision != rfc3339_subsecond_precision::microseconds) {
+        return std::nullopt;
+    }
+    constexpr auto first = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{std::chrono::year{0} / std::chrono::January / 1});
+    constexpr auto end = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{std::chrono::year{10000} / std::chrono::January / 1});
+    if (value < first || value >= end) {
+        return std::nullopt;
+    }
+    const auto dp = std::chrono::floor<std::chrono::days>(value);
+    const std::chrono::year_month_day ymd{dp};
+    const auto time_of_day = value - dp;
+    const auto hh = std::chrono::duration_cast<std::chrono::hours>(time_of_day);
+    const auto mm = std::chrono::duration_cast<std::chrono::minutes>(time_of_day - hh);
+    const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
+
+    char* const out = output.data();
+    std::size_t pos = 0;
+    write_padded_digits(out + pos, static_cast<unsigned>(static_cast<int>(ymd.year())), 4);
+    pos += 4;
+    out[pos++] = '-';
+    write_padded_digits(out + pos, static_cast<unsigned>(ymd.month()), 2);
+    pos += 2;
+    out[pos++] = '-';
+    write_padded_digits(out + pos, static_cast<unsigned>(ymd.day()), 2);
+    pos += 2;
+    out[pos++] = 'T';
+    write_padded_digits(out + pos, static_cast<unsigned>(hh.count()), 2);
+    pos += 2;
+    out[pos++] = ':';
+    write_padded_digits(out + pos, static_cast<unsigned>(mm.count()), 2);
+    pos += 2;
+    out[pos++] = ':';
+    write_padded_digits(out + pos, static_cast<unsigned>(ss.count()), 2);
+    pos += 2;
+    if (precision == rfc3339_subsecond_precision::milliseconds) {
+        out[pos++] = '.';
+        write_padded_digits(out + pos, static_cast<unsigned>(us.count() / 1000), 3);
+        pos += 3;
+    } else if (precision == rfc3339_subsecond_precision::microseconds) {
+        out[pos++] = '.';
+        write_padded_digits(out + pos, static_cast<unsigned>(us.count()), 6);
+        pos += 6;
+    }
+    out[pos++] = 'Z';
+    return std::string_view(out, pos);
+}
+
+std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision) {
+    std::array<char, rfc3339_utc_max_size> buffer{};
+    const auto formatted = format_rfc3339_utc_to(value, buffer, precision);
+    if (!formatted.has_value()) {
+        return std::nullopt;
+    }
+    return std::string(*formatted);
+}
+
 }  // namespace ruvia

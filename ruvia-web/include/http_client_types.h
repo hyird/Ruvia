@@ -374,6 +374,7 @@ struct http_client_config final {
     client_tls_config tls_{};
     client_tcp_config tcp_{};
     http_client_received_cookie_policy received_cookies_{http_client_received_cookie_policy::ignore};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     // Sent as the User-Agent of a request or handshake that carries no
     // User-Agent field; a caller field replaces it and an empty value sends
     // none. Must be a valid header field value.

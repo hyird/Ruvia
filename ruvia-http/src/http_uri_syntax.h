@@ -32,9 +32,20 @@ namespace ruvia::detail {
 [[nodiscard]] bool is_valid_uri_port(std::string_view value) noexcept;
 [[nodiscard]] bool is_uri_pchar(unsigned char byte) noexcept;
 
+[[nodiscard]] constexpr bool is_valid_http_request_target_policy(http_request_target_policy policy) noexcept {
+    switch (policy) {
+        case http_request_target_policy::strict_rfc3986:
+        case http_request_target_policy::proxy_preserve_utf8:
+            return true;
+    }
+    return false;
+}
+
 // Validate a percent-encoded component: unreserved / sub-delims / pct-encoded,
 // plus ':' and '@', with '/' and '?' admitted only where the component allows them.
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul = false) noexcept;
+// Under proxy_preserve_utf8, visible ASCII (excluding '#', '\\', disallowed
+// delimiters) and well-formed UTF-8 sequences are also admitted.
+[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul = false, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 
 // Address octets/groups in wire order; no allocation or platform IP parser.
 // IPv6 and IPvFuture literals are supplied without surrounding brackets.
@@ -69,8 +80,11 @@ struct request_target_view {
 
 // Strict origin-form starts with '/'. Asterisk-form is a separate target form
 // and is exposed explicitly so callers cannot lose its OPTIONS-only contract.
-[[nodiscard]] bool is_valid_origin_form_target(std::string_view target) noexcept;
-[[nodiscard]] bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target) noexcept;
+[[nodiscard]] bool is_valid_origin_form_target(std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
+// Validates non-empty path[?query] component bytes without requiring a leading
+// '/' (used when decoding binary :path before :scheme is known).
+[[nodiscard]] bool is_valid_binary_request_path_components(std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 
 // Host field syntax. An empty field is valid when the target URI has no
 // authority (RFC 9112 section 3.2); callers that require a usable HTTP origin
@@ -81,9 +95,9 @@ struct request_target_view {
 // reverted RFC 6874), while IPvFuture remains valid.
 [[nodiscard]] bool is_valid_http_host(std::string_view value) noexcept;
 [[nodiscard]] bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept;
-[[nodiscard]] bool parse_request_target(http_known_method method, std::string_view target, request_target_view& output) noexcept;
+[[nodiscard]] bool parse_request_target(http_known_method method, std::string_view target, request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 template <http_temporary_owning_char_string target_type>
-bool parse_request_target(http_known_method, target_type&&, request_target_view&) = delete;
+bool parse_request_target(http_known_method, target_type&&, request_target_view&, http_request_target_policy = http_request_target_policy::strict_rfc3986) = delete;
 [[nodiscard]] bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept;
 
 }  // namespace ruvia::detail

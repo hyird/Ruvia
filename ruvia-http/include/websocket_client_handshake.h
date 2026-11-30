@@ -110,7 +110,7 @@ class http1_parsed_client_response_head;
 // before the HTTP version of the exchange is known.
 void validate_websocket_client_handshake_headers(std::span<const http_header_view> headers);
 
-[[nodiscard]] http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer RUVIA_LIFETIMEBOUND, http_request_field_source source = http_request_field_source::generated);
+[[nodiscard]] http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer RUVIA_LIFETIMEBOUND, http_request_field_source source = http_request_field_source::generated, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
 
 // Validates the 101 response against the key, then the server's selection
 // against the negotiation. The result view borrows the response head.

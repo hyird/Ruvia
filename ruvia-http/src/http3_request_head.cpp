@@ -30,9 +30,9 @@ http3_request_head::http3_request_head(std::int64_t stream_id, std::string stora
     stream_ended_(stream_ended),
     early_data_(early_data) {}
 
-std::optional<http3_request_head> http3_request_head::try_parse(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data) {
+std::optional<http3_request_head> http3_request_head::try_parse(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data, http_request_target_policy target_policy) {
     http3_request_head head(stream_id, std::move(storage), std::move(fields), stream_ended, early_data);
-    if (!head.validate()) {
+    if (!head.validate(target_policy)) {
         return std::nullopt;
     }
     return head;
@@ -78,8 +78,8 @@ bool http3_request_head::connect() const noexcept {
     return classify_http_method(method()) == http_known_method::connect;
 }
 
-bool http3_request_head::validate() {
-    if (fields_.size() > (std::numeric_limits<std::uint16_t>::max)()) {
+bool http3_request_head::validate(http_request_target_policy target_policy) {
+    if (!detail::is_valid_http_request_target_policy(target_policy) || fields_.size() > (std::numeric_limits<std::uint16_t>::max)()) {
         return false;
     }
     detail::request_field_state request_fields{detail::request_field_framing::binary};
@@ -189,10 +189,10 @@ bool http3_request_head::validate() {
         }
         if (protocol_ != absent) {
             // RFC 9220 §3: only an extended CONNECT carries :protocol.
-            if (!connect_method || authority_ == absent || !detail::is_valid_origin_form_target(path_value) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
+            if (!connect_method || authority_ == absent || !detail::is_valid_origin_form_target(path_value, target_policy) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
                 return false;
             }
-        } else if (!detail::is_valid_origin_or_asterisk_form_target(known_method, path_value)) {
+        } else if (!detail::is_valid_origin_or_asterisk_form_target(known_method, path_value, target_policy)) {
             return false;
         }
     }

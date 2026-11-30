@@ -176,6 +176,8 @@ struct server_config final {
     // also follow the route engine's OPTIONS preflight answer.
     std::optional<compression_config> compression_{};
     std::optional<http_cors_policy_options> cors_{};
+    // Validation policy applied to inbound HTTP/1, HTTP/2 and HTTP/3 request targets.
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 struct trusted_proxy_config final {

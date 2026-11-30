@@ -17,8 +17,44 @@
 
 namespace ruvia {
 
-http_conditional_headers get_http_conditional_headers(const http_request& request) noexcept {
-    return http_conditional_headers{detail::http_request_access::has_repeated_known_header(request, detail::http_field_kind::if_unmodified_since) ? std::string_view{} : detail::http_request_access::known_header(request, detail::http_field_kind::if_unmodified_since), detail::http_request_access::has_repeated_known_header(request, detail::http_field_kind::if_modified_since) ? std::string_view{} : detail::http_request_access::known_header(request, detail::http_field_kind::if_modified_since), detail::http_request_access::known_header(request, detail::http_field_kind::range), detail::http_request_access::known_header(request, detail::http_field_kind::if_range), detail::http_request_access::has_known_header(request, detail::http_field_kind::if_range)};
+http_conditional_headers get_http_conditional_headers(const http_header_range_view& headers) noexcept {
+    http_unique_field_lookup if_unmodified_since;
+    http_unique_field_lookup if_modified_since;
+    std::string_view range;
+    bool has_range = false;
+    std::string_view if_range;
+    bool has_if_range = false;
+    for (const auto field : headers) {
+        switch (detail::classify_http_field(field.name())) {
+            case detail::http_field_kind::if_unmodified_since:
+                if_unmodified_since.add_occurrence(field.value());
+                break;
+            case detail::http_field_kind::if_modified_since:
+                if_modified_since.add_occurrence(field.value());
+                break;
+            case detail::http_field_kind::range:
+                if (!has_range) {
+                    range = field.value();
+                    has_range = true;
+                }
+                break;
+            case detail::http_field_kind::if_range:
+                if (!has_if_range) {
+                    if_range = field.value();
+                    has_if_range = true;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return http_conditional_headers{
+        if_unmodified_since.status_ == unique_lookup_status::found ? if_unmodified_since.value_ : std::string_view{},
+        if_modified_since.status_ == unique_lookup_status::found ? if_modified_since.value_ : std::string_view{},
+        range,
+        if_range,
+        has_if_range,
+    };
 }
 
 void http_etag_field_condition::update(std::string_view value, std::string_view expected, bool strong) noexcept {
@@ -40,20 +76,23 @@ void http_etag_field_condition::update(std::string_view value, std::string_view 
     matched_ = matched_ || result_value.matched_;
 }
 
-http_etag_preconditions get_http_etag_preconditions(const http_request& request, std::string_view etag) noexcept {
+http_etag_preconditions get_http_etag_preconditions(const http_header_range_view& headers, std::string_view etag) noexcept {
     http_etag_preconditions result;
     // Both conditions are RFC list fields. Multiple field lines are equivalent
-    // to comma-joining their values (RFC 9110 §5.3), but the request keeps
-    // zero-copy views into separate wire lines. Fold them line by line and
+    // to comma-joining their values (RFC 9110 §5.3). Fold them line by line and
     // retain whole-list validity without allocating a joined string.
-    (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::if_match, [&result, etag](std::string_view value) noexcept {
-        result.if_match_.update(value, etag, true);
-        return true;
-    });
-    (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::if_none_match, [&result, etag](std::string_view value) noexcept {
-        result.if_none_match_.update(value, etag, false);
-        return true;
-    });
+    for (const auto field : headers) {
+        switch (detail::classify_http_field(field.name())) {
+            case detail::http_field_kind::if_match:
+                result.if_match_.update(field.value(), etag, true);
+                break;
+            case detail::http_field_kind::if_none_match:
+                result.if_none_match_.update(field.value(), etag, false);
+                break;
+            default:
+                break;
+        }
+    }
     return result;
 }
 

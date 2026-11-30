@@ -69,6 +69,10 @@ using http1_server_request_parse_failure = decode_failure<http_parse_error>;
 // then its exact size through CRLF CRLF, zero otherwise), or rejected.
 using http1_server_request_parse_result = decode_step<decode_need_input, decode_complete, http1_server_request_parse_failure>;
 
+struct http1_server_request_parser_options final {
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+};
+
 // Sans-I/O HTTP/1 request-head parser for one request at a time. The parser
 // owns the request, body plan and connection plan it derives. The request's
 // descriptor storage is kept across parse() attempts on one head and released
@@ -76,6 +80,7 @@ using http1_server_request_parse_result = decode_step<decode_need_input, decode_
 class http1_server_request_parser final {
 public:
     http1_server_request_parser() noexcept;
+    explicit http1_server_request_parser(http1_server_request_parser_options options);
 
     // Parses the head at the start of `buffer`. After need_input, call again
     // with the same bytes followed by more input: bytes already classified are
@@ -128,6 +133,7 @@ private:
     std::size_t leading_bytes_{0};
     std::size_t request_line_end_{0};
     std::size_t scanned_bytes_{0};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     decoder_state state_{decoder_state::active};
 };
 

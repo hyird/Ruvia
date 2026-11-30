@@ -167,6 +167,7 @@ template <typename enumerate_type>
 [[nodiscard]] redis_owned_command redis_command_with_key_fields(std::string_view command, std::string_view key, std::span<const std::string_view> fields_value);
 [[nodiscard]] redis_owned_command redis_eval_args(std::string_view command, std::string_view script, std::span<const std::string_view> keys, std::span<const std::string_view> argv);
 [[nodiscard]] redis_owned_command redis_blocking_pop_args(std::string_view command, std::span<const std::string_view> keys, redis_block_wait wait);
+[[nodiscard]] redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> streams, const redis_xread_options& options);
 [[nodiscard]] redis_owned_command redis_xread_group_args(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, const redis_xread_group_options& options);
 
 struct redis_types_access final {
@@ -286,7 +287,7 @@ void decode_redis_pong(redis_value&& value);
 [[nodiscard]] redis_hscan_result decode_redis_hscan_result(redis_value&& value);
 [[nodiscard]] redis_zscan_result decode_redis_zscan_result(redis_value&& value);
 [[nodiscard]] std::optional<redis_key_value> decode_redis_blocking_pop_reply(redis_value&& value);
-[[nodiscard]] std::optional<std::vector<redis_stream_read_result>> decode_redis_xread_group_reply(redis_value&& value);
+[[nodiscard]] std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_reply(redis_value&& value);
 
 [[nodiscard]] double decode_redis_double(std::string_view value, std::string_view context_value);
 [[nodiscard]] std::optional<double> decode_redis_optional_double(redis_value&& value, std::string_view context_value);

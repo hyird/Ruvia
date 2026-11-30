@@ -31,6 +31,7 @@ using ruvia::http_header_view;
 #include "controller.h"
 #include "event_loop.h"
 #include "http_header.h"
+#include "http_representation.h"
 #include "http_response.h"
 #include "middleware.h"
 #include "model.h"
@@ -1838,4 +1839,26 @@ TEST(Ruvia, scoped_operation_parent_close_destroys_cold_frame_immediately) {
     scope.close();
     EXPECT_TRUE(destroyed);
     (void)operation;
+}
+
+TEST(Ruvia, context_request_header_fields_work_with_conditional_request_helpers) {
+    auto request = make_request("/", {
+                                         http_header_view{"If-None-Match", R"("v1")"},
+                                         http_header_view{"If-None-Match", R"("v2")"},
+                                         http_header_view{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+                                         http_header_view{"Range", "bytes=0-15"},
+                                     });
+    const auto response = ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto conditional = ruvia::get_http_conditional_headers(context_value.request().header_fields());
+        EXPECT_EQ(conditional.if_modified_since_, "Sun, 06 Nov 1994 08:49:37 GMT");
+        EXPECT_EQ(conditional.range_, "bytes=0-15");
+        EXPECT_FALSE(conditional.has_if_range_);
+        const auto etags = ruvia::get_http_etag_preconditions(context_value.request().header_fields(), R"("v2")");
+        EXPECT_TRUE(etags.if_none_match_.present_);
+        EXPECT_TRUE(etags.if_none_match_.matches());
+        EXPECT_FALSE(etags.if_match_.present_);
+        context_value.respond(context_value.text(ruvia::static_text("ok")));
+        co_return;
+    });
+    EXPECT_EQ(response.status(), ruvia::http_status::ok);
 }

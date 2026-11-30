@@ -9,6 +9,7 @@
 
 #include "binary_text_encoding.h"
 #include "url_encoding.h"
+#include "utf8.h"
 
 namespace ruvia::detail {
 
@@ -137,10 +138,39 @@ namespace ruvia::detail {
     return is_uri_userinfo_literal(byte) || byte == '@';
 }
 
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul) noexcept {
-    return is_valid_percent_encoded(value, [allow_slash, allow_question](unsigned char byte) noexcept {
-        return is_uri_pchar(byte) || (allow_slash && byte == '/') || (allow_question && byte == '?');
-    }, reject_encoded_nul);
+[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul, http_request_target_policy target_policy) noexcept {
+    if (target_policy == http_request_target_policy::strict_rfc3986) {
+        return is_valid_percent_encoded(value, [allow_slash, allow_question](unsigned char byte) noexcept {
+            return is_uri_pchar(byte) || (allow_slash && byte == '/') || (allow_question && byte == '?');
+        }, reject_encoded_nul);
+    }
+    if (target_policy != http_request_target_policy::proxy_preserve_utf8) {
+        return false;
+    }
+    for (std::size_t index = 0; index < value.size();) {
+        const auto byte = static_cast<unsigned char>(value[index]);
+        if (byte == '%') {
+            const auto decoded = decode_percent_byte(value, index);
+            if (!decoded || (reject_encoded_nul && *decoded == 0)) {
+                return false;
+            }
+            index += 3;
+            continue;
+        }
+        if (byte >= 0x80) {
+            const auto sequence = scan_utf8_sequence(value, index);
+            if (!sequence.well_formed_) {
+                return false;
+            }
+            index += sequence.length_;
+            continue;
+        }
+        if (byte <= 0x20 || byte == 0x7f || byte == '#' || byte == '\\' || (byte == '/' && !allow_slash) || (byte == '?' && !allow_question)) {
+            return false;
+        }
+        ++index;
+    }
+    return true;
 }
 
 std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept {
@@ -365,7 +395,10 @@ std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept {
 
 namespace ruvia {
 
-std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_policy policy) noexcept {
+std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_options options) noexcept {
+    if (!detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
+        return std::nullopt;
+    }
     const auto value = input.view();
     const auto scheme_end = value.find(':');
     if (scheme_end == std::string_view::npos) {
@@ -381,7 +414,7 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_
     }
     const auto authority_end = rest.find_first_of("/?#", 2);
     const auto authority_text = rest.substr(2, authority_end == std::string_view::npos ? std::string_view::npos : authority_end - 2);
-    const auto authority = parse_http_authority(authority_text, policy);
+    const auto authority = parse_http_authority(authority_text, options.authority_policy_);
     if (!authority) {
         return std::nullopt;
     }
@@ -390,17 +423,21 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_
     if (const auto hash = target.find('#'); hash != std::string_view::npos) {
         fragment = target.substr(hash + 1);
         target = target.substr(0, hash);
-        if (!detail::is_valid_uri_component(*fragment, true, true)) {
+        if (!detail::is_valid_uri_component(*fragment, true, true, false, options.request_target_policy_)) {
             return std::nullopt;
         }
     }
     const auto question = target.find('?');
     const auto path = target.substr(0, question);
     const auto query = question == std::string_view::npos ? std::nullopt : std::optional(target.substr(question + 1));
-    if (!detail::is_valid_uri_component(path, true, false, true) || (query && !detail::is_valid_uri_component(*query, true, true))) {
+    if (!detail::is_valid_uri_component(path, true, false, true, options.request_target_policy_) || (query && !detail::is_valid_uri_component(*query, true, true, false, options.request_target_policy_))) {
         return std::nullopt;
     }
     return http_url_view(scheme, authority_text, *authority, path, query, fragment, target);
+}
+
+std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_policy policy) noexcept {
+    return parse_http_url(input, http_url_parse_options{.authority_policy_ = policy});
 }
 
 }  // namespace ruvia

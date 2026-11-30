@@ -180,6 +180,61 @@ inline void skip_json_whitespace(std::string_view& input) noexcept {
     return byte < 0x20 || byte == '"' || byte == '\\';
 }
 
+[[nodiscard]] constexpr std::size_t json_escaped_byte_size(unsigned char byte) noexcept {
+    switch (byte) {
+        case '"':
+        case '\\':
+        case '\b':
+        case '\f':
+        case '\n':
+        case '\r':
+        case '\t':
+            return 2;
+        default:
+            return 6;
+    }
+}
+
+// Exact encoded byte size of append_json_string(output, value), including
+// surrounding quotes, RFC 8259 escapes, and U+FFFD replacement bytes for each
+// maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
+[[nodiscard]] constexpr std::size_t json_encoded_string_size(std::string_view value) noexcept {
+    std::size_t size = value.size() + 2;
+    std::size_t i = 0;
+    if (!std::is_constant_evaluated()) {
+        while ((i = find_json_string_token_byte(value, i)) != std::string_view::npos) {
+            const auto byte = static_cast<unsigned char>(value[i]);
+            if (byte >= 0x80) {
+                const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
+                if (!sequence.well_formed_) {
+                    size = size - sequence.length_ + 3;
+                }
+                i += sequence.length_;
+                continue;
+            }
+            size += json_escaped_byte_size(byte) - 1;
+            ++i;
+        }
+        return size;
+    }
+    while (i < value.size()) {
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if (byte >= 0x80) {
+            const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
+            if (!sequence.well_formed_) {
+                size = size - sequence.length_ + 3;
+            }
+            i += sequence.length_;
+            continue;
+        }
+        if (json_byte_needs_escape(byte)) {
+            size += json_escaped_byte_size(byte) - 1;
+        }
+        ++i;
+    }
+    return size;
+}
+
 template <typename output_type>
 constexpr void append_json_escape(output_type& output, unsigned char byte) {
     switch (byte) {

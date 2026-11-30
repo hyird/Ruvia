@@ -536,11 +536,12 @@ public:
         max_stream_output_bytes_(options.max_stream_output_bytes_),
         own_data_events_(options.own_data_events_),
         enable_h3_datagram_(options.enable_h3_datagram_),
+        request_target_policy_(options.request_target_policy_),
         frame_observer_(options.frame_observer_),
         field_observer_(options.field_observer_),
         observer_context_(options.observer_context_),
         credit_ledger_(new detail::http3_received_data_ledger(options.received_data_credit_sink_, options.received_data_credit_context_)) {
-        if (options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.qpack_max_dtable_capacity_ > (std::numeric_limits<std::size_t>::max)() || options.qpack_blocked_streams_ > (std::numeric_limits<std::size_t>::max)()) {
+        if (options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.qpack_max_dtable_capacity_ > (std::numeric_limits<std::size_t>::max)() || options.qpack_blocked_streams_ > (std::numeric_limits<std::size_t>::max)() || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
             throw std::invalid_argument("invalid HTTP/3 connection options");
         }
         if (!options.origins_.empty()) {
@@ -1050,7 +1051,7 @@ public:
             return;
         }
         stream.received_head_ = true;
-        auto head = http3_request_head::try_parse(stream_id, std::move(storage), std::move(slices), stream_ended, stream.early_data_);
+        auto head = http3_request_head::try_parse(stream_id, std::move(storage), std::move(slices), stream_ended, stream.early_data_, request_target_policy_);
         if (!head) {
             reject_received_message(stream_id, stream);
             return;
@@ -1431,6 +1432,7 @@ public:
     std::size_t max_stream_output_bytes_;
     bool own_data_events_;
     bool enable_h3_datagram_;
+    http_request_target_policy request_target_policy_;
     http3_frame_observer_type frame_observer_;
     http3_field_observer_type field_observer_;
     void* observer_context_;
@@ -1653,7 +1655,7 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
     std::array<char, max_decimal_size> length_bytes;
     const auto length = declared_length && request.method_ != "TRACE" ? format_decimal(length_bytes, declared_length->value()) : std::string_view{};
     const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
-    if (!detail::http_binary_is_valid_outbound_regular_request_head(request.method_, method, request.scheme_, detail::http_uri_scheme_default_port(request.scheme_), authority, request.target_, headers, content_indication, length, request.expectation_, request.field_source_, outbound_field_limit())) {
+    if (!detail::http_binary_is_valid_outbound_regular_request_head(request.method_, method, request.scheme_, detail::http_uri_scheme_default_port(request.scheme_), authority, request.target_, headers, content_indication, length, request.expectation_, request.field_source_, outbound_field_limit(), request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
     std::size_t name_bytes = 0;
@@ -1720,7 +1722,7 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (!settings->enable_connect_protocol_) {
         return http_submit_status::peer_capability_unavailable;
     }
-    const auto protocol = detail::http_binary_validate_extended_connect_request(requested_protocol, scheme, authority, target, headers, source, outbound_field_limit());
+    const auto protocol = detail::http_binary_validate_extended_connect_request(requested_protocol, scheme, authority, target, headers, source, outbound_field_limit(), request_target_policy_);
     if (!protocol) {
         return http_submit_status::invalid_message;
     }

@@ -495,6 +495,7 @@ struct http2_connection_options final {
     std::uint32_t max_frame_size_{http2_default_max_frame_size};
     std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
     bool enable_connect_protocol_{true};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 // Stable HTTP/2 sans-I/O driver backed by one nghttp2 session per connection.

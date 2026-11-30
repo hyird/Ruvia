@@ -26,6 +26,7 @@
 #include "byte_view.h"
 #include "decimal_text.h"
 #include "fixed_string.h"
+#include "http_date.h"
 #include "http_header.h"
 #include "outbound_bytes.h"
 
@@ -1074,71 +1075,29 @@ inline void append_civil_date(std::string& out, civil_date ymd) {
 
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
-    // Minimum "YYYY-MM-DDTHH:MM:SSZ" is 20 chars.
-    if (text.size() < 20 || (text[10] != 'T' && text[10] != 't' && text[10] != ' ') || text[13] != ':' || text[16] != ':') {
+    const auto parsed = ::ruvia::parse_rfc3339_utc(text);
+    if (!parsed.has_value()) {
         return std::nullopt;
     }
-    const auto ymd = try_parse_civil_date(text.substr(0, 10));
-    if (!ymd) {
-        return std::nullopt;
-    }
-    int hh = 0;
-    int mm = 0;
-    int ss = 0;
-    if (!parse_fixed_digits(text, 11, 2, hh) || !parse_fixed_digits(text, 14, 2, mm) || !parse_fixed_digits(text, 17, 2, ss)) {
-        return std::nullopt;
-    }
-    if (hh > 23 || mm > 59 || ss > 59) {
-        return std::nullopt;
-    }
-    std::size_t pos = 19;
-    std::int64_t subsecond_micros = 0;
-    if (pos < text.size() && text[pos] == '.') {
-        ++pos;
-        std::size_t frac_digits = 0;
-        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-            if (frac_digits < 6) {
-                subsecond_micros = subsecond_micros * 10 + (text[pos] - '0');
-            }
-            ++frac_digits;
-            ++pos;
-        }
-        if (frac_digits == 0 || frac_digits > 9) {
-            return std::nullopt;
-        }
-        while (frac_digits++ < 6) {
-            subsecond_micros *= 10;
-        }
-    }
-    int tz_offset_seconds = 0;
-    if (pos >= text.size()) {
-        return std::nullopt;
-    }
-    if (text[pos] == 'Z' || text[pos] == 'z') {
-        ++pos;
-    } else if (text[pos] == '+' || text[pos] == '-') {
-        const bool neg = text[pos] == '-';
-        ++pos;
-        int tz_h = 0;
-        int tz_m = 0;
-        if (pos + 5 != text.size() || text[pos + 2] != ':' || !parse_fixed_digits(text, pos, 2, tz_h) || !parse_fixed_digits(text, pos + 3, 2, tz_m) || tz_h > 23 || tz_m > 59) {
-            return std::nullopt;
-        }
-        pos += 5;
-        tz_offset_seconds = (tz_h * 3600 + tz_m * 60) * (neg ? -1 : 1);
-    } else {
-        return std::nullopt;
-    }
-    if (pos != text.size()) {
-        return std::nullopt;
-    }
-    const auto base_seconds = std::chrono::sys_days{*ymd} + std::chrono::hours{hh} + std::chrono::minutes{mm} + std::chrono::seconds{ss - tz_offset_seconds};
-    const auto total_micros = std::chrono::time_point_cast<std::chrono::microseconds>(base_seconds) + std::chrono::microseconds{subsecond_micros};
-    return std::chrono::floor<duration_type>(total_micros);
+    return std::chrono::floor<duration_type>(*parsed);
 }
 
 template <typename duration_type>
 inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
+    const auto precision = []() constexpr noexcept {
+        if constexpr (std::same_as<duration_type, std::chrono::milliseconds>) {
+            return rfc3339_subsecond_precision::milliseconds;
+        } else if constexpr (std::same_as<duration_type, std::chrono::microseconds>) {
+            return rfc3339_subsecond_precision::microseconds;
+        } else {
+            return rfc3339_subsecond_precision::seconds;
+        }
+    }();
+    std::array<char, rfc3339_utc_max_size> buffer{};
+    if (const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision)) {
+        out.append(*formatted);
+        return;
+    }
     const auto dp = std::chrono::floor<std::chrono::days>(tp);
     const civil_date ymd{dp};
     append_civil_date(out, ymd);

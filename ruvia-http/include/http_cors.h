@@ -103,8 +103,9 @@ public:
     [[nodiscard]] bool allows_method(std::string_view method) const noexcept;
     [[nodiscard]] bool allows_request_header(std::string_view name) const noexcept;
 
-    // Counts every requested field-name across all field lines, including
-    // repeats. A wildcard request name is rejected, never reflected.
+    // Counts every comma-separated list element across all
+    // Access-Control-Request-Headers field lines, including repeats and empty
+    // list elements. A wildcard request name is rejected, never reflected.
     [[nodiscard]] http_cors_preflight_result evaluate_preflight(http_cors_preflight_input input, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;
     [[nodiscard]] http_cors_preflight_result evaluate_preflight(borrowed_text method, const http_header_range_view& headers, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;
     [[nodiscard]] http_cors_preflight_result evaluate_preflight(const http_request& request, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;

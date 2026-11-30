@@ -343,6 +343,34 @@ TEST(Ruvia, model_json_codec_handles_presence_defaults_and_serialization_options
 }
 
 TEST(Ruvia, public_json_primitives_escape_parse_and_consume_one_cursor) {
+    static_assert(ruvia::json_encoded_string_size("") == 2U);
+    static_assert(ruvia::json_encoded_string_size("plain") == 7U);
+    static_assert(ruvia::json_encoded_string_size("a\"\\b\n\r\t\b\f") == 18U);
+    static_assert(ruvia::json_encoded_string_size(std::string_view("\x00\x1f", 2)) == 14U);
+    static_assert(ruvia::json_encoded_string_size("\xE4\xB8\xAD\xF0\x9F\x98\x80") == 9U);
+    static_assert(ruvia::json_encoded_string_size("\x80\xE2\x82\xF0\x9F\x98") == 11U);
+
+    const std::string long_ascii(64, 'x');
+    const std::string long_mixed = long_ascii + "\"\\\n\t" + std::string("\x00\x01\x1f", 3) + "\xE4\xB8\xAD\x80\xE2\x82\xF0\x9F\x98\xED\xA0\x80" + long_ascii;
+    for (const std::string_view sample : {
+             std::string_view{},
+             std::string_view("hello"),
+             std::string_view(long_ascii),
+             std::string_view("line\n\"\b\f\r\t\\"),
+             std::string_view("\x00\x07\x0b\x1f", 4),
+             std::string_view("\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"),
+             std::string_view("\x80"),
+             std::string_view("\xC0\xAF"),
+             std::string_view("\xE2\x82"),
+             std::string_view("\xF0\x9F\x98"),
+             std::string_view("\xED\xA0\x80"),
+             std::string_view(long_mixed),
+         }) {
+        std::string encoded;
+        ruvia::append_json_string(encoded, sample);
+        EXPECT_EQ(ruvia::json_encoded_string_size(sample), encoded.size());
+    }
+
     std::string escaped;
     escaped.reserve(ruvia::json_string_size_hint("line\n\""));
     ruvia::append_json_string(escaped, "line\n\"");

@@ -236,7 +236,7 @@ http2_connection::http2_connection(http_connection_role role, const http2_connec
     if (options.max_non_progress_frames_ == 0) {
         throw std::invalid_argument("HTTP/2 non-progress frame budget must be positive");
     }
-    if (options.max_concurrent_streams_ == 0 || options.max_concurrent_streams_ > 65536 || options.initial_window_size_ > 0x7fffffffU || options.max_frame_size_ < http2_default_max_frame_size || options.max_frame_size_ > http2_max_frame_size || options.max_header_list_size_ == 0) {
+    if (options.max_concurrent_streams_ == 0 || options.max_concurrent_streams_ > 65536 || options.initial_window_size_ > 0x7fffffffU || options.max_frame_size_ < http2_default_max_frame_size || options.max_frame_size_ > http2_max_frame_size || options.max_header_list_size_ == 0 || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
     }
     impl_.reset(new detail::http2_connection_owner_endpoint(role, options));

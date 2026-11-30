@@ -315,7 +315,7 @@ private:
 // A pipelined burst reuses it; idle connections retain only their session frame.
 // The work set and its configured initial arena block share one allocation.
 struct connection_work_set final {
-    connection_work_set() noexcept;
+    explicit connection_work_set(http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
 
     connection_read_buffer read_buffer_;
     http_response_head_buffer response_head_;
@@ -324,7 +324,7 @@ struct connection_work_set final {
     route_resolution route_resolution_;
 };
 
-[[nodiscard]] std::unique_ptr<connection_work_set> make_connection_work_set();
+[[nodiscard]] std::unique_ptr<connection_work_set> make_connection_work_set(http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
 
 // The connection is closing, so no bytes from this request can be reused.
 class http1_request_buffer_discarded final {

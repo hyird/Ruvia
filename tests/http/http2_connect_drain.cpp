@@ -1678,6 +1678,55 @@ TEST(Ruvia, http2_request_path_rejects_empty_and_defers_scheme_validation_to_fin
     }
 }
 
+TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
+    const auto feed_request = [](ruvia::http_request_target_policy policy, std::string_view method, std::string_view scheme, std::string_view path) {
+        auto server = ruvia::http2_connection::server({.request_target_policy_ = policy});
+        std::string block;
+        ruvia::hpack_encoder::encode_header(block, ":method", method);
+        ruvia::hpack_encoder::encode_header(block, ":scheme", scheme);
+        if (path != "*") {
+            ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+        }
+        ruvia::hpack_encoder::encode_header(block, ":path", path);
+        auto wire = opening_wire();
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
+        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+        const auto head = take_request_head(server);
+        if (head.has_value()) {
+            return std::optional<std::string>(std::string(head->request_view().path_));
+        }
+        EXPECT_TRUE(server.stream_aborted(1));
+        return std::optional<std::string>{};
+    };
+
+    // Strict RFC 3986: rejects malformed :path and non-origin-form on http(s).
+    for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/[v1]", "/\xE4\xB8\xAD\xE6\x96\x87", "*"}) {
+        EXPECT_FALSE(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "GET", "https", bad).has_value()) << bad;
+    }
+    EXPECT_EQ(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "OPTIONS", "https", "*"), std::optional<std::string>("*"));
+    EXPECT_FALSE(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "GET", "custom", "bad path").has_value());
+
+    // proxy_preserve_utf8: allows visible ASCII and valid UTF-8, still rejects unsafe bytes & non-origin-form on https.
+    constexpr std::string_view utf8_path = "/\xE6\x96\x87\xE6\xA1\xA3/[v1]?k=\xE5\x80\xBC|2";
+    EXPECT_EQ(feed_request(ruvia::http_request_target_policy::proxy_preserve_utf8, "GET", "https", utf8_path), std::optional<std::string>(utf8_path));
+    for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/\x80", "/\xE2\x82"}) {
+        EXPECT_FALSE(feed_request(ruvia::http_request_target_policy::proxy_preserve_utf8, "GET", "https", bad).has_value()) << bad;
+    }
+
+    // Outbound client submission also honors request_target_policy_.
+    auto strict_client = ruvia::http2_connection::client();
+    const auto strict_submit = strict_client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = utf8_path});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_submit_status>(strict_submit));
+    EXPECT_EQ(std::get<ruvia::http_submit_status>(strict_submit), ruvia::http_submit_status::invalid_message);
+
+    auto proxy_client = ruvia::http2_connection::client({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    const auto proxy_submit = proxy_client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = utf8_path});
+    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(proxy_submit));
+
+    EXPECT_THROW((void)ruvia::http2_connection::server({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http2_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
+}
+
 namespace http2_receive_metadata_test {
 
 template <typename value_type>

@@ -10,6 +10,7 @@
 #include "http_authority.h"
 #include "http_message.h"
 #include "http_status.h"
+#include "http_uri.h"
 
 namespace ruvia {
 // Outbound HTTP redirect protocol helpers.
@@ -53,6 +54,7 @@ enum class http_client_redirect_resolution_error : std::uint8_t {
 struct http_client_redirect_target_options final {
     borrowed_text current_target_{};
     borrowed_text location_{};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 // A followable redirect destination: the resolved origin plus the origin-form

@@ -41,6 +41,7 @@ public:
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
     [[nodiscard]] ::ruvia::stop_token stop_token() const noexcept;
+    [[nodiscard]] ::ruvia::stop_token worker_stop_token() const noexcept;
 
 private:
     friend class detail::web_worker_dispatch;

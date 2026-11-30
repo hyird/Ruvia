@@ -8,6 +8,7 @@
 
 #include "borrowed_text.h"
 #include "http_content_length.h"
+#include "http_header.h"
 #include "http_message.h"
 #include "http_range.h"
 #include "http_status.h"
@@ -55,8 +56,13 @@ struct http_conditional_headers final {
 // Repeated If-Modified-Since and If-Unmodified-Since lines are ignored as
 // invalid date conditions (RFC 9110 sections 13.1.3 and 13.1.4); their views
 // are empty here rather than exposing the last line as an effective condition.
-[[nodiscard]] http_conditional_headers get_http_conditional_headers(const http_request& request RUVIA_LIFETIMEBOUND) noexcept;
-http_conditional_headers get_http_conditional_headers(const http_request&&) = delete;
+// Returned views borrow the underlying header storage (not the temporary
+// http_header_range_view wrapper); only lvalue owners and borrowed ranges may
+// be passed.
+[[nodiscard]] http_conditional_headers get_http_conditional_headers(const http_header_range_view& headers) noexcept;
+template <typename source_type>
+    requires(http_header_field_source<source_type> && !detail::http_borrowed_header_source<source_type>)
+http_conditional_headers get_http_conditional_headers(source_type&&) = delete;
 
 // One entity-tag precondition field's outcome, accumulated across every field
 // line of that name. `valid` is false for a malformed field, which the caller
@@ -80,7 +86,7 @@ struct http_etag_preconditions final {
     http_etag_field_condition if_none_match_;
 };
 
-[[nodiscard]] http_etag_preconditions get_http_etag_preconditions(const http_request& request, std::string_view etag) noexcept;
+[[nodiscard]] http_etag_preconditions get_http_etag_preconditions(const http_header_range_view& headers, std::string_view etag) noexcept;
 
 // If-Modified-Since / If-Unmodified-Since: the "<=" comparisons of RFC 9110
 // section 13.1.3 and 13.1.4. A malformed date is ignored.

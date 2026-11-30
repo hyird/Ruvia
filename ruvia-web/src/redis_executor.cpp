@@ -481,6 +481,18 @@ task<std::optional<redis_key_value>> redis_executor::brpop(std::span<const std::
     return execute_mapped<std::optional<redis_key_value>>(blocking_pool(), detail::redis_blocking_pop_args("BRPOP", keys, wait), detail::decode_redis_blocking_pop_reply, reply_timeout);
 }
 
+task<std::optional<std::vector<redis_stream_read_result>>> redis_executor::xread(std::span<const redis_stream_read_view> streams, redis_xread_options options) const {
+    registration_.require_active();
+    auto args = detail::redis_xread_args(streams, options);
+    auto* selected_pool = &pool();
+    std::optional<timeout_duration> reply_timeout;
+    if (options.block_.has_value()) {
+        selected_pool = &blocking_pool();
+        reply_timeout = redis_block_reply_timeout(detail::request_bound_options(operation_options_, request_stop_), *options.block_);
+    }
+    return execute_mapped<std::optional<std::vector<redis_stream_read_result>>>(*selected_pool, std::move(args), detail::decode_redis_stream_read_reply, reply_timeout);
+}
+
 task<std::optional<std::vector<redis_stream_read_result>>> redis_executor::xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options) const {
     registration_.require_active();
     auto args = detail::redis_xread_group_args(group, consumer, streams, options);
@@ -490,7 +502,7 @@ task<std::optional<std::vector<redis_stream_read_result>>> redis_executor::xread
         selected_pool = &blocking_pool();
         reply_timeout = redis_block_reply_timeout(detail::request_bound_options(operation_options_, request_stop_), *options.block_);
     }
-    return execute_mapped<std::optional<std::vector<redis_stream_read_result>>>(*selected_pool, std::move(args), detail::decode_redis_xread_group_reply, reply_timeout);
+    return execute_mapped<std::optional<std::vector<redis_stream_read_result>>>(*selected_pool, std::move(args), detail::decode_redis_stream_read_reply, reply_timeout);
 }
 
 redis_pipeline redis_executor::pipeline() const {
@@ -985,6 +997,14 @@ auto redis_command_set<surface_type>::script_exists_command(command_surface& sel
 }
 
 template <typename surface_type>
+auto redis_command_set<surface_type>::info_command(command_surface& self, std::string_view section) -> reply<std::string> {
+    if (section.empty()) {
+        return typed<std::string>(self, detail::make_owned_redis_command({"INFO"}), detail::take_redis_string);
+    }
+    return typed<std::string>(self, detail::make_owned_redis_command({"INFO", section}), detail::take_redis_string);
+}
+
+template <typename surface_type>
 auto redis_command_set<surface_type>::publish_command(command_surface& self, std::string_view channel, std::string_view payload) -> reply<std::int64_t> {
     return typed<std::int64_t>(self, detail::make_owned_redis_command({"PUBLISH", channel, payload}), detail::decode_redis_integer);
 }
@@ -1185,6 +1205,47 @@ redis_owned_command redis_blocking_pop_args(std::string_view command, std::span<
             emit(key);
         }
         emit(timeout_text);
+    });
+}
+
+redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> streams, const redis_xread_options& options) {
+    if (streams.empty()) {
+        throw std::invalid_argument("redis xread requires at least one stream");
+    }
+    for (const auto& stream : streams) {
+        if (stream.stream_.empty() || stream.id_.empty()) {
+            throw std::invalid_argument("redis xread stream and id must not be empty");
+        }
+    }
+    std::array<char, max_decimal_size> count_scratch{};
+    std::string_view count_text;
+    if (options.count_.has_value()) {
+        count_text = format_decimal(count_scratch, options.count_->value());
+    }
+    std::array<char, max_decimal_size> block_scratch{};
+    std::string_view block_text = "0";
+    if (options.block_.has_value()) {
+        if (const auto duration = options.block_->duration(); duration.has_value()) {
+            block_text = format_decimal(block_scratch, static_cast<std::int64_t>(duration->count()));
+        }
+    }
+    return encode_redis_command([&](const auto& emit) {
+        emit("XREAD");
+        if (options.count_.has_value()) {
+            emit("COUNT");
+            emit(count_text);
+        }
+        if (options.block_.has_value()) {
+            emit("BLOCK");
+            emit(block_text);
+        }
+        emit("STREAMS");
+        for (const auto& stream : streams) {
+            emit(stream.stream_.view());
+        }
+        for (const auto& stream : streams) {
+            emit(stream.id_.view());
+        }
     });
 }
 

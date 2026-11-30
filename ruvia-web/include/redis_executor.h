@@ -198,6 +198,11 @@ public:
 static_assert(std::is_trivially_copyable_v<redis_positive_count>);
 static_assert(sizeof(redis_positive_count) == sizeof(std::uint64_t));
 
+struct redis_xread_options final {
+    std::optional<redis_positive_count> count_{};
+    std::optional<redis_block_wait> block_{};
+};
+
 struct redis_xread_group_options final {
     std::optional<redis_positive_count> count_{};
     std::optional<redis_block_wait> block_{};
@@ -756,6 +761,7 @@ private:                                                                        
 #define RUVIA_REDIS_FORWARD(...) __VA_OPT__(, ) __VA_ARGS__
     RUVIA_REDIS_COMMAND(void, ping, (), (), ())
     RUVIA_REDIS_COMMAND(std::string, ping, (std::string_view message), (std::string_view message), (message))
+    RUVIA_REDIS_COMMAND(std::string, info, (std::string_view section = {}), (std::string_view section), (section))
     RUVIA_REDIS_COMMAND(std::optional<std::string>, get, (std::string_view key), (std::string_view key), (key))
     RUVIA_REDIS_COMMAND(std::vector<std::optional<std::string>>, mget, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
     RUVIA_REDIS_COMMAND(redis_set_result, set, (std::string_view key, std::string_view value, redis_set_options options = {}), (std::string_view key, std::string_view value, redis_set_options options), (key, value, options))
@@ -1336,6 +1342,11 @@ public:
     }
     [[nodiscard]] task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
     task<std::optional<redis_key_value>> brpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
+    // std::nullopt is the server's nil reply: no stream returned an entry.
+    // With options.block_ set, runs on the blocking pool (requiring a stop_token
+    // or finite timeout); without block_, runs on the regular pool.
+    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread(std::span<const redis_stream_read_view> streams, redis_xread_options options = {}) const;
+    task<std::optional<std::vector<redis_stream_read_result>>> xread(std::initializer_list<redis_stream_read_view> streams, redis_xread_options options = {}) const = delete;
     // std::nullopt is the server's nil reply: no stream returned an entry.
     [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const;
     task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::initializer_list<redis_stream_read_view> streams, redis_xread_group_options options = {}) const = delete;

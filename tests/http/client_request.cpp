@@ -1374,6 +1374,49 @@ TEST(Ruvia, http_client_redirect_target_options_accept_named_owners_and_copy_int
     }
 }
 
+TEST(Ruvia, http_client_redirect_and_http1_writer_honor_proxy_preserve_utf8_policy) {
+    const auto origin = origin_for("example.com", 80);
+    constexpr std::string_view current = "/\xE7\x9B\xAE\xE5\xBD\x95/[a]/item";
+    constexpr std::string_view location = "../\xE6\x96\xB0|b?q=\xE5\x80\xBC#\xE9\x94\x9A";
+
+    const auto strict = resolve_http_client_redirect_target(origin, {.current_target_ = current, .location_ = location});
+    ASSERT_TRUE(std::holds_alternative<http_client_redirect_resolution_error>(strict));
+    EXPECT_EQ(std::get<http_client_redirect_resolution_error>(strict), http_client_redirect_resolution_error::invalid_current_target);
+
+    const auto proxy = resolve_http_client_redirect_target(origin, {
+                                                                       .current_target_ = current,
+                                                                       .location_ = location,
+                                                                       .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8,
+                                                                   });
+    const auto* resolved = std::get_if<http_client_resolved_redirect>(&proxy);
+    ASSERT_NE(resolved, nullptr);
+    EXPECT_EQ(resolved->target(), std::string_view("/\xE7\x9B\xAE\xE5\xBD\x95/\xE6\x96\xB0|b?q=\xE5\x80\xBC"));
+
+    for (const std::string_view bad_loc : {"/a\\b", "/%00", "/%ZZ", "/\x80", "/ok#\xFF"}) {
+        const auto failed = resolve_http_client_redirect_target(origin, {
+                                                                            .current_target_ = current,
+                                                                            .location_ = bad_loc,
+                                                                            .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8,
+                                                                        });
+        ASSERT_TRUE(std::holds_alternative<http_client_redirect_resolution_error>(failed)) << bad_loc;
+        EXPECT_EQ(std::get<http_client_redirect_resolution_error>(failed), http_client_redirect_resolution_error::invalid_location);
+    }
+
+    std::array<char, 512> head{};
+    const auto strict_prepared = ruvia::prepare_http1_client_request(origin, {.method_ = "GET", .target_ = current}, head);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(strict_prepared));
+    EXPECT_EQ(std::get<ruvia::http1_client_request_prepare_error>(strict_prepared), ruvia::http1_client_request_prepare_error::invalid_target);
+
+    const auto proxy_prepared = ruvia::prepare_http1_client_request(origin, {.method_ = "GET", .target_ = current}, head, {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    const auto* ok = std::get_if<ruvia::prepared_http1_client_request>(&proxy_prepared);
+    ASSERT_NE(ok, nullptr);
+    EXPECT_TRUE(ok->head().starts_with(std::string("GET ") + std::string(current) + " HTTP/1.1\r\n"));
+
+    const auto bad_policy = ruvia::prepare_http1_client_request(origin, {.method_ = "GET", .target_ = "/ok"}, head, {.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(bad_policy));
+    EXPECT_EQ(std::get<ruvia::http1_client_request_prepare_error>(bad_policy), ruvia::http1_client_request_prepare_error::invalid_target);
+}
+
 namespace {
 
 ruvia::http1_request_content_writer chunked_request_writer() {

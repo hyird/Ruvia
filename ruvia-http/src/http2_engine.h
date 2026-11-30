@@ -239,7 +239,7 @@ struct http2_header_decode_context final {
     return true;
 }
 
-[[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value) {
+[[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
     if (!http2_accumulate_header_list_bytes(context_value, name, value)) {
         return false;
     }
@@ -288,7 +288,7 @@ struct http2_header_decode_context final {
             return true;
         }
         if (name == ":path") {
-            if (stream.has_path() || value.empty()) {
+            if (stream.has_path() || value.empty() || (value != "*" && !is_valid_binary_request_path_components(value, target_policy))) {
                 return false;
             }
             stream.assign_request_path(value);
@@ -1432,6 +1432,7 @@ private:
     http2_local_connection_state local_connection_state_;
     http2_local_settings local_settings_{};
     http_connection_role role_{http_connection_role::server};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     bool enable_push_{false};
     bool receive_origin_advertisements_{false};
     bool receive_frame_metadata_{false};

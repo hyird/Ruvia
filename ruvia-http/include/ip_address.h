@@ -216,4 +216,55 @@ private:
 
 static_assert(std::is_trivially_copyable_v<ip_cidr>);
 
+// An IPv4 or IPv6 CIDR prefix ("<address>/<prefix_length>"). Unlike ip_cidr,
+// parsing requires an explicit "/<length>" suffix and retains nonzero host bits
+// in address() so callers can inspect has_host_bits() or normalize with
+// masked(). IPv6 zones (including "%0") are rejected. Same-family containment
+// checks ignore host bits in this prefix and peer IPv6 scope IDs; call
+// address.normalized_ipv4() first if IPv4-mapped IPv6 addresses should match
+// IPv4 prefixes.
+class ip_prefix final {
+public:
+    // 0.0.0.0/0
+    constexpr ip_prefix() noexcept = default;
+
+    [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
+    explicit ip_prefix(std::string_view text);
+
+    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, std::uint8_t prefix_length) noexcept;
+    ip_prefix(const ip_address& address, std::uint8_t prefix_length);
+
+    [[nodiscard]] constexpr ip_address address() const noexcept {
+        return address_;
+    }
+    [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept {
+        return prefix_length_;
+    }
+
+    [[nodiscard]] bool has_host_bits() const noexcept;
+    [[nodiscard]] ip_prefix masked() const noexcept;
+
+    [[nodiscard]] bool contains(const ip_address& address) const noexcept;
+    [[nodiscard]] bool contains(std::string_view address_text) const noexcept;
+
+    static constexpr std::size_t max_text_size = ip_address::max_text_size + 4;
+
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] std::string to_string() const;
+
+    friend constexpr bool operator==(const ip_prefix&, const ip_prefix&) noexcept = default;
+
+private:
+    struct checked_tag final {};
+
+    constexpr ip_prefix(ip_address address, std::uint8_t prefix_length, checked_tag) noexcept :
+        address_(address),
+        prefix_length_(prefix_length) {}
+
+    ip_address address_{};
+    std::uint8_t prefix_length_{0};
+};
+
+static_assert(std::is_trivially_copyable_v<ip_prefix>);
+
 }  // namespace ruvia

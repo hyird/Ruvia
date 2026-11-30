@@ -164,6 +164,14 @@ void apply_parsed_request_target(http_request& request, const request_target_vie
 http1_server_request_parser::http1_server_request_parser() noexcept :
     request_(http_request_access::make()) {}
 
+http1_server_request_parser::http1_server_request_parser(http1_server_request_parser_options options) :
+    request_(http_request_access::make()),
+    request_target_policy_(options.request_target_policy_) {
+    if (!detail::is_valid_http_request_target_policy(request_target_policy_)) {
+        throw std::invalid_argument("invalid HTTP/1 request target policy");
+    }
+}
+
 http_request http1_server_request_parser::take_request() && noexcept {
     return std::exchange(request_, http_request_access::make());
 }
@@ -267,7 +275,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // not condition trailers on it), so a bare TE is simply ignored.
 
     request_target_view target_view;
-    if (!parse_request_target(known_method, target, target_view)) {
+    if (!parse_request_target(known_method, target, target_view, request_target_policy_)) {
         return fail(http_parse_error::invalid_request_target);
     }
     apply_parsed_request_target(request_, target_view);
@@ -344,7 +352,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
 
 namespace {
 
-[[nodiscard]] http_request make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body) {
+[[nodiscard]] http_request make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
     const auto method_view = method.view();
     const auto target_text = target.view();
     if (!is_valid_http_method_token(method_view)) {
@@ -362,14 +370,14 @@ namespace {
 
     request_target_view target_view;
     if (!explicit_protocol.empty()) {
-        if (!detail::is_valid_origin_form_target(target_text)) {
+        if (!detail::is_valid_origin_form_target(target_text, target_policy)) {
             throw make_http_protocol_error(http_parse_error::invalid_request_target);
         }
         const auto separator = target_text.find('?');
         target_view.path_ = separator == std::string_view::npos ? target_text : target_text.substr(0, separator);
         target_view.query_ = separator == std::string_view::npos ? std::string_view{} : target_text.substr(separator + 1);
         target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
-    } else if (!parse_request_target(request.known_method(), target_text, target_view)) {
+    } else if (!parse_request_target(request.known_method(), target_text, target_view, target_policy)) {
         throw make_http_protocol_error(http_parse_error::invalid_request_target);
     }
     if (!explicit_scheme.empty()) {
@@ -438,7 +446,7 @@ http_request make_http_request(borrowed_text method, borrowed_text target, argum
 }
 
 http_request make_http_request(const http_request_options& options) {
-    return make_http_request_impl(options.method_, options.target_, options.protocol_version_, options.scheme_, options.authority_, options.protocol_, options.headers_.view(), options.body_);
+    return make_http_request_impl(options.method_, options.target_, options.protocol_version_, options.scheme_, options.authority_, options.protocol_, options.headers_.view(), options.body_, options.request_target_policy_);
 }
 
 bool should_drop_invalid_cleartext_http1_input(std::string_view buffer, http_parse_error error) noexcept {

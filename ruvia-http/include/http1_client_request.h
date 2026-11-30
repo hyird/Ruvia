@@ -19,6 +19,7 @@
 #include "http_message.h"
 #include "http_request_content_plan.h"
 #include "http_request_head_view.h"
+#include "http_uri.h"
 #include "ip_address.h"
 
 namespace ruvia {
@@ -93,6 +94,7 @@ enum class http1_request_target_form : std::uint8_t {
 struct http1_client_request_wire_policy final {
     http1_close_policy close_policy_{http1_close_policy::allow_reuse};
     http1_request_target_form target_form_{http1_request_target_form::origin};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 enum class http1_client_request_prepare_error : std::uint8_t {

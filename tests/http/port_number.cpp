@@ -260,3 +260,42 @@ TEST(RuviaHttp, full_url_decomposition_rejects_invalid_components) {
     }
     EXPECT_FALSE(ruvia::parse_http_url(std::string_view("http://example.test/a\0b", 23)));
 }
+
+TEST(RuviaHttp, full_url_proxy_preserve_utf8_allows_visible_ascii_and_valid_utf8) {
+    constexpr ruvia::http_url_parse_options proxy_options{.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8};
+    constexpr std::string_view utf8_url = "https://example.test/\xE4\xB8\xAD\xE6\x96\x87/[v1]|{x}?k=\xE5\x80\xBC&a=<b>#\xE8\x8A\x82^[1]";
+    EXPECT_FALSE(ruvia::parse_http_url(utf8_url));
+    const auto parsed = ruvia::parse_http_url(utf8_url, proxy_options);
+    ASSERT_TRUE(parsed);
+    EXPECT_EQ(parsed->path(), "/\xE4\xB8\xAD\xE6\x96\x87/[v1]|{x}");
+    EXPECT_EQ(parsed->query(), "k=\xE5\x80\xBC&a=<b>");
+    EXPECT_EQ(parsed->fragment(), "\xE8\x8A\x82^[1]");
+
+    for (const std::string_view rejected : {
+             "https://example.test/a b",
+             "https://example.test/a\tb",
+             "https://example.test/a\\b",
+             "https://example.test/%ZZ",
+             "https://example.test/%00",
+             "https://example.test/?q=a\\b",
+             "https://example.test/?q=%2",
+             "https://example.test/#a#b",
+             "https://example.test/#a\\b",
+             "https://example.test/\x80",
+             "https://example.test/\xE2\x82",
+             "https://example.test/\xED\xA0\x80",
+             "https://example.test/?q=\xFF",
+             "https://example.test/#\xC0\xAF",
+         }) {
+        EXPECT_FALSE(ruvia::parse_http_url(rejected, proxy_options)) << rejected;
+    }
+    EXPECT_FALSE(ruvia::parse_http_url(std::string_view("https://example.test/a\x01"
+                                                        "b",
+                                           23),
+        proxy_options));
+    EXPECT_FALSE(ruvia::parse_http_url(std::string_view("https://example.test/a\x7f"
+                                                        "b",
+                                           23),
+        proxy_options));
+    EXPECT_FALSE(ruvia::parse_http_url("https://example.test/ok", ruvia::http_url_parse_options{.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}));
+}

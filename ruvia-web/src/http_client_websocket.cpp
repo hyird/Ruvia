@@ -274,7 +274,7 @@ http_client_websocket_request::http_client_websocket_request(const http_client_r
     headers_(),
     subprotocols_() {
     require_worker();
-    if (!is_valid_http_origin_form_target(path_)) {
+    if (!is_valid_http_origin_form_target(path_, client_.pool_->config().request_target_policy_)) {
         throw std::invalid_argument("WebSocket path must use origin-form");
     }
 }

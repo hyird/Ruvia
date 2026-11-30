@@ -1940,6 +1940,66 @@ TEST(Ruvia, parse_http_date_imf_fixdate) {
     EXPECT_TRUE(!ruvia::parse_http_date("not a date").has_value());
 }
 
+TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
+    using namespace std::chrono;
+    const auto parsed_us = ruvia::parse_rfc3339_utc("2024-02-29T23:59:59.123456Z");
+    ASSERT_TRUE(parsed_us.has_value());
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed_us, ruvia::rfc3339_subsecond_precision::seconds), std::optional<std::string>("2024-02-29T23:59:59Z"));
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed_us, ruvia::rfc3339_subsecond_precision::milliseconds), std::optional<std::string>("2024-02-29T23:59:59.123Z"));
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed_us, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("2024-02-29T23:59:59.123456Z"));
+
+    std::array<char, ruvia::rfc3339_utc_max_size> stack_buf{};
+    EXPECT_EQ(ruvia::format_rfc3339_utc_to(*parsed_us, stack_buf, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string_view>("2024-02-29T23:59:59.123456Z"));
+
+    // Explicit timezone offsets, lowercase 't'/'z', space separator and 1/3/9 fractional digits.
+    const auto with_offset = ruvia::parse_rfc3339_utc("2024-03-01t07:59:59.123456789+08:00");
+    ASSERT_TRUE(with_offset.has_value());
+    EXPECT_EQ(*with_offset, *parsed_us);
+    const auto neg_offset = ruvia::parse_rfc3339_utc("2024-02-29 18:29:59.12z");
+    ASSERT_TRUE(neg_offset.has_value());
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*neg_offset, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("2024-02-29T18:29:59.120000Z"));
+    const auto rollover = ruvia::parse_rfc3339_utc("2024-03-01T00:15:00-01:30");
+    ASSERT_TRUE(rollover.has_value());
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*rollover), std::optional<std::string>("2024-03-01T01:45:00Z"));
+
+    // Pre-1970 negative sys_time and 4-digit year endpoints 0000 / 9999.
+    const auto pre_epoch = ruvia::parse_rfc3339_utc("1969-12-31T23:59:59.500000Z");
+    ASSERT_TRUE(pre_epoch.has_value());
+    EXPECT_EQ(pre_epoch->time_since_epoch().count(), -500000LL);
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*pre_epoch, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("1969-12-31T23:59:59.500000Z"));
+    const auto year_zero = ruvia::parse_rfc3339_utc("0000-01-01T00:00:00Z");
+    ASSERT_TRUE(year_zero.has_value());
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*year_zero), std::optional<std::string>("0000-01-01T00:00:00Z"));
+    const auto year_max = ruvia::parse_rfc3339_utc("9999-12-31T23:59:59.999999Z");
+    ASSERT_TRUE(year_max.has_value());
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*year_max, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("9999-12-31T23:59:59.999999Z"));
+
+    // Out-of-range years and invalid precision enum fail closed.
+    EXPECT_FALSE(ruvia::format_rfc3339_utc(*year_zero - microseconds{1}).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc(*year_max + microseconds{1}).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc(*parsed_us, static_cast<ruvia::rfc3339_subsecond_precision>(9)).has_value());
+
+    for (const std::string_view bad : {
+             "",
+             "2024-02-29T23:59:59",
+             "2023-02-29T00:00:00Z",
+             "1900-02-29T00:00:00Z",
+             "2024-13-01T00:00:00Z",
+             "2024-01-32T00:00:00Z",
+             "2024-01-01T24:00:00Z",
+             "2024-01-01T00:60:00Z",
+             "2024-01-01T00:00:60Z",
+             "2024-01-01T00:00:00.Z",
+             "2024-01-01T00:00:00.1234567890Z",
+             "2024-01-01T00:00:00+24:00",
+             "2024-01-01T00:00:00+00:60",
+             "2024-01-01T00:00:00Z ",
+             " 2024-01-01T00:00:00Z",
+         }) {
+        EXPECT_FALSE(ruvia::parse_rfc3339_utc(bad).has_value()) << bad;
+    }
+}
+
 TEST(Ruvia, protocol_error_preserves_static_code_and_copies_message) {
     const ruvia::http_protocol_error failure(ruvia::http_status::bad_request, ruvia::static_text{"invalid_request"}, std::string("invalid request"));
     EXPECT_EQ(failure.code(), "invalid_request");

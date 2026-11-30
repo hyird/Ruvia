@@ -394,7 +394,7 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     } : nullptr, .field_observer_ = services_.options_.http3_field_ ? +[](void* target, const http3_field_metadata& metadata) noexcept {
         const auto& self = *static_cast<http3_session*>(target);
         self.services_.options_.http3_field_(server_observation_access::http3_field(self.connection_id_, metadata));
-    } : nullptr, .observer_context_ = this};
+    } : nullptr, .observer_context_ = this, .request_target_policy_ = server.request_target_policy_};
     connection_.emplace(http3_quic_connection::server({
         .configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks,
         .owner_callbacks_ = {.get_new_connection_id_ = new_connection_id, .remove_connection_id_ = remove_connection_id},

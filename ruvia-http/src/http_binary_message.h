@@ -374,12 +374,18 @@ private:
     return path != "*" || method == http_known_method::options;
 }
 
-[[nodiscard]] inline bool http_binary_is_valid_regular_request_path(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
-    return http_binary_request_path_matches_method_and_scheme(method, scheme, path) && (path.empty() || path == "*" || is_valid_origin_form_target(path));
+[[nodiscard]] inline bool http_binary_is_valid_regular_request_path(http_known_method method, std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
+    if (!is_valid_http_request_target_policy(target_policy)) {
+        return false;
+    }
+    return http_binary_request_path_matches_method_and_scheme(method, scheme, path) && (path.empty() || path == "*" || is_valid_origin_form_target(path, target_policy));
 }
 
-[[nodiscard]] inline bool http_binary_is_valid_extended_connect_path(std::string_view scheme, std::string_view path) noexcept {
-    return http_binary_request_path_matches_method_and_scheme(http_known_method::connect, scheme, path) && (path.empty() || is_valid_origin_form_target(path));
+[[nodiscard]] inline bool http_binary_is_valid_extended_connect_path(std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
+    if (!is_valid_http_request_target_policy(target_policy)) {
+        return false;
+    }
+    return http_binary_request_path_matches_method_and_scheme(http_known_method::connect, scheme, path) && (path.empty() || is_valid_origin_form_target(path, target_policy));
 }
 
 [[nodiscard]] inline bool http_binary_is_valid_outbound_method(std::string_view method, http_known_method known_method) noexcept {
@@ -426,13 +432,13 @@ private:
 // `limit`. Returns the :protocol value to send, or no value for an invalid
 // request. A websocket request needs an HTTP(S) scheme, carries no Host field
 // and offers a valid WebSocket handshake.
-[[nodiscard]] inline std::optional<std::string_view> http_binary_validate_extended_connect_request(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source, std::uint64_t limit) noexcept {
+[[nodiscard]] inline std::optional<std::string_view> http_binary_validate_extended_connect_request(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source, std::uint64_t limit, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
     const auto encoded_protocol = http_canonical_extended_connect_protocol(protocol);
     const bool websocket = encoded_protocol == "websocket";
     const auto default_port = http_uri_scheme_default_port(scheme);
     binary_field_section_size section_size(limit);
     request_field_state fields{request_field_framing::binary};
-    if (!is_valid_http_header_name(protocol) || !is_valid_uri_scheme(scheme) || (websocket && default_port == 0) || !is_valid_binary_request_authority(scheme, authority) || !http_binary_is_valid_extended_connect_path(scheme, path) || !section_size.add(":method", "CONNECT") || !section_size.add(":protocol", encoded_protocol) || !section_size.add(":scheme", scheme) || !section_size.add(":authority", authority) || !section_size.add(":path", path) ||
+    if (!is_valid_http_header_name(protocol) || !is_valid_uri_scheme(scheme) || (websocket && default_port == 0) || !is_valid_binary_request_authority(scheme, authority) || !http_binary_is_valid_extended_connect_path(scheme, path, target_policy) || !section_size.add(":method", "CONNECT") || !section_size.add(":protocol", encoded_protocol) || !section_size.add(":scheme", scheme) || !section_size.add(":authority", authority) || !section_size.add(":path", path) ||
         !http_binary_are_valid_outbound_request_headers(authority, default_port, headers,
             /*allow_host=*/!websocket,
             /*allow_trailers=*/false, section_size, fields, source,
@@ -442,8 +448,8 @@ private:
     return encoded_protocol;
 }
 
-[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_request_head(std::string_view method, http_known_method known_method, std::string_view scheme, std::uint16_t default_port, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_indication content_indication, std::string_view content_length_value, http_client_request_expectation expectation, http_request_field_source source, std::uint64_t limit) noexcept {
-    if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path) || (!authority.has_value() && binary_regular_request_requires_authority(scheme, path))) {
+[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_request_head(std::string_view method, http_known_method known_method, std::string_view scheme, std::uint16_t default_port, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_indication content_indication, std::string_view content_length_value, http_client_request_expectation expectation, http_request_field_source source, std::uint64_t limit, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
+    if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path, target_policy) || (!authority.has_value() && binary_regular_request_requires_authority(scheme, path))) {
         return false;
     }
     // An asterisk-form target carries no authority information; binary senders

@@ -53,6 +53,8 @@ namespace redis_client_test {
 template <typename surface_type>
 concept const_redis_commands = requires(const surface_type& redis, std::span<const std::string_view> keys, std::span<const ruvia::redis_stream_read_view> streams) {
     redis.ping();
+    redis.info();
+    redis.info("memory");
     redis.set("key", "value");
     redis.mget("a", "b");
     redis.mget(keys);
@@ -61,6 +63,7 @@ concept const_redis_commands = requires(const surface_type& redis, std::span<con
     redis.command("GET", "key");
     redis.blpop(keys, ruvia::redis_block_wait::indefinitely());
     redis.brpop("key", ruvia::redis_block_wait::indefinitely());
+    redis.xread(streams);
     redis.xread_group("group", "consumer", streams);
 };
 
@@ -163,9 +166,11 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
             EXPECT_TRUE(std::chrono::steady_clock::now() - started >= timeout);
         };
         co_await expect_timeout(bounded.blpop(keys, ruvia::redis_block_wait::for_duration(std::chrono::seconds(1))));
+        co_await expect_timeout(bounded.xread(streams, {.block_ = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds(10))}));
         co_await expect_timeout(bounded.xread_group("workers", "consumer", streams, {.block_ = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds(10))}));
         const auto huge_wait = ruvia::redis_block_wait::for_duration(std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()});
         co_await expect_timeout(bounded.blpop(keys, huge_wait));
+        co_await expect_timeout(bounded.xread(streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.xread_group("workers", "consumer", streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.command("BLPOP", "queue", "1"));
 
@@ -192,12 +197,18 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
                 (void)redis.scan({.count_ = invalid});
             }));
             EXPECT_TRUE(throws_invalid_argument([&] {
+                (void)redis.xread(streams, {.count_ = invalid});
+            }));
+            EXPECT_TRUE(throws_invalid_argument([&] {
                 (void)redis.xread_group("workers", "consumer", streams, {.count_ = invalid});
             }));
         }
         for (const auto invalid : {static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) + 1, (std::numeric_limits<std::uint64_t>::max)()}) {
             EXPECT_TRUE(throws_invalid_argument([&] {
                 (void)redis.scan({.count_ = invalid});
+            }));
+            EXPECT_TRUE(throws_invalid_argument([&] {
+                (void)redis.xread(streams, {.count_ = invalid});
             }));
             EXPECT_TRUE(throws_invalid_argument([&] {
                 (void)redis.xread_group("workers", "consumer", streams, {.count_ = invalid});
@@ -221,9 +232,11 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
             }
             EXPECT_TRUE(rejected);
         };
+        co_await expect_cancelled(cancelled.xread(streams, {.block_ = ruvia::redis_block_wait::indefinitely()}));
         co_await expect_cancelled(cancelled.xread_group("workers", "consumer", streams, {.block_ = ruvia::redis_block_wait::indefinitely()}));
         co_await expect_cancelled(cancelled.blpop(keys, ruvia::redis_block_wait::indefinitely()));
         co_await expect_cancelled(cancelled.blpop(keys, huge_wait));
+        co_await expect_cancelled(cancelled.xread(streams, {.block_ = huge_wait}));
         co_await expect_cancelled(cancelled.xread_group("workers", "consumer", streams, {.block_ = huge_wait}));
         co_await expect_cancelled(cancelled.command("BLPOP", "queue", "0"));
     });
@@ -1963,6 +1976,8 @@ concept redis_executor_allows_blpop_init_list = requires(const exec_type& ex, ru
 template <typename exec_type>
 concept redis_executor_allows_brpop_init_list = requires(const exec_type& ex, ruvia::redis_block_wait w) { ex.brpop(std::initializer_list<std::string_view>{}, w); };
 template <typename exec_type>
+concept redis_executor_allows_xread_init_list = requires(const exec_type& ex) { ex.xread(std::initializer_list<ruvia::redis_stream_read_view>{}); };
+template <typename exec_type>
 concept redis_executor_allows_xread_group_init_list = requires(const exec_type& ex) { ex.xread_group("g", "c", std::initializer_list<ruvia::redis_stream_read_view>{}); };
 
 }  // namespace
@@ -1982,6 +1997,7 @@ TEST(Ruvia, redis_result_types_support_zero_copy_take_and_reject_initializer_lis
     static_assert(redis_stream_read_allows_take<ruvia::redis_stream_read_result>);
     static_assert(!redis_executor_allows_blpop_init_list<ruvia::redis_executor>);
     static_assert(!redis_executor_allows_brpop_init_list<ruvia::redis_executor>);
+    static_assert(!redis_executor_allows_xread_init_list<ruvia::redis_executor>);
     static_assert(!redis_executor_allows_xread_group_init_list<ruvia::redis_executor>);
 
     auto& io_context = ruvia::test::new_test_io_context();
@@ -2022,4 +2038,235 @@ TEST(Ruvia, redis_result_types_support_zero_copy_take_and_reject_initializer_lis
         EXPECT_THROW((void)std::move(arr_reply).take_array(), std::logic_error);
     });
     peer.join();
+}
+
+TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool) {
+    using namespace std::chrono_literals;
+    const auto stream_reply = std::string(
+        "*2\r\n"
+        "*2\r\n$7\r\nstreamA\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nk\r\n$1\r\nv\r\n"
+        "*2\r\n$7\r\nstreamB\r\n*1\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+    const std::string info_all = "# Server\r\nredis_version:7.0.0\r\n";
+    const std::string info_mem = "# Memory\r\nused_memory:1024\r\n";
+
+    // Serve two concurrent connections so the test directly verifies that
+    // non-blocking xread/info use the regular pool (connection 0) while
+    // blocking xread uses the separate blocking pool (connection 1).
+    struct two_pool_redis_peer final {
+        struct connection_state final {
+            asio::ip::tcp::socket socket_;
+            std::vector<std::string> replies_;
+            std::vector<std::vector<std::string>> commands_{};
+            std::string input_{};
+            std::array<char, 1024> buffer_{};
+            std::size_t next_reply_{0};
+
+            connection_state(asio::io_context& io, std::vector<std::string> replies) :
+                socket_(io),
+                replies_(std::move(replies)) {}
+        };
+
+        two_pool_redis_peer(std::vector<std::string> regular_replies, std::vector<std::string> blocking_replies) :
+            acceptor_(io_, {asio::ip::tcp::v4(), 0}),
+            conns_{
+                std::make_shared<connection_state>(io_, std::move(regular_replies)),
+                std::make_shared<connection_state>(io_, std::move(blocking_replies)),
+            } {
+            accept_next(0);
+            thread_ = std::thread([this] {
+                io_.run();
+            });
+        }
+
+        ~two_pool_redis_peer() {
+            stop();
+        }
+
+        [[nodiscard]] std::uint16_t port() const {
+            return acceptor_.local_endpoint().port();
+        }
+
+        void stop() {
+            if (!stopped_.exchange(true)) {
+                asio::post(io_, [this] {
+                    std::error_code ec;
+                    acceptor_.close(ec);
+                    for (auto& conn : conns_) {
+                        conn->socket_.close(ec);
+                    }
+                });
+            }
+            if (thread_.joinable()) {
+                thread_.join();
+            }
+        }
+
+        static bool take_command(std::string& input, std::vector<std::string>& args) {
+            std::size_t pos = 0;
+            const auto read_line = [&](char prefix, std::size_t& number) {
+                if (pos >= input.size() || input[pos] != prefix) {
+                    return false;
+                }
+                const auto end = input.find("\r\n", pos);
+                if (end == std::string::npos) {
+                    return false;
+                }
+                number = std::stoul(std::string(std::string_view(input).substr(pos + 1, end - pos - 1)));
+                pos = end + 2;
+                return true;
+            };
+            std::size_t count = 0;
+            if (!read_line('*', count)) {
+                return false;
+            }
+            std::vector<std::string> parsed{};
+            for (std::size_t i = 0; i < count; ++i) {
+                std::size_t length = 0;
+                if (!read_line('$', length) || input.size() < pos + length + 2) {
+                    return false;
+                }
+                parsed.emplace_back(input, pos, length);
+                pos += length + 2;
+            }
+            input.erase(0, pos);
+            args = std::move(parsed);
+            return true;
+        }
+
+        void accept_next(std::size_t index) {
+            if (index >= conns_.size()) {
+                return;
+            }
+            auto conn = conns_[index];
+            acceptor_.async_accept(conn->socket_, [this, index, conn](const std::error_code& ec) {
+                if (ec) {
+                    return;
+                }
+                read_loop(conn);
+                accept_next(index + 1);
+            });
+        }
+
+        void read_loop(const std::shared_ptr<connection_state>& conn) {
+            conn->socket_.async_read_some(asio::buffer(conn->buffer_), [this, conn](const std::error_code& ec, std::size_t bytes) {
+                if (ec) {
+                    return;
+                }
+                conn->input_.append(conn->buffer_.data(), bytes);
+                std::vector<std::string> args{};
+                while (take_command(conn->input_, args)) {
+                    conn->commands_.push_back(args);
+                    const std::string reply(conn->next_reply_ < conn->replies_.size() ? conn->replies_[conn->next_reply_++] : std::string("-ERR unscripted\r\n"));
+                    std::error_code write_ec;
+                    asio::write(conn->socket_, asio::buffer(reply), write_ec);
+                    if (write_ec) {
+                        return;
+                    }
+                }
+                read_loop(conn);
+            });
+        }
+
+        asio::io_context io_;
+        asio::ip::tcp::acceptor acceptor_;
+        std::array<std::shared_ptr<connection_state>, 2> conns_;
+        std::atomic<bool> stopped_{false};
+        std::thread thread_;
+    };
+
+    auto& io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    two_pool_redis_peer peer(
+        {
+            stream_reply,
+            redis_client_test::redis_bulk_reply(info_all),
+            redis_client_test::redis_bulk_reply(info_mem),
+            redis_client_test::redis_bulk_reply(info_mem),
+        },
+        {
+            "$-1\r\n",
+            stream_reply,
+        });
+    ruvia::redis_client client(worker.loop(), {
+                                                  .host_ = "127.0.0.1",
+                                                  .port_ = peer.port(),
+                                                  .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                  .pool_size_per_worker_ = 1,
+                                                  .blocking_pool_size_per_worker_ = 1,
+                                              });
+    ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        const std::array<ruvia::redis_stream_read_view, 0> empty_streams{};
+        const std::array invalid_stream{ruvia::redis_stream_read_view{.stream_ = "", .id_ = "0"}};
+        const std::array invalid_id{ruvia::redis_stream_read_view{.stream_ = "streamA", .id_ = ""}};
+        EXPECT_THROW((void)redis.xread(empty_streams), std::invalid_argument);
+        EXPECT_THROW((void)redis.xread(invalid_stream), std::invalid_argument);
+        EXPECT_THROW((void)redis.xread(invalid_id), std::invalid_argument);
+
+        const std::array streams{
+            ruvia::redis_stream_read_view{.stream_ = "streamA", .id_ = "0-0"},
+            ruvia::redis_stream_read_view{.stream_ = "streamB", .id_ = "1-0"},
+        };
+
+        // Non-blocking xread runs on the regular pool (connection 0).
+        const auto non_blocking = co_await redis.xread(streams, {.count_ = ruvia::redis_positive_count(5)});
+        EXPECT_TRUE(non_blocking.has_value());
+        if (non_blocking.has_value()) {
+            EXPECT_EQ(non_blocking->size(), std::size_t{2});
+            if (non_blocking->size() == 2) {
+                EXPECT_EQ((*non_blocking)[0].stream(), "streamA");
+                EXPECT_EQ((*non_blocking)[0].entries().size(), std::size_t{1});
+                if (!(*non_blocking)[0].entries().empty()) {
+                    EXPECT_EQ((*non_blocking)[0].entries()[0].id(), "1-0");
+                    EXPECT_EQ((*non_blocking)[0].entries()[0].fields().size(), std::size_t{1});
+                    if (!(*non_blocking)[0].entries()[0].fields().empty()) {
+                        EXPECT_EQ((*non_blocking)[0].entries()[0].fields()[0].key(), "k");
+                        EXPECT_EQ((*non_blocking)[0].entries()[0].fields()[0].value(), "v");
+                    }
+                }
+                EXPECT_EQ((*non_blocking)[1].stream(), "streamB");
+                if (!(*non_blocking)[1].entries().empty()) {
+                    EXPECT_EQ((*non_blocking)[1].entries()[0].id(), "2-0");
+                }
+            }
+        }
+
+        // Blocking xread routes to the blocking pool (connection 1), encodes BLOCK ms/0, and decodes nil as std::nullopt.
+        const auto blocking_nil = co_await redis.with_options({.timeout_ = 2s}).xread(streams, {
+                                                                                                   .count_ = ruvia::redis_positive_count(2),
+                                                                                                   .block_ = ruvia::redis_block_wait::for_duration(250ms),
+                                                                                               });
+        EXPECT_FALSE(blocking_nil.has_value());
+
+        const auto blocking_data = co_await redis.with_options({.timeout_ = 2s}).xread(streams, {
+                                                                                                    .block_ = ruvia::redis_block_wait::indefinitely(),
+                                                                                                });
+        EXPECT_TRUE(blocking_data.has_value());
+        if (blocking_data.has_value()) {
+            EXPECT_EQ(blocking_data->size(), std::size_t{2});
+        }
+
+        // INFO without and with a section, plus inside a pipeline (regular pool, connection 0).
+        EXPECT_EQ(co_await redis.info(), info_all);
+        EXPECT_EQ(co_await redis.info("memory"), info_mem);
+        auto batch = redis.pipeline();
+        batch.info("memory");
+        const auto replies = co_await std::move(batch).exec();
+        EXPECT_EQ(replies.size(), std::size_t{1});
+        if (!replies.empty()) {
+            EXPECT_EQ(replies[0].string(), info_mem);
+        }
+    });
+    peer.stop();
+    const auto& regular_cmds = peer.conns_[0]->commands_;
+    ASSERT_EQ(regular_cmds.size(), std::size_t{4});
+    EXPECT_EQ(regular_cmds[0], (std::vector<std::string>{"XREAD", "COUNT", "5", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
+    EXPECT_EQ(regular_cmds[1], (std::vector<std::string>{"INFO"}));
+    EXPECT_EQ(regular_cmds[2], (std::vector<std::string>{"INFO", "memory"}));
+    EXPECT_EQ(regular_cmds[3], (std::vector<std::string>{"INFO", "memory"}));
+
+    const auto& blocking_cmds = peer.conns_[1]->commands_;
+    ASSERT_EQ(blocking_cmds.size(), std::size_t{2});
+    EXPECT_EQ(blocking_cmds[0], (std::vector<std::string>{"XREAD", "COUNT", "2", "BLOCK", "250", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
+    EXPECT_EQ(blocking_cmds[1], (std::vector<std::string>{"XREAD", "BLOCK", "0", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
 }

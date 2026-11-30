@@ -83,6 +83,9 @@ void http_server_options::set_server(const server_config& config) {
             throw std::invalid_argument("compression maximum size must not be smaller than the synchronous size");
         }
     }
+    if (config.request_target_policy_ != http_request_target_policy::strict_rfc3986 && config.request_target_policy_ != http_request_target_policy::proxy_preserve_utf8) {
+        throw std::invalid_argument("server request target policy is invalid");
+    }
     std::optional<http_cors_policy> cors;
     if (config.cors_) {
         cors.emplace(*config.cors_);

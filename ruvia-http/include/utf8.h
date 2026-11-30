@@ -14,16 +14,20 @@ struct utf8_sequence final {
     bool well_formed_;
 };
 
-// Requires i < input.size() and input[i] >= 0x80 when interpreted as unsigned.
-// Classifies the UTF-8 sequence beginning at input[i]
-// under the Unicode 3.9 Table 3-7 constraints: no overlong forms (C0/C1, E0 80-9F,
-// F0 80-8F), no UTF-16 surrogate code points (ED A0-BF), nothing above U+10FFFF
-// (F4 90-.., F5+), and no stray or truncated continuation bytes. The single owner
-// of UTF-8 well-formedness: WebSocket text and close reasons, SSE fields, JSON
-// parsing (rejects), JSON writing (one U+FFFD per maximal subpart), compile-time
-// model wire names, JWT names and MariaDB identifier character counts.
+// Requires i < input.size(). Classifies the UTF-8 sequence beginning at
+// input[i] under the Unicode 3.9 Table 3-7 constraints: single-byte ASCII
+// (< 0x80) returns {1, true}; multi-byte sequences reject overlong forms
+// (C0/C1, E0 80-9F, F0 80-8F), UTF-16 surrogate code points (ED A0-BF), values
+// above U+10FFFF (F4 90-.., F5+), and stray or truncated continuation bytes.
+// The single owner of UTF-8 well-formedness: WebSocket text and close reasons,
+// SSE fields, JSON parsing (rejects), JSON writing (one U+FFFD per maximal
+// subpart), compile-time model wire names, JWT names and MariaDB identifier
+// character counts.
 [[nodiscard]] constexpr utf8_sequence scan_utf8_sequence(std::string_view input, std::size_t i) noexcept {
     const auto lead = static_cast<unsigned char>(input[i]);
+    if (lead < 0x80) {
+        return {1, true};
+    }
     std::size_t trail = 0;
     unsigned char low = 0x80;
     unsigned char high = 0xBF;

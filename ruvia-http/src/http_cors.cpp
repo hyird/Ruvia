@@ -414,22 +414,34 @@ bool http_cors_policy::collect_requested_headers(const http_header_range_view& f
         if (!http_ascii_equals_ignore_case(field.name(), "Access-Control-Request-Headers")) {
             continue;
         }
-        http_field_name_list names(field.value());
+        auto remaining = field.value();
         bool saw_name = false;
-        while (const auto name = names.next()) {
-            saw_name = true;
-            if (count == maximum || *name == "*" || !allows_request_header(*name)) {
+        while (true) {
+            const auto separator = remaining.find(',');
+            const auto member = remaining.substr(0, separator);
+            const auto name = http_trim_ows(member);
+            if (count == maximum) {
                 return false;
             }
             ++count;
-            if (reflected != nullptr) {
-                if (!reflected->empty()) {
-                    reflected->append(", ");
+            if (!name.empty()) {
+                if (!is_valid_http_header_name(name) || name == "*" || !allows_request_header(name)) {
+                    return false;
                 }
-                reflected->append(*name);
+                saw_name = true;
+                if (reflected != nullptr) {
+                    if (!reflected->empty()) {
+                        reflected->append(", ");
+                    }
+                    reflected->append(name);
+                }
             }
+            if (separator == std::string_view::npos) {
+                break;
+            }
+            remaining.remove_prefix(separator + 1);
         }
-        if (!saw_name || !names.valid()) {
+        if (!saw_name) {
             return false;
         }
     }

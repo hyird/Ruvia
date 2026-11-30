@@ -823,9 +823,14 @@ ruvia::stop_token request_exchange<host_type>::stop_token() const noexcept {
     return exchange().runtime_services().get_stop_token();
 }
 
+template <typename host_type>
+ruvia::stop_token request_exchange<host_type>::worker_stop_token() const noexcept {
+    return exchange().runtime_services().worker_stop_token();
+}
+
 detail::worker_services context::services() const noexcept {
     const auto& runtime = runtime_services();
-    return detail::worker_services(runtime.worker(), runtime.get_stop_token(), runtime.worker_states(), runtime.client_registries(), operation_scope_, runtime.io_metrics(), runtime.env());
+    return detail::worker_services(runtime.worker(), runtime.get_stop_token(), runtime.worker_stop_token(), runtime.worker_states(), runtime.client_registries(), operation_scope_, runtime.io_metrics(), runtime.env());
 }
 
 std::string& context::decoded_body() const {

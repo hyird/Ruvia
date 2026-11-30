@@ -189,3 +189,58 @@ TEST(RuviaHttp, ip_cidr_rejects_host_bits_and_scoped_networks) {
         EXPECT_FALSE(ruvia::ip_cidr::try_parse(text));
     }
 }
+
+TEST(RuviaHttp, ip_prefix_parses_masks_detects_host_bits_and_matches_same_family) {
+    const auto v4 = ruvia::ip_prefix::try_parse("192.0.2.5/24");
+    ASSERT_TRUE(v4);
+    EXPECT_EQ(v4->address(), ruvia::ip_address("192.0.2.5"));
+    EXPECT_EQ(v4->prefix_length(), 24U);
+    EXPECT_TRUE(v4->has_host_bits());
+    EXPECT_EQ(v4->to_string(), "192.0.2.5/24");
+
+    const auto v4_masked = v4->masked();
+    EXPECT_EQ(v4_masked.address(), ruvia::ip_address("192.0.2.0"));
+    EXPECT_EQ(v4_masked.prefix_length(), 24U);
+    EXPECT_FALSE(v4_masked.has_host_bits());
+    EXPECT_EQ(v4_masked.to_string(), "192.0.2.0/24");
+
+    // Containment ignores nonzero host bits in the prefix and enforces same-family matching.
+    EXPECT_TRUE(v4->contains(ruvia::ip_address("192.0.2.0")));
+    EXPECT_TRUE(v4->contains(ruvia::ip_address("192.0.2.255")));
+    EXPECT_FALSE(v4->contains(ruvia::ip_address("192.0.3.1")));
+    EXPECT_FALSE(v4->contains(ruvia::ip_address("::ffff:192.0.2.1")));
+    EXPECT_TRUE(v4->contains(ruvia::ip_address("::ffff:192.0.2.1").normalized_ipv4()));
+
+    const auto v4_all = ruvia::ip_prefix("0.0.0.1/0");
+    EXPECT_TRUE(v4_all.has_host_bits());
+    EXPECT_EQ(v4_all.masked(), ruvia::ip_prefix("0.0.0.0/0"));
+    EXPECT_TRUE(v4_all.contains("203.0.113.9"));
+    EXPECT_FALSE(v4_all.contains("2001:db8::1"));
+
+    const auto v6 = ruvia::ip_prefix::try_parse("2001:db8:0:0:8000::5/65");
+    ASSERT_TRUE(v6);
+    EXPECT_TRUE(v6->has_host_bits());
+    EXPECT_EQ(v6->masked(), ruvia::ip_prefix("2001:db8::8000:0:0:0/65"));
+    EXPECT_FALSE(v6->masked().has_host_bits());
+    EXPECT_TRUE(v6->contains("2001:db8::ffff:ffff:ffff:ffff"));
+    EXPECT_FALSE(v6->contains("2001:db8::7fff:ffff:ffff:ffff"));
+
+    const auto v6_all = ruvia::ip_prefix("::1/0");
+    EXPECT_TRUE(v6_all.has_host_bits());
+    EXPECT_EQ(v6_all.masked(), ruvia::ip_prefix("::/0"));
+    EXPECT_TRUE(v6_all.contains("fe80::1%2"));
+    EXPECT_FALSE(v6_all.contains("192.0.2.1"));
+
+    const auto built = ruvia::ip_prefix::try_from(ruvia::ip_address("10.1.2.3"), 8);
+    ASSERT_TRUE(built);
+    EXPECT_EQ(built->masked(), ruvia::ip_prefix("10.0.0.0/8"));
+    EXPECT_FALSE(ruvia::ip_prefix::try_from(ruvia::ip_address("10.1.2.3"), 33));
+    EXPECT_FALSE(ruvia::ip_prefix::try_from(ruvia::ip_address("fe80::1%2"), 64));
+    EXPECT_THROW((void)ruvia::ip_prefix("192.0.2.1"), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::ip_prefix(ruvia::ip_address("10.1.2.3"), 33), std::invalid_argument);
+
+    for (const std::string_view invalid : {"", "192.0.2.1", "192.0.2.0/", "192.0.2.0/00", "192.0.2.0/08", "192.0.2.0/33", "192.0.2.0/-1", "192.0.2.0/+1", "192.0.2.0/24/1", "192.0.2.0/24 ", "::1", "::/129", "::/064", "fe80::%0/10", "fe80::1%2/64"}) {
+        SCOPED_TRACE(invalid);
+        EXPECT_FALSE(ruvia::ip_prefix::try_parse(invalid));
+    }
+}

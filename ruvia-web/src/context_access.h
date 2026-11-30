@@ -453,6 +453,7 @@ public:
 
     context_services(const context_worker_services& worker_services, const stop_token& stop_token_value) :
         worker_services_(&worker_services),
+        worker_stop_token_(stop_token_value),
         request_services_{.stop_token_ = stop_token_value} {
         if (!worker_services_->worker_.get().valid()) {
             throw std::invalid_argument("context services require a valid worker");
@@ -520,6 +521,10 @@ public:
 
     [[nodiscard]] const stop_token& get_stop_token() const noexcept {
         return request_services_.stop_token_.get();
+    }
+
+    [[nodiscard]] const stop_token& worker_stop_token() const noexcept {
+        return worker_stop_token_.get();
     }
 
     // A transport that can observe the client leaving binds a request stop
@@ -649,7 +654,8 @@ public:
 
     // Subrequests inherit the parent connection identity, one dispatch level deeper.
     [[nodiscard]] context_services for_subrequest(const stop_token& stop_token_value) const {
-        context_services services(*worker_services_, stop_token_value);
+        context_services services(*worker_services_, worker_stop_token_.get());
+        services.bind_stop_token(stop_token_value);
         services.connection_services_.info_ = connection_services_.info_;
         services.connection_services_.inbound_buffers_ = connection_services_.inbound_buffers_;
         services.connection_services_.routes_ = connection_services_.routes_;
@@ -832,6 +838,7 @@ private:
     }
 
     const context_worker_services* worker_services_;
+    std::reference_wrapper<const stop_token> worker_stop_token_;
     context_connection_services connection_services_{.info_ = connection_info::plain({}, {})};
     context_request_services request_services_;
 };

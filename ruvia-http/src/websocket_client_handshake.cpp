@@ -331,7 +331,7 @@ void validate_websocket_client_handshake_headers(std::span<const http_header_vie
     }
 }
 
-http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer, http_request_field_source source) {
+http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer, http_request_field_source source, http_request_target_policy target_policy) {
     const auto negotiation_fields = negotiation.request_fields();
     detail::http_header_descriptor_storage<http_header_view> staged_headers;
     staged_headers.reserve(headers.size() + 3U + negotiation_fields.size());
@@ -344,7 +344,7 @@ http1_client_request_prepare_result prepare_http1_websocket_client_request(const
     for (const auto& field : negotiation_fields) {
         staged_headers.append(http_header_view{field.name(), field.value()});
     }
-    return prepare_http1_client_request(origin, {.method_ = "GET", .target_ = target, .headers_ = staged_headers.view(), .field_source_ = source}, head_buffer);
+    return prepare_http1_client_request(origin, {.method_ = "GET", .target_ = target, .headers_ = staged_headers.view(), .field_source_ = source}, head_buffer, {.request_target_policy_ = target_policy});
 }
 
 std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response) {

@@ -268,4 +268,133 @@ bool ip_cidr::contains(std::string_view address_text) const noexcept {
     return parsed.has_value() && contains(*parsed);
 }
 
+namespace {
+
+[[nodiscard]] constexpr unsigned max_prefix_bits(ip_address_family family) noexcept {
+    return family == ip_address_family::ipv4 ? 32U : 128U;
+}
+
+[[nodiscard]] constexpr std::uint8_t host_bit_mask(std::size_t byte_index, unsigned prefix_bits) noexcept {
+    const std::size_t boundary = prefix_bits / 8U;
+    const unsigned remainder = prefix_bits % 8U;
+    if (byte_index < boundary) {
+        return 0U;
+    }
+    if (byte_index == boundary && remainder != 0U) {
+        return static_cast<std::uint8_t>(0xffU >> remainder);
+    }
+    return 0xffU;
+}
+
+}  // namespace
+
+std::optional<ip_prefix> ip_prefix::try_parse(std::string_view text) noexcept {
+    const auto slash = text.find('/');
+    if (slash == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto address_text = text.substr(0, slash);
+    const auto parsed = ip_address::try_parse(address_text);
+    if (!parsed || address_text.find('%') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto prefix_text = text.substr(slash + 1);
+    if (prefix_text.empty() || prefix_text.size() > 3 || (prefix_text.size() > 1 && prefix_text.front() == '0')) {
+        return std::nullopt;
+    }
+    const auto prefix = parse_integer<unsigned>(prefix_text);
+    if (!prefix || *prefix > max_prefix_bits(parsed->family())) {
+        return std::nullopt;
+    }
+    return ip_prefix(*parsed, static_cast<std::uint8_t>(*prefix), checked_tag{});
+}
+
+ip_prefix::ip_prefix(std::string_view text) {
+    const auto parsed = try_parse(text);
+    if (!parsed.has_value()) {
+        throw std::invalid_argument("invalid IP prefix");
+    }
+    *this = *parsed;
+}
+
+std::optional<ip_prefix> ip_prefix::try_from(const ip_address& address, std::uint8_t prefix_length) noexcept {
+    if (address.scope_id() != 0 || prefix_length > max_prefix_bits(address.family())) {
+        return std::nullopt;
+    }
+    return ip_prefix(address, prefix_length, checked_tag{});
+}
+
+ip_prefix::ip_prefix(const ip_address& address, std::uint8_t prefix_length) {
+    const auto built = try_from(address, prefix_length);
+    if (!built.has_value()) {
+        throw std::invalid_argument("invalid IP prefix");
+    }
+    *this = *built;
+}
+
+bool ip_prefix::has_host_bits() const noexcept {
+    const auto bytes = address_.bytes();
+    for (std::size_t index = prefix_length_ / 8U; index < bytes.size(); ++index) {
+        if ((bytes[index] & host_bit_mask(index, prefix_length_)) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ip_prefix ip_prefix::masked() const noexcept {
+    const auto bytes = address_.bytes();
+    if (address_.family() == ip_address_family::ipv4) {
+        std::array<std::uint8_t, 4> masked_bytes{};
+        for (std::size_t index = 0; index < masked_bytes.size(); ++index) {
+            masked_bytes[index] = static_cast<std::uint8_t>(bytes[index] & ~host_bit_mask(index, prefix_length_));
+        }
+        return ip_prefix(ip_address::ipv4(masked_bytes), prefix_length_, checked_tag{});
+    }
+    std::array<std::uint8_t, 16> masked_bytes{};
+    for (std::size_t index = 0; index < masked_bytes.size(); ++index) {
+        masked_bytes[index] = static_cast<std::uint8_t>(bytes[index] & ~host_bit_mask(index, prefix_length_));
+    }
+    return ip_prefix(ip_address::ipv6(masked_bytes), prefix_length_, checked_tag{});
+}
+
+bool ip_prefix::contains(const ip_address& address) const noexcept {
+    if (address_.family() != address.family()) {
+        return false;
+    }
+    const auto self_bytes = address_.bytes();
+    const auto peer_bytes = address.bytes();
+    const std::size_t full_bytes = prefix_length_ / 8U;
+    const unsigned rem_bits = prefix_length_ % 8U;
+    for (std::size_t index = 0; index < full_bytes; ++index) {
+        if (self_bytes[index] != peer_bytes[index]) {
+            return false;
+        }
+    }
+    if (rem_bits == 0U) {
+        return true;
+    }
+    const auto mask = static_cast<std::uint8_t>(0xffU << (8U - rem_bits));
+    return (self_bytes[full_bytes] & mask) == (peer_bytes[full_bytes] & mask);
+}
+
+bool ip_prefix::contains(std::string_view address_text) const noexcept {
+    const auto parsed = ip_address::try_parse(address_text);
+    return parsed.has_value() && contains(*parsed);
+}
+
+std::string_view ip_prefix::format_to(std::span<char, max_text_size> output) const noexcept {
+    const auto addr = address_.format_to(std::span<char, ip_address::max_text_size>(output.data(), ip_address::max_text_size));
+    char* cursor = output.data() + addr.size();
+    char* const end = output.data() + output.size();
+    *cursor++ = '/';
+    cursor = std::to_chars(cursor, end, static_cast<unsigned>(prefix_length_), 10).ptr;
+    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+}
+
+std::string ip_prefix::to_string() const {
+    std::array<char, max_text_size> buffer;
+    return std::string(format_to(buffer));
+}
+
 }  // namespace ruvia

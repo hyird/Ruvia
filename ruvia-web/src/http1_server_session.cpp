@@ -192,10 +192,11 @@ void http1_deferred_access_log::reset() noexcept {
     http_clear_string_retaining_small(text_);
 }
 
-connection_work_set::connection_work_set() noexcept = default;
+connection_work_set::connection_work_set(http_request_target_policy target_policy) :
+    parsed_(http1_server_request_parser_options{.request_target_policy_ = target_policy}) {}
 
-std::unique_ptr<connection_work_set> make_connection_work_set() {
-    return std::make_unique<connection_work_set>();
+std::unique_ptr<connection_work_set> make_connection_work_set(http_request_target_policy target_policy) {
+    return std::make_unique<connection_work_set>(target_policy);
 }
 
 #if defined(_WIN32)
@@ -2702,7 +2703,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
         if (idle_ec) {
             co_return http1_request_head_read_close(idle_ec, scanner_entry);
         }
-        auto work_set = make_connection_work_set();
+        auto work_set = make_connection_work_set(options_.server_.request_target_policy_);
         static_assert(idle_resident_read_bytes <= initial_read_buffer_bytes);
         work_set->read_buffer_.assign(std::string_view(idle_read_buffer.data(), idle_bytes));
         if (idle_bytes == idle_read_buffer.size()) {

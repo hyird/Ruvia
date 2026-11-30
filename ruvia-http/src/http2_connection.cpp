@@ -237,7 +237,8 @@ http2_engine::http2_engine(http_connection_role role, const http2_connection_opt
         .max_header_list_size_ = options.max_header_list_size_,
         .enable_connect_protocol_ = options.enable_connect_protocol_ ? 1U : 0U,
     },
-    role_(role) {
+    role_(role),
+    request_target_policy_(options.request_target_policy_) {
     enable_push_ = role == http_connection_role::client && options.enable_push_;
     receive_origin_advertisements_ = role == http_connection_role::client && options.receive_origin_advertisements_;
     receive_frame_metadata_ = options.receive_frame_metadata_;

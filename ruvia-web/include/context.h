@@ -665,6 +665,10 @@ public:
     // 缓冲响应路由不监测读侧终止。request_stream 回调中，非隧道请求被客户端
     // 放弃（HTTP/2、HTTP/3 流被重置）同样触发。
     [[nodiscard]] ::ruvia::stop_token stop_token() const noexcept;
+    // Observes only worker shutdown (never single-request client disconnect or
+    // subrequest cancellation), for shared background work such as single-flight
+    // cache refresh.
+    [[nodiscard]] ::ruvia::stop_token worker_stop_token() const noexcept;
 
     // Read after request_body() reaches EOF to observe the complete terminal
     // section. The results borrow this exchange. Trailers never replace

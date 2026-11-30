@@ -181,4 +181,23 @@ TEST(RuviaHttpPublicApi, preflight_scans_packed_field_lines_with_one_shared_budg
     fields.set("Origin", "https://app.test");
     fields.append("Access-Control-Request-Method", "GET");
     EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", fields));
+
+    // Empty comma-separated elements count toward max_requested_headers so a
+    // comma flood cannot bypass the bound.
+    packed_fields empty_items;
+    empty_items.append("Origin", "https://app.test");
+    empty_items.append("Access-Control-Request-Method", "GET");
+    empty_items.append("Access-Control-Request-Headers", ", , , X-One");
+    const auto within_budget = policy.evaluate_preflight("OPTIONS", empty_items, 4);
+    ASSERT_TRUE(within_budget);
+    EXPECT_EQ(ruvia::find_first_http_header(within_budget.headers(), "Access-Control-Allow-Headers"), "X-One");
+    EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", empty_items, 3));
+
+    std::string comma_flood(128, ',');
+    comma_flood.append("X-One");
+    empty_items.set("Access-Control-Request-Headers", comma_flood);
+    EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", empty_items, 64));
+
+    empty_items.set("Access-Control-Request-Headers", ", , ,");
+    EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", empty_items, 64));
 }

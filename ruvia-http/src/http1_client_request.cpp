@@ -184,6 +184,9 @@ struct request_head_write_plan final {
     if (!is_valid_http_client_request_expectation(expectation)) {
         return http1_client_request_prepare_error::invalid_expectation;
     }
+    if (!detail::is_valid_http_request_target_policy(policy.request_target_policy_)) {
+        return http1_client_request_prepare_error::invalid_target;
+    }
     switch (policy.target_form_) {
         case http1_request_target_form::origin:
             return std::nullopt;
@@ -196,12 +199,12 @@ struct request_head_write_plan final {
     return http1_client_request_prepare_error::invalid_target_form;
 }
 
-[[nodiscard]] std::optional<http1_client_request_prepare_error> validate_non_connect_request_line(std::string_view method, std::string_view target, http_known_method& known_method) noexcept {
+[[nodiscard]] std::optional<http1_client_request_prepare_error> validate_non_connect_request_line(std::string_view method, std::string_view target, http_known_method& known_method, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
     if (!is_valid_http_method_token(method)) {
         return http1_client_request_prepare_error::invalid_method;
     }
     known_method = classify_http_method(method);
-    if (!detail::is_valid_origin_or_asterisk_form_target(known_method, target)) {
+    if (!detail::is_valid_origin_or_asterisk_form_target(known_method, target, target_policy)) {
         return http1_client_request_prepare_error::invalid_target;
     }
     return std::nullopt;
@@ -433,7 +436,7 @@ http1_client_request_prepare_result prepare_http1_client_request(const http_orig
     switch (*kind) {
         case http_request_head_kind::regular: {
             http_known_method known_method = http_known_method::unknown;
-            if (const auto error = validate_non_connect_request_line(request.method_, request.target_, known_method)) {
+            if (const auto error = validate_non_connect_request_line(request.method_, request.target_, known_method, policy.request_target_policy_)) {
                 return detail::http1_client_request_prepare_result_access::failure(*error);
             }
             return prepare_request(origin, request.method_, known_method, request.target_, static_cast<std::span<const http_header_view>>(request.headers_), request.content_, request.expectation_, request.field_source_, head_buffer, policy);

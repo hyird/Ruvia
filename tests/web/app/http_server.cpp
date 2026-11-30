@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -11,6 +12,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +34,7 @@
 #include "http_server_fixture.h"
 #include "middleware.h"
 #include "request_stream.h"
+#include "router.h"
 #include "server_connection.h"
 #include "task_scope.h"
 #include "worker_signal.h"
@@ -1050,3 +1053,248 @@ TEST(Ruvia, independent_request_stream_releases_selected_file_exactly_once_on_er
     EXPECT_EQ(releases, 2);
 }
 #endif
+
+namespace {
+
+template <typename host_type>
+concept allows_rvalue_worker_only_blocking = requires(host_type&& host) {
+    std::move(host).run_blocking([] {
+        return 1;
+    }, ruvia::blocking_cancellation::worker_only);
+};
+template <typename host_type>
+concept allows_rvalue_worker_only_blocking_joined = requires(host_type&& host) {
+    std::move(host).run_blocking_joined([] {
+        return 1;
+    }, ruvia::blocking_cancellation::worker_only);
+};
+
+static_assert(!allows_rvalue_worker_only_blocking<ruvia::context>);
+static_assert(!allows_rvalue_worker_only_blocking_joined<ruvia::context>);
+static_assert(!allows_rvalue_worker_only_blocking<ruvia::request_stream>);
+static_assert(!allows_rvalue_worker_only_blocking_joined<ruvia::request_stream>);
+
+}  // namespace
+
+TEST(Ruvia, independent_http_server_and_client_honor_proxy_preserve_utf8_target_policy) {
+    constexpr std::string_view utf8_target = "/\xE6\x96\x87\xE6\xA1\xA3/[v1]?k=\xE5\x80\xBC|2";
+    constexpr std::string_view redirect_source = "/\xE8\xB7\xB3\xE8\xBD\xAC/[0]";
+    constexpr std::string_view redirect_dest = "/\xE7\x9B\xAE\xE6\xA0\x87/[v2]?ok=1";
+
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+
+    EXPECT_THROW((void)ruvia::http_server(attachment.loop(), {}, {.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_client(attachment.loop(), {.base_url_ = "http://127.0.0.1:80", .request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            if (stream.request().target() == redirect_source) {
+                ruvia::http_response redir;
+                redir.status(ruvia::http_status::found);
+                redir.header("Location", redirect_dest);
+                stream.respond(std::move(redir));
+                co_return;
+            }
+            stream.respond(stream.text(std::string(stream.request().target())));
+        }},
+            {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client strict_client(attachment.loop(), {.base_url_ = origin, .versions_ = {.http1_ = true, .http2_ = false}});
+        ruvia::http_client h1_proxy(attachment.loop(), {.base_url_ = origin, .versions_ = {.http1_ = true, .http2_ = false}, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+#if defined(RUVIA_ENABLE_HTTP2)
+        ruvia::http_client h2_proxy(attachment.loop(), {.base_url_ = origin, .versions_ = {.http1_ = false, .http2_ = true}, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+#endif
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            EXPECT_THROW((void)strict_client.ref().get(utf8_target), std::invalid_argument);
+
+            auto h1_resp = co_await h1_proxy.ref().get(utf8_target).send();
+            EXPECT_EQ(h1_resp.status(), ruvia::http_status::ok);
+            const auto h1_body = co_await h1_resp.collect_body();
+            EXPECT_EQ(h1_body.text(), utf8_target);
+
+            auto redir_resp = co_await h1_proxy.ref().get(redirect_source).redirects(2).send();
+            EXPECT_EQ(redir_resp.status(), ruvia::http_status::ok);
+            const auto redir_body = co_await redir_resp.collect_body();
+            EXPECT_EQ(redir_body.text(), redirect_dest);
+
+#if defined(RUVIA_ENABLE_HTTP2)
+            auto h2_resp = co_await h2_proxy.ref().get(utf8_target).send();
+            EXPECT_EQ(h2_resp.status(), ruvia::http_status::ok);
+            EXPECT_EQ(h2_resp.protocol_version(), ruvia::http_protocol_version::http2);
+            const auto h2_body = co_await h2_resp.collect_body();
+            EXPECT_EQ(h2_body.text(), utf8_target);
+#endif
+        } catch (...) {
+            failure = std::current_exception();
+        }
+#if defined(RUVIA_ENABLE_HTTP2)
+        co_await h2_proxy.shutdown();
+#endif
+        co_await h1_proxy.shutdown();
+        co_await strict_client.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
+TEST(Ruvia, blocking_cancellation_worker_only_ignores_request_disconnect_and_observes_worker_stop) {
+    asio::io_context io;
+    ruvia::blocking_pool pool({.thread_count_ = 2, .queue_capacity_ = 16});
+    auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = &pool});
+    ruvia::test::tcp_port_reservation port(io);
+
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto loop_value = attachment.loop();
+        const auto worker = loop_value.worker();
+        ruvia::worker_signal entered(worker);
+        ruvia::worker_signal request_cancelled(worker);
+        ruvia::worker_signal worker_only_finished(worker);
+        ruvia::worker_signal shutdown_entered(worker);
+        ruvia::worker_signal shutdown_cancelled(worker);
+        std::binary_semaphore release_disconnect{0};
+        std::binary_semaphore release_shutdown{0};
+        std::atomic<int> disconnect_result{0};
+        std::atomic<bool> worker_stop_remained_clear{false};
+        std::atomic<bool> shutdown_saw_worker_stop{false};
+
+        ruvia::router route_table(worker);
+        route_table.stream("GET", "/ctx-disconnect", [&](ruvia::context& c) -> ruvia::task<void> {
+            EXPECT_THROW((void)c.run_blocking([] {
+                return 1;
+            }, static_cast<ruvia::blocking_cancellation>(99)),
+                std::invalid_argument);
+            auto& writer = c.stream();
+            (void)co_await writer.commit();
+            const auto on_req_stop = c.stop_token().register_callback([&]() noexcept {
+                if (worker.is_current()) {
+                    request_cancelled.notify();
+                } else {
+                    (void)worker.post([&] {
+                        request_cancelled.notify();
+                    });
+                }
+            });
+            auto result = co_await c.run_blocking_joined([&] {
+                (void)worker.post([&] {
+                    entered.notify();
+                });
+                release_disconnect.acquire();
+                return 77;
+            }, ruvia::blocking_cancellation::worker_only);
+            worker_stop_remained_clear.store(!c.worker_stop_token().stop_requested(), std::memory_order_release);
+            if (result.status() == ruvia::blocking_status::completed) {
+                disconnect_result.store(std::move(result).take_value(), std::memory_order_release);
+            }
+            worker_only_finished.notify();
+        });
+        route_table.freeze();
+
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            if (stream.request().path() == "/ctx-disconnect") {
+                co_await route_table.dispatch(stream);
+                co_return;
+            }
+            if (stream.request().path() == "/worker-stop") {
+                const auto result = co_await stream.run_blocking([&] {
+                    (void)worker.post([&] {
+                        shutdown_entered.notify();
+                    });
+                    release_shutdown.acquire();
+                    return 99;
+                }, ruvia::blocking_cancellation::worker_only);
+                shutdown_saw_worker_stop.store(stream.worker_stop_token().stop_requested() && result.status() == ruvia::blocking_status::cancelled, std::memory_order_release);
+                shutdown_cancelled.notify();
+                co_return;
+            }
+            stream.respond(stream.text("ok"));
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+
+        std::exception_ptr failure;
+        bool disconnect_released = false;
+        bool shutdown_released = false;
+        try {
+            co_await server.start();
+
+            // 1. Client disconnect cancels context::stop_token() but NOT worker_only blocking task.
+            {
+                asio::ip::tcp::socket peer(io);
+                auto connected = co_await ruvia::async_asio([&](auto completion) {
+                    peer.async_connect({asio::ip::address_v4::loopback(), port.endpoint().port()}, std::move(completion));
+                });
+                if (connected.code()) {
+                    throw std::system_error(connected.code());
+                }
+                const std::string req = "GET /ctx-disconnect HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                auto sent = co_await ruvia::async_asio<std::size_t>([&](auto completion) {
+                    asio::async_write(peer, asio::buffer(req), std::move(completion));
+                });
+                if (sent.code()) {
+                    throw std::system_error(sent.code());
+                }
+                co_await entered.wait();
+                std::error_code close_ec;
+                peer.close(close_ec);
+                co_await request_cancelled.wait();
+                release_disconnect.release();
+                disconnect_released = true;
+                co_await worker_only_finished.wait();
+                EXPECT_TRUE(worker_stop_remained_clear.load(std::memory_order_acquire));
+                EXPECT_EQ(disconnect_result.load(std::memory_order_acquire), 77);
+            }
+
+            // 2. Worker shutdown cancels worker_only blocking task.
+            {
+                asio::ip::tcp::socket peer(io);
+                auto connected = co_await ruvia::async_asio([&](auto completion) {
+                    peer.async_connect({asio::ip::address_v4::loopback(), port.endpoint().port()}, std::move(completion));
+                });
+                if (connected.code()) {
+                    throw std::system_error(connected.code());
+                }
+                const std::string req = "GET /worker-stop HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                auto sent = co_await ruvia::async_asio<std::size_t>([&](auto completion) {
+                    asio::async_write(peer, asio::buffer(req), std::move(completion));
+                });
+                if (sent.code()) {
+                    throw std::system_error(sent.code());
+                }
+                co_await shutdown_entered.wait();
+                co_await server.shutdown();
+                co_await shutdown_cancelled.wait();
+                EXPECT_TRUE(shutdown_saw_worker_stop.load(std::memory_order_acquire));
+                release_shutdown.release();
+                shutdown_released = true;
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (!disconnect_released) {
+            release_disconnect.release();
+        }
+        if (!shutdown_released) {
+            release_shutdown.release();
+        }
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    pool.request_stop();
+    pool.join();
+}

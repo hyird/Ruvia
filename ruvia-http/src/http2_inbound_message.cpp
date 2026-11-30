@@ -246,7 +246,7 @@ bool http2_engine::accept_header_field(std::string_view name, std::string_view v
     switch (block.kind_) {
         case header_block_kind::request:
         case header_block_kind::push_promise:
-            return http2_on_decoded_initial_header(block.context_, name, value);
+            return http2_on_decoded_initial_header(block.context_, name, value, request_target_policy_);
         case header_block_kind::request_trailers:
             return http2_on_decoded_request_trailer(block.context_, name, value);
         case header_block_kind::response:
@@ -309,7 +309,8 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
     }
     if (stream.has_protocol()) {
         // RFC 8441 §4: Extended CONNECT requires our SETTINGS_ENABLE_CONNECT_PROTOCOL.
-        if (!peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path()) || !http2_connect_content_length_acceptable(stream)) {
+        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_origin_form_target(stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
+        if (!peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !valid_path || !http2_connect_content_length_acceptable(stream)) {
             return false;
         }
         // RFC 8441 defines websocket extended CONNECT only for HTTP(S) URI
@@ -328,8 +329,11 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
         if (!stream.begin_standard_connect()) {
             return false;
         }
-    } else if (!stream.has_scheme() || !stream.has_path() || (stream.has_authority() && !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority())) || !http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path()) || !http2_has_required_request_authority(stream)) {
-        return false;
+    } else {
+        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_origin_or_asterisk_form_target(stream.request_known_method(), stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
+        if (!stream.has_scheme() || !stream.has_path() || (stream.has_authority() && !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority())) || !valid_path || !http2_has_required_request_authority(stream)) {
+            return false;
+        }
     }
     const bool remote_head_finalized = stream.tunnel().pending() != nullptr ? stream.finalize_remote_connect_head() : stream.finalize_remote_content_head();
     if (!remote_head_finalized) {

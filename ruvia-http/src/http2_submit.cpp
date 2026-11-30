@@ -596,7 +596,7 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
     const auto content_length_value = emit_length ? format_decimal(length_buffer, *expected_length) : std::string_view{};
     // Validate the entire semantic head and decoded-size budget before touching
     // the session, stream metadata, or lifecycle state.
-    if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, path, headers, content_indication, content_length_value, expectation, source, max_http_header_bytes)) {
+    if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, path, headers, content_indication, content_length_value, expectation, source, max_http_header_bytes, request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream) {
@@ -664,7 +664,7 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
         return http_submit_status::peer_capability_unavailable;
     }
 
-    const auto encoded_protocol = http_binary_validate_extended_connect_request(protocol, scheme, authority, path, headers, source, max_http_header_bytes);
+    const auto encoded_protocol = http_binary_validate_extended_connect_request(protocol, scheme, authority, path, headers, source, max_http_header_bytes, request_target_policy_);
     if (!encoded_protocol) {
         return http_submit_status::invalid_message;
     }
@@ -707,7 +707,7 @@ std::variant<std::uint32_t, http2_push_submit_error> http2_engine::submit_push_p
     const auto known_method = request.method_ == "GET" ? http_known_method::get : (request.method_ == "HEAD" ? http_known_method::head : http_known_method::unknown);
     const auto default_port = http_uri_scheme_default_port(request.scheme_);
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
-    if (known_method == http_known_method::unknown || request.protocol_.has_value() || request.content_.without_content() == nullptr || !http_binary_is_valid_outbound_regular_request_head(request.method_.view(), known_method, request.scheme_.view(), default_port, authority, request.target_.view(), request.headers_, http_request_content_indication::no_content, {}, request.expectation_, request.field_source_, max_http_header_bytes)) {
+    if (known_method == http_known_method::unknown || request.protocol_.has_value() || request.content_.without_content() == nullptr || !http_binary_is_valid_outbound_regular_request_head(request.method_.view(), known_method, request.scheme_.view(), default_port, authority, request.target_.view(), request.headers_, http_request_content_indication::no_content, {}, request.expectation_, request.field_source_, max_http_header_bytes, request_target_policy_)) {
         return http2_push_submit_error::invalid_request;
     }
     auto* stream = create_stream(promised_id);

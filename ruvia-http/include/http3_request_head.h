@@ -92,8 +92,8 @@ private:
     };
 
     http3_request_head(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data);
-    [[nodiscard]] static std::optional<http3_request_head> try_parse(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data);
-    [[nodiscard]] bool validate();
+    [[nodiscard]] static std::optional<http3_request_head> try_parse(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
+    [[nodiscard]] bool validate(http_request_target_policy target_policy);
     [[nodiscard]] std::string_view field_name(std::uint32_t index) const noexcept;
     [[nodiscard]] std::string_view field_value(std::uint32_t index) const noexcept;
 

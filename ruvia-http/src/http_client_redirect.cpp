@@ -71,13 +71,13 @@ void normalize_http_client_absolute_path(std::string_view path, std::size_t extr
 // false when the location's path or the merged product is not a valid target.
 // `reference` is the URI-reference with any scheme/authority prefix and the
 // fragment already removed.
-[[nodiscard]] bool resolve_http_client_redirect_path_and_query(bool has_authority, std::string_view reference, std::string_view current_target, std::string& resolved) {
+[[nodiscard]] bool resolve_http_client_redirect_path_and_query(bool has_authority, std::string_view reference, std::string_view current_target, http_request_target_policy target_policy, std::string& resolved) {
     const auto query_at = reference.find('?');
     const bool has_reference_query = query_at != std::string_view::npos;
     const auto reference_path = has_reference_query ? reference.substr(0, query_at) : reference;
     const auto reference_query = has_reference_query ? reference.substr(query_at + 1) : std::string_view{};
     // Dot-segment removal must not hide malformed bytes in discarded segments.
-    if (!detail::is_valid_uri_component(reference_path, true, false) || !detail::is_valid_uri_component(reference_query, true, true)) {
+    if (!detail::is_valid_uri_component(reference_path, true, false, false, target_policy) || !detail::is_valid_uri_component(reference_query, true, true, false, target_policy)) {
         return false;
     }
 
@@ -141,7 +141,7 @@ void normalize_http_client_absolute_path(std::string_view path, std::size_t extr
         resolved.push_back('?');
         resolved.append(selected_query.data(), selected_query.size());
     }
-    return is_valid_http_origin_form_target(resolved);
+    return is_valid_http_origin_form_target(resolved, target_policy);
 }
 
 // The one redirect authority rule: no userinfo, a valid authority, and the
@@ -194,15 +194,16 @@ http_origin_view http_client_resolved_redirect::origin() const& {
 }
 
 std::variant<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options) {
+    const auto target_policy = options.request_target_policy_;
     const auto current_target = options.current_target_.view();
     auto location = options.location_.view();
-    if (!is_valid_http_origin_form_target(current_target)) {
+    if (!is_valid_http_origin_form_target(current_target, target_policy)) {
         return http_client_redirect_resolution_error::invalid_current_target;
     }
 
     location = http_trim_ows(location);
     if (const auto hash = location.find('#'); hash != std::string_view::npos) {
-        if (!detail::is_valid_uri_component(location.substr(hash + 1), true, true)) {
+        if (!detail::is_valid_uri_component(location.substr(hash + 1), true, true, false, target_policy)) {
             return http_client_redirect_resolution_error::invalid_location;
         }
         location = location.substr(0, hash);
@@ -251,7 +252,7 @@ std::variant<http_client_resolved_redirect, http_client_redirect_resolution_erro
     }
 
     std::string resolved;
-    if (!resolve_http_client_redirect_path_and_query(has_authority, reference, current_target, resolved)) {
+    if (!resolve_http_client_redirect_path_and_query(has_authority, reference, current_target, target_policy, resolved)) {
         return http_client_redirect_resolution_error::invalid_location;
     }
 

@@ -126,6 +126,9 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
     if (config.received_cookies_ != http_client_received_cookie_policy::ignore && config.received_cookies_ != http_client_received_cookie_policy::retain_and_send) {
         throw std::invalid_argument("http client received cookie policy is invalid");
     }
+    if (config.request_target_policy_ != http_request_target_policy::strict_rfc3986 && config.request_target_policy_ != http_request_target_policy::proxy_preserve_utf8) {
+        throw std::invalid_argument("http client request target policy is invalid");
+    }
     if (config.dial_host_) {
         validate_client_origin_host(config.dial_host_->view(), "HTTP client dial host must not be empty", "HTTP client dial host is invalid");
     }
@@ -219,6 +222,7 @@ struct http_client_config_storage final {
     client_tls_config_storage tls_;
     client_tcp_config tcp_;
     http_client_received_cookie_policy received_cookies_;
+    http_request_target_policy request_target_policy_;
     std::string user_agent_;
     // Configured name/value cookie pairs, one allocation per pair; a later
     // configured entry replaces an earlier one of the same name in place.
@@ -307,6 +311,7 @@ private:
         tls_(tls_storage(source_value)),
         tcp_(source_value.tcp_),
         received_cookies_(source_value.received_cookies_),
+        request_target_policy_(source_value.request_target_policy_),
         user_agent_(user_agent_view(source_value)) {
         cookies_.reserve(source_value.cookies_.size());
         for (const auto& cookie : source_value.cookies_) {

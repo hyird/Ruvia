@@ -19,6 +19,7 @@
 #include "http_header.h"
 #include "http_message.h"
 #include "http_protocol.h"
+#include "http_uri.h"
 namespace ruvia {
 
 // Request fields the HTTP protocol layer generates or interprets itself when it
@@ -117,7 +118,7 @@ struct http_request_target_view final {
     http_request_target_form form_{http_request_target_form::origin};
 };
 
-[[nodiscard]] std::optional<http_request_target_view> parse_http_request_target(http_known_method method, borrowed_text target RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] std::optional<http_request_target_view> parse_http_request_target(http_known_method method, borrowed_text target RUVIA_LIFETIMEBOUND, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 
 namespace detail {
 
@@ -408,6 +409,7 @@ struct http_request_options final {
     borrowed_text protocol_{};
     borrowed_http_headers headers_{};
     borrowed_bytes body_{};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 [[nodiscard]] http_request make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers = {}, borrowed_span<std::byte> body = {});
@@ -418,6 +420,6 @@ struct http_request_options final {
 
 // Validates an HTTP origin-form request target without allocating. The same
 // protocol rule applies to server routes and outbound HTTP/websocket clients.
-[[nodiscard]] bool is_valid_http_origin_form_target(std::string_view target) noexcept;
+[[nodiscard]] bool is_valid_http_origin_form_target(std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 
 }  // namespace ruvia

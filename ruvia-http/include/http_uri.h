@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -10,6 +11,22 @@
 #include "http_message.h"
 
 namespace ruvia {
+
+// Policy for validating path, query and fragment components of HTTP request
+// targets, URLs and redirect locations. Authority, scheme and CONNECT targets
+// always follow strict RFC 3986 / RFC 9110 syntax.
+enum class http_request_target_policy : std::uint8_t {
+    strict_rfc3986,
+    // Reverse-proxy compatibility: preserves visible ASCII and well-formed
+    // UTF-8 sequences while still rejecting control bytes, whitespace, '#',
+    // '\\', invalid percent-escapes and encoded NUL in paths.
+    proxy_preserve_utf8,
+};
+
+struct http_url_parse_options final {
+    http_authority_policy authority_policy_{http_authority_policy::rfc};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+};
 
 // ASCII LDH labels, 1..63 bytes each, total at most 253 bytes. No trailing
 // root dot, empty label, Unicode, percent escapes or leading/trailing hyphen.
@@ -66,6 +83,7 @@ public:
     }
 
 private:
+    friend std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_url_parse_options) noexcept;
     friend std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy) noexcept;
     constexpr http_url_view(std::string_view scheme, std::string_view authority_text, http_authority_view authority, std::string_view path, std::optional<std::string_view> query, std::optional<std::string_view> fragment, std::string_view raw_target) noexcept :
         scheme_(scheme),
@@ -85,10 +103,14 @@ private:
     std::string_view raw_target_;
 };
 
-// ASCII RFC 3986 components; rejects malformed escapes, raw whitespace,
-// backslashes and encoded NUL in the path. No dot-segment normalization.
-// RFC-valid receiver authority spellings remain accepted by default; select
-// endpoint explicitly for endpoint configuration, not generic HTTP reception.
+// Parses an HTTP(S)/WS(S) URL. strict_rfc3986 admits ASCII RFC 3986
+// components; proxy_preserve_utf8 additionally preserves visible ASCII and
+// well-formed UTF-8 in path, query and fragment. Rejects malformed escapes,
+// control bytes, whitespace, backslashes and encoded NUL in the path. No
+// dot-segment normalization. RFC-valid receiver authority spellings remain
+// accepted by default; select endpoint explicitly for endpoint configuration,
+// not generic HTTP reception.
+[[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_url_parse_options options) noexcept;
 [[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy policy = http_authority_policy::rfc) noexcept;
 
 }  // namespace ruvia

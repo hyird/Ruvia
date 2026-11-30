@@ -628,7 +628,7 @@ std::optional<redis_key_value> decode_redis_blocking_pop_reply(redis_value&& val
     return redis_types_access::key_value(take_redis_string(std::move(items[0])), take_redis_string(std::move(items[1])));
 }
 
-std::optional<std::vector<redis_stream_read_result>> decode_redis_xread_group_reply(redis_value&& value) {
+std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_reply(redis_value&& value) {
     throw_if_redis_error(value);
     if (value.is_null()) {
         return std::nullopt;
@@ -640,7 +640,7 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_xread_group_re
     for (auto& stream_value : stream_values) {
         const auto stream_parts = redis_value_array(stream_value);
         if (stream_parts.size() != 2) {
-            throw redis_error(backend_error_code::protocol_error, "unexpected redis xreadgroup stream reply");
+            throw redis_error(backend_error_code::protocol_error, "unexpected redis stream read reply");
         }
         auto stream = redis_types_access::stream_read_result(take_redis_string(std::move(stream_parts[0])));
         const auto entry_values = redis_value_array(stream_parts[1]);
@@ -649,11 +649,11 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_xread_group_re
         for (auto& entry_value : entry_values) {
             const auto entry_parts = redis_value_array(entry_value);
             if (entry_parts.size() != 2) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected redis xreadgroup entry reply");
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis stream entry reply");
             }
             auto parsed_entry = redis_types_access::stream_entry(take_redis_string(std::move(entry_parts[0])));
             if (!entry_parts[1].is_null()) {
-                redis_types_access::fields(parsed_entry) = decode_redis_key_value_array(std::move(entry_parts[1]), "unexpected redis xreadgroup field reply");
+                redis_types_access::fields(parsed_entry) = decode_redis_key_value_array(std::move(entry_parts[1]), "unexpected redis stream field reply");
             }
             entries.emplace_back(std::move(parsed_entry));
         }
