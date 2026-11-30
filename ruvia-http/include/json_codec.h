@@ -93,13 +93,18 @@ namespace ruvia {
 inline constexpr std::size_t max_json_depth = 64;
 
 inline void skip_json_whitespace(std::string_view& input) noexcept {
-    while (!input.empty()) {
-        const char c = input.front();
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-            return;
-        }
-        input.remove_prefix(1);
+    if (!input.empty() && static_cast<unsigned char>(input.front()) > 0x20U) {
+        return;
     }
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const auto c = static_cast<unsigned char>(input[i]);
+        if (c > 0x20U || (c != ' ' && c != '\t' && c != '\r' && c != '\n')) {
+            break;
+        }
+        ++i;
+    }
+    input.remove_prefix(i);
 }
 
 [[nodiscard]] inline bool consume_json_char(std::string_view& input, char expected) noexcept {
@@ -126,40 +131,41 @@ inline void skip_json_whitespace(std::string_view& input) noexcept {
     }
 
 #if defined(RUVIA_JSON_SCAN_SSE2)
-    const auto quote = _mm_set1_epi8('"');
-    const auto backslash = _mm_set1_epi8('\\');
-    const auto sign_bit = _mm_set1_epi8(static_cast<char>(-128));
-    const auto control_limit = _mm_set1_epi8(static_cast<char>(-96));
-    while (offset + 16 <= input.size()) {
-        const auto bytes_value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.data() + offset));
-        const auto unsigned_bytes = _mm_xor_si128(bytes_value, sign_bit);
-        auto special = _mm_or_si128(_mm_cmpeq_epi8(bytes_value, quote), _mm_cmpeq_epi8(bytes_value, backslash));
-        special = _mm_or_si128(special, _mm_cmplt_epi8(unsigned_bytes, control_limit));
-        const auto mask = static_cast<unsigned>(_mm_movemask_epi8(special)) | static_cast<unsigned>(_mm_movemask_epi8(bytes_value));
-        if (mask != 0) {
-            return offset + std::countr_zero(mask);
-        }
-        offset += 16;
+    if (offset + 16 <= input.size()) {
+        const auto quote = _mm_set1_epi8('"');
+        const auto backslash = _mm_set1_epi8('\\');
+        const auto sign_bit = _mm_set1_epi8(static_cast<char>(-128));
+        const auto control_limit = _mm_set1_epi8(static_cast<char>(-96));
+        do {
+            const auto bytes_value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.data() + offset));
+            const auto unsigned_bytes = _mm_xor_si128(bytes_value, sign_bit);
+            auto special = _mm_or_si128(_mm_cmpeq_epi8(bytes_value, quote), _mm_cmpeq_epi8(bytes_value, backslash));
+            special = _mm_or_si128(special, _mm_cmplt_epi8(unsigned_bytes, control_limit));
+            const auto mask = static_cast<unsigned>(_mm_movemask_epi8(special)) | static_cast<unsigned>(_mm_movemask_epi8(bytes_value));
+            if (mask != 0) {
+                return offset + std::countr_zero(mask);
+            }
+            offset += 16;
+        } while (offset + 16 <= input.size());
     }
 #elif defined(RUVIA_JSON_SCAN_NEON)
-    const auto quote = vdupq_n_u8(static_cast<std::uint8_t>('"'));
-    const auto backslash = vdupq_n_u8(static_cast<std::uint8_t>('\\'));
-    const auto control_limit = vdupq_n_u8(0x20);
-    const auto high_bit_limit = vdupq_n_u8(0x80);
-    while (offset + 16 <= input.size()) {
-        const auto bytes_value = vld1q_u8(reinterpret_cast<const std::uint8_t*>(input.data() + offset));
-        auto special = vorrq_u8(vceqq_u8(bytes_value, quote), vceqq_u8(bytes_value, backslash));
-        special = vorrq_u8(special, vcltq_u8(bytes_value, control_limit));
-        special = vorrq_u8(special, vcgeq_u8(bytes_value, high_bit_limit));
-        if (vmaxvq_u8(special) != 0) {
-            for (std::size_t index = 0; index < 16; ++index) {
-                const auto byte = static_cast<unsigned char>(input[offset + index]);
-                if (byte == '"' || byte == '\\' || byte < 0x20 || byte >= 0x80) {
-                    return offset + index;
-                }
+    if (offset + 16 <= input.size()) {
+        const auto quote = vdupq_n_u8(static_cast<std::uint8_t>('"'));
+        const auto backslash = vdupq_n_u8(static_cast<std::uint8_t>('\\'));
+        const auto control_limit = vdupq_n_u8(0x20);
+        const auto high_bit_limit = vdupq_n_u8(0x80);
+        do {
+            const auto bytes_value = vld1q_u8(reinterpret_cast<const std::uint8_t*>(input.data() + offset));
+            auto special = vorrq_u8(vceqq_u8(bytes_value, quote), vceqq_u8(bytes_value, backslash));
+            special = vorrq_u8(special, vcltq_u8(bytes_value, control_limit));
+            special = vorrq_u8(special, vcgeq_u8(bytes_value, high_bit_limit));
+            const uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+            const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if (mask != 0) {
+                return offset + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
             }
-        }
-        offset += 16;
+            offset += 16;
+        } while (offset + 16 <= input.size());
     }
 #endif
 
@@ -625,6 +631,75 @@ struct json_number_token final {
 template <typename number_t_type>
 [[nodiscard]] bool parse_json_number_value(std::string_view& input, number_t_type& value) {
     skip_json_whitespace(input);
+    if constexpr (!std::is_floating_point_v<number_t_type>) {
+        if (input.empty()) {
+            return false;
+        }
+        std::size_t pos = 0;
+        bool negative = false;
+        if (input[0] == '-') {
+            if constexpr (std::is_unsigned_v<number_t_type>) {
+                return false;
+            }
+            negative = true;
+            pos = 1;
+            if (pos >= input.size()) {
+                return false;
+            }
+        }
+        const unsigned char first = static_cast<unsigned char>(input[pos]);
+        if (first == '0') {
+            ++pos;
+            if (pos < input.size()) {
+                const unsigned char next = static_cast<unsigned char>(input[pos]);
+                if ((next >= '0' && next <= '9') || next == '.' || next == 'e' || next == 'E') {
+                    return false;
+                }
+            }
+            value = 0;
+            input.remove_prefix(pos);
+            return true;
+        }
+        if (first < '1' || first > '9') {
+            return false;
+        }
+        std::uint64_t acc = static_cast<std::uint64_t>(first - '0');
+        ++pos;
+        const std::size_t fast_limit = (std::min)(input.size(), pos + 17);
+        while (pos < fast_limit) {
+            const unsigned char d = static_cast<unsigned char>(input[pos]);
+            if (d < '0' || d > '9') {
+                break;
+            }
+            acc = acc * 10U + static_cast<std::uint64_t>(d - '0');
+            ++pos;
+        }
+        const bool more_digits_or_float = pos < input.size() && ((static_cast<unsigned char>(input[pos]) >= '0' && static_cast<unsigned char>(input[pos]) <= '9') || input[pos] == '.' || input[pos] == 'e' || input[pos] == 'E');
+        if (!more_digits_or_float) {
+            if constexpr (std::is_signed_v<number_t_type>) {
+                constexpr auto max_mag = static_cast<std::uint64_t>((std::numeric_limits<number_t_type>::max)());
+                if (negative) {
+                    if (acc > max_mag + 1U) {
+                        return false;
+                    }
+                    value = acc == max_mag + 1U ? (std::numeric_limits<number_t_type>::min)() : static_cast<number_t_type>(-static_cast<std::int64_t>(acc));
+                } else {
+                    if (acc > max_mag) {
+                        return false;
+                    }
+                    value = static_cast<number_t_type>(acc);
+                }
+            } else {
+                if (acc > static_cast<std::uint64_t>((std::numeric_limits<number_t_type>::max)())) {
+                    return false;
+                }
+                value = static_cast<number_t_type>(acc);
+            }
+            input.remove_prefix(pos);
+            return true;
+        }
+    }
+
     const auto token = scan_json_number_token(input);
     if (token.length_ == 0) {
         return false;
@@ -682,14 +757,18 @@ template <typename visitor_type>
         }
 
         skip_json_whitespace(remaining);
-        if (!remaining.empty() && remaining.front() == ']') {
+        if (remaining.empty()) {
+            return false;
+        }
+        if (remaining.front() == ']') {
             remaining.remove_prefix(1);
             input = remaining;
             return true;
         }
-        if (!consume_json_char(remaining, ',')) {
+        if (remaining.front() != ',') {
             return false;
         }
+        remaining.remove_prefix(1);
     }
 }
 
@@ -721,14 +800,18 @@ template <typename visitor_type, typename key_budget_type>
         }
 
         skip_json_whitespace(remaining);
-        if (!remaining.empty() && remaining.front() == '}') {
+        if (remaining.empty()) {
+            return false;
+        }
+        if (remaining.front() == '}') {
             remaining.remove_prefix(1);
             input = remaining;
             return true;
         }
-        if (!consume_json_char(remaining, ',')) {
+        if (remaining.front() != ',') {
             return false;
         }
+        remaining.remove_prefix(1);
     }
 }
 

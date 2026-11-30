@@ -1458,6 +1458,14 @@ public:
     context_request_storage& operator=(const context_request_storage&) = delete;
 
     [[nodiscard]] std::byte* allocate_raw(std::size_t size, std::size_t alignment) {
+        if (alignment <= alignof(std::max_align_t) && inline_raw_used_ <= inline_raw_bytes) {
+            const std::size_t mask = alignment - 1;
+            const std::size_t aligned_offset = (inline_raw_used_ + mask) & ~mask;
+            if (aligned_offset <= inline_raw_bytes && size <= inline_raw_bytes - aligned_offset) {
+                inline_raw_used_ = aligned_offset + size;
+                return inline_raw_.data() + aligned_offset;
+            }
+        }
         auto* storage = static_cast<std::byte*>(::operator new[](size, std::align_val_t{alignment}));
         try {
             owned_blocks_.emplace_back(storage, aligned_storage_deleter{alignment});
@@ -1468,6 +1476,7 @@ public:
         return storage;
     }
 
+    static constexpr std::size_t inline_raw_bytes = 256;
     context_services services_;
     context_response_state response_state_;
 #ifdef RUVIA_ENABLE_REDIS
@@ -1484,6 +1493,8 @@ public:
     std::string decoded_route_params_;
     // Views borrow route storage, the request path, or decoded_route_params_.
     std::optional<request_name_value_list> route_params_;
+    alignas(std::max_align_t) std::array<std::byte, inline_raw_bytes> inline_raw_;
+    std::size_t inline_raw_used_{0};
     std::vector<std::unique_ptr<std::byte[], aligned_storage_deleter>> owned_blocks_;
     bool route_params_invalid_{false};
     bool route_params_unencoded_{false};
@@ -1570,6 +1581,10 @@ struct context_access final {
 
     [[nodiscard]] static context make(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, const context_services& services) {
         return context(request, route_path, param_names, param_values, param_count, route_rate_limit_scope, services);
+    }
+
+    [[nodiscard]] static context make_borrowed(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, context_request_storage& borrowed_storage) {
+        return context(request, route_path, param_names, param_values, param_count, route_rate_limit_scope, borrowed_storage);
     }
 
     [[nodiscard]] static std::byte* allocate_request_storage(context& context_value, std::size_t size, std::size_t alignment) {

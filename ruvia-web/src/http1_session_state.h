@@ -231,7 +231,7 @@ inline constexpr std::size_t initial_read_buffer_bytes = std::size_t{4} * 1024;
 // re-acquired. It lives in every connection's frame, so growing it to cover
 // whole browser heads (400-800 bytes with cookies) costs that much per idle
 // connection to save one immediately-completing read per such request.
-inline constexpr std::size_t idle_resident_read_bytes = 256;
+inline constexpr std::size_t idle_resident_read_bytes = 512;
 
 // A connection's buffered request input with its growth and trim policy.
 // Consumption advances the window; reads use the writable tail first and

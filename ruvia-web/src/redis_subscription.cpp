@@ -100,7 +100,7 @@ task<void> redis_subscription_connection::send(redis_owned_command command) {
             co_await connection_.connect(&operation_timeout_value, owner_.config_.command_timeout_);
             ready_ = true;
         }
-        connection_.write_buffer() = std::move(command.wire_);
+        redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
         // Stamped before the write: the reply may arrive before this
         // coroutine resumes and must still count as newer than the request.
         last_request_ = clock_type::now();

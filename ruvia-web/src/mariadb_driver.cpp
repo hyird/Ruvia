@@ -771,7 +771,12 @@ bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_t
                         return true;
                     }
                 } else if (record.flight_.interpolated_ != nullptr && !record.flight_.interpolated_->empty()) {
-                    data.send_buffer_.swap(*record.flight_.interpolated_);
+                    if (record.flight_.interpolated_->capacity() > data.send_buffer_.capacity()) {
+                        data.send_buffer_.swap(*record.flight_.interpolated_);
+                    } else {
+                        data.send_buffer_.assign(*record.flight_.interpolated_);
+                    }
+                    std::string().swap(*record.flight_.interpolated_);
                     record.flight_.sql_ = data.send_buffer_;
                 } else {
                     data.send_buffer_.assign(record.flight_.sql_);

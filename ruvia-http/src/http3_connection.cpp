@@ -264,13 +264,13 @@ namespace {
     return {reinterpret_cast<const char*>(value.base), value.len};
 }
 
-[[nodiscard]] nghttp3_nv make_nv(std::string_view name, std::string_view value, bool sensitive = false) noexcept {
+[[nodiscard]] nghttp3_nv make_nv(std::string_view name, std::string_view value, bool sensitive) noexcept {
     return {
         .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
         .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
         .namelen = name.size(),
         .valuelen = value.size(),
-        .flags = static_cast<std::uint8_t>((sensitive || detail::http_field_never_indexed(name)) ? NGHTTP3_NV_FLAG_NEVER_INDEX : NGHTTP3_NV_FLAG_NONE),
+        .flags = static_cast<std::uint8_t>(sensitive ? NGHTTP3_NV_FLAG_NEVER_INDEX : NGHTTP3_NV_FLAG_NONE),
     };
 }
 
@@ -300,10 +300,45 @@ public:
     }
 
     void add(std::string_view name, std::string_view value) {
-        fields_.append(make_nv(name, value, detail::http_field_never_indexed(name)));
+        add(name, value, detail::http_field_never_indexed(name));
     }
 
-    void add_lowercase(std::string_view name, std::string_view value, bool sensitive = false) {
+    void add(std::string_view name, std::string_view value, bool sensitive) {
+        fields_.append(make_nv(name, value, sensitive));
+    }
+
+    void add_lowercase(std::string_view name, std::string_view value) {
+        add_lowercase_impl(name, value, std::nullopt);
+    }
+
+    void add_lowercase(std::string_view name, std::string_view value, bool sensitive) {
+        add_lowercase_impl(name, value, sensitive);
+    }
+
+    void add_owned_value(std::string_view name, std::string_view value) {
+        add_owned_value(name, value, detail::http_field_never_indexed(name));
+    }
+
+    void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
+        if (value.size() > values_.size() - value_bytes_) {
+            throw std::logic_error("binary response generated value storage exceeded");
+        }
+        auto* destination = values_.data() + value_bytes_;
+        std::copy(value.begin(), value.end(), destination);
+        value_bytes_ += value.size();
+        add(name, std::string_view(destination, value.size()), sensitive);
+    }
+    [[nodiscard]] const nghttp3_nv* data() const& noexcept RUVIA_LIFETIMEBOUND {
+        return fields_.view().data();
+    }
+    const nghttp3_nv* data() const&& = delete;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return fields_.size();
+    }
+
+private:
+    void add_lowercase_impl(std::string_view name, std::string_view value, std::optional<bool> sensitive) {
         const auto lower = detail::http_lower_header_name(name, [this](std::size_t size) {
             const auto offset = names_.size();
             if (names_.empty()) {
@@ -325,28 +360,8 @@ public:
             names_.resize(offset + size);
             return names_.data() + offset;
         });
-        fields_.append(make_nv(lower, value, sensitive));
+        fields_.append(make_nv(lower, value, sensitive.value_or(detail::http_field_never_indexed(lower))));
     }
-
-    void add_owned_value(std::string_view name, std::string_view value) {
-        if (value.size() > values_.size() - value_bytes_) {
-            throw std::logic_error("binary response generated value storage exceeded");
-        }
-        auto* destination = values_.data() + value_bytes_;
-        std::copy(value.begin(), value.end(), destination);
-        value_bytes_ += value.size();
-        add(name, std::string_view(destination, value.size()));
-    }
-    [[nodiscard]] const nghttp3_nv* data() const& noexcept RUVIA_LIFETIMEBOUND {
-        return fields_.view().data();
-    }
-    const nghttp3_nv* data() const&& = delete;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return fields_.size();
-    }
-
-private:
     std::size_t name_bytes_;
     std::string names_;
     std::array<char, 96> values_{};
@@ -907,14 +922,14 @@ public:
         return 0;
     }
 
-    static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void*) noexcept {
+    static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
-            auto position = self.streams_.find(stream_id);
-            if (position == self.streams_.end()) {
+            auto* stream_ptr = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
+            if (stream_ptr == nullptr) {
                 return;
             }
-            auto& stream = position->second;
+            auto& stream = *stream_ptr;
             if (stream.write_aborted_) {
                 return;
             }
@@ -939,13 +954,13 @@ public:
         });
     }
 
-    static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void*) noexcept {
+    static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
             if (size != 0) {
                 ++self.received_stream_progress_;
             }
-            auto* stream = self.find_stream(stream_id);
+            auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
             if (stream == nullptr || stream->read_aborted_) {
                 self.publish(http3_deferred_consume_event(stream_id, size));
                 return;
@@ -1010,9 +1025,9 @@ public:
         return begin_section(*static_cast<impl*>(user_data), connection, stream_id, true);
     }
 
-    static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void*) noexcept {
+    static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
-        auto* stream = self.find_stream(stream_id);
+        auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
         if (stream == nullptr || (!stream->building_fields_ && !stream->building_request_slices_)) {
             self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
             return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -1111,10 +1126,10 @@ public:
         publish(http3_request_head_event(std::move(*head)));
     }
 
-    static int end_headers_callback(nghttp3_conn*, std::int64_t stream_id, int fin, void* user_data, void*) noexcept {
+    static int end_headers_callback(nghttp3_conn*, std::int64_t stream_id, int fin, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
-            auto* stream = self.find_stream(stream_id);
+            auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
             if (stream == nullptr || (!stream->building_fields_ && !stream->building_request_slices_)) {
                 throw std::logic_error("nghttp3 ended unknown field section");
             }
@@ -1156,10 +1171,10 @@ public:
         });
     }
 
-    static int end_stream_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void*) noexcept {
+    static int end_stream_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
-            auto* stream = self.find_stream(stream_id);
+            auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
             if (stream == nullptr || stream->read_aborted_) {
                 return;
             }
@@ -1244,10 +1259,10 @@ public:
         });
     }
 
-    static int stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void*) noexcept {
+    static int stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept {
         auto& self = *static_cast<impl*>(user_data);
         return callback_guard(self, [&] {
-            if (const auto* stream = self.find_stream(stream_id); stream != nullptr && stream->unprocessed_) {
+            if (const auto* stream = stream_user_data != nullptr ? static_cast<const stream_state*>(stream_user_data) : self.find_stream(stream_id); stream != nullptr && stream->unprocessed_) {
                 return;
             }
             std::optional<http3_error_code> error;
@@ -1841,7 +1856,8 @@ http_data_submit_result http3_connection::submit_data_impl(std::int64_t stream_i
         case detail::http_local_content_check::forbidden:
             throw std::logic_error("HTTP/3 stream content is not allowed");
     }
-    const auto budget = available_output_bytes(stream_id);
+    const auto limit = impl_->max_stream_output_bytes_;
+    const auto budget = impl_->connection_error_ || !stream->body_open() || stream->local_content_.forbidden() != nullptr ? std::size_t{0} : limit - (std::min)(limit, stream->pending_bytes_);
     const auto accepted = (std::min)(bytes.size(), budget);
     if (accepted == 0) {
         return {.status_ = http_data_submit_status::backpressured};
@@ -2229,9 +2245,9 @@ http3_transport_status http3_connection::close_stream(std::int64_t stream_id, st
         return http3_transport_status::protocol_error;
     }
     if (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
-        if (auto* stream = impl_->find_stream(stream_id)) {
-            impl_->abandon_header_block(*stream);
-            impl_->streams_.erase(stream_id);
+        if (const auto it = impl_->streams_.find(stream_id); it != impl_->streams_.end()) {
+            impl_->abandon_header_block(it->second);
+            impl_->streams_.erase(it);
         }
         return http3_transport_status::accepted;
     }

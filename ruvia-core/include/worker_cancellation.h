@@ -187,7 +187,7 @@ public:
 
 private:
     static target_type& require_target(const std::shared_ptr<target_type>& target) {
-        if (!target || !target->worker().is_current()) {
+        if (!target) {
             std::terminate();
         }
         return *target;

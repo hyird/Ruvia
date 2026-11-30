@@ -1047,15 +1047,20 @@ namespace {
 }  // namespace
 
 redis_owned_command make_owned_redis_command(std::span<const std::string_view> args) {
-    redis_owned_command command{std::string()};
-    append_resp_command(command.wire_, args);
-    return command;
+    return encode_redis_command([&](auto&& emit) {
+        for (const auto arg : args) {
+            emit(arg);
+        }
+    });
 }
 
 redis_owned_command make_owned_redis_command(std::string_view first, std::span<const std::string_view> rest) {
-    redis_owned_command command{std::string()};
-    append_resp_command(command.wire_, first, rest);
-    return command;
+    return encode_redis_command([&](auto&& emit) {
+        emit(first);
+        for (const auto arg : rest) {
+            emit(arg);
+        }
+    });
 }
 
 redis_owned_command make_owned_redis_command(std::initializer_list<std::string_view> args) {

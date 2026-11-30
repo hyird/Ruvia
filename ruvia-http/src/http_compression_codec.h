@@ -294,6 +294,7 @@ public:
 private:
     http_c_library_memory allocation_;
     ZSTD_CCtx* context_;
+    bool frame_started_{false};
 };
 
 // Shared pinned state for content and transfer decoding. Transfer stages embed

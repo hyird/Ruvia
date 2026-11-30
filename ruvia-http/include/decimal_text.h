@@ -114,9 +114,17 @@ template <std::integral integer_type>
 [[nodiscard]] inline std::string_view format_decimal(std::span<char, max_decimal_size> output RUVIA_LIFETIMEBOUND, integer_type value) noexcept {
     char* end = nullptr;
     if constexpr (std::signed_integral<integer_type>) {
-        end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::int64_t>(value)).ptr;
+        if constexpr (sizeof(integer_type) <= sizeof(std::int32_t)) {
+            end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::int32_t>(value)).ptr;
+        } else {
+            end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::int64_t>(value)).ptr;
+        }
     } else {
-        end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::uint64_t>(value)).ptr;
+        if constexpr (sizeof(integer_type) <= sizeof(std::uint32_t)) {
+            end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::uint32_t>(value)).ptr;
+        } else {
+            end = std::to_chars(output.data(), output.data() + output.size(), static_cast<std::uint64_t>(value)).ptr;
+        }
     }
     return {output.data(), static_cast<std::size_t>(end - output.data())};
 }

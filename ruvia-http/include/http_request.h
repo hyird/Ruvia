@@ -218,6 +218,18 @@ public:
         ++size_;
     }
 
+    void clear_retaining_small(std::uint16_t max_retained = 32) noexcept {
+        if (capacity_ > max_retained) {
+            release();
+            return;
+        }
+        if (fields_ != nullptr) {
+            std::destroy_n(fields_, size_);
+        }
+        size_ = 0;
+        repeated_known_bits_ = 0;
+    }
+
 private:
     [[nodiscard]] static std::size_t bytes_for(std::size_t count) noexcept {
         return count * sizeof(http_header_view) + count * sizeof(http_field_kind);

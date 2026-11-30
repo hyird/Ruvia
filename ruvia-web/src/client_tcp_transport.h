@@ -496,6 +496,8 @@ private:
     // A composed write_buffers call is in flight: it may span multiple TLS
     // records across posted speculative completions.
     bool writing_{false};
+    static constexpr std::uint8_t max_inline_io = 64;
+    std::uint8_t remaining_inline_io_{max_inline_io};
 };
 
 }  // namespace ruvia::detail

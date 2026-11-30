@@ -73,6 +73,10 @@ public:
             pending_size_ = 0;
         }
         while (index < fragment.size()) {
+            index = detail::advance_ascii_utf8(fragment, index, fragment.size());
+            if (index == fragment.size()) {
+                break;
+            }
             const auto lead = static_cast<unsigned char>(fragment[index]);
             if (lead < 0x80) {
                 ++index;
@@ -236,9 +240,11 @@ public:
         out_buffer_.append(byte_view(header.data(), header_size));
         if (masked) {
             out_buffer_.append(byte_view(mask));
-            const auto payload_start = out_buffer_.size();
-            out_buffer_.append(payload_value);
-            mask_websocket_payload(out_buffer_.mutable_bytes().subspan(payload_start, payload_value.size()), mask);
+            if (!payload_value.empty()) {
+                const auto dst = out_buffer_.prepare_bytes(payload_value.size());
+                detail::mask_websocket_payload_to(dst.data(), reinterpret_cast<const std::byte*>(payload_value.data()), payload_value.size(), mask);
+                out_buffer_.commit(payload_value.size());
+            }
         } else if (borrow) {
             borrowed_output_ = payload_value;
         } else {

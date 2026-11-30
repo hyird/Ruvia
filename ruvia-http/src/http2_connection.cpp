@@ -457,13 +457,16 @@ void http2_engine::consume_event() noexcept {
         stream_ids[stream_count++] = stream_id;
     });
     // Only the consumed event's streams can newly satisfy a deferred lease release.
+    bool lease_retried = false;
     for (std::size_t index = 0; index < stream_count; ++index) {
         if (auto* stream = streams_.find(stream_ids[index])) {
             stream->remove_pending_event();
         }
-        retry_deferred_stream_lease(stream_ids[index]);
+        lease_retried = retry_deferred_stream_lease(stream_ids[index]) || lease_retried;
     }
-    flush_output();
+    if (lease_retried) {
+        flush_output();
+    }
 }
 
 void http2_engine::publish_event(http2_queued_event event) {
@@ -944,7 +947,7 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     if (const auto owner_reset = std::ranges::find(owner_resets_, stream_id); owner_reset != owner_resets_.end()) {
         owner_resets_.erase(owner_reset);
     }
-    if (header_block_.has_value() && &header_block_->context_.stream_ == streams_.find(stream_id)) {
+    if (header_block_.has_value() && header_block_->context_.stream_.id() == stream_id) {
         header_block_.reset();
     }
     auto* stream = streams_.find(stream_id);
@@ -1263,40 +1266,49 @@ void http2_engine::flush_output() noexcept {
     }
 }
 
-void http2_engine::retry_deferred_stream_lease(std::uint32_t stream_id) noexcept {
+bool http2_engine::retry_deferred_stream_lease(std::uint32_t stream_id) noexcept {
+    if (leases_.release_count() == 0) {
+        return false;
+    }
     const auto* pending = leases_.release(stream_id);
     if (pending == nullptr) {
-        return;
+        return false;
     }
     using kind_type = http2_stream_lease_ledger::release_kind_type;
     if (pending->kind_ == kind_type::abandon) {
         try {
             abandon_stream_lease_checked(stream_id);
+            return true;
             // NOLINTNEXTLINE(bugprone-empty-catch)
         } catch (...) {
         }
-        return;
+        return false;
     }
     const auto* stream = streams_.find(stream_id);
     if (stream != nullptr && (stream->window_debt() != 0 || stream->has_pending_events() || (pending->kind_ == kind_type::after_remote_end && !connection_error() && !http2_stream_is_closed(*stream)))) {
-        return;
+        return false;
     }
     try {
         unpin_stream(stream_id);
         leases_.erase_release(stream_id);
+        return true;
         // NOLINTNEXTLINE(bugprone-empty-catch)
     } catch (...) {
     }
+    return false;
 }
 
 void http2_engine::retry_deferred_stream_leases() noexcept {
+    if (leases_.credit_count() == 0 && leases_.release_count() == 0) {
+        return;
+    }
     std::size_t index = 0;
     while (index < leases_.credit_count()) {
         const auto pending = leases_.credit_at(index);
         try {
             (void)release_received_data(pending.stream_id_, pending.bytes_);
             leases_.erase_credit(pending.stream_id_);
-            retry_deferred_stream_lease(pending.stream_id_);
+            (void)retry_deferred_stream_lease(pending.stream_id_);
         } catch (...) {
             ++index;
         }
@@ -1304,7 +1316,7 @@ void http2_engine::retry_deferred_stream_leases() noexcept {
     index = 0;
     while (index < leases_.release_count()) {
         const auto release = leases_.release_at(index);
-        retry_deferred_stream_lease(release.stream_id_);
+        (void)retry_deferred_stream_lease(release.stream_id_);
         if (index < leases_.release_count() && leases_.release_at(index).stream_id_ == release.stream_id_) {
             ++index;
         }

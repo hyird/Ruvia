@@ -13,6 +13,8 @@
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 #include "borrowed_text.h"
@@ -167,12 +169,9 @@ namespace detail {
     return required;
 }
 
-// XORs `payload` with the 4-byte masking key in place (RFC 6455 §5.3), starting
-// at key offset 0. Replicates the key into wider words loaded/stored via memcpy
-// (valid at any alignment and endianness) with SSE2 acceleration when available.
-inline void mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept {
-    auto* const payload_bytes = payload.data();
-    const auto payload_size = payload.size();
+namespace detail {
+
+inline void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept {
     std::array<std::byte, 8> key_bytes;
     std::memcpy(key_bytes.data(), mask_key.data(), 4);
     std::memcpy(key_bytes.data() + 4, mask_key.data(), 4);
@@ -182,19 +181,34 @@ inline void mask_websocket_payload(mutable_byte_view payload, std::span<const st
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     const auto wide_key = _mm_set1_epi64x(static_cast<long long>(key));
     for (; payload_size - i >= 16; i += 16) {
-        auto* const block = reinterpret_cast<__m128i*>(payload_bytes + i);
-        _mm_storeu_si128(block, _mm_xor_si128(_mm_loadu_si128(block), wide_key));
+        const auto chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(chunk, wide_key));
+    }
+#elif defined(__ARM_NEON)
+    const auto wide_key = vreinterpretq_u8_u64(vdupq_n_u64(key));
+    for (; payload_size - i >= 16; i += 16) {
+        const auto chunk = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + i));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + i), veorq_u8(chunk, wide_key));
     }
 #endif
     for (; payload_size - i >= sizeof(key); i += sizeof(key)) {
         std::uint64_t word = 0;
-        std::memcpy(&word, payload_bytes + i, sizeof(word));
+        std::memcpy(&word, src + i, sizeof(word));
         word ^= key;
-        std::memcpy(payload_bytes + i, &word, sizeof(word));
+        std::memcpy(dst + i, &word, sizeof(word));
     }
     for (; i < payload_size; ++i) {
-        payload_bytes[i] ^= mask_key[i & 3U];
+        dst[i] = src[i] ^ mask_key[i & 3U];
     }
+}
+
+}  // namespace detail
+
+// XORs `payload` with the 4-byte masking key in place (RFC 6455 §5.3), starting
+// at key offset 0. Replicates the key into wider words loaded/stored via memcpy
+// (valid at any alignment and endianness) with SSE2/NEON acceleration when available.
+inline void mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept {
+    detail::mask_websocket_payload_to(payload.data(), payload.data(), payload.size(), mask_key);
 }
 
 // The Close frame payload (RFC 6455 section 5.5.1): encoding the one an

@@ -74,12 +74,19 @@ zstd_encoder_stream::~zstd_encoder_stream() {
 
 bool zstd_encoder_stream::reset() noexcept {
     allocation_.clear_allocation_failure();
+    frame_started_ = false;
     return context_ != nullptr && ZSTD_isError(ZSTD_CCtx_reset(context_, ZSTD_reset_session_only)) == 0;
 }
 
 bool zstd_encoder_stream::encode(std::string_view input, std::string& output, ZSTD_EndDirective operation, std::size_t max_encoded_bytes) {
     if (output.size() > max_encoded_bytes) {
         return false;
+    }
+    if (!frame_started_) {
+        if (operation == ZSTD_e_end) {
+            (void)ZSTD_CCtx_setPledgedSrcSize(context_, input.size());
+        }
+        frame_started_ = true;
     }
     ZSTD_inBuffer input_buffer{input.data(), input.size(), 0};
     // Uninitialized scratch: only the bytes zstd produced are copied out.
@@ -100,9 +107,14 @@ bool zstd_encoder_stream::encode(std::string_view input, std::string& output, ZS
         if (probing && output_buffer.pos != 0) {
             return false;
         }
-        output.append(buffer.data(), output_buffer.pos);
+        if (output_buffer.pos != 0) {
+            output.append(buffer.data(), output_buffer.pos);
+        }
         const bool input_consumed = input_buffer.pos == input_buffer.size;
         if (input_consumed && (operation == ZSTD_e_continue ? output_buffer.pos < writable : remaining == 0)) {
+            if (operation == ZSTD_e_end) {
+                frame_started_ = false;
+            }
             return true;
         }
         if (probing) {

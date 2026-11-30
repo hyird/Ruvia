@@ -185,7 +185,7 @@ http1_request_connection_plan http1_server_request_parser::take_connection_plan(
 }
 
 void http1_server_request_parser::reset() noexcept {
-    request_ = http_request_access::make();
+    http_request_access::clear_for_reuse(request_);
     body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{});
     connection_plan_ = http1_request_connection_plan::http11_close();
     leading_bytes_ = 0;
@@ -223,7 +223,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // below cannot leave an earlier request's plans beside the new request.
     body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{});
     connection_plan_ = http1_request_connection_plan::http11_close();
-    request_.reset();
+    http_request_access::clear_for_reuse(request_);
 
     const auto header_bytes = find_http_request_head_end(buffer, leading_bytes_, header_search_offset);
     if (header_bytes == std::string_view::npos) {
@@ -320,7 +320,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     }
 
     const auto headers = block.headers_.view();
-    http_request_access::reserve_headers(request_, headers.size());
+    http_request_access::reserve_headers_for_reuse(request_, headers.size());
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& header_value = headers[i];
         auto value = header_value.value_.bind(buffer);
@@ -488,30 +488,40 @@ namespace {
 // section 3.1). On success `cursor` sits on the first header field and the
 // block carries the accepted protocol version.
 [[nodiscard]] std::optional<http_parse_error> parse_request_line(std::string_view buffer, std::size_t headers_end, std::size_t& cursor_value, parsed_request_header_block& block) noexcept {
-    const auto method_start = cursor_value;
-    while (cursor_value < headers_end && is_http_token_char(static_cast<unsigned char>(buffer[cursor_value]))) {
-        ++cursor_value;
-    }
-    if (cursor_value == method_start || cursor_value >= headers_end || buffer[cursor_value] != ' ') {
+    const auto head_slice = buffer.substr(0, headers_end);
+    const auto method_size = http_token_prefix_size(head_slice.substr(cursor_value));
+    if (method_size == 0 || cursor_value + method_size >= headers_end || buffer[cursor_value + method_size] != ' ') {
         return http_parse_error::invalid_request_line;
     }
-    block.method_ = make_slice(method_start, cursor_value - method_start);
-    ++cursor_value;
+    block.method_ = make_slice(cursor_value, method_size);
+    cursor_value += method_size + 1;
 
     const auto target_start = cursor_value;
-    while (cursor_value < headers_end && buffer[cursor_value] != ' ') {
-        if (buffer[cursor_value] == '\r' || buffer[cursor_value] == '\n') {
-            return http_parse_error::invalid_request_line;
-        }
-        ++cursor_value;
-    }
-    if (cursor_value == target_start || cursor_value >= headers_end) {
+    const auto target_space = head_slice.find(' ', target_start);
+    if (target_space == std::string_view::npos || target_space == target_start) {
         return http_parse_error::invalid_request_line;
     }
-    block.target_ = make_slice(target_start, cursor_value - target_start);
-    ++cursor_value;
+    const auto target_slice = head_slice.substr(target_start, target_space - target_start);
+    if (target_slice.find_first_of("\r\n") != std::string_view::npos) {
+        return http_parse_error::invalid_request_line;
+    }
+    block.target_ = make_slice(target_start, target_space - target_start);
+    cursor_value = target_space + 1;
 
     const auto version_start = cursor_value;
+    if (headers_end - version_start >= 10 && buffer[version_start + 8] == '\r' && buffer[version_start + 9] == '\n') {
+        const auto version_fast = head_slice.substr(version_start, 8);
+        if (version_fast == "HTTP/1.1") {
+            block.protocol_version_ = http_protocol_version::http11;
+            cursor_value = version_start + 10;
+            return std::nullopt;
+        }
+        if (version_fast == "HTTP/1.0") {
+            block.protocol_version_ = http_protocol_version::http10;
+            cursor_value = version_start + 10;
+            return std::nullopt;
+        }
+    }
     while (cursor_value < headers_end && buffer[cursor_value] != '\r') {
         if (buffer[cursor_value] == '\n' || buffer[cursor_value] == ' ') {
             return http_parse_error::invalid_request_line;

@@ -299,7 +299,13 @@ public:
     // timer; true when the deadline is (now) expired.
     [[nodiscard]] bool poll_deadline(std::size_t slot) noexcept {
         auto& deadline = slots_[slot].deadline_;
-        return deadline.expire(std::chrono::steady_clock::now()).has_value() || deadline.expired();
+        if (deadline.expired()) {
+            return true;
+        }
+        if (deadline.kind() == nullptr) {
+            return false;
+        }
+        return deadline.expire(std::chrono::steady_clock::now()).has_value();
     }
 
     [[nodiscard]] const deadline_kind_type* deadline_kind(std::size_t slot) const& noexcept RUVIA_LIFETIMEBOUND {

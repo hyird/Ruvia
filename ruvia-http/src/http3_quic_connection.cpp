@@ -70,35 +70,39 @@ namespace {
 }
 
 struct native_path_buffer final {
-    sockaddr_storage local_storage_{};
-    sockaddr_storage remote_storage_{};
-    ngtcp2_path path_{};
+    union endpoint_storage {
+        sockaddr sa_;
+        sockaddr_in in_;
+        sockaddr_in6 in6_;
+    };
+    endpoint_storage local_storage_;
+    endpoint_storage remote_storage_;
+    ngtcp2_path path_;
 
-    [[nodiscard]] static ngtcp2_socklen encode_endpoint(const ip_endpoint& endpoint, sockaddr_storage& storage) noexcept {
-        std::memset(&storage, 0, sizeof(storage));
+    [[nodiscard]] static ngtcp2_socklen encode_endpoint(const ip_endpoint& endpoint, endpoint_storage& storage) noexcept {
         const auto addr = endpoint.address();
         const auto bytes = addr.bytes();
         if (addr.family() == ip_address_family::ipv4) {
-            auto* sin = reinterpret_cast<sockaddr_in*>(&storage);
-            sin->sin_family = AF_INET;
-            sin->sin_port = convert_port_byte_order(endpoint.port().value());
-            std::memcpy(&sin->sin_addr, bytes.data(), bytes.size());
+            storage.in_ = {};
+            storage.in_.sin_family = AF_INET;
+            storage.in_.sin_port = convert_port_byte_order(endpoint.port().value());
+            std::memcpy(&storage.in_.sin_addr, bytes.data(), 4);
             return static_cast<ngtcp2_socklen>(sizeof(sockaddr_in));
         }
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&storage);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = convert_port_byte_order(endpoint.port().value());
-        sin6->sin6_scope_id = addr.scope_id();
-        std::memcpy(&sin6->sin6_addr, bytes.data(), bytes.size());
+        storage.in6_ = {};
+        storage.in6_.sin6_family = AF_INET6;
+        storage.in6_.sin6_port = convert_port_byte_order(endpoint.port().value());
+        storage.in6_.sin6_scope_id = addr.scope_id();
+        std::memcpy(&storage.in6_.sin6_addr, bytes.data(), 16);
         return static_cast<ngtcp2_socklen>(sizeof(sockaddr_in6));
     }
 
     explicit native_path_buffer(const http3_quic_path& path) noexcept {
         const auto local_len = encode_endpoint(path.local_, local_storage_);
         const auto remote_len = encode_endpoint(path.remote_, remote_storage_);
-        path_.local.addr = reinterpret_cast<ngtcp2_sockaddr*>(&local_storage_);
+        path_.local.addr = &local_storage_.sa_;
         path_.local.addrlen = local_len;
-        path_.remote.addr = reinterpret_cast<ngtcp2_sockaddr*>(&remote_storage_);
+        path_.remote.addr = &remote_storage_.sa_;
         path_.remote.addrlen = remote_len;
         path_.user_data = reinterpret_cast<void*>(path.user_data_);
     }
@@ -762,14 +766,14 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
     if (capacity == 0) {
         return {.status_ = http3_quic_status::invalid_state};
     }
-    output.bytes_.clear();
     output.ecn_ = NGTCP2_ECN_NOT_ECT;
     output.path_ = {};
 
     if (impl_->state_ == impl::close_state::closing || impl_->state_ == impl::close_state::draining) {
+        output.bytes_.clear();
         return impl_->closed_result();
     }
-    ngtcp2_path_storage path_storage{};
+    ngtcp2_path_storage path_storage;
     ngtcp2_path_storage_zero(&path_storage);
     output.bytes_.resize(capacity);
     try {

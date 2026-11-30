@@ -51,7 +51,10 @@ namespace {
 }
 
 [[nodiscard]] bool response_headers_skip_compression(const http_response& response) noexcept {
-    std::optional<std::string_view> content_type;
+    const auto content_type = response.header("Content-Type");
+    if (!content_type.has_value() || !is_http_media_type_compressible(*content_type) || response.header("Content-Range").has_value()) {
+        return true;
+    }
     bool has_cache_control = false;
     cache_control_field_parser cache_parser;
     for (const auto& header : response.headers()) {
@@ -62,15 +65,7 @@ namespace {
                     return true;
                 }
                 break;
-            case 12U:
-                if (!content_type.has_value() && http_ascii_equals_ignore_case(name, "Content-Type")) {
-                    content_type = header.value();
-                }
-                break;
             case 13U:
-                if (http_ascii_equals_ignore_case(name, "Content-Range")) {
-                    return true;
-                }
                 if (http_ascii_equals_ignore_case(name, "Cache-Control")) {
                     has_cache_control = true;
                     cache_parser.update(header.value());
@@ -84,9 +79,6 @@ namespace {
             default:
                 break;
         }
-    }
-    if (!content_type.has_value() || !is_http_media_type_compressible(*content_type)) {
-        return true;
     }
     return has_cache_control && cache_parser.control().has(cache_control_directive::no_transform);
 }

@@ -31,18 +31,16 @@ namespace ruvia::detail {
 // its mutex (worker_timer.cpp).
 inline constexpr std::size_t no_timer_slot = static_cast<std::size_t>(-1);
 
-// One pending deadline in the heap. `slot` and `generation` identify the
-// registration it belongs to, so a cancelled entry is recognised as stale
-// instead of being searched for and removed.
+// One pending deadline in the indexed min-heap. `slot_` indexes `timer_slots_`,
+// whose `heap_index_` tracks the entry's current position for O(log N) / O(1) tail removal.
 struct timer_entry final {
     std::chrono::steady_clock::time_point deadline_;
     std::uint64_t sequence_{0};
     std::size_t slot_{no_timer_slot};
-    std::uint64_t generation_{0};
 };
 
 // A registration slot, reused through a free list; `generation` invalidates every
-// heap entry that referred to a previous occupant. Slots never move or die
+// external handle that referred to a previous occupant. Slots never move or die
 // before the dispatcher, so a bound registration may read `active_generation_`
 // from any thread: it holds the occupant's generation while the timer is
 // pending and 0 otherwise, and is released before any completion runs.
@@ -50,17 +48,16 @@ struct timer_slot final {
     std::uint64_t generation_{0};
     std::atomic<std::uint64_t> active_generation_{0};
     std::size_t next_free_{no_timer_slot};
+    std::size_t heap_index_{no_timer_slot};
     bool occupied_{false};
     bool cancel_requested_{false};
     move_only_function<void(worker_timer_status)> completion_;
 };
 
-// Heap order: earliest deadline first, ties broken by registration order.
-struct timer_entry_later final {
-    bool operator()(const timer_entry& left, const timer_entry& right) const noexcept {
-        return left.deadline_ > right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ > right.sequence_);
-    }
-};
+// Min-heap order: earliest deadline first, ties broken by registration order.
+[[nodiscard]] inline bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) noexcept {
+    return left.deadline_ < right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ < right.sequence_);
+}
 
 // The worker whose run_context() is executing on this thread, or nullptr. A
 // plain thread-local read: worker-affine paths use it to skip the dispatcher
@@ -231,9 +228,9 @@ private:
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
     [[nodiscard]] bool has_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
-    [[nodiscard]] bool has_live_timer_entry(std::size_t slot, std::uint64_t generation) const noexcept;
-    void note_stale_timer() noexcept;
-    void pop_stale_timer_top() noexcept;
+    void sift_timer_up(std::size_t index) noexcept;
+    void sift_timer_down(std::size_t index) noexcept;
+    void erase_timer_heap_entry(std::size_t slot_index) noexcept;
     // Gives an empty heap's storage back when it outgrew the startup
     // reservation, so a timer burst is not retained for the worker's lifetime.
     void release_drained_timer_heap() noexcept;
@@ -287,7 +284,6 @@ private:
     bool dispatching_timers_{false};
     std::chrono::steady_clock::time_point timer_round_deadline_{};
     std::atomic_bool timers_stopping_{false};
-    std::size_t stale_timer_count_{0};
 };
 
 }  // namespace ruvia::detail

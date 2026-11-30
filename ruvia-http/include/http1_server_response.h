@@ -109,7 +109,7 @@ public:
 private:
     void spill_to_heap(std::size_t min_capacity);
     void copy_committed_state(const http_response_head_buffer& other) noexcept;
-    std::array<char, response_head_stack_bytes> stack_{};
+    std::array<char, response_head_stack_bytes> stack_;
     std::string heap_;
     std::variant<stack_state_type, heap_state_type> state_{stack_state_type{}};
 };

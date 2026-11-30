@@ -833,6 +833,8 @@ private:
 
     context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, const detail::context_services& services);
 
+    context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, detail::context_request_storage& borrowed_storage);
+
 public:
     ~context();
 
@@ -975,10 +977,11 @@ private:
     std::size_t param_count_{0};
     std::uintptr_t route_rate_limit_scope_{0};
     using request_storage_owner_type = std::unique_ptr<detail::context_request_storage>;
-    // One typed allocation owns request caches, response/session state,
-    // and bindings. Destroyed after operation_scope_ so outstanding operations
-    // still see request-owned objects.
-    mutable request_storage_owner_type request_storage_;
+    // Owns or borrows request caches, response/session state, and bindings.
+    // Destroyed after operation_scope_ so outstanding operations still see
+    // request-owned objects.
+    mutable request_storage_owner_type owned_request_storage_;
+    mutable detail::context_request_storage* request_storage_{nullptr};
     std::exception_ptr error_;
     mutable bool body_decoded_ : 1 {false};
     // Content-Encoding was parsed and is empty: request_body() returns the raw

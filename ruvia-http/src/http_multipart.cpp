@@ -184,9 +184,10 @@ struct http_multipart_delimiter_result final {
 };
 
 [[nodiscard]] inline bool http_multipart_marker_prefix_matches(std::string_view input, std::string_view boundary) noexcept {
-    const auto expected_size = boundary.size() + 2;
-    const auto compared = std::min(input.size(), expected_size);
-    for (std::size_t index = 0; index < compared; ++index) {
+    if (input.size() >= boundary.size() + 2) {
+        return input[0] == '-' && input[1] == '-' && std::memcmp(input.data() + 2, boundary.data(), boundary.size()) == 0;
+    }
+    for (std::size_t index = 0; index < input.size(); ++index) {
         const char expected = index < 2 ? '-' : boundary[index - 2];
         if (input[index] != expected) {
             return false;
@@ -257,7 +258,37 @@ struct http_multipart_delimiter_result final {
         }
         padding_cursor = 0;
     }
-    for (auto prefix = input.find("\r\n--", search_cursor); prefix != std::string_view::npos; prefix = input.find("\r\n--", prefix + 1)) {
+    const auto boundary_value = boundary.value();
+    const std::size_t needle_size = 4 + boundary_value.size();
+    std::size_t cursor = search_cursor;
+    if (input.size() > cursor && input.size() - cursor >= (std::max)(std::size_t{128}, needle_size * 2) && needle_size <= 74) {
+        std::array<char, 74> needle;
+        needle[0] = '\r';
+        needle[1] = '\n';
+        needle[2] = '-';
+        needle[3] = '-';
+        std::memcpy(needle.data() + 4, boundary_value.data(), boundary_value.size());
+        std::array<std::uint8_t, 256> skip;
+        skip.fill(static_cast<std::uint8_t>(needle_size));
+        for (std::size_t i = 0; i + 1 < needle_size; ++i) {
+            skip[static_cast<unsigned char>(needle[i])] = static_cast<std::uint8_t>(needle_size - 1 - i);
+        }
+        const auto last_needle_byte = static_cast<unsigned char>(needle[needle_size - 1]);
+        const std::size_t limit = input.size() - needle_size;
+        while (cursor <= limit) {
+            const auto tail_byte = static_cast<unsigned char>(input[cursor + needle_size - 1]);
+            if (tail_byte == last_needle_byte && std::memcmp(input.data() + cursor, needle.data(), needle_size - 1) == 0) {
+                auto match = http_match_multipart_delimiter_line(input.substr(cursor + 2), boundary, input_finished, padding_cursor);
+                if (match.kind_ != http_multipart_delimiter_kind::no_match) {
+                    search_cursor = cursor;
+                    return match.rebased(cursor + rebase_crlf_offset);
+                }
+                padding_cursor = 0;
+            }
+            cursor += skip[tail_byte];
+        }
+    }
+    for (auto prefix = input.find("\r\n--", cursor); prefix != std::string_view::npos; prefix = input.find("\r\n--", prefix + 1)) {
         auto match = http_match_multipart_delimiter_line(input.substr(prefix + 2), boundary, input_finished, padding_cursor);
         if (match.kind_ == http_multipart_delimiter_kind::no_match) {
             padding_cursor = 0;

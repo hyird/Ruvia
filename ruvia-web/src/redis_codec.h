@@ -1,10 +1,12 @@
 #pragma once
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <optional>
@@ -20,6 +22,7 @@ struct redisReader;
 struct redisReadTask;
 struct redisReplyObjectFunctions;
 
+#include "decimal_text.h"
 #include "redis_executor.h"
 
 namespace ruvia::detail {
@@ -134,6 +137,34 @@ inline constexpr std::size_t redis_score_scratch_size = 64;
     return {scratch.data(), static_cast<std::size_t>(ptr - scratch.data())};
 }
 
+[[nodiscard]] inline char* write_resp_header_to(char* out, std::size_t arg_count) noexcept {
+    *out++ = '*';
+    std::array<char, max_decimal_size> scratch{};
+    const auto digits = format_decimal(scratch, static_cast<std::uint64_t>(arg_count));
+    std::memcpy(out, digits.data(), digits.size());
+    out += digits.size();
+    *out++ = '\r';
+    *out++ = '\n';
+    return out;
+}
+
+[[nodiscard]] inline char* write_resp_bulk_to(char* out, std::string_view arg) noexcept {
+    *out++ = '$';
+    std::array<char, max_decimal_size> scratch{};
+    const auto digits = format_decimal(scratch, static_cast<std::uint64_t>(arg.size()));
+    std::memcpy(out, digits.data(), digits.size());
+    out += digits.size();
+    *out++ = '\r';
+    *out++ = '\n';
+    if (!arg.empty()) {
+        std::memcpy(out, arg.data(), arg.size());
+        out += arg.size();
+    }
+    *out++ = '\r';
+    *out++ = '\n';
+    return out;
+}
+
 // Encodes the arguments `enumerate_arguments(emit)` produces, in order, as one
 // RESP command. The enumeration runs twice, once to size the request and once
 // to append it, so the argument layout is written in exactly one place.
@@ -147,7 +178,15 @@ template <typename enumerate_type>
     });
     std::size_t size = resp_header_serialized_size(arg_count);
     add_resp_serialized_size(size, bulk_bytes);
-    redis_owned_command command{std::string()};
+    redis_owned_command command;
+    if (size <= redis_owned_command::inline_capacity) {
+        char* cursor = write_resp_header_to(command.inline_.data(), arg_count);
+        enumerate_arguments([&](std::string_view arg) {
+            cursor = write_resp_bulk_to(cursor, arg);
+        });
+        command.inline_size_ = static_cast<std::uint8_t>(size);
+        return command;
+    }
     command.wire_.reserve(size);
     append_resp_header(command.wire_, arg_count);
     enumerate_arguments([&](std::string_view arg) {

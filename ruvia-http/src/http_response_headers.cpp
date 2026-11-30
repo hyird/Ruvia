@@ -648,7 +648,12 @@ void http_response_headers::upsert_set_cookie_header_validated(std::string_view 
 }
 
 http_response_header* http_response_headers::find_set_cookie_header(std::string_view wire_prefix, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept {
-    for (auto* header = mutable_begin(); header != mutable_end(); ++header) {
+    if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
+        return nullptr;
+    }
+    const auto slot = detail::response_known_header_slot(detail::response_header_set_cookie);
+    const auto start = slot < known_header_indexes_.size() && known_header_indexes_[slot] > 0 ? static_cast<std::size_t>(known_header_indexes_[slot] - 1) : std::size_t{0};
+    for (auto* header = mutable_begin() + start; header != mutable_end(); ++header) {
         if (detail::http_response_header_access::known_bit(*header) == detail::response_header_set_cookie && set_cookie_value_matches_storage_key(header->value(), wire_prefix, cookie_name, has_path, path, domain, partitioned)) {
             return header;
         }

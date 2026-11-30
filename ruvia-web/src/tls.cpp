@@ -141,7 +141,6 @@ int copy_record_state(CRYPTO_EX_DATA*, const CRYPTO_EX_DATA*, void** value, int,
 
 int context_index = -1;
 int record_index = -1;
-int bio_index = -1;
 
 void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
     if ((where & SSL_CB_HANDSHAKE_START) != 0) {
@@ -167,16 +166,6 @@ long deny_output(BIO* bio, int operation, const char*, std::size_t, int, long, i
     return result;
 }
 
-long guard_output(BIO* bio, int operation, const char* bytes, std::size_t size, int arg, long larg, int result, std::size_t* processed) noexcept {
-    if (operation == BIO_CB_WRITE) {
-        const auto* state = static_cast<const tls_record_state*>(BIO_get_ex_data(bio, bio_index));
-        if (!state || state->blocked_) {
-            return deny_output(bio, operation, bytes, size, arg, larg, result, processed);
-        }
-    }
-    return result;
-}
-
 void block_messages(int writing, int, int, const void*, std::size_t, SSL* ssl, void*) noexcept {
     if (writing) {
         if (auto* bio = SSL_get_wbio(ssl)) {
@@ -188,11 +177,7 @@ void block_messages(int writing, int, int, const void*, std::size_t, SSL* ssl, v
 }  // namespace
 
 void count_tls_records(int writing, int, int content_type, const void*, std::size_t, SSL* ssl, void*) noexcept {
-    if (!writing) {
-        return;
-    }
-    auto* bio = SSL_get_wbio(ssl);
-    if (!bio) {
+    if (!writing || content_type != SSL3_RT_HEADER) {
         return;
     }
     try {
@@ -200,7 +185,9 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
         if (!state) {
             const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), context_index));
             if (!policy) {
-                BIO_set_callback_ex(bio, deny_output);
+                if (auto* bio = SSL_get_wbio(ssl)) {
+                    BIO_set_callback_ex(bio, deny_output);
+                }
                 return;
             }
             auto owner = std::make_unique<tls_record_state>(tls_record_state{policy->record_limit_});
@@ -209,21 +196,19 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
             }
             state = owner.release();
         }
-        if (content_type == SSL3_RT_HEADER) {
-            if (state->records_ == state->limit_) {
-                state->blocked_ = true;
-            } else {
-                ++state->records_;
-            }
+        if (!state->blocked_ && state->records_ < state->limit_) {
+            ++state->records_;
+            return;
         }
-        // CONNECT 会替换写 BIO；所有密文生产者仍绑定同一连接级计数。
-        if (BIO_get_ex_data(bio, bio_index) != state && BIO_set_ex_data(bio, bio_index, state) != 1) {
-            throw std::bad_alloc();
+        state->blocked_ = true;
+        if (auto* bio = SSL_get_wbio(ssl)) {
+            BIO_set_callback_ex(bio, deny_output);
         }
-        BIO_set_callback_ex(bio, guard_output);
     } catch (...) {
         ERR_raise(ERR_LIB_SSL, ERR_R_MALLOC_FAILURE);
-        BIO_set_callback_ex(bio, deny_output);
+        if (auto* bio = SSL_get_wbio(ssl)) {
+            BIO_set_callback_ex(bio, deny_output);
+        }
     }
 }
 
@@ -279,8 +264,7 @@ void register_tls_policy_indexes() {
     static const bool registered = [] {
         context_index = SSL_CTX_get_ex_new_index(0, nullptr, native_tls_context_scope::new_context, nullptr, free_context_policy);
         record_index = SSL_get_ex_new_index(0, nullptr, nullptr, copy_record_state, free_record_state);
-        bio_index = BIO_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-        if (context_index < 0 || record_index < 0 || bio_index < 0) {
+        if (context_index < 0 || record_index < 0) {
             throw std::runtime_error("failed to register TLS policy storage");
         }
         return true;

@@ -499,7 +499,7 @@ inline void append_http_binary_response_field(sink_type& fields, std::string_vie
     if (known_name.empty()) {
         fields.add_lowercase(name, value);
     } else {
-        fields.add(known_name, value);
+        fields.add(known_name, value, known_bit == response_header_set_cookie);
     }
 }
 
@@ -577,7 +577,7 @@ template <typename sink_type>
 
     fields.clear();
     fields.reserve(response.headers().size() + 3);
-    fields.add_owned_value(":status", status_value);
+    fields.add_owned_value(":status", status_value, false);
     for (const auto& header : response.headers()) {
         const auto known_bit = http_response_header_access::known_bit(header);
         if ((known_bit & writer_framed_bits) != 0) {
@@ -586,10 +586,10 @@ template <typename sink_type>
         append_http_binary_response_field(fields, header.name(), header.value(), known_bit);
     }
     if (!generated_date.empty()) {
-        fields.add_owned_value("date", generated_date);
+        fields.add("date", generated_date, false);
     }
     if (!content_length_value.empty()) {
-        fields.add_owned_value("content-length", content_length_value);
+        fields.add_owned_value("content-length", content_length_value, false);
     }
     return true;
 }

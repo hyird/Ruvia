@@ -122,10 +122,11 @@ http_field_classification classify_http_field_name(std::string_view name) noexce
         return {};
     }
     const auto first = http_ascii_to_lower(static_cast<unsigned char>(name.front()));
+    const auto last = http_ascii_to_lower(static_cast<unsigned char>(name.back()));
     const auto end = http_field_length_offsets[name.size() + 1];
     for (auto index = http_field_length_offsets[name.size()]; index < end; ++index) {
         const auto& field = http_field_definitions[index];
-        if (first == static_cast<unsigned char>(field.name_.front()) && http_ascii_equals_ignore_case(name, field.name_)) {
+        if (first == static_cast<unsigned char>(field.name_.front()) && last == static_cast<unsigned char>(field.name_.back()) && http_ascii_equals_ignore_case(name, field.name_)) {
             return {field.kind_, field.response_bit_};
         }
     }

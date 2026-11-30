@@ -52,20 +52,21 @@ void encode_and_release_redis_source(std::string& write_buffer, std::vector<redi
     constexpr std::string_view exec_command = "*1\r\n$4\r\nEXEC\r\n";
     std::size_t serialized_bytes = wrap_transaction ? multi_command.size() + exec_command.size() : 0U;
     for (const auto& command : source) {
-        if (command.wire_.empty()) {
+        const auto wire = command.view();
+        if (wire.empty()) {
             throw std::invalid_argument("redis command must not be empty");
         }
-        if (command.wire_.size() > std::numeric_limits<std::size_t>::max() - serialized_bytes) {
+        if (wire.size() > std::numeric_limits<std::size_t>::max() - serialized_bytes) {
             throw std::length_error("redis RESP request is too large");
         }
-        serialized_bytes += command.wire_.size();
+        serialized_bytes += wire.size();
     }
     write_buffer.reserve(serialized_bytes);
     if (wrap_transaction) {
         write_buffer.append(multi_command);
     }
     for (const auto& command : source) {
-        write_buffer.append(command.wire_);
+        write_buffer.append(command.view());
     }
     if (wrap_transaction) {
         write_buffer.append(exec_command);
@@ -150,10 +151,17 @@ void redis_pool::slot_policy::cancel_slot(redis_pool& pool, std::size_t slot) no
 }
 
 void redis_pool::prepare_write_buffer(std::string& write_buffer, redis_owned_command& source) {
-    if (source.wire_.empty()) {
+    const auto wire = source.view();
+    if (wire.empty()) {
         throw std::invalid_argument("redis command must not be empty");
     }
-    write_buffer = std::move(source.wire_);
+    if (source.inline_size_ == 0 && source.wire_.capacity() > write_buffer.capacity()) {
+        write_buffer = std::move(source.wire_);
+    } else {
+        write_buffer.assign(wire.data(), wire.size());
+        std::string().swap(source.wire_);
+    }
+    source.inline_size_ = 0;
 }
 
 void redis_pool::prepare_write_buffer(std::string& write_buffer, std::vector<std::string>& source) {

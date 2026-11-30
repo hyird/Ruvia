@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -661,7 +662,58 @@ task<result_type> map_redis_command(task<redis_value> command, mapper_type mappe
 }
 
 struct redis_owned_command final {
-    std::string wire_;
+    static constexpr std::size_t inline_capacity = 128;
+
+    redis_owned_command() noexcept = default;
+    explicit redis_owned_command(std::string&& wire) noexcept :
+        wire_(std::move(wire)) {}
+    redis_owned_command(const redis_owned_command& other) :
+        wire_(other.wire_),
+        inline_size_(other.inline_size_) {
+        if (inline_size_ != 0) {
+            std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+        }
+    }
+    redis_owned_command& operator=(const redis_owned_command& other) {
+        if (this != &other) {
+            wire_ = other.wire_;
+            inline_size_ = other.inline_size_;
+            if (inline_size_ != 0) {
+                std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+            }
+        }
+        return *this;
+    }
+    redis_owned_command(redis_owned_command&& other) noexcept :
+        wire_(std::move(other.wire_)),
+        inline_size_(std::exchange(other.inline_size_, 0)) {
+        if (inline_size_ != 0) {
+            std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+        }
+    }
+    redis_owned_command& operator=(redis_owned_command&& other) noexcept {
+        if (this != &other) {
+            wire_ = std::move(other.wire_);
+            inline_size_ = std::exchange(other.inline_size_, 0);
+            if (inline_size_ != 0) {
+                std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+            }
+        }
+        return *this;
+    }
+
+    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return inline_size_ != 0 ? std::string_view(inline_.data(), inline_size_) : std::string_view(wire_);
+    }
+    std::string_view view() const&& = delete;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return inline_size_ == 0 && wire_.empty();
+    }
+
+    std::string wire_{};
+    std::uint8_t inline_size_{0};
+    std::array<char, inline_capacity> inline_;
 };
 
 // Pre-encoded EVALSHA RESP wire payload plus the byte offset right after the

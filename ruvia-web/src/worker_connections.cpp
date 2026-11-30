@@ -734,9 +734,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         // Declared before the TLS stream: its SSL borrows them while it lives.
         // Identity selection matches the local address; the ClientHello
         // observer names it.
-        std::error_code local_error;
-        const auto local = socket.local_endpoint(local_error);
-        const auto local_address = local.address();
+        const auto local_address = to_asio_address(lifecycle.endpoints().local().address());
         std::optional<tls_client_hello_observation> client_hello;
         if (options_.tls_client_hello_ || tls_certificate_selection_enabled(listener_value)) {
             client_hello.emplace(tls_client_hello_observation{.callback_ = options_.tls_client_hello_, .fields_ = {.endpoints_ = lifecycle.endpoints(), .quic_ = false, .message_ = {}}});
@@ -745,9 +743,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         // Fill the existing bounded BIO before flushing, rather than forcing
         // a socket write per TLS record. No larger connection buffers are needed.
         SSL_clear_mode(tls_stream.native_handle(), SSL_MODE_ENABLE_PARTIAL_WRITE);
-        if (!local_error) {
-            bind_tls_local_address(*tls_stream.native_handle(), local_address);
-        }
+        bind_tls_local_address(*tls_stream.native_handle(), local_address);
         if (client_hello.has_value()) {
             observe_tls_client_hello(*tls_stream.native_handle(), *client_hello);
         }
@@ -933,7 +929,10 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
     try {
         configure_accepted_socket(socket);
         std::error_code local_error;
-        const auto local = socket.local_endpoint(local_error);
+        const auto& listener_endpoint = listeners_[listener_index]->endpoint_;
+        const auto local = !listeners_[listener_index]->externally_accepted_ && !listener_endpoint.address().is_unspecified() && listener_endpoint.port() != 0
+            ? listener_endpoint
+            : socket.local_endpoint(local_error);
         if (local_error || !remote.has_value()) {
             return;
         }

@@ -586,7 +586,6 @@ void worker_dispatcher::detach_context() noexcept {
     // still read their activity until the dispatcher itself is destroyed.
     timers_stopping_.store(true, std::memory_order_release);
     abandoned_timers.swap(timers_);
-    stale_timer_count_ = 0;
     timer_armed_ = false;
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         if (timer_slots_[index].occupied_) {

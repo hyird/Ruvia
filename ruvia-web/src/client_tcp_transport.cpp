@@ -224,6 +224,7 @@ task<client_transport_result> client_tcp_transport::connect(const operation_dead
     peer_endpoint_ = {};
     tls_close_ready_ = false;
     writing_ = false;
+    remaining_inline_io_ = max_inline_io;
     if (!stream_) {
         stream_.emplace(io_.get_executor(), tls_);
     } else if (tls_started_) {
@@ -333,10 +334,36 @@ std::string_view client_tcp_transport::alpn() noexcept {
 }
 
 task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, const operation_deadline& timeout) {
-    if (abort_reason_ != client_abort_reason::none || !arm(read_, timeout)) {
+    if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }
     const auto buffer = asio::buffer(bytes_value);
+    if (!secure() && !bytes_value.empty() && remaining_inline_io_ != 0) {
+        auto& socket = stream_->next_layer().socket();
+        if (socket.non_blocking()) {
+            if (timeout.expired()) {
+                abort_reason_ = client_abort_reason::timeout;
+                co_return aborted();
+            }
+            std::error_code sync_error;
+            const auto sync_read = socket.read_some(buffer, sync_error);
+            if (!sync_error) {
+                --remaining_inline_io_;
+                counters_.received_ += sync_read;
+                if (timeout.expired()) {
+                    abort_reason_ = client_abort_reason::timeout;
+                    co_return aborted();
+                }
+                co_return sync_read == 0 ? client_transport_result{.status_ = client_transport_status::eof} : client_transport_result{.bytes_ = sync_read};
+            }
+            if (sync_error != asio::error::would_block && sync_error != asio::error::try_again && sync_error != asio::error::interrupted) {
+                co_return finish(read_, timeout, sync_error, 0, client_transport_status::io_failed);
+            }
+        }
+    }
+    if (!arm(read_, timeout)) {
+        co_return aborted();
+    }
     const auto completion = secure()
         ? co_await async_asio<std::size_t>([this, buffer](auto handler) mutable {
         stream_->async_read_some(buffer, std::move(handler));
@@ -347,6 +374,7 @@ task<client_transport_result> client_tcp_transport::read_some(std::span<char> by
         // coroutine that has not suspended yet. TLS composed reads stay deferred.
         socket.async_read_some(buffer, asio::bind_immediate_executor(socket.get_executor(), std::move(handler)));
     });
+    remaining_inline_io_ = max_inline_io;
     // After a TLS failure the engine owes the peer no further records.
     if (is_tls_error(completion.code())) {
         tls_close_ready_ = false;
@@ -365,8 +393,59 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }
-    if (asio::buffer_size(buffers) == 0) {
+    const auto total_bytes = asio::buffer_size(buffers);
+    if (total_bytes == 0) {
         co_return client_transport_result{};
+    }
+    std::size_t sync_written = 0;
+    std::array<asio::const_buffer, 8> remaining_buffers{};
+    std::size_t remaining_count = 0;
+#if defined(_WIN32)
+    constexpr std::size_t max_sync_write_bytes = std::size_t{64} * 1024;
+    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && total_bytes <= max_sync_write_bytes;
+#else
+    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0;
+#endif
+    if (allow_sync_write) {
+        auto& socket = stream_->next_layer().socket();
+        if (socket.non_blocking()) {
+            if (timeout.expired()) {
+                abort_reason_ = client_abort_reason::timeout;
+                co_return aborted();
+            }
+            std::error_code sync_error;
+            sync_written = socket.write_some(buffers, sync_error);
+            if (!sync_error) {
+                counters_.sent_ += sync_written;
+                if (sync_written == total_bytes) {
+                    --remaining_inline_io_;
+                    if (timeout.expired()) {
+                        abort_reason_ = client_abort_reason::timeout;
+                        co_return aborted();
+                    }
+                    co_return client_transport_result{.bytes_ = sync_written};
+                }
+                std::size_t skip = sync_written;
+                for (auto it = asio::buffer_sequence_begin(buffers), end = asio::buffer_sequence_end(buffers); it != end; ++it) {
+                    asio::const_buffer piece(*it);
+                    if (piece.size() <= skip) {
+                        skip -= piece.size();
+                        continue;
+                    }
+                    piece += skip;
+                    skip = 0;
+                    remaining_buffers[remaining_count++] = piece;
+                }
+            } else if (sync_error != asio::error::would_block && sync_error != asio::error::try_again && sync_error != asio::error::interrupted) {
+                auto result_value = finish(write_, timeout, sync_error, 0, client_transport_status::io_failed);
+                if (result_value.status_ == client_transport_status::eof) {
+                    result_value.status_ = client_transport_status::io_failed;
+                }
+                co_return result_value;
+            } else {
+                sync_written = 0;
+            }
+        }
     }
     if (!arm(write_, timeout)) {
         tls_close_ready_ = false;
@@ -386,7 +465,20 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
         ? co_await async_asio<std::size_t>([this, buffers](auto handler) mutable {
         asio::async_write(*stream_, buffers, std::move(handler));
     })
-        : co_await async_asio<std::size_t>([this, buffers](auto handler) mutable {
+        : (sync_written != 0
+                  ? co_await async_asio<std::size_t>([this, tail = std::span<const asio::const_buffer>(remaining_buffers.data(), remaining_count)](auto handler) mutable {
+#if defined(_WIN32)
+        asio::async_write(
+            stream_->next_layer().socket(), tail,
+            [](const std::error_code& error, std::size_t) noexcept -> std::size_t {
+            return error ? 0 : std::size_t{64} * 1024;
+        },
+            std::move(handler));
+#else
+        asio::async_write(stream_->next_layer().socket(), tail, std::move(handler));
+#endif
+    })
+                  : co_await async_asio<std::size_t>([this, buffers](auto handler) mutable {
 #if defined(_WIN32)
         asio::async_write(
             stream_->next_layer().socket(), buffers,
@@ -397,13 +489,14 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
 #else
         asio::async_write(stream_->next_layer().socket(), buffers, std::move(handler));
 #endif
-    });
+    }));
+    remaining_inline_io_ = max_inline_io;
     if (completion.code()) {
         tls_close_ready_ = false;
     }
     const auto transferred = completion.value();
     counters_.sent_ += transferred;
-    auto result_value = finish(write_, timeout, completion.code(), completion.code() ? 0 : transferred, client_transport_status::io_failed);
+    auto result_value = finish(write_, timeout, completion.code(), completion.code() ? 0 : sync_written + transferred, client_transport_status::io_failed);
     if (result_value.status_ == client_transport_status::eof) {
         result_value.status_ = client_transport_status::io_failed;
     }

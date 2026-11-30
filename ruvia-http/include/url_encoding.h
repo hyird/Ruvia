@@ -4,9 +4,11 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "binary_text_encoding.h"
 #include "borrowed_text.h"
@@ -218,11 +220,40 @@ inline constexpr int uri_path_separator_unit = 0x100;
     return right_index < right.size() ? -1 : 0;
 }
 
+namespace detail {
+[[nodiscard]] inline bool word_has_percent_byte(std::uint64_t word) noexcept {
+    constexpr std::uint64_t ones = 0x0101010101010101ULL;
+    constexpr std::uint64_t highs = 0x8080808080808080ULL;
+    const auto x = word ^ (ones * 0x25U);
+    return ((x - ones) & ~x & highs) != 0;
+}
+}  // namespace detail
+
 // Whether two paths (or two segments) have the same canonical form. Malformed
 // escapes never compare equal. Spellings without '%' compare byte for byte.
 [[nodiscard]] constexpr bool uri_paths_equivalent(std::string_view left, std::string_view right) noexcept {
     std::size_t left_index = 0;
     std::size_t right_index = 0;
+    if (!std::is_constant_evaluated()) {
+        while (left.size() - left_index >= 8 && right.size() - right_index >= 8) {
+            std::uint64_t lw = 0;
+            std::uint64_t rw = 0;
+            std::memcpy(&lw, left.data() + left_index, 8);
+            std::memcpy(&rw, right.data() + right_index, 8);
+            if (lw == rw) {
+                if (detail::word_has_percent_byte(lw)) {
+                    break;
+                }
+                left_index += 8;
+                right_index += 8;
+                continue;
+            }
+            if (!detail::word_has_percent_byte(lw) && !detail::word_has_percent_byte(rw)) {
+                return false;
+            }
+            break;
+        }
+    }
     while (left_index < left.size() && right_index < right.size()) {
         const auto left_unit = next_uri_path_unit(left, left_index);
         if (left_unit < 0 || left_unit != next_uri_path_unit(right, right_index)) {

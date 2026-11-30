@@ -58,9 +58,17 @@ void validate_postgresql_bytes_param(byte_view value) {
     if (raw.starts_with("\\x")) {
         const auto hex = raw.substr(2);
         if (hex.size() % 2 == 0) {
-            std::string decoded(hex.size() / 2, '\0');
-            if (decode_hex(hex, mutable_byte_view(reinterpret_cast<std::byte*>(decoded.data()), decoded.size()))) {
-                return decoded;
+            const auto byte_count = hex.size() / 2;
+            if (byte_count <= 64) {
+                std::array<std::byte, 64> scratch;
+                if (decode_hex(hex, mutable_byte_view(scratch.data(), byte_count)).has_value()) {
+                    return std::string(reinterpret_cast<const char*>(scratch.data()), byte_count);
+                }
+            } else {
+                std::string decoded(byte_count, '\0');
+                if (decode_hex(hex, mutable_byte_view(reinterpret_cast<std::byte*>(decoded.data()), decoded.size())).has_value()) {
+                    return decoded;
+                }
             }
         }
     }

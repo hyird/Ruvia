@@ -258,9 +258,9 @@ public:
     // script fallback shares the operation's absolute bound.
     task<redis_value> execute_borrowed_wire(std::string_view wire, operation_options options, operation_deadline deadline);
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction = false);
+    static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
 private:
-    static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
     static void prepare_write_buffer(std::string& write_buffer, std::vector<std::string>& source);
     static void prepare_write_buffer(std::string& write_buffer, std::string_view wire);
     // Every deadline belongs to a connection's transport; the slot pool only

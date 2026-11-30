@@ -782,8 +782,20 @@ context::context(const http_request& request, std::string_view route_path, const
     param_values_(param_values),
     param_count_(param_count < detail::max_route_params ? param_count : detail::max_route_params),
     route_rate_limit_scope_(route_rate_limit_scope),
-    request_storage_(std::make_unique<detail::context_request_storage>(services)) {
+    owned_request_storage_(std::make_unique<detail::context_request_storage>(services)),
+    request_storage_(owned_request_storage_.get()) {
     operation_scope_.bind_worker(services.worker());
+}
+
+context::context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, detail::context_request_storage& borrowed_storage) :
+    request_(request),
+    route_path_(route_path),
+    param_names_(param_names),
+    param_values_(param_values),
+    param_count_(param_count < detail::max_route_params ? param_count : detail::max_route_params),
+    route_rate_limit_scope_(route_rate_limit_scope),
+    request_storage_(&borrowed_storage) {
+    operation_scope_.bind_worker(borrowed_storage.services_.worker());
 }
 context::~context() = default;
 

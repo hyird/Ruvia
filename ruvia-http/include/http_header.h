@@ -30,9 +30,79 @@ class http_response_headers;
     return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
 }
 
+namespace detail {
+[[nodiscard]] inline bool ascii_word_equals_ignore_case(std::uint64_t a, std::uint64_t b) noexcept {
+    const std::uint64_t diff = a ^ b;
+    if (diff == 0) {
+        return true;
+    }
+    if ((diff & ~0x2020202020202020ULL) != 0) {
+        return false;
+    }
+    const std::uint64_t mask = diff << 2;
+    if ((a & mask) != 0) {
+        return false;
+    }
+    const std::uint64_t clean = (a | 0x2020202020202020ULL) & 0x7f7f7f7f7f7f7f7fULL;
+    const std::uint64_t is_alpha = (clean + 0x1f1f1f1f1f1f1f1fULL) & ~(clean + 0x0505050505050505ULL);
+    return (is_alpha & mask) == mask;
+}
+
+[[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
+    constexpr std::uint64_t ones = 0x0101010101010101ULL;
+    constexpr std::uint64_t high_bits = ones * 0x80U;
+    constexpr std::uint64_t low_bits = ones * 0x7fU;
+    const auto del = bytes_value ^ low_bits;
+    const auto controls = ~((bytes_value | high_bits) - ones * 0x20U) & ~bytes_value;
+    const auto special = (controls | ((del - ones) & ~del)) & high_bits;
+    if (special == 0) {
+        return false;
+    }
+    const auto tabs = bytes_value ^ (ones * 9U);
+    const auto tab_bits = ~(((tabs & low_bits) + low_bits) | tabs | low_bits);
+    return (special & ~tab_bits) != 0;
+}
+}  // namespace detail
+
 [[nodiscard]] constexpr bool http_ascii_equals_ignore_case(std::string_view left, std::string_view right) noexcept {
     if (left.size() != right.size()) {
         return false;
+    }
+    if (!std::is_constant_evaluated()) {
+        const std::size_t size = left.size();
+        if (size >= 8) {
+            std::size_t i = 0;
+            for (; i + 8 <= size; i += 8) {
+                std::uint64_t a = 0;
+                std::uint64_t b = 0;
+                std::memcpy(&a, left.data() + i, 8);
+                std::memcpy(&b, right.data() + i, 8);
+                if (!detail::ascii_word_equals_ignore_case(a, b)) {
+                    return false;
+                }
+            }
+            if (i < size) {
+                std::uint64_t a = 0;
+                std::uint64_t b = 0;
+                std::memcpy(&a, left.data() + size - 8, 8);
+                std::memcpy(&b, right.data() + size - 8, 8);
+                return detail::ascii_word_equals_ignore_case(a, b);
+            }
+            return true;
+        }
+        if (size >= 4) {
+            std::uint32_t a0 = 0;
+            std::uint32_t b0 = 0;
+            std::uint32_t a1 = 0;
+            std::uint32_t b1 = 0;
+            std::memcpy(&a0, left.data(), 4);
+            std::memcpy(&b0, right.data(), 4);
+            std::memcpy(&a1, left.data() + size - 4, 4);
+            std::memcpy(&b1, right.data() + size - 4, 4);
+            const std::uint64_t a = (static_cast<std::uint64_t>(a1) << 32) | a0;
+            const std::uint64_t b = (static_cast<std::uint64_t>(b1) << 32) | b0;
+            return detail::ascii_word_equals_ignore_case(a, b);
+        }
     }
     for (std::size_t i = 0; i < left.size(); ++i) {
         if (http_ascii_to_lower(static_cast<unsigned char>(left[i])) != http_ascii_to_lower(static_cast<unsigned char>(right[i]))) {
@@ -53,8 +123,21 @@ class http_response_headers;
 // Owning copy of `text` with ASCII letters lowercased; other bytes are kept.
 [[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text) {
     std::string result(text);
-    for (auto& c : result) {
-        c = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(c)));
+    char* const out = result.data();
+    const std::size_t size = result.size();
+    std::size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, out + i, 8);
+        const std::uint64_t clean = w & 0x7f7f7f7f7f7f7f7fULL;
+        const std::uint64_t upper_high = ~w & (clean + 0x3f3f3f3f3f3f3f3fULL) & ~(clean + 0x2525252525252525ULL) & 0x8080808080808080ULL;
+        if (upper_high != 0) {
+            w |= (upper_high >> 2);
+            std::memcpy(out + i, &w, 8);
+        }
+    }
+    for (; i < size; ++i) {
+        out[i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(out[i])));
     }
     return result;
 }
@@ -148,11 +231,33 @@ namespace detail {
 
 // Byte repertoire only. Field parsing separately handles leading/trailing OWS.
 [[nodiscard]] inline bool is_valid_http_field_value_bytes(std::string_view value) noexcept {
-    if (value.size() > 32) {
-        return detail::is_valid_long_http_field_value_bytes(value.data(), value.size());
+    const std::size_t size = value.size();
+    if (size >= 8) {
+        if (size <= 16) {
+            std::uint64_t first = 0;
+            std::uint64_t last = 0;
+            std::memcpy(&first, value.data(), 8);
+            std::memcpy(&last, value.data() + size - 8, 8);
+            return !detail::has_invalid_http_field_value_word(first) && !detail::has_invalid_http_field_value_word(last);
+        }
+        if (size > 64) {
+            return detail::is_valid_long_http_field_value_bytes(value.data(), size);
+        }
+        std::size_t index = 0;
+        for (; index + 8 <= size; index += 8) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, value.data() + index, 8);
+            if (detail::has_invalid_http_field_value_word(word)) {
+                return false;
+            }
+        }
+        if (index < size) {
+            std::uint64_t tail = 0;
+            std::memcpy(&tail, value.data() + size - 8, 8);
+            return !detail::has_invalid_http_field_value_word(tail);
+        }
+        return true;
     }
-    // Preserve a compile-time loop bound for short-value unrolling.
-    const auto size = std::min<std::size_t>(32, value.size());
     for (std::size_t index = 0; index < size; ++index) {
         if (!is_http_field_value_char(static_cast<unsigned char>(value[index]))) {
             return false;

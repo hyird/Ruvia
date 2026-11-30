@@ -1333,6 +1333,16 @@ struct model_access final {
         return value.fields_.template slot<index>();
     }
 
+    template <typename... descriptor_types>
+    [[nodiscard]] static constexpr bool schema_has_default(model_schema<descriptor_types...>) noexcept {
+        return (descriptor_types::options_type::has_default || ... || false);
+    }
+
+    template <typename model_type>
+    [[nodiscard]] static constexpr bool has_default() noexcept {
+        return schema_has_default(schema<model_type>());
+    }
+
     template <typename model_type>
     [[nodiscard]] static model_type empty() {
         return model_type(empty_model_tag{});
@@ -1386,7 +1396,7 @@ struct model_validation_access final {
     static void validate_model(const model_type& model_value, validator_type& validator_value) {
         model::model_issue_sink sink(validator_value);
         const model::model_path root;
-        validate_structure(model_value, root, sink);
+        (void)validate_structure(model_value, root, sink);
         validate_field_rules(model_value, root, sink);
     }
 
@@ -1411,27 +1421,58 @@ struct model_validation_access final {
         using type = v_type;
     };
 
+    template <typename... descriptor_types>
+    [[nodiscard]] static consteval bool schema_has_non_recursive_rules(model::model_schema<descriptor_types...>) noexcept {
+        return ((descriptor_types::has_field_rules || has_non_recursive_rules<typename descriptor_types::value_type>()) || ... || false);
+    }
+
+    template <fixed_string tag_field, typename... tagged_types>
+    [[nodiscard]] static consteval bool variant_has_non_recursive_rules(const tagged_variant<tag_field, tagged_types...>*) noexcept {
+        return (has_non_recursive_rules<typename tagged_types::type>() || ... || false);
+    }
+
+    template <typename value_type>
+    [[nodiscard]] static consteval bool has_non_recursive_rules() noexcept {
+        using t_type = std::remove_cvref_t<value_type>;
+        if constexpr (is_ruvia_boxed_array<t_type>) {
+            return true;
+        } else if constexpr (is_model<t_type>) {
+            return std::tuple_size_v<typename t_type::ruvia_model_validators_type> > 0 || schema_has_non_recursive_rules(typename t_type::ruvia_model_schema_type{});
+        } else if constexpr (is_tagged_variant<t_type>) {
+            return variant_has_non_recursive_rules(static_cast<const t_type*>(nullptr));
+        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_map<t_type>) {
+            return has_non_recursive_rules<typename ruvia_container_element_type<t_type>::type>();
+        } else {
+            return false;
+        }
+    }
+
     template <typename value_type, typename validator_type>
     [[nodiscard]] static bool validate_value(const value_type& value, validator_type& validator_value) {
         model::model_issue_sink sink(validator_value);
         const model::model_path root;
-        validate_value_structure(value, root, sink);
-        const bool struct_ok = value_structure_valid(value);
-        validate_nested_field_rules(value, root, sink);
+        const bool struct_ok = validate_value_structure(value, root, sink);
+        if constexpr (has_non_recursive_rules<value_type>()) {
+            validate_nested_field_rules(value, root, sink);
+        }
         return struct_ok;
     }
 
     template <typename value_type>
     [[nodiscard]] static bool value_rules_valid(const value_type& value) {
-        struct boolean_rule_sink final {
-            bool valid_{true};
-            void add(const model::model_path&, std::string_view, std::string_view) noexcept {
-                valid_ = false;
-            }
-        } sink;
-        const model::model_path root;
-        validate_nested_field_rules(value, root, sink);
-        return sink.valid_;
+        if constexpr (!has_non_recursive_rules<value_type>()) {
+            return true;
+        } else {
+            struct boolean_rule_sink final {
+                bool valid_{true};
+                void add(const model::model_path&, std::string_view, std::string_view) noexcept {
+                    valid_ = false;
+                }
+            } sink;
+            const model::model_path root;
+            validate_nested_field_rules(value, root, sink);
+            return sink.valid_;
+        }
     }
 
     template <typename value_type>
@@ -1470,7 +1511,8 @@ struct model_validation_access final {
 
 private:
     template <typename model_type, typename sink_type>
-    static void validate_structure(const model_type& model_value, const model::model_path& prefix, sink_type& sink) {
+    [[nodiscard]] static bool validate_structure(const model_type& model_value, const model::model_path& prefix, sink_type& sink) {
+        bool valid = true;
         model::visit_model_fields(model_value, model::model_access::schema<model_type>(), [&](const auto&, const auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             const model::model_path path(prefix, slot.wire_name());
@@ -1478,16 +1520,20 @@ private:
             switch (slot.state()) {
                 case model_field_state::duplicate:
                     sink.add(path, "duplicate", "is duplicated");
+                    valid = false;
                     return;
                 case model_field_state::invalid_type:
                     sink.add(path, "invalid_type", model::expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>());
+                    valid = false;
                     return;
                 case model_field_state::element_invalid:
                     // Element-level issues were already recorded with exact [index] / .key paths.
+                    valid = false;
                     return;
                 case model_field_state::missing:
                     if constexpr (slot_type::required) {
                         sink.add(path, "required", "is required");
+                        valid = false;
                     }
                     return;
                 case model_field_state::null:
@@ -1497,9 +1543,12 @@ private:
             }
 
             if constexpr (contains_model<typename slot_type::value_type>()) {
-                validate_value_structure(*slot.value(), path, sink);
+                if (!validate_value_structure(*slot.value(), path, sink)) {
+                    valid = false;
+                }
             }
         });
+        return valid;
     }
 
     template <typename model_type, typename sink_type>
@@ -1507,76 +1556,92 @@ private:
         model::visit_model_fields(model_value, model::model_access::schema<model_type>(), [&](const auto& descriptor, const auto& slot) {
             using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
             using value_type = typename descriptor_type::value_type;
-            if constexpr (descriptor_type::has_field_rules || contains_model<value_type>()) {
+            if constexpr (descriptor_type::has_field_rules || has_non_recursive_rules<value_type>()) {
                 const model::model_path path(prefix, slot.wire_name());
                 if constexpr (descriptor_type::has_field_rules) {
                     typename descriptor_type::rules_type{}.validate(slot.state(), slot.value(), path, sink);
                 }
-                if constexpr (contains_model<value_type>()) {
+                if constexpr (has_non_recursive_rules<value_type>()) {
                     if (slot.state() == model_field_state::parsed && slot.value()) {
                         validate_nested_field_rules(*slot.value(), path, sink);
                     }
                 }
             }
         });
-        if (structure_valid(model_value)) {
-            model::run_model_level_validators(model_value, prefix, sink, model::model_access::model_validators<model_type>());
+        if constexpr (std::tuple_size_v<typename std::remove_cvref_t<model_type>::ruvia_model_validators_type> > 0) {
+            if (structure_valid(model_value)) {
+                model::run_model_level_validators(model_value, prefix, sink, model::model_access::model_validators<model_type>());
+            }
         }
     }
 
     template <typename value_type, typename sink_type>
-    static void validate_value_structure(const value_type& value, const model::model_path& path, sink_type& sink) {
+    [[nodiscard]] static bool validate_value_structure(const value_type& value, const model::model_path& path, sink_type& sink) {
         using t_type = std::remove_cvref_t<value_type>;
         if constexpr (is_model<t_type>) {
-            validate_structure(value, path, sink);
+            return validate_structure(value, path, sink);
         } else if constexpr (is_tagged_variant<t_type>) {
-            value.visit([&](const auto& alt) {
-                validate_structure(alt, path, sink);
+            return value.visit([&](const auto& alt) {
+                return validate_structure(alt, path, sink);
             });
         } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
             using element_type = typename t_type::value_type;
+            bool valid = true;
             if constexpr (contains_model<element_type>()) {
                 std::size_t index = 0;
                 for (const auto& element : value) {
                     const model::model_path item_path(path, index++);
-                    validate_value_structure(element, item_path, sink);
+                    if (!validate_value_structure(element, item_path, sink)) {
+                        valid = false;
+                    }
                 }
             }
+            return valid;
         } else if constexpr (is_ruvia_map<t_type>) {
             using element_type = typename t_type::mapped_type;
+            bool valid = true;
             if constexpr (contains_model<element_type>()) {
                 for (const auto& entry : value) {
                     const model::model_path entry_path(path, entry.key_.view());
-                    validate_value_structure(entry.value_, entry_path, sink);
+                    if (!validate_value_structure(entry.value_, entry_path, sink)) {
+                        valid = false;
+                    }
                 }
             }
+            return valid;
+        } else {
+            return true;
         }
     }
 
     template <typename value_type, typename sink_type>
     static void validate_nested_field_rules(const value_type& value, const model::model_path& path, sink_type& sink) {
-        using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_model<t_type>) {
-            validate_field_rules(value, path, sink);
-        } else if constexpr (is_tagged_variant<t_type>) {
-            value.visit([&](const auto& alt) {
-                validate_field_rules(alt, path, sink);
-            });
-        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
-            using element_type = typename t_type::value_type;
-            if constexpr (contains_model<element_type>()) {
-                std::size_t index = 0;
-                for (const auto& element : value) {
-                    const model::model_path item_path(path, index++);
-                    validate_nested_field_rules(element, item_path, sink);
+        if constexpr (!has_non_recursive_rules<value_type>()) {
+            return;
+        } else {
+            using t_type = std::remove_cvref_t<value_type>;
+            if constexpr (is_model<t_type>) {
+                validate_field_rules(value, path, sink);
+            } else if constexpr (is_tagged_variant<t_type>) {
+                value.visit([&](const auto& alt) {
+                    validate_field_rules(alt, path, sink);
+                });
+            } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
+                using element_type = typename t_type::value_type;
+                if constexpr (has_non_recursive_rules<element_type>()) {
+                    std::size_t index = 0;
+                    for (const auto& element : value) {
+                        const model::model_path item_path(path, index++);
+                        validate_nested_field_rules(element, item_path, sink);
+                    }
                 }
-            }
-        } else if constexpr (is_ruvia_map<t_type>) {
-            using element_type = typename t_type::mapped_type;
-            if constexpr (contains_model<element_type>()) {
-                for (const auto& entry : value) {
-                    const model::model_path entry_path(path, entry.key_.view());
-                    validate_nested_field_rules(entry.value_, entry_path, sink);
+            } else if constexpr (is_ruvia_map<t_type>) {
+                using element_type = typename t_type::mapped_type;
+                if constexpr (has_non_recursive_rules<element_type>()) {
+                    for (const auto& entry : value) {
+                        const model::model_path entry_path(path, entry.key_.view());
+                        validate_nested_field_rules(entry.value_, entry_path, sink);
+                    }
                 }
             }
         }
@@ -2242,18 +2307,114 @@ template <typename model_type>
     return unique_model_wire_names_ignore_ascii_case_for<clean_type::ruvia_model_naming>(typename clean_type::ruvia_model_schema_type{});
 }
 
-template <std::size_t index, typename descriptor_type, typename... remaining_types, typename model_type, typename visitor_type>
-[[nodiscard]] bool visit_model_field_by_wire_name_impl(model_type& model, std::string_view wire_name, bool& visit_result, visitor_type& visitor) {
-    auto& slot = model_access::slot<index>(model);
-    using slot_type = std::remove_cvref_t<decltype(slot)>;
-    if (slot_type::matches_wire_or_alias(wire_name, false)) {
-        visit_result = visitor(slot);
-        return true;
+[[nodiscard]] constexpr std::uint64_t hash_model_wire_key(std::string_view key) noexcept {
+    const std::size_t n = key.size();
+    if (n == 0) {
+        return 0;
     }
-    if constexpr (sizeof...(remaining_types) > 0) {
-        return visit_model_field_by_wire_name_impl<index + 1, remaining_types...>(model, wire_name, visit_result, visitor);
-    } else {
+    const auto b0 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[0]));
+    const auto b1 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n >> 1]));
+    const auto b2 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[(n - 1) >> 1]));
+    const auto b3 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n > 1 ? n - 2 : 0]));
+    const auto b4 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n - 1]));
+    std::uint64_t x = (static_cast<std::uint64_t>(n) << 40) | (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return x;
+}
+
+struct model_wire_key_bucket final {
+    std::string_view key_{};
+    std::uint32_t tag_{0};
+    std::uint16_t slot_index_{0xFFFFU};
+};
+
+template <naming_convention model_naming, typename... descriptor_types>
+[[nodiscard]] consteval std::size_t count_model_wire_keys() {
+    std::size_t total = 0;
+    ((total += 1, descriptor_types::options_type::for_each_alias([&total](std::string_view) {
+        ++total;
+    })),
+        ...);
+    return total;
+}
+
+template <naming_convention model_naming, typename... descriptor_types>
+[[nodiscard]] consteval auto make_model_wire_key_table() {
+    constexpr std::size_t total = count_model_wire_keys<model_naming, descriptor_types...>();
+    constexpr std::size_t capacity = std::bit_ceil(total * 2 < 4 ? std::size_t{4} : total * 2);
+    std::array<model_wire_key_bucket, capacity> table{};
+    constexpr std::size_t mask = capacity - 1;
+    const auto insert = [&](std::string_view key, std::uint16_t slot_index) {
+        const std::uint64_t h = hash_model_wire_key(key);
+        const auto tag = static_cast<std::uint32_t>(h >> 32);
+        for (std::size_t idx = static_cast<std::size_t>(h) & mask;; idx = (idx + 1) & mask) {
+            if (table[idx].slot_index_ == 0xFFFFU) {
+                table[idx] = model_wire_key_bucket{key, tag, slot_index};
+                return;
+            }
+        }
+    };
+    std::uint16_t current_slot = 0;
+    (([&] {
+        insert(descriptor_types::template effective_wire_name_value<model_naming>.view(), current_slot);
+        descriptor_types::options_type::for_each_alias([&](std::string_view alias) {
+            insert(alias, current_slot);
+        });
+        ++current_slot;
+    }()),
+        ...);
+    return table;
+}
+
+template <naming_convention model_naming, typename... descriptor_types>
+inline constexpr auto model_wire_key_table = make_model_wire_key_table<model_naming, descriptor_types...>();
+
+template <std::size_t lo, std::size_t hi, typename model_type, typename visitor_type>
+[[nodiscard]] bool dispatch_model_slot_index(std::size_t target, model_type& model, visitor_type& visitor) {
+    if constexpr (hi - lo == 1) {
+        return visitor(model_access::slot<lo>(model));
+    } else if constexpr (hi - lo == 2) {
+        return target == lo ? visitor(model_access::slot<lo>(model)) : visitor(model_access::slot<lo + 1>(model));
+    } else if constexpr (hi - lo <= 8) {
+        switch (target - lo) {
+            case 0:
+                return visitor(model_access::slot<lo>(model));
+            case 1:
+                return visitor(model_access::slot<lo + 1>(model));
+            case 2:
+                return visitor(model_access::slot<lo + 2>(model));
+            case 3:
+                if constexpr (hi - lo > 3) {
+                    return visitor(model_access::slot<lo + 3>(model));
+                }
+                break;
+            case 4:
+                if constexpr (hi - lo > 4) {
+                    return visitor(model_access::slot<lo + 4>(model));
+                }
+                break;
+            case 5:
+                if constexpr (hi - lo > 5) {
+                    return visitor(model_access::slot<lo + 5>(model));
+                }
+                break;
+            case 6:
+                if constexpr (hi - lo > 6) {
+                    return visitor(model_access::slot<lo + 6>(model));
+                }
+                break;
+            default:
+                if constexpr (hi - lo > 7) {
+                    return visitor(model_access::slot<lo + 7>(model));
+                }
+                break;
+        }
         return false;
+    } else {
+        constexpr std::size_t mid = lo + (hi - lo) / 2;
+        return target < mid ? dispatch_model_slot_index<lo, mid>(target, model, visitor) : dispatch_model_slot_index<mid, hi>(target, model, visitor);
     }
 }
 
@@ -2262,8 +2423,22 @@ template <typename model_type, typename... descriptor_types, typename visitor_ty
     if constexpr (sizeof...(descriptor_types) == 0) {
         return false;
     } else {
-        auto& visitor_ref = visitor;
-        return visit_model_field_by_wire_name_impl<0, descriptor_types...>(model, wire_name, visit_result, visitor_ref);
+        constexpr auto naming = std::remove_cvref_t<model_type>::ruvia_model_naming;
+        const auto& table = model_wire_key_table<naming, descriptor_types...>;
+        constexpr std::size_t mask = table.size() - 1;
+        const std::uint64_t h = hash_model_wire_key(wire_name);
+        const auto tag = static_cast<std::uint32_t>(h >> 32);
+        for (std::size_t idx = static_cast<std::size_t>(h) & mask;; idx = (idx + 1) & mask) {
+            const auto& bucket = table[idx];
+            if (bucket.slot_index_ == 0xFFFFU) {
+                return false;
+            }
+            if (bucket.tag_ == tag && bucket.key_ == wire_name) {
+                auto& visitor_ref = visitor;
+                visit_result = dispatch_model_slot_index<0, sizeof...(descriptor_types)>(bucket.slot_index_, model, visitor_ref);
+                return true;
+            }
+        }
     }
 }
 
@@ -2545,9 +2720,9 @@ private:
         }
         using unwrapped_slot_type = std::remove_cvref_t<slot_type>;
         using value_type = typename unwrapped_slot_type::value_type;
-        auto null_input = value_input;
-        if (consume_json_literal(null_input, "null")) {
-            value_input = null_input;
+        skip_json_whitespace(value_input);
+        if (value_input.starts_with("null")) {
+            value_input.remove_prefix(4);
             if constexpr (unwrapped_slot_type::nullable) {
                 slot.mark_null();
             } else {
@@ -2610,8 +2785,10 @@ private:
             return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
         };
         const bool valid = consume_json_object_fields(input, depth, visit_field, consume_key_allocation);
-        if (valid && !budget.unknown_rejected() && !budget.has_recorded_issues() && model_validation_access::structure_valid(value)) {
-            apply_defaults(value);
+        if constexpr (model::model_access::has_default<model_type>()) {
+            if (valid && !budget.unknown_rejected() && !budget.has_recorded_issues() && model_validation_access::structure_valid(value)) {
+                apply_defaults(value);
+            }
         }
         return valid;
     }
@@ -2696,8 +2873,10 @@ private:
                 }
             }
         }
-        if (model_validation_access::structure_valid(value)) {
-            apply_defaults(value);
+        if constexpr (model::model_access::has_default<model_type>()) {
+            if (model_validation_access::structure_valid(value)) {
+                apply_defaults(value);
+            }
         }
     }
 };
@@ -3720,6 +3899,7 @@ class model_storage final {
 
 public:
     static constexpr bool has_initial = (descriptor_types::options_type::has_initial || ... || false);
+    static constexpr bool has_default = (descriptor_types::options_type::has_default || ... || false);
 
     model_storage() noexcept {
         static_assert(unique_model_field_names<descriptor_types...>(), "Ruvia model source field names must be unique");

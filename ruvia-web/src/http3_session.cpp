@@ -589,15 +589,15 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
     if (initial || (connection_->http3_started() && codec().received_stream_progress() != progress)) {
         scanner_entry_.touch();
     }
-    drain_events();
+    drain_events(true);
     // Acknowledgements may have freed stream output budget.
     wake_output_waiters();
     wake_writer();
 }
 
-void http3_session::drain_events() noexcept {
+void http3_session::drain_events(bool refresh_priorities) noexcept {
     try {
-        dispatch_events();
+        dispatch_events(refresh_priorities);
     } catch (...) {
         // Only allocation fails here; the connection cannot keep its streams
         // consistent without the event it lost.
@@ -607,7 +607,7 @@ void http3_session::drain_events() noexcept {
     }
 }
 
-void http3_session::dispatch_events() {
+void http3_session::dispatch_events(bool refresh_priorities) {
     start_application();
     while (auto event = connection_->next_event()) {
         if (auto* head = event->request_head()) {
@@ -629,10 +629,12 @@ void http3_session::dispatch_events() {
         // A client GOAWAY (RFC 9114 §5.2) bounds only server push, which this
         // server never sends.
     }
-    for (auto& [stream_id, stream] : streams_) {
-        if (!stream->aborted() && !stream->handler_done()) {
-            if (const auto priority = codec().stream_priority(stream_id)) {
-                stream->set_priority(priority);
+    if (refresh_priorities) {
+        for (auto& [stream_id, stream] : streams_) {
+            if (!stream->aborted() && !stream->handler_done()) {
+                if (const auto priority = codec().stream_priority(stream_id)) {
+                    stream->set_priority(priority);
+                }
             }
         }
     }
@@ -1188,6 +1190,7 @@ task<void> http3_session::run() {
 
 task<void> http3_session::flush() {
     std::size_t burst = 0;
+    bool pending_output_wake = false;
     while (lifecycle_ == lifecycle_type::open) {
         const auto result = connection_->next_datagram(http3_max_datagram_bytes, now(), datagram_);
         // Writing can close streams (an acknowledged final frame).
@@ -1209,6 +1212,10 @@ task<void> http3_session::flush() {
             auto error = endpoint_.send(destination, datagram_.bytes_, source, interface_index);
             std::optional<connection_scanner::entry::write_scope> write_stall_clock;
             while (error == asio::error::would_block || error == asio::error::try_again) {
+                if (pending_output_wake) {
+                    pending_output_wake = false;
+                    wake_output_waiters();
+                }
                 // Only a full socket send buffer stalls the writer; the scanner's
                 // write clock bounds it like a blocked TCP write.
                 if (!write_stall_clock) {
@@ -1230,9 +1237,11 @@ task<void> http3_session::flush() {
             // Other send errors (an ICMP-reported unreachable peer) lose the datagram
             // too; QUIC recovery and the idle timeout handle the peer.
 #endif
-            wake_output_waiters();
+            pending_output_wake = true;
             if (++burst == http3_flush_burst) {
                 burst = 0;
+                pending_output_wake = false;
+                wake_output_waiters();
                 co_await worker_turn{services_.worker_};
             }
             continue;
@@ -1246,6 +1255,9 @@ task<void> http3_session::flush() {
             enter_closing();
         }
         break;
+    }
+    if (pending_output_wake) {
+        wake_output_waiters();
     }
     if (lifecycle_ == lifecycle_type::open) {
         // Nothing is left to write: a queued final GOAWAY went out, unless

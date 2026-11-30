@@ -124,6 +124,23 @@ struct http_request_access final {
         request.headers_.reserve(count);
     }
 
+    static void reserve_headers_for_reuse(http_request& request, std::size_t count) {
+        if (count > (std::numeric_limits<std::uint16_t>::max)() || !request.headers_.empty()) {
+            throw std::logic_error("invalid request header block reservation");
+        }
+        if (count == 0) {
+            return;
+        }
+        request.headers_.reserve(count <= 32 ? (std::max)(count, std::size_t{16}) : count);
+    }
+
+    static void clear_for_reuse(http_request& request, std::uint16_t max_retained = 32) noexcept {
+        request.headers_.clear_retaining_small(max_retained);
+        auto retained = std::move(request.headers_);
+        request = http_request();
+        request.headers_ = std::move(retained);
+    }
+
     static bool add_header(http_request& request, http_header_view header_value, http_field_kind kind) {
         if (request.headers_.size() == (std::numeric_limits<std::uint16_t>::max)()) {
             return false;

@@ -82,15 +82,23 @@ public:
 
     // `name` must already be lowercase; both views must outlive the submission.
     void add(std::string_view name, std::string_view value) {
+        add(name, value, http_field_never_indexed(name));
+    }
+
+    void add(std::string_view name, std::string_view value, bool sensitive) {
         reserve_geometric(entries_, entries_.size() + 1);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = text_type::borrowed(value), .sensitive_ = http_field_never_indexed(name)});
+        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = text_type::borrowed(value), .sensitive_ = sensitive});
     }
 
     // Copies `value`, which may be a temporary formatting buffer.
     void add_owned_value(std::string_view name, std::string_view value) {
+        add_owned_value(name, value, http_field_never_indexed(name));
+    }
+
+    void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
         reserve_geometric(entries_, entries_.size() + 1);
         const auto owned_value = own(value);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = owned_value, .sensitive_ = http_field_never_indexed(name)});
+        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = owned_value, .sensitive_ = sensitive});
     }
 
     // HTTP/2 field names are lowercase on the wire (RFC 9113 §8.2.1).
@@ -660,12 +668,8 @@ public:
                 return &*slot;
             }
         }
-        const auto* const ids = overflow_ids_.data();
-        const auto count = overflow_ids_.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (ids[i] == stream_id) {
-                return overflow_[i].get();
-            }
+        if (const auto idx = find_overflow_index(stream_id); idx != no_overflow_index) {
+            return overflow_[idx].get();
         }
         return nullptr;
     }
@@ -680,12 +684,8 @@ public:
                 return &*slot;
             }
         }
-        const auto* const ids = overflow_ids_.data();
-        const auto count = overflow_ids_.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (ids[i] == stream_id) {
-                return overflow_[i].get();
-            }
+        if (const auto idx = find_overflow_index(stream_id); idx != no_overflow_index) {
+            return overflow_[idx].get();
         }
         return nullptr;
     }
@@ -720,12 +720,14 @@ public:
         reserve_geometric(overflow_ids_, overflow_ids_.size() + 1);
         reserve_geometric(overflow_, overflow_.size() + 1);
         auto* result_value = stream.get();
+        const auto new_index = overflow_ids_.size();
         overflow_ids_.push_back(stream_id);
         overflow_.push_back(std::move(stream));
         ++size_;
         if (is_push) {
             ++push_size_;
         }
+        insert_overflow_hash(stream_id, new_index);
         return result_value;
     }
     [[nodiscard]] http2_stream_state* create(std::uint32_t) && = delete;
@@ -744,17 +746,13 @@ public:
                 return true;
             }
         }
-        const auto* const ids = overflow_ids_.data();
-        const auto count = overflow_ids_.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (ids[i] == stream_id) {
-                erase_overflow_at(i);
-                --size_;
-                if ((stream_id & 1U) == 0) {
-                    --push_size_;
-                }
-                return true;
+        if (const auto idx = find_overflow_index(stream_id); idx != no_overflow_index) {
+            erase_overflow_at(idx);
+            --size_;
+            if ((stream_id & 1U) == 0) {
+                --push_size_;
             }
+            return true;
         }
         return false;
     }
@@ -783,7 +781,130 @@ private:
     // for the connection's whole lifetime, so the two slots put ~2.6 KB into
     // every connection. Deeper multiplexing spills to the overflow path.
     static constexpr std::size_t inline_capacity = 2;
+    static constexpr std::size_t no_overflow_index = static_cast<std::size_t>(-1);
+    static constexpr std::uint32_t overflow_hash_tombstone = (std::numeric_limits<std::uint32_t>::max)();
+    static constexpr std::size_t overflow_hash_threshold = 8;
     using overflow_stream_type = std::unique_ptr<http2_stream_state>;
+
+    [[nodiscard]] static constexpr std::size_t hash_stream_id(std::uint32_t stream_id) noexcept {
+        std::uint32_t x = stream_id ^ (stream_id >> 16);
+        x *= 0x45d9f3bU;
+        x ^= x >> 16;
+        return static_cast<std::size_t>(x);
+    }
+
+    [[nodiscard]] std::size_t find_overflow_index(std::uint32_t stream_id) const noexcept {
+        if (!overflow_hash_.empty()) {
+            const std::size_t mask = overflow_hash_.size() - 1;
+            for (std::size_t probe = hash_stream_id(stream_id) & mask;; probe = (probe + 1) & mask) {
+                const auto slot = overflow_hash_[probe];
+                if (slot == 0) {
+                    return no_overflow_index;
+                }
+                if (slot != overflow_hash_tombstone && overflow_ids_[slot - 1] == stream_id) {
+                    return static_cast<std::size_t>(slot - 1);
+                }
+            }
+        }
+        const auto* const ids = overflow_ids_.data();
+        const auto count = overflow_ids_.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ids[i] == stream_id) {
+                return i;
+            }
+        }
+        return no_overflow_index;
+    }
+
+    void rebuild_overflow_hash() noexcept {
+        const auto count = overflow_ids_.size();
+        if (count < overflow_hash_threshold) {
+            overflow_hash_.clear();
+            overflow_tombstones_ = 0;
+            return;
+        }
+        const std::size_t desired = std::bit_ceil((std::max)(std::size_t{16}, count * 2));
+        try {
+            overflow_hash_.assign(desired, 0);
+        } catch (...) {
+            overflow_hash_.clear();
+            overflow_tombstones_ = 0;
+            return;
+        }
+        overflow_tombstones_ = 0;
+        const std::size_t mask = desired - 1;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto id = overflow_ids_[i];
+            if (id == 0) {
+                continue;
+            }
+            for (std::size_t probe = hash_stream_id(id) & mask;; probe = (probe + 1) & mask) {
+                if (overflow_hash_[probe] == 0) {
+                    overflow_hash_[probe] = static_cast<std::uint32_t>(i + 1);
+                    break;
+                }
+            }
+        }
+    }
+
+    void insert_overflow_hash(std::uint32_t stream_id, std::size_t index) noexcept {
+        if (overflow_hash_.empty()) {
+            if (overflow_ids_.size() >= overflow_hash_threshold) {
+                rebuild_overflow_hash();
+            }
+            return;
+        }
+        if ((overflow_ids_.size() + overflow_tombstones_) * 2 > overflow_hash_.size()) {
+            rebuild_overflow_hash();
+            return;
+        }
+        const std::size_t mask = overflow_hash_.size() - 1;
+        for (std::size_t probe = hash_stream_id(stream_id) & mask;; probe = (probe + 1) & mask) {
+            auto& slot = overflow_hash_[probe];
+            if (slot == 0 || slot == overflow_hash_tombstone) {
+                if (slot == overflow_hash_tombstone) {
+                    --overflow_tombstones_;
+                }
+                slot = static_cast<std::uint32_t>(index + 1);
+                return;
+            }
+        }
+    }
+
+    void mark_overflow_hash_erased(std::uint32_t stream_id) noexcept {
+        if (overflow_hash_.empty() || stream_id == 0) {
+            return;
+        }
+        const std::size_t mask = overflow_hash_.size() - 1;
+        for (std::size_t probe = hash_stream_id(stream_id) & mask;; probe = (probe + 1) & mask) {
+            auto& slot = overflow_hash_[probe];
+            if (slot == 0) {
+                return;
+            }
+            if (slot != overflow_hash_tombstone && overflow_ids_[slot - 1] == stream_id) {
+                slot = overflow_hash_tombstone;
+                ++overflow_tombstones_;
+                return;
+            }
+        }
+    }
+
+    void update_overflow_hash_index(std::uint32_t stream_id, std::size_t old_index, std::size_t new_index) noexcept {
+        if (overflow_hash_.empty() || stream_id == 0) {
+            return;
+        }
+        const std::size_t mask = overflow_hash_.size() - 1;
+        for (std::size_t probe = hash_stream_id(stream_id) & mask;; probe = (probe + 1) & mask) {
+            auto& slot = overflow_hash_[probe];
+            if (slot == 0) {
+                return;
+            }
+            if (slot == static_cast<std::uint32_t>(old_index + 1)) {
+                slot = static_cast<std::uint32_t>(new_index + 1);
+                return;
+            }
+        }
+    }
 
     class snapshot_iteration_guard_type final {
     public:
@@ -805,18 +926,31 @@ private:
     };
 
     void erase_overflow_at(std::size_t index) noexcept {
+        const auto removed_id = overflow_ids_[index];
+        mark_overflow_hash_erased(removed_id);
         if (snapshot_iteration_depth_ != 0) {
             overflow_ids_[index] = 0;
             overflow_[index].reset();
             overflow_needs_compact_ = true;
             return;
         }
-        if (index + 1 != overflow_.size()) {
-            overflow_ids_[index] = overflow_ids_.back();
-            overflow_[index] = std::move(overflow_.back());
+        const auto last_index = overflow_.size() - 1;
+        if (index != last_index) {
+            const auto moved_id = overflow_ids_[last_index];
+            update_overflow_hash_index(moved_id, last_index, index);
+            overflow_ids_[index] = moved_id;
+            overflow_[index] = std::move(overflow_[last_index]);
         }
         overflow_ids_.pop_back();
         overflow_.pop_back();
+        if (overflow_.empty()) {
+            overflow_tombstones_ = 0;
+            if (overflow_hash_.capacity() > 64) {
+                std::vector<std::uint32_t>().swap(overflow_hash_);
+            } else {
+                overflow_hash_.clear();
+            }
+        }
     }
 
     void compact_overflow_if_idle() noexcept {
@@ -836,11 +970,14 @@ private:
             ++i;
         }
         overflow_needs_compact_ = false;
+        rebuild_overflow_hash();
     }
 
     std::array<std::optional<http2_stream_state>, inline_capacity> inline_{};
     std::vector<std::uint32_t> overflow_ids_;
     std::vector<overflow_stream_type> overflow_;
+    std::vector<std::uint32_t> overflow_hash_;
+    std::size_t overflow_tombstones_{0};
     std::size_t max_streams_{512};
     std::size_t max_push_streams_{384};
     std::size_t size_{0};
@@ -1212,7 +1349,7 @@ public:
     // Destruction path of an unreleased lease: resets a live stream, then
     // releases it. Never throws; a failure is retried later.
     void abandon_stream_lease(std::uint32_t stream_id) noexcept;
-    void retry_deferred_stream_lease(std::uint32_t stream_id) noexcept;
+    bool retry_deferred_stream_lease(std::uint32_t stream_id) noexcept;
     void retry_deferred_stream_leases() noexcept;
     // Sends whatever nghttp2 queued outside a flushing operation (WINDOW_UPDATE
     // after a credit, RST_STREAM after an abandoned lease). Failures have

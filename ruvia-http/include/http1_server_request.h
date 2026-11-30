@@ -74,9 +74,8 @@ struct http1_server_request_parser_options final {
 };
 
 // Sans-I/O HTTP/1 request-head parser for one request at a time. The parser
-// owns the request, body plan and connection plan it derives. The request's
-// descriptor storage is kept across parse() attempts on one head and released
-// by reset().
+// owns the request, body plan and connection plan it derives. Small descriptor
+// storage is retained across reset() for reuse; oversized blocks are released.
 class http1_server_request_parser final {
 public:
     http1_server_request_parser() noexcept;
@@ -93,8 +92,8 @@ public:
     [[nodiscard]] decoder_state state() const noexcept {
         return state_;
     }
-    // Starts the next request: releases the request's descriptor storage and
-    // restores the default plans.
+    // Starts the next request: clears the request (retaining small descriptor
+    // capacity, releasing oversized blocks) and restores the default plans.
     void reset() noexcept;
 
     // The request, body plan and connection plan parse() derived from its

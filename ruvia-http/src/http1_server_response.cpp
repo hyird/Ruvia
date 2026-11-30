@@ -43,12 +43,19 @@ inline constexpr std::string_view content_length_name = "Content-Length";
 // Every field line was validated when it was inserted into the response
 // (name, value, per-field grammar, forbidden fields, singletons). Only the
 // rules that span several lines or depend on this head's framing remain.
-[[nodiscard]] bool is_valid_http1_emitted_response_header(std::string_view name, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols) noexcept {
-    const auto kind = classify_http_field(name);
-    if (kind == http_field_kind::trailer) {
-        return trailer_header_allowed || http_trim_ows(value).empty();
+[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view name, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols) noexcept {
+    switch (known_bit) {
+        case response_header_trailer:
+            return trailer_header_allowed || http_trim_ows(value).empty();
+        case response_header_connection:
+            return connection_options.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
+        case response_header_upgrade:
+            return upgrade_protocols.parse_field(value, http_field_list_role::sender) == http_field_list_parse_status::ok;
+        case 0:
+            return !(name.size() == 2 && http_ascii_equals_ignore_case(name, "TE"));
+        default:
+            return true;
     }
-    return parse_http_response_control_field(kind, value, connection_options, upgrade_protocols) == http_response_control_field_status::ok;
 }
 
 void emit_response_head(const http_response& response, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
@@ -161,12 +168,17 @@ void append_http1_response_head(const http_response& response, http_response_hea
     charge(head_budget.add(detail::http1_status_line_size(reason_phrase)));
     detail::http_connection_options connection_options;
     http_upgrade_protocols upgrade_protocols;
+    const bool check_control_headers = (known_bits & (detail::response_header_trailer | detail::response_header_connection | detail::response_header_upgrade)) != 0;
     for (const auto& header : response.headers()) {
         const auto known_bit = detail::http_response_header_access::known_bit(header);
         if (known_bit == detail::response_header_transfer_encoding || known_bit == detail::response_header_content_length) {
             continue;
         }
-        if (!detail::is_valid_http1_emitted_response_header(header.name(), header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
+        if (check_control_headers) {
+            if (!detail::is_valid_http1_emitted_response_header(known_bit, header.name(), header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
+                throw http1_response_head_error("invalid HTTP response header");
+            }
+        } else if (known_bit == 0 && header.name().size() == 2 && http_ascii_equals_ignore_case(header.name(), "TE")) {
             throw http1_response_head_error("invalid HTTP response header");
         }
         charge(head_budget.add_field(header.name(), header.value()));
@@ -331,7 +343,11 @@ void visit_offered_upgrade_protocols(const http_request& request, visitor_type&&
 
 void mark_http1_connection_close(http_response& response, http1_connection_close_field_policy field_policy) {
     const std::string_view base = field_policy == http1_connection_close_field_policy::preserve_upgrade ? "close, Upgrade" : "close";
-    std::array<char, 256> inline_buffer{};
+    if (!detail::response_has_known_header(response, detail::response_header_connection)) {
+        response.header("Connection", base);
+        return;
+    }
+    std::array<char, 256> inline_buffer;
     std::size_t inline_size = 0;
     std::string overflow;
     const auto append_chunk = [&](std::string_view chunk) {
@@ -356,7 +372,7 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
         append_chunk(option);
     };
     for (const auto& header : response.headers()) {
-        if (!http_ascii_equals_ignore_case(header.name(), "Connection")) {
+        if (detail::http_response_header_access::known_bit(header) != detail::response_header_connection) {
             continue;
         }
         detail::http_visit_comma_separated_quoted(header.value(), [&append_option](std::string_view option) {

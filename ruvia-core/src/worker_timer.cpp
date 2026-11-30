@@ -255,19 +255,20 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     }
     slot.occupied_ = true;
     slot.active_generation_.store(slot.generation_, std::memory_order_release);
+    const auto heap_index = timers_.size();
     try {
         timers_.push_back(timer_entry{
             .deadline_ = deadline_value,
             .sequence_ = next_timer_sequence_++,
             .slot_ = slot_index,
-            .generation_ = slot.generation_,
         });
     } catch (...) {
         // Roll the slot back; the moved-in completion is destroyed uninvoked.
         static_cast<void>(release_timer_slot(slot_index));
         throw;
     }
-    std::ranges::push_heap(timers_, timer_entry_later{});
+    slot.heap_index_ = heap_index;
+    sift_timer_up(heap_index);
     const auto generation = slot.generation_;
     registration.bind(*this, slot_index, generation, slot);
     // The armed wait already covers every deadline at or after it.
@@ -328,7 +329,7 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
         return;
     }
     slot_state.cancel_requested_ = true;
-    note_stale_timer();
+    erase_timer_heap_entry(slot);
     // The caller is running synchronously on the worker; delivering its own
     // completion here would re-enter it, so the completion is posted. Deferring
     // slot extraction lets a subsequent registration.cancel() or destruction on
@@ -341,37 +342,68 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
     });
 }
 
-void worker_dispatcher::pop_stale_timer_top() noexcept {
-    while (!timers_.empty() && !has_live_timer_entry(timers_.front().slot_, timers_.front().generation_)) {
-        std::ranges::pop_heap(timers_, timer_entry_later{});
-        timers_.pop_back();
-        if (stale_timer_count_ != 0) {
-            --stale_timer_count_;
+void worker_dispatcher::sift_timer_up(std::size_t index) noexcept {
+    const auto entry_value = timers_[index];
+    while (index > 0) {
+        const auto parent = (index - 1) / 2;
+        if (!timer_entry_earlier(entry_value, timers_[parent])) {
+            break;
         }
+        timers_[index] = timers_[parent];
+        timer_slots_[timers_[index].slot_].heap_index_ = index;
+        index = parent;
     }
+    timers_[index] = entry_value;
+    timer_slots_[entry_value.slot_].heap_index_ = index;
 }
 
-void worker_dispatcher::note_stale_timer() noexcept {
-    ++stale_timer_count_;
-    if (stale_timer_count_ == timers_.size()) {
-        // Nothing live remains: drop the heap and the armed wait so an idle
-        // worker holds no timer work.
-        timers_.clear();
+void worker_dispatcher::sift_timer_down(std::size_t index) noexcept {
+    const auto size = timers_.size();
+    const auto entry_value = timers_[index];
+    for (;;) {
+        const auto left = index * 2 + 1;
+        if (left >= size) {
+            break;
+        }
+        const auto right = left + 1;
+        const auto child = right < size && timer_entry_earlier(timers_[right], timers_[left]) ? right : left;
+        if (!timer_entry_earlier(timers_[child], entry_value)) {
+            break;
+        }
+        timers_[index] = timers_[child];
+        timer_slots_[timers_[index].slot_].heap_index_ = index;
+        index = child;
+    }
+    timers_[index] = entry_value;
+    timer_slots_[entry_value.slot_].heap_index_ = index;
+}
+
+void worker_dispatcher::erase_timer_heap_entry(std::size_t slot_index) noexcept {
+    const auto index = std::exchange(timer_slots_[slot_index].heap_index_, no_timer_slot);
+    if (index == no_timer_slot) {
+        return;
+    }
+    const auto last = timers_.size() - 1;
+    if (index != last) {
+        const auto replaced = timers_[index];
+        const auto moved = timers_[last];
+        timers_.pop_back();
+        timers_[index] = moved;
+        timer_slots_[moved.slot_].heap_index_ = index;
+        if (timer_entry_earlier(moved, replaced)) {
+            sift_timer_up(index);
+        } else {
+            sift_timer_down(index);
+        }
+    } else {
+        timers_.pop_back();
+    }
+    if (timers_.empty() && !dispatching_timers_) {
         release_drained_timer_heap();
-        stale_timer_count_ = 0;
         if (timer_armed_ && timer_) {
             ++timer_generation_;
             timer_armed_ = false;
             timer_->cancel();
-        }
-    } else {
-        pop_stale_timer_top();
-        if (stale_timer_count_ >= 64 && stale_timer_count_ * 2 >= timers_.size()) {
-            std::erase_if(timers_, [this](const timer_entry& entry_value) {
-                return !has_live_timer_entry(entry_value.slot_, entry_value.generation_);
-            });
-            std::ranges::make_heap(timers_, timer_entry_later{});
-            stale_timer_count_ = 0;
         }
     }
 }
@@ -389,13 +421,11 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::take_timer(std:
     if (!has_occupied_timer(slot_index, generation)) {
         return {};
     }
-    const bool active = has_timer(slot_index, generation);
-    // Account for the heap entry before moving the completion: its target
-    // may cancel another timer and prune both stale entries reentrantly.
-    const bool already_stale = std::exchange(timer_slots_[slot_index].cancel_requested_, true);
-    if (!already_stale) {
-        note_stale_timer();
-    }
+    const bool active = timer_slots_[slot_index].active_generation_.load(std::memory_order_acquire) == generation;
+    // Remove the heap entry before moving the completion: its target
+    // may cancel another timer reentrantly.
+    timer_slots_[slot_index].cancel_requested_ = true;
+    erase_timer_heap_entry(slot_index);
     auto completion = release_timer_slot(slot_index);
     return active ? std::move(completion) : move_only_function<void(worker_timer_status)>{};
 }
@@ -418,11 +448,11 @@ void worker_dispatcher::stop_timers() noexcept {
 
     timers_.clear();
     release_drained_timer_heap();
-    stale_timer_count_ = 0;
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         if (!timer_slots_[index].occupied_) {
             continue;
         }
+        timer_slots_[index].heap_index_ = no_timer_slot;
         const bool active = timer_slots_[index].active_generation_.load(std::memory_order_acquire) != 0;
         auto completion = release_timer_slot(index);
         try {
@@ -441,15 +471,15 @@ void worker_dispatcher::arm_timer() {
     if (!timer_) {
         return;
     }
-    if (timer_armed_) {
-        timer_->cancel();
-        timer_armed_ = false;
-    }
-    pop_stale_timer_top();
     if (timers_stopping_.load(std::memory_order_acquire) || timers_.empty()) {
+        if (timer_armed_) {
+            timer_armed_ = false;
+            timer_->cancel();
+        }
         release_drained_timer_heap();
         return;
     }
+    timer_armed_ = false;
     armed_deadline_ = timers_.front().deadline_;
     timer_->expires_at(armed_deadline_);
     timer_->async_wait([self = shared_from_this(), generation](const std::error_code& error) {
@@ -474,16 +504,11 @@ void worker_dispatcher::fire_timers() {
     timer_round_deadline_ = now;
     const auto sequence_limit = next_timer_sequence_;
     try {
-        for (;;) {
-            pop_stale_timer_top();
-            if (timers_.empty() || timers_.front().deadline_ > now || timers_.front().sequence_ >= sequence_limit) {
-                break;
-            }
-            std::ranges::pop_heap(timers_, timer_entry_later{});
-            auto entry_value = std::move(timers_.back());
-            timers_.pop_back();
-            const bool active = has_timer(entry_value.slot_, entry_value.generation_);
-            auto completion = release_timer_slot(entry_value.slot_);
+        while (!timers_.empty() && timers_.front().deadline_ <= now && timers_.front().sequence_ < sequence_limit) {
+            const auto slot_index = timers_.front().slot_;
+            erase_timer_heap_entry(slot_index);
+            const bool active = timer_slots_[slot_index].active_generation_.load(std::memory_order_acquire) != 0;
+            auto completion = release_timer_slot(slot_index);
             if (active && completion) {
                 completion(worker_timer_status::expired);
             }
@@ -522,14 +547,11 @@ bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t gener
     return generation != 0 && slot < timer_slots_.size() && timer_slots_[slot].occupied_ && timer_slots_[slot].generation_ == generation;
 }
 
-bool worker_dispatcher::has_live_timer_entry(std::size_t slot, std::uint64_t generation) const noexcept {
-    return has_occupied_timer(slot, generation) && !timer_slots_[slot].cancel_requested_;
-}
-
 move_only_function<void(worker_timer_status)> worker_dispatcher::release_timer_slot(std::size_t slot_index) noexcept {
     auto& slot = timer_slots_[slot_index];
     slot.occupied_ = false;
     slot.cancel_requested_ = false;
+    slot.heap_index_ = no_timer_slot;
     // A callback move can rearm its registration, but cannot reuse this slot
     // until the move has finished.
     slot.active_generation_.store(0, std::memory_order_release);

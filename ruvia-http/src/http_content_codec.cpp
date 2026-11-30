@@ -231,6 +231,9 @@ std::optional<std::string> http_content_encoder::encode(std::string_view input, 
                 output.assign(input);
             }
         } else {
+            if (!input.empty() && options.max_encoded_bytes_ != 0) {
+                output.reserve((std::min)(options.max_encoded_bytes_, (std::min)(std::size_t{65536}, (std::max)(std::size_t{64}, input.size() / 2))));
+            }
             fits = impl_->encode(input, output, false, true, options.max_encoded_bytes_);
         }
     } catch (...) {
@@ -318,11 +321,15 @@ namespace {
     }
     detail::http_content_decoder_stream decoder(coding, options);
     std::string output;
+    if (options.max_decoded_bytes_ != 0) {
+        output.reserve((std::min)(options.max_decoded_bytes_, (std::min)(std::size_t{65536}, input.size() * 2)));
+    }
     std::array<char, 16384> scratch;
     for (;;) {
         const auto step = decoder.decode(input, scratch);
         input.remove_prefix(step.consumed_bytes());
         if (const auto* bytes = step.get_if<decode_output>()) {
+            detail::reserve_geometric(output, output.size() + bytes->bytes().size());
             output.append(bytes->bytes());
             continue;
         }
