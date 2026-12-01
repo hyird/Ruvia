@@ -2413,10 +2413,13 @@ template <std::size_t lo, std::size_t hi, typename model_type, typename visitor_
             default:
                 if constexpr (hi - lo > 7) {
                     return visitor(model_access::slot<lo + 7>(model));
+                } else {
+                    return false;
                 }
-                break;
         }
-        return false;
+        if constexpr (hi - lo < 8) {
+            return false;
+        }
     } else {
         constexpr std::size_t mid = lo + (hi - lo) / 2;
         return target < mid ? dispatch_model_slot_index<lo, mid>(target, model, visitor) : dispatch_model_slot_index<mid, hi>(target, model, visitor);
@@ -2430,7 +2433,7 @@ template <typename model_type, typename... descriptor_types, typename visitor_ty
     } else {
         constexpr auto naming = std::remove_cvref_t<model_type>::ruvia_model_naming;
         const auto& table = model_wire_key_table<naming, descriptor_types...>;
-        constexpr std::size_t mask = table.size() - 1;
+        constexpr std::size_t mask = std::tuple_size_v<std::remove_cvref_t<decltype(table)>> - 1;
         const std::uint64_t h = hash_model_wire_key(wire_name);
         const auto tag = static_cast<std::uint32_t>(h >> 32);
         for (std::size_t idx = static_cast<std::size_t>(h) & mask;; idx = (idx + 1) & mask) {

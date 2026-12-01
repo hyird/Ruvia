@@ -226,6 +226,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
         {.column_ = std::string("ratios"), .type_ = 1022, .rows_ = std::vector<std::string>({std::string("{inf}")})},
         {.column_ = std::string("counts"), .type_ = 1016, .rows_ = std::vector<std::string>({std::string("{999999999999999999999abc}")})},
         {.column_ = std::string("counts"), .type_ = 1016, .rows_ = std::vector<std::string>({std::string("{999999999999999999999}")})},
+        {.column_ = std::string("val"), .rows_ = std::vector<std::string>({std::string("9999-12-31 23:59:59.999999+00")})},
     });
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::move(replies));
     auto& context = test::new_test_io_context();
@@ -305,6 +306,17 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
                 array_int_out_of_range = error.code() == conversion_error::code_type::out_of_range;
             }
             EXPECT_TRUE(array_int_out_of_range);
+        }
+        {
+            const auto rows = co_await handle.query("SELECT 1 AS val");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                const auto max_ts = rows.front()["val"].as<utc_microseconds>();
+                EXPECT_TRUE(max_ts.has_value());
+                if (max_ts.has_value()) {
+                    EXPECT_EQ(format_rfc3339_utc(*max_ts, rfc3339_subsecond_precision::microseconds), std::optional<std::string>("9999-12-31T23:59:59.999999Z"));
+                }
+            }
         }
     });
 }

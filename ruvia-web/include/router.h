@@ -39,6 +39,19 @@ using router_stream_handler = move_only_function<task<void>(context&)>;
 
 namespace detail {
 
+template <typename result_type, typename target_type, typename... model_types>
+struct route_model_call_signatures final {
+    using mutable_type = task<result_type> (target_type::*)(context&, const model_types&...);
+    using const_type = task<result_type> (target_type::*)(context&, const model_types&...) const;
+    using mutable_lvalue_type = task<result_type> (target_type::*)(context&, const model_types&...) &;
+    using const_lvalue_type = task<result_type> (target_type::*)(context&, const model_types&...) const&;
+
+    static void accept_mutable(mutable_type) noexcept;
+    static void accept_const(const_type) noexcept;
+    static void accept_mutable_lvalue(mutable_lvalue_type) noexcept;
+    static void accept_const_lvalue(const_lvalue_type) noexcept;
+};
+
 template <typename result_type, typename fn_type, typename... model_types>
 constexpr bool accepts_route_models(route_model_arguments<model_types...>) noexcept {
     using target_type = std::decay_t<fn_type>;
@@ -48,10 +61,11 @@ constexpr bool accepts_route_models(route_model_arguments<model_types...>) noexc
     } else if constexpr (std::is_class_v<target_type>) {
         // Resolve even a generic or overloaded call operator against the exact
         // model types. Implicit conversions could otherwise conceal a mismatch.
-        constexpr bool mutable_call = requires { static_cast<task<result_type> (target_type::*)(context&, const model_types & ...)>(&target_type::operator()); };
-        constexpr bool const_call = requires { static_cast<task<result_type> (target_type::*)(context&, const model_types & ...) const>(&target_type::operator()); };
-        constexpr bool mutable_lvalue_call = requires { static_cast<task<result_type> (target_type::*)(context&, const model_types & ...) &>(&target_type::operator()); };
-        constexpr bool const_lvalue_call = requires { static_cast<task<result_type> (target_type::*)(context&, const model_types & ...) const&>(&target_type::operator()); };
+        using signatures = route_model_call_signatures<result_type, target_type, model_types...>;
+        constexpr bool mutable_call = requires { signatures::accept_mutable(&target_type::operator()); };
+        constexpr bool const_call = requires { signatures::accept_const(&target_type::operator()); };
+        constexpr bool mutable_lvalue_call = requires { signatures::accept_mutable_lvalue(&target_type::operator()); };
+        constexpr bool const_lvalue_call = requires { signatures::accept_const_lvalue(&target_type::operator()); };
         return mutable_call || const_call || mutable_lvalue_call || const_lvalue_call;
     } else {
         return std::is_convertible_v<target_type, signature*>;

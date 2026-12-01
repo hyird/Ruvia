@@ -386,8 +386,9 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (pos != value.size()) {
         return std::nullopt;
     }
-    const auto base_seconds = std::chrono::sys_days{ymd} + std::chrono::hours{hour} + std::chrono::minutes{minute} + std::chrono::seconds{second - tz_offset_seconds};
-    return std::chrono::time_point_cast<std::chrono::microseconds>(base_seconds) + std::chrono::microseconds{subsecond_micros};
+    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{ymd});
+    const auto offset_seconds = static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60 + static_cast<std::int64_t>(second - tz_offset_seconds);
+    return day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
 }
 
 std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output, rfc3339_subsecond_precision precision) noexcept {

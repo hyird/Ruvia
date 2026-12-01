@@ -199,8 +199,9 @@ template <typename duration_type>
     if (pos != text.size()) {
         return std::nullopt;
     }
-    const auto base_seconds = std::chrono::sys_days{*ymd} + std::chrono::hours{hh} + std::chrono::minutes{mm} + std::chrono::seconds{ss - tz_offset_seconds};
-    const auto total_micros = std::chrono::time_point_cast<std::chrono::microseconds>(base_seconds) + std::chrono::microseconds{subsecond_micros};
+    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*ymd});
+    const auto offset_seconds = static_cast<std::int64_t>(hh) * 3600 + static_cast<std::int64_t>(mm) * 60 + static_cast<std::int64_t>(ss - tz_offset_seconds);
+    const auto total_micros = day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
     return std::chrono::floor<duration_type>(total_micros);
 }
 

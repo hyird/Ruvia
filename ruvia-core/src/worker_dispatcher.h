@@ -67,6 +67,10 @@ struct timer_slot final {
 // The process-wide worker id source.
 [[nodiscard]] worker_id_type next_worker_dispatcher_id() noexcept;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 class worker_dispatcher final : public std::enable_shared_from_this<worker_dispatcher> {
 public:
     // `pool` is borrowed: offloads from this worker run there, and it must
@@ -285,5 +289,8 @@ private:
     std::chrono::steady_clock::time_point timer_round_deadline_{};
     std::atomic_bool timers_stopping_{false};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 }  // namespace ruvia::detail

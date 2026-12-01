@@ -47,6 +47,10 @@ std::shared_ptr<blocking_pool> resolve_blocking_pool(const std::variant<blocking
 
 }  // namespace
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct event_loop_pool::impl_type final {
     explicit impl_type(event_loop_pool_options options) {
         const auto count = options.loop_count_ == 0 ? default_loop_count() : options.loop_count_;
@@ -141,6 +145,9 @@ struct event_loop_pool::impl_type final {
     bool joined_{false};
     alignas(64) std::atomic<std::size_t> next_index_{0};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 event_loop_pool::event_loop_pool(event_loop_pool_options options) :
     impl_(std::make_shared<impl_type>(options)) {

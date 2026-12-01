@@ -2,7 +2,7 @@
 function(ruvia_apply_test_warnings name)
     if(MSVC)
         target_compile_options(${name} PRIVATE /W4 /permissive- /bigobj /FS /MP)
-        target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
         set_target_properties(${name} PROPERTIES
             INTERPROCEDURAL_OPTIMIZATION OFF
             INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
@@ -42,9 +42,6 @@ function(ruvia_add_web_test name timeout)
     ruvia_add_test(${name} ruvia::web TIMEOUT ${timeout} SOURCES ${ARGN})
     target_link_libraries(${name} PRIVATE ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
-    if(WIN32)
-        target_compile_definitions(${name} PRIVATE NOMINMAX)
-    endif()
 endfunction()
 
 if(RUVIA_BUILD_CORE)
