@@ -7,6 +7,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 #include "binary_text_encoding.h"
@@ -17,14 +18,14 @@ namespace {
 
 static_assert(cookie_signature_size == base64_encoded_size(hmac_digest_size(hmac_digest::sha256)));
 
-[[nodiscard]] constexpr const char* openssl_digest_name(hmac_digest digest) noexcept {
+[[nodiscard]] const EVP_MD* openssl_hmac_md(hmac_digest digest) noexcept {
     switch (digest) {
         case hmac_digest::sha256:
-            return "SHA256";
+            return EVP_sha256();
         case hmac_digest::sha384:
-            return "SHA384";
+            return EVP_sha384();
         case hmac_digest::sha512:
-            return "SHA512";
+            return EVP_sha512();
     }
     return nullptr;
 }
@@ -124,13 +125,13 @@ sha256_digest sha256_of(byte_view bytes) {
 }
 
 bool compute_hmac(hmac_digest digest, byte_view key, byte_view message, mutable_byte_view output) noexcept {
-    const auto* const digest_name = openssl_digest_name(digest);
+    const auto* const md = openssl_hmac_md(digest);
     const auto digest_size = hmac_digest_size(digest);
-    if (digest_name == nullptr || key.size() > hmac_max_input_size || message.size() > hmac_max_input_size || output.size() < digest_size) {
+    if (md == nullptr || key.size() > hmac_max_input_size || message.size() > hmac_max_input_size || output.size() < digest_size) {
         return false;
     }
-    std::size_t mac_size = 0;
-    return EVP_Q_mac(nullptr, "HMAC", nullptr, digest_name, nullptr, key.data(), key.size(), reinterpret_cast<const unsigned char*>(message.data()), message.size(), reinterpret_cast<unsigned char*>(output.data()), output.size(), &mac_size) != nullptr && mac_size == digest_size;
+    unsigned int mac_size = 0;
+    return ::HMAC(md, key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(message.data()), message.size(), reinterpret_cast<unsigned char*>(output.data()), &mac_size) != nullptr && mac_size == digest_size;
 }
 
 bool fill_random_bytes(mutable_byte_view bytes) noexcept {

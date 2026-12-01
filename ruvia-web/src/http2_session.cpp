@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -132,6 +133,56 @@ public:
             }
         }
         return false;
+    }
+
+    [[nodiscard]] std::size_t try_acquire_up_to(std::uint32_t stream_id, std::size_t max_slots) noexcept {
+        if (max_slots == 0) {
+            return 0;
+        }
+        if (waiting_streams_ != 0) {
+            return try_acquire(stream_id, false) ? 1 : 0;
+        }
+        std::size_t acquired = 0;
+        for (std::size_t i = 0; i < held_.size() && acquired < max_slots; ++i) {
+            if (held_[i] == 0) {
+                held_[i] = stream_id;
+                admission_order_[admission_order_size_++] = static_cast<std::uint8_t>(i);
+                ++acquired;
+            }
+        }
+        return acquired;
+    }
+
+    void commit_acquired_slots(std::uint32_t stream_id, std::size_t acquired_slots, std::size_t consumed_bytes) noexcept {
+        if (acquired_slots == 0) {
+            return;
+        }
+        std::array<std::size_t, http2_data_output_credit_slots> slots{};
+        std::size_t found = 0;
+        for (auto pos = admission_order_size_; pos != 0 && found < acquired_slots; --pos) {
+            const auto slot = static_cast<std::size_t>(admission_order_[pos - 1]);
+            if (held_[slot] == stream_id && progress_[slot].queued_ == 0 && progress_[slot].in_flight_ == 0) {
+                slots[acquired_slots - 1 - found] = slot;
+                ++found;
+            }
+        }
+        if (found != acquired_slots) {
+            std::terminate();
+        }
+        std::size_t remaining = consumed_bytes;
+        for (std::size_t idx = 0; idx < acquired_slots; ++idx) {
+            const auto slot = slots[idx];
+            const auto chunk = (std::min)(remaining, http2_data_output_credit_bytes);
+            if (chunk != 0) {
+                progress_[slot].queued_ = chunk;
+                remaining -= chunk;
+            } else {
+                clear(slot);
+            }
+        }
+        if (remaining != 0) {
+            std::terminate();
+        }
     }
 
     [[nodiscard]] worker_signal::wait_operation wait() & {
@@ -299,9 +350,10 @@ public:
         body_account_(body_account) {}
 
     [[nodiscard]] http2_sans_io_stream_runtime* find(std::uint32_t stream_id) noexcept {
-        for (auto& slot : inline_) {
-            if (slot && slot->stream_id() == stream_id) {
-                return &*slot;
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[idx] == stream_id) {
+                return &*inline_[idx];
             }
         }
         for (auto& runtime : overflow_) {
@@ -320,9 +372,10 @@ public:
     }
 
     [[nodiscard]] const http2_sans_io_stream_runtime* find(std::uint32_t stream_id) const noexcept {
-        for (const auto& slot : inline_) {
-            if (slot && slot->stream_id() == stream_id) {
-                return &*slot;
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[idx] == stream_id) {
+                return &*inline_[idx];
             }
         }
         for (const auto& runtime : overflow_) {
@@ -340,12 +393,13 @@ public:
         if (auto* existing = find(stream_id)) {
             return *existing;
         }
-        for (auto& slot : inline_) {
-            if (!slot) {
-                slot.emplace(stream_id, body_account_);
-                ++size_;
-                return *slot;
-            }
+        if (inline_active_mask_ != 0xFFU) {
+            const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
+            inline_[idx].emplace(stream_id, body_account_);
+            inline_ids_[idx] = stream_id;
+            inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
+            ++size_;
+            return *inline_[idx];
         }
         auto runtime = std::make_unique<http2_sans_io_stream_runtime>(stream_id, body_account_);
         auto* result_value = runtime.get();
@@ -387,10 +441,13 @@ public:
     }
 
     [[nodiscard]] bool remove(std::uint32_t stream_id) noexcept {
-        for (auto& slot : inline_) {
-            if (slot && slot->stream_id() == stream_id) {
-                account_removal(*slot);
-                slot.reset();
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[idx] == stream_id) {
+                account_removal(*inline_[idx]);
+                inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
+                inline_ids_[idx] = 0;
+                inline_[idx].reset();
                 --size_;
                 return true;
             }
@@ -420,9 +477,10 @@ public:
 
     template <typename callback>
     void for_each(callback&& callback_value) {
-        for (auto& slot : inline_) {
-            if (slot) {
-                callback_value(*slot);
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_[idx]) {
+                callback_value(*inline_[idx]);
             }
         }
         for (auto& runtime : overflow_) {
@@ -433,10 +491,8 @@ public:
     }
 
 private:
-    // Mirrors http2_stream_table::inline_capacity: two inline slots for the
-    // typical cadence, pmr overflow for deeper multiplexing, so the table's
-    // resident footprint stays small in every connection.
-    static constexpr std::size_t inline_capacity = 2;
+    static constexpr std::size_t inline_capacity = 8;
+    static_assert(inline_capacity == 8);
     using overflow_runtime_type = std::unique_ptr<http2_sans_io_stream_runtime>;
 
     void account_removal(const http2_sans_io_stream_runtime& runtime) noexcept {
@@ -447,6 +503,8 @@ private:
 
     multiplexed_session_termination& termination_;
     inbound_buffer_account* body_account_{nullptr};
+    std::array<std::uint32_t, inline_capacity> inline_ids_{};
+    std::uint8_t inline_active_mask_{0};
     std::array<std::optional<http2_sans_io_stream_runtime>, inline_capacity> inline_{};
     std::vector<overflow_runtime_type> overflow_;
     std::size_t size_{0};
@@ -528,6 +586,8 @@ public:
     http2_buffered_response_writer(http2_buffered_response_writer&&) = delete;
     http2_buffered_response_writer& operator=(http2_buffered_response_writer&&) = delete;
 
+    [[nodiscard]] bool try_write_prepared_sync(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(std::uint32_t stream_id, std::string_view remaining_body, http_status_code committed_status);
     [[nodiscard]] task<multiplexed_buffered_response_write_result> write(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
 
 private:
@@ -1417,9 +1477,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(std::uint32_t stream_id) {
         if (body_reader_storage) {
             dispatch_services.bind_streaming_request_body(body_reader_storage->facade());
         }
-        const stop_group dispatch_stop{dispatch_services.get_stop_token(), stream_signal->terminal_stop_token()};
-        const auto dispatch_stop_token = dispatch_stop.token();
-        dispatch_services.bind_stop_token(dispatch_stop_token);
+        dispatch_services.bind_lazy_stop_token(stream_signal, &multiplexed_stream_signal::resolve_combined_stop_token);
 
         const auto reset_dispatch_stream = [this, stream_id](bool cancelled) noexcept {
             reset_stream_no_throw(stream_id, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);
@@ -1522,13 +1580,38 @@ task<void> http2_sans_io_session_engine::dispatch_one(std::uint32_t stream_id) {
                         break;
                     }
                     [[fallthrough]];
-                case http_request_endpoint::stream_body:
-                    body_failure_handled = co_await routes_.dispatch_resolved_route(request, *resolved, dispatch_services, &stream_runtime->body_failure(), response);
+                case http_request_endpoint::stream_body: {
+                    const auto* const body_failure_ptr = &stream_runtime->body_failure();
+                    std::exception_ptr dispatch_exception;
+                    try {
+                        resolved_route_invocation invocation(routes_, request, *resolved, dispatch_services);
+                        std::exception_ptr route_exception;
+                        try {
+                            auto route_response = co_await routes_.invoke_route(*resolved, invocation.route_context());
+                            invocation.complete_response(*resolved, body_failure_ptr, std::move(route_response), response);
+                        } catch (...) {
+                            route_exception = std::current_exception();
+                        }
+                        if (route_exception != nullptr) {
+                            response = co_await routes_.finalize_failure(invocation.route_context(), route_exception);
+                        }
+                        body_failure_handled = invocation.body_failure_handled(body_failure_ptr);
+                    } catch (...) {
+                        dispatch_exception = std::current_exception();
+                    }
+                    if (dispatch_exception != nullptr) {
+                        body_failure_handled = body_failure_ptr->has_value();
+                        response = co_await routes_.respond_exception(request, dispatch_exception, dispatch_services);
+                    }
                     break;
+                }
             }
         }
 
-        co_await finish_multiplexed_buffered_response(stream_id, stream_runtime->body_failure(), body_failure_handled, response, request, routes_, request_services, options, remote_address_, admission.tail(), buffered_response_writer_, reset_dispatch_stream);
+        multiplexed_sync_finish_state sync_finish;
+        if (!try_finish_multiplexed_buffered_response_sync(stream_id, stream_runtime->body_failure(), response, request_services, options, admission.tail(), buffered_response_writer_, reset_dispatch_stream, sync_finish)) {
+            co_await finish_multiplexed_buffered_response(stream_id, stream_runtime->body_failure(), body_failure_handled, response, request, routes_, request_services, options, remote_address_, admission.tail(), buffered_response_writer_, reset_dispatch_stream, std::move(sync_finish));
+        }
     } catch (...) {
         const auto failure = std::current_exception();
         if (!connection_.stream_aborted(stream_id)) {
@@ -2016,23 +2099,24 @@ task<http2_send_window_wait_status> await_http2_send_window(ruvia::http2_connect
     }
 }
 
-http2_stream_data_submit_result submit_http2_stream_data(ruvia::http2_connection& connection, std::uint32_t stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream) {
-    struct submission_completion final {
+http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_connection& connection, std::uint32_t stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::size_t acquired_slots, std::string_view bytes, http2_end_stream end_stream) {
+    struct multi_submission_completion final {
         http2_data_output_budget& budget_;
         worker_signal& write_signal_;
         std::uint32_t stream_id_;
-        bool release_credit_;
-        ~submission_completion() noexcept {
-            write_signal_.notify();
-            if (release_credit_) {
-                budget_.release(stream_id_);
+        std::size_t uncommitted_slots_;
+        ~multi_submission_completion() noexcept {
+            if (uncommitted_slots_ != 0) {
+                budget_.commit_acquired_slots(stream_id_, uncommitted_slots_, 0);
             }
+            write_signal_.notify();
         }
-    } completion{output_budget, write_signal, stream_id, !bytes.empty()};
+    } completion{output_budget, write_signal, stream_id, acquired_slots};
     try {
-        const auto progress = connection.submit_data(stream_id, bytes, end_stream, http2_data_output_credit_bytes);
-        output_budget.note_data_submitted(stream_id, progress.consumed_bytes_);
-        completion.release_credit_ = !bytes.empty() && progress.consumed_bytes_ == 0;
+        const auto max_bytes = acquired_slots != 0 ? acquired_slots * http2_data_output_credit_bytes : http2_data_output_credit_bytes;
+        const auto progress = connection.submit_data(stream_id, bytes, end_stream, max_bytes);
+        output_budget.commit_acquired_slots(stream_id, acquired_slots, progress.consumed_bytes_);
+        completion.uncommitted_slots_ = 0;
         if (progress.status_ == http_data_submit_status::invalid_message) {
             return {.failure_ = http2_stream_data_write_status::content_length_exceeded};
         }
@@ -2040,6 +2124,10 @@ http2_stream_data_submit_result submit_http2_stream_data(ruvia::http2_connection
     } catch (const std::logic_error&) {
         return {.failure_ = http2_stream_data_write_status::invalid_state};
     }
+}
+
+http2_stream_data_submit_result submit_http2_stream_data(ruvia::http2_connection& connection, std::uint32_t stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream) {
+    return submit_http2_stream_data_multi(connection, stream_id, write_signal, output_budget, bytes.empty() ? 0 : 1, bytes, end_stream);
 }
 
 task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, std::uint32_t stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream, const bool* aborted) {
@@ -2061,6 +2149,7 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
         }
         // Match the protocol engine's nghttp2 backpressure contract, including
         // empty END_STREAM DATA.
+        std::size_t available_window = 0;
         if (!bytes.empty() || http2_ends_stream(end_stream)) {
             const auto window = connection.send_window_state(stream_id);
             if (!window || connection.stream_aborted(stream_id)) {
@@ -2070,18 +2159,29 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
                 if (co_await await_http2_send_window(connection, stream_id, signal, aborted) == http2_send_window_wait_status::aborted) {
                     co_return classify_aborted_write(signal, aborted);
                 }
+                const auto refreshed = connection.send_window_state(stream_id);
+                available_window = refreshed ? refreshed->available_ : 0;
+            } else {
+                available_window = window->available_;
             }
         }
+        std::size_t acquired_slots = 0;
         if (!bytes.empty()) {
-            http2_data_output_budget::admission_wait admission(output_budget);
-            while (!admission.try_acquire(stream_id)) {
-                co_await output_budget.wait();
-                if ((aborted != nullptr && *aborted) || signal->terminated() || connection.stream_aborted(stream_id)) {
-                    co_return classify_aborted_write(signal, aborted);
+            const auto sendable = available_window != 0 ? (std::min)(bytes.size(), available_window) : bytes.size();
+            const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
+            acquired_slots = output_budget.try_acquire_up_to(stream_id, needed_slots);
+            if (acquired_slots == 0) {
+                http2_data_output_budget::admission_wait admission(output_budget);
+                while (!admission.try_acquire(stream_id)) {
+                    co_await output_budget.wait();
+                    if ((aborted != nullptr && *aborted) || signal->terminated() || connection.stream_aborted(stream_id)) {
+                        co_return classify_aborted_write(signal, aborted);
+                    }
                 }
+                acquired_slots = 1;
             }
         }
-        const auto submitted = submit_http2_stream_data(connection, stream_id, write_signal, output_budget, bytes, end_stream);
+        const auto submitted = submit_http2_stream_data_multi(connection, stream_id, write_signal, output_budget, acquired_slots, bytes, end_stream);
         if (submitted.failure_) {
             co_return *submitted.failure_;
         }
@@ -2207,6 +2307,78 @@ task<multiplexed_buffered_response_write_result> http2_buffered_response_writer:
     }
 }
 
+bool http2_buffered_response_writer::try_write_prepared_sync(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+    if (stream_ended(stream_id)) {
+        return true;
+    }
+    if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
+        return false;
+    }
+
+    const auto head_result = connection_.submit_response_head(stream_id, response, std::move(write_plan));
+    const auto* submitted_head = std::get_if<http_buffered_response_write_plan>(&head_result);
+    if (submitted_head == nullptr) {
+        const auto error = std::get<http_response_head_error>(head_result);
+        if (error != http_response_head_error::closed) {
+            session_.reset_stream_no_throw(stream_id, error == http_response_head_error::peer_stream_limit_reached ? http2_error_code::cancel : http2_error_code::internal_error);
+        }
+        return true;
+    }
+
+    auto* runtime = stream_runtimes_.find(stream_id);
+    auto* signal = runtime != nullptr ? runtime->signal() : nullptr;
+    if (runtime != nullptr) {
+        runtime->mark_response_committed();
+    }
+    committed_status = submitted_head->body_plan().response_status();
+    if (!submitted_head->send_body()) {
+        wake_writer();
+        return true;
+    }
+
+    auto body = response.body();
+    if (body.empty()) {
+        wake_writer();
+        return true;
+    }
+    if (signal != nullptr && !signal->terminated() && !connection_.stream_aborted(stream_id)) {
+        const auto window = connection_.send_window_state(stream_id);
+        if (window && window->available_ != 0) {
+            const auto sendable = (std::min<std::size_t>)(body.size(), window->available_);
+            const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
+            if (const auto acquired_slots = output_budget_.try_acquire_up_to(stream_id, needed_slots); acquired_slots != 0) {
+                const auto submitted = submit_http2_stream_data_multi(connection_, stream_id, write_signal_, output_budget_, acquired_slots, body, http2_end_stream::end_stream);
+                if (submitted.failure_) {
+                    session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
+                    return true;
+                }
+                body.remove_prefix(submitted.progress_.consumed_bytes_);
+                if (submitted.progress_.status_ == http_data_submit_status::complete || submitted.progress_.status_ == http_data_submit_status::closed) {
+                    return true;
+                }
+            } else {
+                wake_writer();
+            }
+        } else {
+            wake_writer();
+        }
+    } else {
+        wake_writer();
+    }
+    remaining_body = body;
+    return false;
+}
+
+task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::finish_remaining_body(std::uint32_t stream_id, std::string_view remaining_body, http_status_code committed_status) {
+    if (!remaining_body.empty()) {
+        const auto result_value = co_await write_data(stream_id, remaining_body, http2_end_stream::end_stream);
+        if (data_write_failed(result_value)) {
+            session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
+        }
+    }
+    co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+}
+
 task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::write(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
     if (stream_ended(stream_id)) {
         co_return multiplexed_buffered_response_write_result{};
@@ -2258,18 +2430,24 @@ task<multiplexed_buffered_response_write_result> http2_buffered_response_writer:
     }
 
     // Keep the first DATA submission synchronous: a response fitting the
-    // current window and one output credit needs no DATA coroutine.
+    // current window and available output credits needs no DATA coroutine.
     auto body = response.body();
     if (!body.empty() && signal != nullptr && !signal->terminated() && !connection_.stream_aborted(stream_id)) {
         const auto window = connection_.send_window_state(stream_id);
-        if (window && window->available_ != 0 && output_budget_.try_acquire(stream_id, false)) {
-            const auto submitted = submit_http2_stream_data(connection_, stream_id, write_signal_, output_budget_, body, http2_end_stream::end_stream);
-            if (submitted.failure_) {
-                co_return fail_after_commit();
-            }
-            body.remove_prefix(submitted.progress_.consumed_bytes_);
-            if (submitted.progress_.status_ == http_data_submit_status::complete || submitted.progress_.status_ == http_data_submit_status::closed) {
-                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+        if (window && window->available_ != 0) {
+            const auto sendable = (std::min<std::size_t>)(body.size(), window->available_);
+            const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
+            if (const auto acquired_slots = output_budget_.try_acquire_up_to(stream_id, needed_slots); acquired_slots != 0) {
+                const auto submitted = submit_http2_stream_data_multi(connection_, stream_id, write_signal_, output_budget_, acquired_slots, body, http2_end_stream::end_stream);
+                if (submitted.failure_) {
+                    co_return fail_after_commit();
+                }
+                body.remove_prefix(submitted.progress_.consumed_bytes_);
+                if (submitted.progress_.status_ == http_data_submit_status::complete || submitted.progress_.status_ == http_data_submit_status::closed) {
+                    co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+                }
+            } else {
+                wake_writer();
             }
         } else {
             wake_writer();

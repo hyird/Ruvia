@@ -574,25 +574,25 @@ class route_entry;
 
 class route_match final {
 public:
-    constexpr route_match() noexcept = default;
+    route_match() noexcept = default;
 
-    constexpr route_match(const route_match& other) noexcept :
+    route_match(const route_match& other) noexcept :
         param_count_(other.param_count_) {
         for (std::size_t i = 0; i < param_count_; ++i) {
-            param_values_[i] = other.param_values_[i];
+            std::construct_at(&storage_.views_[i], other.storage_.views_[i]);
         }
     }
 
-    constexpr route_match& operator=(const route_match& other) noexcept {
+    route_match& operator=(const route_match& other) noexcept {
         param_count_ = other.param_count_;
         for (std::size_t i = 0; i < param_count_; ++i) {
-            param_values_[i] = other.param_values_[i];
+            std::construct_at(&storage_.views_[i], other.storage_.views_[i]);
         }
         return *this;
     }
 
     [[nodiscard]] std::span<const std::string_view> values() const& noexcept {
-        return std::span<const std::string_view>(param_values_.data(), param_count_);
+        return param_count_ == 0 ? std::span<const std::string_view>{} : std::span<const std::string_view>(storage_.views_.data(), param_count_);
     }
     [[nodiscard]] std::span<const std::string_view> values() const&& = delete;
 
@@ -609,16 +609,21 @@ public:
     }
 
     [[nodiscard]] bool add(std::string_view value) noexcept {
-        if (param_count_ >= param_values_.size()) {
+        if (param_count_ >= max_route_params) {
             return false;
         }
 
-        param_values_[param_count_++] = value;
+        std::construct_at(&storage_.views_[param_count_++], value);
         return true;
     }
 
 private:
-    std::array<std::string_view, max_route_params> param_values_{};
+    union storage_type {
+        char empty_{};
+        std::array<std::string_view, max_route_params> views_;
+    };
+
+    storage_type storage_{};
     std::size_t param_count_{0};
 };
 
@@ -853,15 +858,14 @@ public:
     // Reuses the transport's already-bound context and response writer.
     task<std::optional<http_response>> dispatch_bound_stream(const resolved_route& resolved, context& context_value, route_stream_handler handler) const;
     task<http_response> dispatch_bound_buffered(const resolved_route& resolved, context& context_value, const std::optional<http_request_body_failure>* body_failure = nullptr) const;
-
-private:
-    friend class router;
-
     [[nodiscard]] task<http_response> invoke_route(const resolved_route& resolved, context& context) const;
     // Failed buffered/stream invocations preserve only the explicit policy;
     // discarded representation fields never enter the replacement error.
     // If finalization fails, destroy the context before the request-only fallback.
     [[nodiscard]] task<http_response> finalize_failure(context& context, std::exception_ptr exception) const;
+
+private:
+    friend class router;
 
     [[nodiscard]] route_resolution resolve(http_known_method method, std::string_view path) const noexcept;
     [[nodiscard]] route_resolution resolve_connect(std::string_view protocol, std::string_view target) const noexcept;
@@ -947,6 +951,39 @@ struct scoped_route_context final {
 }  // namespace ruvia
 
 namespace ruvia::detail {
+
+struct resolved_route_invocation final {
+    ruvia::scoped_route_context scoped_;
+
+    resolved_route_invocation(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services) :
+        scoped_(request, resolved, services) {
+        auto& context_services_value = context_access::services(scoped_.context_);
+        context_services_value.bind_routes(routes);
+        context_services_value.bind_route_body_limit(resolved.route().max_request_body_bytes());
+    }
+
+    resolved_route_invocation(const resolved_route_invocation&) = delete;
+    resolved_route_invocation& operator=(const resolved_route_invocation&) = delete;
+
+    [[nodiscard]] context& route_context() & noexcept RUVIA_LIFETIMEBOUND {
+        return scoped_.context_;
+    }
+    context& route_context() && = delete;
+
+    void complete_response(const resolved_route& resolved, const std::optional<http_request_body_failure>* body_failure, http_response&& route_response, http_response& out) {
+        if (body_failure != nullptr && body_failure->has_value() && scoped_.context_.exception() == nullptr) {
+            throw make_http_protocol_error(**body_failure);
+        }
+        if (!resolved.route().has_middleware()) {
+            context_access::apply_response_policy(scoped_.context_, route_response);
+        }
+        out = std::move(route_response);
+    }
+
+    [[nodiscard]] bool body_failure_handled(const std::optional<http_request_body_failure>* body_failure) const noexcept {
+        return body_failure != nullptr && body_failure->has_value() && scoped_.context_.exception() != nullptr;
+    }
+};
 
 // application, test_app and router own this same dispatch configuration. Their
 // lifecycle guards remain outside the component; validation, callback

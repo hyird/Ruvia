@@ -221,7 +221,18 @@ task<void> http_client_registry::join() {
 }
 
 http_client_ref http_client_registry::get_single_or_default(operation_scope& scope, stop_token host_stop) const {
-    return aliases_.size() == 1 ? get(aliases_.front().alias_, scope, std::move(host_stop)) : get(scope, std::move(host_stop));
+    if (aliases_.size() == 1) {
+        if (closing_) {
+            throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
+        }
+        const auto& binding = aliases_.front();
+        http_client_ref result(*binding.pool_, scope);
+        result.pool_owner_ = binding.pool_;
+        result.registry_ = this;
+        result.host_stop_token_ = std::move(host_stop);
+        return result;
+    }
+    return get(scope, std::move(host_stop));
 }
 
 http_client_ref http_client_registry::get(operation_scope& scope, stop_token host_stop) const {

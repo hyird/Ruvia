@@ -521,6 +521,59 @@ inline void append_http_binary_response_field(sink_type& fields, std::string_vie
     return true;
 }
 
+[[nodiscard]] consteval std::array<char, 500 * 3> make_binary_status_code_tokens() noexcept {
+    std::array<char, 500 * 3> table{};
+    for (unsigned code = 100; code <= 599; ++code) {
+        const auto offset = (code - 100) * 3;
+        table[offset] = static_cast<char>('0' + (code / 100));
+        table[offset + 1] = static_cast<char>('0' + ((code / 10) % 10));
+        table[offset + 2] = static_cast<char>('0' + (code % 10));
+    }
+    return table;
+}
+
+inline constexpr auto binary_status_code_tokens = make_binary_status_code_tokens();
+
+[[nodiscard]] constexpr std::string_view http_static_status_code_token(http_status_code status) noexcept {
+    const auto code = static_cast<unsigned>(status.value());
+    return std::string_view(binary_status_code_tokens.data() + (code - 100U) * 3U, 3U);
+}
+
+[[nodiscard]] consteval std::array<char, 128 * 3> make_binary_small_decimal_tokens() noexcept {
+    std::array<char, 128 * 3> table{};
+    for (unsigned n = 0; n < 128; ++n) {
+        const auto offset = n * 3;
+        if (n < 10) {
+            table[offset] = static_cast<char>('0' + n);
+        } else if (n < 100) {
+            table[offset] = static_cast<char>('0' + (n / 10));
+            table[offset + 1] = static_cast<char>('0' + (n % 10));
+        } else {
+            table[offset] = '1';
+            table[offset + 1] = static_cast<char>('0' + ((n / 10) % 10));
+            table[offset + 2] = static_cast<char>('0' + (n % 10));
+        }
+    }
+    return table;
+}
+
+inline constexpr auto binary_small_decimal_tokens = make_binary_small_decimal_tokens();
+
+[[nodiscard]] constexpr std::string_view http_static_content_length_token(std::uint64_t length) noexcept {
+    if (length < 128U) {
+        const auto n = static_cast<std::size_t>(length);
+        const std::size_t digits = n < 10U ? 1U : (n < 100U ? 2U : 3U);
+        return std::string_view(binary_small_decimal_tokens.data() + n * 3U, digits);
+    }
+    if (length == 4096U) {
+        return "4096";
+    }
+    if (length == 65536U) {
+        return "65536";
+    }
+    return {};
+}
+
 template <typename sink_type>
 [[nodiscard]] inline bool append_http_binary_interim_response_fields(sink_type& fields, const http_interim_response_head& response, std::uint64_t limit) {
     if (!validate_http_binary_interim_response_fields(response, limit)) {
@@ -528,9 +581,8 @@ template <typename sink_type>
     }
     fields.clear();
     const auto headers = response.headers();
-    const auto status_token = http_status_code_token(response.status());
     fields.reserve(headers.size() + 1);
-    fields.add_owned_value(":status", http_status_code_token_view(status_token));
+    fields.add(":status", http_static_status_code_token(response.status()));
     for (std::size_t i = 0; i < headers.size(); ++i) {
         append_http_binary_response_field(fields, headers[i].name(), headers[i].value(), classify_response_header_name(headers[i].name()));
     }
@@ -542,8 +594,7 @@ template <typename sink_type>
     // The owning header block already enforces syntax, sender metadata grammar
     // and singleton rules. Only binary framing and section limits remain here.
     const auto known_bits = response_known_header_bits(response);
-    const auto status_token = http_status_code_token(plan.body_plan().response_status());
-    const auto status_value = http_status_code_token_view(status_token);
+    const auto status_value = http_static_status_code_token(plan.body_plan().response_status());
     binary_field_section_size section_size(limit);
     if (!section_size.add(":status", status_value)) {
         return false;
@@ -568,8 +619,14 @@ template <typename sink_type>
     }
     std::array<char, max_decimal_size> content_length_bytes;
     std::string_view content_length_value;
+    bool static_content_length = false;
     if (const auto content_length = plan.content_length()) {
-        content_length_value = format_decimal(content_length_bytes, *content_length);
+        content_length_value = http_static_content_length_token(*content_length);
+        if (!content_length_value.empty()) {
+            static_content_length = true;
+        } else {
+            content_length_value = format_decimal(content_length_bytes, *content_length);
+        }
         if (!section_size.add("content-length", content_length_value)) {
             return false;
         }
@@ -577,7 +634,7 @@ template <typename sink_type>
 
     fields.clear();
     fields.reserve(response.headers().size() + 3);
-    fields.add_owned_value(":status", status_value, false);
+    fields.add(":status", status_value, false);
     for (const auto& header : response.headers()) {
         const auto known_bit = http_response_header_access::known_bit(header);
         if ((known_bit & writer_framed_bits) != 0) {
@@ -589,7 +646,11 @@ template <typename sink_type>
         fields.add("date", generated_date, false);
     }
     if (!content_length_value.empty()) {
-        fields.add_owned_value("content-length", content_length_value, false);
+        if (static_content_length) {
+            fields.add("content-length", content_length_value, false);
+        } else {
+            fields.add_owned_value("content-length", content_length_value, false);
+        }
     }
     return true;
 }

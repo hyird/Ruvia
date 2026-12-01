@@ -967,6 +967,36 @@ void http_response_headers::content_type(http_content_type type) {
     publish_header(detail::static_content_type_header(type));
 }
 
+void detail::http_response_default_headers_access::set_content_type(http_response& response, http_content_type content_type) {
+    auto& headers = response.headers_;
+    if ((headers.known_header_bits_ & detail::response_header_content_type) == 0) {
+        const auto index = headers.size();
+        (void)headers.append_header(detail::static_content_type_header(content_type));
+        headers.record_known_header_index(detail::response_header_content_type, index);
+    }
+}
+
+void detail::http_response_default_headers_access::set_plain_text(http_response& response) {
+    static constexpr auto nosniff_header = detail::static_response_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff", 0);
+    auto& headers = response.headers_;
+    if (headers.empty()) {
+        auto* const items = headers.inline_data();
+        items[0] = detail::content_type_headers[0];
+        items[1] = nosniff_header;
+        headers.size_ = 2;
+        headers.record_known_header_index(detail::response_header_content_type, 0);
+        return;
+    }
+    if ((headers.known_header_bits_ & detail::response_header_content_type) == 0) {
+        const auto index = headers.size();
+        (void)headers.append_header(detail::content_type_headers[0]);
+        headers.record_known_header_index(detail::response_header_content_type, index);
+    }
+    if (headers.find_header_for_read("X-Content-Type-Options", 0) == nullptr) {
+        (void)headers.append_header(nosniff_header);
+    }
+}
+
 http_response_header& http_response_headers::replace_header(http_response_header& existing, http_response_header prepared) noexcept {
     const bool was_appended = detail::http_response_header_access::append(existing);
     release_header(existing);

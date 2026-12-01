@@ -467,18 +467,26 @@ private:
             return nullptr;
         }
         if (positions_owner_ != &s) {
-            const auto existing = std::ranges::find_if(parameter_positions_, [&s](const auto& entry_value) noexcept {
-                return entry_value.owner_ == &s;
-            });
-            if (existing != parameter_positions_.end()) {
-                positions_ = &existing->positions_;
+            if (inline_positions_owner_ == nullptr && s.nodes_.size() <= inline_positions_.size()) {
+                inline_positions_owner_ = &s;
+                std::fill_n(inline_positions_.data(), s.nodes_.size(), std::uint32_t{0});
+                positions_ = inline_positions_.data();
+            } else if (inline_positions_owner_ == &s) {
+                positions_ = inline_positions_.data();
             } else {
-                auto& added = parameter_positions_.emplace_back(&s, std::vector<std::uint32_t>(s.nodes_.size(), 0));
-                positions_ = &added.positions_;
+                const auto existing = std::ranges::find_if(parameter_positions_, [&s](const auto& entry_value) noexcept {
+                    return entry_value.owner_ == &s;
+                });
+                if (existing != parameter_positions_.end()) {
+                    positions_ = existing->positions_.data();
+                } else {
+                    auto& added = parameter_positions_.emplace_back(&s, std::vector<std::uint32_t>(s.nodes_.size(), 0));
+                    positions_ = added.positions_.data();
+                }
             }
             positions_owner_ = &s;
         }
-        return &(*positions_)[index];
+        return &positions_[index];
     }
 
     void pg_parameter(std::size_t position, const db_value& value, pg_parameter_cast cast) {
@@ -534,9 +542,11 @@ private:
         const db_query_storage* owner_{nullptr};
         std::vector<std::uint32_t> positions_;
     };
+    std::array<std::uint32_t, 32> inline_positions_;
+    const db_query_storage* inline_positions_owner_{nullptr};
     std::vector<storage_parameter_positions> parameter_positions_;
     const db_query_storage* positions_owner_{nullptr};
-    std::vector<std::uint32_t>* positions_{nullptr};
+    std::uint32_t* positions_{nullptr};
 };
 
 }  // namespace

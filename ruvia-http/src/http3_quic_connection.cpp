@@ -775,11 +775,25 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
     }
     ngtcp2_path_storage path_storage;
     ngtcp2_path_storage_zero(&path_storage);
-    output.bytes_.resize(capacity);
+    std::array<std::uint8_t, 1500> inline_packet;
+    std::uint8_t* packet_buf = inline_packet.data();
+    if (capacity > inline_packet.size()) {
+        output.bytes_.resize(capacity);
+        packet_buf = reinterpret_cast<std::uint8_t*>(output.bytes_.data());
+    } else {
+        output.bytes_.clear();
+    }
+    const auto commit_written_packet = [&](std::size_t written_size) {
+        if (packet_buf == inline_packet.data()) {
+            output.bytes_.assign(reinterpret_cast<const std::byte*>(inline_packet.data()), reinterpret_cast<const std::byte*>(inline_packet.data() + written_size));
+        } else {
+            output.bytes_.resize(written_size);
+        }
+    };
     try {
         if (impl_->state_ == impl::close_state::close_pending) {
             ngtcp2_pkt_info packet_info{};
-            const auto written = ngtcp2_conn_write_connection_close(impl_->connection_, &path_storage.path, &packet_info, reinterpret_cast<std::uint8_t*>(output.bytes_.data()), output.bytes_.size(), &impl_->close_error_, timestamp);
+            const auto written = ngtcp2_conn_write_connection_close(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &impl_->close_error_, timestamp);
             impl_->state_ = impl::close_state::closing;
             impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
             if (written <= 0) {
@@ -788,7 +802,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
             }
             output.ecn_ = packet_info.ecn;
             output.path_ = from_native_path(path_storage.path);
-            output.bytes_.resize(static_cast<std::size_t>(written));
+            commit_written_packet(static_cast<std::size_t>(written));
             return {.transport_error_code_ = impl_->transport_error_, .application_error_code_ = impl_->application_error_};
         }
 
@@ -817,7 +831,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                 auto& datagram = impl_->datagrams_->front().bytes_;
                 const ngtcp2_vec vector{reinterpret_cast<std::uint8_t*>(datagram.data()), datagram.size()};
                 int accepted = 0;
-                written = ngtcp2_conn_writev_datagram(impl_->connection_, &path_storage.path, &packet_info, reinterpret_cast<std::uint8_t*>(output.bytes_.data()), output.bytes_.size(), &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
+                written = ngtcp2_conn_writev_datagram(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
                 if (accepted != 0) {
                     impl_->pending_datagram_bytes_ -= datagram.size();
                     impl_->datagrams_->pop_front();
@@ -831,7 +845,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                     ngtcp2_conn_update_pkt_tx_time(impl_->connection_, timestamp);
                     output.ecn_ = packet_info.ecn;
                     output.path_ = from_native_path(path_storage.path);
-                    output.bytes_.resize(static_cast<std::size_t>(written));
+                    commit_written_packet(static_cast<std::size_t>(written));
                     return {};
                 }
             }
@@ -846,7 +860,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                 }
                 ngtcp2_ssize accepted = -1;
                 const std::uint32_t flags = stream_output.fin_ ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
-                written = ngtcp2_conn_writev_stream(impl_->connection_, &path_storage.path, &packet_info, reinterpret_cast<std::uint8_t*>(output.bytes_.data()), output.bytes_.size(), &accepted, flags, stream_output.stream_id_, vectors.data(), stream_output.buffer_count_, timestamp);
+                written = ngtcp2_conn_writev_stream(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, stream_output.stream_id_, vectors.data(), stream_output.buffer_count_, timestamp);
                 impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
                 if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                     if (impl_->http3_.block_stream(stream_output.stream_id_) != http3_transport_status::accepted) {
@@ -867,7 +881,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                     return fail_app_pkt();
                 }
             } else if (pending.status_ == http3_transport_status::would_block) {
-                written = ngtcp2_conn_write_pkt(impl_->connection_, &path_storage.path, &packet_info, reinterpret_cast<std::uint8_t*>(output.bytes_.data()), output.bytes_.size(), timestamp);
+                written = ngtcp2_conn_write_pkt(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
                 impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
                 if (written < 0) {
                     return fail_transport_pkt(static_cast<int>(written));
@@ -883,7 +897,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
             ngtcp2_conn_update_pkt_tx_time(impl_->connection_, timestamp);
             output.ecn_ = packet_info.ecn;
             output.path_ = from_native_path(path_storage.path);
-            output.bytes_.resize(static_cast<std::size_t>(written));
+            commit_written_packet(static_cast<std::size_t>(written));
             return {};
         }
     } catch (...) {

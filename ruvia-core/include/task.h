@@ -30,8 +30,16 @@ class root_task_state;
 class scoped_operation_registration final {
 public:
     scoped_operation_registration() noexcept = default;
-    scoped_operation_registration(scoped_operation_registration&& other, void* new_frame_target) noexcept;
-    ~scoped_operation_registration();
+    scoped_operation_registration(scoped_operation_registration&& other, void* new_frame_target) noexcept {
+        if (other.phase_ != phase::unscoped) [[unlikely]] {
+            move_scoped_from(std::move(other), new_frame_target);
+        }
+    }
+    ~scoped_operation_registration() {
+        if (scope_ != nullptr || phase_ == phase::running || phase_ == phase::retiring) [[unlikely]] {
+            std::terminate();
+        }
+    }
 
     scoped_operation_registration(const scoped_operation_registration&) = delete;
     scoped_operation_registration& operator=(const scoped_operation_registration&) = delete;
@@ -60,6 +68,7 @@ private:
         complete,
         expired,
     };
+    void move_scoped_from(scoped_operation_registration&& other, void* new_frame_target) noexcept;
     void clear_frame_binding() noexcept;
 
     operation_scope* scope_{nullptr};
@@ -469,7 +478,7 @@ private:
         }
     }
 
-    [[nodiscard]] static task<t_type> take_ready_to_start(task<t_type>&& task_value) {
+    [[nodiscard]] static task<t_type>&& take_ready_to_start(task<t_type>&& task_value) {
         task_value.prepare_direct_start();
         return std::move(task_value);
     }

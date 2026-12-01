@@ -509,6 +509,17 @@ task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_
 
 task<http_client_response> http_client_request::send() && {
     client_.registration_.require_active();
+    if (max_redirects_ == 0) {
+        detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
+        stored.options_ = std::move(request_options_);
+        stored.informational_ = std::move(informational_callback_);
+        stored.pool_owner_ = client_.pool_owner_;
+        stored.set_host_stop(client_.host_stop_token_);
+        if (has_body_) {
+            stored.set_body(std::move(body_));
+        }
+        return client_.registration_.attach(client_.pool_->execute(std::move(stored), client_.options_));
+    }
     return client_.registration_.attach(follow_redirects(std::move(*this), std::nullopt, std::nullopt));
 }
 
@@ -568,7 +579,8 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
                         stored.set_body(last_hop ? std::move(request.body_) : request.body_);
                     }
                 }
-                return request.client_.registration_.attach(request.client_.pool_->execute(std::move(stored), request.client_.options_));
+                auto task_value = request.client_.pool_->execute(std::move(stored), request.client_.options_);
+                return (redirects != 0 || upload_initial_hop) ? request.client_.registration_.attach(std::move(task_value)) : std::move(task_value);
             }();
             try {
                 hop_response.emplace(co_await std::move(dispatched));

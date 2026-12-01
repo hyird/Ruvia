@@ -73,7 +73,11 @@ bool operation_scope::join_operation::await_suspend(std::coroutine_handle<> cont
 }
 
 void operation_scope::close() noexcept {
-    if (expiring_capabilities_ || (!active_ && head_ == nullptr && capability_head_ == nullptr)) {
+    if (expiring_capabilities_) {
+        return;
+    }
+    if (head_ == nullptr && capability_head_ == nullptr && join_continuation_ == nullptr) {
+        active_ = false;
         return;
     }
     for (auto* operation = head_; operation != nullptr; operation = operation->next_) {
@@ -291,7 +295,7 @@ void operation_scope::unlink(detail::scoped_operation_registration& operation) n
 
 namespace detail {
 
-scoped_operation_registration::scoped_operation_registration(scoped_operation_registration&& other, void* new_frame_target) noexcept {
+void scoped_operation_registration::move_scoped_from(scoped_operation_registration&& other, void* new_frame_target) noexcept {
     if (other.phase_ == phase::running || other.phase_ == phase::retiring) {
         std::terminate();
     }
@@ -319,12 +323,6 @@ scoped_operation_registration::scoped_operation_registration(scoped_operation_re
     other.next_ = nullptr;
     other.phase_ = phase::unscoped;
     other.clear_frame_binding();
-}
-
-scoped_operation_registration::~scoped_operation_registration() {
-    if (scope_ != nullptr || phase_ == phase::running || phase_ == phase::retiring) {
-        std::terminate();
-    }
 }
 
 void scoped_operation_registration::bind(operation_scope& scope, void* target, void (*retire_cold)(void*) noexcept) noexcept {

@@ -43,17 +43,18 @@ constexpr std::uintptr_t fallback_route_scope = 2;
 }
 
 [[nodiscard]] std::uint64_t load_little_endian(const unsigned char* bytes, std::size_t size) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        if (size == 8) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, bytes, 8);
+            return value;
+        }
+    }
     std::uint64_t value = 0;
     for (std::size_t index = 0; index < size; ++index) {
         value |= std::uint64_t{bytes[index]} << (8 * index);
     }
     return value;
-}
-
-void store_little_endian(unsigned char* bytes, std::uint64_t value) noexcept {
-    for (std::size_t index = 0; index < 8; ++index) {
-        bytes[index] = static_cast<unsigned char>(value >> (8 * index));
-    }
 }
 
 struct siphash_state final {
@@ -87,35 +88,29 @@ struct siphash_state final {
 };
 
 // SipHash-1-3: the keyed PRF behind Rust's std hasher, the grade of keyed hash
-// pingora-limits places its counters with.
-[[nodiscard]] std::uint64_t siphash13(const rate_limit_hash_key& key, std::span<const unsigned char> message) noexcept {
+// pingora-limits places its counters with. Streams `(scope.route_, scope.rule_,
+// key)` directly without copying into an intermediate stack buffer.
+[[nodiscard]] std::uint64_t key_hash(const rate_limit_hash_key& hash_key, rate_limit_scope scope, std::string_view key) noexcept {
     siphash_state state{
-        .v0_ = key[0] ^ 0x736f6d6570736575ULL,
-        .v1_ = key[1] ^ 0x646f72616e646f6dULL,
-        .v2_ = key[0] ^ 0x6c7967656e657261ULL,
-        .v3_ = key[1] ^ 0x7465646279746573ULL,
+        .v0_ = hash_key[0] ^ 0x736f6d6570736575ULL,
+        .v1_ = hash_key[1] ^ 0x646f72616e646f6dULL,
+        .v2_ = hash_key[0] ^ 0x6c7967656e657261ULL,
+        .v3_ = hash_key[1] ^ 0x7465646279746573ULL,
     };
-    const auto whole_words = message.size() - message.size() % 8;
+    state.compress(static_cast<std::uint64_t>(scope.route_));
+    state.compress(static_cast<std::uint64_t>(scope.rule_));
+    const auto* const key_bytes = reinterpret_cast<const unsigned char*>(key.data());
+    const auto whole_words = key.size() - key.size() % 8;
     for (std::size_t offset = 0; offset < whole_words; offset += 8) {
-        state.compress(load_little_endian(message.data() + offset, 8));
+        state.compress(load_little_endian(key_bytes + offset, 8));
     }
-    state.compress((static_cast<std::uint64_t>(message.size()) << 56) | load_little_endian(message.data() + whole_words, message.size() - whole_words));
+    const auto total_size = 16U + key.size();
+    state.compress((static_cast<std::uint64_t>(total_size) << 56) | load_little_endian(key_bytes + whole_words, key.size() - whole_words));
     state.v2_ ^= 0xff;
     state.round();
     state.round();
     state.round();
-    return state.v0_ ^ state.v1_ ^ state.v2_ ^ state.v3_;
-}
-
-// The caller bounds `key` by rate_limit_max_key_bytes.
-[[nodiscard]] std::uint64_t key_hash(const rate_limit_hash_key& hash_key, rate_limit_scope scope, std::string_view key) noexcept {
-    std::array<unsigned char, 16 + rate_limit_max_key_bytes> message{};
-    store_little_endian(message.data(), static_cast<std::uint64_t>(scope.route_));
-    store_little_endian(message.data() + 8, static_cast<std::uint64_t>(scope.rule_));
-    if (!key.empty()) {
-        std::memcpy(message.data() + 16, key.data(), key.size());
-    }
-    const auto hash = siphash13(hash_key, std::span(message).first(16 + key.size()));
+    const auto hash = state.v0_ ^ state.v1_ ^ state.v2_ ^ state.v3_;
     return hash == empty_hash ? 1 : hash;
 }
 
@@ -130,6 +125,13 @@ struct wide_unsigned final {
 };
 
 [[nodiscard]] constexpr wide_unsigned multiply_wide(std::uint64_t left, std::uint64_t right) noexcept {
+#if defined(__SIZEOF_INT128__)
+    if (!std::is_constant_evaluated()) {
+        __extension__ using uint128_type = unsigned __int128;
+        const auto product = static_cast<uint128_type>(left) * static_cast<uint128_type>(right);
+        return {.high_ = static_cast<std::uint64_t>(product >> 64), .low_ = static_cast<std::uint64_t>(product)};
+    }
+#endif
     constexpr std::uint64_t half_mask = 0xffff'ffffULL;
     const auto low_low = (left & half_mask) * (right & half_mask);
     const auto low_high = (left & half_mask) * (right >> 32);
@@ -144,12 +146,19 @@ struct wide_unsigned final {
     return value.low_ == 0 ? wide_unsigned{.high_ = value.high_ - 1, .low_ = std::numeric_limits<std::uint64_t>::max()} : wide_unsigned{.high_ = value.high_, .low_ = value.low_ - 1};
 }
 
-// floor(dividend / divisor) by restoring long division. Requires
-// dividend.high_ < divisor, which is exactly when the quotient fits 64 bits.
+// floor(dividend / divisor). Requires dividend.high_ < divisor, which is
+// exactly when the quotient fits 64 bits.
 [[nodiscard]] constexpr std::uint64_t divide_wide(wide_unsigned dividend, std::uint64_t divisor) noexcept {
     if (dividend.high_ == 0) {
         return dividend.low_ / divisor;
     }
+#if defined(__SIZEOF_INT128__)
+    if (!std::is_constant_evaluated()) {
+        __extension__ using uint128_type = unsigned __int128;
+        const auto combined = (static_cast<uint128_type>(dividend.high_) << 64) | static_cast<uint128_type>(dividend.low_);
+        return static_cast<std::uint64_t>(combined / divisor);
+    }
+#endif
     auto remainder = dividend.high_;
     std::uint64_t quotient = 0;
     for (int bit = 63; bit >= 0; --bit) {

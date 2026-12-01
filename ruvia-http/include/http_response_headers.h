@@ -42,6 +42,7 @@ struct http_response_header_options final {
 namespace detail {
 
 struct http_response_body_access;
+struct http_response_default_headers_access;
 struct http_response_header_access;
 struct http_response_header_state_access;
 
@@ -146,6 +147,7 @@ public:
 
 private:
     friend class http_response;
+    friend struct detail::http_response_default_headers_access;
     friend struct detail::http_response_header_state_access;
 
     using iterator = http_response_header*;

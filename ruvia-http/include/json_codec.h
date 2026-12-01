@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -168,6 +169,22 @@ inline void skip_json_whitespace(std::string_view& input) noexcept {
         } while (offset + 16 <= input.size());
     }
 #endif
+
+    if constexpr (std::endian::native == std::endian::little) {
+        while (offset + 8 <= input.size()) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, input.data() + offset, 8);
+            constexpr std::uint64_t ones = 0x0101010101010101ULL;
+            constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
+            const std::uint64_t quotes = word ^ (ones * static_cast<unsigned char>('"'));
+            const std::uint64_t slashes = word ^ (ones * static_cast<unsigned char>('\\'));
+            const std::uint64_t hits = (word | ~((word | high_bits) - (ones * 0x20U)) | ((quotes - ones) & ~quotes) | ((slashes - ones) & ~slashes)) & high_bits;
+            if (hits != 0) {
+                return offset + (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
+            }
+            offset += 8;
+        }
+    }
 
     for (; offset < input.size(); ++offset) {
         const auto byte = static_cast<unsigned char>(input[offset]);
@@ -449,13 +466,25 @@ template <typename escaped_budget_type>
         return std::nullopt;
     }
     remaining.remove_prefix(1);
+    const auto first_special = find_json_string_token_byte(remaining, 0);
+    if (first_special == std::string_view::npos) {
+        return std::nullopt;
+    }
+    if (remaining[first_special] == '"') {
+        const json_string_token token(remaining.substr(0, first_special), json_string_encoding::literal);
+        remaining.remove_prefix(first_special + 1);
+        input = remaining;
+        return token;
+    }
 
     auto encoding = json_string_encoding::literal;
     std::size_t decoded_until = 0;
-    for (std::size_t i = 0; i < remaining.size();) {
-        i = find_json_string_token_byte(remaining, i);
-        if (i == std::string_view::npos) {
-            return std::nullopt;
+    for (std::size_t i = first_special; i < remaining.size();) {
+        if (i != first_special) {
+            i = find_json_string_token_byte(remaining, i);
+            if (i == std::string_view::npos) {
+                return std::nullopt;
+            }
         }
         const char c = remaining[i];
         if (c == '\\') {
@@ -556,6 +585,25 @@ template <typename escaped_budget_type>
         return true;
     });
 }
+
+namespace detail {
+
+[[nodiscard]] inline std::optional<std::string_view> try_consume_json_literal_string(std::string_view& input) noexcept {
+    auto remaining = input;
+    skip_json_whitespace(remaining);
+    if (remaining.empty() || remaining.front() != '"') {
+        return std::nullopt;
+    }
+    const auto end = find_json_string_token_byte(remaining, 1);
+    if (end == std::string_view::npos || remaining[end] != '"') {
+        return std::nullopt;
+    }
+    const auto literal = remaining.substr(1, end - 1);
+    input = remaining.substr(end + 1);
+    return literal;
+}
+
+}  // namespace detail
 
 [[nodiscard]] inline std::string_view json_string_text(const json_string_token& token, const std::string& decoded RUVIA_LIFETIMEBOUND) noexcept {
     return token.encoding() == json_string_encoding::literal ? token.raw() : std::string_view(decoded);

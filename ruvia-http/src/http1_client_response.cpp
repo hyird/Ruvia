@@ -259,7 +259,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         auto& headers = detail::http_client_response_head_access::headers(head);
         headers.reserve(parsed_headers.size());
         for (const auto& header_value : parsed_headers) {
-            headers.emplace_back(header_value.name(), header_value.value());
+            headers.push_back(detail::http_received_header_access::make(header_value.name(), header_value.value()));
         }
     }
 

@@ -225,6 +225,8 @@ public:
     http3_buffered_response_writer(http3_buffered_response_writer&&) = delete;
     http3_buffered_response_writer& operator=(http3_buffered_response_writer&&) = delete;
 
+    [[nodiscard]] bool try_write_prepared_sync(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(std::int64_t stream_id, std::string_view remaining_body, http_status_code committed_status);
     [[nodiscard]] task<multiplexed_buffered_response_write_result> write(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
 
 private:

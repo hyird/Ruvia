@@ -147,6 +147,7 @@ private:
     friend std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response, http_protocol_version);
     friend http1_response_head_plan prepare_http1_upgrade_response_head(http_response&, const http_request&);
     friend struct detail::http_response_body_access;
+    friend struct detail::http_response_default_headers_access;
 
     void apply_encoded_representation(std::string_view content_encoding, std::string* body);
 
@@ -154,6 +155,15 @@ private:
     http_response_headers headers_;
     detail::http_response_body body_;
 };
+
+namespace detail {
+
+struct http_response_default_headers_access final {
+    static void set_content_type(http_response& response, http_content_type content_type);
+    static void set_plain_text(http_response& response);
+};
+
+}  // namespace detail
 
 // Immutable, bodyless response-head view for 1xx progress messages that precede
 // a final response. 101 is deliberately excluded: switching protocols transfers

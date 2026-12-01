@@ -419,7 +419,44 @@ bool http_accepts_encoding(std::string_view accept_encoding, std::string_view co
 }
 
 void http_response_coding_qualities::update(std::string_view accept_encoding) noexcept {
-    field_present_ = true;
+    if (!field_present_) {
+        field_present_ = true;
+        if (accept_encoding == "gzip, deflate, br, zstd") {
+            has_non_empty_item_ = true;
+            gzip_.explicit_quality_ = 1000;
+            deflate_.explicit_quality_ = 1000;
+            brotli_.explicit_quality_ = 1000;
+            zstd_.explicit_quality_ = 1000;
+            return;
+        }
+        if (accept_encoding == "gzip, deflate, br" || accept_encoding == "br, gzip, deflate") {
+            has_non_empty_item_ = true;
+            gzip_.explicit_quality_ = 1000;
+            deflate_.explicit_quality_ = 1000;
+            brotli_.explicit_quality_ = 1000;
+            return;
+        }
+        if (accept_encoding == "gzip, deflate") {
+            has_non_empty_item_ = true;
+            gzip_.explicit_quality_ = 1000;
+            deflate_.explicit_quality_ = 1000;
+            return;
+        }
+        if (accept_encoding == "gzip") {
+            has_non_empty_item_ = true;
+            gzip_.explicit_quality_ = 1000;
+            return;
+        }
+        if (accept_encoding == "*") {
+            has_non_empty_item_ = true;
+            for (auto* coding_quality : {&gzip_, &deflate_, &brotli_, &zstd_, &identity_}) {
+                coding_quality->wildcard_quality_ = 1000;
+            }
+            return;
+        }
+    } else {
+        field_present_ = true;
+    }
     visit_accept_encoding_members(accept_encoding, [this](std::string_view token, int weight) noexcept {
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {

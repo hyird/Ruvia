@@ -173,6 +173,7 @@ http1_server_request_parser::http1_server_request_parser(http1_server_request_pa
 }
 
 http_request http1_server_request_parser::take_request() && noexcept {
+    request_clean_ = true;
     return std::exchange(request_, http_request_access::make());
 }
 
@@ -185,7 +186,10 @@ http1_request_connection_plan http1_server_request_parser::take_connection_plan(
 }
 
 void http1_server_request_parser::reset() noexcept {
-    http_request_access::clear_for_reuse(request_);
+    if (!request_clean_) {
+        http_request_access::clear_for_reuse(request_);
+        request_clean_ = true;
+    }
     body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{});
     connection_plan_ = http1_request_connection_plan::http11_close();
     leading_bytes_ = 0;
@@ -202,6 +206,7 @@ http1_server_request_parse_result http1_server_request_parser::fail(http_parse_e
     // error response is not silently upgraded to HTTP/1.1.
     const auto connection_plan = connection_plan_.require_close();
     request_.reset();
+    request_clean_ = true;
     connection_plan_ = connection_plan;
     state_ = decoder_state::failed;
     return http1_server_request_parse_result(0, http1_server_request_parse_failure(error));
@@ -223,7 +228,10 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // below cannot leave an earlier request's plans beside the new request.
     body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{});
     connection_plan_ = http1_request_connection_plan::http11_close();
-    http_request_access::clear_for_reuse(request_);
+    if (!request_clean_) {
+        http_request_access::clear_for_reuse(request_);
+        request_clean_ = true;
+    }
 
     const auto header_bytes = find_http_request_head_end(buffer, leading_bytes_, header_search_offset);
     if (header_bytes == std::string_view::npos) {
@@ -253,6 +261,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // parse_http_header_block scans the method through the token table. Preserve the
     // exact wire token: method registration is extensible, while http_known_method is
     // only the framework's routing/response-semantics classification.
+    request_clean_ = false;
     const auto method = block.method_.bind(buffer);
     http_request_access::set_method(request_, method);
     const auto known_method = request_.known_method();

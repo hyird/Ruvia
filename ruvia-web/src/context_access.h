@@ -427,7 +427,11 @@ struct context_request_channels final {
 };
 
 struct context_request_services final {
+    using lazy_stop_token_fn_type = const stop_token* (*)(void*, const stop_token&) noexcept;
+
     std::reference_wrapper<const stop_token> stop_token_;
+    lazy_stop_token_fn_type lazy_stop_token_fn_{nullptr};
+    void* lazy_stop_target_{nullptr};
     context_request_body_source body_source_{};
     const http_request_trailers* trailers_{};
     const bool* trailers_published_{};
@@ -525,6 +529,9 @@ public:
     }
 
     [[nodiscard]] const stop_token& get_stop_token() const noexcept {
+        if (request_services_.lazy_stop_token_fn_ != nullptr) {
+            return *request_services_.lazy_stop_token_fn_(request_services_.lazy_stop_target_, request_services_.stop_token_.get());
+        }
         return request_services_.stop_token_.get();
     }
 
@@ -537,8 +544,15 @@ public:
     // outlive every context dispatched with these services.
     void bind_stop_token(const stop_token& token) noexcept {
         request_services_.stop_token_ = token;
+        request_services_.lazy_stop_token_fn_ = nullptr;
+        request_services_.lazy_stop_target_ = nullptr;
     }
     void bind_stop_token(stop_token&&) = delete;
+
+    void bind_lazy_stop_token(void* target, context_request_services::lazy_stop_token_fn_type resolve) noexcept {
+        request_services_.lazy_stop_target_ = target;
+        request_services_.lazy_stop_token_fn_ = resolve;
+    }
 
     void bind_early_data(bool value) noexcept {
         request_services_.early_data_ = value;
@@ -1047,19 +1061,73 @@ public:
     using read_all_type = task<std::string_view> (*)(void*, operation_options);
     using discard_type = task<void> (*)(void*, operation_options);
 
+    struct preread_tag final {};
+
     constexpr request_body_loader(void* target, read_all_type read_all, discard_type discard) noexcept :
         target_(target),
         read_all_(read_all),
         discard_(discard) {}
 
+    constexpr request_body_loader(preread_tag, std::string_view preread_bytes) noexcept :
+        buffered_body_(preread_bytes),
+        state_(state_type::preread) {}
+
     request_body_loader(const request_body_loader&) = delete;
     request_body_loader& operator=(const request_body_loader&) = delete;
+
+    [[nodiscard]] constexpr bool can_read_sync() const noexcept {
+        return state_ != state_type::available;
+    }
+
+    [[nodiscard]] std::string_view read_sync() {
+        switch (state_) {
+            case state_type::preread:
+                state_ = state_type::buffered;
+                return buffered_body_;
+            case state_type::buffered:
+                return buffered_body_;
+            case state_type::consuming:
+                throw std::logic_error("request body consumption is already in progress");
+            case state_type::discarded:
+                throw std::logic_error("request body was discarded");
+            case state_type::failed:
+                throw std::logic_error("request body consumption previously failed");
+            case state_type::available:
+                break;
+        }
+        throw std::logic_error("request body requires asynchronous read");
+    }
+
+    [[nodiscard]] constexpr bool can_discard_sync() const noexcept {
+        return state_ != state_type::available;
+    }
+
+    void discard_sync() {
+        switch (state_) {
+            case state_type::preread:
+                state_ = state_type::discarded;
+                return;
+            case state_type::buffered:
+            case state_type::discarded:
+                return;
+            case state_type::consuming:
+                throw std::logic_error("request body consumption is already in progress");
+            case state_type::failed:
+                throw std::logic_error("request body consumption previously failed");
+            case state_type::available:
+                break;
+        }
+        throw std::logic_error("request body requires asynchronous discard");
+    }
 
     [[nodiscard]] task<std::string_view> read_all(operation_options operation) {
         switch (state_) {
             case state_type::available:
                 state_ = state_type::consuming;
                 break;
+            case state_type::preread:
+                state_ = state_type::buffered;
+                co_return buffered_body_;
             case state_type::buffered:
                 co_return buffered_body_;
             case state_type::consuming:
@@ -1085,6 +1153,9 @@ public:
             case state_type::available:
                 state_ = state_type::consuming;
                 break;
+            case state_type::preread:
+                state_ = state_type::discarded;
+                co_return;
             case state_type::buffered:
             case state_type::discarded:
                 co_return;
@@ -1106,6 +1177,7 @@ public:
 private:
     enum class state_type : std::uint8_t {
         available,
+        preread,
         consuming,
         buffered,
         discarded,
@@ -1372,46 +1444,51 @@ public:
     context_response_state() noexcept = default;
 
     [[nodiscard]] http_response take_stream_head() noexcept {
-        if (!stream_head_) {
+        if (!staging_ || !staging_->stream_head_) {
             return http_response{};
         }
-        auto response = std::move(*stream_head_);
-        stream_head_.reset();
+        auto response = std::move(*staging_->stream_head_);
+        staging_->stream_head_.reset();
         return response;
     }
     [[nodiscard]] http_response& stream_head() {
-        if (!stream_head_) {
-            stream_head_.emplace();
+        auto& s = ensure_staging();
+        if (!s.stream_head_) {
+            s.stream_head_.emplace();
         }
-        return *stream_head_;
+        return *s.stream_head_;
     }
     [[nodiscard]] http_response* final() noexcept {
-        return final_ ? &*final_ : nullptr;
+        return final_.get();
     }
     [[nodiscard]] const http_response* final() const noexcept {
-        return final_ ? &*final_ : nullptr;
+        return final_.get();
     }
     [[nodiscard]] http_response& policy() {
-        if (!policy_) {
-            policy_.emplace();
+        auto& s = ensure_staging();
+        if (!s.policy_) {
+            s.policy_.emplace();
         }
-        return *policy_;
+        return *s.policy_;
     }
     [[nodiscard]] http_response& defaults() {
-        if (!defaults_) {
-            defaults_.emplace();
+        auto& s = ensure_staging();
+        if (!s.defaults_) {
+            s.defaults_.emplace();
         }
-        return *defaults_;
+        return *s.defaults_;
     }
     void policy_status(http_status_code status) {
         policy_status_ = status;
     }
     void apply_policy(http_response& response) const {
-        if (defaults_ && !defaults_->headers().empty()) {
-            response.transfer_headers_from(*defaults_, http_response_header_transfer::merge);
-        }
-        if (policy_ && !policy_->headers().empty()) {
-            response.transfer_headers_from(*policy_, http_response_header_transfer::apply);
+        if (staging_) {
+            if (staging_->defaults_ && !staging_->defaults_->headers().empty()) {
+                response.transfer_headers_from(*staging_->defaults_, http_response_header_transfer::merge);
+            }
+            if (staging_->policy_ && !staging_->policy_->headers().empty()) {
+                response.transfer_headers_from(*staging_->policy_, http_response_header_transfer::apply);
+            }
         }
         if (policy_status_) {
             response.status(*policy_status_);
@@ -1419,7 +1496,11 @@ public:
     }
 
     void finalize(http_response&& response) {
-        final_.emplace(std::move(response));
+        if (final_) {
+            *final_ = std::move(response);
+        } else {
+            final_ = std::make_unique<http_response>(std::move(response));
+        }
     }
 
     [[nodiscard]] http_response&& take_final() & {
@@ -1430,11 +1511,22 @@ public:
     http_response&& take_final() && = delete;
 
 private:
-    std::optional<http_response> stream_head_;
-    std::optional<http_response> policy_;
-    std::optional<http_response> defaults_;
+    struct staging_state final {
+        std::optional<http_response> stream_head_;
+        std::optional<http_response> policy_;
+        std::optional<http_response> defaults_;
+    };
+
+    [[nodiscard]] staging_state& ensure_staging() {
+        if (!staging_) {
+            staging_ = std::make_unique<staging_state>();
+        }
+        return *staging_;
+    }
+
+    std::unique_ptr<staging_state> staging_;
+    std::unique_ptr<http_response> final_;
     std::optional<http_status_code> policy_status_;
-    std::optional<http_response> final_;
 };
 
 struct aligned_storage_deleter final {
@@ -1606,9 +1698,7 @@ struct context_access final {
 
     [[nodiscard]] static http_response make_static_json_response(static_text json_body, const response_options& options) {
         auto response = make_response(options);
-        if (!response.header("Content-Type")) {
-            response.content_type(http_content_type::application_json);
-        }
+        http_response_default_headers_access::set_content_type(response, http_content_type::application_json);
         response.static_body(json_body);
         return response;
     }

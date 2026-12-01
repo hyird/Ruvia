@@ -616,15 +616,30 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
-    auto staged = head.headers().clone();
-    staged.remove_header("content-length");
-    staged.remove_header("transfer-encoding");
+    const bool had_existing_headers = !head.headers().empty();
+    auto staged = had_existing_headers ? head.headers().clone(fields.size() + 1) : http_response_headers{};
+    if (had_existing_headers) {
+        staged.remove_header("content-length");
+        staged.remove_header("transfer-encoding");
+    } else {
+        staged.reserve(fields.size() + 1);
+    }
+    bool saw_content_length = false;
+    bool saw_transfer_encoding = false;
     for (auto field = fields.begin(); field != fields.end(); ++field) {
-        if (!is_http_hop_by_hop_or_nominated_field(field->name(), nominated) && !http_ascii_equals_ignore_case(field->name(), "content-length")) {
-            const bool repeated = std::any_of(fields.begin(), field, [&](const http_header& previous) {
-                return http_ascii_equals_ignore_case(previous.name(), field->name());
+        const auto name = field->name();
+        if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
+            saw_content_length = true;
+            continue;
+        }
+        if (name.size() == std::string_view("transfer-encoding").size() && http_ascii_equals_ignore_case(name, "transfer-encoding")) {
+            saw_transfer_encoding = true;
+        }
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated)) {
+            const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
+                return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
             });
-            staged.header(field->name(), field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
+            staged.header(name, field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
         }
     }
     const auto status = state.status_.status();
@@ -634,8 +649,8 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         if (state.request_method_ == http_known_method::head && !body_plan.body_suppressed()) {
             // A HEAD's representation length is not a body available to forward.
             length = 0;
-        } else if (state.content_length_ && find_first_http_header(fields, "content-length") &&
-            !find_first_http_header(fields, "transfer-encoding") &&
+        } else if (state.content_length_ && saw_content_length &&
+            !saw_transfer_encoding &&
             !is_http_hop_by_hop_or_nominated_field("content-length", nominated) &&
             (state.framing_ == http_client_response_framing::fixed_length || state.framing_ == http_client_response_framing::none || state.framing_ == http_client_response_framing::stream)) {
             // Raw wire length survives decoding in state, but not in normalized
@@ -1101,7 +1116,8 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
                 co_return std::nullopt;
             }
         }
-        const auto count = std::min(response_body_read_chunk_bytes, state_value.buffered_.size() - state_value.offset_);
+        const auto available = state_value.buffered_.size() - state_value.offset_;
+        const auto count = std::is_void_v<view> ? available : std::min(response_body_read_chunk_bytes, available);
         const auto chunk = std::string_view(state_value.buffered_).substr(state_value.offset_, count);
         if constexpr (std::is_void_v<view>) {
             try {

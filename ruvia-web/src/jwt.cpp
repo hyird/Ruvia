@@ -974,6 +974,9 @@ namespace {
     if (parts->signing_input_.size() > hmac_max_input_size) {
         return access::result(code_type::malformed_token);
     }
+    if (parts->signature_.size() != base64_encoded_size(hmac_digest_size(digest), base64_padding::forbidden)) {
+        return access::result(code_type::signature_mismatch);
+    }
     std::array<char, 88> expected_buf;
     const auto expected = jwt_hmac_encode(digest, options.secret_, parts->signing_input_, expected_buf);
     if (!constant_time_bytes_equal(expected, parts->signature_)) {

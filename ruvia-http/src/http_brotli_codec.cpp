@@ -2,6 +2,7 @@
 #include <brotli/encode.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -60,7 +61,8 @@ brotli_decoder_stream::~brotli_decoder_stream() {
 
 brotli_encoder_stream::brotli_encoder_stream(int window_bits, std::size_t max_memory_bytes, http_codec_memory* memory, int quality) :
     allocation_(max_memory_bytes, max_memory_bytes != (std::numeric_limits<std::size_t>::max)(), memory),
-    state_(BrotliEncoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_)) {
+    state_(BrotliEncoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_)),
+    window_bits_(window_bits) {
     if (state_ != nullptr && (BrotliEncoderSetParameter(state_, BROTLI_PARAM_QUALITY, static_cast<std::uint32_t>(quality)) != BROTLI_TRUE || BrotliEncoderSetParameter(state_, BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(window_bits)) != BROTLI_TRUE)) {
         BrotliEncoderDestroyInstance(state_);
         state_ = nullptr;
@@ -77,6 +79,17 @@ brotli_encoder_stream::~brotli_encoder_stream() {
 }
 
 bool brotli_encoder_stream::encode(std::string_view input, std::string& output, BrotliEncoderOperation operation, std::size_t max_encoded_bytes) {
+    if (!frame_started_) {
+        frame_started_ = true;
+        if (operation == BROTLI_OPERATION_FINISH) {
+            const auto hint = static_cast<std::uint32_t>((std::min)(input.size(), static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)())));
+            (void)BrotliEncoderSetParameter(state_, BROTLI_PARAM_SIZE_HINT, hint);
+            const int effective_lgwin = std::clamp<int>(static_cast<int>(std::bit_width(input.size() | std::size_t{1})), BROTLI_MIN_WINDOW_BITS, window_bits_);
+            if (effective_lgwin < window_bits_) {
+                (void)BrotliEncoderSetParameter(state_, BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(effective_lgwin));
+            }
+        }
+    }
     std::size_t available_input = input.size();
     const auto* next_input = reinterpret_cast<const std::uint8_t*>(input.data());
     for (;;) {

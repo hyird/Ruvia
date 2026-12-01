@@ -111,8 +111,32 @@ void connection_scanner::entry::set_phase(phase next_phase) noexcept {
     sync_reusable();
 }
 void connection_scanner::entry::read_request_head(phase timeout_phase) noexcept {
-    set_phase(timeout_phase);
-    reading_request_head_ = scanner_ != nullptr;
+    if (scanner_ == nullptr) {
+        return;
+    }
+    const bool write_started = timeout_phase == phase::writing && !write_pending();
+    touch();
+    if (phase_ != timeout_phase) {
+        phase_started_ms_ = last_active_ms_;
+    }
+    if (write_started) {
+        write_progress_ms_ = last_active_ms_;
+        write_started_ms_ = last_active_ms_;
+    }
+    phase_ = timeout_phase;
+    reading_request_head_ = true;
+    close_requested_ = false;
+    sync_reusable();
+}
+void connection_scanner::entry::begin_keepalive_head_read() noexcept {
+    if (scanner_ == nullptr) {
+        return;
+    }
+    if (phase_ != phase::idle) {
+        read_request_head(phase::idle);
+        return;
+    }
+    reading_request_head_ = true;
     close_requested_ = false;
     sync_reusable();
 }

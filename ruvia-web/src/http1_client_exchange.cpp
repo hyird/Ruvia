@@ -57,6 +57,7 @@ namespace {
 // request line and generated fields.
 constexpr std::size_t max_client_request_head_bytes = max_http_header_bytes + 1024;
 constexpr std::size_t response_read_chunk_bytes = 16384;
+constexpr std::size_t max_response_read_chunk_bytes = 65536;
 
 // Prepares one HTTP/1 request head (`prepare(std::span<char>)`) into the
 // uninitialized storage of `buffer`, first at its retained capacity. A larger
@@ -204,7 +205,7 @@ void http1_client_exchange::stop_inactivity() noexcept {
 
 task<client_transport_result> http1_client_exchange::read_append(http_io_buffer& target, std::size_t max_bytes, const operation_deadline& timeout, bool read_inactivity_bound) {
     auto read_space = target.prepare_spare();
-    if (read_space.empty()) {
+    if (read_space.empty() || (target.empty() && read_space.size() < max_bytes)) {
         read_space = target.prepare(max_bytes);
     } else {
         read_space = read_space.first(std::min(max_bytes, read_space.size()));
@@ -363,7 +364,8 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             if (read_buffer.size() >= max_http_header_bytes) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP response head is too large");
             }
-            if (!(co_await read_append(read_buffer, response_read_chunk_bytes, timeout, !inactivity_bound_)).ok()) {
+            const auto head_read_bytes = request.is_tunnel() ? response_read_chunk_bytes : std::clamp(read_buffer.capacity(), response_read_chunk_bytes, max_response_read_chunk_bytes);
+            if (!(co_await read_append(read_buffer, head_read_bytes, timeout, !inactivity_bound_)).ok()) {
                 throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed before the HTTP response head");
             }
             restart_inactivity();
@@ -466,6 +468,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     const bool needs_transfer_scratch = framing->requires_consumption() && !plan.discards_content() && !framing->transfer_codings().empty();
     http_io_buffer output_storage;
     const auto transfer_output = needs_transfer_scratch ? output_storage.prepare(http_body_buffer_bytes) : std::span<char>{};
+    std::uint64_t body_wire_consumed = 0;
     bool eof = false;
     for (;;) {
         // Buffered protocol input may still complete the response without I/O.
@@ -476,7 +479,8 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             co_await wait_for_body_space(state_value, timeout);
         }
         connection_.throw_if_aborted();
-        const auto capacity = state_value.collecting_body() ? http_body_buffer_bytes : std::min(http_body_buffer_bytes, max_response_bytes - state_value.pending_.size());
+        const auto decode_step_bytes = (!needs_transfer_scratch && (head_notified || state_value.collecting_body())) ? max_response_read_chunk_bytes : http_body_buffer_bytes;
+        const auto capacity = state_value.collecting_body() ? decode_step_bytes : std::min(decode_step_bytes, max_response_bytes - state_value.pending_.size());
         const auto decoded = [&] {
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
@@ -486,6 +490,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             }
         }();
         const auto consumed = decoded.consumed_bytes();
+        body_wire_consumed = saturating_add(body_wire_consumed, consumed);
         publish_body_progress(state_value, decoded, max_response_bytes);
         // Output/trailers have been owned before their source is compacted.
         read_buffer.consume(consumed);
@@ -506,7 +511,16 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             co_await wait_for_body_space(state_value, timeout);
         }
         notify_head_once();
-        const auto read = co_await read_append(read_buffer, response_read_chunk_bytes, timeout);
+        std::size_t read_chunk_bytes = response_read_chunk_bytes;
+        if (body_framing.kind() == http1_framing_kind::known_length) {
+            const auto declared = body_framing.content_length();
+            const auto remaining = declared > body_wire_consumed ? declared - body_wire_consumed : std::uint64_t{0};
+            if (remaining > response_read_chunk_bytes) {
+                const auto ceiling = std::min(max_response_read_chunk_bytes, std::max(response_read_chunk_bytes, max_response_bytes));
+                read_chunk_bytes = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, ceiling));
+            }
+        }
+        const auto read = co_await read_append(read_buffer, read_chunk_bytes, timeout);
         // A TLS peer that drops TCP without close_notify leaves the message end
         // unauthenticated: an attacker could cut a close-delimited body short
         // (RFC 9112 §9.8). Every other framing still needed bytes here too.

@@ -2912,26 +2912,27 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                         break;
                     }
 
-                    // One bundle of what every route dispatch below needs from
-                    // this session; each dispatcher adds only its own arguments.
-                    const http1_route_dispatch<stream_type> route_dispatch{
-                        .stream_ = stream,
-                        .scanner_entry_ = scanner_entry,
-                        .parsed_ = parsed_value,
-                        .response_coding_ = *admission->tail().coding_policy().selection(),
-                        .cors_ = admission->tail().cors(options_),
-                        .routes_ = routes_value,
-                        .base_route_services_ = admission->services(),
-                        .options_ = options_,
-                        .response_ = response,
-                        .request_sequence_ = request_sequence,
-                        .inbound_buffers_ = connection_buffers,
-                        .request_pipelined_ = request_pipelined,
+                    const auto make_route_dispatch = [&]() -> http1_route_dispatch<stream_type> {
+                        return http1_route_dispatch<stream_type>{
+                            .stream_ = stream,
+                            .scanner_entry_ = scanner_entry,
+                            .parsed_ = parsed_value,
+                            .response_coding_ = *admission->tail().coding_policy().selection(),
+                            .cors_ = admission->tail().cors(options_),
+                            .routes_ = routes_value,
+                            .base_route_services_ = admission->services(),
+                            .options_ = options_,
+                            .response_ = response,
+                            .request_sequence_ = request_sequence,
+                            .inbound_buffers_ = connection_buffers,
+                            .request_pipelined_ = request_pipelined,
+                        };
                     };
 
                     const auto endpoint_kind = admission->endpoint();
                     if (endpoint_kind == http_request_endpoint::tunnel || endpoint_kind == http_request_endpoint::websocket) {
                         const auto pending = buffer_view.substr(request_head_bytes);
+                        auto route_dispatch = make_route_dispatch();
                         auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(route_dispatch, admission->tail(), *resolved, admission->udp_tunnel(), pending) : co_await dispatch_http_websocket_route(route_dispatch, admission->tail(), *resolved, pending);
                         if (!completion) {
                             co_return endpoint_kind == http_request_endpoint::websocket&& stream.lowest_layer().is_open() ? http_connection_close::linger : http_connection_close::abort;
@@ -2941,14 +2942,14 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                     }
 
                     if (endpoint_kind == http_request_endpoint::response_stream) {
-                        request_completion.emplace(co_await dispatch_http_response_stream_route(route_dispatch, response_head, request_head_bytes, *resolved, buffer_view, admission->body_limit(), pipeline_stash));
+                        request_completion.emplace(co_await dispatch_http_response_stream_route(make_route_dispatch(), response_head, request_head_bytes, *resolved, buffer_view, admission->body_limit(), pipeline_stash));
                         // The stream serialized its own head into the (then empty)
                         // output buffer; it is not response output to keep.
                         response_head.reset();
                         break;
                     }
                     if (endpoint_kind == http_request_endpoint::stream_body) {
-                        request_completion.emplace(co_await dispatch_http_stream_body_route(route_dispatch, request_head_bytes, route_resolution_value, admission->body_limit(), buffer_view, pipeline_stash));
+                        request_completion.emplace(co_await dispatch_http_stream_body_route(make_route_dispatch(), request_head_bytes, route_resolution_value, admission->body_limit(), buffer_view, pipeline_stash));
                         break;
                     }
 
@@ -2957,35 +2958,61 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                     // dedicated coroutine here would cost one frame allocation
                     // per request.
                     {
-                        const bool has_body = parsed_value.body_plan().framing().requires_consumption();
+                        const auto& framing = parsed_value.body_plan().framing();
+                        const bool has_body = framing.requires_consumption();
+                        bool preread_known_body = false;
+                        std::size_t preread_body_bytes = 0;
+                        std::optional<request_body_loader> preread_loader;
                         http_lazy_buffered_body_route_state<stream_type> body_state;
+                        std::optional<context_services> body_route_services;
                         if (has_body) {
                             const auto body_and_pipeline = http_body_and_pipeline(request_head_bytes, buffer_view);
-
-                            // The body reader/loader setup can throw (e.g. constructing a
-                            // transfer-coding decoder for a bad Transfer-Encoding), so it
-                            // stays guarded. The dispatch turns any handler or routing
-                            // failure into a response, so it sits outside the guard; the
-                            // one exception it lets through is an inbound_transport_error
-                            // (an interim head or 100 Continue the peer never received),
-                            // which ends the connection through the session's caller.
-                            if (const auto body_setup_exception = try_prepare_http_lazy_buffered_body_route(body_state, route_dispatch, admission->body_limit(), body_and_pipeline)) {
-                                request_completion.emplace(co_await complete_failed_http_route(scanner_entry, body_setup_exception, parsed_value, routes_value, admission->services(), response));
-                                break;
+                            if (framing.kind() == http1_framing_kind::known_length) {
+                                const auto content_length = static_cast<std::size_t>(framing.content_length());
+                                if (!admission->body_limit().exceeds(content_length) && body_and_pipeline.size() >= content_length) {
+                                    preread_known_body = true;
+                                    preread_body_bytes = content_length;
+                                    preread_loader.emplace(request_body_loader::preread_tag{}, body_and_pipeline.substr(0, content_length));
+                                    auto services = admission->services();
+                                    services.bind_lazy_request_body(*preread_loader);
+                                    body_route_services.emplace(services);
+                                }
+                            }
+                            if (!preread_known_body) {
+                                if (const auto body_setup_exception = try_prepare_http_lazy_buffered_body_route(body_state, make_route_dispatch(), admission->body_limit(), body_and_pipeline)) {
+                                    request_completion.emplace(co_await complete_failed_http_route(scanner_entry, body_setup_exception, parsed_value, routes_value, admission->services(), response));
+                                    break;
+                                }
+                                body_route_services.emplace(body_state.with_loader(admission->services()));
                             }
                         }
 
-                        std::optional<context_services> body_route_services;
-                        if (has_body) {
-                            body_route_services.emplace(body_state.with_loader(admission->services()));
-                        }
                         const auto& route_services = body_route_services ? *body_route_services : admission->services();
-                        (void)co_await routes_value.dispatch_resolved_route(parsed_value.request(), *resolved, route_services, nullptr, response);
+                        std::exception_ptr dispatch_exception;
+                        try {
+                            resolved_route_invocation invocation(routes_value, parsed_value.request(), *resolved, route_services);
+                            std::exception_ptr route_exception;
+                            try {
+                                auto route_response = co_await routes_value.invoke_route(*resolved, invocation.route_context());
+                                invocation.complete_response(*resolved, nullptr, std::move(route_response), response);
+                            } catch (...) {
+                                route_exception = std::current_exception();
+                            }
+                            if (route_exception != nullptr) {
+                                response = co_await routes_value.finalize_failure(invocation.route_context(), route_exception);
+                            }
+                        } catch (...) {
+                            dispatch_exception = std::current_exception();
+                        }
+                        if (dispatch_exception != nullptr) {
+                            response = co_await routes_value.respond_exception(parsed_value.request(), dispatch_exception, route_services);
+                        }
 
-                        if (has_body) {
+                        if (has_body && !preread_known_body) {
                             request_completion.emplace(complete_successful_http_body_route(scanner_entry, response, parsed_value.connection_plan(), request_sequence, buffer_view.size(), pipeline_stash, body_state.body().reader()));
+                        } else if (preread_known_body) {
+                            request_completion.emplace(finalize_buffered_route_response(response, apply_request_body_consumption(parsed_value.connection_plan(), http1_request_body_consumption::complete), request_sequence, request_head_bytes + preread_body_bytes));
                         } else {
-                            scanner_entry.touch();
                             request_completion.emplace(finalize_buffered_route_response(response, parsed_value.connection_plan(), request_sequence, request_head_bytes));
                         }
                         break;
@@ -3019,7 +3046,11 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
             }
             const bool keepalive_idle_wait = read_buffer.empty() && session.served_keepalive_request_;
             const auto idle_wait_started_ms = keepalive_idle_wait ? scanner_entry.last_active_ms() : std::int64_t{0};
-            scanner_entry.read_request_head(keepalive_idle_wait ? connection_scanner::phase::idle : connection_scanner::phase::reading_initial);
+            if (keepalive_idle_wait) {
+                scanner_entry.begin_keepalive_head_read();
+            } else {
+                scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
+            }
             const auto read_space = read_buffer.prepare_read();
             if (read_space.empty()) {
                 // The buffer only fills at max_http_header_bytes, where
@@ -3074,9 +3105,12 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
         if (const auto* rejected = request_completion->rejected_final_response()) {
             request_completion.emplace(co_await complete_failed_http_route(scanner_entry, std::make_exception_ptr(rejected->exception()), parsed_value, routes_value, admission->services(), response));
         }
-        const auto peer_ip = base_route_services.get_connection_info().remote().address();
-        http_response_tail fallback_tail(parsed_value.request(), http_response_coding_policy::disabled(), peer_ip, peer_ip, request_start);
-        auto& tail = admission ? admission->tail() : fallback_tail;
+        std::optional<http_response_tail> fallback_tail;
+        if (!admission) {
+            const auto peer_ip = base_route_services.get_connection_info().remote().address();
+            fallback_tail.emplace(parsed_value.request(), http_response_coding_policy::disabled(), peer_ip, peer_ip, request_start);
+        }
+        auto& tail = admission ? admission->tail() : *fallback_tail;
         auto connection_plan = request_completion->connection_plan();
         if (request_completion->buffered_response() != nullptr) {
             // Preparation may still run handler-side work (error recovery,

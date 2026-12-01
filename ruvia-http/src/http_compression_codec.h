@@ -235,6 +235,8 @@ public:
 private:
     http_c_library_memory allocation_;
     BrotliEncoderState* state_;
+    int window_bits_;
+    bool frame_started_{false};
 };
 
 // zstd (RFC 8878) state with tracked working memory and

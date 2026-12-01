@@ -31,6 +31,7 @@ class http_response_headers;
 }
 
 namespace detail {
+struct http_received_header_access;
 [[nodiscard]] inline bool ascii_word_equals_ignore_case(std::uint64_t a, std::uint64_t b) noexcept {
     const std::uint64_t diff = a ^ b;
     if (diff == 0) {
@@ -742,6 +743,7 @@ public:
 private:
     friend class websocket_client_negotiation;
     friend class http_cors_policy;
+    friend struct detail::http_received_header_access;
 
     constexpr http_header() noexcept = default;
 

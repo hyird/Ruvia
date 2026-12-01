@@ -187,6 +187,17 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             result.append_slot({offset, length});
             return true;
         }
+        if (result.count_ == 0) {
+            result.append_slot({offset, length});
+            return true;
+        }
+        if (const auto last_slot = result[result.count_ - 1]; offset > last_slot.offset_ + last_slot.length_) {
+            if (result.count_ == options.max_ranges_) {
+                return false;
+            }
+            result.append_slot({offset, length});
+            return true;
+        }
         auto start = offset;
         auto end = offset + length;
         auto target = result.count_;

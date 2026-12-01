@@ -240,7 +240,7 @@ public:
 
 private:
     static constexpr std::size_t read_buffer_bytes = 16384;
-    static constexpr std::size_t write_batch_bytes = 2 * http2_default_max_frame_size;
+    static constexpr std::size_t write_batch_bytes = 4 * http2_default_max_frame_size + 4096;
 
     [[nodiscard]] bool ended(std::uint64_t generation) const noexcept;
 

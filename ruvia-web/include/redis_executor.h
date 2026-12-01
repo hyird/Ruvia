@@ -662,7 +662,7 @@ task<result_type> map_redis_command(task<redis_value> command, mapper_type mappe
 }
 
 struct redis_owned_command final {
-    static constexpr std::size_t inline_capacity = 128;
+    static constexpr std::size_t inline_capacity = 256;
 
     redis_owned_command() noexcept = default;
     explicit redis_owned_command(std::string&& wire) noexcept :
@@ -712,7 +712,7 @@ struct redis_owned_command final {
     }
 
     std::string wire_{};
-    std::uint8_t inline_size_{0};
+    std::uint16_t inline_size_{0};
     std::array<char, inline_capacity> inline_;
 };
 

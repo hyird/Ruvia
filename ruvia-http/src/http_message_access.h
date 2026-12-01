@@ -135,10 +135,19 @@ struct http_request_access final {
     }
 
     static void clear_for_reuse(http_request& request, std::uint16_t max_retained = 32) noexcept {
+        request.method_ = {};
+        request.known_method_ = http_known_method::unknown;
+        request.target_ = {};
+        request.scheme_ = {};
+        request.authority_ = {};
+        request.protocol_ = {};
+        request.path_ = {};
+        request.query_string_ = {};
+        request.protocol_version_ = http_protocol_version::http11;
+        request.target_form_ = http_request_target_form::origin;
         request.headers_.clear_retaining_small(max_retained);
-        auto retained = std::move(request.headers_);
-        request = http_request();
-        request.headers_ = std::move(retained);
+        request.cached_headers_.fill(0);
+        request.body_ = {};
     }
 
     static bool add_header(http_request& request, http_header_view header_value, http_field_kind kind) {
@@ -290,6 +299,112 @@ inline void validate_response_header_storage_size(std::size_t name_size, std::si
     }
     return http_text_overlaps({name.data(), name.size() + header_value.value().size()}, value);
 }
+
+struct http_received_header_access final {
+    template <std::size_t n>
+    [[nodiscard]] static http_header static_header(std::string_view name, const char (&bytes_value)[n]) noexcept {
+        static_assert(n > 1);
+        return http_header(bytes_value, name.size(), n - 1 - name.size());
+    }
+
+    [[nodiscard]] static http_header make(std::string_view name, std::string_view value) {
+        switch (name.size()) {
+            case 4:
+                if (name == "Vary") {
+                    if (value == "Accept-Encoding") {
+                        return static_header("Vary", "VaryAccept-Encoding");
+                    }
+                    if (value == "Origin") {
+                        return static_header("Vary", "VaryOrigin");
+                    }
+                } else if (name == "vary") {
+                    if (value == "Accept-Encoding") {
+                        return static_header("vary", "varyAccept-Encoding");
+                    }
+                    if (value == "Origin") {
+                        return static_header("vary", "varyOrigin");
+                    }
+                }
+                break;
+            case 10:
+                if (name == "Connection") {
+                    if (value == "keep-alive") {
+                        return static_header("Connection", "Connectionkeep-alive");
+                    }
+                    if (value == "close") {
+                        return static_header("Connection", "Connectionclose");
+                    }
+                }
+                break;
+            case 12:
+                if (name == "Content-Type") {
+                    if (value == "text/plain; charset=UTF-8") {
+                        return static_header("Content-Type", "Content-Typetext/plain; charset=UTF-8");
+                    }
+                    if (value == "application/json") {
+                        return static_header("Content-Type", "Content-Typeapplication/json");
+                    }
+                    if (value == "text/html; charset=UTF-8") {
+                        return static_header("Content-Type", "Content-Typetext/html; charset=UTF-8");
+                    }
+                    if (value == "application/octet-stream") {
+                        return static_header("Content-Type", "Content-Typeapplication/octet-stream");
+                    }
+                } else if (name == "content-type") {
+                    if (value == "text/plain; charset=UTF-8") {
+                        return static_header("content-type", "content-typetext/plain; charset=UTF-8");
+                    }
+                    if (value == "application/json") {
+                        return static_header("content-type", "content-typeapplication/json");
+                    }
+                    if (value == "text/html; charset=UTF-8") {
+                        return static_header("content-type", "content-typetext/html; charset=UTF-8");
+                    }
+                    if (value == "application/octet-stream") {
+                        return static_header("content-type", "content-typeapplication/octet-stream");
+                    }
+                }
+                break;
+            case 13:
+                if (name == "Cache-Control") {
+                    if (value == "no-store") {
+                        return static_header("Cache-Control", "Cache-Controlno-store");
+                    }
+                    if (value == "no-cache") {
+                        return static_header("Cache-Control", "Cache-Controlno-cache");
+                    }
+                } else if (name == "cache-control") {
+                    if (value == "no-store") {
+                        return static_header("cache-control", "cache-controlno-store");
+                    }
+                    if (value == "no-cache") {
+                        return static_header("cache-control", "cache-controlno-cache");
+                    }
+                } else if (name == "Accept-Ranges" && value == "bytes") {
+                    return static_header("Accept-Ranges", "Accept-Rangesbytes");
+                } else if (name == "accept-ranges" && value == "bytes") {
+                    return static_header("accept-ranges", "accept-rangesbytes");
+                }
+                break;
+            case 17:
+                if (name == "Transfer-Encoding" && value == "chunked") {
+                    return static_header("Transfer-Encoding", "Transfer-Encodingchunked");
+                }
+                break;
+            case 22:
+                if (name == "X-Content-Type-Options" && value == "nosniff") {
+                    return static_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff");
+                }
+                if (name == "x-content-type-options" && value == "nosniff") {
+                    return static_header("x-content-type-options", "x-content-type-optionsnosniff");
+                }
+                break;
+            default:
+                break;
+        }
+        return http_header(name, value);
+    }
+};
 
 struct http_client_response_head_access final {
     [[nodiscard]] static http_client_response_head make(http_received_status status, http_protocol_version protocol_version) noexcept {

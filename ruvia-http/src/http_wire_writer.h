@@ -90,6 +90,10 @@ inline constexpr std::string_view http11_status_line_prefix = "HTTP/1.1 ";
 // http1_status_line_size(reason_phrase).
 template <typename sink_type>
 constexpr void emit_http1_status_line(sink_type& sink, http_status_code status, std::string_view reason_phrase) {
+    if (status == http_status::ok && reason_phrase == "OK") {
+        sink.append(std::string_view("HTTP/1.1 200 OK\r\n"));
+        return;
+    }
     sink.append(http11_status_line_prefix);
     const auto status_token = http_status_code_token(status);
     sink.append(http_status_code_token_view(status_token));

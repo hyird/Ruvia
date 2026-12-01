@@ -144,10 +144,30 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
     auto& column_names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
     populate_postgresql_column_names(column_names, result_value, field_count);
+    std::uint64_t inline_bytea_mask = 0;
+    std::vector<std::uint8_t> spilled_bytea_flags;
+    if (row_count != 0 && field_count != 0) {
+        if (field_count <= 64) {
+            for (std::size_t field = 0; field < field_count; ++field) {
+                const auto field_index = static_cast<int>(field);
+                if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
+                    inline_bytea_mask |= std::uint64_t{1} << field;
+                }
+            }
+        } else {
+            spilled_bytea_flags.resize(field_count, 0);
+            for (std::size_t field = 0; field < field_count; ++field) {
+                const auto field_index = static_cast<int>(field);
+                if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
+                    spilled_bytea_flags[field] = 1;
+                }
+            }
+        }
+    }
     for (std::size_t row = 0; row < row_count; ++row) {
         const auto row_start = fields_value.size();
+        const auto row_index = static_cast<int>(row);
         for (std::size_t field = 0; field < field_count; ++field) {
-            const auto row_index = static_cast<int>(row);
             const auto field_index = static_cast<int>(field);
             if (PQgetisnull(&result_value, row_index, field_index) != 0) {
                 fields_value.push_back(db_result_access::null_field());
@@ -159,7 +179,8 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
                 throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative field length");
             }
             const auto raw_len = static_cast<std::size_t>(raw_length);
-            if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
+            const bool is_text_bytea = field_count <= 64 ? ((inline_bytea_mask >> field) & 1U) != 0 : spilled_bytea_flags[field] != 0;
+            if (is_text_bytea) {
                 fields_value.push_back(db_result_access::owned_field(decode_postgresql_bytea_field(raw_ptr, raw_len)));
             } else {
                 fields_value.push_back(db_result_access::borrowed_field(std::string_view(raw_ptr, raw_len)));

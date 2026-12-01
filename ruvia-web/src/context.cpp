@@ -71,16 +71,11 @@ void apply_response_options(http_response& response, const response_options& opt
 // sniffs application text into an active content type. An
 // X-Content-Type-Options the application set keeps its value.
 void set_default_content_type(http_response& response, http_content_type content_type) {
-    if (!response.header("Content-Type")) {
-        response.content_type(content_type);
-    }
+    detail::http_response_default_headers_access::set_content_type(response, content_type);
 }
 
 void mark_plain_text_defaults(http_response& response) {
-    set_default_content_type(response, http_content_type::text_plain_utf8);
-    if (!response.header("X-Content-Type-Options")) {
-        response.header("X-Content-Type-Options", "nosniff");
-    }
+    detail::http_response_default_headers_access::set_plain_text(response);
 }
 
 [[nodiscard]] http_response make_owned_json_response(std::string&& body, const response_options& options) {
@@ -1119,7 +1114,8 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
         return *decoded;
     }
     const auto& body_source = detail::context_access::request_body_source(context_value);
-    if (body_source.lazy() != nullptr) {
+    const auto* const lazy = body_source.lazy();
+    if (lazy != nullptr && !lazy->loader().can_read_sync()) {
         return std::nullopt;
     }
     const auto lane = detail::context_access::claim_buffered_body(context_value);
@@ -1128,7 +1124,7 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
         throw std::logic_error("streaming request body cannot be buffered");
     }
     const auto& request = detail::context_access::request(context_value);
-    const auto raw = as_chars(request.body_bytes());
+    const auto raw = lazy != nullptr ? lazy->loader().read_sync() : as_chars(request.body_bytes());
     if (detail::context_access::body_identity(context_value)) {
         return raw;
     }
@@ -1252,6 +1248,10 @@ task<void> discard_request_body(const context& context_value, operation_options 
     const auto& body_source = detail::context_access::request_body_source(context_value);
     if (const auto* lazy = body_source.lazy()) {
         const auto lane = detail::context_access::claim_buffered_body(context_value);
+        if (lazy->loader().can_discard_sync()) {
+            lazy->loader().discard_sync();
+            co_return;
+        }
         co_await lazy->loader().discard(std::move(operation));
         co_return;
     }

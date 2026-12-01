@@ -6,7 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <forward_list>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -457,7 +457,7 @@ private:
     template <typename entity_type>
     void store_identity(db_graph_key key, db_graph_identity identity) {
         if constexpr (db_primary_key_count<entity_type>() > 1) {
-            key.pk_ = composite_keys_.emplace_back(key.pk_);
+            key.pk_ = composite_keys_.emplace_front(key.pk_);
         }
         identities_.emplace(key, identity);
     }
@@ -518,7 +518,7 @@ private:
     const db_relation_plan& plan_;
     std::vector<std::size_t> columns_;
     std::unordered_map<db_graph_key, db_graph_identity, db_graph_key_hash> identities_;
-    std::deque<std::string> composite_keys_;
+    std::forward_list<std::string> composite_keys_;
     std::string key_;
     std::size_t next_scope_{1};
 };

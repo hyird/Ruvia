@@ -185,15 +185,17 @@ task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop
     if (config_.scheme_ != http_scheme::https || tls_ready_) {
         co_return;
     }
+    const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = std::move(stop)}, dns_stop_.token());
+    const stop_token& cancellation = linked.options().stop_token_;
     std::optional<client_tls_config_storage> prepared;
     std::exception_ptr failure;
     try {
-        prepared.emplace(co_await prepare_client_tls_config(worker_, config_.tls_, {.timeout_ = timeout.timeout(), .stop_token_ = stop}));
+        prepared.emplace(co_await prepare_client_tls_config(worker_, config_.tls_, linked.options()));
     } catch (...) {
         failure = std::current_exception();
     }
     require_open();
-    if (stop.stop_requested()) {
+    if (cancellation.stop_requested()) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP TLS preparation cancelled");
     }
     if (timeout.expired()) {
@@ -758,8 +760,14 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         if (state_value->upload_) {
             state_value->upload_->redirect_deadline_ = timeout;
         }
-        const linked_operation_options linked(options, request.host_stop(), dns_stop_.token());
-        const stop_token& cancellation = linked.options().stop_token_;
+        std::optional<linked_operation_options> linked_without_dns;
+        std::optional<linked_operation_options> linked_with_dns;
+        if (request.informational_) {
+            linked_with_dns.emplace(options, request.host_stop(), dns_stop_.token());
+        } else {
+            linked_without_dns.emplace(options, request.host_stop());
+        }
+        const stop_token& cancellation = linked_with_dns ? linked_with_dns->options().stop_token_ : linked_without_dns->options().stop_token_;
         state_value->informational_stop_ = cancellation;
         const auto acquire_timeout = timeout.constrained_by(state_value->effective_acquire_timeout_);
         if (requests_buffered_ >= config_.max_buffered_requests_) {
@@ -770,12 +778,16 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         request_admission admission{*this};
         try {
             require_open();
-            co_await prepare_tls(timeout, cancellation);
-            if (request.is_upgrade() && !request.route().versions_.http1_) {
+            if (config_.scheme_ == http_scheme::https && !tls_ready_) {
+                co_await prepare_tls(timeout, cancellation);
+            }
+            const auto& versions = request.route().versions_;
+            if (request.is_upgrade() && !versions.http1_) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
             }
 #ifdef RUVIA_ENABLE_HTTP3
-            if (!co_await execute_http3(request, timeout, acquire_timeout, cancellation, *state_value, admission)) {
+            const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && !alternative_services_.empty()));
+            if (!try_http3 || !co_await execute_http3(request, timeout, acquire_timeout, cancellation, *state_value, admission)) {
 #endif
                 co_await execute_tcp_request(request, timeout, acquire_timeout, cancellation, *state_value, admission);
 #ifdef RUVIA_ENABLE_HTTP3

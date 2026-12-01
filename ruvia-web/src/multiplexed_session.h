@@ -297,6 +297,33 @@ public:
         return stop_source_->token();
     }
 
+    [[nodiscard]] const stop_token& combined_stop_token(const stop_token& base_token) noexcept {
+        if (!combined_token_) {
+            try {
+                if (!stop_source_) {
+                    stop_source_.emplace();
+                }
+                if (stopped()) {
+                    stop_source_->request_stop();
+                }
+                if (base_token.stoppable()) {
+                    auto* const source = &*stop_source_;
+                    base_token.register_callback(parent_stop_, [source]() noexcept {
+                        source->request_stop();
+                    });
+                }
+                combined_token_.emplace(stop_source_->token());
+            } catch (...) {
+                return base_token;
+            }
+        }
+        return *combined_token_;
+    }
+
+    [[nodiscard]] static const stop_token* resolve_combined_stop_token(void* raw, const stop_token& base_token) noexcept {
+        return &static_cast<multiplexed_stream_signal*>(raw)->combined_stop_token(base_token);
+    }
+
     [[nodiscard]] bool terminated() const noexcept {
         return termination_.terminated();
     }
@@ -351,11 +378,13 @@ private:
     worker_signal signal_;
     multiplexed_session_termination& termination_;
     std::optional<stop_source> stop_source_;
+    std::optional<stop_token> combined_token_;
     bool stopped_{false};
     bool waiting_output_{false};
     bool output_wait_expired_{false};
     std::optional<std::int64_t> output_wait_observed_ms_;
     std::optional<std::int64_t> output_operation_started_ms_;
+    stop_registration parent_stop_{};
 };
 
 enum class multiplexed_body_store_status : std::uint8_t {
@@ -1270,15 +1299,54 @@ template <typename reset_type>
     return false;
 }
 
+struct multiplexed_sync_finish_state final {
+    std::optional<http_response_preparation> first_{};
+    std::optional<std::string_view> remaining_body_{};
+    std::optional<http_status_code> committed_status_{};
+};
+
 template <typename stream_id_type, typename writer_type, typename reset_type>
-[[nodiscard]] task<void> finish_multiplexed_buffered_response(stream_id_type stream_id, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, writer_type& writer, reset_type reset_stream) {
+[[nodiscard]] bool try_finish_multiplexed_buffered_response_sync(stream_id_type stream_id, const std::optional<http_request_body_failure>& body_failure, http_response& response, const context_services& request_services, const http_server_options& options, http_response_tail& tail, writer_type& writer, reset_type& reset_stream, multiplexed_sync_finish_state& deferred) {
+    if (body_failure.has_value() || response.file_body() || response.has_multipart_file_body()) {
+        return false;
+    }
+    deferred.first_.emplace(tail.prepare(response, options, request_services.worker()));
+    const auto* first_ready = deferred.first_->ready();
+    if (first_ready == nullptr) {
+        return false;
+    }
+    if (request_services.get_stop_token().stop_requested()) {
+        reset_stream(true);
+        return true;
+    }
+    if (!writer.try_write_prepared_sync(stream_id, response, first_ready->write_plan_, deferred.remaining_body_, deferred.committed_status_)) {
+        return false;
+    }
+    if (deferred.committed_status_) {
+        tail.record_access(options.access_log_, *deferred.committed_status_);
+    }
+    return true;
+}
+
+template <typename stream_id_type, typename writer_type, typename reset_type>
+[[nodiscard]] task<void> finish_multiplexed_buffered_response(stream_id_type stream_id, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, writer_type& writer, reset_type reset_stream, multiplexed_sync_finish_state deferred = {}) {
+    if (deferred.remaining_body_.has_value()) {
+        const auto written = co_await writer.finish_remaining_body(stream_id, *deferred.remaining_body_, *deferred.committed_status_);
+        if (written.committed_status_) {
+            tail.record_access(options.access_log_, *written.committed_status_);
+        }
+        co_return;
+    }
     if (body_failure.has_value() && !body_failure_handled) {
         body_failure_handled = true;
         response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, tail);
+        deferred.first_.reset();
     }
-    const auto first = tail.prepare(response, options, request_services.worker());
-    const auto* first_ready = first.ready();
-    auto preparation = first_ready != nullptr ? *first_ready : co_await tail.finish_prepare(first, response, options, routes, request_services);
+    if (!deferred.first_.has_value()) {
+        deferred.first_.emplace(tail.prepare(response, options, request_services.worker()));
+    }
+    const auto* first_ready = deferred.first_->ready();
+    auto preparation = first_ready != nullptr ? *first_ready : co_await tail.finish_prepare(*deferred.first_, response, options, routes, request_services);
     if (body_failure.has_value() && !body_failure_handled) {
         response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, tail);
         const auto after_body_failure = tail.prepare(response, options, request_services.worker());

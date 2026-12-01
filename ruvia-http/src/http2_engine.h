@@ -663,9 +663,10 @@ public:
         if (stream_id == 0) {
             return nullptr;
         }
-        for (auto& slot : inline_) {
-            if (slot && slot->id() == stream_id) {
-                return &*slot;
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto slot_index = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[slot_index] == stream_id) {
+                return &*inline_[slot_index];
             }
         }
         if (const auto idx = find_overflow_index(stream_id); idx != no_overflow_index) {
@@ -679,9 +680,10 @@ public:
         if (stream_id == 0) {
             return nullptr;
         }
-        for (const auto& slot : inline_) {
-            if (slot && slot->id() == stream_id) {
-                return &*slot;
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto slot_index = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[slot_index] == stream_id) {
+                return &*inline_[slot_index];
             }
         }
         if (const auto idx = find_overflow_index(stream_id); idx != no_overflow_index) {
@@ -706,15 +708,16 @@ public:
         if (size_ >= max_streams_ || (is_push && push_size_ >= max_push_streams_)) {
             return nullptr;
         }
-        for (auto& slot : inline_) {
-            if (!slot) {
-                slot.emplace(stream_id);
-                ++size_;
-                if (is_push) {
-                    ++push_size_;
-                }
-                return &*slot;
+        if (inline_active_mask_ != 0xFFU) {
+            const auto slot_index = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
+            inline_[slot_index].emplace(stream_id);
+            inline_ids_[slot_index] = stream_id;
+            inline_active_mask_ |= static_cast<std::uint8_t>(1U << slot_index);
+            ++size_;
+            if (is_push) {
+                ++push_size_;
             }
+            return &*inline_[slot_index];
         }
         auto stream = std::make_unique<http2_stream_state>(stream_id);
         reserve_geometric(overflow_ids_, overflow_ids_.size() + 1);
@@ -736,9 +739,12 @@ public:
         if (stream_id == 0) {
             return false;
         }
-        for (auto& slot : inline_) {
-            if (slot && slot->id() == stream_id) {
-                slot.reset();
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto slot_index = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_ids_[slot_index] == stream_id) {
+                inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << slot_index));
+                inline_ids_[slot_index] = 0;
+                inline_[slot_index].reset();
                 --size_;
                 if ((stream_id & 1U) == 0) {
                     --push_size_;
@@ -760,9 +766,10 @@ public:
     template <typename callback>
     void for_each(callback&& callback_value) {
         snapshot_iteration_guard_type guard_value(*this);
-        for (auto& slot : inline_) {
-            if (slot) {
-                callback_value(*slot);
+        for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+            const auto slot_index = static_cast<std::size_t>(std::countr_zero(mask));
+            if (inline_[slot_index]) {
+                callback_value(*inline_[slot_index]);
             }
         }
         const auto overflow_end = overflow_.size();
@@ -775,12 +782,8 @@ public:
     }
 
 private:
-    // Two inline slots cover the typical request/response cadence without
-    // paying the full concurrent-stream budget up front: each slot embeds a
-    // ~1.3 KB http2_stream_state, and the table lives in the connection object
-    // for the connection's whole lifetime, so the two slots put ~2.6 KB into
-    // every connection. Deeper multiplexing spills to the overflow path.
-    static constexpr std::size_t inline_capacity = 2;
+    static constexpr std::size_t inline_capacity = 8;
+    static_assert(inline_capacity == 8);
     static constexpr std::size_t no_overflow_index = static_cast<std::size_t>(-1);
     static constexpr std::uint32_t overflow_hash_tombstone = (std::numeric_limits<std::uint32_t>::max)();
     static constexpr std::size_t overflow_hash_threshold = 8;
@@ -973,6 +976,8 @@ private:
         rebuild_overflow_hash();
     }
 
+    std::array<std::uint32_t, inline_capacity> inline_ids_{};
+    std::uint8_t inline_active_mask_{0};
     std::array<std::optional<http2_stream_state>, inline_capacity> inline_{};
     std::vector<std::uint32_t> overflow_ids_;
     std::vector<overflow_stream_type> overflow_;

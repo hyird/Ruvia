@@ -1515,23 +1515,27 @@ private:
         bool valid = true;
         model::visit_model_fields(model_value, model::model_access::schema<model_type>(), [&](const auto&, const auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
-            const model::model_path path(prefix, slot.wire_name());
 
             switch (slot.state()) {
-                case model_field_state::duplicate:
+                case model_field_state::duplicate: {
+                    const model::model_path path(prefix, slot.wire_name());
                     sink.add(path, "duplicate", "is duplicated");
                     valid = false;
                     return;
-                case model_field_state::invalid_type:
+                }
+                case model_field_state::invalid_type: {
+                    const model::model_path path(prefix, slot.wire_name());
                     sink.add(path, "invalid_type", model::expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>());
                     valid = false;
                     return;
+                }
                 case model_field_state::element_invalid:
                     // Element-level issues were already recorded with exact [index] / .key paths.
                     valid = false;
                     return;
                 case model_field_state::missing:
                     if constexpr (slot_type::required) {
+                        const model::model_path path(prefix, slot.wire_name());
                         sink.add(path, "required", "is required");
                         valid = false;
                     }
@@ -1543,6 +1547,7 @@ private:
             }
 
             if constexpr (contains_model<typename slot_type::value_type>()) {
+                const model::model_path path(prefix, slot.wire_name());
                 if (!validate_value_structure(*slot.value(), path, sink)) {
                     valid = false;
                 }
@@ -2600,6 +2605,10 @@ public:
         }
     }
 
+    [[nodiscard]] bool rejects_unknown_fields() const noexcept {
+        return reject_unknown_fields_;
+    }
+
     void record_unknown_field() {
         if (!reject_unknown_fields_) {
             return;
@@ -2763,16 +2772,23 @@ private:
         }
         bool field_result = true;
         const bool matched = model::visit_model_field_by_wire_name(value, model::model_access::schema<model_type>(), key, field_result, [&](auto& slot) -> bool {
-            const model::model_path field_path(budget.path(), slot.wire_name());
-            const json_parse_budget::path_scope scope(budget, field_path);
-            return parse_json_field_slot(slot, value_input, depth, string_storage, budget);
+            using field_value_type = typename std::remove_cvref_t<decltype(slot)>::value_type;
+            if constexpr (is_model<field_value_type> || is_tagged_variant<field_value_type> || is_ruvia_array<field_value_type> || is_ruvia_boxed_array<field_value_type> || is_ruvia_map<field_value_type>) {
+                const model::model_path field_path(budget.path(), slot.wire_name());
+                const json_parse_budget::path_scope scope(budget, field_path);
+                return parse_json_field_slot(slot, value_input, depth, string_storage, budget);
+            } else {
+                return parse_json_field_slot(slot, value_input, depth, string_storage, budget);
+            }
         });
         if (matched) {
             return field_result;
         }
-        const model::model_path unknown_path(budget.path(), key);
-        const json_parse_budget::path_scope scope(budget, unknown_path);
-        budget.record_unknown_field();
+        if (budget.rejects_unknown_fields()) {
+            const model::model_path unknown_path(budget.path(), key);
+            const json_parse_budget::path_scope scope(budget, unknown_path);
+            budget.record_unknown_field();
+        }
         return budget.skip_value(value_input, depth + 1);
     }
 
@@ -3044,6 +3060,17 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
     }
     auto remaining = input;
     if constexpr (is_ruvia_string<field_type>) {
+        if (const auto literal = detail::try_consume_json_literal_string(remaining)) {
+            if (string_storage == model_string_storage::borrowed) {
+                input = remaining;
+                return model_value_factory::make_borrowed_string(*literal);
+            }
+            if (!budget.consume_owned_text(literal->size(), 1)) {
+                return std::nullopt;
+            }
+            input = remaining;
+            return field_type(*literal);
+        }
         std::string decoded;
         bool started = false;
         const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
@@ -3294,15 +3321,122 @@ template <typename t_type>
     return body.empty();
 }
 
+class json_wire_sink final {
+public:
+    static constexpr std::size_t inline_capacity = 1024;
+
+    json_wire_sink() noexcept = default;
+    json_wire_sink(const json_wire_sink&) = delete;
+    json_wire_sink& operator=(const json_wire_sink&) = delete;
+
+    void push_back(char ch) {
+        if (!spilled_ && inline_size_ < inline_capacity) {
+            inline_[inline_size_++] = ch;
+            return;
+        }
+        push_back_slow(ch);
+    }
+
+    void append(const char* data, std::size_t count) {
+        if (count == 0) {
+            return;
+        }
+        if (!spilled_ && count <= inline_capacity - inline_size_) {
+            std::memcpy(inline_ + inline_size_, data, count);
+            inline_size_ += count;
+            return;
+        }
+        append_slow(data, count);
+    }
+
+    void append(std::string_view text) {
+        append(text.data(), text.size());
+    }
+
+    template <std::integral integer_type>
+    void append_integer(integer_type value) {
+        if (!spilled_ && inline_capacity - inline_size_ >= max_decimal_size) {
+            const auto formatted = format_decimal(std::span<char, max_decimal_size>(inline_ + inline_size_, max_decimal_size), value);
+            inline_size_ += formatted.size();
+            return;
+        }
+        std::array<char, max_decimal_size> digits;
+        append(format_decimal(digits, value));
+    }
+
+    template <std::floating_point float_type>
+    void append_floating(float_type value, const char* error_message) {
+        if (!spilled_ && inline_capacity - inline_size_ >= 64) {
+            char* const start = inline_ + inline_size_;
+            const auto [ptr, ec] = std::to_chars(start, start + 64, value);
+            if (ec != std::errc{}) {
+                throw std::logic_error(error_message);
+            }
+            inline_size_ += static_cast<std::size_t>(ptr - start);
+            return;
+        }
+        std::array<char, 64> buffer;
+        const auto [ptr, ec] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+        if (ec != std::errc{}) {
+            throw std::logic_error(error_message);
+        }
+        append(buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
+    }
+
+    template <typename fn_type>
+    void append_via_string(fn_type&& fn) {
+        if (spilled_) {
+            fn(overflow_);
+            return;
+        }
+        std::string scratch;
+        fn(scratch);
+        append(scratch);
+    }
+
+    [[nodiscard]] std::string finish() && {
+        if (spilled_) {
+            return std::move(overflow_);
+        }
+        return std::string(inline_, inline_size_);
+    }
+
+private:
+    void spill(std::size_t extra) {
+        overflow_.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
+        overflow_.assign(inline_, inline_size_);
+        spilled_ = true;
+    }
+
+    void push_back_slow(char ch) {
+        if (!spilled_) {
+            spill(1);
+        }
+        overflow_.push_back(ch);
+    }
+
+    void append_slow(const char* data, std::size_t count) {
+        if (!spilled_) {
+            spill(count);
+        }
+        overflow_.append(data, count);
+    }
+
+    char inline_[inline_capacity];
+    std::size_t inline_size_{0};
+    std::string overflow_;
+    bool spilled_{false};
+};
+
 struct model_json_access final {
     template <typename model_type>
     [[nodiscard]] static std::size_t size_hint(const model_type& model);
 
-    template <typename model_type>
-    static void append(std::string& output, const model_type& model);
+    template <typename model_type, typename output_type>
+    static void append(output_type& output, const model_type& model);
 
-    template <typename model_type>
-    static void append_members_only(std::string& output, const model_type& model, bool leading_comma_started);
+    template <typename model_type, typename output_type>
+    static void append_members_only(output_type& output, const model_type& model, bool leading_comma_started);
 };
 
 template <typename value_type>
@@ -3387,11 +3521,11 @@ template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::bas
     }
 }
 
-template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool stringify_i64 = false, bool decimal_num = false>
-void append_json_value(std::string& output, const value_type& value);
+template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool stringify_i64 = false, bool decimal_num = false, typename output_type>
+void append_json_value(output_type& output, const value_type& value);
 
-template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64>
-void append_json_sequence(std::string& output, const sequence_type& value) {
+template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64, typename output_type>
+void append_json_sequence(output_type& output, const sequence_type& value) {
     output.push_back('[');
     bool first = true;
     for (const auto& item : value) {
@@ -3404,8 +3538,8 @@ void append_json_sequence(std::string& output, const sequence_type& value) {
     output.push_back(']');
 }
 
-template <typename map_type>
-void append_json_map(std::string& output, const map_type& value) {
+template <typename map_type, typename output_type>
+void append_json_map(output_type& output, const map_type& value) {
     output.push_back('{');
     bool first = true;
     for (const auto& entry : value) {
@@ -3420,46 +3554,86 @@ void append_json_map(std::string& output, const map_type& value) {
     output.push_back('}');
 }
 
-template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num>
-void append_json_value(std::string& output, const value_type& value) {
+template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num, typename output_type>
+void append_json_value(output_type& output, const value_type& value) {
     using t_type = std::remove_cvref_t<value_type>;
     if constexpr (std::is_same_v<t_type, bool>) {
-        output.append(value ? "true" : "false");
+        output.append(value ? std::string_view("true") : std::string_view("false"));
     } else if constexpr (is_model_integer<t_type>) {
         if constexpr (stringify_i64) {
             output.push_back('"');
-            append_decimal(output, value);
+            if constexpr (requires { output.append_integer(value); }) {
+                output.append_integer(value);
+            } else {
+                append_decimal(output, value);
+            }
             output.push_back('"');
+        } else if constexpr (requires { output.append_integer(value); }) {
+            output.append_integer(value);
         } else {
             append_decimal(output, value);
         }
     } else if constexpr (is_model_floating<t_type>) {
         if (!std::isfinite(value)) {
-            output.append("null");
+            output.append(std::string_view("null"));
             return;
         }
-        append_number(output, value, "JSON number cannot be formatted");
+        if constexpr (requires { output.append_floating(value, ""); }) {
+            output.append_floating(value, "JSON number cannot be formatted");
+        } else {
+            append_number(output, value, "JSON number cannot be formatted");
+        }
     } else if constexpr (is_ruvia_bytes<t_type>) {
-        append_model_binary(output, value.view(), bin_encoding);
+        if constexpr (std::same_as<output_type, std::string>) {
+            append_model_binary(output, value.view(), bin_encoding);
+        } else {
+            output.append_via_string([&](std::string& scratch) {
+                append_model_binary(scratch, value.view(), bin_encoding);
+            });
+        }
     } else if constexpr (is_ruvia_uuid<t_type>) {
         output.push_back('"');
-        value.append_to(output);
-        output.push_back('"');
-    } else if constexpr (is_ruvia_decimal<t_type>) {
-        if constexpr (decimal_num) {
+        if constexpr (std::same_as<output_type, std::string>) {
             value.append_to(output);
         } else {
+            output.append_via_string([&](std::string& scratch) {
+                value.append_to(scratch);
+            });
+        }
+        output.push_back('"');
+    } else if constexpr (is_ruvia_decimal<t_type>) {
+        if constexpr (!decimal_num) {
             output.push_back('"');
+        }
+        if constexpr (std::same_as<output_type, std::string>) {
             value.append_to(output);
+        } else {
+            output.append_via_string([&](std::string& scratch) {
+                value.append_to(scratch);
+            });
+        }
+        if constexpr (!decimal_num) {
             output.push_back('"');
         }
     } else if constexpr (is_chrono_timestamp<t_type>) {
         output.push_back('"');
-        append_rfc3339(output, value);
+        if constexpr (std::same_as<output_type, std::string>) {
+            append_rfc3339(output, value);
+        } else {
+            output.append_via_string([&](std::string& scratch) {
+                append_rfc3339(scratch, value);
+            });
+        }
         output.push_back('"');
     } else if constexpr (is_civil_date<t_type>) {
         output.push_back('"');
-        append_civil_date(output, value);
+        if constexpr (std::same_as<output_type, std::string>) {
+            append_civil_date(output, value);
+        } else {
+            output.append_via_string([&](std::string& scratch) {
+                append_civil_date(scratch, value);
+            });
+        }
         output.push_back('"');
     } else if constexpr (is_ruvia_enum<t_type>) {
         append_json_string(output, to_enum_string(value));
@@ -3524,21 +3698,21 @@ std::size_t model_json_access::size_hint(const model_type& value) {
     return size;
 }
 
-template <typename model_type>
-void model_json_access::append_members_only(std::string& output, const model_type& value, bool leading_comma_started) {
+template <typename model_type, typename output_type>
+void model_json_access::append_members_only(output_type& output, const model_type& value, bool leading_comma_started) {
     model::visit_serialized_fields(value, [&output](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         output.append(slot.json_member_key(comma));
         if (kind == model::serialized_field_kind::value) {
             append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, *slot.value());
         } else {
-            output.append("null");
+            output.append(std::string_view("null"));
         }
     }, leading_comma_started);
 }
 
-template <typename model_type>
-void model_json_access::append(std::string& output, const model_type& value) {
+template <typename model_type, typename output_type>
+void model_json_access::append(output_type& output, const model_type& value) {
     output.push_back('{');
     append_members_only(output, value, false);
     output.push_back('}');
@@ -3681,8 +3855,8 @@ public:
 private:
     friend struct detail::model_value_rebind_access;
     friend struct detail::variant_discriminator<tagged_variant>;
-    template <typename v_type, bytes_encoding, bool, bool>
-    friend void detail::append_json_value(std::string&, const v_type&);
+    template <typename v_type, bytes_encoding, bool, bool, typename output_type>
+    friend void detail::append_json_value(output_type&, const v_type&);
     template <typename v_type, bytes_encoding>
     friend std::size_t detail::json_size_hint_value(const v_type&);
     template <typename v_type>
@@ -3696,7 +3870,8 @@ private:
         });
     }
 
-    void append_json(std::string& output) const {
+    template <typename output_type>
+    void append_json(output_type& output) const {
         output.push_back('{');
         const std::string_view disc_key(discriminator_key_.data() + 1, discriminator_key_.size() - 1);
         output.append(disc_key);
@@ -4312,10 +4487,9 @@ protected:
     template <typename model_type>
         requires(is_model<model_type> || is_tagged_variant<model_type>)
     explicit json_token_base(const model_type& value) {
-        std::string output;
-        output.reserve(json_size_hint_value(value) + 1);
-        append_json_value(output, value);
-        storage_.assign_owned(std::move(output));
+        json_wire_sink sink;
+        append_json_value(sink, value);
+        storage_.assign_owned(std::move(sink).finish());
     }
 
     template <typename body_type>
@@ -4686,9 +4860,9 @@ inline void append_json(std::string& output, const t_type& value) {
 template <typename t_type>
     requires detail::is_model_json_value<t_type>
 [[nodiscard]] inline std::string to_json(const t_type& value) {
-    std::string output;
-    append_json(output, value);
-    return output;
+    detail::json_wire_sink sink;
+    detail::append_json_value(sink, value);
+    return std::move(sink).finish();
 }
 
 class validator final {

@@ -134,6 +134,7 @@ private:
     std::size_t scanned_bytes_{0};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     decoder_state state_{decoder_state::active};
+    bool request_clean_{true};
 };
 
 }  // namespace ruvia

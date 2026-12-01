@@ -184,7 +184,7 @@ template <typename enumerate_type>
         enumerate_arguments([&](std::string_view arg) {
             cursor = write_resp_bulk_to(cursor, arg);
         });
-        command.inline_size_ = static_cast<std::uint8_t>(size);
+        command.inline_size_ = static_cast<std::uint16_t>(size);
         return command;
     }
     command.wire_.reserve(size);

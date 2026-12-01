@@ -321,6 +321,27 @@ set_cookie_plan::written_fields set_cookie_plan::write_fields(char* cursor_value
     return fields;
 }
 
+namespace {
+
+[[nodiscard]] consteval std::array<std::uint8_t, 256> make_cookie_octet_table() noexcept {
+    std::array<std::uint8_t, 256> table{};
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        std::uint8_t flags = 0;
+        if (byte > 0x20U && byte < 0x7fU && byte != '"' && byte != ',' && byte != ';' && byte != '\\') {
+            flags |= 1U;
+        }
+        if (byte == 0x09U || (byte >= 0x20U && byte <= 0x2fU) || (byte >= 0x3bU && byte <= 0x40U) || (byte >= 0x5bU && byte <= 0x60U) || (byte >= 0x7bU && byte <= 0x7eU)) {
+            flags |= 2U;
+        }
+        table[byte] = flags;
+    }
+    return table;
+}
+
+inline constexpr auto cookie_octet_table = make_cookie_octet_table();
+
+}  // namespace
+
 bool is_valid_cookie_value(std::string_view value) noexcept {
     // cookie-value = *cookie-octet / ( DQUOTE *cookie-octet DQUOTE ); the quotes
     // are part of the value (RFC 6265 section 4.1.1).
@@ -328,8 +349,7 @@ bool is_valid_cookie_value(std::string_view value) noexcept {
         value = value.substr(1, value.size() - 2);
     }
     for (const auto c : value) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (byte <= 0x20 || byte >= 0x7f || c == '"' || c == ',' || c == ';' || c == '\\') {
+        if ((cookie_octet_table[static_cast<unsigned char>(c)] & 1U) == 0) {
             return false;
         }
     }
@@ -417,7 +437,7 @@ std::optional<std::int64_t> parse_max_age_seconds(std::string_view value) noexce
 }
 
 bool is_cookie_date_delimiter(unsigned char byte) noexcept {
-    return byte == 0x09 || (byte >= 0x20 && byte <= 0x2f) || (byte >= 0x3b && byte <= 0x40) || (byte >= 0x5b && byte <= 0x60) || (byte >= 0x7b && byte <= 0x7e);
+    return (cookie_octet_table[byte] & 2U) != 0;
 }
 
 // Consume only on success. Any remaining suffix starts with a non-digit,

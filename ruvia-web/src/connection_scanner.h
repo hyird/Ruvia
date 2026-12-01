@@ -199,6 +199,7 @@ public:
         // touch() keeps the read open. A timeout cancels the read and sets
         // close_requested().
         void read_request_head(phase timeout_phase) noexcept;
+        void begin_keepalive_head_read() noexcept;
         // The scanner asked the connection to end gracefully: it cancelled a
         // request-head read, or invoked a drain callback for a timeout -- or
         // it already closed the socket to evict the connection. The owner

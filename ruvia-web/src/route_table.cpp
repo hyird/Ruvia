@@ -824,28 +824,18 @@ task<bool> detail::route_table::dispatch_resolved_route(const http_request& requ
     bool body_failure_handled = false;
     std::exception_ptr dispatch_exception;
     try {
-        scoped_route_context scoped(request, resolved, services);
-        auto& context_value = scoped.context_;
-        auto& context_services_value = detail::context_access::services(context_value);
-        context_services_value.bind_routes(*this);
-        context_services_value.bind_route_body_limit(resolved.route().max_request_body_bytes());
+        resolved_route_invocation invocation(*this, request, resolved, services);
         std::exception_ptr route_exception;
         try {
-            auto route_response = co_await invoke_route(resolved, context_value);
-            if (body_failure != nullptr && body_failure->has_value() && context_value.exception() == nullptr) {
-                throw make_http_protocol_error(**body_failure);
-            }
-            if (!resolved.route().has_middleware()) {
-                detail::context_access::apply_response_policy(context_value, route_response);
-            }
-            response = std::move(route_response);
+            auto route_response = co_await invoke_route(resolved, invocation.route_context());
+            invocation.complete_response(resolved, body_failure, std::move(route_response), response);
         } catch (...) {
             route_exception = std::current_exception();
         }
         if (route_exception != nullptr) {
-            response = co_await finalize_failure(context_value, route_exception);
+            response = co_await finalize_failure(invocation.route_context(), route_exception);
         }
-        body_failure_handled = body_failed() && context_value.exception() != nullptr;
+        body_failure_handled = invocation.body_failure_handled(body_failure);
     } catch (...) {
         dispatch_exception = std::current_exception();
     }
