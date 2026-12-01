@@ -78,6 +78,7 @@ runs:
         key: ccache-v5-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-pch-${{ hashFiles('.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/x64-linux-musl.cmake') }}-${{ env.BUILD_TYPE }}-${{ inputs.compiler-cache }}-${{ github.sha }}
         restore-keys: |
           ccache-v5-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-pch-${{ hashFiles('.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/x64-linux-musl.cmake') }}-${{ env.BUILD_TYPE }}-${{ inputs.compiler-cache }}-
+          ccache-v5-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-pch-
 
     - name: Restore vcpkg binary cache
       id: vcpkg-cache
@@ -92,6 +93,7 @@ runs:
     - name: Bootstrap vcpkg
       shell: bash
       env:
+        GH_TOKEN: ${{ github.token }}
         VCPKG_COMMIT: ${{ inputs.vcpkg-commit }}
       run: |
         set -euo pipefail
@@ -101,4 +103,24 @@ runs:
         git -C "$VCPKG_ROOT" remote add origin https://github.com/microsoft/vcpkg.git
         git -C "$VCPKG_ROOT" fetch --depth 1 origin "$VCPKG_COMMIT"
         git -C "$VCPKG_ROOT" checkout --detach FETCH_HEAD
-        env -u CC -u CXX bash "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+        tag="$(sed -n 's/^VCPKG_TOOL_RELEASE_TAG=//p' "$VCPKG_ROOT/scripts/vcpkg-tool-metadata.txt" | tr -d '\r')"
+        sha512="$(sed -n 's/^VCPKG_GLIBC_SHA=//p' "$VCPKG_ROOT/scripts/vcpkg-tool-metadata.txt" | tr -d '\r')"
+        [[ "$tag" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+        [[ "$sha512" =~ ^[[:xdigit:]]{128}$ ]]
+        downloaded=0
+        for attempt in 1 2 3; do
+          rm -f "$VCPKG_ROOT/vcpkg.part"
+          if gh release download "$tag" -R microsoft/vcpkg-tool -p vcpkg-glibc -O "$VCPKG_ROOT/vcpkg.part"; then
+            downloaded=1
+            break
+          fi
+          if [[ "$attempt" -lt 3 ]]; then
+            sleep "$attempt"
+          fi
+        done
+        [[ "$downloaded" -eq 1 ]]
+        printf '%s  %s\n' "$sha512" "$VCPKG_ROOT/vcpkg.part" | sha512sum -c -
+        chmod +x "$VCPKG_ROOT/vcpkg.part"
+        mv "$VCPKG_ROOT/vcpkg.part" "$VCPKG_ROOT/vcpkg"
+        touch "$VCPKG_ROOT/vcpkg.disable-metrics"
+        env -u CC -u CXX "$VCPKG_ROOT/vcpkg" version --disable-metrics

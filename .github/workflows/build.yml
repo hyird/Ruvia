@@ -102,8 +102,16 @@ jobs:
           [[ "$release" =~ ^[A-Za-z0-9._-]+$ ]]
           asset=x86_64-unknown-linux-musl.tar.xz
           jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
-          jq -e --arg name "$asset.sha256" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
-          checksum="$(curl -fsSL "https://github.com/cross-tools/clang-cross/releases/download/$release/$asset.sha256")"
+          sha256_url="$(jq -er --arg name "$asset.sha256" '.assets[] | select(.name == $name) | .url' <<< "$release_json")"
+          checksum=""
+          for attempt in 1 2 3; do
+            if checksum="$(gh api -H 'Accept: application/octet-stream' "$sha256_url")"; then
+              break
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep "$attempt"
+            fi
+          done
           read -r sha256 _ <<< "$checksum"
           [[ "$sha256" =~ ^[[:xdigit:]]{64}$ ]]
           vcpkg_commit="$(gh api repos/microsoft/vcpkg/commits/HEAD --jq '.sha')"
@@ -149,6 +157,7 @@ jobs:
           compiler-cache: ruvia
 
       - name: Configure Release
+        id: configure
         run: |
           cmake -S . -B build/ci -G Ninja \
             -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
@@ -178,13 +187,14 @@ jobs:
           fi
 
       - name: Save shared vcpkg binary cache
-        if: ${{ !cancelled() && steps.setup.outputs.vcpkg-cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.setup.outputs.vcpkg-cache-hit != 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: ${{ steps.setup.outputs.vcpkg-cache-key }}
 
       - name: Build
+        id: build
         run: |
           ccache --zero-stats
           cmake --build build/ci --parallel "$(nproc)"
@@ -194,7 +204,7 @@ jobs:
         run: ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
 
       - name: Save compiler cache
-        if: ${{ !cancelled() && steps.setup.outputs.compiler-cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' && steps.setup.outputs.compiler-cache-hit != 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -229,6 +239,7 @@ jobs:
 
       - name: Bootstrap vcpkg
         env:
+          GH_TOKEN: ${{ github.token }}
           VCPKG_COMMIT: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -242,7 +253,39 @@ jobs:
           git -C $env:VCPKG_ROOT remote add origin https://github.com/microsoft/vcpkg.git
           git -C $env:VCPKG_ROOT fetch --depth 1 origin $env:VCPKG_COMMIT
           git -C $env:VCPKG_ROOT checkout --detach FETCH_HEAD
-          & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          $config = ConvertFrom-StringData (Get-Content "$env:VCPKG_ROOT/scripts/vcpkg-tool-metadata.txt" -Raw)
+          $tag = $config.VCPKG_TOOL_RELEASE_TAG
+          if ($tag -notmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') {
+            throw "Invalid vcpkg-tool release tag: $tag"
+          }
+          $digest = (gh api "repos/microsoft/vcpkg-tool/releases/tags/$tag" --jq '.assets[] | select(.name == "vcpkg.exe") | .digest').Trim()
+          if ($digest -notmatch '^sha256:([0-9a-f]{64})$') {
+            throw "Invalid vcpkg.exe digest: $digest"
+          }
+          $expectedSha256 = $Matches[1]
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; ++$attempt) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            gh release download $tag -R microsoft/vcpkg-tool -p vcpkg.exe -O "$env:VCPKG_ROOT/vcpkg.exe" --clobber
+            $code = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($code -eq 0) {
+              $downloaded = $true
+              break
+            }
+            if ($attempt -lt 3) {
+              Start-Sleep -Seconds $attempt
+            }
+          }
+          if (-not $downloaded) {
+            throw "Failed to download vcpkg.exe for $tag"
+          }
+          $actualSha256 = (Get-FileHash "$env:VCPKG_ROOT/vcpkg.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "vcpkg.exe SHA-256 mismatch"
+          }
+          Set-Content -Value "" -Path "$env:VCPKG_ROOT/vcpkg.disable-metrics" -Force
+          & "$env:VCPKG_ROOT/vcpkg.exe" version --disable-metrics
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -255,6 +298,7 @@ jobs:
             vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-
 
       - name: Configure Release
+        id: configure
         run: |
           cmake --version
           cmake -S . -B build/ci -A x64 `
@@ -269,7 +313,7 @@ jobs:
             "-DVCPKG_HOST_TRIPLET=$env:VCPKG_HOST_TRIPLET"
 
       - name: Save vcpkg binary cache
-        if: ${{ !cancelled() && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
