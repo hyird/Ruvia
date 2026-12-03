@@ -13,9 +13,10 @@
 
 #include <asio/io_context.hpp>
 
-#include "event_loop.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 
 namespace ruvia::test {
 

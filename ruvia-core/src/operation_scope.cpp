@@ -1,12 +1,12 @@
-#include "operation_scope.h"
+#include "ruvia/operation_scope.h"
 
 #include <coroutine>
 #include <exception>
 #include <stdexcept>
 #include <utility>
 
-#include "task.h"
-#include "worker_ref.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
@@ -156,9 +156,23 @@ void operation_scope::resume_joiner() noexcept {
     continuation.resume();
 }
 
-void operation_scope::check_worker() const noexcept {
-    if (worker_ != nullptr && !worker_->is_current()) {
-        std::terminate();
+bool operation_scope::on_bound_worker() const noexcept {
+    return worker_ == nullptr || worker_->is_current();
+}
+
+void operation_scope::bind_worker(const worker_ref& worker) & {
+    if (!worker.valid()) {
+        throw std::logic_error("operation scope worker must be valid");
+    }
+    if (worker_ != nullptr || head_ != nullptr || capability_head_ != nullptr || !active_) {
+        throw std::logic_error("operation scope worker can only be bound once before use");
+    }
+    worker_ = &worker;
+}
+
+void operation_scope::check_worker() const {
+    if (!on_bound_worker()) {
+        throw std::logic_error("operation scope operation must run on its bound worker");
     }
 }
 
@@ -220,9 +234,9 @@ operation_scope& capability_link::scope() const& {
     return *scope_;
 }
 
-void capability_link::bind(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) noexcept {
+void capability_link::bind(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) {
     if (scope_ != nullptr || active_) {
-        std::terminate();
+        throw std::logic_error("capability link is already bound");
     }
     target_ = target;
     cleanup_ = cleanup;
@@ -325,9 +339,9 @@ void scoped_operation_registration::move_scoped_from(scoped_operation_registrati
     other.clear_frame_binding();
 }
 
-void scoped_operation_registration::bind(operation_scope& scope, void* target, void (*retire_cold)(void*) noexcept) noexcept {
+void scoped_operation_registration::bind(operation_scope& scope, void* target, void (*retire_cold)(void*) noexcept) {
     if (phase_ != phase::unscoped || retire_cold == nullptr || retire_cold_ != nullptr) {
-        std::terminate();
+        throw std::logic_error("scoped operation registration is already bound");
     }
     if (!scope.active()) {
         scope.check_worker();
@@ -365,10 +379,9 @@ void scoped_operation_registration::start() noexcept {
 }
 
 void scoped_operation_registration::prepare_completion() noexcept {
-    if (phase_ != phase::running) {
+    if (phase_ != phase::running || !scope_->on_bound_worker()) {
         std::terminate();
     }
-    scope_->check_worker();
     // The final suspend point permits owner relocation, not early retirement:
     // the registration stays linked until the frame has been destroyed.
     phase_ = phase::completing;
@@ -393,7 +406,9 @@ void scoped_operation_registration::retire_frame() noexcept {
         std::terminate();
     }
     if (phase_ == phase::cold) {
-        scope_->check_worker();
+        if (!scope_->on_bound_worker()) {
+            std::terminate();
+        }
         phase_ = phase::retiring;
         const auto retire_cold = retire_cold_;
         auto* target = frame_target_;

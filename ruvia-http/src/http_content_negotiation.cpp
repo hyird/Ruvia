@@ -1,4 +1,4 @@
-#include "http_content_negotiation.h"
+#include "ruvia/http_content_negotiation.h"
 
 #include <algorithm>
 #include <array>
@@ -13,15 +13,15 @@
 #include <variant>
 #include <vector>
 
-#include "borrowed_text.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
-#include "http_header.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
-#include "http_request.h"
-#include "http_response.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 
 // Media-type syntax (RFC 9110 section 8.3.1): splitting a field value into
 // type/subtype and parameters, comparing parameter values across token and

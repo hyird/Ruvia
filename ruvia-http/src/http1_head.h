@@ -7,9 +7,9 @@
 #include <string_view>
 
 #include "http_field_text.h"
-#include "http_header.h"
 #include "http_message_framing_fields.h"
-#include "http_protocol.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 
 // HTTP/1 head wire scanning shared by the server request parser and the client
 // response parser: field-line scanning, head boundaries, version and framing

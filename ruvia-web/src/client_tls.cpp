@@ -18,14 +18,14 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#include "blocking_pool.h"
 #include "client_host_resolver.h"
-#include "http_client_types.h"
-#include "stop_token.h"
-#include "task.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 #include "tls.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
 
 namespace ruvia::detail {
 

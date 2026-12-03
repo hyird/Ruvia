@@ -31,17 +31,17 @@
 #include <windows.h>
 #endif
 
-#include "asio_bridge.h"
-#include "event_loop.h"
-#include "move_only_function.h"
-#include "stop_token.h"
-#include "task_scope.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
-#include "worker_runtime.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
-#include "worker_wait.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 
 namespace ruvia::test::runtime_worker_tests {
 
@@ -1021,7 +1021,7 @@ bool test_attachment_escaped_worker_detaches_on_retirement() {
     {
         auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 8});
         const auto loop = attachment.loop();
-        if (&loop.io_context() != &context || !loop.worker().valid()) {
+        if (&ruvia::asio_context(loop) != &context || !loop.worker().valid()) {
             return false;
         }
         escaped_worker.emplace(loop.worker());
@@ -1339,7 +1339,7 @@ ruvia::task<void> release_signal_after_wait(const ruvia::worker_ref& worker, ruv
         auto wait = signal->wait();
         if (deferred) {
             auto loop = attachment.loop();
-            asio::post(loop.io_context(), [&signal] {
+            asio::post(ruvia::asio_context(loop), [&signal] {
                 signal->notify();
             });
         } else {
@@ -1438,12 +1438,12 @@ bool test_dispatch_and_affinity() {
     if (key_loop_first.worker().id() != key_loop_second.worker().id()) {
         return false;
     }
-    if (&first.io_context() != &first.executor().context()) {
+    if (&ruvia::asio_context(first) != &ruvia::asio_executor(first).context()) {
         return false;
     }
-    asio::ip::tcp::socket tcp(first.executor());
-    asio::ip::udp::socket udp(first.executor());
-    if (&tcp.get_executor().context() != &first.io_context() || &udp.get_executor().context() != &first.io_context()) {
+    asio::ip::tcp::socket tcp(ruvia::asio_executor(first));
+    asio::ip::udp::socket udp(ruvia::asio_executor(first));
+    if (&tcp.get_executor().context() != &ruvia::asio_context(first) || &udp.get_executor().context() != &ruvia::asio_context(first)) {
         return false;
     }
 
@@ -1522,12 +1522,12 @@ bool test_external_event_loop_attachment() {
     {
         auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 4});
         const auto loop = attachment.loop();
-        if (!attachment.valid() || !loop.worker().valid() || &loop.io_context() != &io_context) {
+        if (!attachment.valid() || !loop.worker().valid() || &ruvia::asio_context(loop) != &io_context) {
             return false;
         }
 
-        asio::ip::tcp::socket tcp(loop.executor());
-        asio::ip::udp::socket udp(loop.executor());
+        asio::ip::tcp::socket tcp(ruvia::asio_executor(loop));
+        asio::ip::udp::socket udp(ruvia::asio_executor(loop));
         if (&tcp.get_executor().context() != &io_context || &udp.get_executor().context() != &io_context) {
             return false;
         }
@@ -1881,7 +1881,7 @@ bool test_abandoned_attachment_root_failure_retires(bool wrapped_run) {
 
     bool context_access_rejected = false;
     try {
-        static_cast<void>(loop.io_context());
+        static_cast<void>(ruvia::asio_context(loop));
     } catch (const std::logic_error&) {
         context_access_rejected = true;
     }
@@ -1988,13 +1988,13 @@ bool test_external_attachment_handles_context_destruction() {
 
     bool io_context_rejected = false;
     try {
-        static_cast<void>(loop.io_context());
+        static_cast<void>(ruvia::asio_context(loop));
     } catch (const std::logic_error&) {
         io_context_rejected = true;
     }
     bool executor_rejected = false;
     try {
-        static_cast<void>(loop.executor());
+        static_cast<void>(ruvia::asio_executor(loop));
     } catch (const std::logic_error&) {
         executor_rejected = true;
     }
@@ -2166,10 +2166,10 @@ bool test_executor_failure_drains_shutdown_on_owners() {
     auto failed_stop = failed_loop.on_stop([&]() -> ruvia::task<void> {
         failed_stop_on_owner.store(failed_loop.worker().is_current(), std::memory_order_release);
         failed_stop_calls.fetch_add(1, std::memory_order_relaxed);
-        asio::post(failed_loop.io_context(), [] {
+        asio::post(ruvia::asio_context(failed_loop), [] {
             throw std::runtime_error("secondary shutdown handler failed");
         });
-        asio::post(failed_loop.io_context(), [&] {
+        asio::post(ruvia::asio_context(failed_loop), [&] {
             shutdown_continuation_drained.store(failed_loop.worker().is_current(), std::memory_order_release);
         });
         co_return;
@@ -2180,7 +2180,7 @@ bool test_executor_failure_drains_shutdown_on_owners() {
         co_return;
     });
 
-    asio::post(failed_loop.io_context(), [] {
+    asio::post(ruvia::asio_context(failed_loop), [] {
         throw std::runtime_error("executor handler failed");
     });
     if (failed_loop.worker().post([probe = std::make_unique<abandon_probe>(abandoned_queue_destroyed), &abandoned_queue_ran] {
@@ -2206,7 +2206,7 @@ bool test_expired_loop() {
     }
     bool context_rejected = false;
     try {
-        static_cast<void>(loop.io_context());
+        static_cast<void>(ruvia::asio_context(loop));
     } catch (const std::logic_error&) {
         context_rejected = true;
     }
@@ -2474,7 +2474,7 @@ bool test_retired_started_stop_registration_keeps_capture(bool destroy, bool fai
     const std::weak_ptr<int> lifetime(capture);
     std::optional<ruvia::event_loop_stop_registration> registration;
     registration.emplace(loop.on_stop([&, capture = std::move(capture)]() -> ruvia::task<void> {
-        asio::post(loop.executor(), [&] {
+        asio::post(ruvia::asio_executor(loop), [&] {
             if (destroy) {
                 registration.reset();
             } else {

@@ -10,11 +10,11 @@
 #include <string_view>
 
 #include "content_decoding_fixture.h"
-#include "http1_chunked_body.h"
-#include "http1_message_body.h"
-#include "http_request.h"
-#include "http_request_body_failure.h"
-#include "http_transfer_coding.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_transfer_coding.h"
 
 using namespace ruvia::test;
 

@@ -1,4 +1,4 @@
-#include "http_server.h"
+#include "ruvia/http_server.h"
 
 #include <gtest/gtest.h>
 
@@ -25,19 +25,19 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
-#include "blocking_pool.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "request_stream.h"
-#include "router.h"
-#include "server_connection.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/router.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 #ifndef _WIN32
 #include <fcntl.h>
@@ -922,9 +922,9 @@ TEST(Ruvia, independent_request_stream_retires_unstarted_file_and_accept_tasks_w
     const auto path = directory.path() / "cold.bin";
     write_file(path, "cold");
     ruvia::static_root root(directory.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
-    std::array<std::optional<ruvia::task<ruvia::http_response>>, 2> files;
-    std::optional<ruvia::task<std::reference_wrapper<ruvia::http_tunnel>>> tunnel;
-    std::optional<ruvia::task<ruvia::websocket_accept_result>> websocket;
+    std::array<std::optional<ruvia::scoped_task<ruvia::http_response>>, 2> files;
+    std::optional<ruvia::scoped_task<std::reference_wrapper<ruvia::http_tunnel>>> tunnel;
+    std::optional<ruvia::scoped_task<ruvia::websocket_accept_result>> websocket;
     with_server([&](ruvia::request_stream& stream) -> ruvia::task<void> {
         files[0].emplace(stream.file({.path_ = path}));
         files[1].emplace(stream.static_file(root, {.relative_path_ = "cold.bin"}));

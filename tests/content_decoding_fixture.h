@@ -23,22 +23,22 @@
 #include <utility>
 #include <variant>
 
-#include "http1_chunked_body.h"
-#include "http1_client_request.h"
-#include "http1_client_response.h"
-#include "http1_connection_plan.h"
-#include "http1_server_response.h"
-#include "http_client_response_head.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_multipart.h"
-#include "http_request.h"
-#include "http_request_body_failure.h"
-#include "http_request_head_view.h"
-#include "http_transfer_coding.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_transfer_coding.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
+#include "ruvia/http2_connection.h"
 #endif
 
 namespace ruvia::test {

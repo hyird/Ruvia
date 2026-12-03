@@ -1,4 +1,4 @@
-#include "ip_address.h"
+#include "ruvia/ip_address.h"
 
 #include <gtest/gtest.h>
 
@@ -7,7 +7,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "borrowed_text.h"
+#include "ruvia/borrowed_text.h"
 
 static_assert(std::is_trivially_copyable_v<ruvia::ip_address>);
 static_assert(std::is_trivially_copyable_v<ruvia::ip_endpoint>);

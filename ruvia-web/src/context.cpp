@@ -1,4 +1,4 @@
-#include "context.h"
+#include "ruvia/context.h"
 
 #include <algorithm>
 #include <array>
@@ -23,34 +23,35 @@
 
 #include <asio/error.hpp>
 
-#include "blocking_pool.h"
-#include "borrowed_text.h"
-#include "byte_view.h"
 #include "connection_lifecycle.h"
 #include "context_access.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
-#include "http_cookie.h"
-#include "http_header.h"
-#include "http_multipart.h"
-#include "http_representation.h"
-#include "http_request.h"
 #include "http_request_admission.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
 #include "inline_storage.h"
 #include "io_operation.h"
-#include "middleware.h"
-#include "model.h"
-#include "operation_options.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_cookie.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/json_codec.h"
+#include "ruvia/middleware.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/url_encoding.h"
+#include "ruvia/worker_ref.h"
 #include "secret_encoding.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "worker_ref.h"
 
 namespace ruvia {
 
@@ -249,12 +250,12 @@ http_response request_exchange<host_type>::html(static_text body, response_optio
 
 // The cold task joins the host's request scope, which discards it unstarted.
 template <typename host_type>
-task<http_response> request_exchange<host_type>::file(file_response_options options, response_options head) & {
+scoped_task<http_response> request_exchange<host_type>::file(file_response_options options, response_options head) & {
     return static_cast<host_type&>(*this).operation_scope_.attach(detail::context_access::file(exchange(), options, head));
 }
 
 template <typename host_type>
-task<http_response> request_exchange<host_type>::static_file(const static_root& root, static_file_response_options options, response_options head) & {
+scoped_task<http_response> request_exchange<host_type>::static_file(const static_root& root, static_file_response_options options, response_options head) & {
     return static_cast<host_type&>(*this).operation_scope_.attach(detail::context_access::static_file(exchange(), root, options, head));
 }
 
@@ -276,7 +277,7 @@ http_response request_exchange<host_type>::error(const http_error_info& info, re
     return response;
 }
 
-task<http_response> context::invoke_not_found() & {
+scoped_task<http_response> context::invoke_not_found() & {
     // Selected only here, on demand: every matched request carries the table,
     // and few of them ever ask for a not-found answer.
     const auto* routes = runtime_services().routes();
@@ -532,7 +533,7 @@ bool request_exchange<host_type>::push(http_request_head_view request) {
 }
 
 template <typename host_type>
-task<void> request_exchange<host_type>::inform(const http_interim_response_head& response, operation_options operation) & {
+scoped_task<void> request_exchange<host_type>::inform(const http_interim_response_head& response, operation_options operation) & {
     auto& context_value = exchange();
     if (context_value.runtime_services().interim_output() == nullptr) {
         throw std::logic_error("this dispatch has no transport response output");
@@ -568,7 +569,7 @@ void http_connection_advertisement_output::advertise_alternative_service(std::st
     }
     service_(target_, value);
 }
-task<void> http_interim_response_output::inform(const http_interim_response_head& response, operation_options operation, context& context_value) {
+scoped_task<void> http_interim_response_output::inform(const http_interim_response_head& response, operation_options operation, context& context_value) {
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
@@ -625,7 +626,7 @@ std::optional<std::string_view> dispatch_response::header(std::string_view name)
     return headers_.header(name);
 }
 
-task<dispatch_response> context::dispatch(dispatch_options options) & {
+scoped_task<dispatch_response> context::dispatch(dispatch_options options) & {
     if (!runtime_services().routes() || !worker().is_current()) {
         throw std::logic_error("dispatch requires a routed context on its owning worker");
     }
@@ -929,6 +930,16 @@ namespace detail {
 
 [[noreturn]] void throw_invalid_param() {
     throw http_error({.status_ = http_status::bad_request, .message_ = "invalid route parameter"});
+}
+
+std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
+    if (decoded == "true" || decoded == "1") {
+        return true;
+    }
+    if (decoded == "false" || decoded == "0") {
+        return false;
+    }
+    return std::nullopt;
 }
 
 }  // namespace detail
@@ -1608,15 +1619,15 @@ task<std::string_view> read_unscoped_request_body_text(const context& context_va
 
 }  // namespace detail
 
-task<std::string_view> context_request::body_text(operation_options operation) const {
+scoped_task<std::string_view> context_request::body_text(operation_options operation) const {
     return context_->operation_scope_.attach(read_request_body<std::string_view>(*context_, std::move(operation)));
 }
 
-task<std::span<const std::byte>> context_request::body_bytes(operation_options operation) const {
+scoped_task<std::span<const std::byte>> context_request::body_bytes(operation_options operation) const {
     return context_->operation_scope_.attach(read_request_body<std::span<const std::byte>>(*context_, std::move(operation)));
 }
 
-task<std::string> context_request::collect_body(operation_options operation) const {
+scoped_task<std::string> context_request::collect_body(operation_options operation) const {
     return context_->operation_scope_.attach(read_request_body<std::string>(*context_, std::move(operation)));
 }
 
@@ -1632,11 +1643,11 @@ std::optional<std::string_view> context_request::signed_cookie(signed_cookie_loo
     return verify_signed_cookie_value(secret, name, stored.value_);
 }
 
-task<std::vector<multipart_part>> context_request::multipart(operation_options operation) const {
+scoped_task<std::vector<multipart_part>> context_request::multipart(operation_options operation) const {
     return context_->operation_scope_.attach(read_request_multipart(*context_, std::move(operation)));
 }
 
-task<void> context_request::discard_body(operation_options operation) const {
+scoped_task<void> context_request::discard_body(operation_options operation) const {
     return context_->operation_scope_.attach(discard_request_body(*context_, std::move(operation)));
 }
 

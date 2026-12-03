@@ -8,9 +8,10 @@
 
 #include <asio/io_context.hpp>
 
-#include "event_loop.h"
-#include "operation_scope.h"
-#include "task_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace {

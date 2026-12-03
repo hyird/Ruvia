@@ -30,21 +30,21 @@
 #include "connection_scanner.h"
 #include "context_access.h"
 #include "http3_endpoint.h"
-#include "http3_quic_connection.h"
 #include "http3_quic_driver.h"
-#include "http_request_body_failure.h"
-#include "inbound_buffer.h"
 #include "multiplexed_session.h"
 #include "response_file.h"
 #include "route_table.h"
+#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "server_listener.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
 #include "tls_server.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
 
 // One HTTP/3 connection on the worker that accepted it: its request streams,
 // buffered response writer and QUIC/HTTP/3 session driver.
@@ -64,7 +64,7 @@ public:
         (void)select_route(std::move(resolution), body_mode);
     }
 
-    [[nodiscard]] std::int64_t id() const noexcept {
+    [[nodiscard]] http_stream_id id() const noexcept {
         return head_.stream_id();
     }
     [[nodiscard]] const http3_request_head& head() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -208,7 +208,7 @@ enum class http3_data_write_status : std::uint8_t {
 // budget at a time (http3_connection::submit_data): when the budget is
 // spent it waits for the peer's acknowledgements, timed by the session
 // against write_timeout_. A Content-Length overrun throws std::length_error.
-[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, std::int64_t stream_id, multiplexed_stream_signal& signal, std::string_view bytes);
+[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes);
 
 // Writes a buffered or file response on one request stream: the head with its
 // write plan's Content-Length, then the content within the stream's output
@@ -225,13 +225,13 @@ public:
     http3_buffered_response_writer(http3_buffered_response_writer&&) = delete;
     http3_buffered_response_writer& operator=(http3_buffered_response_writer&&) = delete;
 
-    [[nodiscard]] bool try_write_prepared_sync(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(std::int64_t stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
 
 private:
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_file_body(std::int64_t stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status);
-    [[nodiscard]] bool stream_ended(std::int64_t stream_id) noexcept;
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_file_body(http_stream_id stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status);
+    [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
 
     http3_session& session_;
     response_file_io file_io_;
@@ -294,18 +294,18 @@ public:
     [[nodiscard]] http3_connection& codec() noexcept {
         return connection_->http3();
     }
-    [[nodiscard]] http3_stream* find_stream(std::int64_t stream_id) noexcept;
+    [[nodiscard]] http3_stream* find_stream(http_stream_id stream_id) noexcept;
     // Queues the stream's output for the writer.
     void wake_writer() noexcept;
     // Abandons both directions of a request stream (RFC 9114 §4.1.1) and
     // stops every wait of its handler.
-    void reset_stream(std::int64_t stream_id, http3_error_code error) noexcept;
+    void reset_stream(http_stream_id stream_id, http3_error_code error) noexcept;
     [[nodiscard]] const worker_ref& worker() const noexcept;
     [[nodiscard]] std::string_view remote_address() const& noexcept RUVIA_LIFETIMEBOUND {
         return remote_address_;
     }
     std::string_view remote_address() const&& = delete;
-    [[nodiscard]] http3_quic_status submit_datagram(std::int64_t stream_id, std::span<const std::byte> payload);
+    [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, std::span<const std::byte> payload);
 
 private:
     using stream_pointer = std::unique_ptr<http3_stream>;
@@ -332,19 +332,19 @@ private:
     void dispatch_events(bool refresh_priorities = false);
     void start_application();
     void on_request_head(http3_request_head_event& event);
-    void on_data(http3_data_event& event);
+    void on_data(http_stream_data_event& event);
     void on_datagram(const http3_datagram_event& event);
-    void on_message_end(http3_message_end_event& event);
-    void on_stream_end(std::int64_t stream_id);
+    void on_message_end(http_stream_message_end_event& event);
+    void on_stream_end(http_stream_id stream_id);
     void on_stream_abort(const http3_transport_action_event& event) noexcept;
-    void on_stream_close(const http3_stream_closed_event& event) noexcept;
+    void on_stream_close(const http_stream_closed_event& event) noexcept;
     void wake_output_waiters() noexcept;
 
     // Requests.
-    [[nodiscard]] bool admit_stream(std::int64_t stream_id);
-    [[nodiscard]] task<void> dispatch_one(std::int64_t stream_id);
-    void finish_stream_handler(std::int64_t stream_id) noexcept;
-    void remove_stream_if_done(std::int64_t stream_id) noexcept;
+    [[nodiscard]] bool admit_stream(http_stream_id stream_id);
+    [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
+    void finish_stream_handler(http_stream_id stream_id) noexcept;
+    void remove_stream_if_done(http_stream_id stream_id) noexcept;
     void set_inactivity_phase() noexcept;
     void expire_stream_deadlines(std::int64_t now_ms) noexcept;
 
@@ -399,7 +399,7 @@ private:
     worker_signal write_signal_;
     worker_signal handler_finished_;
     // Declared after the inbound buffers their bodies borrow.
-    std::unordered_map<std::int64_t, stream_pointer> streams_;
+    std::unordered_map<http_stream_id, stream_pointer> streams_;
     http3_buffered_response_writer buffered_response_writer_;
     std::size_t active_handler_tasks_{0};
     std::size_t accepted_request_heads_{0};

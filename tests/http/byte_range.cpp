@@ -9,8 +9,8 @@
 #include <string_view>
 #include <utility>
 
-#include "http_range.h"
-#include "http_response.h"
+#include "ruvia/http_range.h"
+#include "ruvia/http_response.h"
 
 TEST(RuviaHttpPublicApi, strict_byte_ranges_content_range_and_streaming_slicer) {
     // Strict ascending non-overlapping mode rejects out-of-order and overlapping ranges.

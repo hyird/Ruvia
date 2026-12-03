@@ -8,10 +8,10 @@
 #include <string_view>
 #include <variant>
 
-#include "byte_view.h"
-#include "http_authority.h"
-#include "http_connection_advertisement.h"
-#include "http_header.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_header.h"
 
 // ORIGIN (RFC 8336 / RFC 9412) and ALTSVC (RFC 7838) payload codecs shared by
 // the HTTP/2 and HTTP/3 engines and the public advertisement encoders.

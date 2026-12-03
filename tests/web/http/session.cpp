@@ -1,4 +1,4 @@
-#include "session.h"
+#include "ruvia/session.h"
 
 #include <gtest/gtest.h>
 
@@ -30,49 +30,50 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "decimal_text.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "security_middleware.h"
-#include "test_app.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/middleware.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 #ifdef RUVIA_ENABLE_REDIS
 
-#include "redis_orm.h"
+#include "ruvia/redis_orm.h"
+#include "ruvia/redis_session.h"
 TEST(Ruvia, session_middleware_rejects_invalid_config_before_use) {
-    const auto rejected = [](const ruvia::session_config& config) {
+    const auto rejected = [](const ruvia::redis_session_config& config) {
         try {
-            const ruvia::session_middleware middleware(config);
+            const ruvia::redis_session_middleware middleware(config);
         } catch (const std::invalid_argument&) {
             return true;
         }
         return false;
     };
 
-    auto config = ruvia::session_config{};
+    auto config = ruvia::redis_session_config{};
     config.redis_alias_ = "";
     EXPECT_TRUE(rejected(config));
 
-    config = ruvia::session_config{};
-    config.cookie_name_ = "bad cookie";
+    config = ruvia::redis_session_config{};
+    config.session_.cookie_name_ = "bad cookie";
     EXPECT_TRUE(rejected(config));
 
-    config = ruvia::session_config{};
+    config = ruvia::redis_session_config{};
     config.key_prefix_ = "";
     EXPECT_TRUE(rejected(config));
 
-    config = ruvia::session_config{};
-    config.ttl_ = std::chrono::seconds::zero();
+    config = ruvia::redis_session_config{};
+    config.session_.ttl_ = std::chrono::seconds::zero();
     EXPECT_TRUE(rejected(config));
 
     // A new session is written with a millisecond expiry.
     constexpr auto max_ttl = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max());
-    config.ttl_ = max_ttl + std::chrono::seconds(1);
+    config.session_.ttl_ = max_ttl + std::chrono::seconds(1);
     EXPECT_TRUE(rejected(config));
-    config.ttl_ = std::chrono::seconds::max();
+    config.session_.ttl_ = std::chrono::seconds::max();
     EXPECT_TRUE(rejected(config));
 }
 
@@ -144,7 +145,7 @@ public:
         const auto id = c.request().cookie("sid_b");
         if (id) {
             const std::string key = "sess:a" + std::string(*id);
-            (void)co_await c.redis().del(key);
+            (void)co_await ruvia::redis(c).del(key);
         }
         c.session().regenerate();
         co_return c.text("stale");
@@ -153,7 +154,7 @@ public:
     ruvia::task<ruvia::http_response> stored(ruvia::context& c) {
         const auto id = c.request().query("id");
         const std::string key = "sess:" + std::string(id.value_or(""));
-        const auto value = co_await c.redis().get(key);
+        const auto value = co_await ruvia::redis(c).get(key);
         co_return c.text(value ? std::string_view(*value) : "empty");
     }
 };
@@ -209,9 +210,9 @@ TEST(Ruvia, session_cookie_replaces_a_same_name_cookie_set_by_the_handler) {
     ruvia::test_app app;
     app.controllers<session_test::same_name_cookie_controller>();
     {
-        ruvia::session_config config;
-        config.cookie_name_ = "ruvia_session";
-        app.use<ruvia::session_middleware>(config);
+        ruvia::redis_session_config config;
+        config.session_.cookie_name_ = "ruvia_session";
+        app.use<ruvia::redis_session_middleware>(config);
     }
 
     const auto response = app.dispatch(ruvia::test_request::get("/session-test/same-name-cookie"));
@@ -242,7 +243,9 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
         store.emplace("sess:" + std::string(48, 'c'), "existing");
         return store;
     }());
-    ruvia::app().redis({.config_ = {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)}}).use_at<ruvia::session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::session_config{.cookie_name_ = "sid_a", .key_prefix_ = "sess:"}).use_at<ruvia::session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::session_config{.cookie_name_ = "sid_b", .key_prefix_ = "sess:a"});
+    ruvia::use_redis(ruvia::app(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)})
+        .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::redis_session_config{.key_prefix_ = "sess:", .session_ = {.cookie_name_ = "sid_a"}})
+        .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::redis_session_config{.key_prefix_ = "sess:a", .session_ = {.cookie_name_ = "sid_b"}});
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io);
     const auto request = [&](std::string_view path, std::string_view cookie = {}) {
@@ -511,9 +514,7 @@ private:
 TEST(Ruvia, session_middleware_custom_memory_store_lifecycle_and_csrf) {
     auto store = std::make_shared<memory_session_test::memory_session_store>();
     const ruvia::session_config config{
-        .redis_alias_ = {},
         .cookie_name_ = "mem_sid",
-        .key_prefix_ = {},
         .ttl_ = std::chrono::seconds(600),
         .secret_ = "0123456789abcdef0123456789abcdef",
     };

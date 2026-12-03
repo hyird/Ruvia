@@ -29,16 +29,16 @@
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
-#include "http3_quic_connection.h"
 #include "http3_quic_driver.h"
-#include "http_server.h"
+#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_server.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "server_listener.h"
 #include "server_options.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
 
 // Server-chosen QUIC connection IDs (RFC 9000 §5.1) that route themselves
 // without exposing a linkable worker prefix on the wire (RFC 9000 §9.5).

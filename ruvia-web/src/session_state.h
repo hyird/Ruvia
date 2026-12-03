@@ -8,12 +8,12 @@
 #include <utility>
 #include <variant>
 
-#include "context.h"
 #include "context_response_state.h"
-#include "http_cookie.h"
-#include "http_response.h"
+#include "ruvia/context.h"
+#include "ruvia/http_cookie.h"
+#include "ruvia/http_response.h"
+#include "ruvia/task.h"
 #include "secret_encoding.h"
-#include "task.h"
 
 namespace ruvia {
 class session_middleware;
@@ -141,13 +141,6 @@ struct session_access final {
     [[nodiscard]] static task<void> commit(void* target, context& context_value);
     [[nodiscard]] static task<void> commit(context& context_value, context_session_state& state_value);
 };
-
-#ifdef RUVIA_ENABLE_REDIS
-inline constexpr std::string_view session_rotation_script =
-    "if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end "
-    "if not redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2], 'NX') then return 0 end "
-    "redis.call('DEL', KEYS[1]) return 1";
-#endif
 
 [[nodiscard]] inline bool is_valid_session_id(std::string_view id) noexcept {
     if (id.size() != secure_token_size) {

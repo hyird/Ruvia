@@ -28,11 +28,11 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 namespace tls_paths_test {
 

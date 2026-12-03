@@ -10,18 +10,18 @@
 
 #include <asio/io_context.hpp>
 
-#include "http_client.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
-#include "http_client_types.h"
-#include "http_message.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_message.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
 #include "tls.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 
@@ -41,7 +41,7 @@ public:
     // Owns inputs immediately; TLS files are prepared off-worker before the
     // atomic publication. Shutdown joins started preparation, and discarded
     // cold operations cannot publish. Removed pools retain only live borrows.
-    [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options = {});
+    [[nodiscard]] scoped_task<void> upsert(const http_client_config& config, operation_options options = {});
     [[nodiscard]] bool remove(std::string_view alias);
 
     void close_now() noexcept;

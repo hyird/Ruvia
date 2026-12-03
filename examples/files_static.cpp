@@ -15,10 +15,10 @@
 #include <iostream>
 #include <memory>
 
-#include "app.h"
-#include "controller.h"
-#include "http_server.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
 namespace {
 
 std::unique_ptr<ruvia::static_root> g_assets;

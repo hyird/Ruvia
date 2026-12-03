@@ -14,27 +14,21 @@
 
 #include <asio/signal_set.hpp>
 
-#include "app.h"
 #include "app_state.h"
-#include "blocking_pool.h"
-#include "controller.h"
 #include "document_root_publisher.h"
-#include "failure_report.h"
-#include "http_response_body.h"
-#include "http_server.h"
 #include "route_table.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_server.h"
+#include "ruvia/worker_runtime.h"
 #include "server_listener.h"
 #include "server_options.h"
 #include "static_root_index.h"
 #include "web_worker_runtime.h"
 #include "worker_capabilities.h"
-#include "worker_runtime.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_pool.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_pool.h"
-#endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
 #endif
@@ -303,12 +297,7 @@ private:
             auto controllers = i == 0 ? std::move(first_controllers) : detail::controller_store(controller_registrars);
             auto routes_value = std::make_unique<detail::route_table>(*runtime->route_plan_, controllers);
             const detail::worker_capability_definitions capabilities{
-#ifdef RUVIA_ENABLE_DATABASE
-                .databases_ = std::span<const detail::db_definition>(state_.databases_),
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-                .redis_ = std::span<const detail::redis_definition_type>(state_.redis_),
-#endif
+                .extensions_ = std::span<const detail::worker_capability_extension>(state_.capability_extensions_),
                 .worker_states_ = state_.configuration_.worker_states(),
                 .http_clients_ = std::span<const detail::http_client_definition_type>(state_.http_clients_),
             };

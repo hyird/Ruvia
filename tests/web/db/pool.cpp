@@ -24,17 +24,17 @@
 #include <asio/ssl.hpp>
 
 #include "backend_client_fixture.h"
-#include "blocking_pool.h"
-#include "db_executor.h"
-#include "db_migration.h"
-#include "db_query.h"
-#include "db_repository.h"
-#include "event_loop.h"
 #include "http_server_fixture.h"
-#include "stop_token.h"
-#include "task_scope.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_migration.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
-#include "worker_wait.h"
 
 namespace {
 constexpr std::array database_drivers{

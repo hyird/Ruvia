@@ -1,0 +1,619 @@
+#pragma once
+
+#include <chrono>
+#include <concepts>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+#include "ruvia/blocking_pool_options.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+
+namespace ruvia {
+
+class event_loop;
+
+namespace detail {
+
+struct event_loop_state;
+struct event_loop_access;
+struct root_task_access;
+
+// One pending root keeps the physical loop alive from admission to retirement.
+class root_task_retirement final {
+public:
+    root_task_retirement() noexcept = default;
+    explicit root_task_retirement(std::shared_ptr<event_loop_state> state) noexcept;
+    root_task_retirement(root_task_retirement&&) noexcept = default;
+    ~root_task_retirement();
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return state_ != nullptr;
+    }
+
+private:
+    std::shared_ptr<event_loop_state> state_;
+};
+
+// Routes an unobserved root-task failure through the loop's own failure sink,
+// borrowed from the live loop state instead of copied into every task. A
+// retired loop falls back to the unhandled-failure diagnostic.
+void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::exception_ptr failure) noexcept;
+
+class root_task_completion final {
+public:
+    root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept :
+        worker_(std::move(worker_value)),
+        loop_(std::move(loop_value)) {}
+
+    root_task_completion(const root_task_completion&) = delete;
+    root_task_completion& operator=(const root_task_completion&) = delete;
+
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return worker_;
+    }
+
+    [[nodiscard]] bool valid() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return owner_alive_;
+    }
+
+    [[nodiscard]] bool ready() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return complete_;
+    }
+
+    void wait() const {
+        require_foreign_thread();
+        std::unique_lock lock(mutex_);
+        completed_.wait(lock, [this] {
+            return complete_;
+        });
+    }
+
+    [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) const {
+        require_foreign_thread();
+        std::unique_lock lock(mutex_);
+        return completed_.wait_until(lock, deadline, [this] {
+            return complete_;
+        });
+    }
+
+    void abandon() noexcept {
+        std::exception_ptr unobserved;
+        {
+            const std::lock_guard lock(mutex_);
+            if (!owner_alive_) {
+                return;
+            }
+            owner_alive_ = false;
+            if (complete_ && report_failure_) {
+                unobserved = failure_;
+            }
+        }
+        report(std::move(unobserved));
+    }
+
+    void stage_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
+        const std::lock_guard lock(mutex_);
+        if (complete_) {
+            std::terminate();
+        }
+        failure_ = std::move(failure);
+        report_failure_ = report_failure;
+    }
+
+    // Publish only after the delivery owner has destroyed all intermediate
+    // result objects and reclaimed their moved-from storage.
+    void publish_completion() noexcept {
+        std::exception_ptr unobserved;
+        {
+            const std::lock_guard lock(mutex_);
+            if (complete_) {
+                std::terminate();
+            }
+            complete_ = true;
+            if (!owner_alive_ && report_failure_) {
+                unobserved = failure_;
+            }
+        }
+        completed_.notify_all();
+        report(std::move(unobserved));
+    }
+
+    void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
+        stage_failure(std::move(failure), report_failure);
+        publish_completion();
+    }
+
+    [[nodiscard]] std::exception_ptr take_failure() {
+        wait();
+        std::lock_guard lock(mutex_);
+        if (!owner_alive_) {
+            throw std::logic_error("root task result was already consumed");
+        }
+        owner_alive_ = false;
+        return failure_;
+    }
+
+private:
+    void require_foreign_thread() const {
+        if (worker_.is_current()) {
+            throw std::logic_error("cannot wait for a root task on its event loop");
+        }
+    }
+
+    void report(std::exception_ptr failure) const noexcept {
+        if (!failure) {
+            return;
+        }
+        report_root_task_failure(loop_, std::move(failure));
+    }
+
+    worker_ref worker_;
+    std::weak_ptr<event_loop_state> loop_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable completed_;
+    std::exception_ptr failure_;
+    bool complete_{false};
+    bool owner_alive_{true};
+    bool report_failure_{true};
+};
+
+struct root_task_void_result final {};
+
+template <typename t_type>
+class root_task_state final {
+public:
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept :
+        completion_(std::move(worker_value), std::move(loop_value)) {}
+
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) noexcept :
+        retirement_lease_(std::move(lease_value)),
+        completion_(std::move(worker_value), std::move(loop_value)),
+        task_(std::move(task_value)) {}
+
+    // The type-independent completion protocol; only the result is typed here.
+    [[nodiscard]] root_task_completion& completion() noexcept {
+        return completion_;
+    }
+    [[nodiscard]] const root_task_completion& completion() const noexcept {
+        return completion_;
+    }
+
+    template <typename value_type>
+        requires std::same_as<std::remove_cvref_t<value_type>, std::remove_cv_t<t_type>>
+    void stage_value(value_type&& value) {
+        value_.emplace(std::forward<value_type>(value));
+    }
+
+    void stage_value() noexcept
+        requires std::is_void_v<t_type>
+    {}
+
+    void start(std::shared_ptr<root_task_state> self) noexcept {
+        try {
+            task_->prepare_direct_start();
+            task_->coroutine_.promise().control_.set_completion(this, &root_task_state::on_complete);
+            self_pin_ = std::move(self);
+            task_->start();
+        } catch (...) {
+            const auto lease = std::move(retirement_lease_);
+            self_pin_.reset();
+            task_.reset();
+            completion_.complete_failure(std::current_exception());
+        }
+    }
+
+    void abandon_unstarted() noexcept;
+
+    t_type take_value() {
+        auto failure = completion_.take_failure();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if constexpr (!std::is_void_v<t_type>) {
+            struct retire_value final {
+                std::optional<t_type>& value_;
+                ~retire_value() {
+                    value_.reset();
+                }
+            } retire{value_};
+            return std::move(*value_);
+        }
+    }
+
+private:
+    static void on_complete(void* raw) noexcept {
+        auto* state = static_cast<root_task_state*>(raw);
+        const worker_ref bound_worker = state->completion_.worker();
+        auto self = std::move(state->self_pin_);
+        // Deliver in a subsequent event-loop turn so frame teardown never runs
+        // inside final_suspend. A single shared_ptr capture fits inline SBO.
+        worker_ref_access::defer_or_terminate(bound_worker, [state_value = std::move(self)]() mutable {
+            state_value->deliver_and_retire();
+        });
+    }
+
+    void deliver_and_retire() noexcept {
+        const auto lease = std::move(retirement_lease_);
+        try {
+            if constexpr (std::is_void_v<t_type>) {
+                task_->coroutine_.promise().result();
+                stage_value();
+            } else {
+                stage_value(task_->coroutine_.promise().result());
+            }
+        } catch (...) {
+            completion_.stage_failure(std::current_exception());
+        }
+        task_.reset();
+        completion_.publish_completion();
+    }
+
+    root_task_retirement retirement_lease_;
+    root_task_completion completion_;
+    [[no_unique_address]] std::conditional_t<std::is_void_v<t_type>, root_task_void_result, std::optional<t_type>> value_;
+    std::optional<task<t_type>> task_;
+    std::shared_ptr<root_task_state> self_pin_;
+};
+
+}  // namespace detail
+
+template <typename t_type>
+class [[nodiscard]] root_task final {
+public:
+    root_task(const root_task&) = delete;
+    root_task& operator=(const root_task&) = delete;
+
+    root_task(root_task&& other) noexcept :
+        state_(std::move(other.state_)) {}
+
+    root_task& operator=(root_task&& other) noexcept {
+        if (this != &other) {
+            // The old result may own or replace the source during retirement.
+            root_task incoming(std::move(other));
+            state_.swap(incoming.state_);
+        }
+        return *this;
+    }
+
+    ~root_task() {
+        reset();
+    }
+
+    [[nodiscard]] bool valid() const noexcept {
+        return state_ && state_->completion().valid();
+    }
+
+    // True once the task has completed and its result has not been consumed.
+    [[nodiscard]] bool ready() const noexcept {
+        return state_ && state_->completion().valid() && state_->completion().ready();
+    }
+
+    // Blocks a thread other than the loop's own until completion.
+    void wait() const {
+        require_state().completion().wait();
+    }
+
+    // Bounded wait(): returns whether the task completed in time. A relative
+    // bound starts now; an absolute deadline that has passed only reports the
+    // current state.
+    [[nodiscard]] bool wait_for(operation_timeout timeout) const {
+        return require_state().completion().wait_until(timeout.deadline_from(std::chrono::steady_clock::now()));
+    }
+
+    // Consumes the result, so only an rvalue extracts it:
+    // std::move(root).take_value(). User result moves run without the state
+    // mutex and may re-enter this root_task. The object must remain alive for
+    // the entire synchronous call; replacing its owned state during a move is
+    // supported.
+    [[nodiscard]] t_type take_value() &&
+        requires(!std::is_void_v<t_type>)
+    {
+        if (!state_) {
+            throw std::logic_error("root task has no result");
+        }
+        auto state_value = state_;
+        struct retire_state final {
+            std::shared_ptr<detail::root_task_state<t_type>>& state_;
+            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
+            ~retire_state() {
+                if (state_ == expected_ && !expected_->completion().valid()) {
+                    state_.reset();
+                }
+            }
+        } retire{state_, state_value};
+        return state_value->take_value();
+    }
+    void take_value() &&
+        requires std::is_void_v<t_type>
+    {
+        if (!state_) {
+            throw std::logic_error("root task has no result");
+        }
+        auto state_value = state_;
+        struct retire_state final {
+            std::shared_ptr<detail::root_task_state<t_type>>& state_;
+            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
+            ~retire_state() {
+                if (state_ == expected_ && !expected_->completion().valid()) {
+                    state_.reset();
+                }
+            }
+        } retire{state_, state_value};
+        state_value->take_value();
+    }
+    void take_value() & = delete;
+    void take_value() const& = delete;
+    void take_value() const&& = delete;
+
+private:
+    explicit root_task(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
+        state_(std::move(state_value)) {}
+
+    [[nodiscard]] const detail::root_task_state<t_type>& require_state() const {
+        if (!state_) {
+            throw std::logic_error("root task has no state");
+        }
+        return *state_;
+    }
+
+    void reset() noexcept {
+        if (auto state_value = std::exchange(state_, nullptr)) {
+            state_value->completion().abandon();
+        }
+    }
+
+    std::shared_ptr<detail::root_task_state<t_type>> state_;
+    friend struct detail::root_task_access;
+};
+
+namespace detail {
+struct root_task_access final {
+    template <typename t_type>
+    [[nodiscard]] static root_task<t_type> make(std::shared_ptr<root_task_state<t_type>> state) noexcept {
+        return root_task<t_type>(std::move(state));
+    }
+};
+
+class event_loop_stop_listener;
+template <typename t_type>
+struct root_task_launch_guard;
+}  // namespace detail
+
+// Failure of an admitted root task whose launch was discarded because the
+// loop stopped before running it; status() carries its post_status.
+class event_loop_submit_rejected final : public std::runtime_error {
+public:
+    [[nodiscard]] post_status status() const noexcept {
+        return status_;
+    }
+
+private:
+    friend class event_loop;
+    template <typename>
+    friend class detail::root_task_state;
+
+    explicit event_loop_submit_rejected(post_status status);
+
+    post_status status_;
+};
+
+// The outcome of event_loop::submit(): accepted owns the started
+// root_task (value()/take_value()); a rejection owns the unconsumed cold task
+// (rejected()/take_rejected()) with its post_status.
+template <typename t_type>
+using event_loop_submit_result = delivery_result<task<t_type>, post_status, post_status::accepted, root_task<t_type>>;
+
+namespace detail {
+
+template <typename t_type>
+inline void root_task_state<t_type>::abandon_unstarted() noexcept {
+    // Retire the cold frame and publish completion before letting the loop retire.
+    const auto lease = std::move(retirement_lease_);
+    task_.reset();
+    completion_.complete_failure(std::make_exception_ptr(event_loop_submit_rejected(post_status::stopping)));
+}
+
+// drain() destroys remaining queue closures without invoking them when
+// a posted task throws. Own that destructor path so wait()/take_value() cannot
+// hang and an unobserved failure still reaches the loop sink.
+template <typename t_type>
+struct root_task_launch_guard final {
+    std::shared_ptr<detail::root_task_state<t_type>> completion_;
+
+    explicit root_task_launch_guard(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
+        completion_(std::move(state_value)) {}
+    root_task_launch_guard(const root_task_launch_guard&) = delete;
+    root_task_launch_guard& operator=(const root_task_launch_guard&) = delete;
+    root_task_launch_guard(root_task_launch_guard&&) noexcept = default;
+    root_task_launch_guard& operator=(root_task_launch_guard&&) = delete;
+    ~root_task_launch_guard() {
+        if (completion_ != nullptr) {
+            completion_->abandon_unstarted();
+        }
+    }
+    [[nodiscard]] std::shared_ptr<detail::root_task_state<t_type>> take() noexcept {
+        return std::exchange(completion_, nullptr);
+    }
+};
+
+}  // namespace detail
+
+class event_loop_stop_registration final {
+public:
+    event_loop_stop_registration() noexcept = default;
+    ~event_loop_stop_registration();
+
+    event_loop_stop_registration(const event_loop_stop_registration&) = delete;
+    event_loop_stop_registration& operator=(const event_loop_stop_registration&) = delete;
+    event_loop_stop_registration(event_loop_stop_registration&&) noexcept = default;
+    event_loop_stop_registration& operator=(event_loop_stop_registration&& other) noexcept;
+
+    [[nodiscard]] bool registered() const noexcept;
+    void reset() noexcept;
+
+private:
+    explicit event_loop_stop_registration(std::shared_ptr<detail::event_loop_stop_listener> listener_value) noexcept;
+
+    std::shared_ptr<detail::event_loop_stop_listener> listener_;
+    friend class event_loop;
+};
+
+// A stable handle to one Ruvia runtime. event_loop does not own a thread:
+// event_loop_pool or event_loop_attachment owns and drives the runtime that
+// produced it. For native Asio interop (asio_context, asio_executor,
+// event_loop_attachment), include "asio_bridge.h".
+class event_loop final {
+public:
+    event_loop() noexcept = default;
+
+    [[nodiscard]] bool valid() const noexcept;
+
+    // The loop's worker endpoint: admission state, identity, posting, timers,
+    // and the completion lane. The worker_ref must not outlive its loop owner.
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
+    const worker_ref& worker() const&& = delete;
+
+    // Reports a terminal runtime failure without throwing on the caller's
+    // thread. Pool owners retain the first failure for join(); attachments
+    // route it to their configured failure callback or the unhandled-failure
+    // diagnostic, then retire without throwing from the host's run().
+    void report_failure(std::exception_ptr failure) const noexcept;
+
+    // Loop-level cold-path cleanup of an already owned resource; it belongs
+    // to no admitted operation and is not new business work. Bypasses bounded
+    // admission but takes retirement protection, so it can still return false
+    // after retirement has begun. Accepted callbacks and their owned inputs
+    // retire before the loop can release its execution context. Contrast
+    // worker_ref::defer_completion(), the completion, cancellation, and
+    // resume lane of an operation the worker already admitted.
+    // Does not move or copy fn if retirement protection cannot be acquired.
+    template <typename fn_type>
+        requires detail::move_only_function_target<void, fn_type>
+    [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
+        if constexpr (std::same_as<std::remove_cvref_t<fn_type>, move_only_function<void()>> || std::is_pointer_v<std::remove_reference_t<fn_type>>) {
+            if (fn == nullptr) {
+                throw std::invalid_argument("event loop cleanup must be callable");
+            }
+        }
+        const event_loop snapshot = *this;
+        return snapshot.defer_cleanup_task([&fn] {
+            return move_only_function<void()>(std::forward<fn_type>(fn));
+        });
+    }
+
+    // Submits one lazy task on this loop. Accepted: the loop owns the started
+    // coroutine until completion and the result holds its structured
+    // completion owner; abandoning that root_task never destroys a suspended
+    // frame, and an abandoned failure is routed to the loop failure sink.
+    // Rejected: a full admission queue (queue_full) or a stopping or retired
+    // loop (stopping) returns the unconsumed cold task without allocating.
+    // Allocation for an admitted task may throw.
+    template <typename t_type>
+    [[nodiscard]] event_loop_submit_result<t_type> submit(task<t_type> task_value) const {
+        using result_type = event_loop_submit_result<t_type>;
+        detail::root_task_retirement retirement_lease(state_);
+        if (!retirement_lease) {
+            return detail::delivery_access::reject<result_type>(post_status::stopping, std::move(task_value));
+        }
+        const auto bound_worker = worker();
+        const std::weak_ptr<detail::event_loop_state> loop = state_;
+        std::shared_ptr<detail::root_task_state<t_type>> completion;
+        auto launch_root = [&]() -> move_only_function<void()> {
+            completion = std::make_shared<detail::root_task_state<t_type>>(bound_worker, loop, std::move(task_value), std::move(retirement_lease));
+            return [launch = detail::root_task_launch_guard<t_type>(completion)]() mutable {
+                auto state_value = launch.take();
+                auto* raw_state = state_value.get();
+                raw_state->start(std::move(state_value));
+            };
+        };
+        // post_factory calls this synchronously; borrow it to fit inline.
+        const auto status = bound_worker.post_factory(std::ref(launch_root));
+        if (status != post_status::accepted) {
+            return detail::delivery_access::reject<result_type>(status, std::move(task_value));
+        }
+        return detail::delivery_access::accept<result_type>(detail::root_task_access::make(std::move(completion)));
+    }
+
+    // Stop cleanup is asynchronous and joined before runtime retirement. The
+    // callable owner remains address-stable until its returned task and
+    // completion handler have both finished. Resetting, replacing or destroying
+    // the registration only unregisters cleanup that has not started.
+    // Cancelling an unstarted callback moves and destroys its target outside
+    // the listener lock; those operations may request loop stop.
+    template <typename fn_type>
+        requires std::invocable<fn_type&> && std::same_as<std::invoke_result_t<fn_type&>, task<void>> && std::move_constructible<std::decay_t<fn_type>>
+    [[nodiscard]] event_loop_stop_registration on_stop(fn_type&& fn) const {
+        const event_loop snapshot = *this;
+        return snapshot.register_stop_callback(move_only_function<task<void>()>(std::forward<fn_type>(fn)));
+    }
+
+private:
+    explicit event_loop(std::shared_ptr<detail::event_loop_state> state_value) noexcept;
+    [[nodiscard]] event_loop_stop_registration register_stop_callback(move_only_function<task<void>()> callback) const;
+    [[nodiscard]] bool defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const;
+
+    std::shared_ptr<detail::event_loop_state> state_;
+    friend struct detail::event_loop_access;
+    friend class event_loop_pool;
+    friend class event_loop_attachment;
+    friend class worker_runtime;
+};
+
+struct event_loop_pool_options final {
+    std::size_t loop_count_{0};
+    std::size_t queue_capacity_{1024};
+    // Pool shared by every loop for run_blocking() and client host lookups.
+    // Options make this pool own one; a pointer borrows a caller-owned pool
+    // that must outlive this pool; nullptr leaves the loops without one.
+    std::variant<blocking_pool_options, blocking_pool*> blocking_pool_{blocking_pool_options{.thread_count_ = 1}};
+};
+
+class event_loop_pool final {
+public:
+    explicit event_loop_pool(event_loop_pool_options options = {});
+    ~event_loop_pool();
+
+    event_loop_pool(const event_loop_pool&) = delete;
+    event_loop_pool& operator=(const event_loop_pool&) = delete;
+    event_loop_pool(event_loop_pool&&) = delete;
+    event_loop_pool& operator=(event_loop_pool&&) = delete;
+
+    void start();
+    // Closes admission on every loop without waiting; safe from any thread.
+    void request_stop() noexcept;
+    // Stops the pool and waits for every worker to finish its managed cleanup.
+    // If join() happens before start(), it creates short-lived owner threads to
+    // drain accepted work and run stop callbacks. Loop handles become invalid
+    // once joined. Calling join() from a pool worker throws logic_error before
+    // stopping the pool.
+    void join();
+
+    [[nodiscard]] std::size_t loop_count() const noexcept;
+    [[nodiscard]] event_loop loop(std::size_t index) const;
+    [[nodiscard]] event_loop next_loop() noexcept;
+    [[nodiscard]] event_loop loop_for(std::uint64_t key) const noexcept;
+    [[nodiscard]] event_loop loop_for(std::string_view key) const noexcept;
+
+private:
+    struct impl_type;
+    std::shared_ptr<impl_type> impl_;
+};
+
+}  // namespace ruvia

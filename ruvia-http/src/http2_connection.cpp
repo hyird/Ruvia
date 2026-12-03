@@ -15,7 +15,7 @@
 // then failed and the exception rethrown once nghttp2 has returned. Allocation
 // failure inside nghttp2 is likewise fatal for the connection.
 
-#include "http2_connection.h"
+#include "ruvia/http2_connection.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -37,15 +37,15 @@
 #include <variant>
 
 #include "http2_engine.h"
-#include "http2_frame.h"
 #include "http2_stream_state.h"
 #include "http_advertisement_payload.h"
 #include "http_c_library_memory.h"
-#include "http_connection_advertisement.h"
 #include "http_field_text.h"
-#include "http_io_buffer.h"
-#include "http_priority.h"
-#include "http_protocol.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
 
 namespace ruvia::detail {
 
@@ -810,7 +810,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
         if (close_stream_impl(stream_id, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
-            publish_event(http2_queued_event(http_stream_event_access::make<http2_request_unprocessed_event>(stream_id)));
+            publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
         }
     }
 }
@@ -906,7 +906,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     if (stream != nullptr && !stream->is_aborted() && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
             if (close_stream_impl(stream_id, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
-                publish_event(http2_queued_event(http_stream_event_access::make<http2_request_unprocessed_event>(stream_id)));
+                publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
             }
         } else {
             (void)close_stream(stream_id, http_stream_close_source::peer, error);
@@ -1004,6 +1004,7 @@ http_submit_status http2_engine::begin_drain() {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return http_submit_status::closed;
     }
+    local_draining_ = true;
     if (local_connection_state_.open() == nullptr) {
         return http_submit_status::accepted;
     }
@@ -1035,6 +1036,7 @@ http_submit_status http2_engine::finish_drain() {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return http_submit_status::closed;
     }
+    local_draining_ = true;
     if (local_connection_state_.open() != nullptr) {
         begin_final_drain();
     } else {
@@ -1234,7 +1236,7 @@ bool http2_engine::close_stream_impl(std::uint32_t stream_id, http_stream_close_
     });
     (void)stream->abort(source_value);
     if (notification == close_notification_type::emit_event) {
-        publish_event(http2_queued_event(http_stream_event_access::make<http2_stream_closed_event>(stream_id, std::optional<http2_error_code>(error), std::optional<http_stream_close_source>(source_value))));
+        publish_event(http2_queued_event(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value)));
     }
     retire_stream_if_complete(stream_id);
     return true;

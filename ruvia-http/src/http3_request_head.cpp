@@ -1,4 +1,4 @@
-#include "http3_request_head.h"
+#include "ruvia/http3_request_head.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,28 +9,28 @@
 #include <utility>
 #include <vector>
 
-#include "borrowed_text.h"
-#include "http_authority.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_validation.h"
-#include "http_header.h"
-#include "http_message.h"
 #include "http_message_framing_fields.h"
-#include "http_protocol.h"
-#include "http_request.h"
 #include "http_uri_syntax.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
 
 namespace ruvia {
 
-http3_request_head::http3_request_head(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data) :
+http3_request_head::http3_request_head(http_stream_id stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data) :
     storage_(std::move(storage)),
     fields_(std::move(fields)),
     stream_id_(stream_id),
     stream_ended_(stream_ended),
     early_data_(early_data) {}
 
-std::optional<http3_request_head> http3_request_head::try_parse(std::int64_t stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data, http_request_target_policy target_policy) {
+std::optional<http3_request_head> http3_request_head::try_parse(http_stream_id stream_id, std::string storage, std::vector<field_slice> fields, bool stream_ended, bool early_data, http_request_target_policy target_policy) {
     http3_request_head head(stream_id, std::move(storage), std::move(fields), stream_ended, early_data);
     if (!head.validate(target_policy)) {
         return std::nullopt;

@@ -15,11 +15,11 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/middleware.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 namespace document_root_shutdown_test {
 

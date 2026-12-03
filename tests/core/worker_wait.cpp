@@ -1,4 +1,4 @@
-#include "worker_wait.h"
+#include "ruvia/worker_wait.h"
 
 #include <gtest/gtest.h>
 
@@ -23,18 +23,19 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
-#include "blocking_pool.h"
-#include "event_loop.h"
-#include "move_only_function.h"
-#include "one_shot.h"
-#include "operation_options.h"
-#include "pool_lease.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
-#include "timeout_duration.h"
-#include "wait_result.h"
-#include "worker_ref.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/one_shot.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/wait_result.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::worker_wait_tests {
@@ -200,7 +201,7 @@ task<void> exercise_semaphore(const worker_ref& worker_value, std::binary_semaph
 }
 
 task<void> wait_through_stop(event_loop_attachment& attachment, worker_semaphore& semaphore, bool& stopping) {
-    asio::post(attachment.loop().executor(), [&attachment] {
+    asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
         attachment.request_stop();
     });
     stopping = (co_await semaphore.acquire()).status() == wait_status::worker_stopping;
@@ -680,15 +681,15 @@ private:
 
 ruvia::task<void> wait_for_value(ruvia::one_shot_receiver<int>& receiver, int expected, bool& success) {
     const auto result_value = co_await receiver.wait({.timeout_ = std::chrono::seconds(1)});
-    success = result_value.status() == ruvia::wait_status::value && result_value.has_value() && result_value.value() == expected;
+    success = result_value.ok() && result_value.status() == ruvia::wait_status::value && result_value.has_value() && result_value.value() == expected;
 }
 
 ruvia::task<void> wait_for_worker_stopping(ruvia::event_loop_attachment& attachment, ruvia::one_shot_receiver<int>& receiver, bool& success) {
-    asio::post(attachment.loop().executor(), [&attachment] {
+    asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
         attachment.request_stop();
     });
     const auto result_value = co_await receiver.wait();
-    success = result_value.status() == ruvia::wait_status::worker_stopping && !result_value.has_value();
+    success = !result_value.ok() && result_value.status() == ruvia::wait_status::worker_stopping && !result_value.has_value();
 }
 
 ruvia::task<void> settled_outcomes_survive_worker_stopping(ruvia::event_loop_attachment& attachment, ruvia::one_shot_completion<int> delivered_completion, ruvia::one_shot_receiver<int>& delivered_receiver, ruvia::one_shot_completion<int> closed_completion, ruvia::one_shot_receiver<int>& closed_receiver, bool& success) {

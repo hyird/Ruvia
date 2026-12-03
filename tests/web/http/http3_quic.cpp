@@ -44,20 +44,21 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http3_quic_connection.h"
 #include "http3_test_client.h"
-#include "http_client.h"
-#include "http_response.h"
 #include "http_server_fixture.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_response.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 namespace {
 
@@ -310,7 +311,7 @@ private:
 
 // Removes and returns the validated request head the server published for
 // `stream_id`.
-std::optional<ruvia::http3_request_head> take_request_head(std::list<ruvia::http3_event>& events, std::int64_t stream_id) {
+std::optional<ruvia::http3_request_head> take_request_head(std::list<ruvia::http3_event>& events, ruvia::http_stream_id stream_id) {
     for (auto event = events.begin(); event != events.end(); ++event) {
         if (auto* head = event->request_head(); head != nullptr && head->stream_id() == stream_id) {
             std::optional<ruvia::http3_request_head> taken(std::move(*head).take_head());
@@ -321,10 +322,10 @@ std::optional<ruvia::http3_request_head> take_request_head(std::list<ruvia::http
     return std::nullopt;
 }
 
-std::optional<ruvia::http3_response_head_event> take_response_head(std::list<ruvia::http3_event>& events, std::int64_t stream_id) {
+std::optional<ruvia::http_stream_response_head_event> take_response_head(std::list<ruvia::http3_event>& events, ruvia::http_stream_id stream_id) {
     for (auto event = events.begin(); event != events.end(); ++event) {
         if (auto* head = event->response_head(); head != nullptr && head->stream_id() == stream_id) {
-            std::optional<ruvia::http3_response_head_event> taken(std::move(*head));
+            std::optional<ruvia::http_stream_response_head_event> taken(std::move(*head));
             events.erase(event);
             return taken;
         }
@@ -332,7 +333,7 @@ std::optional<ruvia::http3_response_head_event> take_response_head(std::list<ruv
     return std::nullopt;
 }
 
-std::optional<std::string_view> field(const ruvia::http3_response_head_event& event, std::string_view name) {
+std::optional<std::string_view> field(const ruvia::http_stream_response_head_event& event, std::string_view name) {
     for (const auto& entry : event.head().headers()) {
         if (entry.name() == name) {
             return entry.value();
@@ -342,7 +343,7 @@ std::optional<std::string_view> field(const ruvia::http3_response_head_event& ev
 }
 
 // Takes the DATA of `stream_id` and returns its receive credit at once.
-std::string take_body(std::list<ruvia::http3_event>& events, std::int64_t stream_id) {
+std::string take_body(std::list<ruvia::http3_event>& events, ruvia::http_stream_id stream_id) {
     std::string body{};
     for (auto& event : events) {
         if (auto* data = event.data(); data != nullptr && data->stream_id() == stream_id) {
@@ -353,15 +354,15 @@ std::string take_body(std::list<ruvia::http3_event>& events, std::int64_t stream
     return body;
 }
 
-bool stream_ended(const std::list<ruvia::http3_event>& events, std::int64_t stream_id) {
+bool stream_ended(const std::list<ruvia::http3_event>& events, ruvia::http_stream_id stream_id) {
     return std::any_of(events.begin(), events.end(), [stream_id](const ruvia::http3_event& event) {
         const auto* end = event.message_end();
         return end != nullptr && end->stream_id() == stream_id;
     });
 }
 
-std::vector<std::optional<std::int64_t>> goaway_ids(const std::list<ruvia::http3_event>& events) {
-    std::vector<std::optional<std::int64_t>> ids{};
+std::vector<std::optional<ruvia::http_stream_id>> goaway_ids(const std::list<ruvia::http3_event>& events) {
+    std::vector<std::optional<ruvia::http_stream_id>> ids{};
     for (const auto& event : events) {
         if (const auto* goaway = event.goaway()) {
             ids.push_back(goaway->id());
@@ -372,7 +373,7 @@ std::vector<std::optional<std::int64_t>> goaway_ids(const std::list<ruvia::http3
 
 // Submits a buffered response through the server mapping: head, the whole
 // body as DATA within the output budget, then the end of the stream.
-bool submit_buffered_response(ruvia::http3_connection& codec, std::int64_t stream_id, ruvia::http_known_method method, const ruvia::http_response& response) {
+bool submit_buffered_response(ruvia::http3_connection& codec, ruvia::http_stream_id stream_id, ruvia::http_known_method method, const ruvia::http_response& response) {
     const auto plan = ruvia::plan_buffered_http_response_write(method, response);
     const auto head = codec.submit_response_head(stream_id, response, plan);
     if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head)) {
@@ -391,14 +392,14 @@ bool submit_buffered_response(ruvia::http3_connection& codec, std::int64_t strea
 struct served_get final {
     bool request_parsed_{false};
     bool response_submitted_{false};
-    std::optional<ruvia::http3_response_head_event> response_head_;
+    std::optional<ruvia::http_stream_response_head_event> response_head_;
     std::string response_body_{};
     bool response_ended_{false};
 };
 
 // Client GET on a fresh request stream, answered by the server through
 // http3_request_head and the buffered response mapping.
-served_get serve_get(in_memory_h3_pair& pair, std::int64_t stream_id, std::string_view path, std::string_view body) {
+served_get serve_get(in_memory_h3_pair& pair, ruvia::http_stream_id stream_id, std::string_view path, std::string_view body) {
     served_get result;
     const ruvia::http_request_head_view request_head{.authority_ = "localhost", .target_ = path};
     if (pair.client().http3().submit_request_head(stream_id, request_head) != ruvia::http_submit_status::accepted) {
@@ -523,7 +524,7 @@ TEST(Ruvia, http3_quic_server_accepts_a_client_initial_and_serves_a_request_in_m
     EXPECT_TRUE(pair.server().start_http3() == ruvia::http3_quic_status::accepted);
     pair.exchange();
     const auto stream_id = pair.client().open_request_stream();
-    EXPECT_TRUE(stream_id == std::int64_t{0});
+    EXPECT_TRUE(stream_id == ruvia::http_stream_id{0});
     if (!stream_id) {
         return;
     }
@@ -566,11 +567,11 @@ TEST(Ruvia, http3_quic_server_drains_with_goaway_then_closes_the_connection_grac
     // later naming the first request stream that was not processed.
     EXPECT_TRUE(pair.server().http3().begin_drain() == ruvia::http_submit_status::accepted);
     pair.exchange();
-    EXPECT_TRUE(goaway_ids(pair.client_events_) == (std::vector<std::optional<std::int64_t>>{std::nullopt}));
+    EXPECT_TRUE(goaway_ids(pair.client_events_) == (std::vector<std::optional<ruvia::http_stream_id>>{std::nullopt}));
     EXPECT_TRUE(pair.server().http3().finish_drain() == ruvia::http_submit_status::accepted);
     pair.exchange();
     EXPECT_TRUE(pair.server().http3().drain_final());
-    EXPECT_TRUE(goaway_ids(pair.client_events_) == (std::vector<std::optional<std::int64_t>>{std::nullopt, *stream_id + 4}));
+    EXPECT_TRUE(goaway_ids(pair.client_events_) == (std::vector<std::optional<ruvia::http_stream_id>>{std::nullopt, *stream_id + 4}));
 
     pair.server().close(ruvia::http3_error_code::no_error);
     ruvia::http3_quic_datagram close_datagram;
@@ -848,7 +849,7 @@ private:
         }
     }
 
-    void respond(std::int64_t stream_id, served_stream& stream) {
+    void respond(ruvia::http_stream_id stream_id, served_stream& stream) {
         const auto method = stream.head_->method();
         const auto target = stream.head_->path();
         ruvia::http_response response;
@@ -924,7 +925,7 @@ private:
     std::vector<std::byte> input_ = std::vector<std::byte>(64 * 1024);
     ruvia::http3_quic_datagram output_;
     std::optional<quic_server_session> session_;
-    std::map<std::int64_t, served_stream> streams_{};
+    std::map<ruvia::http_stream_id, served_stream> streams_{};
     bool drain_requested_{false};
     bool drain_begun_{false};
     bool drain_notice_pending_flush_{false};
@@ -992,7 +993,7 @@ TEST(Ruvia, http3_test_client_exchanges_requests_with_a_udp_loopback_server) {
             return client.closed();
         }, 5s));
         // Streams 0, 4, 8, 12 and 16 were processed; 20 is the first that was not.
-        EXPECT_TRUE(client.goaway_ids() == (std::vector<std::optional<std::int64_t>>{std::nullopt, 20}));
+        EXPECT_TRUE(client.goaway_ids() == (std::vector<std::optional<ruvia::http_stream_id>>{std::nullopt, 20}));
         EXPECT_EQ(client.application_error(), std::optional(ruvia::http3_error_code::no_error));
         EXPECT_FALSE(client.transport_error().has_value());
     }
@@ -1015,7 +1016,7 @@ TEST(Ruvia, http3_test_client_rejects_a_certificate_for_another_server_name) {
 
 // The QUIC owner alone decides where DATA credit returns: its receive windows.
 TEST(Ruvia, http3_quic_connection_rejects_a_caller_credit_sink) {
-    constexpr ruvia::http3_received_data_credit_sink_type sink = [](void*, std::int64_t, std::size_t) noexcept {};
+    constexpr ruvia::http3_received_data_credit_sink_type sink = [](void*, ruvia::http_stream_id, std::size_t) noexcept {};
     EXPECT_THROW((void)ruvia::http3_quic_connection::client({.http3_ = {.received_data_credit_sink_ = sink}}), std::invalid_argument);
 }
 
@@ -1304,10 +1305,10 @@ ruvia::task<void> exercise_outbound_resumption(ruvia::event_loop loop, ruvia::ht
 class migration_relay final {
 public:
     migration_relay(const ruvia::event_loop& loop, asio::ip::udp::endpoint server) :
-        socket_(loop.io_context(), {asio::ip::address_v4::loopback(), 0}),
+        socket_(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0}),
         server_(server),
         done_(loop.worker()) {
-        asio::co_spawn(loop.executor(), serve(), [this](std::exception_ptr failure) {
+        asio::co_spawn(ruvia::asio_executor(loop), serve(), [this](std::exception_ptr failure) {
             failure_ = failure;
             complete_ = true;
             done_.notify();

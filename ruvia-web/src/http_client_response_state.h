@@ -16,37 +16,37 @@
 #include <vector>
 
 #include "connection_lifecycle.h"
-#include "http2_push.h"
-#include "http_client.h"
 #include "http_client_request_storage.h"
-#include "http_client_response_head.h"
-#include "http_client_types.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
-#include "http_message.h"
-#include "http_multiplexed_stream.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_response_body.h"
-#include "http_status.h"
-#include "http_tunnel.h"
 #include "io_operation.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
+#include "ruvia/http2_push.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_status.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http2_connection.h"
+#include "ruvia/http2_connection.h"
 #endif
 #ifdef RUVIA_ENABLE_HTTP3
-#include "http3_connection.h"
+#include "ruvia/http3_connection.h"
 #endif
 
 namespace ruvia::detail {
@@ -385,7 +385,7 @@ public:
     // A cold receive of `pin`'s response, bound to this handoff's scope;
     // `head_message` (static text) reports a failure before the head. Its
     // own `operation` interrupts only this wait.
-    [[nodiscard]] task<http_client_response> receive(http_client_response pin, std::string_view head_message, operation_options operation);
+    [[nodiscard]] scoped_task<http_client_response> receive(http_client_response pin, std::string_view head_message, operation_options operation);
     // The owner retires: its pending receives close, and once the response was
     // transferred the owner's handle no longer consumes it.
     void release(http_client_response& owner) noexcept;
@@ -425,13 +425,13 @@ private:
     // - read_datagram, write_datagram: pool operations outside both scopes
     //   that hold no pin. Only a capsule operation runs them, and it pins the
     //   response state for its whole duration.
-    static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
-    static task<void> write(void* target, std::string&& bytes, operation_options operation);
-    static task<void> finish(void* target, operation_options operation);
+    static scoped_task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
+    static scoped_task<void> write(void* target, std::string&& bytes, operation_options operation);
+    static scoped_task<void> finish(void* target, operation_options operation);
     static void abort(void* target, bool malformed) noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
-    static task<std::optional<http_tunnel_input>> read_datagram(void* target, operation_options operation);
-    static task<bool> write_datagram(void* target, std::string_view bytes, operation_options operation);
+    static scoped_task<std::optional<http_tunnel_input>> read_datagram(void* target, operation_options operation);
+    static scoped_task<bool> write_datagram(void* target, std::string_view bytes, operation_options operation);
 #endif
 };
 

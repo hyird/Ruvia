@@ -9,13 +9,13 @@
 #include <utility>
 
 #include "content_decoding_fixture.h"
-#include "http1_chunked_body.h"
-#include "http1_client_request.h"
-#include "http1_client_response.h"
-#include "http1_connection_plan.h"
-#include "http1_message_body.h"
-#include "http_client_response_head.h"
-#include "http_request_head_view.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_request_head_view.h"
 using namespace ruvia::test;
 
 #include <cstddef>
@@ -24,8 +24,8 @@ using namespace ruvia::test;
 #include <optional>
 #include <vector>
 
-#include "http_content_coding.h"
-#include "http_header.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
 
 namespace {
 

@@ -1,4 +1,4 @@
-#include "model_value.h"
+#include "ruvia/model_value.h"
 
 #include <algorithm>
 #include <array>
@@ -13,10 +13,10 @@
 #include <variant>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "byte_view.h"
-#include "http_date.h"
-#include "outbound_bytes.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_date.h"
+#include "ruvia/outbound_bytes.h"
 
 namespace ruvia::detail {
 

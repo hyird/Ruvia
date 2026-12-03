@@ -1,4 +1,4 @@
-#include "http_client_redirect.h"
+#include "ruvia/http_client_redirect.h"
 
 #include <array>
 #include <cstddef>
@@ -10,10 +10,10 @@
 #include <utility>
 #include <variant>
 
-#include "borrowed_text.h"
-#include "http_authority.h"
-#include "http_header.h"
 #include "http_uri_syntax.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_header.h"
 
 namespace ruvia {
 namespace {

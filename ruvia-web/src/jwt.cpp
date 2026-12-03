@@ -1,4 +1,4 @@
-#include "jwt.h"
+#include "ruvia/jwt.h"
 #ifdef RUVIA_ENABLE_JWT
 
 #include <algorithm>
@@ -19,13 +19,14 @@
 #include <variant>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "borrowed_text.h"
 #include "connection_lifecycle.h"
-#include "crypto.h"
-#include "http_header.h"
 #include "inline_storage.h"
-#include "model.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/crypto.h"
+#include "ruvia/http_header.h"
+#include "ruvia/json_codec.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia {
 

@@ -16,21 +16,21 @@
 
 #include <asio/cancellation_signal.hpp>
 
-#include "asio_bridge.h"
 #include "connection_scanner.h"
 #include "duplex_byte_transport.h"
-#include "http_io_buffer.h"
-#include "inbound_buffer.h"
-#include "lifetimebound.h"
-#include "operation_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_connection.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "server_options.h"
-#include "task.h"
-#include "task_scope.h"
-#include "websocket.h"
-#include "websocket_connection.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
 
 namespace ruvia::detail {
 
@@ -160,7 +160,7 @@ public:
     using peer_close_reason_type = std::string_view (*)(void*) noexcept;
     using protocol_type = const websocket_connection& (*)(void*) noexcept;
 
-    websocket_state(const worker_ref& worker, void* target, std::string_view subprotocol, read_type read, write_type write, close_type close, abort_type abort, peer_close_code_type peer_close_code, peer_close_reason_type peer_close_reason, protocol_type protocol) noexcept :
+    websocket_state(const worker_ref& worker, void* target, std::string_view subprotocol, read_type read, write_type write, close_type close, abort_type abort, peer_close_code_type peer_close_code, peer_close_reason_type peer_close_reason, protocol_type protocol) :
         worker_storage_(worker),
         worker_(&worker_storage_),
         target_(target),
@@ -190,14 +190,14 @@ public:
             throw std::logic_error("websocket lifetime has expired");
         }
     }
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options) &;
-    task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
-    task<void> close(websocket_close_options, operation_options) &;
+    [[nodiscard]] scoped_task<std::optional<websocket_message>> read(operation_options) &;
+    scoped_task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
+    scoped_task<void> close(websocket_close_options, operation_options) &;
     void abort() & noexcept;
     websocket_message_writer begin_text(websocket_send_options) &;
     websocket_message_writer begin_binary(websocket_send_options) &;
     websocket_message_writer begin_message(websocket_opcode, bool);
-    task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
+    scoped_task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
 
     [[nodiscard]] std::string_view subprotocol() const noexcept {
         if (!worker_->is_current()) {

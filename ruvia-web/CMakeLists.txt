@@ -71,46 +71,6 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_session.cpp
     )
 endif()
-# Keep the shared database sources whenever either driver is enabled; only the
-# driver-specific translation units and disabled features are omitted.
-if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_web_sources
-        src/db_client.cpp
-        src/db_executor.cpp
-        src/db_migration.cpp
-        src/db_pool.cpp
-        src/db_query.cpp
-        src/db_query_cache.cpp
-        src/db_query_compiler.cpp
-        src/db_repository.cpp
-        src/db_result.cpp
-        src/db_schema.cpp
-        src/db_slot_socket.cpp
-        src/db_transaction.cpp
-        src/worker_capabilities_db.cpp
-    )
-endif()
-if(RUVIA_ENABLE_MARIADB)
-    list(APPEND ruvia_web_sources
-        src/mariadb_driver.cpp
-        src/mariadb_prepared.cpp
-        src/mariadb_sql_text.cpp
-    )
-endif()
-if(RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_web_sources src/postgresql_driver.cpp)
-endif()
-if(RUVIA_ENABLE_REDIS)
-    list(APPEND ruvia_web_sources
-        src/redis_client.cpp
-        src/redis_codec.cpp
-        src/redis_executor.cpp
-        src/redis_orm.cpp
-        src/redis_pool.cpp
-        src/redis_subscription.cpp
-        src/worker_capabilities_redis.cpp
-    )
-endif()
 if(RUVIA_ENABLE_JWT)
     list(APPEND ruvia_web_sources src/jwt.cpp)
 endif()
@@ -132,77 +92,52 @@ target_link_libraries(ruvia-web
 )
 target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 
-foreach(_ruvia_feature IN ITEMS MARIADB POSTGRESQL REDIS JWT)
-    if(RUVIA_ENABLE_${_ruvia_feature})
-        target_compile_definitions(ruvia-web PUBLIC RUVIA_ENABLE_${_ruvia_feature})
-    endif()
-endforeach()
-
-if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-    target_compile_definitions(ruvia-web PUBLIC RUVIA_ENABLE_DATABASE)
+if(RUVIA_ENABLE_JWT)
+    target_compile_definitions(ruvia-web PUBLIC RUVIA_ENABLE_JWT)
 endif()
 
 ruvia_install_component(ruvia-web web)
 
 set(ruvia_web_headers
-    include/app.h
-    include/asio_ip_endpoint.h
-    include/client_transport_config.h
-    include/connection_transport.h
-    include/context.h
-    include/controller.h
-    include/crypto.h
-    include/dns_resolver.h
-    include/entity_storage.h
-    include/env.h
-    include/http_client.h
-    include/http_client_types.h
-    include/http_error.h
-    include/http_server.h
-    include/http_tunnel.h
-    include/inbound_buffer.h
-    include/middleware.h
-    include/model_binding.h
-    include/rate_limiting.h
-    include/request_stream.h
-    include/router.h
-    include/security_middleware.h
-    include/server_connection.h
-    include/server_observation.h
-    include/session.h
-    include/static_root.h
-    include/streaming.h
-    include/tcp_client.h
-    include/test_app.h
-    include/tls_certificate_store.h
-    include/tls_config.h
-    include/web_worker.h
-    include/websocket.h
-    include/worker_services.h
+    include/ruvia/app.h
+    include/ruvia/asio_ip_endpoint.h
+    include/ruvia/client_transport_config.h
+    include/ruvia/connection_transport.h
+    include/ruvia/context.h
+    include/ruvia/controller.h
+    include/ruvia/crypto.h
+    include/ruvia/dns_resolver.h
+    include/ruvia/env.h
+    include/ruvia/http_client.h
+    include/ruvia/http_client_types.h
+    include/ruvia/http_error.h
+    include/ruvia/http_server.h
+    include/ruvia/http_tunnel.h
+    include/ruvia/inbound_buffer.h
+    include/ruvia/middleware.h
+    include/ruvia/model_binding.h
+    include/ruvia/rate_limiting.h
+    include/ruvia/request_stream.h
+    include/ruvia/router.h
+    include/ruvia/security_middleware.h
+    include/ruvia/server_connection.h
+    include/ruvia/server_observation.h
+    include/ruvia/session.h
+    include/ruvia/static_root.h
+    include/ruvia/streaming.h
+    include/ruvia/tcp_client.h
+    include/ruvia/test_app.h
+    include/ruvia/tls_certificate_store.h
+    include/ruvia/tls_config.h
+    include/ruvia/web_worker.h
+    include/ruvia/websocket.h
+    include/ruvia/worker_services.h
 )
-if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_web_headers
-        include/db_config.h
-        include/db_entity.h
-        include/db_entity_codec.h
-        include/db_executor.h
-        include/db_migration.h
-        include/db_query.h
-        include/db_query_cache_store.h
-        include/db_repository.h
-        include/db_schema.h
-        include/db_sql_scan.h
-    )
-endif()
-if(RUVIA_ENABLE_REDIS)
-    list(APPEND ruvia_web_headers
-        include/redis_config.h
-        include/redis_executor.h
-        include/redis_orm.h
-    )
-endif()
 if(RUVIA_ENABLE_JWT)
-    list(APPEND ruvia_web_headers include/jwt.h)
+    list(APPEND ruvia_web_headers
+        include/ruvia/jwt.h
+        include/ruvia/jwt_model.h
+    )
 endif()
 ruvia_install_public_headers(web ${ruvia_web_headers})
 

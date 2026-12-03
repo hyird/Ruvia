@@ -9,9 +9,9 @@
 #include <span>
 #include <string_view>
 
-#include "byte_view.h"
 #include "http_advertisement_payload.h"
-#include "quic_varint.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/quic_varint.h"
 
 namespace ruvia::detail {
 
@@ -52,7 +52,7 @@ std::optional<http3_transport_result> http3_control_extension_output::peek(nghtt
     }
     const auto& current = frames_[write_frame_];
     const auto offered = (std::min)(current.bytes_.size() - current.written_, max_bytes);
-    output.stream_id_ = control_id;
+    output.stream_id_ = static_cast<http_stream_id>(control_id);
     output.buffers_[0] = {current.bytes_.data() + current.written_, offered};
     output.buffer_count_ = 1;
     output.fin_ = false;

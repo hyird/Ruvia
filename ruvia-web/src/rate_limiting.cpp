@@ -1,4 +1,4 @@
-#include "rate_limiting.h"
+#include "ruvia/rate_limiting.h"
 
 #include <algorithm>
 #include <array>
@@ -16,15 +16,15 @@
 #include <string_view>
 #include <utility>
 
-#include "context.h"
 #include "context_access.h"
-#include "crypto.h"
-#include "decimal_text.h"
-#include "http_error.h"
-#include "http_response.h"
-#include "ip_address.h"
 #include "rate_limit.h"
-#include "timeout_duration.h"
+#include "ruvia/context.h"
+#include "ruvia/crypto.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_response.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/timeout_duration.h"
 
 namespace ruvia::detail {
 

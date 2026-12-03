@@ -34,14 +34,14 @@
 #include <asio/write.hpp>
 
 #include "backend_client_fixture.h"
-#include "db_executor.h"
-#include "db_query.h"
-#include "db_query_cache_store.h"
-#include "db_repository.h"
-#include "event_loop.h"
-#include "redis_orm.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_query_cache_store.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/redis_orm.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 // Removing a query-result cache id must drop every result a repository builder

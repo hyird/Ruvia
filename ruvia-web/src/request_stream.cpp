@@ -1,4 +1,4 @@
-#include "request_stream.h"
+#include "ruvia/request_stream.h"
 
 #include <exception>
 #include <optional>
@@ -9,18 +9,18 @@
 #include <utility>
 #include <vector>
 
-#include "context.h"
 #include "context_access.h"
-#include "http1_server_response.h"
-#include "http_error.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_tunnel.h"
 #include "io_operation.h"
-#include "operation_scope.h"
 #include "route_table.h"
-#include "streaming.h"
-#include "websocket.h"
+#include "ruvia/context.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/streaming.h"
+#include "ruvia/websocket.h"
 
 namespace ruvia::detail {
 
@@ -175,7 +175,7 @@ bool request_stream::tunnel_requested() const noexcept {
     return accept_tunnel_ != nullptr;
 }
 
-task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
+scoped_task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
     return operation_scope_.attach(accept_tunnel_impl(status, config));
 }
 
@@ -196,7 +196,7 @@ task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel_impl(htt
     co_return co_await (*accept_tunnel_)(status, config);
 }
 
-task<websocket_accept_result> request_stream::accept_websocket(websocket_route_config config) & {
+scoped_task<websocket_accept_result> request_stream::accept_websocket(websocket_route_config config) & {
     return operation_scope_.attach(accept_websocket_impl(std::move(config)));
 }
 

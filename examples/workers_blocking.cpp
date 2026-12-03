@@ -18,10 +18,10 @@
 #include <thread>
 #include <utility>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "controller.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
 namespace {
 
 // One instance per worker, touched only from that worker's thread: no locks.

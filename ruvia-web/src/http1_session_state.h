@@ -11,6 +11,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -26,18 +27,19 @@
 #include <asio/socket_base.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
-#include "borrowed_text.h"
 #include "connection_scanner.h"
-#include "event_loop.h"
-#include "http1_connection_plan.h"
-#include "http1_server_request.h"
-#include "http1_server_response.h"
-#include "http_io_buffer.h"
-#include "http_request.h"
 #include "io_operation.h"
-#include "ip_address.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_request.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_request.h"
+#include "ruvia/ip_address.h"
 #include "server_socket_stream.h"
 
 #if defined(__linux__)
@@ -435,22 +437,41 @@ private:
     bool truncated_;
 };
 
+[[nodiscard]] inline std::invalid_argument make_http1_response_head_exception(::ruvia::http_response_head_error error) {
+    switch (error) {
+        case ::ruvia::http_response_head_error::response_plan_mismatch:
+            return std::invalid_argument("HTTP/1 response write plan does not match response");
+        case ::ruvia::http_response_head_error::invalid_state:
+            return std::invalid_argument("HTTP/1 response head is not valid for the current state");
+        case ::ruvia::http_response_head_error::closed:
+            return std::invalid_argument("HTTP/1 connection is closed");
+        case ::ruvia::http_response_head_error::peer_stream_limit_reached:
+        case ::ruvia::http_response_head_error::invalid_message:
+            return std::invalid_argument("HTTP/1 response head cannot be serialized");
+    }
+    return std::invalid_argument("HTTP/1 response head cannot be serialized");
+}
+
 // A route's buffered response broke the HTTP/1 final-response rules, so it
 // cannot be committed. The session replaces it through the exception handler
 // on a closing connection before preparing the response for the wire.
 class http1_rejected_final_response final {
 public:
-    [[nodiscard]] http1_response_head_error exception() const noexcept {
+    [[nodiscard]] constexpr ::ruvia::http_response_head_error error() const noexcept {
         return error_;
+    }
+
+    [[nodiscard]] std::invalid_argument exception() const {
+        return make_http1_response_head_exception(error_);
     }
 
 private:
     friend class http1_session_request_completion;
 
-    explicit http1_rejected_final_response(::ruvia::http1_response_head_error error) noexcept :
-        error_(std::move(error)) {}
+    explicit constexpr http1_rejected_final_response(::ruvia::http_response_head_error error) noexcept :
+        error_(error) {}
 
-    ::ruvia::http1_response_head_error error_;
+    ::ruvia::http_response_head_error error_;
 };
 
 // One terminal result for a dispatched HTTP/1 request. Wire ownership,
@@ -491,8 +512,8 @@ public:
         return http1_session_request_completion(http1_committed_stream_response(status, true), connection_plan.require_close(), http1_request_buffer_completion(http1_request_buffer_discarded{}));
     }
 
-    [[nodiscard]] static http1_session_request_completion make_rejected_final_response(http1_request_connection_plan connection_plan, ::ruvia::http1_response_head_error error) noexcept {
-        return http1_session_request_completion(http1_rejected_final_response(std::move(error)), connection_plan.require_close(), http1_request_buffer_completion(http1_request_buffer_discarded{}));
+    [[nodiscard]] static http1_session_request_completion make_rejected_final_response(http1_request_connection_plan connection_plan, ::ruvia::http_response_head_error error) noexcept {
+        return http1_session_request_completion(http1_rejected_final_response(error), connection_plan.require_close(), http1_request_buffer_completion(http1_request_buffer_discarded{}));
     }
 
     [[nodiscard]] constexpr const http1_buffered_response_ready* buffered_response() const& noexcept {

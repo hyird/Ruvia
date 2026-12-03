@@ -1,4 +1,4 @@
-#include "server_connection.h"
+#include "ruvia/server_connection.h"
 
 #include <cstddef>
 #include <exception>
@@ -13,21 +13,21 @@
 #include <asio/cancellation_signal.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "byte_view.h"
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http_tunnel_session.h"
-#include "inbound_buffer.h"
 #include "io_operation.h"
 #include "ip_address_conversion.h"
-#include "operation_scope.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "task.h"
 #include "transport_stream_end.h"
 #include "worker_connections.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 
@@ -151,7 +151,7 @@ private:
 
 namespace ruvia {
 
-server_connection::server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) noexcept :
+server_connection::server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) :
     connection_endpoints(fields.endpoints_),
     worker_(worker_value),
     target_(target),
@@ -174,7 +174,7 @@ void server_connection::require_active() const {
     }
 }
 
-task<std::optional<std::span<const std::byte>>> server_connection::read(operation_options operation) & {
+scoped_task<std::optional<std::span<const std::byte>>> server_connection::read(operation_options operation) & {
     require_active();
     return operations_.attach(read_(target_, read_active_, std::move(operation)));
 }
@@ -187,7 +187,7 @@ task<std::optional<std::string_view>> server_connection::read_text(operation_opt
     co_return as_chars(*chunk);
 }
 
-task<void> server_connection::write(outbound_bytes bytes, operation_options operation) & {
+scoped_task<void> server_connection::write(outbound_bytes bytes, operation_options operation) & {
     require_active();
     if (send_ended_) {
         throw std::logic_error("server connection send direction has ended");
@@ -195,7 +195,7 @@ task<void> server_connection::write(outbound_bytes bytes, operation_options oper
     return operations_.attach(write_(target_, std::move(bytes).take_string(), write_active_, send_ended_, std::move(operation)));
 }
 
-task<void> server_connection::finish(operation_options operation) & {
+scoped_task<void> server_connection::finish(operation_options operation) & {
     require_active();
     return operations_.attach(finish_(target_, write_active_, send_ended_, std::move(operation)));
 }

@@ -4,9 +4,9 @@
 #include <string_view>
 #include <type_traits>
 
-#include "borrowed_text.h"
 #include "http_field_kind.h"
-#include "http_header.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_header.h"
 
 namespace ruvia::detail {
 

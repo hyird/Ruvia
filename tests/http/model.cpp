@@ -1,4 +1,4 @@
-#include "model.h"
+#include "ruvia/model.h"
 
 #include <gtest/gtest.h>
 

@@ -1,4 +1,4 @@
-#include "http_range.h"
+#include "ruvia/http_range.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
-#include "decimal_text.h"
-#include "http_content_negotiation.h"
 #include "http_field_text.h"
-#include "http_header.h"
-#include "http_multipart.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
 
 namespace ruvia {
 namespace {

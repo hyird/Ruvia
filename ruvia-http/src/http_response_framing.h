@@ -5,12 +5,12 @@
 #include <type_traits>
 #include <variant>
 
-#include "http1_server_response.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
-#include "http_response.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_response.h"
 
 // Final-response control and Content-Length framing decided before any wire
 // encoding: the HTTP/1 Connection/Upgrade commit, the HTTP/2 and HTTP/3
@@ -44,7 +44,7 @@ public:
     }
 
 private:
-    friend http1_final_response_control http1_final_response_control_plan(const http_response&);
+    friend std::variant<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response&) noexcept;
 
     http1_final_response_control(http_connection_options connection_options, http_upgrade_protocols upgrade_protocols) noexcept :
         connection_options_(connection_options),
@@ -58,13 +58,13 @@ private:
 // Success owns the parsed repeated Connection and Upgrade fields. http_response
 // already rejects a non-final status and malformed Connection, Upgrade and TE
 // fields on insertion; these checks keep the commit self-contained.
-[[nodiscard]] inline http1_final_response_control http1_final_response_control_plan(const http_response& response) {
+[[nodiscard]] inline std::variant<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response& response) noexcept {
     const auto status_code = response.status();
     if (!status_code.is_final()) {
-        throw http1_response_head_error("invalid final HTTP response status");
+        return http_response_head_error::invalid_message;
     }
     if (!response_transfer_encoding_replaceable(response)) {
-        throw http1_response_head_error("HTTP response Transfer-Encoding must be exactly chunked");
+        return http_response_head_error::invalid_message;
     }
 
     http_connection_options connection_options;
@@ -74,12 +74,12 @@ private:
             switch (http_response_header_access::known_bit(header)) {
                 case response_header_connection:
                     if (connection_options.parse_field(header.value(), http_connection_field_role::sender) != http_field_list_parse_status::ok) {
-                        throw http1_response_head_error("invalid HTTP Connection header");
+                        return http_response_head_error::invalid_message;
                     }
                     break;
                 case response_header_upgrade:
                     if (upgrade_protocols.parse_field(header.value(), http_field_list_role::sender) != http_field_list_parse_status::ok) {
-                        throw http1_response_head_error("invalid HTTP Upgrade header");
+                        return http_response_head_error::invalid_message;
                     }
                     break;
                 default:
@@ -89,7 +89,7 @@ private:
     }
     // RFC 9110 §15.5.22: a 426 response MUST send an Upgrade field.
     if (status_code == http_status::upgrade_required && !upgrade_protocols.has_protocol()) {
-        throw http1_response_head_error("Upgrade Required response requires an Upgrade protocol");
+        return http_response_head_error::invalid_message;
     }
     return http1_final_response_control(connection_options, upgrade_protocols);
 }

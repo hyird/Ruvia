@@ -21,14 +21,14 @@
 #include <asio/write.hpp>
 
 #include "content_decoding_fixture.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http_client.h"
 #include "http_server_fixture.h"
-#include "task_scope.h"
-#include "websocket_handshake.h"
-#include "worker_signal.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_client.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 namespace {
 void exercise_client(bool reset_peer, bool secure = false) {
@@ -108,7 +108,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
                             EXPECT_TRUE(connection.submit_reset(1, ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
                         }
                         request_lease.emplace(std::move(*request));
-                    } else if (auto* data = event->tunnel_data()) {
+                    } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         websocket_input.append(data->bytes());
                         (void)std::move(*data).take_credit();
                         while (auto ws_event = websocket->next_event()) {
@@ -256,7 +256,7 @@ void exercise_closing_peer(closing_peer behavior) {
                         EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(submitted));
                         request.emplace(std::move(*head));
                         websocket.emplace(websocket_input);
-                    } else if (auto* data = event->tunnel_data()) {
+                    } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         websocket_input.append(data->bytes());
                         (void)std::move(*data).take_credit();
                         while (auto frame = websocket->next_event()) {

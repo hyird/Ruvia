@@ -10,12 +10,12 @@
 #include <string>
 #include <string_view>
 
-#include "borrowed_text.h"
-#include "decimal_text.h"
 #include "http_field_text.h"
-#include "http_header.h"
-#include "http_protocol.h"
-#include "http_status.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 

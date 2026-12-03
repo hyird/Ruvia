@@ -15,10 +15,12 @@
 #include <string>
 #include <string_view>
 
-#include "app.h"
-#include "borrowed_text.h"
-#include "controller.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/model_binding.h"
 static bool has_ruvia_code_prefix(const ruvia::string& code) {
     return code.view().starts_with("CY-");
 }

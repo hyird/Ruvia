@@ -22,16 +22,16 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "security_middleware.h"
-#include "session.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/session.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 // Application-wide response policy (CORS, access log, session commit) on the
 // heads that do not pass through the buffered response tail: response streams
@@ -80,9 +80,37 @@ public:
     }
 };
 
-#ifdef RUVIA_ENABLE_REDIS
+class noop_session_store final : public ruvia::session_store {
+public:
+    ruvia::task<std::optional<std::string>> load(std::string, ruvia::operation_options) override {
+        co_return std::nullopt;
+    }
+    ruvia::task<bool> save(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
+    ruvia::task<bool> rotate(std::string, std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
+    ruvia::task<bool> destroy(std::string, ruvia::operation_options) override {
+        co_return true;
+    }
+};
+
+class noop_session_middleware final {
+public:
+    noop_session_middleware() :
+        inner_(std::make_shared<noop_session_store>()) {}
+
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
+        return inner_.invoke(c, next_value);
+    }
+
+private:
+    ruvia::session_middleware inner_;
+};
+
 // Clears the session bound by the enclosing session_middleware, then lets the
-// route continue. No cookie was presented, so the commit touches no Redis key.
+// route continue. No cookie was presented, so the commit touches no store key.
 class session_clearing_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
@@ -90,7 +118,6 @@ public:
         co_await next_value();
     }
 };
-#endif
 
 std::atomic<int> head_loop_writes{0};
 std::atomic<bool> head_loop_aborted{false};
@@ -131,9 +158,7 @@ class response_policy_routes final {
     RUVIA_GET_WS("/policy-websocket", websocket);
     RUVIA_CONNECT("policy-target.test:443", tunnel);
     RUVIA_CONNECT("denied-target.test:443", tunnel, connect_denying_middleware);
-#ifdef RUVIA_ENABLE_REDIS
-    RUVIA_CONNECT("session-target.test:443", tunnel, (ruvia::http_tunnel_route_config{}), ruvia::session_middleware, session_clearing_middleware);
-#endif
+    RUVIA_CONNECT("session-target.test:443", tunnel, (ruvia::http_tunnel_route_config{}), noop_session_middleware, session_clearing_middleware);
     RUVIA_ROUTES_END
 
     ruvia::task<void> stream(ruvia::context& context_value) {
@@ -655,7 +680,6 @@ TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
     }
 }
 
-#ifdef RUVIA_ENABLE_REDIS
 TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
@@ -667,7 +691,6 @@ TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
     // The cleared session's expiring cookie is part of the tunnel's only head.
     EXPECT_TRUE(lower_head(output).find("\r\nset-cookie: sid=;") != std::string::npos);
 }
-#endif
 
 TEST(Ruvia, http_server_fixture_reservations_stay_bound_without_accepting_clients) {
     auto& io = ruvia::test::new_test_io_context();

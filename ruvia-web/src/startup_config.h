@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "borrowed_text.h"
-#include "ip_address.h"
-#include "stop_token.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/stop_token.h"
 
 // Startup-only configuration checks and the named worker capability
 // registry (HTTP client, database and Redis aliases). Nothing here runs on the

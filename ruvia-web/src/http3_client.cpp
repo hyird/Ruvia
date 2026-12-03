@@ -23,39 +23,39 @@
 #include <asio/ip/udp.hpp>
 #include <openssl/ssl.h>
 
-#include "asio_bridge.h"
-#include "borrowed_text.h"
-#include "byte_view.h"
 #include "client_happy_eyeballs.h"
 #include "client_host_resolver.h"
 #include "client_tls.h"
-#include "crypto.h"
 #include "http3_client_connection.h"
-#include "http3_connection.h"
-#include "http3_quic_connection.h"
 #include "http3_quic_driver.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_priority.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
-#include "http_response_body.h"
 #include "inline_storage.h"
-#include "ip_address.h"
 #include "ip_address_conversion.h"
-#include "operation_options.h"
-#include "pool_lease.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/crypto.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "tls.h"
-#include "worker_cancellation.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
 #ifdef RUVIA_ENABLE_HTTP3
 
 namespace ruvia::detail {
@@ -211,7 +211,7 @@ public:
         http_client_response_state& response_;
         operation_deadline timeout_;
         worker_signal signal_;
-        std::int64_t id_{-1};
+        std::optional<http_stream_id> id_;
         std::uint64_t cancellation_id_{};
         std::optional<error_code> error_;
         std::exception_ptr failure_;
@@ -335,7 +335,7 @@ public:
             if (item == preserve) {
                 continue;
             }
-            if (item->id_ >= 0 || item->response_.informational_active()) {
+            if (item->id_.has_value() || item->response_.informational_active()) {
                 item->response_.request_informational_stop();
             }
             if (code != make_error_code(http_client_errc::closing)) {
@@ -343,7 +343,7 @@ public:
                 if ((item->done_ && (!output || output->ended_ || output->stopped_ || item->request_end_flushed_)) || item->retry_) {
                     continue;
                 }
-                if (item->id_ < 0 && connecting_stream_ != item) {
+                if (!item->id_.has_value() && connecting_stream_ != item) {
                     continue;
                 }
                 if (draining_ && code == make_error_code(http_client_errc::io_error) && !item->response_.head_ready_ && item->response_.output() == nullptr) {
@@ -354,7 +354,7 @@ public:
             if (!item->error_) {
                 item->error_ = code;
             }
-            if (auto* output = item->response_.output(); output && item->id_ >= 0) {
+            if (auto* output = item->response_.output(); output && item->id_.has_value()) {
                 output->stop();
             }
         }
@@ -447,8 +447,8 @@ public:
     void cancel(stream& item, error_code code) noexcept {
         item.error_ = code;
         item.response_.request_informational_stop();
-        if (quic_ && item.id_ >= 0) {
-            quic_->reset_stream(item.id_, http3_error_code::request_cancelled);
+        if (quic_ && item.id_.has_value()) {
+            quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
         }
         if (auto* output = item.response_.output()) {
             output->stop();
@@ -458,7 +458,7 @@ public:
         }
         wake();
     }
-    stream* find(std::int64_t id) noexcept {
+    stream* find(http_stream_id id) noexcept {
         for (auto* item : streams_) {
             if (item->id_ == id) {
                 return item;
@@ -474,7 +474,7 @@ public:
         }
         if (quic_ && response.connection_generation_ == generation_) {
             writer_.notify();
-            if (auto* item = find(static_cast<std::int64_t>(response.stream_id_))) {
+            if (auto* item = find(response.stream_id_)) {
                 try {
                     read_progress(*item);
                 } catch (...) {
@@ -490,13 +490,13 @@ public:
         auto& connection = quic_->http3();
         if (request.is_tunnel()) {
             if (const auto* websocket = request.websocket()) {
-                require_accepted(connection.submit_websocket_request_head(item.id_, websocket->negotiation_, "https", request.tunnel_authority(), prepared.target_.view(), headers, request.options_.field_source_));
+                require_accepted(connection.submit_websocket_request_head(*item.id_, websocket->negotiation_, "https", request.tunnel_authority(), prepared.target_.view(), headers, request.options_.field_source_));
             } else if (request.tunnel_protocol().empty()) {
                 const http_request_head_view head{.method_ = "CONNECT", .authority_ = request.tunnel_authority(), .headers_ = headers, .field_source_ = request.options_.field_source_};
-                require_accepted(connection.submit_request_head(item.id_, head));
+                require_accepted(connection.submit_request_head(*item.id_, head));
             } else {
                 const http_request_head_view head{.method_ = "CONNECT", .protocol_ = request.tunnel_protocol(), .scheme_ = "https", .authority_ = request.tunnel_authority(), .target_ = prepared.target_, .headers_ = headers, .field_source_ = request.options_.field_source_};
-                require_accepted(connection.submit_request_head(item.id_, head));
+                require_accepted(connection.submit_request_head(*item.id_, head));
             }
             return;
         }
@@ -510,7 +510,7 @@ public:
             .expectation_ = request.expectation(),
             .field_source_ = request.options_.field_source_
         };
-        require_accepted(connection.submit_request_head(item.id_, head));
+        require_accepted(connection.submit_request_head(*item.id_, head));
     }
     // An event of a stream nobody reads is dropped; a DATA event returns its
     // credit as it is destroyed.
@@ -524,11 +524,11 @@ public:
             consume_stream_event(*item, value);
         } catch (...) {
             item->failure_ = std::current_exception();
-            quic_->reset_stream(item->id_, http3_error_code::message_error);
+            quic_->reset_stream(*item->id_, http3_error_code::message_error);
         }
         item->signal_.notify();
     }
-    void consume_stream_event(stream& item, http3_informational_head_event& value) {
+    void consume_stream_event(stream& item, http_stream_informational_head_event& value) {
         if (item.retry_425_) {
             return;
         }
@@ -537,7 +537,7 @@ public:
         item.response_.retain_informational(head.status(), std::move(head).take_headers(), content_signal);
         read_progress(item);
     }
-    void consume_stream_event(stream& item, http3_response_head_event& value) {
+    void consume_stream_event(stream& item, http_stream_response_head_event& value) {
         if (item.retry_425_) {
             return;
         }
@@ -568,7 +568,7 @@ public:
         }
         read_progress(item);
     }
-    void consume_stream_event(stream& item, http3_data_event& value) {
+    void consume_stream_event(stream& item, http_stream_data_event& value) {
         auto& response = item.response_;
         // Credit not retained below returns when this scope ends.
         auto credit = std::move(value).take_credit();
@@ -593,7 +593,7 @@ public:
         }
         item.timer_.read_deadline_.reset();
     }
-    void consume_stream_event(stream& item, const http3_message_end_event& value) {
+    void consume_stream_event(stream& item, const http_stream_message_end_event& value) {
         auto& response = item.response_;
         if (const auto trailers = value.trailers(); !trailers.empty() && !item.retry_425_) {
             retain_http_client_trailers(response, trailers);
@@ -643,7 +643,7 @@ public:
     }
     // The server did not process the request (RFC 9114 §4.1.1, §5.2). The
     // codec cancels the stream itself and publishes nothing more for it.
-    void consume_stream_event(stream& item, const http3_request_unprocessed_event&) {
+    void consume_stream_event(stream& item, const http_stream_request_unprocessed_event&) {
         auto& response = item.response_;
         if (response.head_ready_ || (!draining_ && response.output() != nullptr)) {
             fail_closed_stream(item, http3_error_code::request_rejected);
@@ -656,12 +656,13 @@ public:
             output->stop();
         }
     }
-    void consume_stream_event(stream& item, const http3_stream_closed_event& value) {
+    void consume_stream_event(stream& item, const http_stream_closed_event& value) {
         auto& response = item.response_;
-        const auto error = value.error();
+        const auto code = value.error_as<http3_error_code>();
+        const std::optional<http3_error_code> error = code == http3_error_code::no_error ? std::nullopt : std::optional<http3_error_code>(code);
         if (!error && item.request_end_submitted_) {
-            // A clean QUIC stream close confirms both wire halves, even while
-            // the upload driver is queued behind this receive completion.
+            // An H3_NO_ERROR close after request FIN confirms the stream's
+            // wire retirement while the upload driver may still be queued.
             item.request_end_flushed_ = true;
             if (response.tunnel_ && response.tunnel_->accepted_ && response.tunnel_->receive_ended_) {
                 item.done_ = true;
@@ -700,7 +701,7 @@ public:
         response.http3_datagram_bytes_ += payload_bytes;
         response.body_signal_.notify();
     }
-    task<void> deliver_informational(std::int64_t id, http_client_response_state* response, operation_deadline timeout) {
+    task<void> deliver_informational(http_stream_id id, http_client_response_state* response, operation_deadline timeout) {
         struct callback_guard final {
             session& owner_;
             http_client_response_state* response_;
@@ -769,7 +770,7 @@ public:
                     response.retain_reference();
                     ++borrowed_operations_;
                     try {
-                        pool_.tasks().spawn(deliver_informational(item->id_, &response, item->timeout_));
+                        pool_.tasks().spawn(deliver_informational(*item->id_, &response, item->timeout_));
                     } catch (...) {
                         response.finish_informational(std::current_exception());
                         --borrowed_operations_;
@@ -793,10 +794,22 @@ public:
                 consume_event(*datagram);
             } else if (event->goaway()) {
                 // Streams the server will not process arrive as
-                // http3_request_unprocessed_event.
+                // http_stream_request_unprocessed_event.
                 draining_ = true;
             } else if (auto* origins = event->origin_advertisement()) {
                 pool_.advertisements().retain(index_, http_protocol_version::http3, std::move(*origins));
+            }
+        }
+        for (auto* item : streams_) {
+            if (!item->id_.has_value() || !item->request_end_submitted_ || item->request_end_flushed_ || item->error_ || item->failure_ || item->retry_ || item->write_stopped_) {
+                continue;
+            }
+            if (quic_->http3().output_flushed(*item->id_)) {
+                item->request_end_flushed_ = true;
+                if (item->response_.tunnel_ && item->response_.tunnel_->accepted_ && item->response_.tunnel_->receive_ended_) {
+                    item->done_ = true;
+                    item->signal_.notify();
+                }
             }
         }
         if (auto* entry = shared_tls_.find(route_); entry != nullptr && entry->session_) {
@@ -985,7 +998,7 @@ public:
         }
         const auto has_active_streams = [this, &item]() noexcept {
             for (const auto* existing : streams_) {
-                if (existing != &item && existing->id_ >= 0 && !existing->done_ && !existing->retry_) {
+                if (existing != &item && existing->id_.has_value() && !existing->done_ && !existing->retry_) {
                     return true;
                 }
             }
@@ -1183,7 +1196,7 @@ public:
         item.timer_.write_deadline_ = item.response_.effective_write_timeout_ ? std::optional(deadline_after(item.response_.effective_write_timeout_->value())) : std::nullopt;
         schedule(item);
         writer_.notify();
-        while ((!item.request_end_flushed_ && !quic_->http3().output_flushed(item.id_)) || packet_pending_) {
+        while ((!item.request_end_flushed_ && !quic_->http3().output_flushed(*item.id_)) || packet_pending_) {
             check(item);
             if (item.retry_ || (item.write_stopped_ && (!item.request_end_submitted_ || item.stop_sending_error_ != http3_error_code::no_error))) {
                 break;
@@ -1191,7 +1204,7 @@ public:
             co_await changed_.wait();
         }
         check(item);
-        if (item.request_end_submitted_ && !item.retry_ && quic_->http3().output_flushed(item.id_) && !packet_pending_) {
+        if (item.request_end_submitted_ && !item.retry_ && quic_->http3().output_flushed(*item.id_) && !packet_pending_) {
             item.request_end_flushed_ = true;
         }
         item.timer_.write_deadline_.reset();
@@ -1216,7 +1229,7 @@ public:
                 item.timer_.write_deadline_.reset();
                 co_return false;
             }
-            const auto sent = quic_->http3().submit_data(item.id_, bytes);
+            const auto sent = quic_->http3().submit_data(*item.id_, bytes);
             if (sent.status_ == http_data_submit_status::closed || sent.status_ == http_data_submit_status::invalid_message) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
             }
@@ -1238,11 +1251,11 @@ public:
                 co_await item.signal_.wait();
             }
         }
-        auto outstanding = quic_->http3().unacknowledged_data_bytes(item.id_);
+        auto outstanding = quic_->http3().unacknowledged_data_bytes(*item.id_);
         while (outstanding != 0 && !stopped()) {
             check(item);
             co_await item.signal_.wait();
-            const auto remaining = quic_->http3().unacknowledged_data_bytes(item.id_);
+            const auto remaining = quic_->http3().unacknowledged_data_bytes(*item.id_);
             if (remaining < outstanding && item.response_.effective_write_timeout_) {
                 item.timer_.write_deadline_ = deadline_after(item.response_.effective_write_timeout_->value());
                 schedule(item);
@@ -1728,8 +1741,8 @@ void http3_client_connection::abandon(http_client_response_state& response, bool
     for (auto* item : self.streams_) {
         if (&item->response_ == &response) {
             self.cancel(*item, std::make_error_code(std::errc::operation_canceled));
-            if (malformed && item->id_ >= 0 && self.quic_) {
-                self.quic_->reset_stream(item->id_, http3_error_code::message_error);
+            if (malformed && item->id_.has_value() && self.quic_) {
+                self.quic_->reset_stream(*item->id_, http3_error_code::message_error);
             }
             return;
         }
@@ -1777,8 +1790,8 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         ~registration() {
             item_.timer_.cancel();
             owner_.release(item_.response_);
-            if (item_.id_ >= 0 && !item_.done_ && owner_.quic_ && item_.response_.connection_generation_ == owner_.generation_) {
-                owner_.quic_->reset_stream(item_.id_, http3_error_code::request_cancelled);
+            if (item_.id_.has_value() && !item_.done_ && owner_.quic_ && item_.response_.connection_generation_ == owner_.generation_) {
+                owner_.quic_->reset_stream(*item_.id_, http3_error_code::request_cancelled);
                 owner_.writer_.notify();
             }
             if (auto* output = item_.response_.output()) {
@@ -1860,7 +1873,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             }
             std::size_t active = 0;
             for (const auto* other : self.streams_) {
-                active += other->id_ >= 0 && other != &item;
+                active += other->id_.has_value() && other != &item;
             }
             if (active < self.pool_.config().http3_.max_concurrent_streams_) {
                 if (auto id = self.quic_->open_request_stream()) {
@@ -1872,7 +1885,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         }
         admission_timer.cancel();
         if (!item.retry_) {
-            response.stream_id_ = static_cast<std::uint64_t>(item.id_);
+            response.stream_id_ = *item.id_;
             const bool reused = self.requests_++ != 0;
             self.capture_connection_info(response, reused);
             item.early_ = !self.quic_->handshake_completed();
@@ -1885,7 +1898,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                 if (!request.body().empty()) {
                     (void)co_await self.send_body(item, request.body());
                     if (!item.retry_ && !item.write_stopped_) {
-                        require_accepted(self.quic_->http3().finish_request(item.id_));
+                        require_accepted(self.quic_->http3().finish_request(*item.id_));
                         item.request_end_submitted_ = true;
                         co_await self.flush_stream(item);
                     }
@@ -1903,15 +1916,15 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                         return self.send_body(item, chunk);
                     }, [&]() -> task<bool> {
                         const inline_http_header_views trailers(request.upload() != nullptr ? std::span<const http_header>(request.upload()->trailers_) : std::span<const http_header>{});
-                        require_accepted(self.quic_->http3().finish_request(item.id_, trailers.view()));
+                        require_accepted(self.quic_->http3().finish_request(*item.id_, trailers.view()));
                         item.request_end_submitted_ = true;
                         co_await self.flush_stream(item);
                         co_return true;
                     });
-                    if (request.upload() != nullptr && request.upload()->abandoned_ && !output->ended_ && item.id_ >= 0) {
+                    if (request.upload() != nullptr && request.upload()->abandoned_ && !output->ended_ && item.id_.has_value()) {
                         // Only the sending half ends; the response keeps
                         // arriving (RFC 9114 section 4.1).
-                        self.quic_->reset_send_stream(item.id_, http3_error_code::no_error);
+                        self.quic_->reset_send_stream(*item.id_, http3_error_code::no_error);
                         self.writer_.notify();
                     }
                     if (response.tunnel_ && response.tunnel_->accepted_ && response.tunnel_->receive_ended_ && (output->ended_ || output->stopped_)) {
@@ -1924,7 +1937,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                 }
                 self.check(item);
             } catch (...) {
-                self.quic_->reset_stream(item.id_, http3_error_code::request_cancelled);
+                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
                 self.writer_.notify();
                 throw;
             }
@@ -1933,23 +1946,23 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             co_return true;
         }
         if (self.usable()) {
-            if ((!may_send_early && !item.rejected_) || attempt != 0 || (item.id_ >= 0 && request.output() != nullptr)) {
+            if ((!may_send_early && !item.rejected_) || attempt != 0 || (item.id_.has_value() && request.output() != nullptr)) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early request replay exhausted");
             }
-            if (!self.early_rejected_ && !item.rejected_ && item.id_ >= 0) {
-                self.quic_->reset_stream(item.id_, http3_error_code::request_cancelled);
+            if (!self.early_rejected_ && !item.rejected_ && item.id_.has_value()) {
+                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
             }
         } else {
-            if (attempt != 0 || (item.id_ >= 0 && request.output() != nullptr)) {
+            if (attempt != 0 || (item.id_.has_value() && request.output() != nullptr)) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 request was not processed by the server (GOAWAY)");
             }
             // The codec already cancelled an unprocessed stream.
-            if (item.id_ >= 0 && self.quic_ && !item.rejected_) {
-                self.quic_->reset_stream(item.id_, http3_error_code::request_cancelled);
+            if (item.id_.has_value() && self.quic_ && !item.rejected_) {
+                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
                 self.writer_.notify();
             }
         }
-        item.id_ = -1;
+        item.id_.reset();
         self.changed_.notify();
         item.done_ = false;
         item.retry_ = false;
@@ -2116,11 +2129,11 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
     }
     auto& self = *session_;
     session::operation_lease borrowed(self);
-    auto* item = self.find(static_cast<std::int64_t>(response.stream_id_));
+    auto* item = self.find(response.stream_id_);
     if (!item || &item->response_ != &response || response.connection_generation_ != self.generation_ || !response.tunnel_ || !response.tunnel_->accepted_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream is closed");
     }
-    if (bytes.size() > self.quic_->max_datagram_payload_size(item->id_) || !response.http3_native_datagrams_) {
+    if (bytes.size() > self.quic_->max_datagram_payload_size(*item->id_) || !response.http3_native_datagrams_) {
         co_return false;
     }
     const auto bound = item->timeout_.constrained_by(response.effective_write_timeout_);
@@ -2133,7 +2146,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
         });
     }
     for (;;) {
-        item = self.find(static_cast<std::int64_t>(response.stream_id_));
+        item = self.find(response.stream_id_);
         if (!item || &item->response_ != &response || response.connection_generation_ != self.generation_) {
             response.rethrow_response_failure();
             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
@@ -2143,7 +2156,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
             self.cancel(*item, std::make_error_code(std::errc::timed_out));
             throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 datagram output timeout");
         }
-        const auto status = self.quic_->submit_datagram(item->id_, bytes);
+        const auto status = self.quic_->submit_datagram(*item->id_, bytes);
         if (status == http3_quic_status::accepted) {
             self.writer_.notify();
             co_return true;
@@ -2163,11 +2176,11 @@ void http3_client_connection::reprioritize(http_client_response_state& response,
     if (response.connection_generation_ != self.generation_ || !self.open_ || !self.quic_ || self.quic_->closed()) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }
-    auto* item = self.find(static_cast<std::int64_t>(response.stream_id_));
+    auto* item = self.find(response.stream_id_);
     if (item == nullptr || &item->response_ != &response || item->error_ || item->failure_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }
-    require_accepted(self.quic_->http3().submit_priority_update(item->id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
+    require_accepted(self.quic_->http3().submit_priority_update(*item->id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
     self.writer_.notify();
 }
 

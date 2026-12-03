@@ -21,11 +21,11 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "http_server_fixture.h"
 #endif

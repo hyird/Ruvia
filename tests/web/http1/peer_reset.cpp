@@ -15,12 +15,12 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 // A peer that resets its connection while a buffered handler is still running
 // makes that handler's own transport write -- an interim head, or the 100
 // Continue its body read sends -- fail. That is the connection ending, not the

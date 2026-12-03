@@ -1,4 +1,4 @@
-#include "task_scope.h"
+#include "ruvia/task_scope.h"
 
 #include <chrono>
 #include <concepts>
@@ -22,10 +22,11 @@
 
 #include <asio/io_context.hpp>
 
-#include "event_loop.h"
-#include "stop_token.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
-#include "worker_timer.h"
 
 namespace ruvia::test::task_scope_tests {
 

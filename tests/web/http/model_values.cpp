@@ -18,9 +18,9 @@
 #include <variant>
 #include <vector>
 
-#include "decimal_text.h"
-#include "middleware.h"
-#include "model.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
 #include "worker_task_fixture.h"
 
 namespace {

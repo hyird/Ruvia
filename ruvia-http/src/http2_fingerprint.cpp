@@ -2,9 +2,9 @@
 #include <cstdint>
 #include <string_view>
 
-#include "decimal_text.h"
-#include "http2_connection.h"
-#include "http2_frame.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
 
 namespace ruvia {
 http2_fingerprint_collector::http2_fingerprint_collector(http_fingerprint_options options) :

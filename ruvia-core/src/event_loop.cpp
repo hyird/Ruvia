@@ -1,4 +1,4 @@
-#include "event_loop.h"
+#include "ruvia/event_loop.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,15 +18,16 @@
 #include <asio/execution_context.hpp>
 #include <asio/io_context.hpp>
 
-#include "asio_bridge.h"
 #include "event_loop_state.h"
-#include "failure_report.h"
 #include "fnv1a.h"
-#include "move_only_function.h"
-#include "task.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
 #include "worker_dispatcher.h"
-#include "worker_ref.h"
-#include "worker_runtime.h"
 
 namespace ruvia {
 
@@ -656,23 +657,28 @@ bool event_loop::valid() const noexcept {
     return worker().valid();
 }
 
-asio::io_context& event_loop::io_context() const& {
-    if (!state_ || !state_->worker_.valid()) {
-        if (state_) {
-            throw std::logic_error("event loop execution context is detached");
+namespace detail {
+
+struct event_loop_access final {
+    static detail::event_loop_state& require_attached(const event_loop& loop) {
+        if (!loop.state_ || !loop.state_->worker_.valid()) {
+            if (loop.state_) {
+                throw std::logic_error("event loop execution context is detached");
+            }
+            throw std::logic_error("cannot access a default-constructed event loop");
         }
-        throw std::logic_error("cannot access a default-constructed event loop");
+        return *loop.state_;
     }
-    return *state_->io_context_;
-}
+};
+
+}  // namespace detail
 
 asio::io_context& asio_context(const event_loop& loop) {
-    return loop.io_context();
+    return *detail::event_loop_access::require_attached(loop).io_context_;
 }
 
-asio::io_context::executor_type event_loop::executor() const {
-    static_cast<void>(io_context());
-    return state_->executor_;
+asio::io_context::executor_type asio_executor(const event_loop& loop) {
+    return detail::event_loop_access::require_attached(loop).executor_;
 }
 
 const worker_ref& event_loop::worker() const& noexcept {

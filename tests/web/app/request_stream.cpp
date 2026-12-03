@@ -1,4 +1,4 @@
-#include "request_stream.h"
+#include "ruvia/request_stream.h"
 
 #include <gtest/gtest.h>
 
@@ -30,29 +30,29 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_header.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "http_server_sent_events.h"
-#include "middleware.h"
-#include "model.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_server.h"
+#include "ruvia/http_server_sent_events.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "http3_connection.h"
 #include "http3_test_client.h"
+#include "ruvia/http3_connection.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
-#include "http2_hpack.h"
 #include "http_server_fixture.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
 #endif
 
 RUVIA_MODEL(request_stream_builder_reply, RUVIA_REQUIRED_FIELD(path, ruvia::string), RUVIA_REQUIRED_FIELD(tenant, ruvia::string));
@@ -1206,7 +1206,7 @@ TEST(Ruvia, request_stream_body_wait_cancellation_and_reset_are_isolated) {
         bool reset_requested = false;
         bool resume_body = false;
         bool survivor_pending = false;
-        std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> cold;
+        std::optional<ruvia::scoped_task<std::optional<std::span<const std::byte>>>> cold;
         const auto loop_for_worker = attachment.loop();
         const auto worker = loop_for_worker.worker();
         ruvia::worker_signal retirement(worker);
@@ -1723,7 +1723,7 @@ TEST(Ruvia, tunnel_operation_options_bound_each_wait) {
             return false;
         };
         // Runs `operation` and reports whether it failed with `expected`.
-        const auto fails_with = [interrupted](ruvia::task<void> operation, std::errc expected) -> ruvia::task<bool> {
+        const auto fails_with = [interrupted](ruvia::scoped_task<void> operation, std::errc expected) -> ruvia::task<bool> {
             try {
                 co_await std::move(operation);
             } catch (...) {
@@ -2050,7 +2050,7 @@ TEST(Ruvia, response_pipe_bounds_upstream_reads_and_downstream_writes) {
         // Stops the running /proxy/upstream-stalled forward; the client
         // requests it once the forwarded prefix arrived.
         ruvia::stop_source* forward_stop = nullptr;
-        const auto failure_of = [](ruvia::task<void> forward) -> ruvia::task<std::optional<std::error_code>> {
+        const auto failure_of = [](ruvia::scoped_task<void> forward) -> ruvia::task<std::optional<std::error_code>> {
             try {
                 co_await std::move(forward);
             } catch (const ruvia::http_client_error& error) {

@@ -10,13 +10,14 @@
 
 #include <asio/bind_executor.hpp>
 
-#include "event_loop.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 
 namespace ruvia::detail {
 
@@ -218,7 +219,7 @@ private:
         }
         close_started_ = true;
         try {
-            ruvia::async_start(close_on_worker(), asio::bind_executor(loop_.executor(), [state = owner_.shared_from_this()](std::exception_ptr failure) {
+            ruvia::async_start(close_on_worker(), asio::bind_executor(asio_executor(loop_), [state = owner_.shared_from_this()](std::exception_ptr failure) {
                 state->lifecycle_.finish_close(std::move(failure));
             }));
         } catch (...) {

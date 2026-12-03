@@ -1,4 +1,4 @@
-#include "http_server.h"
+#include "ruvia/http_server.h"
 
 #include <algorithm>
 #include <array>
@@ -30,30 +30,30 @@
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/verify_mode.hpp>
 
-#include "asio_bridge.h"
-#include "blocking_pool.h"
 #include "connection_lifecycle.h"
-#include "controller.h"
-#include "crypto.h"
-#include "event_loop.h"
-#include "function_ref.h"
-#include "http_header.h"
-#include "inbound_buffer.h"
 #include "response_coding_policy.h"
 #include "runtime_control.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/crypto.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http_header.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
 #include "server_listener.h"
 #include "server_listener_backend.h"
 #include "server_options.h"
-#include "stop_token.h"
-#include "task_scope.h"
 #include "tls.h"
 #include "tls_server.h"
 #include "worker_capabilities.h"
 #include "worker_connections.h"
 
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "http3_connection.h"
 #include "http3_endpoint.h"
+#include "ruvia/http3_connection.h"
 #endif
 #if defined(_WIN32)
 #include "windows_acceptor.h"
@@ -205,8 +205,8 @@ public:
         controllers_(std::span<const controller_registrar>{}),
         routes_(plan_, controllers_),
         tasks_(worker_),
-        capabilities_(loop_.io_context(), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
-        connections_(loop_.io_context(), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
+        capabilities_(asio_context(loop_), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
+        connections_(asio_context(loop_), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
             ,
             {.directory_ = directory.get(), .worker_index_ = index}
@@ -507,7 +507,7 @@ private:
         connections_.stop();
         capabilities_.close_now();
         try {
-            ruvia::async_start(cleanup(), asio::bind_executor(loop_.executor(), [self = shared_from_this()](std::exception_ptr failure) noexcept {
+            ruvia::async_start(cleanup(), asio::bind_executor(asio_executor(loop_), [self = shared_from_this()](std::exception_ptr failure) noexcept {
                 if (failure) {
                     {
                         std::lock_guard lock(self->failure_mutex_);
@@ -547,7 +547,7 @@ private:
         // remains live on its loop until the HANDLE wait and reclaim finish.
         if (acceptor_ && worker_index_ == 0) {
             acceptor_->request_stop();
-            co_await acceptor_->join(worker_, loop_.io_context());
+            co_await acceptor_->join(worker_, asio_context(loop_));
         }
 #endif
         if (failure) {
@@ -1098,7 +1098,7 @@ private:
                     auto finish = receipt;
                     ++worker->controls_;
                     try {
-                        ruvia::async_start((*operation)(worker), asio::bind_executor(worker->loop_.executor(), std::move(finish).bind([worker, operation](const auto& done, std::exception_ptr failure) {
+                        ruvia::async_start((*operation)(worker), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker, operation](const auto& done, std::exception_ptr failure) {
                             --worker->controls_;
                             worker->changed_.notify();
                             done.complete(failure);

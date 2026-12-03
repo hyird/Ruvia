@@ -12,8 +12,8 @@
 
 #include "http_compression_codec.h"
 #include "http_field_text.h"
-#include "http_protocol.h"
-#include "websocket_connection.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/websocket_connection.h"
 
 namespace ruvia::detail {
 

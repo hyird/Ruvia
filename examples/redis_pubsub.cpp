@@ -15,14 +15,14 @@
 #include <string>
 #include <string_view>
 
-#include "app.h"
 #include "backend_config.h"
-#include "borrowed_text.h"
-#include "controller.h"
-#include "decimal_text.h"
-#include "middleware.h"
-#include "redis_executor.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/controller.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/middleware.h"
+#include "ruvia/redis_executor.h"
+#include "ruvia/streaming.h"
 
 namespace {
 
@@ -42,7 +42,7 @@ private:
         const auto body = co_await c.request().body_text();
         // PUBLISH is an ordinary command on the pooled connections and reports
         // how many subscriber connections received the message.
-        const auto receivers = co_await c.redis().publish(channel_name, body);
+        const auto receivers = co_await ruvia::redis(c).publish(channel_name, body);
         std::string output;
         output.append("receivers=");
         ruvia::append_decimal(output, receivers);
@@ -57,7 +57,7 @@ private:
         }
         // The subscription inherits the request stop token: when the SSE
         // client disconnects, the pending read() ends with std::nullopt.
-        auto subscription = c.redis().subscription();
+        auto subscription = ruvia::redis(c).subscription();
         const std::array<std::string_view, 1> channels{channel_name};
         co_await subscription.subscribe(channels);
         const std::array<std::string_view, 1> patterns{channel_pattern};
@@ -89,7 +89,10 @@ int main() {
         auto& app = ruvia::app();
         app.load_dotenv();
         const example::environment env_value(&app.env());
-        app.workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).listen({.address_ = "127.0.0.1", .http_ = 8096}).redis({.config_ = example::redis_config(env_value)}).run();
+        ruvia::use_redis(app, example::redis_config(env_value))
+            .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .listen({.address_ = "127.0.0.1", .http_ = 8096})
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

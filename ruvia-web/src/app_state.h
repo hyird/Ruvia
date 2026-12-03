@@ -13,30 +13,25 @@
 
 #include <asio/ip/tcp.hpp>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "controller.h"
 #include "document_root_publisher.h"
-#include "env.h"
 #include "http_client_pool.h"
-#include "http_response_body.h"
-#include "http_server.h"
-#include "request_stream.h"
 #include "route_table.h"
 #include "runtime_control.h"
-#include "server_connection.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/env.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_server.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/server_observation.h"
+#include "ruvia/worker_runtime.h"
 #include "server_listener.h"
-#include "server_observation.h"
 #include "server_options.h"
 #include "static_root_index.h"
 #include "web_worker_runtime.h"
-#include "worker_runtime.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_pool.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_pool.h"
-#endif
+#include "worker_capabilities.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
 #endif
@@ -166,12 +161,7 @@ struct app_state final {
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
     std::vector<callback_registration<app_hook>> on_start_hooks_;
     std::vector<callback_registration<app_hook>> on_stop_hooks_;
-#ifdef RUVIA_ENABLE_DATABASE
-    std::vector<db_definition> databases_;
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-    std::vector<redis_definition_type> redis_;
-#endif
+    std::vector<worker_capability_extension> capability_extensions_;
     std::vector<http_client_definition_type> http_clients_;
     env env_;
     std::unique_ptr<app_runtime_graph> runtime_;
@@ -185,6 +175,12 @@ struct app_state final {
     // startup stop rollback in progress has released its count.
     runtime_control_gate runtime_control_gate_;
     std::size_t runtime_controls_{};
+};
+
+struct application_access final {
+    [[nodiscard]] static app_state& state(application& app) noexcept {
+        return *app.state_;
+    }
 };
 
 inline void ensure_app_not_running(bool running, const char* message) {

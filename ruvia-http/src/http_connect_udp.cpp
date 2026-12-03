@@ -1,4 +1,4 @@
-#include "http_connect_udp.h"
+#include "ruvia/http_connect_udp.h"
 
 #include <algorithm>
 #include <array>
@@ -13,22 +13,22 @@
 #include <utility>
 #include <variant>
 
-#include "borrowed_text.h"
-#include "decimal_text.h"
-#include "http1_connection_plan.h"
-#include "http1_server_response.h"
-#include "http_authority.h"
-#include "http_capsule.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
-#include "http_header.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
 #include "http_uri_syntax.h"
-#include "ip_address.h"
-#include "url_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_capsule.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/url_encoding.h"
 
 namespace ruvia {
 
@@ -308,9 +308,9 @@ std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_res
     }
     return response;
 }
-http1_response_head_plan prepare_http1_connect_udp_response_head(const http_response& response) {
+std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept {
     if (response.status() != http_status::switching_protocols || response.file_body() || !response.body_bytes().empty() || validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers())) {
-        throw http1_response_head_error("invalid HTTP/1 CONNECT-UDP response head");
+        return http_response_head_error::invalid_message;
     }
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
 }

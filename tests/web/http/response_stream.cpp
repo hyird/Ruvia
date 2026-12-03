@@ -33,25 +33,25 @@
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "asio_bridge.h"
 #include "content_decoding_fixture.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_multipart.h"
-#include "http_protocol.h"
-#include "http_response.h"
-#include "http_response_stream.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "outbound_bytes.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/outbound_bytes.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 template <typename bytes_type>
@@ -432,13 +432,8 @@ TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
     ruvia::http_response response;
     response.status(ruvia::http_status::created);
     auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
-    bool rejected = false;
-    try {
-        (void)ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    EXPECT_TRUE(rejected);
+    const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(prepared));
 }
 
 TEST(Ruvia, response_stream_cold_outputs_share_a_lane_only_when_started) {
@@ -1265,16 +1260,16 @@ struct context_body_read_observation final {
     std::optional<ruvia::http_status_code> error_status_;
 };
 
-inline std::unique_ptr<ruvia::task<std::string_view>> make_expired_context_text_read() {
-    std::unique_ptr<ruvia::task<std::string_view>> operation;
+inline std::unique_ptr<ruvia::scoped_task<std::string_view>> make_expired_context_text_read() {
+    std::unique_ptr<ruvia::scoped_task<std::string_view>> operation;
     (void)with_context(ruvia::test_request::post("/").body("body"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-        operation.reset(new ruvia::task<std::string_view>(context_value.request().body_text()));
+        operation.reset(new ruvia::scoped_task<std::string_view>(context_value.request().body_text()));
         co_return;
     });
     return operation;
 }
 
-inline ruvia::task<void> await_expired_context_text_read(ruvia::task<std::string_view>& operation, bool& rejected) {
+inline ruvia::task<void> await_expired_context_text_read(ruvia::scoped_task<std::string_view>& operation, bool& rejected) {
     try {
         (void)co_await std::move(operation);
     } catch (const std::logic_error&) {

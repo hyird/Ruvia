@@ -12,11 +12,11 @@
 #include <string_view>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "borrowed_text.h"
-#include "http_error.h"
-#include "http_response.h"
-#include "rate_limiting.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_response.h"
+#include "ruvia/rate_limiting.h"
 
 // Worker-local sliding-window rate limiting: client keys, the per-worker
 // table, the 429 rejection carried through error dispatch, and its headers.

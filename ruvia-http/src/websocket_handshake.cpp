@@ -1,4 +1,4 @@
-#include "websocket_handshake.h"
+#include "ruvia/websocket_handshake.h"
 
 #include <array>
 #include <bit>
@@ -12,20 +12,20 @@
 #include <utility>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "http1_server_request.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
-#include "http_header.h"
-#include "http_message.h"
 #include "http_message_access.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_status.h"
-#include "websocket_connection.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/http1_server_request.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_status.h"
+#include "ruvia/websocket_connection.h"
 #include "websocket_negotiation.h"
 
 namespace ruvia::detail {

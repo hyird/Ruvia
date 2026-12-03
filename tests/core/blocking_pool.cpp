@@ -1,4 +1,4 @@
-#include "blocking_pool.h"
+#include "ruvia/blocking_pool.h"
 
 #include <gtest/gtest.h>
 
@@ -22,10 +22,11 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
-#include "event_loop.h"
-#include "move_only_function.h"
-#include "operation_options.h"
-#include "task_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::blocking_pool_tests {
@@ -500,7 +501,7 @@ task<void> exercise_queue_full(blocking_pool& pool, worker_ref worker_value, thr
 }
 
 task<void> exercise_worker_stopping(ruvia::event_loop_attachment& attachment, worker_ref worker_value, thread_gate& gate_value, bool& success) {
-    asio::post(attachment.loop().executor(), [&attachment] {
+    asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
         attachment.request_stop();
     });
     auto result_value = co_await ruvia::run_blocking(worker_value, [&gate_value] {
@@ -1413,6 +1414,7 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
     // Result type identical to variant's other alternatives (exception_ptr, blocking_status).
     auto err_val = std::make_exception_ptr(std::runtime_error("payload"));
     auto completed_ptr = ruvia::blocking_result<std::exception_ptr>::from_value(err_val);
+    EXPECT_TRUE(completed_ptr.ok());
     EXPECT_TRUE(completed_ptr.completed());
     EXPECT_FALSE(completed_ptr.failed());
     EXPECT_EQ(completed_ptr.status(), blocking_status::completed);
@@ -1421,6 +1423,7 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
     EXPECT_EQ(std::move(completed_ptr).take_value(), err_val);
 
     auto completed_status = ruvia::blocking_result<blocking_status>::from_value(blocking_status::queue_full);
+    EXPECT_TRUE(completed_status.ok());
     EXPECT_TRUE(completed_status.completed());
     EXPECT_EQ(completed_status.status(), blocking_status::completed);
     EXPECT_EQ(completed_status.error(), nullptr);
@@ -1428,14 +1431,17 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
 
     auto failed_original = ruvia::blocking_result<int>::from_error(std::make_exception_ptr(std::runtime_error("boom")));
     auto failed_moved(std::move(failed_original));
+    EXPECT_FALSE(failed_original.ok());
     EXPECT_TRUE(failed_original.failed());
     EXPECT_NE(failed_original.error(), nullptr);
+    EXPECT_FALSE(failed_moved.ok());
     EXPECT_TRUE(failed_moved.failed());
     EXPECT_NE(failed_moved.error(), nullptr);
     EXPECT_THROW((void)failed_original.value(), std::runtime_error);
     EXPECT_THROW((void)std::move(failed_moved).take_value(), std::runtime_error);
 
     auto rejected = ruvia::blocking_result<void>::from_status(blocking_status::queue_full);
+    EXPECT_FALSE(rejected.ok());
     EXPECT_FALSE(rejected.completed());
     EXPECT_FALSE(rejected.failed());
     EXPECT_EQ(rejected.status(), blocking_status::queue_full);

@@ -44,6 +44,12 @@ function(ruvia_add_web_test name timeout)
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 endfunction()
 
+function(ruvia_add_db_test name timeout)
+    ruvia_add_test(${name} ruvia::db TIMEOUT ${timeout} SOURCES ${ARGN})
+    target_link_libraries(${name} PRIVATE ${RUVIA_DB_DEPENDENCIES} ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
+    target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+endfunction()
+
 if(RUVIA_BUILD_CORE)
     set(_ruvia_core_unit_sources
         core/blocking_pool.cpp
@@ -131,8 +137,9 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_app_startup 30 web/app/startup.cpp)
     ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     if(RUVIA_ENABLE_REDIS)
+        target_link_libraries(ruvia_app_lifecycle PRIVATE ruvia::db)
         # Owns a Redis-backed session application and an isolated stateful peer.
-        ruvia_add_web_test(ruvia_session_tests 30 web/http/session.cpp)
+        ruvia_add_db_test(ruvia_session_tests 30 web/http/session.cpp)
     endif()
     ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
     if(RUVIA_ENABLE_HTTP2)
@@ -159,6 +166,9 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_app_request_stream 120 web/app/request_stream.cpp)
     ruvia_add_web_test(ruvia_http_server 60 web/app/http_server.cpp)
     ruvia_add_web_test(ruvia_router 60 web/app/router.cpp)
+    if(RUVIA_ENABLE_REDIS)
+        target_link_libraries(ruvia_router PRIVATE ruvia::db)
+    endif()
     ruvia_add_web_test(ruvia_http_server_group 180 web/app/http_server_group.cpp)
     ruvia_add_web_test(ruvia_connection_lifecycle 180 web/app/connection_lifecycle.cpp)
     ruvia_add_web_test(ruvia_websocket_standalone_server 180 web/app/websocket_server.cpp)
@@ -279,14 +289,22 @@ if(RUVIA_BUILD_WEB)
             web/http/jwt.cpp
         )
     endif()
+
+    ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
+endif()
+
+if(RUVIA_BUILD_DB)
+    set(_ruvia_db_unit_sources
+        web/db/public_api_surface.cpp
+    )
     if(RUVIA_ENABLE_REDIS)
-        list(APPEND _ruvia_web_unit_sources
+        list(APPEND _ruvia_db_unit_sources
             web/db/redis_client.cpp
             web/db/redis_repository.cpp
         )
     endif()
     if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-        list(APPEND _ruvia_web_unit_sources
+        list(APPEND _ruvia_db_unit_sources
             web/db/entity.cpp
             web/db/pool.cpp
             web/db/query.cpp
@@ -295,21 +313,21 @@ if(RUVIA_BUILD_WEB)
         )
     endif()
     if(RUVIA_ENABLE_MARIADB)
-        list(APPEND _ruvia_web_unit_sources
+        list(APPEND _ruvia_db_unit_sources
             web/db/mariadb_pipeline.cpp
             web/db/mariadb_statements.cpp
         )
     endif()
     if(RUVIA_ENABLE_POSTGRESQL)
-        list(APPEND _ruvia_web_unit_sources
+        list(APPEND _ruvia_db_unit_sources
             web/db/pipeline.cpp
         )
     endif()
     if(RUVIA_ENABLE_POSTGRESQL AND RUVIA_ENABLE_REDIS)
-        list(APPEND _ruvia_web_unit_sources
+        list(APPEND _ruvia_db_unit_sources
             web/db/cache_invalidation.cpp
         )
     endif()
 
-    ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
+    ruvia_add_db_test(ruvia_db_unit_tests 360 ${_ruvia_db_unit_sources})
 endif()

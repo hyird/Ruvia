@@ -25,23 +25,23 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http3_connection.h"
-#include "http_request.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "rate_limiting.h"
-#include "router.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/rate_limiting.h"
+#include "ruvia/router.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 
-#include "http2_connection.h"
 #include "http_server_fixture.h"
+#include "ruvia/http2_connection.h"
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)

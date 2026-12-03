@@ -31,17 +31,17 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "blocking_pool.h"
-#include "byte_view.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_client_types.h"
-#include "http_header.h"
 #include "http_server_fixture.h"
-#include "stop_token.h"
-#include "task_scope.h"
-#include "tcp_client.h"
-#include "worker_signal.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/tcp_client.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::dynamic_origin_tests {
@@ -136,7 +136,7 @@ private:
     bool aborted_{};
 };
 
-[[nodiscard]] task<void> expect_closed(task<http_client_response> operation) {
+[[nodiscard]] task<void> expect_closed(scoped_task<http_client_response> operation) {
     try {
         (void)co_await std::move(operation);
         ADD_FAILURE() << "retired origin admitted an HTTP request";
@@ -357,9 +357,9 @@ TEST(Ruvia, http_client_retired_origin_handles_and_cold_operations_expire_with_o
     auto attachment = ruvia::event_loop_attachment(io);
     const auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_client_ref> retired;
-        std::optional<ruvia::task<ruvia::http_client_response>> cold;
-        std::optional<ruvia::task<ruvia::http_client_exchange>> upload;
-        std::optional<ruvia::task<ruvia::http_client_tunnel_result>> tunnel;
+        std::optional<ruvia::scoped_task<ruvia::http_client_response>> cold;
+        std::optional<ruvia::scoped_task<ruvia::http_client_exchange>> upload;
+        std::optional<ruvia::scoped_task<ruvia::http_client_tunnel_result>> tunnel;
         {
             ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
             retired.emplace(client.ref());
@@ -458,7 +458,7 @@ TEST(Ruvia, http_client_retired_origin_resources_release_after_last_cold_borrow)
             })});
         }
         std::optional<ruvia::http_client_ref> old(client.ref());
-        std::optional<ruvia::task<ruvia::http_client_exchange>> cold(old->post("/cold").upload());
+        std::optional<ruvia::scoped_task<ruvia::http_client_exchange>> cold(old->post("/cold").upload());
         EXPECT_TRUE(client.remove("default"));
         EXPECT_FALSE(observed.expired());
         old.reset();

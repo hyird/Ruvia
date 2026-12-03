@@ -6,9 +6,10 @@
 
 | CMake Target | 完整公开 API 与使用指南 | 公开头目录 |
 | --- | --- | --- |
-| `ruvia::core` | [ruvia-core.md](ruvia-core.md) | [`ruvia-core/include/`](../ruvia-core/include) |
-| `ruvia::http` | [ruvia-http.md](ruvia-http.md) | [`ruvia-http/include/`](../ruvia-http/include) |
-| `ruvia::web` | [ruvia-web.md](ruvia-web.md) | [`ruvia-web/include/`](../ruvia-web/include) |
+| `ruvia::core` | [ruvia-core.md](ruvia-core.md) | [`ruvia-core/include/ruvia/`](../ruvia-core/include/ruvia) |
+| `ruvia::http` | [ruvia-http.md](ruvia-http.md) | [`ruvia-http/include/ruvia/`](../ruvia-http/include/ruvia) |
+| `ruvia::web` | [ruvia-web.md](ruvia-web.md) | [`ruvia-web/include/ruvia/`](../ruvia-web/include/ruvia) |
+| `ruvia::db` | [ruvia-db.md](ruvia-db.md) | [`ruvia-db/include/ruvia/`](../ruvia-db/include/ruvia) |
 
 手册按公开头组织，包含类型、函数与重载、公开成员、枚举、常量和宏；条件功能在所属 target 中说明，不另设平行手册。核心生命周期、协议状态机与 Web 驱动的契约分别在其定义 target 中维护，跨层只链接引用。
 
@@ -24,15 +25,16 @@
 | --- | --- | --- | --- |
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`（`ruvia::core` PUBLIC） | 构建 `ruvia::core` |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
-| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`） |
+| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
+| `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头；开启任一 DB/Redis 驱动自动启用；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动） |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2` | 启用 nghttp2 会话与 HTTP/2 公开 API；仅在 HTTP/3 也关闭时可关闭 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3` | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；开启时自动开启 `RUVIA_ENABLE_HTTP2` |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | 启用 MariaDB 驱动与 `"db_config.h"` / `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_query_cache_store.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE` | 启用 PostgreSQL 驱动、ORM 与 `"db_config.h"` / `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_query_cache_store.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS` | 启用 `"redis_config.h"` / `"redis_executor.h"` / `"redis_orm.h"`、Redis 后端会话（`make_redis_session_store` 及 `session_middleware` 默认 Redis 后端，`"session.h"` 本身无条件安装并支持自定义 `session_store`）与 Redis 查询缓存后端 |
-| `RUVIA_ENABLE_JWT` | `OFF` | `RUVIA_ENABLE_JWT` | 启用 `"jwt.h"` |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 MariaDB 驱动与 `"ruvia/db_config.h"` / `"ruvia/db_entity.h"` / `"ruvia/db_entity_codec.h"` / `"ruvia/db_executor.h"` / `"ruvia/db_migration.h"` / `"ruvia/db_pg.h"` / `"ruvia/db_query.h"` / `"ruvia/db_query_cache_store.h"` / `"ruvia/db_repository.h"` / `"ruvia/db_schema.h"` / `"ruvia/db_sql_scan.h"` 公开头 |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM 与上述 11 个 SQL 公开头（含 `"ruvia/db_pg.h"`） |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_orm.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 留在 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
+| `RUVIA_ENABLE_JWT` | `OFF` | `RUVIA_ENABLE_JWT`（`ruvia::web`） | 启用 `"ruvia/jwt.h"` 与 `"ruvia/jwt_model.h"` |
 
 顶层构建在未指定 `CMAKE_TOOLCHAIN_FILE` 时从环境变量 `VCPKG_ROOT` 选择 vcpkg，并加载项目 triplet、按开关选择 manifest 特性。子项目由宿主提供工具链与依赖清单。未启用功能不编译对应源码，也不安装相应公开头文件。
 
@@ -51,7 +53,7 @@ cmake --build build --config Release -j$(nproc)
 cmake --install build --config Release --prefix /path/to/install
 ```
 
-在下游项目的 `CMakeLists.txt` 中引入：
+在下游项目的 `CMakeLists.txt` 中按需引入（纯 Web 服务无需 DB/Redis 依赖；需要 SQL/Redis 时额外请求 `db` 组件并链接 `ruvia::db`）：
 
 ```cmake
 cmake_minimum_required(VERSION 3.28)
@@ -64,10 +66,15 @@ project(my_service LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 纯 Web 服务（零 DB / Redis 依赖）：
 find_package(ruvia REQUIRED COMPONENTS core http web)
 
-add_executable(my_service src/main.cpp)
-target_link_libraries(my_service PRIVATE ruvia::web)
+add_executable(my_web_service src/main.cpp)
+target_link_libraries(my_web_service PRIVATE ruvia::web)
+
+# 启用数据库 / ORM / Redis 时额外请求 db 组件并链接 ruvia::db：
+# find_package(ruvia REQUIRED COMPONENTS core http web db)
+# target_link_libraries(my_data_service PRIVATE ruvia::db)
 ```
 
 消费方提供与 Ruvia 匹配的依赖清单和工具链：非 Windows 为 mimalloc 启用普通 `override` 特性；Windows 使用普通 mimalloc 依赖与上述静态 CRT，不需要 overlay、对象导出或 EXE 后处理，也不覆盖宿主的标准分配接口。独立 HTTP 组件不依赖 mimalloc。`add_subdirectory` 宿主自行提供依赖清单和工具链。
@@ -121,12 +128,12 @@ ruvia_link_controllers(my_service user_controllers)
 | [testing.cpp](../examples/testing.cpp) | `ruvia_example_testing` | 默认 | 使用 `test_app`、`test_request`、`dispatch_response` 在内存内无 Socket 测试完整路由与中间件管线 |
 | [auth_jwt.cpp](../examples/auth_jwt.cpp) | `ruvia_example_auth_jwt` | `RUVIA_ENABLE_JWT` | HMAC-SHA256/384/512 JWT 签发 `sign_jwt` / `sign_jwt_claims`、Bearer 提取 `extract_bearer_token`、值语义校验 `verify_jwt` / `verify_jwt_claims` 与鉴权中间件 |
 | [database.cpp](../examples/database.cpp) | `ruvia_example_database` | `MARIADB` 或 `POSTGRESQL` | 数据库连接池配置、启动迁移 `db_migrator::run`、参数化查询、编译期 SQL 校验模板、流式游标 `query_stream`、事务与嵌套 `savepoint` |
-| [sql_queries.cpp](../examples/sql_queries.cpp) | `ruvia_example_sql_queries` | `MARIADB` 或 `POSTGRESQL` | 离线 SQL 构建器 `db_query`、Schema DDL 构建器 `db_schema`、PL/pgSQL 过程块 `db_procedure` 与 TimescaleDB 策略生成 |
+| [sql_queries.cpp](../examples/sql_queries.cpp) | `ruvia_example_sql_queries` | `MARIADB` 或 `POSTGRESQL` | 跨方言 SQL/DDL 构建器 `db_query` / `db_schema`，以及 `"ruvia/db_pg.h"` 的 PostgreSQL 专有 `pg_query` / `pg_schema` / `pg_procedure` 与 `pg_timescale` 策略生成 |
 | [orm.cpp](../examples/orm.cpp) | `ruvia_example_orm` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 强类型 ORM：实体与投影宏、Upsert / FindAndCount / Update / Increment、`query_builder`、窗口函数、`RETURNING`、事务抢占与 Redis 查询缓存 |
 | [orm_columns.cpp](../examples/orm_columns.cpp) | `ruvia_example_orm_columns` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL `STORED` 生成列与事务隔离级别（`repeatable_read`）/ 只读事务模式（`read_only`） |
 | [orm_relations.cpp](../examples/orm_relations.cpp) | `ruvia_example_orm_relations` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL ORM 实体关系：一对多、多对一、一对一、多对多（含连接表）、`.relations_` 预加载与 `left_join_and_select` |
 | [event_loop_backends.cpp](../examples/event_loop_backends.cpp) | `ruvia_example_event_loop_backends` | `POSTGRESQL` + `REDIS` | 在自管 `event_loop_pool` 上独立运行 `db_client` 与 `redis_client` 并执行 ORM 操作 |
-| [sessions.cpp](../examples/sessions.cpp) | `ruvia_example_sessions` | `RUVIA_ENABLE_REDIS` | 基于 Redis 的服务端会话中间件 `session_middleware`、自动轮换会话 ID 与 `csrf_middleware` |
+| [sessions.cpp](../examples/sessions.cpp) | `ruvia_example_sessions` | `RUVIA_ENABLE_REDIS` | 基于 Redis 的服务端会话中间件 `redis_session_middleware`（`"ruvia/redis_session.h"`）、自动轮换会话 ID 与 `csrf_middleware` |
 | [redis.cpp](../examples/redis.cpp) | `ruvia_example_redis` | `RUVIA_ENABLE_REDIS` | Redis 默认与命名别名池、String/Hash/List/Set/ZSet、SCAN 游标、`pipeline()`、`transaction()`、Lua 脚本与 `blpop` / `brpop` |
 | [redis_orm.cpp](../examples/redis_orm.cpp) | `ruvia_example_redis_orm` | `RUVIA_ENABLE_REDIS` | `RUVIA_REDIS_ENTITY` 声明、RediSearch 索引创建、带 TTL 写入与条件/排序分页检索 |
 | [redis_streams.cpp](../examples/redis_streams.cpp) | `ruvia_example_redis_streams` | `RUVIA_ENABLE_REDIS` | Redis Streams 消费者组、`xread_group` 阻塞拉取与通用 `command(...)` 接口 |

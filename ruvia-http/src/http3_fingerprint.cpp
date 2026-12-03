@@ -2,8 +2,8 @@
 #include <cstdint>
 #include <string_view>
 
-#include "decimal_text.h"
-#include "http3_connection.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http3_connection.h"
 
 namespace ruvia {
 
@@ -17,7 +17,7 @@ void http3_fingerprint_collector::reset() noexcept {
     fingerprint_.clear();
     frames_seen_ = 0;
     bytes_seen_ = 0;
-    first_request_stream_id_ = -1;
+    first_request_stream_id_.reset();
     saw_regular_header_ = false;
     phase_ = phase::collecting;
 }
@@ -34,7 +34,7 @@ void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& fram
         }
         bytes_seen_ += static_cast<std::size_t>(frame.payload_length_);
         // Client unidirectional control stream has stream_id % 4 == 2 (usually stream 2).
-        if (frame.stream_id_ >= 0 && (frame.stream_id_ % 4) == 2) {
+        if ((frame.stream_id_ % 4) == 2) {
             if (!control_frames_.empty()) {
                 control_frames_.push_back(';');
             }
@@ -54,23 +54,23 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
     try {
         switch (field.phase_) {
             case http3_field_observation_phase::begin:
-                if (field.stream_id_ < 0 || (field.stream_id_ % 4) != 0) {
+                if ((field.stream_id_ % 4) != 0) {
                     phase_ = phase::failed;
                     return;
                 }
-                if (first_request_stream_id_ < 0) {
+                if (!first_request_stream_id_.has_value()) {
                     first_request_stream_id_ = field.stream_id_;
                 }
                 break;
             case http3_field_observation_phase::field: {
-                if (first_request_stream_id_ < 0) {
-                    if (field.stream_id_ < 0 || (field.stream_id_ % 4) != 0) {
+                if (!first_request_stream_id_.has_value()) {
+                    if ((field.stream_id_ % 4) != 0) {
                         phase_ = phase::failed;
                         return;
                     }
                     first_request_stream_id_ = field.stream_id_;
                 }
-                if (field.stream_id_ != first_request_stream_id_) {
+                if (field.stream_id_ != *first_request_stream_id_) {
                     return;
                 }
                 const std::size_t field_bytes = field.name_.size() + field.value_.size();
@@ -110,7 +110,7 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 break;
             }
             case http3_field_observation_phase::end:
-                if (field.stream_id_ != first_request_stream_id_ || first_request_stream_id_ < 0) {
+                if (!first_request_stream_id_.has_value() || field.stream_id_ != *first_request_stream_id_) {
                     return;
                 }
                 if (pseudo_headers_.empty()) {
@@ -120,7 +120,7 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 fingerprint_.clear();
                 fingerprint_.append(control_frames_);
                 fingerprint_.push_back('|');
-                append_decimal(fingerprint_, static_cast<std::uint64_t>(first_request_stream_id_));
+                append_decimal(fingerprint_, *first_request_stream_id_);
                 fingerprint_.push_back('|');
                 fingerprint_.append(pseudo_headers_);
                 phase_ = phase::complete;

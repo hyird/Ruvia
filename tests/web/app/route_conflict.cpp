@@ -4,9 +4,9 @@
 #include <string>
 #include <string_view>
 
-#include "context.h"
-#include "controller.h"
-#include "test_app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/test_app.h"
 
 // Each invalid or conflicting controller fails startup only for the test_app
 // that names it, so every case shares one executable that starts no application.

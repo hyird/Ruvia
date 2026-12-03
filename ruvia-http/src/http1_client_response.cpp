@@ -1,4 +1,4 @@
-#include "http1_client_response.h"
+#include "ruvia/http1_client_response.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -12,18 +12,18 @@
 #include <utility>
 #include <variant>
 
-#include "borrowed_text.h"
-#include "http1_client_request.h"
-#include "http1_connection_plan.h"
 #include "http1_head.h"
-#include "http_client_response_head.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_header.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
-#include "http_request.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
 
 namespace ruvia::detail {
 

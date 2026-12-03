@@ -24,15 +24,15 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
 
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "request_stream.h"
-#include "router.h"
-#include "server_connection.h"
-#include "task_scope.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/router.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/task_scope.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif
@@ -1106,8 +1106,8 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
             co_return context.text(std::to_string(id));
         });
         routes->freeze();
-        return ruvia::http_server_callbacks{.request_stream_ = [routes = std::move(routes)](ruvia::request_stream& stream) {
-            return routes->dispatch(stream);
+        return ruvia::http_server_callbacks{.request_stream_ = [routes = std::move(routes)](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes->dispatch(stream);
         }};
     });
     const auto caller = runtime.loops_[0].worker();

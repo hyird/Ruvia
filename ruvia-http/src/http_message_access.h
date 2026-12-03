@@ -9,16 +9,16 @@
 #include <string_view>
 #include <vector>
 
-#include "http_client_response_head.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_response_body.h"
-#include "http_response_headers.h"
-#include "http_status.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_response_headers.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 

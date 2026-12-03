@@ -15,26 +15,35 @@
 #include <variant>
 #include <vector>
 
-#include "byte_view.h"
-#include "http3_connection.h"
 #include "http3_control_extension.h"
-#include "http3_request_head.h"
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
-#include "http_connection_advertisement.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_multiplexed_stream.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
 #include "http_response_framing.h"
-#include "http_status.h"
-#include "outbound_bytes.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/http3_request_head.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_status.h"
+#include "ruvia/outbound_bytes.h"
 
 namespace ruvia::detail {
 
 using http3_field_list = http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NONE>;
+
+inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 1;
+
+[[nodiscard]] constexpr std::optional<std::int64_t> try_http3_stream_id(http_stream_id stream_id) noexcept {
+    if (stream_id > max_http3_stream_id || !std::in_range<std::int64_t>(stream_id)) {
+        return std::nullopt;
+    }
+    return static_cast<std::int64_t>(stream_id);
+}
 
 // Where escaped DATA credits return. Intrusively reference-counted so a credit
 // can outlive the codec: the codec detaches the sink before it is destroyed,
@@ -45,9 +54,9 @@ public:
         sink_(sink),
         context_(context) {}
 
-    void return_credit(std::uint64_t stream_id, std::size_t bytes) noexcept override {
+    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept override {
         if (sink_ != nullptr && bytes != 0) {
-            sink_(context_, static_cast<std::int64_t>(stream_id), bytes);
+            sink_(context_, stream_id, bytes);
         }
     }
 
@@ -113,6 +122,7 @@ public:
         bool continue_pending_{false};
         bool request_content_canceled_{false};
         bool connect_{false};
+        bool tunnel_active_{false};
         bool websocket_{false};
         // Server: the head is an RFC 9220 WebSocket bootstrap that left the
         // stream open and declared no content.
@@ -125,7 +135,8 @@ public:
         bool early_data_{false};
         bool read_aborted_{false};
         bool write_aborted_{false};
-        // Client: reported as http3_request_unprocessed_event; no later
+        std::optional<http_stream_close_source> abort_source_;
+        // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
         bool unprocessed_{false};
 
@@ -183,7 +194,7 @@ public:
     }
 
     void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
-        publish(http3_transport_action_event(stream_id, action, error, origin));
+        publish(http3_transport_action_event(static_cast<http_stream_id>(stream_id), action, error, origin));
     }
 
     [[nodiscard]] stream_state& ensure_stream(std::int64_t stream_id) {
@@ -293,8 +304,9 @@ public:
     bool control_streams_bound_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};
-    bool draining_{false};
-    bool drain_final_{false};
+    bool local_draining_{false};
+    bool local_drain_final_{false};
+    bool peer_draining_{false};
 };
 
 }  // namespace ruvia

@@ -13,29 +13,29 @@
 #include <utility>
 #include <variant>
 
-#include "decimal_text.h"
-#include "http2_connection.h"
 #include "http2_engine.h"
-#include "http2_frame.h"
-#include "http2_push.h"
 #include "http2_stream_state.h"
 #include "http_advertisement_payload.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_validation.h"
-#include "http_header.h"
-#include "http_message.h"
 #include "http_message_framing_fields.h"
-#include "http_priority.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
-#include "http_response_body.h"
 #include "http_response_framing.h"
-#include "http_response_stream.h"
-#include "http_status.h"
-#include "websocket_handshake.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_push.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/http_status.h"
+#include "ruvia/websocket_handshake.h"
 
 namespace ruvia::detail {
 namespace {
@@ -196,7 +196,11 @@ std::variant<http_response_stream_commit_plan, http_response_head_error> http2_e
     if (http_binary_final_response_control_plan(response).has_value()) {
         return http_response_head_error::invalid_message;
     }
-    auto stream_head = prepare_http_response_stream_head(std::move(response), std::move(prepared_commit_plan));
+    auto prepared_stream_head = prepare_http_response_stream_head(std::move(response), std::move(prepared_commit_plan));
+    if (const auto* error = std::get_if<http_response_head_error>(&prepared_stream_head)) {
+        return *error;
+    }
+    auto& stream_head = std::get<http_response_stream_head>(prepared_stream_head);
     const auto& commit_plan = stream_head.commit_plan();
     // One prepared plan owns both the encoded Content-Length metadata and the
     // local DATA accounting contract.

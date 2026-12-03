@@ -39,22 +39,22 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
 #include "http3_test_client.h"
-#include "http_client.h"
-#include "http_connect_udp.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
 #include "http_server_fixture.h"
-#include "request_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_connect_udp.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 // End to end over loopback UDP: a real application with an HTTPS listener and
 // an HTTP/3 service on the same port number, four workers, and an ngtcp2 +
 // nghttp3 client (http3_test_client.h).
@@ -98,7 +98,7 @@ std::string masked_frame(unsigned char opcode, std::string_view payload) {
     return frame;
 }
 
-std::string read_tunnel_bytes(ruvia::test::http3_test_client& client, std::int64_t stream, std::size_t size) {
+std::string read_tunnel_bytes(ruvia::test::http3_test_client& client, ruvia::http_stream_id stream, std::size_t size) {
     std::string bytes{};
     while (bytes.size() < size) {
         auto chunk = client.read_body_chunk(stream, client_timeout);
@@ -1175,7 +1175,7 @@ ruvia::task<void> serve(ruvia::request_stream& request, observation& observed) {
 
 void exercise(std::uint16_t port, const ruvia::test::tls_identity& identity) {
     auto client = connect(port, identity);
-    std::vector<std::int64_t> held;
+    std::vector<ruvia::http_stream_id> held;
     bool limited = false;
     std::size_t delivered = 0;
     for (std::size_t index = 0; index < stream_count; ++index) {

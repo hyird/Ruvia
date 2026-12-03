@@ -18,12 +18,14 @@
 #include <system_error>
 #include <utility>
 
-#include "app.h"
-#include "borrowed_text.h"
-#include "context.h"
-#include "controller.h"
-#include "middleware.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/model_binding.h"
+#include "ruvia/streaming.h"
 
 RUVIA_MODEL(surface_json_message, RUVIA_OPTIONAL_FIELD(message, ruvia::string));
 

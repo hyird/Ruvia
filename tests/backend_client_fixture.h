@@ -32,12 +32,13 @@
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
 
-#include "db_executor.h"
-#include "event_loop.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/event_loop.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_orm.h"
+#include "ruvia/redis_orm.h"
 #endif
-#include "task.h"
+#include "ruvia/task.h"
 
 namespace ruvia::test {
 
@@ -1407,7 +1408,7 @@ inline void drive_backend_task(event_loop_attachment& attachment, task<void> ope
     bool done = false;
     auto loop = attachment.loop();
     auto completed = loop.submit(observe_backend_completion(std::move(operation), done)).take_value();
-    auto& io = loop.io_context();
+    auto& io = ruvia::asio_context(loop);
     io.restart();
     // The observer runs before the root completion handler is retired. Keep the
     // owner running until root.wait() publishes completion, not merely until
@@ -1426,7 +1427,7 @@ inline void retire_backend_attachment(event_loop_attachment& attachment) {
     if (!loop.worker().valid()) {
         return;
     }
-    auto& io = loop.io_context();
+    auto& io = ruvia::asio_context(loop);
     attachment.request_stop();
     io.restart();
     attachment.run();

@@ -13,11 +13,14 @@
 #include <type_traits>
 #include <utility>
 
-#include "app.h"
-#include "client_transport_config.h"
+#include "ruvia/app.h"
+#include "ruvia/client_transport_config.h"
 
 #ifdef RUVIA_ENABLE_DATABASE
-#include "db_repository.h"
+#include "ruvia/db_repository.h"
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_config.h"
 #endif
 
 namespace example {

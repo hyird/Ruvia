@@ -19,35 +19,35 @@
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
 
-#include "borrowed_text.h"
 #include "client_tcp_transport.h"
 #include "client_tls.h"
 #include "http2_client_session.h"
-#include "http2_connection.h"
-#include "http2_frame.h"
-#include "http2_push.h"
-#include "http_authority.h"
-#include "http_client.h"
 #include "http_client_connection.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
-#include "http_message.h"
-#include "http_priority.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
 #include "inline_storage.h"
-#include "operation_options.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_push.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 namespace {
@@ -243,7 +243,7 @@ bool http2_client_session::begin_close(const client_transport_result& transport)
     return true;
 }
 
-void http2_client_session::submit_reset(std::uint32_t stream_id, http2_error_code error) noexcept {
+void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_code error) noexcept {
     if (stream_id == 0 || !connection_.has_value() || failed_) {
         return;
     }
@@ -457,7 +457,7 @@ void http2_client_session::fail(std::uint64_t generation, const client_transport
     capacity_signal_.notify();
 }
 
-http_client_connection::http2_stream* http_client_connection::find_http2_stream(std::uint32_t stream_id) noexcept {
+http_client_connection::http2_stream* http_client_connection::find_http2_stream(http_stream_id stream_id) noexcept {
     if (stream_id != 0 && last_http2_stream_ != nullptr && last_http2_stream_->stream_id_ == stream_id) {
         return last_http2_stream_;
     }
@@ -601,7 +601,7 @@ void http_client_connection::release_response_data(http_client_response_state& s
     }
 }
 
-void http_client_connection::publish_http2_head(http2_stream& stream, http2_response_head_event& event) {
+void http_client_connection::publish_http2_head(http2_stream& stream, http_stream_response_head_event& event) {
     auto& state_value = *stream.state_;
     const auto request_content_signal = event.request_content_signal();
     const bool stream_ended = event.stream_ended();
@@ -631,7 +631,7 @@ void http_client_connection::publish_http2_head(http2_stream& stream, http2_resp
     restart_http2_stream_read(stream);
 }
 
-void http_client_connection::consume_http2_data(std::uint32_t stream_id, std::string_view bytes_value, http_received_data_credit credit) {
+void http_client_connection::consume_http2_data(http_stream_id stream_id, std::string_view bytes_value, http_received_data_credit credit) {
     auto* stream = find_http2_stream(stream_id);
     if (stream == nullptr || stream->complete_ || stream->failed()) {
         // Unretained credits return on destruction, including failed or
@@ -659,7 +659,7 @@ void http_client_connection::consume_http2_data(std::uint32_t stream_id, std::st
     stream->timer_.read_deadline_.reset();
 }
 
-void http_client_connection::finish_http2_message(std::uint32_t stream_id, http2_message_end_event& end) {
+void http_client_connection::finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end) {
     auto* stream = find_http2_stream(stream_id);
     if (stream == nullptr || stream->failed()) {
         return;
@@ -684,7 +684,7 @@ void http_client_connection::finish_http2_message(std::uint32_t stream_id, http2
     }
 }
 
-task<void> http_client_connection::deliver_http2_informational(std::uint32_t stream_id) {
+task<void> http_client_connection::deliver_http2_informational(http_stream_id stream_id) {
     auto* stream = find_http2_stream(stream_id);
     if (stream == nullptr || stream->failed()) {
         co_return;
@@ -771,8 +771,6 @@ void http_client_connection::on_http2_event(http2_event& event) {
         }
     } else if (auto* chunk = event.data()) {
         consume_http2_data(chunk->stream_id(), chunk->bytes(), std::move(*chunk).take_credit());
-    } else if (auto* data = event.tunnel_data()) {
-        consume_http2_data(data->stream_id(), data->bytes(), std::move(*data).take_credit());
     } else if (const auto* tunnel_end = event.tunnel_end()) {
         if (auto* stream = find_http2_stream(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
             auto& state_value = *stream->state_;
@@ -790,6 +788,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (const auto* closed = event.stream_closed()) {
         if (auto* stream = find_http2_stream(closed->stream_id()); stream != nullptr && !stream->failed() && !stream->retryable_) {
             auto& state_value = *stream->state_;
+            const auto close_error = closed->error_as<http2_error_code>();
             if (stream->complete_) {
                 // A peer can stop the remaining upload after a complete response,
                 // including RST_STREAM(NO_ERROR); preserve that response.
@@ -797,7 +796,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     output->stop();
                 }
                 stream->signal_.notify();
-            } else if (closed->source() == http_stream_close_source::peer && closed->error() == http2_error_code::http11_required && !state_value.head_ready_ && !state_value.promised_request_) {
+            } else if (closed->source() == http_stream_close_source::peer && close_error == http2_error_code::http11_required && !state_value.head_ready_ && !state_value.promised_request_) {
                 // RFC 9113 section 7: the origin refuses this request over
                 // HTTP/2. Like Pingora, a negotiate pool prefers HTTP/1.1 from
                 // now on and this session admits no further request.
@@ -808,7 +807,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     http2_.mark_draining();
                 }
                 stream->signal_.notify();
-            } else if (stream->websocket_ && state_value.tunnel_->accepted_ && state_value.tunnel_->receive_ended_ && closed->source() == http_stream_close_source::peer && closed->error() == http2_error_code::no_error) {
+            } else if (stream->websocket_ && state_value.tunnel_->accepted_ && state_value.tunnel_->receive_ended_ && closed->source() == http_stream_close_source::peer && close_error == http2_error_code::no_error) {
                 // A server can retire its half-open request lease immediately
                 // after Close + END_STREAM. Keep the buffered Close for the
                 // WebSocket parser; NO_ERROR alone is never a close handshake.
@@ -821,7 +820,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                 state_value.tunnel_->output_.space_.notify();
                 state_value.body_signal_.notify();
                 stream->signal_.notify();
-            } else if (!state_value.tunnel_ || !state_value.tunnel_->accepted_ || !state_value.tunnel_->receive_ended_ || !state_value.tunnel_->output_.end_requested_ || closed->error() != http2_error_code::no_error) {
+            } else if (!state_value.tunnel_ || !state_value.tunnel_->accepted_ || !state_value.tunnel_->receive_ended_ || !state_value.tunnel_->output_.end_requested_ || close_error != http2_error_code::no_error) {
                 stream->error_ = make_error_code(http_client_errc::protocol_error);
                 stream->signal_.notify();
             }
@@ -947,7 +946,7 @@ void http_client_connection::reprioritize(http_client_response_state& state_valu
     if (generation_ != state_value.connection_generation_ || !http2_.has_connection() || !http2_.running() || http2_.failed()) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/2 response connection is retired");
     }
-    const auto status = http2_.connection().submit_priority_update(static_cast<std::uint32_t>(state_value.stream_id_), {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_});
+    const auto status = http2_.connection().submit_priority_update(state_value.stream_id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_});
     if (status != http_submit_status::accepted) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 priority update rejected");
     }
@@ -1069,7 +1068,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
                 : request.tunnel_protocol().empty()
                 ? connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_})
                 : connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .protocol_ = borrowed_text(request.tunnel_protocol()), .scheme_ = scheme, .authority_ = borrowed_text(request.tunnel_authority()), .target_ = source_value.target_, .headers_ = headers, .field_source_ = request.options_.field_source_});
-            if (const auto* accepted = std::get_if<std::uint32_t>(&submitted)) {
+            if (const auto* accepted = std::get_if<http_stream_id>(&submitted)) {
                 state_value.request_written_ = true;
                 stream.stream_id_ = *accepted;
                 stream.input_mark_ = http2_.input_reads();

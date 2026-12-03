@@ -1,4 +1,4 @@
-#include "websocket_handshake.h"
+#include "ruvia/websocket_handshake.h"
 
 #include <gtest/gtest.h>
 #include <zlib.h>
@@ -20,15 +20,15 @@
 #include <variant>
 #include <vector>
 
-#include "borrowed_text.h"
 #include "content_decoding_fixture.h"
-#include "http1_client_request.h"
-#include "http1_client_response.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "websocket_client_handshake.h"
-#include "websocket_connection.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/websocket_client_handshake.h"
+#include "ruvia/websocket_connection.h"
 
 namespace {
 

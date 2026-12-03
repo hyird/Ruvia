@@ -3,35 +3,181 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "db_query.h"
-#include "db_repository.h"
-#include "db_schema.h"
-#include "worker_task_fixture.h"
+#include "ruvia/db_pg.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/db_schema.h"
 
 using ruvia::db_data_type;
 using ruvia::db_driver;
 using ruvia::db_expr;
 using ruvia::db_generated_type;
-using ruvia::db_procedure;
+using ruvia::db_index_definition;
 using ruvia::db_schema;
 using ruvia::db_schema_column;
 using ruvia::db_schema_constraint;
 using ruvia::db_table_definition;
-using ruvia::db_table_option;
-using ruvia::test::throws_on;
+using ruvia::pg_drop_behavior;
+using ruvia::pg_expr;
+using ruvia::pg_function_definition;
+using ruvia::pg_function_language;
+using ruvia::pg_function_volatility;
+using ruvia::pg_identity;
+using ruvia::pg_index_definition;
+using ruvia::pg_index_method;
+using ruvia::pg_procedure;
+using ruvia::pg_schema;
+using ruvia::pg_schema_column;
+using ruvia::pg_schema_constraint;
+using ruvia::pg_table_definition;
+using ruvia::pg_table_lock_mode;
+using ruvia::pg_table_option;
+using ruvia::pg_timescale;
+using ruvia::pg_trigger_definition;
+using ruvia::pg_trigger_event;
+using ruvia::pg_trigger_timing;
+
+namespace {
+
+template <typename fn_type>
+[[nodiscard]] bool throws_on(fn_type&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+}  // namespace
+
+namespace db_schema_compile_time_split_test {
+
+template <typename schema_type>
+concept has_create_enum = requires(schema_type& s, std::span<const std::string_view> v) { s.create_enum("status", v); };
+template <typename schema_type>
+concept has_add_enum_value = requires(schema_type& s) { s.add_enum_value("status", "x"); };
+template <typename schema_type>
+concept has_drop_enum = requires(schema_type& s) { s.drop_enum("status"); };
+template <typename schema_type>
+concept has_create_extension = requires(schema_type& s) { s.create_extension("hstore"); };
+template <typename schema_type>
+concept has_alter_column_type = requires(schema_type& s, const ruvia::db_type_definition& t) { s.alter_column_type("t", "c", t); };
+template <typename schema_type>
+concept has_set_column_nullable = requires(schema_type& s) { s.set_column_nullable("t", "c", true); };
+template <typename schema_type>
+concept has_validate_constraint = requires(schema_type& s) { s.validate_constraint("t", "fk"); };
+template <typename schema_type>
+concept has_drop_index = requires(schema_type& s) { s.drop_index("idx"); };
+template <typename schema_type>
+concept has_create_materialized_view = requires(schema_type& s, const ruvia::db_query& q) { s.create_materialized_view("mv", q); };
+template <typename schema_type>
+concept has_perform = requires(schema_type& s, const db_expr& e) { s.perform(e); };
+template <typename schema_type>
+concept has_run_procedure = requires(schema_type& s, const pg_procedure& p) { s.run(p); };
+template <typename schema_type>
+concept has_create_trigger = requires(schema_type& s, const pg_trigger_definition& t) { s.create_trigger(t); };
+template <typename schema_type>
+concept has_create_function = requires(schema_type& s, const pg_function_definition& f) { s.create_function(f); };
+template <typename schema_type>
+concept has_lock_table = requires(schema_type& s) { s.lock_table("t"); };
+template <typename schema_type>
+concept has_set_table_options = requires(schema_type& s, std::span<const pg_table_option> o) { s.set_table_options("t", o); };
+template <typename schema_type>
+concept has_set_database_option = requires(schema_type& s) { s.set_database_option("d", "x", "y"); };
+template <typename schema_type>
+concept has_timescale = requires(schema_type& s) { s.timescale(); };
+
+template <typename table_type>
+concept has_unlogged_field = requires(const table_type& t) { t.unlogged_; };
+template <typename constraint_type>
+concept has_deferrable_field = requires(const constraint_type& c) { c.deferrable_; };
+template <typename constraint_type>
+concept has_not_valid_field = requires(const constraint_type& c) { c.not_valid_; };
+template <typename index_type>
+concept has_concurrently_field = requires(const index_type& i) { i.concurrently_; };
+template <typename index_type>
+concept has_index_method_field = requires(const index_type& i) { i.method_; };
+template <typename index_key_type>
+concept has_index_expression_field = requires(const index_key_type& k) { k.expression_; };
+template <typename schema_type>
+concept procedure_accepts_schema = requires(pg_procedure& p, const schema_type& s) { p.apply(s); };
+
+// Portable db_schema excludes PostgreSQL-exclusive DDL at compile time.
+static_assert(!has_create_enum<db_schema>);
+static_assert(!has_add_enum_value<db_schema>);
+static_assert(!has_drop_enum<db_schema>);
+static_assert(!has_create_extension<db_schema>);
+static_assert(!has_alter_column_type<db_schema>);
+static_assert(!has_set_column_nullable<db_schema>);
+static_assert(!has_validate_constraint<db_schema>);
+static_assert(!has_drop_index<db_schema>);
+static_assert(!has_create_materialized_view<db_schema>);
+static_assert(!has_perform<db_schema>);
+static_assert(!has_run_procedure<db_schema>);
+static_assert(!has_create_trigger<db_schema>);
+static_assert(!has_create_function<db_schema>);
+static_assert(!has_lock_table<db_schema>);
+static_assert(!has_set_table_options<db_schema>);
+static_assert(!has_set_database_option<db_schema>);
+static_assert(!has_timescale<db_schema>);
+
+// pg_schema exposes all PostgreSQL-exclusive DDL.
+static_assert(has_create_enum<pg_schema>);
+static_assert(has_add_enum_value<pg_schema>);
+static_assert(has_drop_enum<pg_schema>);
+static_assert(has_create_extension<pg_schema>);
+static_assert(has_alter_column_type<pg_schema>);
+static_assert(has_set_column_nullable<pg_schema>);
+static_assert(has_validate_constraint<pg_schema>);
+static_assert(has_drop_index<pg_schema>);
+static_assert(has_create_materialized_view<pg_schema>);
+static_assert(has_perform<pg_schema>);
+static_assert(has_run_procedure<pg_schema>);
+static_assert(has_create_trigger<pg_schema>);
+static_assert(has_create_function<pg_schema>);
+static_assert(has_lock_table<pg_schema>);
+static_assert(has_set_table_options<pg_schema>);
+static_assert(has_set_database_option<pg_schema>);
+static_assert(has_timescale<pg_schema>);
+
+// PG-only DDL fields live exclusively on pg_* definitions.
+static_assert(!has_unlogged_field<db_table_definition>);
+static_assert(has_unlogged_field<pg_table_definition>);
+static_assert(!has_deferrable_field<db_schema_constraint>);
+static_assert(!has_not_valid_field<db_schema_constraint>);
+static_assert(has_deferrable_field<pg_schema_constraint>);
+static_assert(has_not_valid_field<pg_schema_constraint>);
+static_assert(!has_concurrently_field<db_index_definition>);
+static_assert(!has_index_method_field<db_index_definition>);
+static_assert(has_concurrently_field<pg_index_definition>);
+static_assert(has_index_method_field<pg_index_definition>);
+static_assert(!has_index_expression_field<ruvia::db_index_key>);
+static_assert(has_index_expression_field<ruvia::pg_index_key>);
+
+// PL/pgSQL and TimescaleDB reject portable db_schema and temporary pg_schema at compile time.
+static_assert(!procedure_accepts_schema<db_schema>);
+static_assert(procedure_accepts_schema<pg_schema>);
+static_assert(!std::is_constructible_v<pg_timescale, db_schema&>);
+static_assert(!std::is_constructible_v<pg_timescale, pg_schema&&>);
+static_assert(std::is_constructible_v<pg_timescale, pg_schema&>);
+
+}  // namespace db_schema_compile_time_split_test
 
 RUVIA_DB_ENTITY(enum_entity_type, "enum_events", ruvia::db_column<"state", std::string, ruvia::db_column_options{.enum_name_ = ruvia::fixed_string{"app.event_state"}, .default_expression_ = ruvia::fixed_string{"'pending'::app.event_state"}}>, ruvia::db_column<"created_at", std::string, ruvia::db_column_options{.data_type_ = db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{"now()"}}>)
 
 TEST(Ruvia, db_schema_entity_named_enum_and_default_expressions) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_table<enum_entity_type>();
     const auto migrations = schema.compile("enum_defaults");
     EXPECT_TRUE(migrations[0].sql().find("\"state\" \"app\".\"event_state\" NOT NULL DEFAULT ('pending'::app.event_state)") != std::string_view::npos);
@@ -49,21 +195,23 @@ RUVIA_DB_ENTITY(schema_target_type, "schema_targets", ruvia::db_column<"id", std
 RUVIA_DB_ENTITY(schema_owner_type, "schema_owners", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"parent_id", std::int64_t>, ruvia::db_column<"parent_tenant_id", std::int64_t>, ruvia::db_column<"peer_id", std::int64_t>, ruvia::db_many_to_one<"parent", schema_target_type, ruvia::db_join_column<"parent_id", "id">, ruvia::db_join_column<"parent_tenant_id", "tenant_id">>, ruvia::db_one_to_one<"peer", schema_target_type, ruvia::db_join_column<"peer_id", "id">>, ruvia::db_one_to_many<"children", schema_target_type, "parent">, ruvia::db_many_to_many<"labels", schema_target_type, ruvia::db_join_table<"owner_labels", ruvia::db_join_columns<ruvia::db_join_column<"owner_id", "id">>, ruvia::db_join_columns<ruvia::db_join_column<"label_id", "id">, ruvia::db_join_column<"label_tenant_id", "tenant_id">>>>)
 
 TEST(Ruvia, db_schema_create_table_composite_foreign_key_and_nullable_default) {
-    db_schema schema({.driver_ = db_driver::postgresql});
-    db_table_definition table_value{.name_ = "tenant_users", .columns_ = {db_schema_column{.name_ = "tenant_id", .type_ = {.data_type_ = db_data_type::big_int}}, db_schema_column{.name_ = "user_id", .type_ = {.data_type_ = db_data_type::big_int}, .nullable_ = true}}, .constraints_ = {db_schema_constraint{.name_ = "tenant_users_pk", .kind_ = ruvia::db_constraint_kind::primary_key, .columns_ = {"tenant_id", "user_id"}}, db_schema_constraint{.name_ = "tenant_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"tenant_id", "user_id"}, .referenced_table_ = "tenants", .referenced_columns_ = {"id", "id"}, .on_delete_ = ruvia::db_referential_action::cascade}}};
-    schema.create_table(table_value);
-    const auto migrations = schema.compile("001_create");
-    EXPECT_EQ(migrations.size(), std::size_t{1});
-    EXPECT_TRUE(migrations[0].sql().find("PRIMARY KEY") != std::string_view::npos);
-    EXPECT_TRUE(migrations[0].sql().find("FOREIGN KEY") != std::string_view::npos);
-    EXPECT_TRUE(migrations[0].sql().find("ON DELETE CASCADE") != std::string_view::npos);
+    for (const auto driver : {db_driver::postgresql, db_driver::mariadb}) {
+        db_schema schema({.driver_ = driver});
+        db_table_definition table_value{.name_ = "tenant_users", .columns_ = {db_schema_column{.name_ = "tenant_id", .type_ = {.data_type_ = db_data_type::big_int}}, db_schema_column{.name_ = "user_id", .type_ = {.data_type_ = db_data_type::big_int}, .nullable_ = true}}, .constraints_ = {db_schema_constraint{.name_ = "tenant_users_pk", .kind_ = ruvia::db_constraint_kind::primary_key, .columns_ = {"tenant_id", "user_id"}}, db_schema_constraint{.name_ = "tenant_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"tenant_id", "user_id"}, .referenced_table_ = "tenants", .referenced_columns_ = {"id", "id"}, .on_delete_ = ruvia::db_referential_action::cascade}}};
+        schema.create_table(table_value);
+        const auto migrations = schema.compile("001_create");
+        EXPECT_EQ(migrations.size(), std::size_t{1});
+        EXPECT_TRUE(migrations[0].sql().find("PRIMARY KEY") != std::string_view::npos);
+        EXPECT_TRUE(migrations[0].sql().find("FOREIGN KEY") != std::string_view::npos);
+        EXPECT_TRUE(migrations[0].sql().find("ON DELETE CASCADE") != std::string_view::npos);
+    }
 }
 
 TEST(Ruvia, db_schema_partial_gin_index_quotes_identifiers_and_literals) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     const auto value = db_expr::value(ruvia::db_value(std::string_view("x' OR 1=1")));
     const auto predicate = db_expr::binary(db_expr::column("state"), ruvia::db_binary_operator::equal, value);
-    schema.create_index({.name_ = "events_idx", .table_ = "events", .keys_ = {{.column_ = "payload"}}, .method_ = ruvia::db_index_method::gin, .where_ = predicate});
+    schema.create_index(pg_index_definition{.name_ = "events_idx", .table_ = "events", .keys_ = {{.column_ = "payload"}}, .method_ = pg_index_method::gin, .where_ = predicate});
     const auto migrations = schema.compile("002_index");
     EXPECT_TRUE(migrations[0].sql().find("USING gin") != std::string_view::npos);
     EXPECT_TRUE(migrations[0].sql().find("x'' OR 1=1") != std::string_view::npos);
@@ -71,43 +219,38 @@ TEST(Ruvia, db_schema_partial_gin_index_quotes_identifiers_and_literals) {
 }
 
 TEST(Ruvia, db_schema_postgresql_batch_is_atomic_and_unwrapped_isolated) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_schema("one");
     schema.create_schema("two");
     auto migrations = schema.compile("003_batch");
     EXPECT_EQ(migrations.size(), std::size_t{1});
     EXPECT_TRUE(migrations[0].sql().find("DO $ruvia$ BEGIN") == 0);
 
-    db_schema invalid({.driver_ = db_driver::postgresql});
+    pg_schema invalid;
     invalid.create_schema("one");
-    invalid.create_index({.name_ = "idx", .table_ = "t", .keys_ = {{.column_ = "x"}}, .concurrently_ = true});
+    invalid.create_index(pg_index_definition{.name_ = "idx", .table_ = "t", .keys_ = {{.column_ = "x"}}, .concurrently_ = true});
     EXPECT_TRUE(throws_on([&] {
         (void)invalid.compile("004_invalid");
     }));
 }
 
-TEST(Ruvia, db_schema_enum_and_postgresql_only_operations_reject_mariadb) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+TEST(Ruvia, db_schema_enum_operations_render_and_isolate_unwrapped_add_value) {
+    pg_schema schema;
     const std::array<std::string_view, 2> values{"open", "closed"};
     schema.create_enum("status", values);
     auto migrations = schema.compile("005_enum");
     EXPECT_EQ(migrations.size(), std::size_t{1});
-    db_schema addition({.driver_ = db_driver::postgresql});
+    pg_schema addition;
     addition.add_enum_value("status", "paused");
     const auto added = addition.compile("006_enum_value");
     EXPECT_TRUE(added[0].atomicity() == ruvia::db_migration_atomicity::unwrapped);
-
-    db_schema maria({.driver_ = db_driver::mariadb});
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_enum("status", values);
-    }));
 }
 
 RUVIA_DB_ENTITY(app_events_entity_type, "app.events", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true, .identity_ = true}>, ruvia::db_column<"payloads", std::vector<std::string>, ruvia::db_column_options{.data_type_ = db_data_type::jsonb}>)
 
 TEST(Ruvia, db_schema_entity_metadata_preserves_explicit_array_element_types) {
     using entity_type = app_events_entity_type;
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_table<entity_type>();
     const auto migrations = schema.compile("entity");
     EXPECT_EQ(migrations[0].sql(), "CREATE TABLE \"app\".\"events\" (\"id\" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL, \"payloads\" JSONB[] NOT NULL, CONSTRAINT \"events_pkey\" PRIMARY KEY (\"id\"))");
@@ -117,7 +260,7 @@ RUVIA_DB_ENTITY(char_records_entity_type, "char_records", ruvia::db_column<"code
 
 TEST(Ruvia, db_schema_char_entity_and_column_operations_render_with_dialect_limits) {
     using entity_type = char_records_entity_type;
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     pg.create_table<entity_type>();
     pg.alter_column_type("char_records", "code", {.data_type_ = db_data_type::char_, .length_ = 32});
     const auto pg_migrations = pg.compile("char_pg");
@@ -295,10 +438,10 @@ TEST(Ruvia, db_schema_many_to_many_relation_table_has_composite_primary_key_and_
 }
 
 TEST(Ruvia, db_schema_qualified_types_and_replace_view_use_valid_ddl_grammar) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     const std::array<std::string_view, 2> values{"on", "off"};
     schema.create_enum("app.state", values);
-    schema.create_table({.name_ = "app.devices", .columns_ = {{.name_ = "state", .type_ = {.custom_name_ = "app.state"}}}});
+    schema.create_table(pg_table_definition{.name_ = "app.devices", .columns_ = {{.name_ = "state", .type_ = {.custom_name_ = "app.state"}}}});
     ruvia::db_query query;
     query.select(db_expr::column("state")).from("app.devices");
     schema.create_view("app.device_state", query, true);
@@ -309,7 +452,7 @@ TEST(Ruvia, db_schema_qualified_types_and_replace_view_use_valid_ddl_grammar) {
 }
 
 TEST(Ruvia, db_schema_procedure_builds_channel_guard_and_escapes_body_delimiters) {
-    ruvia::db_procedure body;
+    pg_procedure body;
     body.declare_row("channel", "link");
     ruvia::db_query channel;
     channel.from("link").where(db_expr::binary(db_expr::column("id"), ruvia::db_binary_operator::equal, db_expr::column("link_id", "new"))).lock({.mode_ = ruvia::db_row_lock::share});
@@ -320,9 +463,9 @@ TEST(Ruvia, db_schema_procedure_builds_channel_guard_and_escapes_body_delimiters
     body.end_if();
     body.assign("new.revision", db_expr::binary(db_expr::column("revision", "old"), ruvia::db_binary_operator::add, db_expr::value(1)));
     body.return_value(db_expr::column("new"));
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_trigger_function("app.bind_channel", body);
-    schema.create_trigger({.name_ = "bind_channel", .table_ = "app.device", .function_ = "app.bind_channel", .events_ = {ruvia::db_trigger_event::insert, ruvia::db_trigger_event::update}});
+    schema.create_trigger({.name_ = "bind_channel", .table_ = "app.device", .function_ = "app.bind_channel", .events_ = {pg_trigger_event::insert, pg_trigger_event::update}});
     const auto migrations = schema.compile("guard");
     EXPECT_TRUE(migrations[0].sql().find("\"channel\" \"link\"%ROWTYPE") != std::string_view::npos);
     EXPECT_TRUE(migrations[0].sql().find("FOR SHARE INTO STRICT \"channel\"") != std::string_view::npos);
@@ -332,12 +475,13 @@ TEST(Ruvia, db_schema_procedure_builds_channel_guard_and_escapes_body_delimiters
 }
 
 TEST(Ruvia, db_schema_timescale_policies_are_typed_function_calls_and_table_options) {
-    auto interval = db_expr::value("7 days").cast(db_data_type::interval);
-    db_schema schema({.driver_ = db_driver::postgresql});
-    schema.create_hypertable({.table_ = "telemetry.events", .time_column_ = "ts", .chunk_interval_ = interval, .if_not_exists_ = true});
-    schema.set_compression("telemetry.events", {.segment_by_ = {"device_id"}, .order_by_ = {{"ts", ruvia::order_direction::desc}}});
-    schema.add_compression_policy("telemetry.events", interval, true);
-    schema.add_retention_policy("telemetry.events", db_expr::value("90 days").cast(db_data_type::interval));
+    auto interval = pg_expr::interval("7 days");
+    pg_schema schema;
+    auto ts = schema.timescale();
+    ts.create_hypertable({.table_ = "telemetry.events", .time_column_ = "ts", .chunk_interval_ = interval, .if_not_exists_ = true});
+    ts.set_compression("telemetry.events", {.segment_by_ = {"device_id"}, .order_by_ = {{"ts", ruvia::order_direction::desc}}});
+    ts.add_compression_policy("telemetry.events", interval, true);
+    ts.add_retention_policy("telemetry.events", pg_expr::interval("90 days"));
     const auto migrations = schema.compile("storage");
     EXPECT_TRUE(migrations[0].sql().find("\"create_hypertable\"(E'\"telemetry\".\"events\"', \"by_range\"(E'ts', CAST(E'7 days' AS INTERVAL))") != std::string_view::npos);
     EXPECT_TRUE(migrations[0].sql().find("\"timescaledb\".\"compress\" = true") != std::string_view::npos);
@@ -346,11 +490,11 @@ TEST(Ruvia, db_schema_timescale_policies_are_typed_function_calls_and_table_opti
 }
 
 TEST(Ruvia, db_schema_single_perform_and_control_flow_have_complete_blocks) {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.perform(db_expr::call("pg_notify", {db_expr::value("channel"), db_expr::value("body $ruvia$")}));
     const auto migrations = schema.compile("notify");
     EXPECT_TRUE(migrations[0].sql().find("DO $ruvia1$ BEGIN PERFORM") == 0);
-    ruvia::db_procedure body;
+    pg_procedure body;
     body.begin_if(db_expr::value(true));
     EXPECT_TRUE(throws_on([&] {
         (void)body.body();
@@ -358,10 +502,6 @@ TEST(Ruvia, db_schema_single_perform_and_control_flow_have_complete_blocks) {
     body.end_if();
     EXPECT_TRUE(throws_on([&] {
         body.otherwise();
-    }));
-    db_schema maria({.driver_ = db_driver::mariadb});
-    EXPECT_TRUE(throws_on([&] {
-        maria.validate_constraint("t", "fk");
     }));
     ruvia::db_query removed;
     removed.delete_from("t").returning({db_expr::column("id")});
@@ -377,20 +517,20 @@ TEST(Ruvia, db_schema_single_perform_and_control_flow_have_complete_blocks) {
 
 TEST(Ruvia, db_schema_ddl_operations_and_table_options_render_for_both_drivers) {
     const auto pg_default = db_expr::value("pending");
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     pg.create_schema("cs_pg", true);
-    pg.create_table({.name_ = "cs_pg.records", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}, .identity_ = ruvia::db_identity::always}, {.name_ = "name", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 32}, .nullable_ = true, .unique_ = true}, {.name_ = "state", .type_ = {.data_type_ = db_data_type::text}, .default_value_ = pg_default}}, .if_not_exists_ = true, .unlogged_ = true});
+    pg.create_table(pg_table_definition{.name_ = "cs_pg.records", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}, .identity_ = pg_identity::always}, {.name_ = "name", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 32}, .nullable_ = true, .unique_ = true}, {.name_ = "state", .type_ = {.data_type_ = db_data_type::text}, .default_value_ = pg_default}}, .if_not_exists_ = true, .unlogged_ = true});
     pg.rename_table("cs_pg.records", "records_renamed");
-    pg.add_column("cs_pg.records_renamed", {.name_ = "created_at", .type_ = {.data_type_ = db_data_type::timestamp_tz}, .nullable_ = true}, true);
+    pg.add_column("cs_pg.records_renamed", pg_schema_column{.name_ = "created_at", .type_ = {.data_type_ = db_data_type::timestamp_tz}, .nullable_ = true}, true);
     pg.rename_column("cs_pg.records_renamed", "created_at", "created_on");
     pg.alter_column_type("cs_pg.records_renamed", "state", {.data_type_ = db_data_type::varchar, .length_ = 64}, db_expr::column("state"));
     pg.set_column_nullable("cs_pg.records_renamed", "state", true);
     pg.set_column_nullable("cs_pg.records_renamed", "state", false);
     pg.set_column_default("cs_pg.records_renamed", "state", db_expr::value("ready"));
     pg.drop_column_default("cs_pg.records_renamed", "state");
-    pg.drop_column("cs_pg.records_renamed", "created_on", ruvia::db_drop_behavior::cascade, true);
-    pg.drop_table("cs_pg.records_renamed", ruvia::db_drop_behavior::cascade, true);
-    pg.drop_schema("cs_pg", ruvia::db_drop_behavior::cascade, true);
+    pg.drop_column("cs_pg.records_renamed", "created_on", pg_drop_behavior::cascade, true);
+    pg.drop_table("cs_pg.records_renamed", pg_drop_behavior::cascade, true);
+    pg.drop_schema("cs_pg", pg_drop_behavior::cascade, true);
     const auto pg_migrations = pg.compile("cs_pg_ops");
     EXPECT_EQ(pg_migrations.size(), std::size_t{1});
     const auto pg_sql = pg_migrations[0].sql();
@@ -404,29 +544,17 @@ TEST(Ruvia, db_schema_ddl_operations_and_table_options_render_for_both_drivers) 
 
     db_schema maria({.driver_ = db_driver::mariadb});
     maria.create_schema("cs_maria", true);
-    maria.create_table({.name_ = "cs_maria.records", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}, .identity_ = ruvia::db_identity::by_default}, {.name_ = "state", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 32}, .nullable_ = true, .default_value_ = db_expr::value("ready")}}, .if_not_exists_ = true});
+    maria.create_table({.name_ = "cs_maria.records", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}, .identity_ = true}, {.name_ = "state", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 32}, .nullable_ = true, .default_value_ = db_expr::value("ready")}}, .if_not_exists_ = true});
     maria.add_column("cs_maria.records", {.name_ = "note", .type_ = {.data_type_ = db_data_type::text}, .nullable_ = true}, true);
     maria.rename_column("cs_maria.records", "note", "memo");
     maria.set_column_default("cs_maria.records", "memo", db_expr::value("n/a"));
     maria.drop_column_default("cs_maria.records", "memo");
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_column("cs_maria.records", "memo", ruvia::db_drop_behavior::cascade, true);
-    }));
-    maria.drop_column("cs_maria.records", "memo", ruvia::db_drop_behavior::restrict, true);
+    maria.drop_column("cs_maria.records", "memo", true);
     maria.add_constraint("cs_maria.records", {.name_ = "records_state_unique", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"state"}});
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_constraint("cs_maria.records", "records_state_unique", ruvia::db_drop_behavior::cascade, true);
-    }));
-    maria.drop_constraint("cs_maria.records", "records_state_unique", ruvia::db_drop_behavior::restrict, true);
+    maria.drop_constraint("cs_maria.records", "records_state_unique", true);
     maria.rename_table("cs_maria.records", "records_renamed");
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_table("cs_maria.records_renamed", ruvia::db_drop_behavior::cascade, true);
-    }));
-    maria.drop_table("cs_maria.records_renamed", ruvia::db_drop_behavior::restrict, true);
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_schema("cs_maria", ruvia::db_drop_behavior::cascade, true);
-    }));
-    maria.drop_schema("cs_maria", ruvia::db_drop_behavior::restrict, true);
+    maria.drop_table("cs_maria.records_renamed", true);
+    maria.drop_schema("cs_maria", true);
     const auto maria_migrations = maria.compile("cs_maria_ops");
     EXPECT_EQ(maria_migrations.size(), std::size_t{12});
     EXPECT_EQ(maria_migrations[0].id(), "cs_maria_ops_1");
@@ -438,19 +566,13 @@ TEST(Ruvia, db_schema_ddl_operations_and_table_options_render_for_both_drivers) 
     for (const auto& migration : maria_migrations) {
         EXPECT_TRUE(migration.sql().find("CASCADE") == std::string_view::npos);
     }
-    EXPECT_TRUE(throws_on([&] {
-        maria.alter_column_type("cs_maria.records", "state", {.data_type_ = db_data_type::text});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.set_column_nullable("cs_maria.records", "state", true);
-    }));
 }
 
 TEST(Ruvia, db_schema_constraints_cover_actions_deferred_not_valid_and_rejections) {
-    db_schema pg({.driver_ = db_driver::postgresql});
-    pg.add_constraint("cs_child", {.name_ = "child_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .on_delete_ = ruvia::db_referential_action::set_null, .on_update_ = ruvia::db_referential_action::set_default, .deferrable_ = true, .initially_deferred_ = true, .not_valid_ = true});
-    pg.add_constraint("cs_child", {.name_ = "child_unique", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"parent_id"}, .deferrable_ = true});
-    pg.add_constraint("cs_child", {.name_ = "child_check", .kind_ = ruvia::db_constraint_kind::check, .not_valid_ = true, .check_ = db_expr::binary(db_expr::column("amount"), ruvia::db_binary_operator::greater_equal, db_expr::value(0))});
+    pg_schema pg;
+    pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "child_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .on_delete_ = ruvia::db_referential_action::set_null, .on_update_ = ruvia::db_referential_action::set_default, .deferrable_ = true, .initially_deferred_ = true, .not_valid_ = true});
+    pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "child_unique", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"parent_id"}, .deferrable_ = true});
+    pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "child_check", .kind_ = ruvia::db_constraint_kind::check, .not_valid_ = true, .check_ = db_expr::binary(db_expr::column("amount"), ruvia::db_binary_operator::greater_equal, db_expr::value(0))});
     pg.validate_constraint("cs_child", "child_fk");
     const auto migrations = pg.compile("cs_constraints");
     EXPECT_EQ(migrations.size(), std::size_t{1});
@@ -460,32 +582,24 @@ TEST(Ruvia, db_schema_constraints_cover_actions_deferred_not_valid_and_rejection
     EXPECT_TRUE(sql.find("CONSTRAINT \"child_check\" CHECK ((\"amount\" >= 0)) NOT VALID") != std::string_view::npos);
     EXPECT_TRUE(sql.find("VALIDATE CONSTRAINT \"child_fk\"") != std::string_view::npos);
 
-    db_table_definition invalid_table{.name_ = "cs_invalid", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}}}, .constraints_ = {{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .not_valid_ = true}}};
+    pg_table_definition invalid_table{.name_ = "cs_invalid", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}}}, .constraints_ = {{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .not_valid_ = true}}};
     EXPECT_TRUE(throws_on([&] {
         pg.create_table(invalid_table);
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .initially_deferred_ = true});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .initially_deferred_ = true});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "bad", .kind_ = ruvia::db_constraint_kind::check, .deferrable_ = true, .check_ = db_expr::value(true)});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::check, .deferrable_ = true, .check_ = db_expr::value(true)});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .not_valid_ = true});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::unique, .columns_ = {"id"}, .not_valid_ = true});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "bad", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {}});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {}});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "bad", .kind_ = ruvia::db_constraint_kind::check});
-    }));
-
-    db_schema maria({.driver_ = db_driver::mariadb});
-    EXPECT_TRUE(throws_on([&] {
-        maria.add_constraint("cs_child", {.name_ = "fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .deferrable_ = true});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.add_constraint("cs_child", {.name_ = "check", .kind_ = ruvia::db_constraint_kind::check, .not_valid_ = true, .check_ = db_expr::value(true)});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "bad", .kind_ = ruvia::db_constraint_kind::check});
     }));
 }
 
@@ -506,79 +620,65 @@ TEST(Ruvia, db_schema_constructor_table_flags_and_compile_boundaries_are_checked
     maria.create_table({.name_ = "cs_temp_maria", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}}, .temporary_ = true});
     EXPECT_TRUE(maria.compile("cs_temp_maria")[0].sql().find("CREATE TEMPORARY TABLE") != std::string_view::npos);
     EXPECT_TRUE(throws_on([&] {
-        maria.create_table({.name_ = "cs_invalid_flags", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}}, .temporary_ = true, .unlogged_ = true});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_table({.name_ = "cs_unlogged", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}}, .unlogged_ = true});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_table({.name_ = "cs_always", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}, .identity_ = ruvia::db_identity::always}}});
+        pg_schema invalid;
+        invalid.create_table(pg_table_definition{.name_ = "cs_invalid_flags", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}}, .temporary_ = true, .unlogged_ = true});
     }));
     EXPECT_TRUE(throws_on([&] {
         pg.create_table({.name_ = "cs_duplicate", .columns_ = {{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}, {.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}}});
     }));
 }
 
-TEST(Ruvia, db_schema_index_variants_and_dialect_rejections) {
+TEST(Ruvia, db_schema_index_variants_and_portable_btree_indexes) {
     const auto predicate = db_expr::binary(db_expr::column("active"), ruvia::db_binary_operator::equal, db_expr::value(true));
-    db_schema pg({.driver_ = db_driver::postgresql});
-    pg.create_index({.name_ = "cs_idx", .table_ = "cs_records", .keys_ = {{.column_ = "name", .order_ = ruvia::order_direction::desc, .nulls_ = ruvia::db_nulls_order::last, .operator_class_ = "text_ops"}, {.expression_ = db_expr::column("lower_name")}}, .unique_ = true, .if_not_exists_ = true, .method_ = ruvia::db_index_method::btree, .include_ = {"id"}, .where_ = predicate});
+    pg_schema pg;
+    pg.create_index(pg_index_definition{.name_ = "cs_idx", .table_ = "cs_records", .keys_ = {{.column_ = "name", .order_ = ruvia::order_direction::desc, .nulls_ = ruvia::db_nulls_order::last, .operator_class_ = "text_ops"}, {.expression_ = db_expr::column("lower_name")}}, .unique_ = true, .if_not_exists_ = true, .method_ = pg_index_method::btree, .include_ = {"id"}, .where_ = predicate});
     const auto pg_migrations = pg.compile("cs_index");
     EXPECT_EQ(pg_migrations.size(), std::size_t{1});
     EXPECT_TRUE(pg_migrations[0].sql().find("CREATE UNIQUE INDEX IF NOT EXISTS \"cs_idx\" ON \"cs_records\" USING btree") != std::string_view::npos);
     EXPECT_TRUE(pg_migrations[0].sql().find("\"name\" \"text_ops\" DESC NULLS LAST, (\"lower_name\")") != std::string_view::npos);
     EXPECT_TRUE(pg_migrations[0].sql().find("INCLUDE (\"id\") WHERE (\"active\" = TRUE)") != std::string_view::npos);
 
-    for (const auto method : {ruvia::db_index_method::hash, ruvia::db_index_method::gin, ruvia::db_index_method::gist, ruvia::db_index_method::sp_gist, ruvia::db_index_method::brin}) {
-        db_schema method_schema({.driver_ = db_driver::postgresql});
-        method_schema.create_index({.name_ = "cs_method", .table_ = "cs_records", .keys_ = {{.column_ = "name"}}, .method_ = method});
+    for (const auto method : {pg_index_method::hash, pg_index_method::gin, pg_index_method::gist, pg_index_method::sp_gist, pg_index_method::brin}) {
+        pg_schema method_schema;
+        method_schema.create_index(pg_index_definition{.name_ = "cs_method", .table_ = "cs_records", .keys_ = {{.column_ = "name"}}, .method_ = method});
         EXPECT_TRUE(method_schema.compile("cs_method")[0].sql().find("USING ") != std::string_view::npos);
     }
-    db_schema concurrent({.driver_ = db_driver::postgresql});
-    concurrent.create_index({.name_ = "cs_concurrent", .table_ = "cs_records", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
+    pg_schema concurrent;
+    concurrent.create_index(pg_index_definition{.name_ = "cs_concurrent", .table_ = "cs_records", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
     const auto concurrent_migrations = concurrent.compile("cs_concurrent");
     EXPECT_EQ(concurrent_migrations[0].atomicity(), ruvia::db_migration_atomicity::unwrapped);
-    db_schema drop({.driver_ = db_driver::postgresql});
+    pg_schema drop;
     drop.drop_index("cs_records.cs_idx", true, true);
     EXPECT_TRUE(drop.compile("cs_drop_index")[0].sql().find("DROP INDEX CONCURRENTLY IF EXISTS \"cs_records\".\"cs_idx\"") != std::string_view::npos);
 
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
-        invalid.create_index({.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id", .expression_ = db_expr::column("id")}}});
+        pg_schema invalid;
+        invalid.create_index(pg_index_definition{.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id", .expression_ = db_expr::column("id")}}});
     }));
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
-        invalid.create_index({.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id"}, {.column_ = ""}}});
+        pg_schema invalid;
+        invalid.create_index(pg_index_definition{.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id"}, {.column_ = ""}}});
     }));
+    db_schema portable_pg({.driver_ = db_driver::postgresql});
+    portable_pg.create_index({.name_ = "cs_pg_idx", .table_ = "cs_records", .keys_ = {{.column_ = "name", .order_ = ruvia::order_direction::desc}}, .unique_ = true, .if_not_exists_ = true});
+    EXPECT_TRUE(portable_pg.compile("cs_pg_idx")[0].sql().find("CREATE UNIQUE INDEX IF NOT EXISTS \"cs_pg_idx\" ON \"cs_records\" USING btree") != std::string_view::npos);
     db_schema maria({.driver_ = db_driver::mariadb});
     maria.create_index({.name_ = "cs_maria_idx", .table_ = "cs_records", .keys_ = {{.column_ = "name", .order_ = ruvia::order_direction::desc}}, .unique_ = true, .if_not_exists_ = true});
     EXPECT_TRUE(maria.compile("cs_maria_idx")[0].sql().find("CREATE UNIQUE INDEX IF NOT EXISTS `cs_maria_idx` USING btree ON `cs_records`") != std::string_view::npos);
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_index({.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_index({.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id"}}, .method_ = ruvia::db_index_method::hash});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_index({.name_ = "bad", .table_ = "t", .keys_ = {{.column_ = "id"}}, .include_ = {"extra"}});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_index("idx");
-    }));
 }
 
 TEST(Ruvia, db_schema_views_enums_extensions_and_commands_cover_dialect_boundaries) {
     ruvia::db_query query;
     query.select(db_expr::column("id")).from("cs_records");
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     const std::array<std::string_view, 2> values{"new", "done"};
     pg.create_enum("cs_status", values);
-    pg.drop_enum("cs_status", ruvia::db_drop_behavior::cascade, true);
+    pg.drop_enum("cs_status", pg_drop_behavior::cascade, true);
     pg.create_extension("hstore", true);
     pg.create_view("cs_view", query, true);
-    pg.drop_view("cs_view", false, ruvia::db_drop_behavior::cascade, true);
-    pg.create_view("cs_mat", query, false, true);
-    pg.drop_view("cs_mat", true, ruvia::db_drop_behavior::restrict, true);
+    pg.drop_view("cs_view", pg_drop_behavior::cascade, true);
+    pg.create_materialized_view("cs_mat", query);
+    pg.drop_materialized_view("cs_mat", pg_drop_behavior::restrict, true);
     ruvia::db_query command;
     command.update("cs_records").set("state", db_expr::value("done"));
     pg.execute(command);
@@ -589,9 +689,10 @@ TEST(Ruvia, db_schema_views_enums_extensions_and_commands_cover_dialect_boundari
     EXPECT_TRUE(sql.find("DROP TYPE IF EXISTS \"cs_status\" CASCADE") != std::string_view::npos);
     EXPECT_TRUE(sql.find("CREATE EXTENSION IF NOT EXISTS \"hstore\"") != std::string_view::npos);
     EXPECT_TRUE(sql.find("CREATE OR REPLACE VIEW \"cs_view\" AS SELECT") != std::string_view::npos);
+    EXPECT_TRUE(sql.find("CREATE MATERIALIZED VIEW \"cs_mat\" AS SELECT") != std::string_view::npos);
     EXPECT_TRUE(sql.find("DROP MATERIALIZED VIEW IF EXISTS \"cs_mat\"") != std::string_view::npos);
     EXPECT_TRUE(sql.find("UPDATE \"cs_records\" SET \"state\" = E'done'") != std::string_view::npos);
-    db_schema enum_addition({.driver_ = db_driver::postgresql});
+    pg_schema enum_addition;
     enum_addition.add_enum_value("cs_status", "archived", true);
     const auto enum_migrations = enum_addition.compile("cs_enum_addition");
     EXPECT_EQ(enum_migrations.size(), std::size_t{1});
@@ -599,35 +700,14 @@ TEST(Ruvia, db_schema_views_enums_extensions_and_commands_cover_dialect_boundari
 
     db_schema maria({.driver_ = db_driver::mariadb});
     maria.create_view("cs_view", query);
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_view("cs_view", false, ruvia::db_drop_behavior::cascade, true);
-    }));
-    maria.drop_view("cs_view", false, ruvia::db_drop_behavior::restrict, true);
+    maria.drop_view("cs_view", true);
     maria.execute(command);
     EXPECT_TRUE(maria.compile("cs_objects").size() == std::size_t{3});
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_enum("status", values);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.add_enum_value("status", "x");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_enum("status");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_extension("hstore");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_view("mat", query, false, true);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_view("mat", true);
-    }));
     EXPECT_TRUE(throws_on([&] {
         pg.create_view("bad", command);
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_view("bad", query, true, true);
+        pg.create_materialized_view("bad", command);
     }));
     EXPECT_TRUE(throws_on([&] {
         pg.create_enum("empty", {});
@@ -641,16 +721,16 @@ TEST(Ruvia, db_schema_views_enums_extensions_and_commands_cover_dialect_boundari
 
 TEST(Ruvia, db_schema_trigger_variants_cover_events_timing_when_arguments_and_rejections) {
     const auto when = db_expr::binary(db_expr::column("enabled"), ruvia::db_binary_operator::equal, db_expr::value(true));
-    db_procedure procedure;
+    pg_procedure procedure;
     procedure.return_value();
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     pg.create_trigger_function("cs_trigger_fn", procedure, true);
-    pg.create_trigger({.name_ = "cs_before_insert", .table_ = "cs_records", .function_ = "cs_trigger_fn", .events_ = {ruvia::db_trigger_event::insert}});
-    pg.create_trigger({.name_ = "cs_after_update", .table_ = "cs_records", .function_ = "cs_trigger_fn", .timing_ = ruvia::db_trigger_timing::after, .events_ = {ruvia::db_trigger_event::update}, .update_columns_ = {"state", "enabled"}, .when_ = when, .arguments_ = {"arg 'one'", "two"}});
-    pg.create_trigger({.name_ = "cs_statement", .table_ = "cs_records", .function_ = "cs_trigger_fn", .events_ = {ruvia::db_trigger_event::delete_, ruvia::db_trigger_event::truncate}, .for_each_row_ = false});
-    pg.create_trigger({.name_ = "cs_instead", .table_ = "cs_records_view", .function_ = "cs_trigger_fn", .timing_ = ruvia::db_trigger_timing::instead_of, .events_ = {ruvia::db_trigger_event::insert}});
+    pg.create_trigger({.name_ = "cs_before_insert", .table_ = "cs_records", .function_ = "cs_trigger_fn", .events_ = {pg_trigger_event::insert}});
+    pg.create_trigger({.name_ = "cs_after_update", .table_ = "cs_records", .function_ = "cs_trigger_fn", .timing_ = pg_trigger_timing::after, .events_ = {pg_trigger_event::update}, .update_columns_ = {"state", "enabled"}, .when_ = when, .arguments_ = {"arg 'one'", "two"}});
+    pg.create_trigger({.name_ = "cs_statement", .table_ = "cs_records", .function_ = "cs_trigger_fn", .events_ = {pg_trigger_event::delete_, pg_trigger_event::truncate}, .for_each_row_ = false});
+    pg.create_trigger({.name_ = "cs_instead", .table_ = "cs_records_view", .function_ = "cs_trigger_fn", .timing_ = pg_trigger_timing::instead_of, .events_ = {pg_trigger_event::insert}});
     pg.drop_trigger("cs_records", "cs_after_update", true);
-    pg.drop_trigger_function("cs_trigger_fn", ruvia::db_drop_behavior::cascade, true);
+    pg.drop_trigger_function("cs_trigger_fn", pg_drop_behavior::cascade, true);
     const auto migrations = pg.compile("cs_triggers");
     EXPECT_EQ(migrations.size(), std::size_t{1});
     const auto sql = migrations[0].sql();
@@ -666,48 +746,33 @@ TEST(Ruvia, db_schema_trigger_variants_cover_events_timing_when_arguments_and_re
         pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f"});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {ruvia::db_trigger_event::insert, ruvia::db_trigger_event::insert}});
+        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {pg_trigger_event::insert, pg_trigger_event::insert}});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {ruvia::db_trigger_event::insert}, .update_columns_ = {"x"}});
+        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {pg_trigger_event::insert}, .update_columns_ = {"x"}});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {ruvia::db_trigger_event::truncate}});
+        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .events_ = {pg_trigger_event::truncate}});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .timing_ = ruvia::db_trigger_timing::instead_of, .events_ = {ruvia::db_trigger_event::insert}, .for_each_row_ = false});
+        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .timing_ = pg_trigger_timing::instead_of, .events_ = {pg_trigger_event::insert}, .for_each_row_ = false});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .timing_ = ruvia::db_trigger_timing::instead_of, .events_ = {ruvia::db_trigger_event::insert}, .when_ = when});
-    }));
-    db_schema maria({.driver_ = db_driver::mariadb});
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_trigger_function("f", procedure);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_trigger({.name_ = "f", .table_ = "t", .function_ = "f", .events_ = {ruvia::db_trigger_event::insert}});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.drop_trigger("t", "f");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.perform(db_expr::value(true));
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.run(procedure);
+        pg.create_trigger({.name_ = "bad", .table_ = "t", .function_ = "f", .timing_ = pg_trigger_timing::instead_of, .events_ = {pg_trigger_event::insert}, .when_ = when});
     }));
 }
 
 TEST(Ruvia, db_schema_timescale_options_cover_direct_settings_and_rejections) {
-    const auto interval = db_expr::value("1 day").cast(db_data_type::interval);
-    db_schema pg({.driver_ = db_driver::postgresql});
-    const std::array table_options{db_table_option{"autovacuum_enabled", true}, db_table_option{"fillfactor", std::int64_t{80}}, db_table_option{"toast_tuple_target", "128"}};
+    const auto interval = pg_expr::interval("1 day");
+    pg_schema pg;
+    const std::array table_options{pg_table_option{"autovacuum_enabled", true}, pg_table_option{"fillfactor", std::int64_t{80}}, pg_table_option{"toast_tuple_target", "128"}};
     pg.set_table_options("cs_events", table_options);
     pg.set_database_option("cs_db", "timescaledb.max_background_workers", "8");
-    pg.set_chunk_time_interval("cs_events", interval);
-    pg.set_compression("cs_events", {.enabled_ = false});
-    pg.remove_compression_policy("cs_events", true);
-    pg.remove_retention_policy("cs_events", true);
+    pg_timescale ts(pg);
+    ts.set_chunk_time_interval("cs_events", interval);
+    ts.set_compression("cs_events", {.enabled_ = false});
+    ts.remove_compression_policy("cs_events", true);
+    ts.remove_retention_policy("cs_events", true);
     const auto migrations = pg.compile("cs_timescale_options");
     EXPECT_EQ(migrations.size(), std::size_t{1});
     const auto sql = migrations[0].sql();
@@ -718,48 +783,19 @@ TEST(Ruvia, db_schema_timescale_options_cover_direct_settings_and_rejections) {
     EXPECT_TRUE(sql.find("\"remove_compression_policy\"(E'\"cs_events\"', \"if_exists\" => TRUE)") != std::string_view::npos);
     EXPECT_TRUE(sql.find("\"remove_retention_policy\"(E'\"cs_events\"', \"if_exists\" => TRUE)") != std::string_view::npos);
     EXPECT_TRUE(throws_on([&] {
-        pg.set_table_options("cs_events", std::span<const db_table_option>());
+        pg.set_table_options("cs_events", std::span<const pg_table_option>());
     }));
-    const std::array duplicate_options{db_table_option{"fillfactor", std::int64_t{80}}, db_table_option{"fillfactor", std::int64_t{90}}};
+    const std::array duplicate_options{pg_table_option{"fillfactor", std::int64_t{80}}, pg_table_option{"fillfactor", std::int64_t{90}}};
     EXPECT_TRUE(throws_on([&] {
         pg.set_table_options("cs_events", duplicate_options);
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.set_compression("cs_events", {.enabled_ = false, .segment_by_ = {"device_id"}});
-    }));
-    db_schema maria({.driver_ = db_driver::mariadb});
-    const std::array maria_options{db_table_option{"x", true}};
-    EXPECT_TRUE(throws_on([&] {
-        maria.set_table_options("t", maria_options);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.set_database_option("d", "x", "y");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.create_hypertable({.table_ = "t", .time_column_ = "ts"});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.set_chunk_time_interval("t", interval);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.set_compression("t", {});
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.add_compression_policy("t", interval);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.remove_compression_policy("t");
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.add_retention_policy("t", interval);
-    }));
-    EXPECT_TRUE(throws_on([&] {
-        maria.remove_retention_policy("t");
+        ts.set_compression("cs_events", {.enabled_ = false, .segment_by_ = {"device_id"}});
     }));
 }
 
 TEST(Ruvia, db_procedure_public_helpers_render_and_validate) {
-    ruvia::db_procedure procedure;
+    pg_procedure procedure;
     procedure.declare_variable({.name_ = "counter", .type_ = {.data_type_ = db_data_type::integer}, .default_value_ = db_expr::value(0)});
     procedure.declare_row("row_value", "cs_records");
     procedure.declare_record("record_value");
@@ -792,63 +828,59 @@ TEST(Ruvia, db_procedure_public_helpers_render_and_validate) {
     EXPECT_TRUE(body.find("EXCEPTION\nWHEN SQLSTATE E'23505'") != std::string_view::npos);
     EXPECT_TRUE(body.find("RETURN;\nRAISE EXCEPTION USING MESSAGE = E'failed'") != std::string_view::npos);
 
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     pg.create_schema("cs_nested");
-    ruvia::db_procedure applied;
+    pg_procedure applied;
     applied.apply(pg);
     EXPECT_TRUE(applied.body().find("CREATE SCHEMA \"cs_nested\";") != std::string_view::npos);
-    db_schema non_transactional({.driver_ = db_driver::postgresql});
-    non_transactional.create_index({.name_ = "cs_idx", .table_ = "cs_records", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
+    pg_schema non_transactional;
+    non_transactional.create_index(pg_index_definition{.name_ = "cs_idx", .table_ = "cs_records", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
     EXPECT_TRUE(throws_on([&] {
         applied.apply(non_transactional);
-    }));
-    db_schema maria({.driver_ = db_driver::mariadb});
-    EXPECT_TRUE(throws_on([&] {
-        applied.apply(maria);
     }));
 
     EXPECT_TRUE(throws_on([&] {
         procedure.declare_record("counter");
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.execute(select);
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.select_into(command, targets);
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.select_into(select, {});
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.else_if(db_expr::value(true));
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.otherwise();
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.end_if();
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.catch_sql_state("23505");
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.begin_block();
         invalid.catch_sql_state("bad");
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.end_block();
     }));
     EXPECT_TRUE(throws_on([&] {
-        ruvia::db_procedure invalid;
+        pg_procedure invalid;
         invalid.raise_exception("bad", "00000");
     }));
 }
@@ -857,14 +889,14 @@ RUVIA_DB_ENTITY(devices_read_only_entity, "devices", ruvia::db_column<"id", std:
 
 TEST(Ruvia, db_schema_trigger_transition_tables_and_read_only_columns_render_and_validate) {
     using read_only_entity = devices_read_only_entity;
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_table<read_only_entity>();
     schema.create_trigger({
         .name_ = "devices_live_update",
         .table_ = "devices",
         .function_ = "publish_query_change",
-        .timing_ = ruvia::db_trigger_timing::after,
-        .events_ = {ruvia::db_trigger_event::update},
+        .timing_ = pg_trigger_timing::after,
+        .events_ = {pg_trigger_event::update},
         .for_each_row_ = false,
         .old_table_ = "old_rows",
         .new_table_ = "new_rows",
@@ -878,49 +910,49 @@ TEST(Ruvia, db_schema_trigger_transition_tables_and_read_only_columns_render_and
                                          "FOR EACH STATEMENT EXECUTE FUNCTION \"publish_query_change\"(E'device')") != std::string_view::npos);
 
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
+        pg_schema invalid;
         invalid.create_trigger({
             .name_ = "bad_before",
             .table_ = "devices",
             .function_ = "fn",
-            .timing_ = ruvia::db_trigger_timing::before,
-            .events_ = {ruvia::db_trigger_event::insert},
+            .timing_ = pg_trigger_timing::before,
+            .events_ = {pg_trigger_event::insert},
             .for_each_row_ = false,
             .new_table_ = "new_rows",
         });
     }));
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
+        pg_schema invalid;
         invalid.create_trigger({
             .name_ = "bad_multi_event",
             .table_ = "devices",
             .function_ = "fn",
-            .timing_ = ruvia::db_trigger_timing::after,
-            .events_ = {ruvia::db_trigger_event::insert, ruvia::db_trigger_event::update},
+            .timing_ = pg_trigger_timing::after,
+            .events_ = {pg_trigger_event::insert, pg_trigger_event::update},
             .for_each_row_ = false,
             .new_table_ = "new_rows",
         });
     }));
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
+        pg_schema invalid;
         invalid.create_trigger({
             .name_ = "bad_old_insert",
             .table_ = "devices",
             .function_ = "fn",
-            .timing_ = ruvia::db_trigger_timing::after,
-            .events_ = {ruvia::db_trigger_event::insert},
+            .timing_ = pg_trigger_timing::after,
+            .events_ = {pg_trigger_event::insert},
             .for_each_row_ = false,
             .old_table_ = "old_rows",
         });
     }));
     EXPECT_TRUE(throws_on([&] {
-        db_schema invalid({.driver_ = db_driver::postgresql});
+        pg_schema invalid;
         invalid.create_trigger({
             .name_ = "bad_same_name",
             .table_ = "devices",
             .function_ = "fn",
-            .timing_ = ruvia::db_trigger_timing::after,
-            .events_ = {ruvia::db_trigger_event::update},
+            .timing_ = pg_trigger_timing::after,
+            .events_ = {pg_trigger_event::update},
             .for_each_row_ = false,
             .old_table_ = "rows",
             .new_table_ = "rows",
@@ -931,15 +963,15 @@ TEST(Ruvia, db_schema_trigger_transition_tables_and_read_only_columns_render_and
 // Enum values outside the declared enumerators (reachable only through a cast)
 // are rejected instead of rendering a default clause.
 TEST(Ruvia, db_schema_rejects_unknown_enum_values_instead_of_defaulting) {
-    db_schema pg({.driver_ = db_driver::postgresql});
+    pg_schema pg;
     EXPECT_TRUE(throws_on([&] {
-        pg.drop_table("cs_records", static_cast<ruvia::db_drop_behavior>(7));
+        pg.drop_table("cs_records", static_cast<pg_drop_behavior>(7));
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.add_constraint("cs_child", {.name_ = "child_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .on_delete_ = static_cast<ruvia::db_referential_action>(9)});
+        pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "child_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .on_delete_ = static_cast<ruvia::db_referential_action>(9)});
     }));
     EXPECT_TRUE(throws_on([&] {
-        pg.create_trigger({.name_ = "cs_trigger", .table_ = "cs_records", .function_ = "fn", .timing_ = static_cast<ruvia::db_trigger_timing>(9), .events_ = {ruvia::db_trigger_event::insert}});
+        pg.create_trigger({.name_ = "cs_trigger", .table_ = "cs_records", .function_ = "fn", .timing_ = static_cast<pg_trigger_timing>(9), .events_ = {pg_trigger_event::insert}});
     }));
 }
 
@@ -947,9 +979,9 @@ RUVIA_DB_ENTITY(versioned_articles_entity, "versioned_articles", ruvia::db_colum
 
 TEST(Ruvia, db_schema_and_procedure_functions_loops_dynamic_sql_and_table_locks) {
     using versioned_entity = versioned_articles_entity;
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_table<versioned_entity>();
-    schema.lock_table("versioned_articles", ruvia::db_table_lock_mode::access_exclusive, true);
+    schema.lock_table("versioned_articles", pg_table_lock_mode::access_exclusive, true);
 
     ruvia::db_query sql_fn_body;
     sql_fn_body.select(db_expr::value(true));
@@ -958,7 +990,7 @@ TEST(Ruvia, db_schema_and_procedure_functions_loops_dynamic_sql_and_table_locks)
             .name_ = "is_article_ready",
             .parameters_ = {{.name_ = "article_id", .type_ = {.data_type_ = db_data_type::big_int}}},
             .return_type_ = {.data_type_ = db_data_type::boolean},
-            .volatility_ = ruvia::db_function_volatility::stable,
+            .volatility_ = pg_function_volatility::stable,
             .strict_ = true,
             .replace_ = true,
         },
@@ -966,18 +998,18 @@ TEST(Ruvia, db_schema_and_procedure_functions_loops_dynamic_sql_and_table_locks)
 
     ruvia::db_query loop_query;
     loop_query.select(db_expr::column("id")).from("versioned_articles");
-    db_procedure proc;
+    pg_procedure proc;
     proc.declare_record("rec");
     proc.declare_variable({.name_ = "op", .type_ = {.data_type_ = db_data_type::text}});
-    proc.lock_table("versioned_articles", ruvia::db_table_lock_mode::share);
+    proc.lock_table("versioned_articles", pg_table_lock_mode::share);
     proc.begin_for_query("rec", loop_query);
-    proc.begin_foreach("op", db_expr::array({db_expr::value("INSERT"), db_expr::value("UPDATE")}));
+    proc.begin_foreach("op", pg_expr::array({db_expr::value("INSERT"), db_expr::value("UPDATE")}));
     proc.execute_dynamic(db_expr::call("format", {db_expr::value("SELECT %L, %L"), db_expr::column("id", "rec"), db_expr::column("op")}));
     proc.end_loop();
     proc.end_loop();
     schema.run(proc);
     const std::array<ruvia::db_type_definition, 1> drop_params{{{.data_type_ = db_data_type::big_int}}};
-    schema.drop_function("is_article_ready", drop_params, ruvia::db_drop_behavior::cascade, true);
+    schema.drop_function("is_article_ready", drop_params, pg_drop_behavior::cascade, true);
 
     const auto migrations = schema.compile("functions_and_loops");
     EXPECT_EQ(migrations.size(), std::size_t{1});
@@ -994,23 +1026,23 @@ TEST(Ruvia, db_schema_and_procedure_functions_loops_dynamic_sql_and_table_locks)
 }
 
 TEST(Ruvia, db_schema_function_body_overrides_preserve_the_definition) {
-    ruvia::db_function_definition definition{
+    pg_function_definition definition{
         .name_ = "function_body_override",
         .parameters_ = {{.name_ = "input", .type_ = {.data_type_ = db_data_type::text}, .default_value_ = db_expr::call("lower", {db_expr::value("DEFAULT")})}},
         .return_type_ = {.data_type_ = db_data_type::text},
-        .language_ = ruvia::db_function_language::sql,
-        .volatility_ = ruvia::db_function_volatility::stable,
+        .language_ = pg_function_language::sql,
+        .volatility_ = pg_function_volatility::stable,
         .body_ = "SELECT 'original body'",
     };
-    db_procedure procedure;
+    pg_procedure procedure;
     procedure.return_value(db_expr::column("input"));
     ruvia::db_query query;
     query.select(db_expr::value("replacement body"));
-    db_schema procedural({.driver_ = db_driver::postgresql});
+    pg_schema procedural;
     procedural.create_function(definition, procedure);
-    db_schema sql_body({.driver_ = db_driver::postgresql});
+    pg_schema sql_body;
     sql_body.create_function(definition, query);
-    db_schema original({.driver_ = db_driver::postgresql});
+    pg_schema original;
     original.create_function(definition);
 
     const auto procedural_migrations = procedural.compile("procedural");
@@ -1020,6 +1052,6 @@ TEST(Ruvia, db_schema_function_body_overrides_preserve_the_definition) {
     EXPECT_EQ(procedural_migrations[0].sql(), prefix + "plpgsql STABLE AS $ruvia$BEGIN\nRETURN \"input\";\nEND$ruvia$");
     EXPECT_EQ(sql_migrations[0].sql(), prefix + "sql STABLE AS $ruvia$SELECT E'replacement body'$ruvia$");
     EXPECT_EQ(original_migrations[0].sql(), prefix + "sql STABLE AS $ruvia$SELECT 'original body'$ruvia$");
-    EXPECT_EQ(definition.language_, ruvia::db_function_language::sql);
+    EXPECT_EQ(definition.language_, pg_function_language::sql);
     EXPECT_EQ(definition.body_.view(), "SELECT 'original body'");
 }

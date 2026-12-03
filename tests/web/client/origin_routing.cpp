@@ -34,14 +34,14 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "blocking_pool.h"
 #include "content_decoding_fixture.h"
-#include "event_loop.h"
-#include "http1_server_response.h"
-#include "http2_connection.h"
-#include "http_client.h"
 #include "http_server_fixture.h"
-#include "task_scope.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_client.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 namespace origin_routing_tests {
 
@@ -243,7 +243,7 @@ private:
                 }
                 while (auto event = connection.next_event()) {
                     if (const auto* closed = event->stream_closed(); closed != nullptr && closed->source() == ruvia::http_stream_close_source::peer) {
-                        observed.resets_.push_back(*closed->error());
+                        observed.resets_.push_back(closed->error_as<ruvia::http2_error_code>());
                     }
                     auto* request = event->request_head();
                     if (request == nullptr) {

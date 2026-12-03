@@ -1,4 +1,4 @@
-#include "http_multiplexed_stream.h"
+#include "ruvia/http_multiplexed_stream.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +28,7 @@ void http_received_data_credit_access::swap(http_received_data_credit& left, htt
 
 }  // namespace detail
 
-http_received_data_credit::http_received_data_credit(detail::http_received_data_target* target, std::uint64_t stream_id, std::size_t bytes) noexcept :
+http_received_data_credit::http_received_data_credit(detail::http_received_data_target* target, http_stream_id stream_id, std::size_t bytes) noexcept :
     target_(target),
     stream_id_(stream_id),
     bytes_(bytes) {

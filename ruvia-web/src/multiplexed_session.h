@@ -19,42 +19,42 @@
 
 #include <asio/cancellation_signal.hpp>
 
-#include "borrowed_text.h"
-#include "byte_view.h"
 #include "connection_scanner.h"
-#include "context.h"
 #include "context_access.h"
-#include "event_loop.h"
-#include "http_error.h"
 #include "http_exchange_dispatch.h"
-#include "http_header.h"
-#include "http_multiplexed_stream.h"
-#include "http_priority.h"
-#include "http_protocol.h"
-#include "http_request.h"
 #include "http_request_admission.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
-#include "http_response_stream.h"
-#include "http_server.h"
-#include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "io_operation.h"
-#include "middleware.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
 #include "route_table.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/context.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/http_server.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/middleware.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
 #include "transport_stream_end.h"
-#include "websocket_handshake.h"
-#include "worker_ref.h"
 
 // Server stream machinery shared by HTTP/2 and HTTP/3 sessions: per-stream
 // deadlines and wake-ups, session termination and drain, the per-stream
@@ -1340,8 +1340,8 @@ struct multiplexed_sync_finish_state final {
     std::optional<http_status_code> committed_status_{};
 };
 
-template <typename stream_id_type, typename writer_type, typename reset_type>
-[[nodiscard]] bool try_finish_multiplexed_buffered_response_sync(stream_id_type stream_id, const std::optional<http_request_body_failure>& body_failure, http_response& response, const context_services& request_services, const http_server_options& options, http_response_tail& tail, writer_type& writer, reset_type& reset_stream, multiplexed_sync_finish_state& deferred) {
+template <typename writer_type, typename reset_type>
+[[nodiscard]] bool try_finish_multiplexed_buffered_response_sync(http_stream_id stream_id, const std::optional<http_request_body_failure>& body_failure, http_response& response, const context_services& request_services, const http_server_options& options, http_response_tail& tail, writer_type& writer, reset_type& reset_stream, multiplexed_sync_finish_state& deferred) {
     if (body_failure.has_value() || response.file_body() || response.has_multipart_file_body()) {
         return false;
     }
@@ -1363,8 +1363,8 @@ template <typename stream_id_type, typename writer_type, typename reset_type>
     return true;
 }
 
-template <typename stream_id_type, typename writer_type, typename reset_type>
-[[nodiscard]] task<void> finish_multiplexed_buffered_response(stream_id_type stream_id, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, writer_type& writer, reset_type reset_stream, multiplexed_sync_finish_state deferred = {}) {
+template <typename writer_type, typename reset_type>
+[[nodiscard]] task<void> finish_multiplexed_buffered_response(http_stream_id stream_id, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, writer_type& writer, reset_type reset_stream, multiplexed_sync_finish_state deferred = {}) {
     if (deferred.remaining_body_.has_value()) {
         const auto written = co_await writer.finish_remaining_body(stream_id, *deferred.remaining_body_, *deferred.committed_status_);
         if (written.committed_status_) {

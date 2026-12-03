@@ -9,17 +9,23 @@
 #include <exception>
 #include <iostream>
 
-#include "db_query.h"
-#include "db_repository.h"
-#include "db_schema.h"
-#include "http_error.h"
-#include "middleware.h"
+#include "ruvia/db_pg.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/db_schema.h"
+#include "ruvia/http_error.h"
+#include "ruvia/middleware.h"
 namespace {
 
 using ruvia::db_expr;
 
 void print_query(const ruvia::db_query& query, ruvia::db_driver driver) {
     const auto statement = query.compile(driver);
+    std::cout << statement.sql() << "\nparameters=" << statement.params().size() << "\n\n";
+}
+
+void print_pg_query(const ruvia::pg_query& query) {
+    const auto statement = query.compile();
     std::cout << statement.sql() << "\nparameters=" << statement.params().size() << "\n\n";
 }
 
@@ -45,11 +51,11 @@ void portable_queries() {
 }
 
 void postgres_queries() {
-    ruvia::db_query candidates;
+    ruvia::pg_query candidates;
     candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").order_by(db_expr::column("id")).limit(5).lock({.mode_ = ruvia::db_row_lock::update, .skip_locked_ = true});
-    ruvia::db_query claim;
+    ruvia::pg_query claim;
     claim.with("candidates", candidates).update("jobs", "j").set("state", db_expr::value("running")).update_from("candidates", "c").where(db_expr::column("id", "j") == db_expr::column("id", "c")).returning({db_expr::column("id", "j")});
-    print_query(claim, ruvia::db_driver::postgresql);
+    print_pg_query(claim);
 
     ruvia::db_query ranked;
     const db_expr partitions[]{db_expr::column("state")};
@@ -61,13 +67,13 @@ void postgres_queries() {
 }
 
 void migrations() {
-    ruvia::db_schema schema({.driver_ = ruvia::db_driver::postgresql});
+    ruvia::pg_schema schema;
     const std::array<std::string_view, 3> quality{"raw", "checked", "invalid"};
     schema.create_enum("sample_quality", quality);
-    schema.create_table({.name_ = "samples", .columns_ = {{.name_ = "device", .type_ = {.data_type_ = ruvia::db_data_type::text}}, {.name_ = "value", .type_ = {.data_type_ = ruvia::db_data_type::double_}}, {.name_ = "quality", .type_ = {.custom_name_ = "sample_quality"}, .default_value_ = db_expr::value("raw")}, {.name_ = "recorded_at", .type_ = {.data_type_ = ruvia::db_data_type::timestamp_tz}}}, .if_not_exists_ = true});
-    schema.add_column("samples", {.name_ = "label", .type_ = {.data_type_ = ruvia::db_data_type::text}, .nullable_ = true}, true);
+    schema.create_table(ruvia::pg_table_definition{.name_ = "samples", .columns_ = {{.name_ = "device", .type_ = {.data_type_ = ruvia::db_data_type::text}}, {.name_ = "value", .type_ = {.data_type_ = ruvia::db_data_type::double_}}, {.name_ = "quality", .type_ = {.custom_name_ = "sample_quality"}, .default_value_ = db_expr::value("raw")}, {.name_ = "recorded_at", .type_ = {.data_type_ = ruvia::db_data_type::timestamp_tz}}}, .if_not_exists_ = true});
+    schema.add_column("samples", ruvia::pg_schema_column{.name_ = "label", .type_ = {.data_type_ = ruvia::db_data_type::text}, .nullable_ = true}, true);
     schema.set_column_default("samples", "label", db_expr::value("unknown"));
-    schema.create_index({.name_ = "samples_device_time", .table_ = "samples", .keys_ = {{.column_ = "device"}, {.column_ = "recorded_at", .order_ = ruvia::order_direction::desc}}, .if_not_exists_ = true});
+    schema.create_index(ruvia::pg_index_definition{.name_ = "samples_device_time", .table_ = "samples", .keys_ = {{.column_ = "device"}, {.column_ = "recorded_at", .order_ = ruvia::order_direction::desc}}, .if_not_exists_ = true});
     for (const auto& migration : schema.compile("samples_001")) {
         std::cout << migration.id() << '\n'
                   << migration.sql() << "\n\n";
@@ -75,7 +81,7 @@ void migrations() {
 
     // Procedural migration blocks own their emitted SQL. Application values
     // still enter through value(); raw_sql() below contains only trusted literals.
-    ruvia::db_procedure procedure;
+    ruvia::pg_procedure procedure;
     procedure.declare_variable({.name_ = "revision", .type_ = {.data_type_ = ruvia::db_data_type::integer}, .default_value_ = db_expr::value(1)});
     procedure.begin_if(db_expr::column("revision") < 2);
     procedure.assign("revision", db_expr::value(2));
@@ -86,12 +92,13 @@ void migrations() {
 
     // These migrations additionally require the TimescaleDB server extension
     // and privileges to install it. Generation itself has no server dependency.
-    ruvia::db_schema timescale({.driver_ = ruvia::db_driver::postgresql});
+    ruvia::pg_schema timescale;
     timescale.create_extension("timescaledb");
-    timescale.create_hypertable({.table_ = "samples", .time_column_ = "recorded_at", .chunk_interval_ = db_expr::raw_sql("INTERVAL '1 day'"), .if_not_exists_ = true});
-    timescale.set_compression("samples", {.segment_by_ = {"device"}, .order_by_ = {{.column_ = "recorded_at", .direction_ = ruvia::order_direction::desc}}});
-    timescale.add_compression_policy("samples", db_expr::raw_sql("INTERVAL '7 days'"));
-    timescale.add_retention_policy("samples", db_expr::raw_sql("INTERVAL '90 days'"));
+    auto ts = timescale.timescale();
+    ts.create_hypertable({.table_ = "samples", .time_column_ = "recorded_at", .chunk_interval_ = db_expr::raw_sql("INTERVAL '1 day'"), .if_not_exists_ = true});
+    ts.set_compression("samples", {.segment_by_ = {"device"}, .order_by_ = {{.column_ = "recorded_at", .direction_ = ruvia::order_direction::desc}}});
+    ts.add_compression_policy("samples", db_expr::raw_sql("INTERVAL '7 days'"));
+    ts.add_retention_policy("samples", db_expr::raw_sql("INTERVAL '90 days'"));
     for (const auto& migration : timescale.compile("samples_timescale_002")) {
         std::cout << migration.id() << '\n'
                   << migration.sql() << '\n';

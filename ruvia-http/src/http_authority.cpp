@@ -1,4 +1,4 @@
-#include "http_authority.h"
+#include "ruvia/http_authority.h"
 
 #include <algorithm>
 #include <array>
@@ -9,11 +9,11 @@
 #include <string>
 #include <string_view>
 
-#include "binary_text_encoding.h"
-#include "borrowed_text.h"
-#include "decimal_text.h"
 #include "http_uri_syntax.h"
-#include "url_encoding.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/url_encoding.h"
 
 namespace ruvia {
 namespace {

@@ -21,12 +21,12 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 namespace startup_test {
 
 using namespace std::chrono_literals;

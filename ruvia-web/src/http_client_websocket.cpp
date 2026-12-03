@@ -16,35 +16,35 @@
 
 #include <asio/cancellation_signal.hpp>
 
-#include "binary_text_encoding.h"
-#include "byte_view.h"
-#include "checked_integer.h"
 #include "connection_scanner.h"
-#include "crypto.h"
-#include "failure_report.h"
-#include "http_client.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_status.h"
 #include "inline_storage.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/checked_integer.h"
+#include "ruvia/crypto.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_status.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_client_handshake.h"
+#include "ruvia/websocket_connection.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "transport_stream_end.h"
-#include "websocket.h"
-#include "websocket_client_handshake.h"
-#include "websocket_connection.h"
 #include "websocket_session.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -360,7 +360,7 @@ http_client_websocket_request& http_client_websocket_request::configure(http_cli
     request_options_ = std::move(options);
     return *this;
 }
-task<websocket> http_client_websocket_request::connect() && {
+scoped_task<websocket> http_client_websocket_request::connect() && {
     require_worker();
     return client_.registration_.attach(connect_owned(std::move(*this)));
 }

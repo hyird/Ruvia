@@ -16,11 +16,11 @@
 #include <asio/deferred.hpp>
 #include <asio/io_context.hpp>
 
-#include "asio_bridge.h"
-#include "event_loop.h"
-#include "operation_scope.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::scoped_operation_tests {
@@ -317,7 +317,7 @@ private:
     ruvia::capability_registration<&test_scoped_capability::expire> registration_;
 };
 
-ruvia::task<void> await_scoped_operation(ruvia::task<void>& operation) {
+ruvia::task<void> await_scoped_operation(ruvia::scoped_task<void>& operation) {
     co_await std::move(operation);
 }
 
@@ -462,15 +462,15 @@ ruvia::task<throw_on_second_move> wait_and_return_throwing_result(tracked_payloa
     co_return result;
 }
 
-ruvia::task<void> await_throwing_result(ruvia::task<throw_on_second_move>& operation) {
+ruvia::task<void> await_throwing_result(ruvia::scoped_task<throw_on_second_move>& operation) {
     static_cast<void>(co_await std::move(operation));
 }
 
-ruvia::task<owned_result> await_scoped_result(ruvia::task<owned_result>& operation) {
+ruvia::task<owned_result> await_scoped_result(ruvia::scoped_task<owned_result>& operation) {
     co_return co_await std::move(operation);
 }
 
-ruvia::task<bool> await_scoped_bool(ruvia::task<bool>& operation) {
+ruvia::task<bool> await_scoped_bool(ruvia::scoped_task<bool>& operation) {
     co_return co_await std::move(operation);
 }
 
@@ -540,7 +540,7 @@ ruvia::task<void> cold_with_reentrant_input(reentrant_frame_input input) {
 }
 
 struct sibling_drop_input final {
-    sibling_drop_input(payload_counter& resource, std::unique_ptr<ruvia::task<void>>& sibling) :
+    sibling_drop_input(payload_counter& resource, std::unique_ptr<ruvia::scoped_task<void>>& sibling) :
         payload_(1024, 's', &resource),
         sibling_(&sibling) {}
     sibling_drop_input(const sibling_drop_input&) = delete;
@@ -556,7 +556,7 @@ struct sibling_drop_input final {
     }
 
     tracked_payload payload_;
-    std::unique_ptr<ruvia::task<void>>* sibling_;
+    std::unique_ptr<ruvia::scoped_task<void>>* sibling_;
 };
 
 ruvia::task<void> cold_with_sibling_drop(sibling_drop_input input) {
@@ -1095,7 +1095,7 @@ TEST(Ruvia, scoped_operation_join_rescans_after_frame_cleanup_drops_a_sibling) {
     int expired_count = 0;
     std::size_t bytes_at_expire = std::numeric_limits<std::size_t>::max();
     test_scoped_capability capability(scope, expired_count, &resource, &bytes_at_expire);
-    auto sibling = std::make_unique<ruvia::task<void>>(scope.attach(cold_with_payload(tracked_payload(1024, 'p', &resource))));
+    auto sibling = std::make_unique<ruvia::scoped_task<void>>(scope.attach(cold_with_payload(tracked_payload(1024, 'p', &resource))));
     const auto sibling_allocations = resource.live_allocations();
     auto operation = scope.attach(cold_with_sibling_drop(sibling_drop_input(resource, sibling)));
     EXPECT_EQ(resource.live_allocations(), 2 * sibling_allocations);
@@ -1237,14 +1237,14 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume
         static ruvia::task<void> wait_for_signal(ruvia::worker_signal& sig) {
             static_cast<void>(co_await sig.wait());
         }
-        static ruvia::task<void> run_operation(ruvia::task<void>& op) {
+        static ruvia::task<void> run_operation(ruvia::scoped_task<void>& op) {
             co_await std::move(op);
         }
         static ruvia::task<void> run_join(ruvia::operation_scope& target_scope, bool& completed) {
             co_await target_scope.close_and_join();
             completed = true;
         }
-        static ruvia::task<void> drive(const ruvia::worker_ref& worker, ruvia::worker_signal& sig, ruvia::operation_scope& target_scope, ruvia::task<void>& op, bool& completed) {
+        static ruvia::task<void> drive(const ruvia::worker_ref& worker, ruvia::worker_signal& sig, ruvia::operation_scope& target_scope, ruvia::scoped_task<void>& op, bool& completed) {
             ruvia::task_scope tasks(worker);
             tasks.spawn(run_operation(op));
             tasks.spawn(run_join(target_scope, completed));
@@ -1327,4 +1327,46 @@ TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_
     EXPECT_EQ(resource.live_allocations(), 0U);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, task_is_pointer_sized_and_scoped_task_enforces_worker_affinity) {
+    static_assert(sizeof(ruvia::task<int>) == sizeof(void*));
+    static_assert(sizeof(ruvia::task<void>) == sizeof(void*));
+
+    ruvia::operation_scope scope;
+    auto op = scope.attach(complete_immediately());
+    EXPECT_TRUE(op.valid());
+    auto moved(std::move(op));
+    EXPECT_FALSE(op.valid());
+    EXPECT_TRUE(moved.valid());
+    scope.close();
+    EXPECT_FALSE(moved.valid());
+
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+
+    ruvia::operation_scope bound_scope;
+    const ruvia::worker_ref empty_worker;
+    EXPECT_THROW(bound_scope.bind_worker(empty_worker), std::logic_error);
+    bound_scope.bind_worker(worker);
+    EXPECT_THROW(bound_scope.bind_worker(worker), std::logic_error);
+
+    // Awaiting close_and_join() from off the bound worker throws std::logic_error.
+    auto join_op = bound_scope.close_and_join();
+    EXPECT_THROW((void)join_op.await_ready(), std::logic_error);
+
+    // Starting a bound scoped_task from off its bound worker throws std::logic_error;
+    // retiring the cold task back on the bound worker succeeds cleanly.
+    std::optional<ruvia::scoped_task<void>> bound_op;
+    bound_op.emplace(bound_scope.attach(complete_immediately()));
+    EXPECT_THROW((void)std::move(*bound_op).operator co_await(), std::logic_error);
+    EXPECT_TRUE(bound_op->valid());
+    ASSERT_TRUE(worker.post([&] {
+        bound_op.reset();
+        bound_scope.close();
+        attachment.request_stop();
+    }).ok());
+    attachment.run();
 }

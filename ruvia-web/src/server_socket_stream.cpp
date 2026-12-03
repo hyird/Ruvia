@@ -5,17 +5,20 @@
 #include <cstddef>
 #include <utility>
 
+#include <asio/bind_cancellation_slot.hpp>
+#include <asio/bind_immediate_executor.hpp>
 #include <asio/buffer.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/write.hpp>
 #include <openssl/ssl.h>
 #include <openssl/ssl3.h>
 
-#include "asio_bridge.h"
 #include "connection_scanner.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 namespace {
@@ -98,6 +101,39 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
     }
 }
 
+template <std::size_t buffer_count>
+void start_byte_stream_write_after(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers, std::size_t written, server_byte_stream_completion completion) {
+    for (auto& buffer : buffers) {
+        if (written == 0) {
+            break;
+        }
+        if (written >= buffer.size()) {
+            written -= buffer.size();
+            buffer = {};
+        } else {
+            buffer += written;
+            written = 0;
+        }
+    }
+    if (stream.is_tls()) {
+        auto& target = stream.tls();
+        const auto completion_executor = target.next_layer().immediate_executor();
+        if constexpr (buffer_count == 1) {
+            asio::async_write(target, buffers[0], asio::bind_immediate_executor(completion_executor, completion));
+        } else {
+            asio::async_write(target, buffers, asio::bind_immediate_executor(completion_executor, completion));
+        }
+    } else {
+        auto& target = stream.plain();
+        const auto completion_executor = target.immediate_executor();
+        if constexpr (buffer_count == 1) {
+            asio::async_write(target, buffers[0], asio::bind_immediate_executor(completion_executor, completion));
+        } else {
+            asio::async_write(target, buffers, asio::bind_immediate_executor(completion_executor, completion));
+        }
+    }
+}
+
 }  // namespace
 
 static_assert(server_tls_max_record_plaintext_bytes == static_cast<std::size_t>(SSL3_RT_MAX_PLAIN_LENGTH));
@@ -116,6 +152,50 @@ std::size_t server_tls_stream::read_pending_decrypted(std::span<char> buffer) no
         return 0;
     }
     return bytes_read;
+}
+
+void server_byte_stream::async_read_some(std::span<char> buffer, server_byte_stream_completion completion, asio::cancellation_slot slot) {
+    if (is_tls()) {
+        tls().async_read_some(asio::buffer(buffer), asio::bind_cancellation_slot(slot, completion));
+    } else {
+        plain().async_read_some(asio::buffer(buffer), asio::bind_cancellation_slot(slot, completion));
+    }
+}
+
+void server_byte_stream::async_write_some(asio::const_buffer buffer, server_byte_stream_completion completion) {
+    if (is_tls()) {
+        tls().async_write_some(buffer, completion);
+    } else {
+        plain().async_write_some(buffer, completion);
+    }
+}
+
+void server_byte_stream::async_write(asio::const_buffer buffer, server_byte_stream_completion completion) {
+    if (is_tls()) {
+        asio::async_write(tls(), buffer, completion);
+    } else {
+        asio::async_write(plain(), buffer, completion);
+    }
+}
+
+void server_byte_stream::async_write(std::span<const asio::const_buffer> buffers, server_byte_stream_completion completion) {
+    if (is_tls()) {
+        asio::async_write(tls(), buffers, completion);
+    } else {
+        asio::async_write(plain(), buffers, completion);
+    }
+}
+
+void server_byte_stream::async_write_after(std::array<asio::const_buffer, 1> buffers, std::size_t written, server_byte_stream_completion completion) {
+    start_byte_stream_write_after(*this, buffers, written, completion);
+}
+
+void server_byte_stream::async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion) {
+    start_byte_stream_write_after(*this, buffers, written, completion);
+}
+
+void server_byte_stream::async_write_after(std::array<asio::const_buffer, 3> buffers, std::size_t written, server_byte_stream_completion completion) {
+    start_byte_stream_write_after(*this, buffers, written, completion);
 }
 
 task<void> linger_http_connection(asio::ip::tcp::socket& socket, connection_scanner& scanner, const worker_ref& worker_value) {

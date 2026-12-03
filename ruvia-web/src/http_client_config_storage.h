@@ -15,14 +15,14 @@
 
 #include "client_host_resolver.h"
 #include "client_tls.h"
-#include "http_authority.h"
-#include "http_client_types.h"
-#include "http_cookie.h"
-#include "http_header.h"
-#include "http_message.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_cookie.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/timeout_duration.h"
 #include "startup_config.h"
 #include "tcp_socket_policy.h"
-#include "timeout_duration.h"
 
 namespace ruvia::detail {
 

@@ -13,20 +13,22 @@
 #include <exception>
 #include <iostream>
 
-#include "app.h"
 #include "backend_config.h"
-#include "controller.h"
-#include "middleware.h"
-#include "security_middleware.h"
-#include "session.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/redis_executor.h"
+#include "ruvia/redis_session.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/session.h"
 
 namespace {
 
 class session_controller final {
 public:
-    // session_middleware loads Redis data before entering the route. CSRF uses
+    // redis_session_middleware loads Redis data before entering the route. CSRF uses
     // a separate readable cookie, while the session ID cookie is HttpOnly.
-    RUVIA_CONTROLLER_GROUP("/session", ruvia::session_middleware, ruvia::csrf_middleware)
+    RUVIA_CONTROLLER_GROUP("/session", ruvia::redis_session_middleware, ruvia::csrf_middleware)
     RUVIA_ROUTES_BEGIN(session_controller)
     RUVIA_GET("/", read);
     RUVIA_POST("/", write, ruvia::body_limit<1024>);
@@ -69,7 +71,10 @@ int main() {
         auto& app = ruvia::app();
         app.load_dotenv();
         const example::environment env_value(&app.env());
-        app.workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).listen({.address_ = "127.0.0.1", .http_ = 8092}).redis({.config_ = example::redis_config(env_value)}).run();
+        ruvia::use_redis(app, example::redis_config(env_value))
+            .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .listen({.address_ = "127.0.0.1", .http_ = 8092})
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

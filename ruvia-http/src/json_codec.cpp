@@ -1,4 +1,4 @@
-#include "json_codec.h"
+#include "ruvia/json_codec.h"
 
 #include <bit>
 #include <cstddef>
@@ -8,8 +8,8 @@
 #include <string>
 #include <string_view>
 
-#include "binary_text_encoding.h"
-#include "utf8.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/utf8.h"
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>

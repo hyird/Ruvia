@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "worker_services.h"
+#include "ruvia/worker_services.h"
 
 namespace ruvia::detail {
 

@@ -10,11 +10,11 @@
 #include <stdexcept>
 #include <string>
 
-#include "app.h"
 #include "backend_config.h"
-#include "controller.h"
-#include "middleware.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/streaming.h"
 namespace {
 
 class tunnel_controller final {

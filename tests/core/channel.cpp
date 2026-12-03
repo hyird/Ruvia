@@ -1,4 +1,4 @@
-#include "channel.h"
+#include "ruvia/channel.h"
 
 #include <gtest/gtest.h>
 
@@ -18,12 +18,13 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
-#include "event_loop.h"
-#include "operation_options.h"
-#include "task_scope.h"
-#include "wait_result.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/wait_result.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
-#include "worker_wait.h"
 
 namespace ruvia::test::channel_tests {
 
@@ -153,7 +154,7 @@ ruvia::task<void> receive_one(ruvia::channel_receiver<int>& receiver, int& value
 
 ruvia::task<void> receive_queued_then_stopping(ruvia::event_loop_attachment& attachment, ruvia::channel_receiver<int>& receiver, bool& success) {
     const auto value = co_await receiver.receive();
-    asio::post(attachment.loop().executor(), [&attachment] {
+    asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
         attachment.request_stop();
     });
     const auto stopping = co_await receiver.receive();

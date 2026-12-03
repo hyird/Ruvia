@@ -14,10 +14,10 @@
 
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_priority.h"
-#include "operation_options.h"
-#include "stop_token.h"
-#include "task.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
 
 #ifdef RUVIA_ENABLE_HTTP3
 namespace ruvia::detail {

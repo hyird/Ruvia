@@ -12,15 +12,15 @@
 #include <variant>
 #include <vector>
 
-#include "http_authority.h"
-#include "http_client_types.h"
-#include "http_cookie_jar.h"
-#include "http_header.h"
-#include "http_request_head_view.h"
-#include "stop_token.h"
-#include "timeout_duration.h"
-#include "websocket_client_handshake.h"
-#include "websocket_connection.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_cookie_jar.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/websocket_client_handshake.h"
+#include "ruvia/websocket_connection.h"
 
 namespace ruvia::detail {
 

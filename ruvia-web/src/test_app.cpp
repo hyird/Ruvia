@@ -1,4 +1,4 @@
-#include "test_app.h"
+#include "ruvia/test_app.h"
 
 #include <chrono>
 #include <cstddef>
@@ -10,26 +10,27 @@
 #include <string>
 #include <utility>
 
-#include "blocking_pool.h"
 #include "context_access.h"
-#include "controller.h"
-#include "env.h"
-#include "event_loop.h"
-#include "http_content_negotiation.h"
-#include "http_header.h"
-#include "http_request.h"
 #include "http_request_admission.h"
-#include "http_response.h"
 #include "inline_storage.h"
-#include "ip_address.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/env.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "server_options.h"
-#include "stop_token.h"
-#include "task.h"
 #include "worker_capabilities.h"
-#include "worker_ref.h"
 
 namespace ruvia {
 
@@ -134,7 +135,7 @@ struct test_app::impl_type final {
             routes_.emplace(*route_plan_, controllers_);
 
             const auto& host_rate_limit = configuration_.rate_limit();
-            capabilities_.emplace(event_loop_.io_context(), worker_, detail::worker_capability_definitions{.worker_states_ = configuration_.worker_states()},
+            capabilities_.emplace(asio_context(event_loop_), worker_, detail::worker_capability_definitions{.worker_states_ = configuration_.worker_states()},
                 detail::worker_capability_options{
                     .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
                     .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
@@ -293,21 +294,10 @@ const worker_ref& test_app::worker() const& noexcept {
     return impl_->worker_;
 }
 
-#ifdef RUVIA_ENABLE_REDIS
-test_app& test_app::bind_redis(std::string_view alias, const redis_client& client) & {
+void test_app::bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
     impl_->require_configurable();
-    impl_->clients_.bind_redis(impl_->worker_, alias, client);
-    return *this;
+    impl_->clients_.bind_extension(kind_key, impl_->worker_, client_worker, alias, client);
 }
-#endif
-
-#ifdef RUVIA_ENABLE_DATABASE
-test_app& test_app::bind_db(std::string_view alias, const db_client& client) & {
-    impl_->require_configurable();
-    impl_->clients_.bind_db(impl_->worker_, alias, client);
-    return *this;
-}
-#endif
 
 test_app& test_app::bind_http_client(std::string_view alias, const http_client& client) & {
     impl_->require_configurable();

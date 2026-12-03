@@ -11,9 +11,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "event_loop.h"
-#include "failure_report.h"
-#include "worker_ref.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/worker_ref.h"
 
 // Cross-worker runtime controls (listener and certificate changes): receipts
 // that a caller waits on for every posted control, and the gate serializing

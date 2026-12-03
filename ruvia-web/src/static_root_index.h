@@ -16,16 +16,16 @@
 #include <utility>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "borrowed_text.h"
 #include "fnv1a.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
-#include "http_error.h"
-#include "http_header.h"
-#include "http_response_body.h"
 #include "response_file.h"
-#include "static_root.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/static_root.h"
 
 namespace ruvia::detail {
 

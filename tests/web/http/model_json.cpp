@@ -16,13 +16,14 @@
 #include <type_traits>
 #include <utility>
 
-#include "app.h"
-#include "controller.h"
-#include "http_request.h"
-#include "json_codec.h"
-#include "middleware.h"
-#include "model.h"
-#include "test_app.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_request.h"
+#include "ruvia/json_codec.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/model_binding.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test {

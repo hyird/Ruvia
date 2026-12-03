@@ -19,19 +19,19 @@
 
 #include <asio.hpp>
 
-#include "asio_bridge.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http_client.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace http2_file_flow_control_test {

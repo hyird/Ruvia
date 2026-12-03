@@ -17,10 +17,10 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 // Pipelined HTTP/1.1 requests: the server may coalesce the responses of
 // requests already buffered behind each other, but every response still

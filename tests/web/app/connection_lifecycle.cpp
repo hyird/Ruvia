@@ -23,15 +23,15 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "request_stream.h"
-#include "server_connection.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_server.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/task_scope.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif

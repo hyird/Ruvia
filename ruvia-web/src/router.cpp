@@ -1,4 +1,4 @@
-#include "router.h"
+#include "ruvia/router.h"
 
 #include <algorithm>
 #include <charconv>
@@ -24,42 +24,36 @@
 #include <variant>
 #include <vector>
 
-#include "blocking_pool.h"
-#include "borrowed_text.h"
 #include "connection_lifecycle.h"
-#include "context.h"
 #include "context_access.h"
-#include "controller.h"
 #include "document_root_publisher.h"
-#include "event_loop.h"
-#include "function_ref.h"
-#include "http1_server_response.h"
-#include "http_client.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_request_body_failure.h"
-#include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
-#include "middleware.h"
-#include "model.h"
 #include "rate_limit.h"
-#include "request_stream.h"
 #include "route_table.h"
-#include "static_root.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/static_root.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "static_root_index.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
-#include "websocket_handshake.h"
 #include "worker_capabilities.h"
-#include "worker_ref.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_executor.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_orm.h"
-#endif
 
 namespace ruvia::detail {
 namespace {
@@ -541,21 +535,10 @@ namespace ruvia {
     return *this;
 }
 
-#ifdef RUVIA_ENABLE_REDIS
-::ruvia::router& ::ruvia::router::bind_redis(std::string_view alias, const redis_client& client) & {
+void ::ruvia::router::bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
     state_->require_editable();
-    state_->clients_.bind_redis(state_->worker_, alias, client);
-    return *this;
+    state_->clients_.bind_extension(kind_key, state_->worker_, client_worker, alias, client);
 }
-#endif
-
-#ifdef RUVIA_ENABLE_DATABASE
-::ruvia::router& ::ruvia::router::bind_db(std::string_view alias, const db_client& client) & {
-    state_->require_editable();
-    state_->clients_.bind_db(state_->worker_, alias, client);
-    return *this;
-}
-#endif
 
 ::ruvia::router& ::ruvia::router::bind_http_client(std::string_view alias, const http_client& clients) & {
     state_->require_editable();
@@ -588,7 +571,7 @@ void ::ruvia::router::freeze() & {
     state_->freeze();
 }
 
-task<void> ruvia::router::dispatch(request_stream& stream) & {
+scoped_task<void> ruvia::router::dispatch(request_stream& stream) & {
     return stream.operation_scope_.attach(detail::router_state::dispatch(state_, stream));
 }
 

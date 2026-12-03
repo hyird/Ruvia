@@ -1,4 +1,4 @@
-#include "http_client_ip.h"
+#include "ruvia/http_client_ip.h"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +11,8 @@
 #include <utility>
 #include <vector>
 
-#include "http_request.h"
-#include "ip_address.h"
+#include "ruvia/http_request.h"
+#include "ruvia/ip_address.h"
 
 namespace ruvia {
 namespace {

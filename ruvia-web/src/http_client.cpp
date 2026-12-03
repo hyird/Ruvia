@@ -1,4 +1,4 @@
-#include "http_client.h"
+#include "ruvia/http_client.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,20 +18,21 @@
 
 #include "client_lifecycle.h"
 #include "client_tls.h"
-#include "event_loop.h"
-#include "http_authority.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
-#include "http_client_types.h"
-#include "http_message.h"
-#include "operation_options.h"
-#include "operation_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_message.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "startup_config.h"
-#include "stop_token.h"
-#include "task.h"
 #include "tls.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 namespace {
@@ -107,7 +108,7 @@ void http_client_registry::require_mutable() const {
     }
 }
 
-task<void> http_client_registry::upsert(const http_client_config& config, operation_options options) {
+scoped_task<void> http_client_registry::upsert(const http_client_config& config, operation_options options) {
     require_mutable();
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     auto input = std::make_unique<origin_preparation>(config, preparation_stop_.token(), options.stop_token_);
@@ -289,7 +290,7 @@ public:
 
     [[nodiscard]] http_client_ref ref();
     [[nodiscard]] http_client_ref ref(std::string_view alias);
-    [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options) {
+    [[nodiscard]] scoped_task<void> upsert(const http_client_config& config, operation_options options) {
         lifecycle_.require_ready();
         return registry_.upsert(config, std::move(options));
     }
@@ -321,7 +322,7 @@ http_client_state::http_client_state(event_loop loop, std::span<const http_clien
     loop_(client_lifecycle<http_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     // Responses may outlive this client: the process resource backs them.
-    registry_(loop_.io_context(), worker_, configs, make_http_client_worker_services(worker_config)),
+    registry_(asio_context(loop_), worker_, configs, make_http_client_worker_services(worker_config)),
     lifecycle_(*this, loop_, worker_, client_phase::connected) {}
 
 void http_client_state::throw_not_ready() {
@@ -361,7 +362,7 @@ http_client_ref http_client::ref(std::string_view alias) const& {
     return state_->ref(alias);
 }
 
-task<void> http_client::upsert(const http_client_config& config, operation_options options) & {
+scoped_task<void> http_client::upsert(const http_client_config& config, operation_options options) & {
     return state_->upsert(config, std::move(options));
 }
 

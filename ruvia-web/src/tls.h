@@ -19,9 +19,9 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
-#include "borrowed_text.h"
-#include "http_client_types.h"
-#include "http_target_origin.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_target_origin.h"
 
 // The OpenSSL side of every client, server and native database driver TLS
 // context: protocol policy, handshake results, parsed identities and trust

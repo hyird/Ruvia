@@ -18,16 +18,16 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http1_chunked_body.h"
-#include "http1_client_request.h"
-#include "http1_client_response.h"
-#include "http1_connection_plan.h"
-#include "http1_server_response.h"
-#include "http_authority.h"
-#include "http_client_redirect.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client_redirect.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
 
 namespace {
 

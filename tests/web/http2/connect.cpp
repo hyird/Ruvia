@@ -21,18 +21,18 @@
 
 #include <asio.hpp>
 
-#include "app.h"
-#include "asio_bridge.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http_header.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_header.h"
+#include "ruvia/middleware.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 namespace {
 struct connect_observation {
@@ -256,7 +256,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
             for (unsigned round = 0; round != 3; ++round) {
                 observation_value.return_early_ = round == 2;
                 const auto request = round != 1 ? peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "TARGET.TEST:443"}) : peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "test-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/udp/target.test/443"});
-                const auto* id_ptr = std::get_if<std::uint32_t>(&request);
+                const auto* id_ptr = std::get_if<ruvia::http_stream_id>(&request);
                 if (id_ptr == nullptr) {
                     throw std::runtime_error("CONNECT request submission rejected");
                 }
@@ -314,7 +314,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                 while (!ended) {
                     co_await pump();
                     while (auto event = peer.next_event()) {
-                        if (auto* data = event->tunnel_data()) {
+                        if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                             EXPECT_TRUE(data->stream_id() == id);
                             echoed.append(data->bytes());
                             (void)std::move(*data).take_credit();
@@ -346,7 +346,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                 observation_value.saw_eof_ = false;
             }
             auto sibling = peer.submit_request_head(ruvia::http_request_head_view{.scheme_ = "http", .authority_ = "proxy.test", .target_ = "/after"});
-            if (!std::holds_alternative<std::uint32_t>(sibling)) {
+            if (!std::holds_alternative<ruvia::http_stream_id>(sibling)) {
                 throw std::runtime_error("sibling request failed");
             }
             co_await flush_peer(socket, peer);
@@ -431,7 +431,7 @@ TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
                 co_await flush_peer(socket, peer);
             }
             const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "target.test:443"});
-            const auto* id_ptr = std::get_if<std::uint32_t>(&request);
+            const auto* id_ptr = std::get_if<ruvia::http_stream_id>(&request);
             if (id_ptr == nullptr) {
                 throw std::runtime_error("CONNECT request submission rejected");
             }
@@ -459,7 +459,7 @@ TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
                         EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
                         established = true;
                     }
-                    if (auto* data = event->tunnel_data()) {
+                    if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         echoed.append(data->bytes());
                         (void)std::move(*data).take_credit();
                     }
@@ -552,7 +552,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
             const auto expected = std::string(std::to_string(payload_value.size()));
 
             const auto tunnel = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "slow-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-tunnel"});
-            const auto* tunnel_id_ptr = std::get_if<std::uint32_t>(&tunnel);
+            const auto* tunnel_id_ptr = std::get_if<ruvia::http_stream_id>(&tunnel);
             if (tunnel_id_ptr == nullptr) {
                 throw std::runtime_error("slow tunnel request submission rejected");
             }
@@ -581,7 +581,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
             while (!tunnel_ended) {
                 co_await pump();
                 while (auto event = peer.next_event()) {
-                    if (auto* data = event->tunnel_data()) {
+                    if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         tunnel_reply.append(data->bytes());
                         (void)std::move(*data).take_credit();
                     }
@@ -604,7 +604,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
             EXPECT_TRUE(tunnel_reply == expected);
 
             const auto upload = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-upload", .content_ = ruvia::http_request_content_plan::streaming()});
-            const auto* upload_id_ptr = std::get_if<std::uint32_t>(&upload);
+            const auto* upload_id_ptr = std::get_if<ruvia::http_stream_id>(&upload);
             if (upload_id_ptr == nullptr) {
                 throw std::runtime_error("slow upload request submission rejected");
             }
@@ -705,7 +705,7 @@ TEST(Ruvia, http2_websocket_request_half_closed_before_handshake_receives_error_
             }
             const std::array<ruvia::http_header_view, 1> headers{ruvia::http_header_view("sec-websocket-version", "13")};
             const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "websocket", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/late-fin-websocket", .headers_ = headers});
-            const auto* id_ptr = std::get_if<std::uint32_t>(&request);
+            const auto* id_ptr = std::get_if<ruvia::http_stream_id>(&request);
             if (id_ptr == nullptr) {
                 throw std::runtime_error("websocket request submission rejected");
             }
@@ -900,7 +900,7 @@ TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
                 co_await flush_peer(socket, peer);
             }
             const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"});
-            const auto* id_ptr = std::get_if<std::uint32_t>(&request);
+            const auto* id_ptr = std::get_if<ruvia::http_stream_id>(&request);
             if (id_ptr == nullptr) {
                 throw std::runtime_error("capsule request submission rejected");
             }
@@ -924,7 +924,7 @@ TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
                     }
                     if (const auto* closed = event->stream_closed()) {
                         EXPECT_TRUE(closed->stream_id() == id);
-                        reset_error = closed->error();
+                        reset_error = closed->error_as<ruvia::http2_error_code>();
                     }
                     EXPECT_TRUE(!peer.connection_error());
                 }
@@ -1004,7 +1004,7 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
             co_await flush_peer(socket, peer);
         }
         const auto req = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"});
-        const auto id = std::get<std::uint32_t>(req);
+        const auto id = std::get<ruvia::http_stream_id>(req);
         co_await flush_peer(socket, peer);
         bool saw_server_end = false;
         while (!saw_server_end) {

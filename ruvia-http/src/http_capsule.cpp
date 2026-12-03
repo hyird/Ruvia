@@ -1,4 +1,4 @@
-#include "http_capsule.h"
+#include "ruvia/http_capsule.h"
 
 #include <algorithm>
 #include <array>
@@ -10,8 +10,8 @@
 #include <string_view>
 #include <variant>
 
-#include "http_structured_field.h"
-#include "quic_varint.h"
+#include "ruvia/http_structured_field.h"
+#include "ruvia/quic_varint.h"
 
 namespace ruvia {
 

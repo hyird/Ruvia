@@ -15,8 +15,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "http_header.h"
-#include "http_status.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 

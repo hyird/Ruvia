@@ -1,4 +1,4 @@
-#include "http_response.h"
+#include "ruvia/http_response.h"
 
 #include <algorithm>
 #include <array>
@@ -13,14 +13,14 @@
 #include <string_view>
 #include <utility>
 
-#include "borrowed_text.h"
-#include "decimal_text.h"
 #include "http_field_kind.h"
 #include "http_field_validation.h"
-#include "http_header.h"
 #include "http_message_access.h"
-#include "http_multipart.h"
-#include "http_request.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_request.h"
 
 namespace ruvia {
 

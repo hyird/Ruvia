@@ -1,4 +1,4 @@
-#include "router.h"
+#include "ruvia/router.h"
 
 #include <gtest/gtest.h>
 
@@ -18,22 +18,23 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
 
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "request_stream.h"
-#include "session.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/session.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_orm.h"
+#include "ruvia/redis_orm.h"
+#include "ruvia/redis_session.h"
 #endif
 
 namespace public_router_test {
@@ -205,8 +206,8 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
         routes.freeze();
         EXPECT_THROW(routes.add("GET", "/late", &parameter), std::logic_error);
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }, .connection_failure_ = [&](const ruvia::connection_failure_record&) noexcept {
             ++connection_failures;
         }});
@@ -410,8 +411,8 @@ TEST(Ruvia, public_router_applies_host_representation_policies_and_its_rate_limi
 
         ruvia::http_server server(attachment.loop(),
             {.request_stream_ =
-                    [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+                    [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }},
             {.compression_ = ruvia::compression_config{.min_bytes_ = 16}, .cors_ = ruvia::http_cors_policy_options{}});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
@@ -471,8 +472,8 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
         routes.connect_protocol<upgrade_marker>("connect-udp", "/.well-known/masque/udp/:host/:port/", &echo_udp);
         routes.freeze();
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
@@ -588,11 +589,11 @@ TEST(Ruvia, public_router_lends_borrowed_clients_and_state_to_session_middleware
         try {
             co_await redis.connect();
             ruvia::router routes(worker);
-            routes.bind_redis("default", redis).bind_http_client("default", client).bind_worker_state(visits);
-            EXPECT_THROW(routes.bind_redis("default", redis), std::invalid_argument);
+            ruvia::bind_redis(routes, "default", redis).bind_http_client("default", client).bind_worker_state(visits);
+            EXPECT_THROW(ruvia::bind_redis(routes, "default", redis), std::invalid_argument);
             EXPECT_THROW(routes.bind_http_client("default", client), std::invalid_argument);
             EXPECT_THROW(routes.bind_worker_state(visits), std::invalid_argument);
-            routes.use<ruvia::session_middleware>(ruvia::session_config{.cookie_name_ = "sid"});
+            routes.use<ruvia::redis_session_middleware>(ruvia::redis_session_config{.session_ = {.cookie_name_ = "sid"}});
             routes.add("GET", "/set", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
                 ++context.worker_state<visit_counter>().visits_;
                 context.session().set("private");
@@ -613,14 +614,14 @@ TEST(Ruvia, public_router_lends_borrowed_clients_and_state_to_session_middleware
             routes.add("GET", "/relay", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
                 auto upstream = co_await context.http_client().get("/plain").send();
                 const auto content = co_await upstream.collect_body();
-                const auto stored = co_await context.redis().get("absent");
+                const auto stored = co_await ruvia::redis(context).get("absent");
                 co_return context.text(std::string(content.text()) + (stored ? ":stored" : ":absent"));
             });
             routes.freeze();
-            EXPECT_THROW(routes.bind_redis("other", redis), std::logic_error);
+            EXPECT_THROW(ruvia::bind_redis(routes, "other", redis), std::logic_error);
 
-            ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-                return routes.dispatch(stream);
+            ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+                co_await routes.dispatch(stream);
             }});
             server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
             std::exception_ptr serving_failure;
@@ -735,8 +736,8 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
             co_return context.text(co_await request.body_text());
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = plain.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         ruvia::listen_config tls{.address_ = "127.0.0.1", .https_ = secure.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
@@ -834,8 +835,8 @@ TEST(Ruvia, public_router_binds_http_clients_by_its_own_unique_aliases) {
             co_return context.text(std::string(first.text()) + ":" + std::string(second.text()));
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
         std::exception_ptr failure;

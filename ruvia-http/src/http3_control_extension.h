@@ -11,8 +11,8 @@
 #include <string_view>
 #include <vector>
 
-#include "http3_connection.h"
-#include "http_multiplexed_stream.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/http_multiplexed_stream.h"
 
 namespace ruvia::detail {
 

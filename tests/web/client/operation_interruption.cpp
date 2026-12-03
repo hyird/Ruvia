@@ -11,14 +11,14 @@
 #include <utility>
 #include <vector>
 
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
 #include "http_server_fixture.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace client_operation_interruption_test {

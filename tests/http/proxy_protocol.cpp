@@ -1,4 +1,4 @@
-#include "proxy_protocol.h"
+#include "ruvia/proxy_protocol.h"
 
 #include <gtest/gtest.h>
 
@@ -11,7 +11,7 @@
 #include <string_view>
 #include <utility>
 
-#include "borrowed_text.h"
+#include "ruvia/borrowed_text.h"
 
 namespace {
 

@@ -11,15 +11,15 @@
 
 #include <openssl/types.h>
 
-#include "borrowed_text.h"
 #include "client_host_resolver.h"
-#include "http_client_types.h"
-#include "operation_options.h"
-#include "stop_token.h"
-#include "task.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/tls_config.h"
+#include "ruvia/worker_ref.h"
 #include "tls.h"
-#include "tls_config.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 

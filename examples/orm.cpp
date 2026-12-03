@@ -18,15 +18,17 @@
 #include <vector>
 
 #include "backend_config.h"
-#include "db_executor.h"
-#include "db_migration.h"
-#include "db_query.h"
-#include "db_repository.h"
-#include "db_schema.h"
-#include "event_loop.h"
-#include "middleware.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_migration.h"
+#include "ruvia/db_pg.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/db_schema.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/middleware.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_executor.h"
+#include "ruvia/redis_executor.h"
 #endif
 
 namespace {
@@ -37,18 +39,18 @@ RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_
 RUVIA_DB_PROJECTION(device_summary, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string), RUVIA_DB_COLUMN(rank, std::int64_t))
 
 auto migrations() {
-    db_schema schema({.driver_ = db_driver::postgresql});
+    pg_schema schema;
     schema.create_table<device>({.if_not_exists_ = true});
-    schema.create_index({.name_ = "orm_demo_device_labels", .table_ = device::table_name(), .keys_ = {{.column_ = "labels"}}, .if_not_exists_ = true, .method_ = db_index_method::gin});
+    schema.create_index(pg_index_definition{.name_ = "orm_demo_device_labels", .table_ = device::table_name(), .keys_ = {{.column_ = "labels"}}, .if_not_exists_ = true, .method_ = pg_index_method::gin});
 
-    db_procedure version;
+    pg_procedure version;
     version.begin_if(db_expr::column("name", "new").is_distinct_from(db_expr::column("name", "old")));
     version.assign("new.revision", db_expr::column("revision", "old") + 1);
     version.end_if();
     version.return_value(db_expr::column("new"));
     schema.create_trigger_function("orm_demo_version", version, true);
     schema.drop_trigger(device::table_name(), "orm_demo_version", true);
-    schema.create_trigger({.name_ = "orm_demo_version", .table_ = device::table_name(), .function_ = "orm_demo_version", .events_ = {db_trigger_event::update}});
+    schema.create_trigger({.name_ = "orm_demo_version", .table_ = device::table_name(), .function_ = "orm_demo_version", .events_ = {pg_trigger_event::update}});
     return schema.compile("orm_demo_001");
 }
 

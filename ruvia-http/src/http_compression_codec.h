@@ -17,7 +17,7 @@
 #include <variant>
 
 #include "http_c_library_memory.h"
-#include "http_content_codec.h"
+#include "ruvia/http_content_codec.h"
 
 // Compression library bindings shared by content codings, transfer codings and
 // WebSocket permessage-deflate. Field grammar stays in http_connection_fields.h;

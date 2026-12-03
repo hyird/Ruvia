@@ -21,15 +21,15 @@
 #include <variant>
 #include <vector>
 
-#include "http2_connection.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_priority.h"
-#include "http_request.h"
-#include "http_status.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 

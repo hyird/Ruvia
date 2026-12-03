@@ -19,29 +19,29 @@
 #include <variant>
 #include <vector>
 
-#include "byte_view.h"
-#include "http_client.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
-#include "http_client_response_head.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_connect_udp.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
-#include "http_message.h"
-#include "http_priority.h"
-#include "http_response_body.h"
-#include "http_status.h"
 #include "io_operation.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_connect_udp.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_response_body.h"
+#include "ruvia/http_status.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -957,12 +957,12 @@ bool http_client_response_body::complete() const {
     return true;
 }
 
-task<std::optional<std::span<const std::byte>>> http_client_response_body::read(operation_options operation) & {
+scoped_task<std::optional<std::span<const std::byte>>> http_client_response_body::read(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::span<const std::byte>>(std::move(operation)));
 }
 
-task<std::optional<std::string_view>> http_client_response_body::read_text(operation_options operation) & {
+scoped_task<std::optional<std::string_view>> http_client_response_body::read_text(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::string_view>(std::move(operation)));
 }
@@ -1005,7 +1005,7 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
 template task<std::optional<std::span<const std::byte>>> detail::http_client_response_state::consume_body<std::span<const std::byte>>(operation_options, std::nullptr_t);
 template task<std::optional<std::string_view>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
 
-task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
+scoped_task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.collect_body<http_client_response_bytes>(max_bytes, std::move(operation)));
 }

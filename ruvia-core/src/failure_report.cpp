@@ -1,4 +1,4 @@
-#include "failure_report.h"
+#include "ruvia/failure_report.h"
 
 #include <array>
 #include <atomic>

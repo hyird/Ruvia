@@ -1,4 +1,4 @@
-#include "crypto.h"
+#include "ruvia/crypto.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -10,8 +10,8 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
-#include "binary_text_encoding.h"
 #include "inline_storage.h"
+#include "ruvia/binary_text_encoding.h"
 
 namespace ruvia {
 namespace {

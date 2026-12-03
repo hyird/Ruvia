@@ -1,4 +1,4 @@
-#include "streaming.h"
+#include "ruvia/streaming.h"
 
 #include <gtest/gtest.h>
 
@@ -20,17 +20,17 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http_client.h"
 #include "http_server_fixture.h"
-#include "model.h"
-#include "stop_token.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_client.h"
+#include "ruvia/model.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace http2_streaming_test {
@@ -1173,7 +1173,7 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
             EXPECT_TRUE(push.has_value());
             if (push) {
                 EXPECT_THROW((void)push->response({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-                const auto failure_of = [](ruvia::task<ruvia::http_client_response> wait) -> ruvia::task<std::optional<std::error_code>> {
+                const auto failure_of = [](ruvia::scoped_task<ruvia::http_client_response> wait) -> ruvia::task<std::optional<std::error_code>> {
                     try {
                         (void)co_await std::move(wait);
                     } catch (const ruvia::http_client_error& error) {

@@ -18,12 +18,13 @@
 #include <utility>
 
 #include "backend_config.h"
-#include "db_executor.h"
-#include "db_migration.h"
-#include "db_repository.h"
-#include "db_schema.h"
-#include "event_loop.h"
-#include "middleware.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_migration.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/db_schema.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/middleware.h"
 
 namespace ruvia::examples {
 

@@ -21,21 +21,21 @@
 
 #include <asio.hpp>
 
-#include "app.h"
-#include "channel.h"
 #include "content_decoding_fixture.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http2_connection.h"
-#include "http_client.h"
-#include "http_response.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "request_stream.h"
-#include "streaming.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/app.h"
+#include "ruvia/channel.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 namespace {
 struct tunnel_observation {
@@ -254,7 +254,7 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
     ruvia::test::http_server_fixture server(io);
     auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_capsule> retained;
-        std::unique_ptr<ruvia::task<void>> cold;
+        std::unique_ptr<ruvia::scoped_task<void>> cold;
         {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
@@ -311,7 +311,7 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
                 }
                 {
                     auto stream = second.tunnel()->stream().capsules();
-                    cold.reset(new ruvia::task<void>(stream.write(12, std::string(4099, 'x'))));
+                    cold.reset(new ruvia::scoped_task<void>(stream.write(12, std::string(4099, 'x'))));
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -445,9 +445,9 @@ TEST(Ruvia, http2_client_udp_tunnel_skips_dropped_capsules_and_resets_malformed_
                         request.emplace(std::move(*head));
                     } else if (auto* closed = event->stream_closed()) {
                         if (closed->source() == ruvia::http_stream_close_source::peer) {
-                            reset_error = closed->error();
+                            reset_error = closed->error_as<ruvia::http2_error_code>();
                         }
-                    } else if (auto* data = event->tunnel_data()) {
+                    } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         (void)std::move(*data).take_credit();
                     }
                 }
@@ -549,7 +549,7 @@ TEST(Ruvia, http2_client_half_closed_tunnel_rejects_truncated_capsule_on_end_str
                             "ab",
                             4);
                         (void)connection.submit_data(end->stream_id(), truncated, ruvia::http2_end_stream::end_stream, 65535);
-                    } else if (auto* data = event->tunnel_data()) {
+                    } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                         (void)std::move(*data).take_credit();
                     }
                 }
@@ -665,7 +665,7 @@ TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected
                         req2.emplace(std::move(*head));
                     } else if (auto* closed = ev->stream_closed()) {
                         second_conn_rst_stream_id = closed->stream_id();
-                        second_conn_rst_code = static_cast<std::uint32_t>(*closed->error());
+                        second_conn_rst_code = static_cast<std::uint32_t>(closed->error_as<ruvia::http2_error_code>());
                     }
                 }
             }

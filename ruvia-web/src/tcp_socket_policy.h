@@ -6,7 +6,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/socket_base.hpp>
 
-#include "client_transport_config.h"
+#include "ruvia/client_transport_config.h"
 
 // Validation and application of client_tcp_config socket policies.
 namespace ruvia::detail {

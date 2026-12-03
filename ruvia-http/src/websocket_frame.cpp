@@ -1,4 +1,4 @@
-#include "websocket_frame.h"
+#include "ruvia/websocket_frame.h"
 
 #include <cstdint>
 #include <cstring>
@@ -7,11 +7,11 @@
 #include <string_view>
 #include <variant>
 
-#include "borrowed_text.h"
-#include "http_io_buffer.h"
-#include "http_protocol.h"
-#include "utf8.h"
-#include "websocket_connection.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/utf8.h"
+#include "ruvia/websocket_connection.h"
 #include "websocket_deflate.h"
 #include "websocket_inbound_assembler.h"
 

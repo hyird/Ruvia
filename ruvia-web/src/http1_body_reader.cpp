@@ -11,31 +11,29 @@
 #include <system_error>
 #include <utility>
 
-#include <asio/bind_cancellation_slot.hpp>
-#include <asio/buffer.hpp>
 #include <asio/error.hpp>
 
-#include "asio_bridge.h"
-#include "byte_view.h"
 #include "connection_scanner.h"
-#include "http1_connection_plan.h"
-#include "http1_message_body.h"
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
-#include "http_error.h"
-#include "http_io_buffer.h"
-#include "http_request.h"
-#include "http_request_body_failure.h"
-#include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "io_operation.h"
-#include "operation_options.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
 #include "transport_stream_end.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 namespace {
@@ -173,8 +171,7 @@ std::optional<std::size_t> buffered_request_body_bytes(const http1_request_body_
     return skip_buffered_body(decoder, body_and_pipeline, cursor) ? std::optional<std::size_t>(cursor) : std::nullopt;
 }
 
-template <typename stream_type>
-stream_body_reader<stream_type>::stream_body_reader(stream_type& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) :
+stream_body_reader::stream_body_reader(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) :
     stream_(stream),
     buffer_reservation_(inbound_buffers),
     transfer_output_reservation_(inbound_buffers),
@@ -190,8 +187,7 @@ stream_body_reader<stream_type>::stream_body_reader(stream_type& stream, inbound
     continue_pending_ = expectation_plan == http_server_expectation_plan::send_continue;
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::consume_buffered_body() {
+void stream_body_reader::consume_buffered_body() {
     // Reads keep borrowing the initial view only while it still holds unread
     // body bytes; once they moved to buffer_, the rest needs socket input.
     if (state_ != state_type::active || initial_body_and_pipeline_.empty()) {
@@ -212,8 +208,7 @@ void stream_body_reader<stream_type>::consume_buffered_body() {
     }
 }
 
-template <typename stream_type>
-body_pipeline_handover stream_body_reader<stream_type>::take_pipeline(std::string& stash, std::string_view additional_pipeline) {
+body_pipeline_handover stream_body_reader::take_pipeline(std::string& stash, std::string_view additional_pipeline) {
     // The body reader's suffix is either the tail of the connection read
     // buffer or its own over-read. A passive reader can add a later suffix:
     // in that case all three sources must outlive their readers, in order.
@@ -234,13 +229,11 @@ body_pipeline_handover stream_body_reader<stream_type>::take_pipeline(std::strin
     return handover;
 }
 
-template <typename stream_type>
-std::size_t stream_body_reader<stream_type>::pipeline_size() const noexcept {
+std::size_t stream_body_reader::pipeline_size() const noexcept {
     return initial_pipeline_remainder().size() + buffered_pipeline_remainder().size();
 }
 
-template <typename stream_type>
-task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>::read(operation_options operation) {
+task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operation_options operation) {
     require_not_failed();
     operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
@@ -275,8 +268,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>:
     }
 }
 
-template <typename stream_type>
-task<std::string_view> stream_body_reader<stream_type>::read_all(std::string& body, inbound_buffer_reservation& body_reservation, operation_options operation) {
+task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_buffer_reservation& body_reservation, operation_options operation) {
     require_not_failed();
     operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
@@ -347,9 +339,7 @@ task<std::string_view> stream_body_reader<stream_type>::read_all(std::string& bo
                 }
                 const auto writable = std::min(remaining_body, body.size() - filled);
                 throw_if_read_interrupted_keeping(body, filled);
-                auto read_completion = co_await ruvia::async_asio<std::size_t>([this, &body, filled, writable](auto handler) mutable {
-                    stream_.async_read_some(asio::buffer(body.data() + filled, writable), asio::bind_cancellation_slot(read_cancellation_.slot(), std::move(handler)));
-                });
+                auto read_completion = co_await stream_.read_some(std::span<char>(body.data() + filled, writable), read_cancellation_.slot());
                 const auto ec = read_completion.code();
                 const auto bytes_read = read_completion.value();
                 if (ec == asio::error::operation_aborted) {
@@ -398,41 +388,35 @@ task<std::string_view> stream_body_reader<stream_type>::read_all(std::string& bo
     }
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::wake_read(void* raw) noexcept {
+void stream_body_reader::wake_read(void* raw) noexcept {
     static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::throw_if_read_interrupted_keeping(std::string& body, std::size_t filled) const {
+void stream_body_reader::throw_if_read_interrupted_keeping(std::string& body, std::size_t filled) const {
     if (read_interrupt_ != nullptr && read_interrupt_->interrupted()) {
         body.resize(filled);
         read_interrupt_->throw_if_interrupted();
     }
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::throw_if_read_interrupted() const {
+void stream_body_reader::throw_if_read_interrupted() const {
     if (read_interrupt_ != nullptr) {
         read_interrupt_->throw_if_interrupted();
     }
 }
 
-template <typename stream_type>
-task<void> stream_body_reader<stream_type>::send_continue() {
+task<void> stream_body_reader::send_continue() {
     co_await interim_output_.send_continue();
     continue_pending_ = false;
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::require_not_failed() const {
+void stream_body_reader::require_not_failed() const {
     if (state_ == state_type::failed) {
         throw std::logic_error("request body consumption previously failed");
     }
 }
 
-template <typename stream_type>
-std::string_view stream_body_reader<stream_type>::initial_pipeline_remainder() const noexcept {
+std::string_view stream_body_reader::initial_pipeline_remainder() const noexcept {
     if (initial_body_and_pipeline_.empty()) {
         return {};
     }
@@ -446,23 +430,20 @@ std::string_view stream_body_reader<stream_type>::initial_pipeline_remainder() c
     return initial_body_and_pipeline_.substr(initial_body_bytes);
 }
 
-template <typename stream_type>
-std::string_view stream_body_reader<stream_type>::buffered_pipeline_remainder() const noexcept {
+std::string_view stream_body_reader::buffered_pipeline_remainder() const noexcept {
     if (read_cursor_ >= buffer_.size()) {
         return {};
     }
     return std::string_view(buffer_.data() + read_cursor_, buffer_.size() - read_cursor_);
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::reset_pipeline_state() noexcept {
+void stream_body_reader::reset_pipeline_state() noexcept {
     buffer_.clear();
     initial_body_and_pipeline_ = {};
     read_cursor_ = 0;
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::materialize_initial_remainder(std::size_t extra_reserve) {
+void stream_body_reader::materialize_initial_remainder(std::size_t extra_reserve) {
     if (initial_body_and_pipeline_.empty()) {
         return;
     }
@@ -480,8 +461,7 @@ void stream_body_reader<stream_type>::materialize_initial_remainder(std::size_t 
     read_cursor_ = 0;
 }
 
-template <typename stream_type>
-task<void> stream_body_reader<stream_type>::read_more() {
+task<void> stream_body_reader::read_more() {
     // Earlier body views are dead once more input is needed. Drop the consumed
     // prefix here; writable tail space is reused before compaction or growth.
     if (read_cursor_ != 0) {
@@ -503,9 +483,7 @@ task<void> stream_body_reader<stream_type>::read_more() {
 
     throw_if_read_interrupted();
     scanner_entry_.set_phase(connection_scanner::phase::reading_payload);
-    auto read_completion = co_await ruvia::async_asio<std::size_t>([this, read_space](auto handler) mutable {
-        stream_.async_read_some(asio::buffer(read_space), asio::bind_cancellation_slot(read_cancellation_.slot(), std::move(handler)));
-    });
+    auto read_completion = co_await stream_.read_some(read_space, read_cancellation_.slot());
     const auto ec = read_completion.code();
     const auto bytes_read = read_completion.value();
     if (ec == asio::error::operation_aborted) {
@@ -518,8 +496,7 @@ task<void> stream_body_reader<stream_type>::read_more() {
     scanner_entry_.touch();
 }
 
-template <typename stream_type>
-task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>::read_known_length(std::size_t content_length) {
+task<std::optional<std::span<const std::byte>>> stream_body_reader::read_known_length(std::size_t content_length) {
     if (state_ == state_type::finished) {
         co_return std::nullopt;
     }
@@ -569,8 +546,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>:
     co_return ::ruvia::as_bytes(chunk);
 }
 
-template <typename stream_type>
-task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>::read_chunked() {
+task<std::optional<std::span<const std::byte>>> stream_body_reader::read_chunked() {
     if (state_ == state_type::finished) {
         co_return std::nullopt;
     }
@@ -584,19 +560,19 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>:
         // unconsumed until the transfer decoder takes them, so read_more()
         // never compacts decoder input across application reads.
         read_cursor_ += result_value.consumed_bytes();
-        if (const auto* output = result_value.template get_if<decode_output>()) {
+        if (const auto* output = result_value.get_if<decode_output>()) {
             co_return ::ruvia::as_bytes(output->bytes());
         }
-        if (const auto* trailers = result_value.template get_if<http1_body_trailers>()) {
+        if (const auto* trailers = result_value.get_if<http1_body_trailers>()) {
             if (trailers_.append_received(trailers->fields()).has_value()) {
                 throw std::logic_error("HTTP/1 decoder published invalid request trailers");
             }
             continue;
         }
-        if (result_value.template holds<decode_complete>()) {
+        if (result_value.holds<decode_complete>()) {
             co_return std::nullopt;
         }
-        if (const auto* failure = result_value.template get_if<http1_body_decode_failure>()) {
+        if (const auto* failure = result_value.get_if<http1_body_decode_failure>()) {
             throw make_http_protocol_error(failure->error());
         }
         materialize_initial_remainder(http_body_buffer_bytes);
@@ -604,36 +580,30 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader<stream_type>:
     }
 }
 
-template <typename stream_type>
-std::span<char> stream_body_reader<stream_type>::transfer_output() {
+std::span<char> stream_body_reader::transfer_output() {
     if (transfer_output_.empty()) {
         inbound_resize(transfer_output_, transfer_output_reservation_, http_body_buffer_bytes);
     }
     return std::span<char>(transfer_output_);
 }
 
-template <typename stream_type>
-bool stream_body_reader<stream_type>::chunked() const noexcept {
+bool stream_body_reader::chunked() const noexcept {
     return body_plan_.framing().kind() == http1_framing_kind::chunked;
 }
 
-template <typename stream_type>
-bool stream_body_reader<stream_type>::known_length() const noexcept {
+bool stream_body_reader::known_length() const noexcept {
     return body_plan_.framing().kind() == http1_framing_kind::known_length;
 }
 
-template <typename stream_type>
-std::size_t stream_body_reader<stream_type>::declared_length() const noexcept {
+std::size_t stream_body_reader::declared_length() const noexcept {
     return static_cast<std::size_t>(body_plan_.framing().content_length());
 }
 
-template <typename stream_type>
-bool stream_body_reader<stream_type>::exceeds_limit(std::size_t bytes_value) const noexcept {
+bool stream_body_reader::exceeds_limit(std::size_t bytes_value) const noexcept {
     return body_limit_.exceeds(bytes_value);
 }
 
-template <typename stream_type>
-void stream_body_reader<stream_type>::mark_finished() {
+void stream_body_reader::mark_finished() {
     state_ = state_type::finished;
     scanner_entry_.set_phase(connection_scanner::phase::idle);
     if (const auto observer = std::exchange(completion_observer_, nullptr)) {
@@ -641,38 +611,32 @@ void stream_body_reader<stream_type>::mark_finished() {
     }
 }
 
-template <typename stream_type>
-lazy_buffered_body<stream_type>::lazy_buffered_body(stream_type& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) :
+lazy_buffered_body::lazy_buffered_body(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) :
     reader_(stream, inbound_buffers, initial_body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker),
     body_reservation_(inbound_buffers) {}
 
-template <typename stream_type>
-task<std::string_view> lazy_buffered_body<stream_type>::read_all(operation_options operation) {
+task<std::string_view> lazy_buffered_body::read_all(operation_options operation) {
     return reader_.read_all(body_, body_reservation_, std::move(operation));
 }
 
-template <typename stream_type>
-task<void> lazy_buffered_body<stream_type>::discard(operation_options operation) {
+task<void> lazy_buffered_body::discard(operation_options operation) {
     const operation_steps steps(std::move(operation));
     while (co_await reader_.read(steps.next("request body read"))) {
     }
 }
 
-template <typename stream_type>
-http1_peer_eof_monitor<stream_type>::http1_peer_eof_monitor(stream_type& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes) :
+http1_peer_eof_monitor::http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes) :
     stream_(stream),
     request_stop_(request_stop),
     tasks_(worker),
     allowance_(max_http_header_bytes - std::min(max_http_header_bytes, existing_pipeline_bytes)),
     pipelined_(request_pipelined || existing_pipeline_bytes != 0) {}
 
-template <typename stream_type>
-void http1_peer_eof_monitor<stream_type>::start() {
+void http1_peer_eof_monitor::start() {
     tasks_.spawn(read_peer());
 }
 
-template <typename stream_type>
-void http1_peer_eof_monitor<stream_type>::ensure_writable() const {
+void http1_peer_eof_monitor::ensure_writable() const {
     if (failure_ != nullptr) {
         std::rethrow_exception(failure_);
     }
@@ -681,22 +645,19 @@ void http1_peer_eof_monitor<stream_type>::ensure_writable() const {
     }
 }
 
-template <typename stream_type>
-void http1_peer_eof_monitor<stream_type>::write_failed(const std::error_code& error) noexcept {
+void http1_peer_eof_monitor::write_failed(const std::error_code& error) noexcept {
     peer_aborted_ = peer_aborted_ || is_inbound_connection_end(error);
     cancel();
 }
 
-template <typename stream_type>
-void http1_peer_eof_monitor<stream_type>::cancel() noexcept {
+void http1_peer_eof_monitor::cancel() noexcept {
     // Set before emitting: an already-queued successful completion must
     // retain its bytes but must not schedule another read after teardown.
     closing_ = true;
     cancellation_.emit(asio::cancellation_type::terminal);
 }
 
-template <typename stream_type>
-task<void> http1_peer_eof_monitor<stream_type>::join() {
+task<void> http1_peer_eof_monitor::join() {
     if (!joined_) {
         joined_ = true;
         co_await tasks_.join();
@@ -706,8 +667,7 @@ task<void> http1_peer_eof_monitor<stream_type>::join() {
     }
 }
 
-template <typename stream_type>
-task<void> http1_peer_eof_monitor<stream_type>::read_peer() {
+task<void> http1_peer_eof_monitor::read_peer() {
     try {
         // Stop once this bounded look-ahead is full. No input is discarded;
         // a reset behind that many pipelined bytes then surfaces only once
@@ -726,9 +686,7 @@ task<void> http1_peer_eof_monitor<stream_type>::read_peer() {
             // Asio's SSL io_op feeds received encrypted input into its
             // engine before honoring read cancellation; it remains there
             // for the session's next read after this task has joined.
-            const auto completion = co_await async_asio<std::size_t>([this, space](auto handler) mutable {
-                stream_.async_read_some(asio::buffer(space), asio::bind_cancellation_slot(cancellation_.slot(), std::move(handler)));
-            });
+            const auto completion = co_await stream_.read_some(space, cancellation_.slot());
             // A terminal cancellation can race a successful read. Preserve
             // every returned byte before inspecting the shutdown state.
             if (first_read) {
@@ -768,12 +726,5 @@ task<void> http1_peer_eof_monitor<stream_type>::read_peer() {
         request_stop_.request_stop();
     }
 }
-
-template class stream_body_reader<inbound_socket_stream>;
-template class stream_body_reader<server_tls_stream>;
-template class lazy_buffered_body<inbound_socket_stream>;
-template class lazy_buffered_body<server_tls_stream>;
-template class http1_peer_eof_monitor<inbound_socket_stream>;
-template class http1_peer_eof_monitor<server_tls_stream>;
 
 }  // namespace ruvia::detail

@@ -9,12 +9,12 @@
 #include <utility>
 #include <variant>
 
-#include "http_client.h"
 #include "http_client_pool.h"
-#include "http_client_types.h"
-#include "http_connection_advertisement.h"
-#include "http_message.h"
-#include "worker_ref.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_message.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
 

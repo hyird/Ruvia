@@ -11,12 +11,12 @@
 #include <vector>
 
 #include "connection_lifecycle.h"
-#include "static_root.h"
+#include "ruvia/static_root.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "static_root_index.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
 
 // The application's document-root refresher and each worker's adopted
 // document-root generations.

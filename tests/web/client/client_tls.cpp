@@ -28,22 +28,21 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#include "asio_bridge.h"
 #include "content_decoding_fixture.h"
-#include "event_loop.h"
-#include "http1_server_response.h"
-#include "http_client.h"
 #include "http_client_fixture.h"
 #include "http_server_fixture.h"
-#include "one_shot.h"
-#include "redis_executor.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
-#include "tcp_client.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_client.h"
+#include "ruvia/one_shot.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/tcp_client.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
-#include "worker_wait.h"
 
 namespace {
 using namespace ruvia::http_client_test;
@@ -429,27 +428,6 @@ TEST(Ruvia, tcp_client_tls_constructor_defers_credential_io_until_connect) {
         co_await client.shutdown();
     });
 }
-
-#ifdef RUVIA_ENABLE_REDIS
-TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    ruvia::test::tls_identity identity("localhost");
-    ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = 6379};
-    config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
-    ruvia::redis_client client(worker.attachment_.loop(), config);
-    run_operation(worker, io, [&]() -> ruvia::task<void> {
-        bool failed = false;
-        try {
-            co_await client.connect();
-        } catch (const std::system_error&) {
-            failed = true;
-        }
-        EXPECT_TRUE(failed);
-        co_await client.shutdown();
-    });
-}
-#endif
 
 namespace {
 void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, bool invalid_ca = false) {

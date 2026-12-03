@@ -21,27 +21,27 @@
 #include <variant>
 #include <vector>
 
-#include "borrowed_text.h"
-#include "http2_connection.h"
-#include "http2_frame.h"
 #include "http2_stream_state.h"
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
-#include "http_client_response_head.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
 #include "http_message_framing_fields.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
 #include "http_response_framing.h"
-#include "http_response_stream.h"
-#include "websocket_handshake.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/websocket_handshake.h"
 
 namespace ruvia::detail {
 
@@ -255,17 +255,12 @@ struct http2_header_decode_context final {
     return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream) && http2_websocket_connect_content_acceptable(stream);
 }
 
-// Queue records for DATA events whose public form binds receive flow-control
+// Queue record for DATA events whose public form binds receive flow-control
 // credit to the connection owner endpoint when the event is taken.
 // The bytes borrow the accepted feed() input until the next consuming feed().
-struct http2_message_data_record final {
-    std::uint32_t stream_id_{0};
-    std::string_view bytes_;
-    std::uint32_t flow_control_bytes_{0};
-};
-
-struct http2_tunnel_data_record final {
-    std::uint32_t stream_id_{0};
+struct http2_data_record final {
+    http_stream_id stream_id_{0};
+    http_stream_data_kind kind_{http_stream_data_kind::message};
     std::string_view bytes_;
     std::uint32_t flow_control_bytes_{0};
 };
@@ -275,7 +270,7 @@ struct http2_tunnel_data_record final {
 // alternative: an empty queue is represented by peek_event() returning null.
 class http2_queued_event final {
 public:
-    using value_type = std::variant<http2_informational_head_event, http2_request_head_event, http2_response_head_event, http2_message_data_record, http2_message_end_event, http2_tunnel_data_record, http2_tunnel_end_event, http2_stream_closed_event, http2_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
+    using value_type = std::variant<http_stream_informational_head_event, http2_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http2_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
 
     template <typename event_type>
         requires(!std::is_same_v<event_type, http2_queued_event>)
@@ -1036,8 +1031,14 @@ public:
     [[nodiscard]] http_submit_status begin_drain();
     [[nodiscard]] http_submit_status finish_drain();
     void terminate(http2_error_code error);
+    [[nodiscard]] bool local_draining() const noexcept {
+        return local_draining_;
+    }
+    [[nodiscard]] bool peer_draining() const noexcept {
+        return peer_goaway_.has_value();
+    }
     [[nodiscard]] bool draining() const noexcept {
-        return local_connection_state_.graceful_drain() != nullptr;
+        return local_draining_ || peer_goaway_.has_value();
     }
     [[nodiscard]] bool drain_final() const noexcept {
         const auto* drain = local_connection_state_.graceful_drain();
@@ -1310,6 +1311,7 @@ private:
     std::optional<http2_peer_settings> peer_settings_{};
     bool header_block_in_progress_{false};
     bool liveness_ping_outstanding_{false};
+    bool local_draining_{false};
     std::uint32_t last_peer_stream_id_{0};
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};

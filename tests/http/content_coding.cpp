@@ -12,11 +12,11 @@
 #include <variant>
 
 #include "content_decoding_fixture.h"
-#include "decode_step.h"
-#include "http_cache.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
+#include "ruvia/decode_step.h"
+#include "ruvia/http_cache.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
 
 using namespace ruvia::test;
 
@@ -30,13 +30,13 @@ using ruvia::http_content_encoder;
 #include <span>
 #include <vector>
 
-#include "binary_text_encoding.h"
-#include "borrowed_text.h"
-#include "http_header.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
-#include "url_encoding.h"
-#include "utf8.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/url_encoding.h"
+#include "ruvia/utf8.h"
 
 namespace {
 

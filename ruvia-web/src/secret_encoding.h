@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "binary_text_encoding.h"
-#include "crypto.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/crypto.h"
 
 namespace ruvia::detail {
 

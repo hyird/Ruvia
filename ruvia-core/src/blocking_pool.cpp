@@ -1,4 +1,4 @@
-#include "blocking_pool.h"
+#include "ruvia/blocking_pool.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -17,9 +17,9 @@
 #include <utility>
 #include <vector>
 
-#include "failure_report.h"
-#include "move_only_function.h"
 #include "runtime_thread.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
 
 namespace ruvia {
 

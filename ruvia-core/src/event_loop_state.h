@@ -10,10 +10,10 @@
 
 #include <asio/io_context.hpp>
 
-#include "move_only_function.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
 #include "worker_dispatcher.h"
-#include "worker_ref.h"
-#include "worker_runtime.h"
 
 namespace ruvia::detail {
 

@@ -20,16 +20,16 @@
 
 #include <asio.hpp>
 
-#include "app.h"
-#include "asio_bridge.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_response.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
-#include "task_scope.h"
-#include "websocket_handshake.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_response.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket_handshake.h"
 #include "worker_task_fixture.h"
 
 namespace http1_websocket_test {

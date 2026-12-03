@@ -6,7 +6,7 @@
 // One configured pool per worker is reused across requests. The handle borrows
 // that pool and must not escape its worker; retained bytes have their own owner.
 
-#include "http_client.h"
+#include "ruvia/http_client.h"
 
 #include <array>
 #include <chrono>
@@ -18,12 +18,12 @@
 #include <string_view>
 #include <utility>
 
-#include "app.h"
 #include "backend_config.h"
-#include "borrowed_text.h"
-#include "controller.h"
-#include "middleware.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/streaming.h"
 namespace {
 
 struct upstream_failure final {

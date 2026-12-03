@@ -18,11 +18,11 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 // Idle and completion deadlines of server tunnels and WebSockets, and the
 // inbound budget over WebSocket message reassembly. This executable owns its

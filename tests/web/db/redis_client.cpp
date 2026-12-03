@@ -35,17 +35,17 @@
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
 #include "backend_client_fixture.h"
-#include "context.h"
-#include "event_loop.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "redis_executor.h"
-#include "request_stream.h"
-#include "router.h"
-#include "stop_token.h"
-#include "task_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_server.h"
+#include "ruvia/redis_executor.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/router.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace redis_client_test {
@@ -75,7 +75,7 @@ template <typename batch_type>
 concept redis_batch_value_categories = requires(batch_type& batch, batch_type&& temporary) {
     { batch.set("key", "value").mget("key").command("PING") } -> std::same_as<batch_type&>;
     { std::move(temporary).set("key", "value").mget("key").command("PING") } -> std::same_as<batch_type&&>;
-    { std::move(temporary).set("key", "value").exec() } -> std::same_as<ruvia::task<std::vector<ruvia::redis_value>>>;
+    { std::move(temporary).set("key", "value").exec() } -> std::same_as<ruvia::scoped_task<std::vector<ruvia::redis_value>>>;
 };
 
 static_assert(redis_batch_value_categories<ruvia::redis_pipeline>);
@@ -262,13 +262,13 @@ void check_request_cancellation_with_user_token(bool pipeline) {
         bool waiting = false;
         std::optional<bool> cancelled_by_request;
         ruvia::router routes(worker);
-        routes.bind_redis("default", client);
+        ruvia::bind_redis(routes, "default", client);
         routes.add("GET", "/wait", [&](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             const std::array<std::string_view, 1> keys{"queue"};
             waiting = true;
             try {
                 // The startup peer never replies: only a cancellation ends the wait.
-                const auto redis = context.redis().with_options({.stop_token_ = user.token()});
+                const auto redis = ruvia::redis(context).with_options({.stop_token_ = user.token()});
                 if (pipeline) {
                     auto batch = redis.pipeline();
                     batch.ping();
@@ -282,8 +282,8 @@ void check_request_cancellation_with_user_token(bool pipeline) {
             co_return context.text("done");
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         co_await server.start();
@@ -1545,7 +1545,7 @@ ruvia::task<void> check_read_operation_options(ruvia::redis_client& client, bool
     auto subscription = client.redis().subscription();
     const std::array<std::string_view, 1> channels{"silent"};
     co_await subscription.subscribe(channels);
-    const auto failure_of = [](ruvia::task<std::optional<ruvia::redis_pubsub_event>> read) -> ruvia::task<std::optional<std::error_code>> {
+    const auto failure_of = [](ruvia::scoped_task<std::optional<ruvia::redis_pubsub_event>> read) -> ruvia::task<std::optional<std::error_code>> {
         try {
             (void)co_await std::move(read);
         } catch (const ruvia::redis_error& error) {

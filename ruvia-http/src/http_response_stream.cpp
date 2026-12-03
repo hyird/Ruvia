@@ -1,29 +1,26 @@
-#include "http_response_stream.h"
+#include "ruvia/http_response_stream.h"
 
-#include <stdexcept>
 #include <utility>
+#include <variant>
 
-#include "http1_server_response.h"
 #include "http_field_kind.h"
 #include "http_message_access.h"
-#include "http_response.h"
 #include "http_response_framing.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_response.h"
 
 namespace ruvia {
 
-http_response_stream_head prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) {
+std::variant<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) {
     if (response.status() != commit_plan.body_plan().response_status()) {
-        throw std::invalid_argument("response stream commit plan status does not match response");
+        return http_response_head_error::response_plan_mismatch;
     }
     if (!commit_plan.trailer_intent_allowed()) {
-        throw std::invalid_argument("response stream status does not permit trailers");
+        return http_response_head_error::invalid_message;
     }
     const auto framing = commit_plan.framing();
     if (!detail::response_transfer_encoding_replaceable(response)) {
-        if (std::holds_alternative<http_multiplexed_frames>(framing)) {
-            throw std::invalid_argument("HTTP/2 or HTTP/3 response cannot carry a Transfer-Encoding other than chunked");
-        }
-        throw http1_response_head_error("HTTP response Transfer-Encoding must be exactly chunked");
+        return http_response_head_error::invalid_message;
     }
     const auto body_plan = commit_plan.body_plan();
     const bool writer_owns_http1_chunked = framing == http_response_stream_framing(http1_framing_kind::chunked) && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();

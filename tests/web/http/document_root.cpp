@@ -13,11 +13,11 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
 #include "worker_task_fixture.h"
 // A document root shares paths with a guarded wildcard route. This executable
 // owns its application, so the document root cannot leak into other suites.

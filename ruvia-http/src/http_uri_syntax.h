@@ -5,10 +5,10 @@
 #include <optional>
 #include <string_view>
 
-#include "borrowed_text.h"
-#include "http_message.h"
-#include "http_request.h"
-#include "http_uri.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_uri.h"
 
 // RFC 3986 syntax and the HTTP rules built directly on it: URI components,
 // IPv4 / IPv6 / IPvFuture literals, reg-names, schemes, authorities, the four

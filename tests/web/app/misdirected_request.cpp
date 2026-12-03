@@ -22,11 +22,11 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http2_connection.h"
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http2_connection.h"
 // RFC 9110 §7.4 / §15.5.20: an origin server rejects with 421 a request for
 // an "https" resource unless the connection is secured by a certificate valid
 // for the target's origin, and unless the peer is a trusted gateway. The
@@ -99,11 +99,11 @@ struct http2_target final {
 template <typename stream_type>
 std::vector<unsigned> http2_statuses(stream_type& stream, std::initializer_list<http2_target> targets) {
     auto peer = ruvia::http2_connection::client();
-    std::map<std::uint32_t, std::size_t> pending{};
+    std::map<ruvia::http_stream_id, std::size_t> pending{};
     std::vector<unsigned> statuses(targets.size(), 0);
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const auto submitted = peer.submit_request_head(ruvia::http_request_head_view{.scheme_ = (targets.begin() + i)->scheme_, .authority_ = (targets.begin() + i)->authority_, .target_ = "/origin"});
-        const auto* id = std::get_if<std::uint32_t>(&submitted);
+        const auto* id = std::get_if<ruvia::http_stream_id>(&submitted);
         if (id == nullptr) {
             throw std::runtime_error("HTTP/2 test request rejected locally");
         }

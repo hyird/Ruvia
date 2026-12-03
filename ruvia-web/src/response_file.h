@@ -18,12 +18,12 @@
 #include <utility>
 #include <variant>
 
-#include "blocking_pool.h"
-#include "borrowed_text.h"
-#include "http_response.h"
-#include "stop_token.h"
-#include "task.h"
-#include "worker_ref.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_response.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 #if defined(__unix__)
 #include <fcntl.h>

@@ -28,16 +28,16 @@
 #include <openssl/ssl.h>
 
 #include "content_decoding_fixture.h"
-#include "event_loop.h"
-#include "http1_server_response.h"
-#include "http2_connection.h"
-#include "http_client.h"
 #include "http_client_fixture.h"
 #include "http_server_fixture.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_client.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace {

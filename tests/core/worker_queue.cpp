@@ -27,21 +27,23 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
-#include "asio_bridge.h"
-#include "channel.h"
-#include "event_loop.h"
-#include "failure_report.h"
-#include "function_ref.h"
-#include "move_only_function.h"
-#include "operation_interrupt.h"
-#include "slot_pool.h"
-#include "stop_token.h"
-#include "task.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
-#include "worker_runtime.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/channel.h"
+#include "ruvia/delivery_result.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/slot_pool.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
-#include "worker_wait.h"
 TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     struct reposting_task final {
         const ruvia::worker_ref* worker_;
@@ -872,10 +874,11 @@ TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
 TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     ruvia::event_loop empty_loop;
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(empty_loop)), std::logic_error);
+    EXPECT_THROW(static_cast<void>(ruvia::asio_executor(empty_loop)), std::logic_error);
 
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 512});
     const auto loop = loops.loop(0);
-    EXPECT_EQ(&ruvia::asio_context(loop), &loop.io_context());
+    EXPECT_EQ(&ruvia::asio_context(loop), &ruvia::asio_executor(loop).context());
 
     constexpr std::size_t total_tasks = 300;
     std::atomic<std::size_t> completed{0};
@@ -910,4 +913,92 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     EXPECT_EQ(completed.load(), total_tasks);
     EXPECT_EQ(observed_at_interleave.load(), 128U);
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(loop)), std::logic_error);
+    EXPECT_THROW(static_cast<void>(ruvia::asio_executor(loop)), std::logic_error);
+}
+
+TEST(Ruvia, core_result_containers_expose_unified_ok_predicate) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    {
+        auto [sender, receiver] = ruvia::make_channel<int>(loop.worker(), {.capacity_ = 1});
+        const auto delivered = sender.send(1);
+        EXPECT_TRUE(delivered.ok());
+        const auto rejected = sender.send(2);
+        EXPECT_FALSE(rejected.ok());
+        receiver.close();
+    }
+    attachment.request_stop();
+    attachment.run();
+
+    const auto waited_value = ruvia::wait_result<int>::from_value(42);
+    EXPECT_TRUE(waited_value.ok());
+    const auto waited_timeout = ruvia::wait_result<int>::from_status(ruvia::wait_status::timed_out);
+    EXPECT_FALSE(waited_timeout.ok());
+
+    const auto blocked_ok = ruvia::blocking_result<int>::from_value(11);
+    EXPECT_TRUE(blocked_ok.ok());
+    const auto blocked_void = ruvia::blocking_result<void>::from_value();
+    EXPECT_TRUE(blocked_void.ok());
+    const auto blocked_full = ruvia::blocking_result<int>::from_status(ruvia::blocking_status::queue_full);
+    EXPECT_FALSE(blocked_full.ok());
+
+    const ruvia::asio_completion<int> asio_ok(std::error_code{}, 99);
+    EXPECT_TRUE(asio_ok.ok());
+    const ruvia::asio_completion<void> asio_void(std::error_code{});
+    EXPECT_TRUE(asio_void.ok());
+    const ruvia::asio_completion<int> asio_err(std::make_error_code(std::errc::operation_canceled), 0);
+    EXPECT_FALSE(asio_err.ok());
+}
+
+TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error) {
+    struct noop_cancelable final {
+        void cancel_operation_by_id(std::uint64_t) noexcept {}
+    };
+
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+
+    noop_cancelable target_object;
+    auto target = ruvia::make_worker_cancellation_target(target_object, worker);
+    using target_type = ruvia::worker_cancellation_target<noop_cancelable>;
+    // Calling next_operation_id() off the bound worker throws std::logic_error.
+    EXPECT_THROW(static_cast<void>(target->next_operation_id()), std::logic_error);
+
+    std::uint64_t identity = 0;
+    EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(target, identity)), std::logic_error);
+    EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(target, identity, 0)), std::logic_error);
+
+    std::shared_ptr<target_type> null_target;
+    EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(null_target, identity)), std::logic_error);
+
+    ruvia::stop_source source;
+    bool armed_twice_rejected = false;
+    bool zero_id_rejected_on_worker = false;
+    auto root = loop.submit([&]() -> ruvia::task<void> {
+        std::uint64_t on_worker_identity = 0;
+        ruvia::worker_cancellation_registration<target_type> registration(target, on_worker_identity);
+        registration.arm(source.token());
+        try {
+            registration.arm(source.token());
+        } catch (const std::logic_error&) {
+            armed_twice_rejected = true;
+        }
+        try {
+            ruvia::worker_cancellation_registration<target_type> zero_id(target, on_worker_identity, 0);
+            static_cast<void>(zero_id);
+        } catch (const std::logic_error&) {
+            zero_id_rejected_on_worker = true;
+        }
+        attachment.request_stop();
+        co_return;
+    }())
+                    .take_value();
+    attachment.run();
+    std::move(root).take_value();
+    target->detach(target_object);
+    EXPECT_TRUE(armed_twice_rejected);
+    EXPECT_TRUE(zero_id_rejected_on_worker);
 }

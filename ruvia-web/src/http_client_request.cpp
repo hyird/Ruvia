@@ -19,34 +19,34 @@
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "borrowed_text.h"
 #include "client_host_resolver.h"
-#include "event_loop.h"
-#include "http_authority.h"
-#include "http_client.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
-#include "http_client_redirect.h"
 #include "http_client_registry.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_connect_udp.h"
-#include "http_cookie.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
 #include "inline_storage.h"
-#include "ip_address.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "task.h"
-#include "url_encoding.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_redirect.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_connect_udp.h"
+#include "ruvia/http_cookie.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/url_encoding.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 namespace detail {
@@ -488,7 +488,7 @@ http_client_request& http_client_request::redirects(std::size_t maximum) & {
     return *this;
 }
 
-task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_config config) && {
+scoped_task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes) {
         throw std::invalid_argument("invalid HTTP Upgrade tunnel policy");
@@ -505,7 +505,7 @@ task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_
     return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), config, client_.options_));
 }
 
-task<http_client_response> http_client_request::send() && {
+scoped_task<http_client_response> http_client_request::send() && {
     client_.registration_.require_active();
     if (max_redirects_ == 0) {
         detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
@@ -557,7 +557,7 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
             }
             request.client_.options_.timeout_ = total.timeout();
             const bool last_hop = redirects == request.max_redirects_;
-            auto dispatched = [&] {
+            auto task_value = [&] {
                 auto stored = last_hop
                     ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_))
                     : detail::http_client_request_storage(request.method_, request.target_, request.headers_);
@@ -577,11 +577,14 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
                         stored.set_body(last_hop ? std::move(request.body_) : request.body_);
                     }
                 }
-                auto task_value = request.client_.pool_->execute(std::move(stored), request.client_.options_);
-                return (redirects != 0 || upload_initial_hop) ? request.client_.registration_.attach(std::move(task_value)) : std::move(task_value);
+                return request.client_.pool_->execute(std::move(stored), request.client_.options_);
             }();
             try {
-                hop_response.emplace(co_await std::move(dispatched));
+                if (redirects != 0 || upload_initial_hop) {
+                    hop_response.emplace(co_await request.client_.registration_.attach(std::move(task_value)));
+                } else {
+                    hop_response.emplace(co_await std::move(task_value));
+                }
             } catch (const http_client_error& error) {
                 if (redirects != 0 && error.redirect_hops() == 0) {
                     throw http_client_error(error.code(), error.what(), error.status(), error.connection_info(), error.request_written(), redirects);
@@ -704,7 +707,7 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
     }
 }
 
-task<http_client_exchange> http_client_request::upload(http_client_upload_config config) && {
+scoped_task<http_client_exchange> http_client_request::upload(http_client_upload_config config) && {
     if (has_body_) {
         throw std::invalid_argument("streamed upload cannot also have a buffered body");
     }
@@ -779,7 +782,7 @@ http_client_connect_request& http_client_connect_request::target(std::string_vie
     target_.assign(value);
     return *this;
 }
-task<http_client_tunnel_result> http_client_connect_request::open(http_client_tunnel_config config) && {
+scoped_task<http_client_tunnel_result> http_client_connect_request::open(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     {
         const auto target_policy = client_.pool_->config().request_target_policy_;
@@ -823,12 +826,12 @@ task<http_client_tunnel_result> http_client_connect_request::open(http_client_tu
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
-task<void> http_client_ref::migrate(std::string_view local_address, std::uint16_t port) const {
+scoped_task<void> http_client_ref::migrate(std::string_view local_address, std::uint16_t port) const {
     registration_.require_active();
     return registration_.attach(detail::http_client_pool::migrate_http3(pool_owner_, std::string(local_address), port, options_, host_stop_token_));
 }
 #else
-task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
+scoped_task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
     registration_.require_active();
     throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 support is disabled");
 }
@@ -949,10 +952,10 @@ void http_client_ref::update_dns(argument_list<http_client_endpoint_address> add
     registration_.require_active();
     pool_->update_dns(addresses.span());
 }
-task<void> http_client_ref::refresh_dns() const {
+scoped_task<void> http_client_ref::refresh_dns() const {
     return registration_.attach(detail::http_client_pool::refresh_dns(pool_owner_, options_, host_stop_token_));
 }
-task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options options) const {
+scoped_task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options options) const {
     registration_.require_active();
     if (pool_->config().dial_host_.empty()) {
         throw std::logic_error("HTTP client alias without a fixed origin or dial host has no default DNS target");
@@ -960,7 +963,7 @@ task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options opt
     return resolve_dns(pool_->config().dial_host_, std::move(options));
 }
 
-task<std::vector<ip_address>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
+scoped_task<std::vector<ip_address>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
     registration_.require_active();
     if (host.empty() || host.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("DNS host must not be empty or contain NUL");

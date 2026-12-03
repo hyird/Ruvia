@@ -1,4 +1,4 @@
-#include "worker_runtime.h"
+#include "ruvia/worker_runtime.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -18,13 +18,13 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 
-#include "event_loop.h"
 #include "event_loop_state.h"
-#include "failure_report.h"
-#include "move_only_function.h"
 #include "runtime_thread.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/worker_ref.h"
 #include "worker_dispatcher.h"
-#include "worker_ref.h"
 #if defined(_WIN32)
 #include <windows.h>
 #endif

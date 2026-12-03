@@ -1,4 +1,4 @@
-#include "http2_hpack.h"
+#include "ruvia/http2_hpack.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -16,7 +16,7 @@
 #include "http_c_library_memory.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_status.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia {
 namespace detail {

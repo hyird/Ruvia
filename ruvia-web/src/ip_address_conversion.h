@@ -3,7 +3,7 @@
 #include <array>
 #include <string>
 
-#include "asio_ip_endpoint.h"
+#include "ruvia/asio_ip_endpoint.h"
 
 namespace ruvia::detail {
 

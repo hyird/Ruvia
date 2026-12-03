@@ -34,38 +34,38 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "context_access.h"
-#include "crypto.h"
-#include "event_loop.h"
-#include "function_ref.h"
 #include "http3_endpoint.h"
-#include "http3_quic_connection.h"
 #include "http_client_pool.h"
-#include "http_content_negotiation.h"
-#include "http_error.h"
-#include "http_header.h"
-#include "http_protocol.h"
 #include "http_request_admission.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
-#include "http_response_stream.h"
 #include "inbound_buffer_ops.h"
 #include "ip_address_conversion.h"
 #include "multiplexed_session.h"
-#include "request_stream.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_stream_dispatch.h"
+#include "ruvia/crypto.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_wait.h"
 #include "server_listener.h"
 #include "server_options.h"
-#include "stop_token.h"
-#include "streaming.h"
 #include "tls.h"
 #include "tls_server.h"
 #include "transport_stream_end.h"
-#include "websocket_handshake.h"
 #include "worker_capabilities.h"
-#include "worker_ref.h"
-#include "worker_wait.h"
 
 namespace ruvia::detail {
 namespace {
@@ -107,7 +107,7 @@ constexpr std::uint64_t http3_max_concurrent_requests = 100;
 
 struct interim_target final {
     http3_session& session_;
-    std::int64_t stream_id_;
+    http_stream_id stream_id_;
 };
 
 // Streaming request-body reader of one HTTP/3 request stream; the body_reader
@@ -517,7 +517,7 @@ const worker_ref& http3_session::worker() const noexcept {
     return services_.worker_;
 }
 
-http3_stream* http3_session::find_stream(std::int64_t stream_id) noexcept {
+http3_stream* http3_session::find_stream(http_stream_id stream_id) noexcept {
     const auto found = streams_.find(stream_id);
     return found == streams_.end() ? nullptr : found->second.get();
 }
@@ -526,7 +526,7 @@ void http3_session::wake_writer() noexcept {
     write_signal_.notify();
 }
 
-void http3_session::reset_stream(std::int64_t stream_id, http3_error_code error) noexcept {
+void http3_session::reset_stream(http_stream_id stream_id, http3_error_code error) noexcept {
     if (lifecycle_ == lifecycle_type::open) {
         connection_->reset_stream(stream_id, error);
     }
@@ -541,7 +541,7 @@ void http3_session::reset_stream(std::int64_t stream_id, http3_error_code error)
     wake_writer();
 }
 
-http3_quic_status http3_session::submit_datagram(std::int64_t stream_id, std::span<const std::byte> payload) {
+http3_quic_status http3_session::submit_datagram(http_stream_id stream_id, std::span<const std::byte> payload) {
     const auto status = connection_->submit_datagram(stream_id, payload);
     if (status == http3_quic_status::accepted || status == http3_quic_status::would_block) {
         wake_writer();
@@ -634,6 +634,9 @@ void http3_session::dispatch_events(bool refresh_priorities) {
         }
     }
     set_inactivity_phase();
+    if (drain_begun_) {
+        finish_drain_if_ready();
+    }
 }
 
 void http3_session::start_application() {
@@ -733,7 +736,7 @@ void http3_session::on_request_head(http3_request_head_event& event) {
     }
 }
 
-void http3_session::on_data(http3_data_event& event) {
+void http3_session::on_data(http_stream_data_event& event) {
     const auto stream_id = event.stream_id();
     // Credit the stream does not keep returns when this scope ends.
     auto credit = std::move(event).take_credit();
@@ -750,7 +753,7 @@ void http3_session::on_data(http3_data_event& event) {
     }
     stream->note_request_body_progress(scanner_entry_.last_active_ms());
     const auto backlog_limit = services_.options_.server_.max_buffered_body_bytes_;
-    if (stream->head().connect()) {
+    if (event.kind() == http_stream_data_kind::tunnel) {
         // Tunnel bytes, as HTTP/2's on_tunnel_data. A CONNECT that no tunnel
         // or WebSocket route accepts has no reader: its bytes are dropped and
         // their credit returns, so its refusal is still answered.
@@ -770,7 +773,7 @@ void http3_session::on_data(http3_data_event& event) {
     });
 }
 
-void http3_session::on_message_end(http3_message_end_event& event) {
+void http3_session::on_message_end(http_stream_message_end_event& event) {
     const auto stream_id = event.stream_id();
     auto* stream = find_stream(stream_id);
     if (stream != nullptr && !stream->aborted() && !stream->handler_done() && !event.trailers().empty() && stream->trailers().append_received(std::move(event).take_trailers()).has_value()) {
@@ -781,7 +784,7 @@ void http3_session::on_message_end(http3_message_end_event& event) {
     on_stream_end(stream_id);
 }
 
-void http3_session::on_stream_end(std::int64_t stream_id) {
+void http3_session::on_stream_end(http_stream_id stream_id) {
     auto* stream = find_stream(stream_id);
     if (stream == nullptr || stream->request_ended()) {
         return;
@@ -823,14 +826,14 @@ void http3_session::on_stream_abort(const http3_transport_action_event& event) n
     }
 }
 
-void http3_session::on_stream_close(const http3_stream_closed_event& event) noexcept {
+void http3_session::on_stream_close(const http_stream_closed_event& event) noexcept {
     auto* stream = find_stream(event.stream_id());
     if (stream == nullptr) {
         finish_drain_if_ready();
         return;
     }
     stream->mark_closed();
-    if (event.error().has_value()) {
+    if (event.error_as<http3_error_code>() != http3_error_code::no_error) {
         stream->mark_aborted();
     }
     if (auto* signal = stream->signal()) {
@@ -845,7 +848,7 @@ void http3_session::wake_output_waiters() noexcept {
     }
 }
 
-void http3_session::remove_stream_if_done(std::int64_t stream_id) noexcept {
+void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
     const auto found = streams_.find(stream_id);
     if (found == streams_.end()) {
         return;
@@ -866,7 +869,7 @@ void http3_session::remove_stream_if_done(std::int64_t stream_id) noexcept {
     finish_drain_if_ready();
 }
 
-void http3_session::finish_stream_handler(std::int64_t stream_id) noexcept {
+void http3_session::finish_stream_handler(http_stream_id stream_id) noexcept {
     auto* stream = find_stream(stream_id);
     if (stream == nullptr) {
         return;
@@ -915,7 +918,7 @@ void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
     }
 }
 
-bool http3_session::admit_stream(std::int64_t stream_id) {
+bool http3_session::admit_stream(http_stream_id stream_id) {
     auto* stream = find_stream(stream_id);
     if (stream != nullptr && !base_services_) {
         stream->defer_dispatch();
@@ -963,7 +966,7 @@ bool http3_session::admit_stream(std::int64_t stream_id) {
     return true;
 }
 
-task<void> http3_session::dispatch_one(std::int64_t stream_id) {
+task<void> http3_session::dispatch_one(http_stream_id stream_id) {
     const auto& routes = services_.routes_;
     const auto& options = services_.options_;
     try {
@@ -1022,7 +1025,7 @@ task<void> http3_session::dispatch_one(std::int64_t stream_id) {
             http3_stream& stream_;
             multiplexed_stream_signal& signal_;
 
-            [[nodiscard]] std::int64_t stream_id() const noexcept {
+            [[nodiscard]] http_stream_id stream_id() const noexcept {
                 return stream_.id();
             }
             [[nodiscard]] http3_buffered_response_writer& writer() const noexcept {
@@ -1410,14 +1413,14 @@ void http3_session::finish_drain_if_ready() noexcept {
 
 namespace {
 
-[[nodiscard]] bool stream_aborted(http3_session& session, std::int64_t stream_id) noexcept {
+[[nodiscard]] bool stream_aborted(http3_session& session, http_stream_id stream_id) noexcept {
     const auto* stream = session.find_stream(stream_id);
     return stream == nullptr || stream->aborted();
 }
 
 // Waits until acknowledgements free output budget; false when the stream or
 // connection ended first.
-[[nodiscard]] task<bool> await_output_budget(http3_session& session, std::int64_t stream_id, multiplexed_stream_signal& signal) {
+[[nodiscard]] task<bool> await_output_budget(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal) {
     std::optional<multiplexed_stream_signal::output_wait_guard> waiting;
     while (session.codec().available_output_bytes(stream_id) == 0) {
         if (!waiting) {
@@ -1433,7 +1436,7 @@ namespace {
 
 }  // namespace
 
-task<http3_data_write_status> write_http3_stream_data(http3_session& session, std::int64_t stream_id, multiplexed_stream_signal& signal, std::string_view bytes) {
+task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes) {
     const multiplexed_stream_signal::output_operation_guard operation(signal);
     while (!bytes.empty()) {
         if (signal.terminated()) {
@@ -1464,7 +1467,7 @@ task<http3_data_write_status> write_http3_stream_data(http3_session& session, st
 
 namespace {
 
-[[nodiscard]] bool http3_stream_ended(http3_session& session, std::int64_t stream_id) noexcept {
+[[nodiscard]] bool http3_stream_ended(http3_session& session, http_stream_id stream_id) noexcept {
     auto* stream = session.find_stream(stream_id);
     if (stream == nullptr || stream->aborted()) {
         return true;
@@ -1475,7 +1478,7 @@ namespace {
 
 struct http3_buffered_response_adapter final {
     http3_session& session_;
-    std::int64_t stream_id_;
+    http_stream_id stream_id_;
     multiplexed_stream_signal* signal_{nullptr};
 
     [[nodiscard]] bool stream_ended() const noexcept {
@@ -1587,19 +1590,19 @@ http3_buffered_response_writer::http3_buffered_response_writer(http3_session& se
     file_io_(std::move(file_io)),
     file_reads_(file_io_.worker_, multiplexed_file_read_slots) {}
 
-bool http3_buffered_response_writer::stream_ended(std::int64_t stream_id) noexcept {
+bool http3_buffered_response_writer::stream_ended(http_stream_id stream_id) noexcept {
     return http3_stream_ended(session_, stream_id);
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write_file_body(std::int64_t stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status) {
+task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write_file_body(http_stream_id stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status) {
     return write_multiplexed_file_body(http3_buffered_response_adapter{session_, stream_id, &signal}, file_reads_, source, committed_status);
 }
 
-bool http3_buffered_response_writer::try_write_prepared_sync(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+bool http3_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
     return try_write_multiplexed_prepared_sync(http3_buffered_response_adapter{session_, stream_id}, response, std::move(write_plan), remaining_body, committed_status);
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::finish_remaining_body(std::int64_t stream_id, std::string_view remaining_body, http_status_code committed_status) {
+task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status) {
     auto* stream = session_.find_stream(stream_id);
     auto* signal = stream != nullptr ? stream->signal() : nullptr;
     if (stream == nullptr || signal == nullptr) {
@@ -1615,7 +1618,7 @@ task<multiplexed_buffered_response_write_result> http3_buffered_response_writer:
     co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(std::int64_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
     return write_multiplexed_buffered_response(http3_buffered_response_adapter{session_, stream_id}, file_reads_, file_io_, response, std::move(write_plan));
 }
 

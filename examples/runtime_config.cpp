@@ -18,10 +18,10 @@
 #include <string>
 #include <string_view>
 
-#include "app.h"
 #include "backend_config.h"
-#include "controller.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
 namespace {
 
 void assign_if_present(std::string& target, std::optional<std::string_view> value) {

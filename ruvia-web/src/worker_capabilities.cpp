@@ -1,6 +1,6 @@
 #include "worker_capabilities.h"
 
-#include <atomic>
+#include <algorithm>
 #include <exception>
 #include <optional>
 #include <span>
@@ -12,53 +12,69 @@
 
 #include <asio/io_context.hpp>
 
-#include "context.h"
 #include "context_services.h"
-#include "env.h"
-#include "http_client.h"
 #include "http_client_pool.h"
-#include "request_stream.h"
 #include "route_table.h"
+#include "ruvia/context.h"
+#include "ruvia/env.h"
+#include "ruvia/http_client.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/web_worker.h"
+#include "ruvia/worker_ref.h"
 #include "startup_config.h"
-#include "stop_token.h"
-#include "task.h"
-#include "web_worker.h"
-#include "worker_ref.h"
 #include "worker_state.h"
 
 namespace ruvia::detail {
 
 namespace {
 
-#ifdef RUVIA_ENABLE_REDIS
-std::atomic<const redis_capability_backend*> registered_redis_backend{nullptr};
+[[nodiscard]] void* lookup_extension_slot(void* lookup_context, const void* key) noexcept {
+    const auto* const slots = static_cast<const std::vector<worker_capability_slot>*>(lookup_context);
+    for (const auto& slot : *slots) {
+        if (slot.key_ == key) {
+            return slot.registry_.raw();
+        }
+    }
+    return nullptr;
+}
 
-[[nodiscard]] erased_capability_registry build_redis_capability(asio::io_context& io_context, std::span<const redis_definition_type> definitions, const worker_ref& worker_value) {
+[[nodiscard]] std::vector<worker_capability_slot> build_capability_extensions(asio::io_context& io_context, const worker_ref& worker_value, std::span<const worker_capability_extension> definitions) {
     if (definitions.empty()) {
         return {};
     }
-    const auto* const backend = registered_redis_backend.load(std::memory_order_acquire);
-    if (backend == nullptr || backend->create_ == nullptr) {
-        throw std::logic_error("redis capability backend is not registered");
+    std::vector<const worker_capability_extension*> ordered;
+    ordered.reserve(definitions.size());
+    for (const auto& def : definitions) {
+        if (def.key_ != nullptr && def.create_ != nullptr && def.app_config_ != nullptr) {
+            ordered.push_back(&def);
+        }
     }
-    return erased_capability_registry(backend->create_(io_context, definitions, worker_value), &backend->ops_);
-}
-#endif
+    std::ranges::stable_sort(ordered, [](const worker_capability_extension* left, const worker_capability_extension* right) noexcept {
+        return left->start_order_ < right->start_order_;
+    });
 
-#ifdef RUVIA_ENABLE_DATABASE
-std::atomic<const db_capability_backend*> registered_db_backend{nullptr};
-
-[[nodiscard]] erased_capability_registry build_db_capability(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> definitions, void* redis_raw) {
-    if (definitions.empty()) {
-        return {};
+    std::vector<worker_capability_slot> slots;
+    slots.reserve(ordered.size());
+    try {
+        for (const auto* def : ordered) {
+            void* const instance = def->create_(io_context, worker_value, def->app_config_.get(), &lookup_extension_slot, &slots);
+            if (instance != nullptr) {
+                slots.push_back(worker_capability_slot{
+                    .key_ = def->key_,
+                    .registry_ = erased_capability_registry(instance, &def->ops_),
+                });
+            }
+        }
+    } catch (...) {
+        while (!slots.empty()) {
+            slots.pop_back();
+        }
+        throw;
     }
-    const auto* const backend = registered_db_backend.load(std::memory_order_acquire);
-    if (backend == nullptr || backend->create_ == nullptr) {
-        throw std::logic_error("database capability backend is not registered");
-    }
-    return erased_capability_registry(backend->create_(io_context, worker_value, definitions, static_cast<redis_registry*>(redis_raw)), &backend->ops_);
+    return slots;
 }
-#endif
 
 [[nodiscard]] const worker_ref& require_worker_capabilities_worker(const worker_ref& worker_value) {
     if (!worker_value.valid()) {
@@ -76,32 +92,9 @@ std::atomic<const db_capability_backend*> registered_db_backend{nullptr};
 
 }  // namespace
 
-#ifdef RUVIA_ENABLE_REDIS
-void register_redis_capability_backend(const redis_capability_backend& backend) noexcept {
-    registered_redis_backend.store(&backend, std::memory_order_release);
-}
-#endif
-
-#ifdef RUVIA_ENABLE_DATABASE
-void register_db_capability_backend(const db_capability_backend& backend) noexcept {
-    registered_db_backend.store(&backend, std::memory_order_release);
-}
-#endif
-
 worker_capabilities::worker_capabilities(asio::io_context& io_context, const worker_ref& worker_value, worker_capability_definitions definitions, worker_capability_options options) :
     worker_(require_worker_capabilities_worker(worker_value)),
-#ifdef RUVIA_ENABLE_REDIS
-    redis_(build_redis_capability(io_context, definitions.redis_, worker_)),
-#endif
-#ifdef RUVIA_ENABLE_DATABASE
-    databases_(build_db_capability(io_context, worker_, definitions.databases_,
-#ifdef RUVIA_ENABLE_REDIS
-        redis_.raw()
-#else
-        nullptr
-#endif
-            )),
-#endif
+    extensions_(build_capability_extensions(io_context, worker_, definitions.extensions_)),
     http_client_services_(make_http_client_worker_services(options.http_client_worker_)),
     http_clients_(io_context, worker_, definitions.http_clients_, http_client_services_),
     worker_states_(definitions.worker_states_),
@@ -122,19 +115,20 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
     } {
 }
 
+worker_capabilities::~worker_capabilities() {
+    while (!extensions_.empty()) {
+        extensions_.pop_back();
+    }
+}
+
 task<void> worker_capabilities::start() {
     worker_states_.initialize();
     try {
-#ifdef RUVIA_ENABLE_REDIS
-        if (!redis_.empty()) {
-            co_await redis_.connect();
+        for (auto& slot : extensions_) {
+            if (!slot.registry_.empty()) {
+                co_await slot.registry_.connect();
+            }
         }
-#endif
-#ifdef RUVIA_ENABLE_DATABASE
-        if (!databases_.empty()) {
-            co_await databases_.connect();
-        }
-#endif
     } catch (...) {
         close_now();
         worker_states_.shutdown();
@@ -145,12 +139,9 @@ task<void> worker_capabilities::start() {
 
 void worker_capabilities::close_now() noexcept {
     http_clients_.close_now();
-#ifdef RUVIA_ENABLE_DATABASE
-    databases_.close_now();
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-    redis_.close_now();
-#endif
+    for (auto it = extensions_.rbegin(); it != extensions_.rend(); ++it) {
+        it->registry_.close_now();
+    }
 }
 
 task<void> worker_capabilities::stop() {
@@ -172,16 +163,7 @@ context_services worker_capabilities::make_context_services(const stop_token& st
 }
 
 worker_client_registry_view worker_capabilities::client_registries() noexcept {
-    return worker_client_registry_view(http_clients_
-#ifdef RUVIA_ENABLE_DATABASE
-        ,
-        static_cast<db_registry*>(databases_.raw())
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-            ,
-        static_cast<redis_registry*>(redis_.raw())
-#endif
-    );
+    return worker_client_registry_view(http_clients_, extensions_.data(), extensions_.size());
 }
 
 const worker_state_registry& worker_capabilities::worker_states() const noexcept {
@@ -221,14 +203,7 @@ template <typename entry_type>
 
 borrowed_clients::borrowed_clients() = default;
 bool borrowed_clients::empty() const noexcept {
-    return http_clients_.empty()
-#ifdef RUVIA_ENABLE_DATABASE
-        && databases_.empty()
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-        && redis_.empty()
-#endif
-        ;
+    return http_clients_.empty() && extensions_.empty();
 }
 
 void borrowed_clients::bind_http_client(const worker_ref& worker, std::string_view alias, const http_client& client) {
@@ -238,6 +213,42 @@ void borrowed_clients::bind_http_client(const worker_ref& worker, std::string_vi
 
 const http_client* borrowed_clients::http_clients(std::string_view alias) const noexcept {
     return find_borrowed_alias(http_clients_, alias);
+}
+
+void borrowed_clients::bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client) {
+    require_borrowed_client_worker(router_worker, client_worker);
+    validate_capability_alias(alias, "borrowed client alias must not be empty");
+    for (const auto& entry : extensions_) {
+        if (entry.kind_key_ == kind_key && std::string_view(entry.alias_) == alias) {
+            throw std::invalid_argument("borrowed client alias is already bound");
+        }
+    }
+    extensions_.push_back(extension_entry{kind_key, std::string(alias), client});
+}
+
+const void* borrowed_clients::find_extension(const void* kind_key, std::string_view alias) const noexcept {
+    for (const auto& entry : extensions_) {
+        if (entry.kind_key_ == kind_key && std::string_view(entry.alias_) == alias) {
+            return entry.client_;
+        }
+    }
+    return nullptr;
+}
+
+const void* worker_client_registry_view::borrowed_extension(const void* kind_key, std::string_view alias) const noexcept {
+    return borrowed_ == nullptr ? nullptr : borrowed_->find_extension(kind_key, alias);
+}
+
+void* worker_client_registry_view::capability_registry(const void* key) const noexcept {
+    if (extensions_ == nullptr) {
+        return nullptr;
+    }
+    for (std::size_t i = 0; i < extension_count_; ++i) {
+        if (extensions_[i].key_ == key) {
+            return extensions_[i].registry_.raw();
+        }
+    }
+    return nullptr;
 }
 
 http_client_ref worker_client_registry_view::http_client(operation_scope& operation_scope, const stop_token& stop_token_value) const {

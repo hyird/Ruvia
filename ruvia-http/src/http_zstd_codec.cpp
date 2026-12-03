@@ -15,7 +15,7 @@
 #undef ZSTD_STATIC_LINKING_ONLY
 
 #include "http_c_library_memory.h"
-#include "http_content_codec.h"
+#include "ruvia/http_content_codec.h"
 
 namespace ruvia::detail {
 

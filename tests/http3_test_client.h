@@ -36,8 +36,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
-#include "asio_ip_endpoint.h"
-#include "http3_quic_connection.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/http3_quic_connection.h"
 
 namespace ruvia::test {
 
@@ -412,13 +412,13 @@ public:
     // Sends a request like request() and returns its stream without waiting
     // for the response; read it with wait_for_response_head(),
     // read_body_chunk() and finish_response().
-    [[nodiscard]] std::int64_t start_request(std::string_view method, std::string_view path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers = {}, std::string_view body = {}) {
+    [[nodiscard]] http_stream_id start_request(std::string_view method, std::string_view path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers = {}, std::string_view body = {}) {
         return open_request(method, path, headers, body, false);
     }
 
     // Sends a request head whose content the caller streams afterwards with
     // send_stream_data(); `length` becomes its Content-Length.
-    [[nodiscard]] std::int64_t start_streaming_request(std::string_view method, std::string_view path, std::optional<http_content_length> length = std::nullopt) {
+    [[nodiscard]] http_stream_id start_streaming_request(std::string_view method, std::string_view path, std::optional<http_content_length> length = std::nullopt) {
         const auto stream_id = open_stream(false);
         const auto request_authority = authority();
         const http_request_head_view head{.method_ = method, .authority_ = std::optional<borrowed_text>(request_authority), .target_ = path, .content_ = http_request_content_plan::streaming(length)};
@@ -432,7 +432,7 @@ public:
     // Keep the server handshake incomplete until the request flight is sent.
     // Merely enabling TLS early data does not prevent pacing from deferring
     // request HEADERS until after the normal receive pump completes the handshake.
-    [[nodiscard]] std::int64_t start_early_request(std::string_view method, std::string_view path) {
+    [[nodiscard]] http_stream_id start_early_request(std::string_view method, std::string_view path) {
         if (!early_attempted_ || connection_->handshake_completed()) {
             throw std::logic_error("HTTP/3 early request requires an uncompleted resumed handshake");
         }
@@ -470,7 +470,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::int64_t start_tunnel(const http_request_head_view& request) {
+    [[nodiscard]] http_stream_id start_tunnel(const http_request_head_view& request) {
         if (request.kind() == http_request_head_kind::extended_connect) {
             // TLS completion does not imply arrival of the server's HTTP/3 SETTINGS.
             (void)peer_settings();
@@ -483,7 +483,7 @@ public:
         return stream_id;
     }
 
-    void send_stream_data(std::int64_t stream_id, std::span<const std::byte> payload, bool finish = false) {
+    void send_stream_data(http_stream_id stream_id, std::span<const std::byte> payload, bool finish = false) {
         auto& stream = tracked_stream(stream_id);
         auto& codec = connection_->http3();
         std::string_view bytes(reinterpret_cast<const char*>(payload.data()), payload.size());
@@ -507,7 +507,7 @@ public:
         flush();
     }
 
-    void send_datagram(std::int64_t stream_id, std::span<const std::byte> payload) {
+    void send_datagram(http_stream_id stream_id, std::span<const std::byte> payload) {
         wait_or_throw([&] {
             const auto result = connection_->submit_datagram(stream_id, payload);
             if (result == http3_quic_status::would_block) {
@@ -521,7 +521,7 @@ public:
         flush();
     }
 
-    [[nodiscard]] std::string receive_datagram(std::int64_t stream_id) {
+    [[nodiscard]] std::string receive_datagram(http_stream_id stream_id) {
         auto& stream = tracked_stream(stream_id);
         wait_or_throw([&] {
             return !stream.datagrams_.empty() || response_complete(stream);
@@ -594,7 +594,7 @@ public:
 
     // Waits for the final head or the stream's reset. The reference stays
     // valid until finish_response() or reset_request() for the stream.
-    [[nodiscard]] const http3_test_response& wait_for_response_head(std::int64_t stream_id) {
+    [[nodiscard]] const http3_test_response& wait_for_response_head(http_stream_id stream_id) {
         auto& stream = tracked_stream(stream_id);
         wait_or_throw([&] {
             return stream.response_.status_ != 0 || response_complete(stream);
@@ -605,7 +605,7 @@ public:
     // The body bytes received since the last take, at least one, returning
     // their flow credit; nullopt once the response ended or was reset with
     // nothing left to read. Throws when neither happens within `wait`.
-    [[nodiscard]] std::optional<std::string> read_body_chunk(std::int64_t stream_id, std::chrono::milliseconds wait) {
+    [[nodiscard]] std::optional<std::string> read_body_chunk(http_stream_id stream_id, std::chrono::milliseconds wait) {
         auto& stream = tracked_stream(stream_id);
         if (!wait_until(
                 [&] {
@@ -625,7 +625,7 @@ public:
 
     // Waits for the response to complete or be reset and releases the stream.
     // body_ holds the bytes read_body_chunk() has not already taken.
-    [[nodiscard]] http3_test_response finish_response(std::int64_t stream_id) {
+    [[nodiscard]] http3_test_response finish_response(http_stream_id stream_id) {
         auto& stream = tracked_stream(stream_id);
         stream.consume_on_arrival_ = true;
         if (!stream.unread_body_.empty()) {
@@ -643,13 +643,13 @@ public:
 
     // The response ended or the stream closed or was reset, as received so
     // far: finish_response() then returns without waiting. Never waits.
-    [[nodiscard]] bool request_closed(std::int64_t stream_id) {
+    [[nodiscard]] bool request_closed(http_stream_id stream_id) {
         return response_complete(tracked_stream(stream_id));
     }
 
     // Request or tunnel DATA submitted on the stream that the server has not
     // acknowledged yet; zero once the stream closed. Never waits.
-    [[nodiscard]] std::size_t unacknowledged_data_bytes(std::int64_t stream_id) const noexcept {
+    [[nodiscard]] std::size_t unacknowledged_data_bytes(http_stream_id stream_id) const noexcept {
         return connection_->http3().unacknowledged_data_bytes(stream_id);
     }
 
@@ -662,7 +662,7 @@ public:
 
     // Abandons the request in both directions with RESET_STREAM and
     // STOP_SENDING carrying `application_error` (RFC 9114 §4.1.1).
-    void reset_request(std::int64_t stream_id, http3_error_code application_error) {
+    void reset_request(http_stream_id stream_id, http3_error_code application_error) {
         static_cast<void>(tracked_stream(stream_id));
         streams_.erase(stream_id);
         connection_->reset_stream(stream_id, application_error);
@@ -689,7 +689,7 @@ public:
 
     // Every GOAWAY identifier received, in order; nullopt marks a shutdown
     // notice (RFC 9114 §5.2).
-    [[nodiscard]] const std::vector<std::optional<std::int64_t>>& goaway_ids() const noexcept {
+    [[nodiscard]] const std::vector<std::optional<http_stream_id>>& goaway_ids() const noexcept {
         return goaway_ids_;
     }
 
@@ -827,7 +827,7 @@ private:
         }
     }
 
-    [[nodiscard]] stream_state& tracked_stream(std::int64_t stream_id) {
+    [[nodiscard]] stream_state& tracked_stream(http_stream_id stream_id) {
         const auto found = streams_.find(stream_id);
         if (found == streams_.end()) {
             throw std::invalid_argument("HTTP/3 test client: unknown request stream");
@@ -839,8 +839,8 @@ private:
         return stream.ended_ || stream.closed_;
     }
 
-    [[nodiscard]] std::int64_t open_stream(bool consume_on_arrival) {
-        std::optional<std::int64_t> opened;
+    [[nodiscard]] http_stream_id open_stream(bool consume_on_arrival) {
+        std::optional<http_stream_id> opened;
         wait_or_throw([&] {
             opened = connection_->open_request_stream();
             return opened.has_value();
@@ -849,7 +849,7 @@ private:
         return *opened;
     }
 
-    [[nodiscard]] std::int64_t open_request(std::string_view method, std::string_view request_path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body, bool consume_on_arrival) {
+    [[nodiscard]] http_stream_id open_request(std::string_view method, std::string_view request_path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body, bool consume_on_arrival) {
         const auto stream_id = open_stream(consume_on_arrival);
         auto& stream = streams_.at(stream_id);
 
@@ -870,7 +870,7 @@ private:
         return stream_id;
     }
 
-    void send_body(std::int64_t stream_id, const stream_state& stream, std::string_view body) {
+    void send_body(http_stream_id stream_id, const stream_state& stream, std::string_view body) {
         auto& codec = connection_->http3();
         while (!body.empty()) {
             const auto submitted = codec.submit_data(stream_id, body);
@@ -1052,8 +1052,9 @@ private:
             if (const auto found = streams_.find(closed->stream_id()); found != streams_.end()) {
                 found->second.closed_ = true;
                 auto& reset_error = found->second.response_.reset_error_;
-                if (!reset_error) {
-                    reset_error = closed->error();
+                const auto error = closed->error_as<http3_error_code>();
+                if (!reset_error && error != http3_error_code::no_error) {
+                    reset_error = error;
                 }
             }
         }
@@ -1085,8 +1086,8 @@ private:
     std::optional<http3_quic_connection> connection_;
     http3_quic_datagram output_;
     std::vector<std::byte> input_{};
-    std::map<std::int64_t, stream_state> streams_{};
-    std::vector<std::optional<std::int64_t>> goaway_ids_{};
+    std::map<http_stream_id, stream_state> streams_{};
+    std::vector<std::optional<http_stream_id>> goaway_ids_{};
     bool early_attempted_{false};
     bool early_rejected_{false};
     bool early_rejection_pending_{false};

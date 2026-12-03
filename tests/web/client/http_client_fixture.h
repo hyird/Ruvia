@@ -17,12 +17,13 @@
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 
-#include "blocking_pool.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "task.h"
-#include "task_scope.h"
-#include "worker_signal.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 
 // Shared by the HTTP client suites.
 namespace ruvia::http_client_test {

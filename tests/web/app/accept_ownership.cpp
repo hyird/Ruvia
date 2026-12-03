@@ -22,13 +22,13 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_header.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_header.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 namespace accept_ownership_test {
 using namespace std::chrono_literals;
 

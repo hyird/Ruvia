@@ -19,16 +19,16 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http1_session_state.h"
-#include "http_server.h"
+#include "ruvia/http_server.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "server_listener.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
 #include "tls_server.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "context_access.h"
 #endif
@@ -45,7 +45,6 @@ namespace ruvia::detail {
 using tcp_socket_type = asio::ip::tcp::socket;
 class accepted_connection_lease;
 class context_services;
-template <typename stream_type>
 struct http1_connection_session;
 class route_table;
 struct server_connection_fields;
@@ -307,8 +306,7 @@ private:
     task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix);
     task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix);
     void report_session_failure(tcp_socket_type& socket, std::string_view remote_address, std::exception_ptr failure) noexcept;
-    template <typename stream_type>
-    task<http_connection_close> run_stream(http_server_session_config& listener_value, stream_type& stream, tcp_socket_type& socket, context_services services);
+    task<http_connection_close> run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, context_services services);
 #if defined(RUVIA_ENABLE_HTTP2)
     template <typename stream_type>
     task<http_connection_close> run_http2(stream_type& stream, tcp_socket_type& socket, context_services services);
@@ -318,8 +316,7 @@ private:
     // local endpoint, which this reads from `socket`.
     template <typename stream_type>
     task<void> serve_connection(stream_type& stream, tcp_socket_type& socket, server_connection_fields fields);
-    template <typename stream_type>
-    task<std::variant<http1_serve_handoff, http_connection_close>> serve_requests(http1_connection_session<stream_type>& session, connection_work_set& work_set);
+    task<std::variant<http1_serve_handoff, http_connection_close>> serve_requests(http1_connection_session& session, connection_work_set& work_set);
     asio::io_context& io_;
     const worker_ref& worker_;
     const route_table& routes_;

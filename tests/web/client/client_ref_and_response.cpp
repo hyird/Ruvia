@@ -27,17 +27,17 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_header.h"
 #include "http_server_fixture.h"
-#include "model.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
+#include "ruvia/model.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace {

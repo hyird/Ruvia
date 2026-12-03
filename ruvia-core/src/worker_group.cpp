@@ -7,9 +7,9 @@
 #include <thread>
 #include <utility>
 
-#include "failure_report.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/worker_runtime.h"
 #include "worker_dispatcher.h"
-#include "worker_runtime.h"
 
 namespace ruvia {
 

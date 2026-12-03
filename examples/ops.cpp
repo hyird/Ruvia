@@ -13,13 +13,13 @@
 #include <string>
 #include <string_view>
 
-#include "app.h"
 #include "backend_config.h"
-#include "context.h"
-#include "controller.h"
-#include "middleware.h"
-#include "security_middleware.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/streaming.h"
 class ops_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/admin", ruvia::security_headers_middleware)

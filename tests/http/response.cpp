@@ -17,11 +17,11 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http_header.h"
-#include "http_range.h"
-#include "http_representation.h"
-#include "http_request.h"
-#include "http_response.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_range.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 
 namespace {
 

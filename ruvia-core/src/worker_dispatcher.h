@@ -22,9 +22,9 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
-#include "move_only_function.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 

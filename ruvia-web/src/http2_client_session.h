@@ -11,19 +11,19 @@
 #include <string_view>
 
 #include "client_tcp_transport.h"
-#include "http_header.h"
-#include "http_io_buffer.h"
-#include "operation_options.h"
-#include "task.h"
-#include "task_scope.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http2_connection.h"
-#include "http2_frame.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
 #endif
 
 namespace ruvia::detail {
@@ -125,7 +125,7 @@ public:
 
     // Requests a RST_STREAM (CANCEL unless the stream's input was malformed);
     // allocation failure fails the connection.
-    void submit_reset(std::uint32_t stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
+    void submit_reset(http_stream_id stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
 
     // Submits `bytes` on `stream_id` in DATA frames of at most `chunk_bytes`,
     // waiting for each batch to reach the transport and for send window.
@@ -136,7 +136,7 @@ public:
     // a stream that no longer sends (std::logic_error); other exceptions
     // propagate.
     template <typename stop_type>
-    [[nodiscard]] task<http2_client_data_status> send_data(std::uint32_t stream_id, std::string_view bytes, http2_end_stream end_stream, std::size_t chunk_bytes, stop_type stop, bool* end_submitted = nullptr) {
+    [[nodiscard]] task<http2_client_data_status> send_data(http_stream_id stream_id, std::string_view bytes, http2_end_stream end_stream, std::size_t chunk_bytes, stop_type stop, bool* end_submitted = nullptr) {
         const auto generation = generation_;
         bool end_pending = http2_ends_stream(end_stream);
         while (!bytes.empty() || end_pending) {
@@ -181,7 +181,7 @@ public:
     // send_data(). Rejected when the stream no longer sends (std::logic_error),
     // the content is incomplete or a trailer is invalid (invalid_message).
     template <typename stop_type>
-    [[nodiscard]] task<http2_client_data_status> finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers, stop_type stop) {
+    [[nodiscard]] task<http2_client_data_status> finish_request(http_stream_id stream_id, std::span<const http_header_view> trailers, stop_type stop) {
         const auto generation = generation_;
         for (;;) {
             if (ended(generation) || stop()) {
@@ -224,7 +224,7 @@ public:
     // SETTINGS producing no stream event, or the session ended, the stream
     // was aborted or `stop()` holds.
     template <typename stop_type>
-    [[nodiscard]] task<void> wait_send_window(std::uint64_t generation, std::uint32_t stream_id, stop_type& stop) {
+    [[nodiscard]] task<void> wait_send_window(std::uint64_t generation, http_stream_id stream_id, stop_type& stop) {
         while (!ended(generation) && !stop()) {
             const auto window = connection_->send_window_state(stream_id);
             if (!window || window->available_ != 0 || connection_->stream_aborted(stream_id)) {

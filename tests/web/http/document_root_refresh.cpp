@@ -20,15 +20,15 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "event_loop.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "router.h"
-#include "static_root.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/router.h"
+#include "ruvia/static_root.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 // A multi-worker application serves a document root that changes while it
 // runs. This executable owns that application, so the root cannot leak into

@@ -12,9 +12,9 @@
 #include <variant>
 #include <vector>
 
-#include "http_header.h"
-#include "http_priority.h"
-#include "http_structured_field.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_structured_field.h"
 
 TEST(Ruvia, http_structured_scanner_borrows_contiguous_tokens_and_resets_reused_items) {
     const std::string_view source = R"("escaped\"value";note=token, ?1, ?0, 1.25)";

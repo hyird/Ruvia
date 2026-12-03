@@ -22,14 +22,14 @@
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
 
-#include "asio_bridge.h"
 #include "client_host_resolver.h"
 #include "client_tls.h"
-#include "http_client_types.h"
-#include "operation_options.h"
-#include "task.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 

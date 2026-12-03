@@ -12,9 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "http_error.h"
-#include "json_codec.h"
-#include "model.h"
+#include "ruvia/http_error.h"
+#include "ruvia/json_codec.h"
+#include "ruvia/model.h"
 RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(count, std::int64_t), RUVIA_OPTIONAL_FIELD(ratio, double), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(labels, ruvia::array<ruvia::string>), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object));
 
 namespace {

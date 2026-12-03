@@ -1,4 +1,4 @@
-#include "http1_message_body.h"
+#include "ruvia/http1_message_body.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -10,13 +10,13 @@
 #include <string_view>
 #include <utility>
 
-#include "http1_chunked_body.h"
-#include "http1_connection_plan.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_protocol.h"
-#include "http_request_body_failure.h"
-#include "http_transfer_coding.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_transfer_coding.h"
 
 namespace ruvia {
 

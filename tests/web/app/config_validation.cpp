@@ -23,22 +23,22 @@
 #include <asio/ssl.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "asio_bridge.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_response.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "request_stream.h"
-#include "router.h"
-#include "server_connection.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/router.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -62,37 +62,6 @@ TEST(Ruvia, client_tls_rejects_in_memory_pem_identity) {
         ruvia::app().http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}});
     }));
 }
-
-#ifdef RUVIA_ENABLE_REDIS
-TEST(Ruvia, client_tls_rejects_unsafe_outgoing_record_limits) {
-    const auto rejects = [](std::uint64_t limit) {
-        ruvia::redis_config config;
-        config.host_ = "example.com";
-        config.tls_.max_outgoing_records_ = limit;
-        return throws_invalid([&config] {
-            ruvia::app().redis({.alias_ = "tls-record-limit", .config_ = std::move(config)});
-        });
-    };
-    EXPECT_TRUE(rejects(0));
-    EXPECT_TRUE(rejects((std::uint64_t{1} << 23) + 1));
-}
-
-// An engaged CA or identity path must name a file: an empty one is a mistake,
-// never a fallback to the system trust store or to no client certificate.
-TEST(Ruvia, client_tls_rejects_empty_file_paths) {
-    const auto rejects = [](ruvia::client_tls_config tls) {
-        ruvia::redis_config config;
-        config.host_ = "example.com";
-        config.tls_ = std::move(tls);
-        return throws_invalid([&config] {
-            ruvia::app().redis({.alias_ = "tls-empty-path", .config_ = std::move(config)});
-        });
-    };
-    EXPECT_TRUE(rejects({.ca_file_ = std::filesystem::path{}}));
-    EXPECT_TRUE(rejects({.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem"}}));
-    EXPECT_TRUE(rejects({.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}}));
-}
-#endif
 
 TEST(Ruvia, app_document_root_rejects_invalid_static_options_at_configuration) {
     ruvia::document_root_config config;
@@ -1263,8 +1232,8 @@ TEST(Ruvia, proxy_source_is_the_router_rate_limit_key) {
             co_return context.text("allowed");
         });
         routes->freeze();
-        server = std::make_unique<ruvia::http_server>(runtime.loop_, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) {
-            return routes->dispatch(stream);
+        server = std::make_unique<ruvia::http_server>(runtime.loop_, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes->dispatch(stream);
         }});
         co_await start(*server, {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
     };

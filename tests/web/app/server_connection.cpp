@@ -1,4 +1,4 @@
-#include "server_connection.h"
+#include "ruvia/server_connection.h"
 
 #include <gtest/gtest.h>
 
@@ -30,12 +30,12 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
+#include "ruvia/task_scope.h"
 namespace server_connection_test {
 
 using namespace std::chrono_literals;
@@ -166,9 +166,9 @@ void record_failure(const ruvia::connection_failure_record& record) noexcept {
 }
 
 struct unstarted_connection_operations final {
-    std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> read_;
-    std::optional<ruvia::task<void>> write_;
-    std::optional<ruvia::task<void>> finish_;
+    std::optional<ruvia::scoped_task<std::optional<std::span<const std::byte>>>> read_;
+    std::optional<ruvia::scoped_task<void>> write_;
+    std::optional<ruvia::scoped_task<void>> finish_;
 };
 
 // Echoes every chunk until the peer ends its direction. A cleartext peer then

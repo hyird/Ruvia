@@ -7,9 +7,9 @@
 #include <utility>
 #include <vector>
 
-#include "http_header.h"
-#include "http_representation.h"
-#include "http_request.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_request.h"
 
 TEST(RuviaHttpPublicApi, entity_tag_validation_comparison_and_weakening) {
     EXPECT_TRUE(ruvia::is_valid_http_entity_tag("\"v1\""));

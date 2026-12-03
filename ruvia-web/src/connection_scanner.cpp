@@ -10,13 +10,13 @@
 
 #include <asio/ip/tcp.hpp>
 
-#include "asio_bridge.h"
 #include "connection_lifecycle.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
-#include "worker_runtime.h"
-#include "worker_timer.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 

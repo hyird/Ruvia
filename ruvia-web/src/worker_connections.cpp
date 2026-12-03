@@ -37,38 +37,38 @@
 #include <asio/ssl.hpp>
 #include <openssl/ssl.h>
 
-#include "asio_bridge.h"
-#include "blocking_pool.h"
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "context_access.h"
-#include "event_loop.h"
-#include "http1_server_response.h"
 #include "http1_session_state.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_server.h"
-#include "inbound_buffer.h"
 #include "io_operation.h"
 #include "ip_address_conversion.h"
-#include "proxy_protocol.h"
 #include "rate_limit.h"
 #include "runtime_control.h"
-#include "server_connection.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/proxy_protocol.h"
+#include "ruvia/server_connection.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 #include "server_listener.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "task.h"
-#include "task_scope.h"
 #include "tcp_socket_policy.h"
-#include "timeout_duration.h"
 #include "tls.h"
 #include "tls_server.h"
 #include "worker_capabilities.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
 #include "http3_session.h"
@@ -681,7 +681,8 @@ task<void> worker_connections::run_session(http_server_session_config& listener_
             ruvia::close_socket(socket);
             co_return;
         }
-        const auto close_mode = co_await run_stream(listener_value, input, socket, capabilities_.make_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
+        server_byte_stream byte_stream(input);
+        const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, capabilities_.make_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
         // Plain TCP has no close alert: only a lingering close differs from an
         // immediate one. A worker stop closes at once; scanner close_all
         // reaches a lingering close that is already running.
@@ -772,10 +773,11 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         }
         tls_served_certificate served_certificate(SSL_get_certificate(&native_tls));
         const auto services = capabilities_.make_context_services(stop_token_).with_tls_transport(connection_id, remote_address, remote_port, tls_connection_transport(client_subject, alpn, server_name), served_certificate).with_connection_lifecycle(lifecycle).with_alternative_service(listener_value.alternative_service_).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{});
+        server_byte_stream byte_stream(tls_stream);
 #if defined(RUVIA_ENABLE_HTTP2)
-        const auto close_mode = alpn == "h2" ? co_await run_http2(tls_stream, socket, services) : co_await run_stream(listener_value, tls_stream, socket, services);
+        const auto close_mode = alpn == "h2" ? co_await run_http2(tls_stream, socket, services) : co_await run_stream(listener_value, byte_stream, socket, services);
 #else
-        const auto close_mode = co_await run_stream(listener_value, tls_stream, socket, services);
+        const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, services);
 #endif
         // A worker stop keeps the immediate close; scanner close_all reaches a
         // graceful close that is already running.

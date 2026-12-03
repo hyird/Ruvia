@@ -17,20 +17,20 @@
 #include <utility>
 #include <vector>
 
-#include "context.h"
 #include "context_response_state.h"
 #include "context_services.h"
-#include "http_content_coding.h"
-#include "http_error.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "io_operation.h"
+#include "ruvia/context.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
 #include "static_root_index.h"
-#include "streaming.h"
-#include "task.h"
 
 namespace ruvia::detail {
 

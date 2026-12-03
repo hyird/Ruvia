@@ -37,44 +37,38 @@
 #include <asio/ip/udp.hpp>
 #include <openssl/ssl.h>
 
-#include "blocking_pool.h"
-#include "borrowed_text.h"
-#include "event_loop.h"
-#include "function_ref.h"
-#include "move_only_function.h"
-#include "task.h"
-#include "task_scope.h"
-#include "worker_ref.h"
-#include "worker_wait.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_wait.h"
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "http3_connection.h"
+#include "ruvia/http3_connection.h"
 #endif
-#include "app.h"
 #include "connection_lifecycle.h"
-#include "context.h"
 #include "context_access.h"
-#include "controller.h"
 #include "http_client_pool.h"
-#include "http_error.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
-#include "http_server.h"
-#include "http_tunnel.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/middleware.h"
+#include "ruvia/streaming.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_handshake.h"
 #include "server_options.h"
 #include "static_root_index.h"
-#include "streaming.h"
-#include "websocket.h"
-#include "websocket_handshake.h"
 #include "worker_state.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_pool.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_pool.h"
-#endif
 
 namespace ruvia::detail {
 

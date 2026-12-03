@@ -19,38 +19,38 @@
 #include <asio/buffer.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
-#include "borrowed_text.h"
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
-#include "context.h"
 #include "context_access.h"
-#include "function_ref.h"
-#include "http1_server_response.h"
-#include "http_connect_udp.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_protocol.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_tunnel.h"
 #include "http_tunnel_session.h"
-#include "inbound_buffer.h"
 #include "inline_storage.h"
-#include "request_stream.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/context.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_connect_udp.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_timer.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
 #include "transport_stream_end.h"
-#include "websocket.h"
-#include "websocket_connection.h"
-#include "websocket_handshake.h"
 #include "websocket_session.h"
-#include "worker_timer.h"
 
 namespace ruvia {
 class context;  // only used as context* in a type-erased bind thunk; web supplies the definition
@@ -388,8 +388,8 @@ task<response_stream_dispatch_result> dispatch_response_stream_with(sink& sink_v
 // puts a 100 (Continue) head before it in the same write, even when no content
 // follows. Any other status is written alone. `head` borrows either encoded
 // bytes or an owned WebSocket handshake plan through task completion.
-template <typename stream_type, typename head_type>
-[[nodiscard]] task<std::error_code> write_http1_upgrade_response_head(stream_type& stream, const http_request_expectations& expectations, http_status_code status, head_type head, connection_scanner::entry& scanner_entry) {
+template <typename head_type>
+[[nodiscard]] task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, head_type head, connection_scanner::entry& scanner_entry) {
     constexpr std::size_t continue_head_capacity = 64;
     std::array<char, continue_head_capacity> continue_bytes;
     std::string_view continue_head;
@@ -430,9 +430,7 @@ template <typename stream_type, typename head_type>
         buffers = overflow.empty() ? std::span<const asio::const_buffer>(inline_buffers.data(), used) : std::span<const asio::const_buffer>(overflow);
     }
     const connection_scanner::entry::write_scope write_stall_clock(scanner_entry);
-    const auto written = co_await ruvia::async_asio<std::size_t>([&stream, &buffers](auto handler) {
-        asio::async_write(stream, buffers, std::move(handler));
-    });
+    const auto written = co_await stream.write_all(buffers);
     co_return written.code();
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -10,43 +11,43 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <variant>
 
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
 
-#include "asio_bridge.h"
 #include "connection_scanner.h"
-#include "http1_chunked_body.h"
-#include "http1_connection_plan.h"
-#include "http1_message_body.h"
-#include "http1_server_request.h"
-#include "http1_server_response.h"
 #include "http1_session_state.h"
-#include "http_content_negotiation.h"
-#include "http_cors.h"
-#include "http_io_buffer.h"
-#include "http_request.h"
 #include "http_request_admission.h"
-#include "http_response.h"
-#include "http_response_stream.h"
-#include "inbound_buffer.h"
 #include "io_operation.h"
-#include "ip_address.h"
-#include "operation_options.h"
 #include "response_file.h"
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http1_server_request.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_cors.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/suspend_race.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
-#include "worker_ref.h"
 
 // Internal declarations shared by the HTTP/1 server session translation units:
 //   - http1_body_reader.cpp: connection read buffer, streaming & lazy request
@@ -160,12 +161,70 @@ struct body_pipeline_handover final {
 // nullopt when it still needs input or its chunked framing is invalid.
 [[nodiscard]] std::optional<std::size_t> buffered_request_body_bytes(const http1_request_body_plan& body_plan, std::string_view body_and_pipeline, protocol_byte_limit body_limit = protocol_byte_limit::unlimited());
 
-template <typename stream_type>
+// Gather write over server_byte_stream: plain TCP offers the buffers to one
+// non-blocking send while its inline budget allows; any remainder, and every
+// TLS write, goes through server_byte_stream::async_write_after() compiled in
+// server_socket_stream.cpp.
+template <std::size_t buffer_count>
+class server_byte_stream_gather_write final {
+public:
+    server_byte_stream_gather_write(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers) noexcept :
+        stream_(&stream),
+        buffers_(buffers) {}
+
+    server_byte_stream_gather_write(const server_byte_stream_gather_write&) = delete;
+    server_byte_stream_gather_write& operator=(const server_byte_stream_gather_write&) = delete;
+    server_byte_stream_gather_write(server_byte_stream_gather_write&&) = delete;
+    server_byte_stream_gather_write& operator=(server_byte_stream_gather_write&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (stream_->is_tls()) {
+            return false;
+        }
+        if constexpr (buffer_count == 1) {
+            return try_plain_tcp_sync_write(stream_->plain(), buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
+        } else {
+            return try_plain_tcp_sync_write(stream_->plain(), buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
+        }
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        continuation_ = continuation;
+        stream_->async_write_after(buffers_, written_.bytes_, server_byte_stream_completion{this, &complete});
+        return state_.suspend(continuation);
+    }
+
+    [[nodiscard]] connection_write_outcome await_resume() {
+        if (continuation_) {
+            const auto completion = state_.take_value();
+            written_.error_ = completion.code();
+            written_.bytes_ += completion.value();
+        }
+        return written_;
+    }
+
+private:
+    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
+        auto* self = static_cast<server_byte_stream_gather_write*>(raw);
+        const auto continuation = self->continuation_;
+        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
+            continuation.resume();
+        }
+    }
+
+    server_byte_stream* stream_;
+    std::array<asio::const_buffer, buffer_count> buffers_;
+    connection_write_outcome written_;
+    std::coroutine_handle<> continuation_{};
+    suspend_race_state<asio_completion<std::size_t>> state_;
+};
+
 class stream_body_reader final {
 public:
     // `interim_output` is the request's interim lane, which carries the 100
     // Continue an expectation asks for.
-    stream_body_reader(stream_type& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker);
+    stream_body_reader(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker);
 
     stream_body_reader(const stream_body_reader&) = delete;
     stream_body_reader& operator=(const stream_body_reader&) = delete;
@@ -235,7 +294,7 @@ private:
     [[nodiscard]] bool exceeds_limit(std::size_t bytes_value) const noexcept;
     void mark_finished();
 
-    stream_type& stream_;
+    server_byte_stream& stream_;
     http_io_buffer buffer_;
     inbound_buffer_reservation buffer_reservation_;
     std::string transfer_output_;
@@ -264,18 +323,17 @@ private:
     operation_interrupt_source interrupts_;
 };
 
-template <typename stream_type>
 class lazy_buffered_body final {
 public:
-    lazy_buffered_body(stream_type& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker);
+    lazy_buffered_body(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker);
 
     [[nodiscard]] http1_request_body_consumption consumption() const noexcept {
         return reader_.consumption();
     }
-    [[nodiscard]] stream_body_reader<stream_type>& reader() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] stream_body_reader& reader() & noexcept RUVIA_LIFETIMEBOUND {
         return reader_;
     }
-    stream_body_reader<stream_type>& reader() && = delete;
+    stream_body_reader& reader() && = delete;
     [[nodiscard]] const http_request_trailers& trailers() const& noexcept RUVIA_LIFETIMEBOUND {
         return reader_.trailers();
     }
@@ -289,7 +347,7 @@ public:
     [[nodiscard]] task<void> discard(operation_options operation);
 
 private:
-    stream_body_reader<stream_type> reader_;
+    stream_body_reader reader_;
     std::string body_;
     inbound_buffer_reservation body_reservation_;
 };
@@ -300,13 +358,12 @@ private:
 // （TCP FIN、TLS close_notify）是请求方向半关闭：不取消当前响应，并经
 // request_input_ended() 交给连接，已收到的请求照常服务、不再读取；RST、TLS 截断
 // 与其他错误始终中止。route 负责 cancel/join 后再释放 transport。
-template <typename stream_type>
 class http1_peer_eof_monitor final {
 public:
     // `request_stop` is the request's own source; it outlives the monitor.
     // `request_pipelined`: the request itself arrived behind another one.
-    http1_peer_eof_monitor(stream_type& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes);
-    http1_peer_eof_monitor(stream_type&, worker_ref&&, stop_source&, bool, std::size_t) = delete;
+    http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes);
+    http1_peer_eof_monitor(server_byte_stream&, worker_ref&&, stop_source&, bool, std::size_t) = delete;
 
     void start();
 
@@ -335,7 +392,7 @@ public:
 private:
     task<void> read_peer();
 
-    stream_type& stream_;
+    server_byte_stream& stream_;
     stop_source& request_stop_;
     task_scope tasks_;
     http_io_buffer input_;
@@ -357,9 +414,8 @@ private:
 //
 // Passed by value, as its members were as separate arguments: the references
 // cost nothing to copy and context_services is copied per dispatch either way.
-template <typename stream_type>
 struct http1_route_dispatch final {
-    stream_type& stream_;
+    server_byte_stream& stream_;
     connection_scanner::entry& scanner_entry_;
     const http1_server_request_parser& parsed_;
     http_response_coding_selection response_coding_;
@@ -379,10 +435,9 @@ struct http1_route_dispatch final {
 // What every request of one connection shares: the resident state run_stream
 // keeps for the connection's whole life. serve_requests borrows it while the
 // connection is active.
-template <typename stream_type>
 struct http1_connection_session final {
     http_server_session_config& listener_;
-    stream_type& stream_;
+    server_byte_stream& stream_;
     connection_scanner::entry& scanner_entry_;
     // The connection's route services, bound to its inbound buffer budget.
     context_services& route_services_;
@@ -406,7 +461,11 @@ struct http1_connection_session final {
 // response is the framework's own (an error or exception handler's output):
 // failing to commit it leaves no response to fall back to.
 [[nodiscard]] inline http1_session_request_completion close_with_framework_response(http_response& response, http1_request_connection_plan connection_plan) {
-    return http1_session_request_completion::make_buffered_closing(commit_http1_final_response(response, connection_plan.require_close()));
+    const auto committed = commit_http1_final_response(response, connection_plan.require_close());
+    if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
+        throw make_http1_response_head_exception(*error);
+    }
+    return http1_session_request_completion::make_buffered_closing(std::get<http1_request_connection_plan>(committed));
 }
 
 // Commits a route's buffered response. A response that breaks the HTTP/1
@@ -414,11 +473,11 @@ struct http1_connection_session final {
 // through the exception handler instead of the route response.
 template <typename make_completion_type>
 [[nodiscard]] inline http1_session_request_completion commit_http1_route_response(http_response& response, http1_request_connection_plan connection_plan, make_completion_type make_completion) {
-    try {
-        return make_completion(commit_http1_final_response(response, connection_plan));
-    } catch (const http1_response_head_error& error) {
-        return http1_session_request_completion::make_rejected_final_response(connection_plan, error);
+    const auto committed = commit_http1_final_response(response, connection_plan);
+    if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
+        return http1_session_request_completion::make_rejected_final_response(connection_plan, *error);
     }
+    return make_completion(std::get<http1_request_connection_plan>(committed));
 }
 
 [[nodiscard]] inline http1_session_request_completion finalize_buffered_route_response(http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t consumed_bytes) {
@@ -435,11 +494,10 @@ template <typename make_completion_type>
     });
 }
 
-template <typename stream_type>
 struct http_lazy_buffered_body_route_state final {
-    std::optional<request_body_loader_binding<lazy_buffered_body<stream_type>>> body_;
+    std::optional<request_body_loader_binding<lazy_buffered_body>> body_;
 
-    void emplace(stream_type& stream, inbound_buffer_account* inbound_buffers, std::string_view body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) {
+    void emplace(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) {
         body_.emplace(stream, inbound_buffers, body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker);
     }
 
@@ -450,19 +508,18 @@ struct http_lazy_buffered_body_route_state final {
         return services;
     }
 
-    [[nodiscard]] const lazy_buffered_body<stream_type>& body() const noexcept {
+    [[nodiscard]] const lazy_buffered_body& body() const noexcept {
         return body_->loader();
     }
 
-    [[nodiscard]] lazy_buffered_body<stream_type>& body() noexcept {
+    [[nodiscard]] lazy_buffered_body& body() noexcept {
         return body_->loader();
     }
 };
 
 // Returns the setup failure (allocation included) so the caller answers it
 // through the route failure path instead of unwinding the session.
-template <typename stream_type>
-[[nodiscard]] inline std::exception_ptr try_prepare_http_lazy_buffered_body_route(http_lazy_buffered_body_route_state<stream_type>& state_value, const http1_route_dispatch<stream_type>& d, protocol_byte_limit body_limit_value, std::string_view body_and_pipeline) {
+[[nodiscard]] inline std::exception_ptr try_prepare_http_lazy_buffered_body_route(http_lazy_buffered_body_route_state& state_value, const http1_route_dispatch& d, protocol_byte_limit body_limit_value, std::string_view body_and_pipeline) {
     try {
         // Every HTTP/1 request's services carry its session's interim lane.
         state_value.emplace(d.stream_, &d.inbound_buffers_, body_and_pipeline, d.parsed_.body_plan(), body_limit_value, d.scanner_entry_, *d.base_route_services_.interim_output(), d.base_route_services_.worker());
@@ -513,8 +570,7 @@ template <typename take_pipeline_type>
 
 // A body the route left unread costs no reuse when it arrived in full with
 // its head: it is consumed here without I/O.
-template <typename stream_type>
-[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t request_bytes, std::string& pipeline_stash, stream_body_reader<stream_type>& reader) {
+[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t request_bytes, std::string& pipeline_stash, stream_body_reader& reader) {
     reader.consume_buffered_body();
     return complete_successful_http_body_route(scanner_entry, response, connection_plan, request_sequence, reader.consumption(), request_bytes, pipeline_stash, [&reader](std::string& stash) {
         return reader.take_pipeline(stash);
@@ -575,11 +631,10 @@ struct http1_response_write_start final {
 // first file range, or for a kernel transfer validates the response's
 // handle. finish() writes the head with the first chunk in the same send,
 // then the rest of the body.
-template <typename stream_type>
 class http1_file_response_body final {
 public:
     // `response` is borrowed until finish() completes.
-    http1_file_response_body(const http_response& response, const response_file_io& file_io);
+    http1_file_response_body(const http_response& response, const response_file_io& file_io, bool is_tls);
 
     http1_file_response_body(const http1_file_response_body&) = delete;
     http1_file_response_body& operator=(const http1_file_response_body&) = delete;
@@ -588,14 +643,14 @@ public:
 
     // False when the body failed with nothing sent; failure() says why.
     [[nodiscard]] task<bool> start(const http1_response_head_plan& response_plan);
-    [[nodiscard]] task<http1_buffered_response_write_result> finish(stream_type& stream, http_response_head_buffer& head, const http1_response_head_plan& response_plan, const http1_response_write_start& start, connection_scanner::entry& progress);
+    [[nodiscard]] task<http1_buffered_response_write_result> finish(server_byte_stream& stream, http_response_head_buffer& head, const http1_response_head_plan& response_plan, const http1_response_write_start& start, connection_scanner::entry& progress);
 
     // Why start() or finish() could not produce the body from the file.
     [[nodiscard]] const response_file_failure* failure() const noexcept;
 
 private:
 #if defined(_WIN32)
-    [[nodiscard]] static std::optional<http_response_file_view> transmit_candidate(const http_response& response) noexcept;
+    [[nodiscard]] static std::optional<http_response_file_view> transmit_candidate(const http_response& response, bool is_tls) noexcept;
 #endif
 
     response_file_source source_;
@@ -609,10 +664,47 @@ private:
 
 // One write of a connection's serialized response output, optionally followed
 // by a borrowed body.
-template <typename stream_type>
 class http1_response_output final {
 public:
-    http1_response_output(stream_type& stream, http_response_head_buffer& output, http1_deferred_access_log& deferred_access, const access_log_sink& access_log, ip_address remote_address, connection_scanner::entry& progress) noexcept :
+    class write_remaining_awaiter final {
+    public:
+        explicit write_remaining_awaiter(http1_response_output& owner) noexcept :
+            owner_(&owner) {}
+        write_remaining_awaiter(const write_remaining_awaiter&) = delete;
+        write_remaining_awaiter& operator=(const write_remaining_awaiter&) = delete;
+        write_remaining_awaiter(write_remaining_awaiter&&) = delete;
+        write_remaining_awaiter& operator=(write_remaining_awaiter&&) = delete;
+        void operator&() const = delete;
+
+        [[nodiscard]] bool await_ready() const noexcept {
+            return false;
+        }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+            continuation_ = continuation;
+            owner_->write_remaining(server_byte_stream_completion{this, &complete});
+            return state_.suspend(continuation);
+        }
+
+        [[nodiscard]] asio_completion<std::size_t> await_resume() {
+            return state_.take_value();
+        }
+
+    private:
+        static void complete(void* raw, std::error_code ec, std::size_t bytes) {
+            auto* self = static_cast<write_remaining_awaiter*>(raw);
+            const auto continuation = self->continuation_;
+            if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
+                continuation.resume();
+            }
+        }
+
+        http1_response_output* owner_;
+        std::coroutine_handle<> continuation_{};
+        suspend_race_state<asio_completion<std::size_t>> state_;
+    };
+
+    http1_response_output(server_byte_stream& stream, http_response_head_buffer& output, http1_deferred_access_log& deferred_access, const access_log_sink& access_log, ip_address remote_address, connection_scanner::entry& progress) noexcept :
         stream_(&stream),
         output_(&output),
         deferred_access_(&deferred_access),
@@ -639,17 +731,15 @@ public:
 
     // Initiates what start() left; the native stream reports each actual
     // transport write, keeping inactivity separate from completion time.
-    template <typename handler_type>
-    void write_remaining(handler_type&& handler) {
+    void write_remaining(server_byte_stream_completion completion) {
         progress_->set_phase(connection_scanner::phase::writing);
-        async_write_after(*stream_, std::array<asio::const_buffer, 2>{asio::buffer(output_->view()), asio::buffer(body_)}, written_.bytes_, std::forward<handler_type>(handler));
+        stream_->async_write_after(std::array<asio::const_buffer, 2>{asio::buffer(output_->view()), asio::buffer(body_)}, written_.bytes_, completion);
     }
 
-    [[nodiscard]] auto async_write_remaining() {
-        return async_asio<std::size_t>([this](auto handler) {
-            this->write_remaining(std::move(handler));
-        });
+    [[nodiscard]] write_remaining_awaiter async_write_remaining() & noexcept {
+        return write_remaining_awaiter(*this);
     }
+    write_remaining_awaiter async_write_remaining() && = delete;
 
     // Records the asynchronous remainder's outcome.
     void finish(std::error_code error, std::size_t bytes) noexcept {
@@ -666,7 +756,7 @@ public:
     [[nodiscard]] task<std::error_code> flush();
 
 private:
-    stream_type* stream_;
+    server_byte_stream* stream_;
     http_response_head_buffer* output_;
     http1_deferred_access_log* deferred_access_;
     const access_log_sink* access_log_;
@@ -676,10 +766,9 @@ private:
     connection_write_outcome written_;
 };
 
-template <typename stream_type>
 class http1_interim_response_sink final {
 public:
-    http1_interim_response_sink(stream_type& stream, const http_request& request, http1_response_output<stream_type>& pending, connection_scanner::entry& scanner_entry);
+    http1_interim_response_sink(server_byte_stream& stream, const http_request& request, http1_response_output& pending, connection_scanner::entry& scanner_entry);
     [[nodiscard]] http_interim_response_output& output() noexcept {
         return output_;
     }
@@ -687,9 +776,9 @@ public:
 private:
     static task<void> write(void* raw, const http_interim_response_head& response);
 
-    stream_type& stream_;
+    server_byte_stream& stream_;
     const http_request& request_;
-    http1_response_output<stream_type>& pending_;
+    http1_response_output& pending_;
     connection_scanner::entry& scanner_entry_;
     http_interim_response_output output_;
 };
@@ -698,12 +787,11 @@ private:
 // session's idle deadman phase (idle_timeout, like a buffered handler); only
 // the sink's own socket writes count as `writing`, so write_timeout measures a
 // slow reader and not the time a handler spends waiting for its next event.
-template <typename stream_type>
 class response_stream_sink final {
 public:
-    response_stream_sink(stream_type& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, lazy_buffered_body<stream_type>& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept;
+    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, lazy_buffered_body& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept;
 
-    response_stream_sink(stream_type&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, lazy_buffered_body<stream_type>&, http_response_coding_selection, const compression_config*, stop_source&, bool) = delete;
+    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, lazy_buffered_body&, http_response_coding_selection, const compression_config*, stop_source&, bool) = delete;
 
     response_stream_sink(const response_stream_sink&) = delete;
     response_stream_sink& operator=(const response_stream_sink&) = delete;
@@ -771,7 +859,7 @@ private:
     void bind_context(context* context_value);
     void release_context() noexcept;
     template <std::size_t buffer_count>
-    [[nodiscard]] auto write_to_stream(std::array<asio::const_buffer, buffer_count> buffers);
+    [[nodiscard]] server_byte_stream_gather_write<buffer_count> write_to_stream(std::array<asio::const_buffer, buffer_count> buffers);
     void coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept;
     static void arm_peer_monitor_on_body_completion(void* target);
     task<void> commit_head(http_response_trailer_intent trailer_intent);
@@ -780,11 +868,12 @@ private:
     task<void> write_encoded(std::string_view chunk);
     task<void> end(std::span<const http_header_view> trailers);
 
-    stream_type& stream_;
+    server_byte_stream& stream_;
     http_response_head_buffer& head_;
     std::string trailers_;
-    // Large TLS framing scratch lives only until this response completes.
-    [[no_unique_address]] std::conditional_t<std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>, std::monostate, std::string> tls_frame_;
+    // Large TLS framing scratch lives only until this response completes; stays
+    // empty with zero heap allocation on plain TCP connections.
+    std::string tls_frame_;
     connection_scanner::entry& scanner_entry_;
     // The connection/server owns an address-stable handle for the complete
     // route dispatch. Streaming must not acquire shared ownership per request.
@@ -796,35 +885,17 @@ private:
     // admits when that length delimits the stream.
     http1_framing_kind framing_{http1_framing_kind::chunked};
     std::uint64_t remaining_content_length_{0};
-    lazy_buffered_body<stream_type>& request_body_;
+    lazy_buffered_body& request_body_;
     http1_request_connection_plan connection_plan_;
     http_streaming_response_compression compression_;
     response_stream_state state_;
     stop_source& request_stop_;
     bool request_pipelined_;
-    std::optional<http1_peer_eof_monitor<stream_type>> peer_monitor_;
+    std::optional<http1_peer_eof_monitor> peer_monitor_;
     bool peer_monitor_retired_{false};
     operation_interrupt_source output_interrupts_;
 };
 
-template <typename stream_type>
-[[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch<stream_type> d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value, std::string& pipeline_stash);
-
-extern template class stream_body_reader<inbound_socket_stream>;
-extern template class stream_body_reader<server_tls_stream>;
-extern template class lazy_buffered_body<inbound_socket_stream>;
-extern template class lazy_buffered_body<server_tls_stream>;
-extern template class http1_peer_eof_monitor<inbound_socket_stream>;
-extern template class http1_peer_eof_monitor<server_tls_stream>;
-extern template class http1_file_response_body<inbound_socket_stream>;
-extern template class http1_file_response_body<server_tls_stream>;
-extern template class http1_response_output<inbound_socket_stream>;
-extern template class http1_response_output<server_tls_stream>;
-extern template class http1_interim_response_sink<inbound_socket_stream>;
-extern template class http1_interim_response_sink<server_tls_stream>;
-extern template class response_stream_sink<inbound_socket_stream>;
-extern template class response_stream_sink<server_tls_stream>;
-extern template task<http1_session_request_completion> dispatch_http_response_stream_route<inbound_socket_stream>(http1_route_dispatch<inbound_socket_stream>, http_response_head_buffer&, std::size_t, const resolved_route&, std::string_view, protocol_byte_limit, std::string&);
-extern template task<http1_session_request_completion> dispatch_http_response_stream_route<server_tls_stream>(http1_route_dispatch<server_tls_stream>, http_response_head_buffer&, std::size_t, const resolved_route&, std::string_view, protocol_byte_limit, std::string&);
+[[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value, std::string& pipeline_stash);
 
 }  // namespace ruvia::detail

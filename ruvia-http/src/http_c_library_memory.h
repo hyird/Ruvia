@@ -4,7 +4,7 @@
 #include <exception>
 #include <limits>
 
-#include "http_codec_memory.h"
+#include "ruvia/http_codec_memory.h"
 
 namespace ruvia::detail {
 

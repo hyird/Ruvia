@@ -30,8 +30,8 @@
 #include <openssl/x509v3.h>
 
 #include "client_host_resolver.h"
-#include "http_header.h"
-#include "http_request.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
 
 namespace ruvia::detail {
 namespace {

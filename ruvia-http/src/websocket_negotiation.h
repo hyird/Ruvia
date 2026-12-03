@@ -8,9 +8,9 @@
 #include <vector>
 
 #include "http_field_kind.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "websocket_handshake.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/websocket_handshake.h"
 
 // RFC 6455 handshake negotiation shared by the HTTP/1 Upgrade path and the
 // RFC 8441 / RFC 9220 Extended CONNECT path.

@@ -5,13 +5,13 @@
 #include <optional>
 #include <string_view>
 
-#include "borrowed_text.h"
-#include "http_authority.h"
-#include "http_content_negotiation.h"
 #include "http_field_kind.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
 
 namespace ruvia::detail {
 

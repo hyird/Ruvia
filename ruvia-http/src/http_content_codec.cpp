@@ -1,4 +1,4 @@
-#include "http_content_codec.h"
+#include "ruvia/http_content_codec.h"
 
 #include <brotli/encode.h>
 #include <zlib.h>
@@ -17,8 +17,8 @@
 #include <variant>
 
 #include "http_compression_codec.h"
-#include "http_content_coding.h"
 #include "http_field_text.h"
+#include "ruvia/http_content_coding.h"
 
 namespace ruvia {
 

@@ -11,27 +11,22 @@
 #include <asio/io_context.hpp>
 
 #include "context_services.h"
-#include "http_client_ip.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
-#include "http_client_types.h"
-#include "http_protocol.h"
 #include "rate_limit.h"
-#include "rate_limiting.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
+#include "ruvia/http_client_ip.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/rate_limiting.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "worker_state.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_config_storage.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_pool.h"
-#endif
 
-// The application capabilities one worker owns: databases, Redis, HTTP
-// clients, worker state and the rate limiter, from startup to retirement.
+// The application capabilities one worker owns: HTTP clients, worker state,
+// the rate limiter, and optional type-erased capability extensions, from
+// startup to retirement.
 namespace ruvia {
 class env;
 }  // namespace ruvia
@@ -39,17 +34,10 @@ class env;
 namespace ruvia::detail {
 
 struct connection_failure_sink;
-#ifdef RUVIA_ENABLE_DATABASE
-class db_registry;
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-class redis_registry;
-#endif
 
 // Type-erased lifecycle operations for an optional worker-local capability
-// registry (database or Redis). Registered lazily by the corresponding backend
-// translation unit so binaries that never configure DB or Redis do not pull
-// their pools or native drivers into the static link closure.
+// registry (such as SQL databases or Redis from ruvia-db). Capabilities are
+// started in ascending start_order_ and closed/destroyed in reverse order.
 struct erased_capability_ops final {
     void (*destroy_)(void*) noexcept {nullptr};
     bool (*empty_)(const void*) noexcept {nullptr};
@@ -112,31 +100,24 @@ private:
     const erased_capability_ops* ops_{nullptr};
 };
 
-#ifdef RUVIA_ENABLE_REDIS
-struct redis_capability_backend final {
-    void* (*create_)(asio::io_context&, std::span<const redis_definition_type>, const worker_ref&){nullptr};
+struct worker_capability_extension final {
+    using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
+    using create_type = void* (*)(asio::io_context&, const worker_ref&, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
+
+    const void* key_{nullptr};
+    int start_order_{0};
+    std::shared_ptr<void> app_config_{};
+    create_type create_{nullptr};
     erased_capability_ops ops_{};
 };
 
-void register_redis_capability_backend(const redis_capability_backend& backend) noexcept;
-#endif
-
-#ifdef RUVIA_ENABLE_DATABASE
-struct db_capability_backend final {
-    void* (*create_)(asio::io_context&, const worker_ref&, std::span<const db_definition>, redis_registry*){nullptr};
-    erased_capability_ops ops_{};
+struct worker_capability_slot final {
+    const void* key_{nullptr};
+    erased_capability_registry registry_{};
 };
-
-void register_db_capability_backend(const db_capability_backend& backend) noexcept;
-#endif
 
 struct worker_capability_definitions final {
-#ifdef RUVIA_ENABLE_DATABASE
-    std::span<const db_definition> databases_{};
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-    std::span<const redis_definition_type> redis_{};
-#endif
+    std::span<const worker_capability_extension> extensions_{};
     std::span<const worker_state_definition> worker_states_{};
     std::span<const http_client_definition_type> http_clients_{};
 };
@@ -166,6 +147,7 @@ class worker_capabilities final {
 public:
     worker_capabilities(asio::io_context& io_context, const worker_ref& worker_value, worker_capability_definitions definitions, worker_capability_options options);
     worker_capabilities(asio::io_context&, worker_ref&&, worker_capability_definitions, worker_capability_options) = delete;
+    ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;
     worker_capabilities& operator=(const worker_capabilities&) = delete;
@@ -194,12 +176,7 @@ public:
 
 private:
     const worker_ref& worker_;
-#ifdef RUVIA_ENABLE_REDIS
-    erased_capability_registry redis_;
-#endif
-#ifdef RUVIA_ENABLE_DATABASE
-    erased_capability_registry databases_;
-#endif
+    std::vector<worker_capability_slot> extensions_;
     http_client_worker_services http_client_services_;
     http_client_registry http_clients_;
     worker_state_registry worker_states_;
@@ -214,12 +191,6 @@ namespace ruvia {
 
 class http_client;
 class worker_ref;
-#ifdef RUVIA_ENABLE_DATABASE
-class db_client;
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-class redis_client;
-#endif
 
 namespace detail {
 
@@ -238,15 +209,8 @@ public:
     void bind_http_client(const worker_ref& worker, std::string_view alias, const http_client& client);
     [[nodiscard]] const http_client* http_clients(std::string_view alias) const noexcept;
 
-#ifdef RUVIA_ENABLE_DATABASE
-    void bind_db(const worker_ref& worker, std::string_view alias, const db_client& client);
-    [[nodiscard]] const db_client* db(std::string_view alias) const noexcept;
-#endif
-
-#ifdef RUVIA_ENABLE_REDIS
-    void bind_redis(const worker_ref& worker, std::string_view alias, const redis_client& client);
-    [[nodiscard]] const redis_client* redis(std::string_view alias) const noexcept;
-#endif
+    void bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client);
+    [[nodiscard]] const void* find_extension(const void* kind_key, std::string_view alias) const noexcept;
 
 private:
     template <typename client_type>
@@ -255,13 +219,14 @@ private:
         const client_type* client_;
     };
 
+    struct extension_entry final {
+        const void* kind_key_{nullptr};
+        std::string alias_;
+        const void* client_{nullptr};
+    };
+
     std::vector<alias_entry<http_client>> http_clients_;
-#ifdef RUVIA_ENABLE_DATABASE
-    std::vector<alias_entry<db_client>> databases_;
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-    std::vector<alias_entry<redis_client>> redis_;
-#endif
+    std::vector<extension_entry> extensions_;
 };
 
 }  // namespace detail

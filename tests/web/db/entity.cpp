@@ -21,15 +21,15 @@
 #include <asio/io_context.hpp>
 
 #include "backend_client_fixture.h"
-#include "blocking_pool.h"
-#include "db_executor.h"
-#include "db_migration.h"
-#include "db_query.h"
-#include "db_repository.h"
-#include "event_loop.h"
-#include "http_date.h"
-#include "stop_token.h"
-#include "task_scope.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_migration.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_date.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -489,14 +489,14 @@ struct queued_transaction_operations final {
         mapped_(transaction.repository<text_entity>().find()),
         page_(transaction.repository<text_entity>().find_and_count()) {}
 
-    ruvia::task<void> commit_;
-    ruvia::task<void> rollback_;
-    ruvia::task<ruvia::db_rows> query_;
-    ruvia::task<ruvia::db_exec_result> execute_;
-    ruvia::task<ruvia::db_rows> compiled_query_;
-    ruvia::task<ruvia::db_exec_result> compiled_execute_;
-    ruvia::task<ruvia::entity_rows<text_entity>> mapped_;
-    ruvia::task<std::pair<ruvia::entity_rows<text_entity>, std::uint64_t>> page_;
+    ruvia::scoped_task<void> commit_;
+    ruvia::scoped_task<void> rollback_;
+    ruvia::scoped_task<ruvia::db_rows> query_;
+    ruvia::scoped_task<ruvia::db_exec_result> execute_;
+    ruvia::scoped_task<ruvia::db_rows> compiled_query_;
+    ruvia::scoped_task<ruvia::db_exec_result> compiled_execute_;
+    ruvia::scoped_task<ruvia::entity_rows<text_entity>> mapped_;
+    ruvia::scoped_task<std::pair<ruvia::entity_rows<text_entity>, std::uint64_t>> page_;
 };
 
 struct queued_stream_operations final {
@@ -504,8 +504,8 @@ struct queued_stream_operations final {
         close_(stream.close()),
         read_(stream.read()) {}
 
-    ruvia::task<void> close_;
-    ruvia::task<std::optional<ruvia::db_row>> read_;
+    ruvia::scoped_task<void> close_;
+    ruvia::scoped_task<std::optional<ruvia::db_row>> read_;
 };
 
 TEST(Ruvia, db_transaction_can_prepare_cold_operations_while_a_statement_is_running) {
@@ -669,7 +669,7 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
         db_client client(attachment.loop(), peer.config());
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
             auto stream = co_await connected.db().query_stream("SELECT v FROM records");
-            const auto failure_of = [](task<std::optional<db_row>> read) -> task<std::optional<std::error_code>> {
+            const auto failure_of = [](scoped_task<std::optional<db_row>> read) -> task<std::optional<std::error_code>> {
                 try {
                     (void)co_await std::move(read);
                 } catch (const db_error& error) {
@@ -703,8 +703,8 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
     }
 }
 
-template <typename result_type>
-ruvia::task<void> expect_cancelled_db_operation(ruvia::task<result_type> operation) {
+template <typename operation_type>
+ruvia::task<void> expect_cancelled_db_operation(operation_type operation) {
     bool cancelled = false;
     try {
         (void)co_await std::move(operation);

@@ -1,4 +1,4 @@
-#include "worker_timer.h"
+#include "ruvia/worker_timer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,12 +16,12 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
-#include "failure_report.h"
-#include "move_only_function.h"
-#include "stop_token.h"
-#include "timeout_duration.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "worker_dispatcher.h"
-#include "worker_ref.h"
 
 namespace ruvia {
 

@@ -13,12 +13,12 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "blocking_pool.h"
-#include "decimal_text.h"
-#include "operation_options.h"
-#include "stop_token.h"
-#include "task.h"
-#include "worker_ref.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 

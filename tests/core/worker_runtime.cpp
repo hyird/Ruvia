@@ -1,4 +1,4 @@
-#include "worker_runtime.h"
+#include "ruvia/worker_runtime.h"
 
 #include <gtest/gtest.h>
 
@@ -23,14 +23,14 @@
 
 #include <asio/steady_timer.hpp>
 
-#include "event_loop.h"
-#include "move_only_function.h"
-#include "task_scope.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
-#include "worker_timer.h"
-#include "worker_wait.h"
 
 namespace worker_runtime_test {
 

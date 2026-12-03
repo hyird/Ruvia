@@ -42,12 +42,12 @@
 #include <openssl/evp.h>
 
 #include "backend_client_fixture.h"
-#include "blocking_pool.h"
-#include "event_loop.h"
 #include "http_server_fixture.h"
-#include "redis_orm.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/redis_orm.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace {

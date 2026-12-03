@@ -17,13 +17,13 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http1_client_request.h"
-#include "http1_server_response.h"
-#include "http_capsule.h"
-#include "http_connect_udp.h"
-#include "http_header.h"
-#include "http_multipart.h"
-#include "http_server_sent_events.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_capsule.h"
+#include "ruvia/http_connect_udp.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_server_sent_events.h"
 
 TEST(Ruvia, multipart_boundary_value_enforces_rfc2046_grammar) {
     const auto throws_on = [](std::string_view value) {
@@ -1042,8 +1042,9 @@ TEST(Ruvia, http_connect_udp_response_preparation_owns_required_fields_and_http1
         EXPECT_TRUE(std::get<0>(prepared).header("x-proxy") == "test");
         EXPECT_TRUE(std::get<0>(prepared).status() == ruvia::http_status::switching_protocols);
         const auto plan = ruvia::prepare_http1_connect_udp_response_head(std::get<0>(prepared));
+        ASSERT_TRUE(std::holds_alternative<ruvia::http1_response_head_plan>(plan));
         ruvia::http_response_head_buffer head;
-        ruvia::append_http1_response_head(std::get<0>(prepared), head, plan);
+        ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(std::get<0>(prepared), head, std::get<ruvia::http1_response_head_plan>(plan))));
         EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 "));
         EXPECT_TRUE(head.view().find("Connection: Upgrade\r\n") != std::string_view::npos);
         EXPECT_TRUE(head.view().find("Content-Length:") == std::string_view::npos);
@@ -1071,13 +1072,7 @@ TEST(Ruvia, http_connect_udp_response_preparation_owns_required_fields_and_http1
     // Only the 101 head prepare_http_connect_udp_response() produces has an HTTP/1 plan.
     ruvia::http_response unprepared;
     unprepared.status(ruvia::http_status::ok);
-    bool rejected = false;
-    try {
-        (void)ruvia::prepare_http1_connect_udp_response_head(unprepared);
-    } catch (const ruvia::http1_response_head_error&) {
-        rejected = true;
-    }
-    EXPECT_TRUE(rejected);
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::prepare_http1_connect_udp_response_head(unprepared)));
 }
 
 TEST(Ruvia, http_connect_udp_http1_request_preparation_generates_upgrade_without_message_content) {

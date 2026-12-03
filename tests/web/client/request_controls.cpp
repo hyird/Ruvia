@@ -11,18 +11,18 @@
 
 #include <asio.hpp>
 
-#include "asio_bridge.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_request_head_view.h"
-#include "task_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/task_scope.h"
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http2_connection.h"
-#include "http2_hpack.h"
 #include "http_server_fixture.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
 #endif
 
 #include <algorithm>
@@ -42,8 +42,8 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
-#include "stop_token.h"
-#include "worker_signal.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace http_client_request_controls_test {

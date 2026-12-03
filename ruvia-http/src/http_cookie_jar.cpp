@@ -1,4 +1,4 @@
-#include "http_cookie_jar.h"
+#include "ruvia/http_cookie_jar.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,13 +12,13 @@
 #include <utility>
 #include <vector>
 
-#include "decimal_text.h"
-#include "http_authority.h"
-#include "http_cookie.h"
-#include "http_header.h"
-#include "http_message.h"
 #include "http_uri_syntax.h"
-#include "ip_address.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_cookie.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/ip_address.h"
 
 namespace ruvia {
 

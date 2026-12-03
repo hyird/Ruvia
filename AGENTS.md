@@ -14,8 +14,8 @@
 - **遵循标准与借鉴权威**：严格遵守现行 RFC（HTTP 参照 RFC 9110–9114，QUIC 参照 RFC 9000，TLS 1.3 参照 RFC 9846）及勘误，区分 MUST/SHOULD/MAY 与收发/代理义务（不把发送方限制当接收方拒绝规则、不以主观“更严格”代替标准），优先借鉴 Pingora 等权威项目成熟机制。
 - **分层清楚**：底层能力下沉至对应 target 且不反向绑定顶层宿主、注册机制或预设流程；顶层框架在底层原语之上提供声明式便捷封装。
 - **底层全量公开可组合**：底层原语与协议/运行时构件全部作为公开 API 暴露，允许下游与第三方库按需选用、替换和自由组合；不得仅因仓库内部调用方少或粒度偏细而将其收回私有。
-- **边界清晰**：模块正交内聚，核心入口头优先前置声明；各 target `include/` 公开头直接平铺，公开 API（非 `detail` 符号）与 `src/` 内部头严格隔离，未经允许不改变公开契约；跨库非公开原语仅置于根 `internal/`（如 `fnv1a.h`，置于 `ruvia::detail`，不安装、不导出）。
-- **文件职责**：源码、公开头、内部头、测试与示例按子模块和功能边界组织，一个文件承载一个内聚职责；三个 target 同一尺度，不设行数阈值，以高内聚、低耦合、依赖单向、改动局部为判断依据；巨型单文件与碎片化小文件同等违规。
+- **边界清晰**：模块正交内聚，核心入口头优先前置声明；各 target 公开头统一置于 `include/ruvia/` 下（安装至 `${CMAKE_INSTALL_INCLUDEDIR}/ruvia/`），公开 API（非 `detail` 符号）与 `src/` 内部头严格隔离，未经允许不改变公开契约；跨库非公开原语仅置于根 `internal/`（如 `fnv1a.h`，置于 `ruvia::detail`，不安装、不导出）。
+- **文件职责**：源码、公开头、内部头、测试与示例按子模块和功能边界组织，一个文件承载一个内聚职责；四个 target（`ruvia-core` / `ruvia-http` / `ruvia-web` / 可选 `ruvia-db`）同一尺度，不设行数阈值，以高内聚、低耦合、依赖单向、改动局部为判断依据；巨型单文件与碎片化小文件同等违规。
 - **默认保持**：拆分须同时满足：命中下述信号；拆后各文件可独立修改与验证；消除真实的依赖传染或无关改动扩散。任一不满足或存在争议时保持原状，优先改名或补注释说明范围。
 - **名实相符**：文件名覆盖其主职责即可，附属的同域辅助、私有类型与少量配套声明不算越界；名实冲突时优先改名，其次才拆分。
 - **拆分信号**：同时承载两个以上可独立演进的协议角色、状态机或依赖集合；被至少两个不同子模块复用、且宿主因此把无关依赖传染给使用方的通用原语；常规改动必须跨越无关区域。仅被同一子模块使用或只是体量偏大，均不构成信号。按客户端/服务端、策略/机制、编解码/驱动等稳定领域边界切分，不按行数或符号数量机械切分。
@@ -44,23 +44,28 @@
 
 ```mermaid
 flowchart TB
-    subgraph web ["ruvia-web (ruvia::web) — 应用框架与异步 I/O 驱动"]
-        w_app["路由 / 中间件 / Model & ORM / Session / 限流 / 静态文件"]
-        w_io["服务端与客户端网络驱动 / TLS & QUIC Crypto (OpenSSL 3.0+) / DB & Redis & JWT 驱动"]
+    subgraph db ["ruvia-db (ruvia::db) — 可选数据访问与存储层"]
+        d_sql["SQL 连接池 / 事务 / 迁移 / 跨方言 AST & DDL / pg_* 方言 / 关系型 ORM / 查询缓存"]
+        d_redis["Redis 连接池 / RediSearch ORM / redis_session_middleware / 自由函数宿主集成"]
+    end
+    subgraph web ["ruvia-web (ruvia::web) — 纯 Web 应用框架与异步 I/O 驱动（零 DB/Redis 依赖与宏）"]
+        w_app["路由 / 中间件 / 请求绑定 / Session 抽象 / 限流 / 静态文件"]
+        w_io["服务端与客户端网络驱动 / TLS & QUIC Crypto (OpenSSL 3.0+) / JWT"]
     end
     subgraph core ["ruvia-core (ruvia::core) — 独立运行时底座"]
-        c_rt["协程 task / standalone Asio 事件循环 / 单一 steady_timer 最小堆 / stop_token"]
+        c_rt["协程 task / scoped_task / standalone Asio 事件循环 / 单一 steady_timer 最小堆 / stop_token"]
         c_pool["有界通道 / pool_lease_scheduler / blocking_pool / mimalloc 线程堆回收"]
     end
     subgraph http ["ruvia-http (ruvia::http) — 纯 Sans-I/O 协议引擎"]
-        h_proto["HTTP/1.x / HTTP/2 / HTTP/3 / HPACK / QPACK / QUIC / 内容编码 / Multipart / Range / Cookie / WebSocket / Capsule"]
+        h_proto["HTTP/1.x / HTTP/2 / HTTP/3 / HPACK / QPACK / QUIC / Model & JSON / 内容编码 / Multipart / Range / Cookie / WebSocket / Capsule"]
     end
 
+    db -->|"PUBLIC 链接，零侵入自由函数接入"| web
     web -->|"消费纯值协议计划驱动异步读写与超时"| http
     web -->|"复用事件循环、协程与租约调度"| core
 ```
 
-- **单向无环依赖**：`ruvia-http` 不依赖 `core`、Asio、socket、定时器、OpenSSL 或 mimalloc；`ruvia-core` 不含任何 HTTP/Web、TLS、压缩或数据后端语义。
+- **单向无环依赖**：`ruvia-http` 不依赖 `core`、Asio、socket、定时器、OpenSSL 或 mimalloc；`ruvia-core` 不含任何 HTTP/Web、TLS、压缩或数据后端语义；`ruvia-web` 零数据库 / Redis 依赖且不含任何 DB / Redis 条件宏；可选第四层 `ruvia-db` 依赖 `ruvia::web` 与按需启用的 PostgreSQL / MariaDB / hiredis 驱动。
 - **Sans-I/O 协议解耦**：`ruvia-http` 仅在计算期借用输入视图，产出只含纯值状态与区间的协议计划，流控信用以移动唯一、析构自动归还的线性令牌交付。
 - **句柄复用与防 TOCTOU**：静态文件构造期全量内存索引并校验 `device / inode / mtime`，驱动层直接复用构帧阶段已打开并验证身份的原生文件句柄（内联小文件写出前二次校验身份，阻塞池预读复制独立 `fd`）。
 - **链接与安装闭包**：CMake 严禁使用 `file(GLOB)` / `file(GLOB_RECURSE)`，所有源文件、安装公开头、测试与示例路径一律显式写死并按特性开关追加；非 Windows 下 `ruvia-core` 以 `WHOLE_ARCHIVE` 链接静态 `mimalloc-static`，Windows 使用 MSVC 静态运行时与 mimalloc。
@@ -136,7 +141,7 @@ flowchart LR
 
 - **Share-Nothing 与跨线程边界**：`core` 独占线程与事件循环生命周期；跨线程与 `blocking_pool` 仅传独立所有权数据或不可变快照。
 - **锁外执行与防栈递归**：互斥锁内仅交换指针或整链摘取，**用户回调执行、对象移动与析构严格在互斥锁外进行**；同线程移交与唤醒统一延迟至下一轮事件循环防栈递归。
-- **结构化惰性协程**：`ruvia::task<T>` 仅允许右值 `co_await`，冷任务移至最终宿主才标运行态，挂起与完成竞争由 `suspend_race_state` 原子裁决，交付回调前先回收协程帧；已启动任务取消后必须 `co_await / join`（`root_task` 被放弃时将未消费异常路由至 failure sink）；作用域与投递闭包挂载防重入及析构守卫。
+- **结构化惰性协程**：`ruvia::task<T>` 为 8 字节指针大小（`sizeof(void*)`）且仅允许右值 `co_await`，`operation_scope::attach` 返回 `scoped_task<T>`，冷任务移至最终宿主才标运行态，挂起与完成竞争由 `suspend_race_state` 原子裁决，交付回调前先回收协程帧；已启动任务取消后必须 `co_await / join`（`root_task` 被放弃时将未消费异常路由至 failure sink）；作用域与投递闭包挂载防重入及析构守卫。
 - **多源取消与等待槽唤醒**：`stop_group` 跨线程取消经持有可分离指针与 `operation_id / generation` 的轻量代理投递；等待槽在持锁期间完成结果转移、置零代际解链与唤醒。
 - **连接池流水线与脏连接淘汰**：连接池预分配槽位；共享流水线遇更早独占请求或队首放弃（`stalled`）时停止并入防饥饿，无进展超时跨读者交接连续计量，非读者取消由后续读者静默吸收孤儿结果；**任何超时、取消、I/O 异常、半关闭或未捕获退出必须在释放租约前立即关闭并淘汰底层连接**。
 - **两阶段启动**：`start()`（绑定监听端点，拒绝重复端点）$\rightarrow$ `serve()`（全员 barrier 后发起 accept）。
@@ -194,7 +199,7 @@ sequenceDiagram
 - **目录与单一事实**：文档采用正式编号章节与清晰目录层级，同一事实只维护一处，跨章节零重复。
 - **图表优先**：架构分层、拓扑关系、状态流转与核心主链优先以 Mermaid 图或表格呈现，正文绝不复述图表已表达的结构。
 - **精炼单点成条**：只保留核心设计与硬性约束，不写冗长铺垫或修复流水账；长句必须拆分为“加粗主题词头 + 精炼短句”的独立小点，一点一事。
-- **`README.md` 边界**：只作使用入口（定位、三库职责与 CMake target、前置条件、最短快速开始、示例链接与许可证），仅在影响入门接入或功能选择时同步更新。
+- **`README.md` 边界**：只作使用入口（定位、四库职责与 CMake target、前置条件、最短快速开始、示例链接与许可证），仅在影响入门接入或功能选择时同步更新。
 
 | 验证维度 | 规范与门槛 |
 | :--- | :--- |

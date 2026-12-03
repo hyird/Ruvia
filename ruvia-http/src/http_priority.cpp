@@ -1,4 +1,4 @@
-#include "http_priority.h"
+#include "ruvia/http_priority.h"
 
 #include <algorithm>
 #include <array>
@@ -10,9 +10,9 @@
 #include <string_view>
 #include <variant>
 
-#include "http2_frame.h"
-#include "http_header.h"
-#include "http_structured_field.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_structured_field.h"
 
 namespace ruvia {
 

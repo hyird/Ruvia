@@ -12,32 +12,32 @@
 #include <variant>
 #include <vector>
 
-#include "borrowed_text.h"
-#include "byte_view.h"
-#include "decimal_text.h"
-#include "http1_chunked_body.h"
-#include "http1_server_response.h"
-#include "http_connection_advertisement.h"
-#include "http_io_buffer.h"
-#include "http_priority.h"
-#include "http_response_stream.h"
-#include "http_server_sent_events.h"
-#include "http_structured_field.h"
-#include "outbound_bytes.h"
-#include "quic_varint.h"
-#include "utf8.h"
-#include "websocket_frame.h"
-#include "websocket_handshake.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/http_server_sent_events.h"
+#include "ruvia/http_structured_field.h"
+#include "ruvia/outbound_bytes.h"
+#include "ruvia/quic_varint.h"
+#include "ruvia/utf8.h"
+#include "ruvia/websocket_frame.h"
+#include "ruvia/websocket_handshake.h"
 
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
-#include "http2_frame.h"
-#include "http2_hpack.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_hpack.h"
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "http3_connection.h"
-#include "http3_quic_connection.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/http3_quic_connection.h"
 #endif
 
 TEST(RuviaHttpPrimitives, static_text_bytes_borrow_literal_without_terminator) {
@@ -280,9 +280,9 @@ TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settin
     EXPECT_EQ(client.peer_settings()->max_frame_size_, 32768U);
     EXPECT_FALSE(client.peer_settings()->enable_connect_protocol_);
     const auto req_id = client.submit_request_head({.authority_ = "example.test"});
-    ASSERT_TRUE(std::holds_alternative<std::uint32_t>(req_id));
-    ASSERT_TRUE(client.send_window_state(std::get<std::uint32_t>(req_id)).has_value());
-    EXPECT_EQ(client.send_window_state(std::get<std::uint32_t>(req_id))->stream_window_, 131072);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(req_id));
+    ASSERT_TRUE(client.send_window_state(std::get<ruvia::http_stream_id>(req_id)).has_value());
+    EXPECT_EQ(client.send_window_state(std::get<ruvia::http_stream_id>(req_id))->stream_window_, 131072);
 }
 #endif
 

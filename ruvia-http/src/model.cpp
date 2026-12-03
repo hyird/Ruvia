@@ -1,0 +1,444 @@
+#include "ruvia/model.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/json_codec.h"
+#include "ruvia/url_encoding.h"
+#include "ruvia/validation_issue.h"
+
+namespace ruvia {
+
+model_parse_error::model_parse_error(code_type code, std::string_view message, std::vector<validation_issue> issues) :
+    code_(code),
+    message_(message),
+    issues_(std::move(issues)) {}
+
+std::string model_parse_error::take_message() && noexcept {
+    return std::exchange(message_, {});
+}
+
+std::vector<validation_issue> model_parse_error::take_issues() && noexcept {
+    auto issues = std::move(issues_);
+    issues_.clear();
+    return issues;
+}
+
+namespace detail::model {
+
+namespace {
+
+[[nodiscard]] bool match_pattern_atoms_from(std::span<const pattern_atom> atoms, std::string_view value, std::size_t atom_index, std::size_t value_index, std::size_t& budget) noexcept {
+    if (budget == 0) {
+        return false;
+    }
+    --budget;
+    if (atom_index == atoms.size()) {
+        return value_index == value.size();
+    }
+
+    const auto& atom = atoms[atom_index];
+    const std::size_t min_count = atom.quantifier_ == pattern_quantifier::one || atom.quantifier_ == pattern_quantifier::one_or_more ? 1 : 0;
+    const std::size_t scan_limit = atom.quantifier_ == pattern_quantifier::one || atom.quantifier_ == pattern_quantifier::zero_or_one ? std::size_t{1} : value.size();
+    std::size_t max_count = 0;
+    while (max_count < scan_limit && value_index + max_count < value.size()) {
+        if (budget == 0) {
+            return false;
+        }
+        --budget;
+        if (!atom.bytes_.contains(value[value_index + max_count])) {
+            break;
+        }
+        ++max_count;
+    }
+
+    if (max_count < min_count) {
+        return false;
+    }
+
+    for (std::size_t count = max_count + 1; count-- > min_count;) {
+        if (match_pattern_atoms_from(atoms, value, atom_index + 1, value_index + count, budget)) {
+            return true;
+        }
+        if (count == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool match_pattern_atoms(std::span<const pattern_atom> atoms, std::string_view value) noexcept {
+    std::size_t budget = max_pattern_match_steps;
+    return match_pattern_atoms_from(atoms, value, 0, 0, budget);
+}
+
+bool is_email_like(std::string_view value) noexcept {
+    const auto at = value.find('@');
+    if (at == std::string_view::npos || at == 0 || at + 1 >= value.size() || value.find('@', at + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto domain = value.substr(at + 1);
+    if (domain.front() == '.' || domain.back() == '.' || domain.find('.') == std::string_view::npos || domain.find("..") != std::string_view::npos) {
+        return false;
+    }
+    for (const char c : value) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte <= 0x20 || byte == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view model_path::render_to(std::span<char> buffer) const noexcept {
+    std::size_t length = 0;
+    append_to_buffer(buffer, length);
+    return std::string_view(buffer.data(), length);
+}
+
+void model_path::render(std::string& output) const {
+    output.resize(size_hint());
+    output.resize(render_to(output).size());
+}
+
+void model_path::append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept {
+    if (parent_ == nullptr) {
+        return;
+    }
+    parent_->append_to_buffer(buffer, length);
+    if (indexed_) {
+        buffer[length++] = '[';
+        std::array<char, max_decimal_size> digits;
+        const auto formatted = format_decimal(digits, index_);
+        std::memcpy(buffer.data() + length, formatted.data(), formatted.size());
+        length += formatted.size();
+        buffer[length++] = ']';
+        return;
+    }
+    if (field_.empty()) {
+        return;
+    }
+    if (length != 0) {
+        buffer[length++] = '.';
+    }
+    std::memcpy(buffer.data() + length, field_.data(), field_.size());
+    length += field_.size();
+}
+
+}  // namespace detail::model
+
+namespace detail {
+
+std::optional<bool> parse_form_bool(std::string_view decoded) noexcept {
+    if (decoded == "true" || decoded == "1") {
+        return true;
+    }
+    if (decoded == "false" || decoded == "0") {
+        return false;
+    }
+    return std::nullopt;
+}
+
+std::string_view decode_form_value(std::string_view input, form_value_encoding encoding, std::string& storage) {
+    if (encoding == form_value_encoding::decoded) {
+        return input;
+    }
+    return *ruvia::decode_url_component(input, storage, url_decode_mode::form);
+}
+
+json_parse_budget::json_parse_budget(model_parse_options options, std::vector<validation_issue>* issues) noexcept :
+    elements_(options.max_array_elements_),
+    bytes_(options.max_representation_bytes_),
+    reject_unknown_fields_(options.reject_unknown_fields_),
+    issues_(issues) {}
+
+void json_parse_budget::add_issue(const model::model_path& target, std::string_view code, std::string_view message) {
+    has_recorded_issues_ = true;
+    if (issues_ != nullptr) {
+        std::string rendered;
+        target.render(rendered);
+        issues_->push_back(validation_issue({.field_ = rendered, .code_ = code, .message_ = message}));
+    }
+}
+
+void json_parse_budget::record_unknown_field() {
+    if (!reject_unknown_fields_) {
+        return;
+    }
+    unknown_rejected_ = true;
+    add_issue(path(), "unknown_field", "is not declared");
+}
+
+bool json_parse_budget::consume_bytes(std::size_t bytes_value) noexcept {
+    if (bytes_value > bytes_) {
+        exhausted_ = true;
+        return false;
+    }
+    bytes_ -= bytes_value;
+    return true;
+}
+
+bool json_parse_budget::consume_owned_text(std::size_t bytes, std::size_t copies) noexcept {
+    return consume_owned_text_chunk(bytes, copies, true);
+}
+
+bool json_parse_budget::consume_owned_text_chunk(std::size_t bytes, std::size_t copies, bool first_chunk) noexcept {
+    const auto string_bytes = first_chunk ? sizeof(std::string) : std::size_t{0};
+    if (bytes > (std::numeric_limits<std::size_t>::max() - string_bytes) / copies) {
+        exhausted_ = true;
+        return false;
+    }
+    return consume_bytes(bytes * copies + string_bytes);
+}
+
+bool json_parse_budget::consume_element() noexcept {
+    if (elements_ == 0) {
+        exhausted_ = true;
+        return false;
+    }
+    --elements_;
+    return true;
+}
+
+bool json_parse_budget::skip_value(std::string_view& input, std::size_t depth) noexcept {
+    auto consume = [this]() noexcept {
+        return consume_element();
+    };
+    return skip_json_value(input, depth, consume);
+}
+
+bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object) noexcept {
+    json_parse_budget budget(options);
+    skip_json_whitespace(body);
+    if (require_object && (body.empty() || body.front() != '{')) {
+        return false;
+    }
+    if (!budget.skip_value(body, 0)) {
+        return false;
+    }
+    skip_json_whitespace(body);
+    return body.empty();
+}
+
+unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field) {
+    unique_lookup<std::string_view> match;
+    const auto visited = visit_json_object_fields(object, [&match, field](std::string_view key, std::string_view value) {
+        if (key == field) {
+            skip_json_whitespace(value);
+            match.add_occurrence(value);
+        }
+        return match.status_ != unique_lookup_status::repeated;
+    });
+    if (visited == json_object_visit_result::invalid) {
+        throw std::logic_error("json_object token is not a complete JSON object");
+    }
+    return match;
+}
+
+std::string json_wire_sink::finish() && {
+    if (spilled_) {
+        return std::move(overflow_);
+    }
+    return std::string(inline_, inline_size_);
+}
+
+void json_wire_sink::spill(std::size_t extra) {
+    overflow_.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
+    overflow_.assign(inline_, inline_size_);
+    spilled_ = true;
+}
+
+void json_wire_sink::push_back_slow(char ch) {
+    if (!spilled_) {
+        spill(1);
+    }
+    overflow_.push_back(ch);
+}
+
+void json_wire_sink::append_slow(const char* data, std::size_t count) {
+    if (!spilled_) {
+        spill(count);
+    }
+    overflow_.append(data, count);
+}
+
+model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues) {
+    const auto code = structure_valid ? model_parse_error::code_type::validation_failed : model_parse_error::code_type::invalid_format;
+    const std::string_view message = code == model_parse_error::code_type::validation_failed ? "model validation failed" : "invalid model structure";
+    return model_parse_error(code, message, std::move(issues));
+}
+
+}  // namespace detail
+
+model_parse_result<json_value> json_value::parse(borrowed_text body, model_parse_options options) {
+    return parse_token(body.view(), options, false, "invalid JSON value");
+}
+
+model_parse_result<json_object> json_object::parse(borrowed_text body, model_parse_options options) {
+    return parse_token(body.view(), options, true, "invalid JSON object");
+}
+
+json_value::kind_type json_value::kind() const noexcept {
+    auto input = view();
+    skip_json_whitespace(input);
+    if (input.empty()) {
+        return kind_type::null;
+    }
+    switch (input.front()) {
+        case '{':
+            return kind_type::object;
+        case '[':
+            return kind_type::array;
+        case '"':
+            return kind_type::string;
+        case 't':
+        case 'f':
+            return kind_type::boolean;
+        case 'n':
+            return kind_type::null;
+        default:
+            return kind_type::number;
+    }
+}
+
+std::optional<std::string_view> json_value::find_pointer(std::string_view pointer) const& {
+    auto selected = view();
+    if (pointer.empty()) {
+        return selected;
+    }
+    skip_json_whitespace(selected);
+    std::string decoded;
+    while (!pointer.empty()) {
+        if (pointer.front() != '/') {
+            return std::nullopt;
+        }
+        pointer.remove_prefix(1);
+        const auto separator = pointer.find('/');
+        auto key = pointer.substr(0, separator);
+        pointer = separator == std::string_view::npos ? std::string_view{} : pointer.substr(separator);
+
+        if (selected.front() == '{') {
+            if (const auto escape = key.find('~'); escape != std::string_view::npos) {
+                decoded.assign(key.substr(0, escape));
+                for (auto i = escape; i < key.size(); ++i) {
+                    auto byte = key[i];
+                    if (byte == '~') {
+                        if (++i == key.size() || (key[i] != '0' && key[i] != '1')) {
+                            return std::nullopt;
+                        }
+                        byte = key[i] == '0' ? '~' : '/';
+                    }
+                    decoded.push_back(byte);
+                }
+                key = decoded;
+            }
+            const auto match = detail::find_json_member(selected, key);
+            if (match.status_ != unique_lookup_status::found) {
+                return std::nullopt;
+            }
+            selected = match.value_;
+        } else if (selected.front() == '[') {
+            if (key.empty() || (key.size() > 1 && key.front() == '0')) {
+                return std::nullopt;
+            }
+            const auto index = parse_integer<std::size_t>(key);
+            if (!index) {
+                return std::nullopt;
+            }
+            auto remaining = *index;
+            std::optional<std::string_view> element;
+            (void)consume_json_array_elements(selected, 0, [&](std::string_view& input) {
+                const auto start = input;
+                if (!skip_json_value(input, 1)) {
+                    return false;
+                }
+                if (remaining == 0) {
+                    element = start.substr(0, start.size() - input.size());
+                    return false;
+                }
+                --remaining;
+                return true;
+            });
+            if (!element) {
+                return std::nullopt;
+            }
+            selected = *element;
+        } else {
+            return std::nullopt;
+        }
+    }
+    return selected;
+}
+
+void append_json(std::string& output, const json_value& value) {
+    output.append(value.view());
+}
+
+void append_json(std::string& output, const json_object& value) {
+    output.append(value.view());
+}
+
+std::string to_json(const json_value& value) {
+    return std::string(value.view());
+}
+
+std::string to_json(const json_object& value) {
+    return std::string(value.view());
+}
+
+validator& validator::operator=(const validator& other) {
+    if (this != &other) {
+        auto copied = other.issues_;
+        issues_.swap(copied);
+    }
+    return *this;
+}
+
+validator::validator(validator&& other) noexcept :
+    issues_(std::move(other.issues_)) {
+    other.issues_.clear();
+}
+
+validator& validator::operator=(validator&& other) noexcept {
+    if (this != &other) {
+        issues_ = std::move(other.issues_);
+        other.issues_.clear();
+    }
+    return *this;
+}
+
+validator& validator::add(std::string_view field, std::string_view code, std::string_view message) & {
+    issues_.push_back(validation_issue({.field_ = field, .code_ = code, .message_ = message}));
+    return *this;
+}
+
+validator::issue_list_type validator::take_issues() && noexcept {
+    auto issues = std::move(issues_);
+    issues_.clear();
+    return issues;
+}
+
+void validator::prepend_issues(std::vector<validation_issue>&& earlier) {
+    if (earlier.empty()) {
+        return;
+    }
+    earlier.insert(earlier.end(), std::make_move_iterator(issues_.begin()), std::make_move_iterator(issues_.end()));
+    issues_ = std::move(earlier);
+}
+
+}  // namespace ruvia

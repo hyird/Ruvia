@@ -1,4 +1,4 @@
-#include "http_header.h"
+#include "ruvia/http_header.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_message_access.h"
-#include "http_response.h"
+#include "ruvia/http_response.h"
 
 namespace ruvia::detail {
 

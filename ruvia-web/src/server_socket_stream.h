@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -9,6 +10,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include <asio/associator.hpp>
 #include <asio/bind_cancellation_slot.hpp>
@@ -23,8 +25,10 @@
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
-#include "task.h"
-#include "worker_ref.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/suspend_race.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 // The accepted server socket as a stream: prefix replay, lifecycle byte
 // accounting and native write progress, bounded inline completion of its
@@ -429,6 +433,243 @@ private:
     [[nodiscard]] std::size_t pending_decrypted_bytes() noexcept;
     [[nodiscard]] std::size_t read_pending_decrypted(std::span<char> buffer) noexcept;
 };
+
+// Lightweight non-owning completion callback passed across the compiled
+// server_byte_stream boundary without instantiating Asio ops in every caller.
+struct server_byte_stream_completion final {
+    void* state_{nullptr};
+    void (*complete_)(void*, std::error_code, std::size_t){nullptr};
+
+    void operator()(std::error_code error, std::size_t bytes) const {
+        complete_(state_, error, bytes);
+    }
+};
+
+class server_byte_stream;
+
+class server_byte_stream_read_awaiter final {
+public:
+    server_byte_stream_read_awaiter(server_byte_stream& stream, std::span<char> buffer, asio::cancellation_slot slot = {}) noexcept :
+        stream_(&stream),
+        buffer_(buffer),
+        slot_(slot) {}
+    server_byte_stream_read_awaiter(const server_byte_stream_read_awaiter&) = delete;
+    server_byte_stream_read_awaiter& operator=(const server_byte_stream_read_awaiter&) = delete;
+    server_byte_stream_read_awaiter(server_byte_stream_read_awaiter&&) = delete;
+    server_byte_stream_read_awaiter& operator=(server_byte_stream_read_awaiter&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+
+    [[nodiscard]] asio_completion<std::size_t> await_resume() {
+        return state_.take_value();
+    }
+
+private:
+    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
+        auto* self = static_cast<server_byte_stream_read_awaiter*>(raw);
+        const auto continuation = self->continuation_;
+        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
+            continuation.resume();
+        }
+    }
+
+    server_byte_stream* stream_;
+    std::span<char> buffer_;
+    asio::cancellation_slot slot_;
+    std::coroutine_handle<> continuation_{};
+    suspend_race_state<asio_completion<std::size_t>> state_;
+};
+
+class server_byte_stream_write_awaiter final {
+public:
+    server_byte_stream_write_awaiter(server_byte_stream& stream, asio::const_buffer buffer) noexcept :
+        stream_(&stream),
+        buffer_(buffer) {}
+    server_byte_stream_write_awaiter(const server_byte_stream_write_awaiter&) = delete;
+    server_byte_stream_write_awaiter& operator=(const server_byte_stream_write_awaiter&) = delete;
+    server_byte_stream_write_awaiter(server_byte_stream_write_awaiter&&) = delete;
+    server_byte_stream_write_awaiter& operator=(server_byte_stream_write_awaiter&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+
+    [[nodiscard]] asio_completion<std::size_t> await_resume() {
+        return state_.take_value();
+    }
+
+private:
+    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
+        auto* self = static_cast<server_byte_stream_write_awaiter*>(raw);
+        const auto continuation = self->continuation_;
+        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
+            continuation.resume();
+        }
+    }
+
+    server_byte_stream* stream_;
+    asio::const_buffer buffer_;
+    std::coroutine_handle<> continuation_{};
+    suspend_race_state<asio_completion<std::size_t>> state_;
+};
+
+class server_byte_stream_write_buffers_awaiter final {
+public:
+    server_byte_stream_write_buffers_awaiter(server_byte_stream& stream, std::span<const asio::const_buffer> buffers) noexcept :
+        stream_(&stream),
+        buffers_(buffers) {}
+    server_byte_stream_write_buffers_awaiter(const server_byte_stream_write_buffers_awaiter&) = delete;
+    server_byte_stream_write_buffers_awaiter& operator=(const server_byte_stream_write_buffers_awaiter&) = delete;
+    server_byte_stream_write_buffers_awaiter(server_byte_stream_write_buffers_awaiter&&) = delete;
+    server_byte_stream_write_buffers_awaiter& operator=(server_byte_stream_write_buffers_awaiter&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+
+    [[nodiscard]] asio_completion<std::size_t> await_resume() {
+        return state_.take_value();
+    }
+
+private:
+    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
+        auto* self = static_cast<server_byte_stream_write_buffers_awaiter*>(raw);
+        const auto continuation = self->continuation_;
+        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
+            continuation.resume();
+        }
+    }
+
+    server_byte_stream* stream_;
+    std::span<const asio::const_buffer> buffers_;
+    std::coroutine_handle<> continuation_{};
+    suspend_race_state<asio_completion<std::size_t>> state_;
+};
+
+// Lightweight non-owning byte-stream handle over either a plain accepted TCP
+// stream or a server TLS stream. Compiles Asio read/write initiations once in
+// server_socket_stream.cpp so HTTP/1 server sessions share one non-template
+// implementation while keeping plain/TLS fast paths and upgrade handoff exact.
+class server_byte_stream final {
+public:
+    using executor_type = asio::ip::tcp::socket::executor_type;
+    using lowest_layer_type = asio::ip::tcp::socket;
+
+    explicit server_byte_stream(inbound_socket_stream& plain) noexcept :
+        stream_(&plain) {}
+    explicit server_byte_stream(server_tls_stream& tls) noexcept :
+        stream_(&tls) {}
+    server_byte_stream(inbound_socket_stream&&) = delete;
+    server_byte_stream(server_tls_stream&&) = delete;
+
+    [[nodiscard]] bool is_tls() const noexcept {
+        return std::holds_alternative<server_tls_stream*>(stream_);
+    }
+
+    [[nodiscard]] inbound_socket_stream& plain() const noexcept {
+        if (auto* const target = std::get_if<inbound_socket_stream*>(&stream_)) {
+            return **target;
+        }
+        std::terminate();
+    }
+
+    [[nodiscard]] server_tls_stream& tls() const noexcept {
+        if (auto* const target = std::get_if<server_tls_stream*>(&stream_)) {
+            return **target;
+        }
+        std::terminate();
+    }
+
+    [[nodiscard]] asio::ip::tcp::socket& raw_socket() const noexcept {
+        return is_tls() ? tls().lowest_layer() : plain().lowest_layer();
+    }
+
+    [[nodiscard]] lowest_layer_type& lowest_layer() const noexcept {
+        return raw_socket();
+    }
+
+    [[nodiscard]] executor_type get_executor() const noexcept {
+        return raw_socket().get_executor();
+    }
+
+    [[nodiscard]] inbound_immediate_executor immediate_executor() const noexcept {
+        return is_tls() ? tls().next_layer().immediate_executor() : plain().immediate_executor();
+    }
+
+    void close() noexcept {
+        std::error_code ignored;
+        raw_socket().close(ignored);
+    }
+
+    void abort() noexcept {
+        ruvia::close_socket(raw_socket());
+    }
+
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_buffered_into(prepare_type&& prepare, commit_type&& commit) noexcept(noexcept(prepare()) && noexcept(commit(std::size_t{}))) {
+        return is_tls() ? tls().drain_buffered_into(std::forward<prepare_type>(prepare), std::forward<commit_type>(commit)) : 0;
+    }
+
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_non_blocking_into(prepare_type&& prepare, commit_type&& commit) {
+        return is_tls() ? 0 : plain().drain_non_blocking_into(std::forward<prepare_type>(prepare), std::forward<commit_type>(commit));
+    }
+
+    void async_read_some(std::span<char> buffer, server_byte_stream_completion completion, asio::cancellation_slot slot = {});
+    void async_write_some(asio::const_buffer buffer, server_byte_stream_completion completion);
+    void async_write(asio::const_buffer buffer, server_byte_stream_completion completion);
+    void async_write(std::span<const asio::const_buffer> buffers, server_byte_stream_completion completion);
+    void async_write_after(std::array<asio::const_buffer, 1> buffers, std::size_t written, server_byte_stream_completion completion);
+    void async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion);
+    void async_write_after(std::array<asio::const_buffer, 3> buffers, std::size_t written, server_byte_stream_completion completion);
+
+    [[nodiscard]] server_byte_stream_read_awaiter read_some(std::span<char> buffer, asio::cancellation_slot slot = {}) & noexcept {
+        return server_byte_stream_read_awaiter(*this, buffer, slot);
+    }
+    server_byte_stream_read_awaiter read_some(std::span<char>, asio::cancellation_slot = {}) && = delete;
+
+    [[nodiscard]] server_byte_stream_write_awaiter write_all(asio::const_buffer buffer) & noexcept {
+        return server_byte_stream_write_awaiter(*this, buffer);
+    }
+    server_byte_stream_write_awaiter write_all(asio::const_buffer) && = delete;
+
+    [[nodiscard]] server_byte_stream_write_buffers_awaiter write_all(std::span<const asio::const_buffer> buffers) & noexcept {
+        return server_byte_stream_write_buffers_awaiter(*this, buffers);
+    }
+    server_byte_stream_write_buffers_awaiter write_all(std::span<const asio::const_buffer>) && = delete;
+
+private:
+    std::variant<inbound_socket_stream*, server_tls_stream*> stream_;
+};
+
+inline bool server_byte_stream_read_awaiter::await_suspend(std::coroutine_handle<> continuation) {
+    continuation_ = continuation;
+    stream_->async_read_some(buffer_, server_byte_stream_completion{this, &complete}, slot_);
+    return state_.suspend(continuation);
+}
+
+inline bool server_byte_stream_write_awaiter::await_suspend(std::coroutine_handle<> continuation) {
+    continuation_ = continuation;
+    stream_->async_write(buffer_, server_byte_stream_completion{this, &complete});
+    return state_.suspend(continuation);
+}
+
+inline bool server_byte_stream_write_buffers_awaiter::await_suspend(std::coroutine_handle<> continuation) {
+    continuation_ = continuation;
+    stream_->async_write(buffers_, server_byte_stream_completion{this, &complete});
+    return state_.suspend(continuation);
+}
 
 // How a TCP connection session ended, which decides how its socket closes.
 // A stopping worker closes every connection immediately, whatever its mode.

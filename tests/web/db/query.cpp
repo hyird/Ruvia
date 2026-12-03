@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <span>
@@ -14,13 +15,23 @@
 #include <variant>
 #include <vector>
 
-#include "db_entity.h"
-#include "db_query.h"
-#include "worker_task_fixture.h"
+#include "ruvia/db_entity.h"
+#include "ruvia/db_pg.h"
+#include "ruvia/db_query.h"
 
 namespace {
 using namespace ruvia;
-namespace testing = ::ruvia::test;
+namespace testing {
+template <typename fn_type>
+[[nodiscard]] bool throws_on(fn_type&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+}  // namespace testing
 using op_type = db_binary_operator;
 RUVIA_DB_ENTITY(entity_type, "device", db_column<"id", std::int64_t>, db_column<"name", std::string>)
 
@@ -496,7 +507,7 @@ TEST(Ruvia, db_query_null_comparisons_share_unary_parameter_typing) {
 }
 
 TEST(Ruvia, db_query_window_aggregate_filter_and_lateral_source) {
-    db_query query;
+    pg_query query;
     const auto ts = db_expr::column("ts", "e");
     const auto id = db_expr::column("id", "e");
     const db_expr partitions[]{id};
@@ -504,11 +515,11 @@ TEST(Ruvia, db_query_window_aggregate_filter_and_lateral_source) {
     const auto rank = db_expr::call("row_number").over({.partition_by_ = partitions, .order_by_ = window_order});
     const std::array args{id};
     const std::array order{db_order_term{ts, order_direction::asc}};
-    const auto aggregate = db_expr::aggregate("array_agg", args, false, order).filter(id.is_not_null());
+    const auto aggregate = pg_expr::filter(pg_expr::ordered_aggregate("array_agg", args, order, false), id.is_not_null());
     const std::array<db_selection, 2> projections{rank.as("rank"), aggregate};
     query.select(projections).from("events", "e");
     query.join_function(db_join_type::cross, db_expr::call("jsonb_each", {db_expr::column("data", "e")}), {}, "kv", {.lateral_ = true});
-    const auto statement = query.compile(db_driver::postgresql);
+    const auto statement = query.compile();
     EXPECT_TRUE(statement.sql().find("\"row_number\"() OVER (PARTITION BY \"e\".\"id\" ORDER BY \"e\".\"ts\" DESC)") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("\"array_agg\"(\"e\".\"id\" ORDER BY \"e\".\"ts\" ASC) FILTER (WHERE (\"e\".\"id\" IS NOT NULL))") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("CROSS JOIN LATERAL \"jsonb_each\"(\"e\".\"data\") AS \"kv\"") != std::string_view::npos);
@@ -525,18 +536,18 @@ TEST(Ruvia, db_query_postgresql_call_rejects_unqualified_sql_syntax) {
     }
 
     const std::array args{lhs, rhs};
-    EXPECT_THROW((void)db_query::render_expression(db_expr::call("NULLIF", args, {}), db_driver::postgresql), std::invalid_argument);
+    EXPECT_THROW((void)pg_expr::render(pg_expr::call("NULLIF", args, {})), std::invalid_argument);
     EXPECT_EQ(db_query::render_expression(db_expr::call("app.nullif", args), db_driver::postgresql), "\"app\".\"nullif\"(\"left\", \"right\")");
     EXPECT_EQ(db_query::render_expression(db_expr::call("nullif", args), db_driver::mariadb), "nullif(`left`, `right`)");
 }
 
 TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_inputs) {
-    db_query query;
+    pg_query query;
     const auto left = db_expr::column("left");
     const auto right = db_expr::column("right");
-    const auto values = db_expr::array({db_expr::value(1), db_expr::value(2)});
+    const auto values = pg_expr::array({db_expr::value(1), db_expr::value(2)});
     const std::array ordered_by{db_order_term{db_expr::column("score"), order_direction::desc}};
-    const auto ordered = db_expr::aggregate("percentile_cont", {db_expr::value(0.5)}).within_group(ordered_by);
+    const auto ordered = pg_expr::within_group(db_expr::aggregate("percentile_cont", {db_expr::value(0.5)}), ordered_by);
     const auto branches = std::array{db_case_branch{db_expr::binary(left, op_type::greater, db_expr::value(0)), db_expr::value("positive")}};
     const std::array<db_selection, 12> projections{
         db_expr::coalesce({db_expr::null(), left}),
@@ -544,22 +555,22 @@ TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_input
         db_expr::greatest({left, right}),
         db_expr::least({left, right}),
         db_expr(db_tuple{left, right}),
-        db_expr::any(values),
-        db_expr::all(values),
+        pg_expr::any(values),
+        pg_expr::all(values),
         db_expr::case_when(branches, db_expr::value("zero")),
         ordered,
         db_expr::column("created_at").extract(db_date_part::year),
-        db_expr::column("tags").subscript(db_expr::value(1)),
+        pg_expr::subscript(db_expr::column("tags"), db_expr::value(1)),
         db_expr::column("name").collate("C"),
     };
     query.select(projections).from("metrics");
 
-    const auto statement = query.compile(db_driver::postgresql);
+    const auto statement = query.compile();
     EXPECT_EQ(statement.sql(), "SELECT COALESCE(NULL, \"left\"), NULLIF(\"left\", \"right\"), GREATEST(\"left\", \"right\"), LEAST(\"left\", \"right\"), ROW(\"left\", \"right\"), ANY(ARRAY[$1, $2]), ALL(ARRAY[$3, $4]), CASE WHEN (\"left\" > $5) THEN $6 ELSE $7 END, \"percentile_cont\"($8) WITHIN GROUP (ORDER BY \"score\" DESC), EXTRACT(YEAR FROM \"created_at\"), (\"tags\")[$9], (\"name\" COLLATE \"C\") FROM \"metrics\"");
     EXPECT_EQ(statement.params().size(), std::size_t{9});
 
     db_query maria_array;
-    maria_array.select(db_expr::any(db_expr::array({db_expr::value(1)}))).from("metrics");
+    maria_array.select(pg_expr::any(pg_expr::array({db_expr::value(1)}))).from("metrics");
     EXPECT_TRUE(testing::throws_on([&] {
         (void)maria_array.compile(db_driver::mariadb);
     }));
@@ -567,7 +578,7 @@ TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_input
     db_query maria_within_group;
     const auto aggregate = db_expr::aggregate("percentile_cont", {db_expr::value(0.5)});
     const std::array maria_order{db_order_term{db_expr::column("score"), order_direction::asc}};
-    maria_within_group.select(aggregate.within_group(maria_order)).from("metrics");
+    maria_within_group.select(pg_expr::within_group(aggregate, maria_order)).from("metrics");
     EXPECT_TRUE(testing::throws_on([&] {
         (void)maria_within_group.compile(db_driver::mariadb);
     }));
@@ -582,7 +593,7 @@ TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_input
         (void)db_query::render_expression(db_expr::least({}), db_driver::postgresql);
     }));
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)db_query::render_expression(left.within_group({}), db_driver::postgresql);
+        (void)pg_expr::render(pg_expr::within_group(left, {}));
     }));
     EXPECT_TRUE(testing::throws_on([] {
         db_query empty_tuple;
@@ -673,24 +684,24 @@ TEST(Ruvia, db_query_dml_sources_distinct_and_query_joins_compile) {
     const auto inserted = insert.compile(db_driver::postgresql);
     EXPECT_EQ(inserted.sql(), "INSERT INTO \"archive\" (\"id\", \"name\") SELECT \"s\".\"id\", \"s\".\"name\" FROM \"source\" AS \"s\" RETURNING \"id\"");
 
-    db_query update;
+    pg_query update;
     update.update("target", "t").set("name", db_expr::value("changed"));
     update.update_from("source", "s").where(db_expr::binary(db_expr::column("id", "t"), op_type::equal, db_expr::column("id", "s")));
-    const auto updated = update.compile(db_driver::postgresql);
+    const auto updated = update.compile();
     EXPECT_EQ(updated.sql(), "UPDATE \"target\" AS \"t\" SET \"name\" = $1 FROM \"source\" AS \"s\" WHERE (\"t\".\"id\" = \"s\".\"id\")");
 
-    db_query removed;
+    pg_query removed;
     removed.delete_from("target", "t").delete_using("source", "s");
     removed.where(db_expr::binary(db_expr::column("id", "t"), op_type::equal, db_expr::column("id", "s")));
-    const auto deleted = removed.compile(db_driver::postgresql);
+    const auto deleted = removed.compile();
     EXPECT_EQ(deleted.sql(), "DELETE FROM \"target\" AS \"t\" USING \"source\" AS \"s\" WHERE (\"t\".\"id\" = \"s\".\"id\")");
 
-    db_query distinct;
+    pg_query distinct;
     distinct.select({db_expr::column("account_id"), db_expr::column("id")}).distinct_on({db_expr::column("account_id")}).from("events");
-    const auto distinct_statement = distinct.compile(db_driver::postgresql);
+    const auto distinct_statement = distinct.compile();
     EXPECT_EQ(distinct_statement.sql(), "SELECT DISTINCT ON (\"account_id\") \"account_id\", \"id\" FROM \"events\"");
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)distinct.compile(db_driver::mariadb);
+        (void)distinct.query().compile(db_driver::mariadb);
     }));
 
     db_query joined;
@@ -702,11 +713,11 @@ TEST(Ruvia, db_query_dml_sources_distinct_and_query_joins_compile) {
     const auto joined_statement = joined.compile(db_driver::postgresql);
     EXPECT_EQ(joined_statement.sql(), "SELECT \"base\".* FROM \"base\" AS \"base\" LEFT JOIN (SELECT \"s\".\"id\", \"s\".\"name\" FROM \"source\" AS \"s\") AS \"derived\" ON (\"base\".\"id\" = \"derived\".\"id\") INNER JOIN \"same_ids\" AS \"same_ids\" USING (\"id\")");
 
-    db_query function_source;
+    pg_query function_source;
     const auto function = db_expr::call("jsonb_each", {db_expr::column("payload")});
     const db_source_column function_columns[]{{.name_ = "key"}, {.name_ = "value"}};
     function_source.select(db_selection::star("kv")).from_function(function, "kv", {.lateral_ = true, .with_ordinality_ = true, .columns_ = function_columns});
-    const auto function_statement = function_source.compile(db_driver::postgresql);
+    const auto function_statement = function_source.compile();
     EXPECT_TRUE(function_statement.sql().find("FROM LATERAL \"jsonb_each\"(\"payload\") WITH ORDINALITY AS \"kv\" (\"key\", \"value\")") != std::string_view::npos);
 }
 
@@ -1264,14 +1275,14 @@ TEST(Ruvia, db_query_clause_source_and_join_methods_cover_state_and_dialect_rule
     const auto maria_source_statement = source_options.compile(db_driver::mariadb);
     EXPECT_TRUE(maria_source_statement.sql().find("FROM (SELECT `id` FROM `cq_source`) AS `d` (`id`)") != std::string_view::npos);
 
-    db_query record_source;
+    pg_query record_source;
     const auto record_function = db_expr::call("jsonb_to_record", {db_expr::value(R"({"id":1})")});
     const db_source_column record_columns[]{{.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}}, {.name_ = "name", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 8}}};
     record_source.select(db_selection::star("r")).from_function(record_function, "r", {.columns_ = record_columns});
-    const auto record_statement = record_source.compile(db_driver::postgresql);
+    const auto record_statement = record_source.compile();
     EXPECT_TRUE(record_statement.sql().find("AS \"r\" (\"id\" INTEGER, \"name\" VARCHAR(8))") != std::string_view::npos);
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)record_source.compile(db_driver::mariadb);
+        (void)record_source.query().compile(db_driver::mariadb);
     }));
 
     db_query lateral;
@@ -1389,26 +1400,26 @@ TEST(Ruvia, db_query_dml_and_conflict_overloads_cover_postgresql_and_mariadb) {
         (void)invalid_conflict.compile(db_driver::postgresql);
     }));
 
-    db_query update;
+    pg_query update;
     update.update("cq_devices", "d").set("name", db_expr::value("updated"));
     update.set("name", db_expr::value("updated-again"));
     db_query update_from;
     update_from.select(db_expr::column("id")).from("cq_source");
     update.update_from(update_from, "s").where(db_expr::binary(db_expr::column("id", "d"), op_type::equal, db_expr::column("id", "s")));
     EXPECT_TRUE(compile_sql([&] {
-        return update.compile(db_driver::postgresql);
+        return update.compile();
     }).find("FROM (SELECT \"id\" FROM \"cq_source\") AS \"s\"") != std::string_view::npos);
 
-    db_query remove;
+    pg_query remove;
     remove.delete_from("cq_devices", "d");
     db_query delete_source;
     delete_source.select(db_expr::column("id")).from("cq_source");
     remove.delete_using(delete_source, "s").where(db_expr::binary(db_expr::column("id", "d"), op_type::equal, db_expr::column("id", "s")));
     EXPECT_TRUE(compile_sql([&] {
-        return remove.compile(db_driver::postgresql);
+        return remove.compile();
     }).find("USING (SELECT \"id\" FROM \"cq_source\") AS \"s\"") != std::string_view::npos);
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)remove.compile(db_driver::mariadb);
+        (void)remove.query().compile(db_driver::mariadb);
     }));
 
     db_query returning;
@@ -1661,18 +1672,18 @@ TEST(Ruvia, db_query_expression_ownership_import_subquery_cast_and_cache_methods
         (void)named_type.compile(db_driver::mariadb);
     }));
 
-    db_query named;
-    const std::array<db_named_argument, 1> named_arguments{{db_named_argument{"precision", db_expr::value(2)}}};
-    named.select(db_expr::call("round", {}, named_arguments)).from("cq_devices");
+    pg_query named;
+    const std::array<pg_named_argument, 1> named_arguments{{pg_named_argument{"precision", db_expr::value(2)}}};
+    named.select(pg_expr::call("round", {}, named_arguments)).from("cq_devices");
     EXPECT_TRUE(compile_sql([&] {
-        return named.compile(db_driver::postgresql);
+        return named.compile();
     }).find("\"precision\" => $1") != std::string_view::npos);
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)named.compile(db_driver::mariadb);
+        (void)named.query().compile(db_driver::mariadb);
     }));
     EXPECT_TRUE(testing::throws_on([] {
-        const std::array<db_named_argument, 2> duplicate{{db_named_argument{"x", db_expr::value(1)}, db_named_argument{"x", db_expr::value(2)}}};
-        (void)db_query::render_expression(db_expr::call("round", {}, duplicate), db_driver::postgresql);
+        const std::array<pg_named_argument, 2> duplicate{{pg_named_argument{"x", db_expr::value(1)}, pg_named_argument{"x", db_expr::value(2)}}};
+        (void)pg_expr::render(pg_expr::call("round", {}, duplicate));
     }));
 
     db_query state;
@@ -1762,11 +1773,11 @@ TEST(Ruvia, db_query_span_overloads_cover_expression_and_statement_builders) {
     const auto least = db_expr::least(std::span<const db_expr>(expressions));
     const db_tuple tuple{std::span<const db_expr>(expressions)};
     const auto list = db_expr::list(std::span<const db_expr>(expressions));
-    const auto array_value = db_expr::array(std::span<const db_expr>(expressions));
+    const auto array_value = pg_expr::array(std::span<const db_expr>(expressions));
     const std::array<db_case_branch, 1> branches{{{db_expr::binary(left, db_binary_operator::equal, db_expr::value(1)), right}}};
     const auto case_expression = db_expr::case_when(std::span<const db_case_branch>(branches), db_expr::value(0));
     const std::array<db_order_term, 1> order{{{left, order_direction::asc, db_nulls_order::default_}}};
-    const auto within = aggregate.within_group(std::span<const db_order_term>(order));
+    const auto within = pg_expr::within_group(aggregate, std::span<const db_order_term>(order));
     const std::array<db_selection, 2> selections{left, right};
     query.select(std::span<const db_selection>(selections)).add_select(call).from("cq_span").group_by(std::span<const db_expr>(&left, 1)).add_group_by(right).having(db_expr::unary(db_unary_operator::is_not_null, coalesced)).and_having(db_expr::binary(greatest, db_binary_operator::greater, least)).order_by(left).add_order_by(right);
     const auto statement = query.compile(db_driver::postgresql);
@@ -1774,12 +1785,12 @@ TEST(Ruvia, db_query_span_overloads_cover_expression_and_statement_builders) {
     EXPECT_TRUE(statement.sql().find("GROUP BY") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("HAVING") != std::string_view::npos);
 
-    db_query distinct;
+    pg_query distinct;
     distinct.select(db_expr::column("left"));
     const std::array<db_expr, 1> distinct_expressions{db_expr::column("left")};
     distinct.distinct_on(std::span<const db_expr>(distinct_expressions)).from("cq_span");
     EXPECT_TRUE(compile_sql([&] {
-        return distinct.compile(db_driver::postgresql);
+        return distinct.compile();
     }).find("DISTINCT ON") != std::string_view::npos);
 
     db_query dml;
@@ -1990,21 +2001,21 @@ TEST(Ruvia, db_query_import_expression_rewrites_deep_correlated_references) {
 }
 
 TEST(Ruvia, db_query_at_time_zone_and_using_join_render_and_validate) {
-    db_query query;
-    const auto local_ts = db_expr::column("created_at", "e").at_time_zone("Asia/Shanghai");
-    const auto offset_ts = db_expr::column("created_at", "e").at_time_zone(db_expr::value("08:00:00").cast(db_data_type::interval));
+    pg_query query;
+    const auto local_ts = pg_expr::at_time_zone(db_expr::column("created_at", "e"), "Asia/Shanghai");
+    const auto offset_ts = pg_expr::at_time_zone(db_expr::column("created_at", "e"), pg_expr::interval("08:00:00"));
     query.select({local_ts, offset_ts}).from("events", "e").join(db_join_type::left, "hourly_totals", {}, "h", {"hour"}).group_by({local_ts, offset_ts});
-    const auto statement = query.compile(db_driver::postgresql);
+    const auto statement = query.compile();
     EXPECT_EQ(statement.sql(),
         "SELECT (\"e\".\"created_at\" AT TIME ZONE $1::text), (\"e\".\"created_at\" AT TIME ZONE CAST($2 AS INTERVAL)) "
         "FROM \"events\" AS \"e\" LEFT JOIN \"hourly_totals\" AS \"h\" USING (\"hour\") "
         "GROUP BY (\"e\".\"created_at\" AT TIME ZONE $1::text), (\"e\".\"created_at\" AT TIME ZONE CAST($2 AS INTERVAL))");
     EXPECT_EQ(statement.params().size(), std::size_t{2});
 
-    const auto literal = query.compile(db_driver::postgresql, db_parameter_mode::literal);
+    const auto literal = query.compile(db_parameter_mode::literal);
     EXPECT_TRUE(literal.sql().find("(\"e\".\"created_at\" AT TIME ZONE E'Asia/Shanghai')") != std::string_view::npos);
     EXPECT_TRUE(testing::throws_on([&] {
-        (void)query.compile(db_driver::mariadb);
+        (void)query.query().compile(db_driver::mariadb);
     }));
 }
 
@@ -2073,8 +2084,8 @@ RUVIA_DB_ENTITY(alert_entity, "alert_state", db_column<"device_id", std::string,
 TEST(Ruvia, db_expr_and_db_tuple_compose_without_external_query) {
     const auto newer_tuple = db_tuple{alert_entity::column<"observed_at_ms">().excluded(), alert_entity::column<"message_id">().excluded()} > db_tuple{alert_entity::column<"observed_at_ms">(), alert_entity::column<"message_id">()};
     const auto prev_expr = db_expr::case_when({{newer_tuple, alert_entity::column<"data">()}}, alert_entity::column<"previous_data">());
-    const auto json_patched = db_expr::jsonb_set(alert_entity::column<"data">(), {"meta", "updated"}, db_expr::jsonb_build_object({db_expr::value("at"), db_expr::now(), db_expr::value("first_tag"), alert_entity::column<"tags">().to_expr()[1]}));
-    const auto filtered_agg = db_expr::jsonb_agg(alert_entity::column<"device_id">().to_expr().cast(db_data_type::text), {alert_entity::column<"observed_at_ms">().to_expr().desc()}).filter(alert_entity::column<"observed_at_ms">() > 0);
+    const auto json_patched = pg_expr::jsonb_set(alert_entity::column<"data">(), {"meta", "updated"}, pg_expr::jsonb_build_object({db_expr::value("at"), db_expr::now(), db_expr::value("first_tag"), pg_expr::subscript(alert_entity::column<"tags">().to_expr(), 1)}));
+    const auto filtered_agg = pg_expr::filter(pg_expr::jsonb_agg(alert_entity::column<"device_id">().to_expr().cast(db_data_type::text), {alert_entity::column<"observed_at_ms">().to_expr().desc()}), alert_entity::column<"observed_at_ms">() > 0);
     const db_expr window_partitions[]{alert_entity::column<"device_id">()};
     const db_order_term window_order[]{alert_entity::column<"observed_at_ms">().to_expr().asc()};
     const auto windowed = db_expr::call("lag", {alert_entity::column<"observed_at_ms">()})
@@ -2292,12 +2303,12 @@ TEST(Ruvia, db_query_statement_kind_change_rejects_clauses_that_would_widen_the_
     }));
 
     // WHERE carries over; re-targeting the same kind and the explicit USING
-    // spelling stay available.
-    db_query filtered;
+    // spelling stay available on pg_query.
+    pg_query filtered;
     filtered.where(db_expr::binary(db_expr::column("id", "a"), op_type::equal, db_expr::value(1))).delete_from("users");
     filtered.delete_from("accounts", "a").delete_using("users", "u");
     EXPECT_EQ(compile_sql([&] {
-        return filtered.compile(db_driver::postgresql);
+        return filtered.compile();
     }),
         R"(DELETE FROM "accounts" AS "a" USING "users" AS "u" WHERE ("a"."id" = $1))");
     EXPECT_TRUE(testing::throws_on([&] {
@@ -2588,6 +2599,102 @@ TEST(Ruvia, db_query_limit_and_offset_above_int64_max_throw_on_postgresql_and_co
     const auto maria_literal = both.compile(db_driver::mariadb, db_parameter_mode::literal);
     EXPECT_EQ(maria_literal.sql(), "SELECT * FROM `device` LIMIT 9223372036854775808 OFFSET 18446744073709551615");
     EXPECT_EQ(maria_literal.sql().find('-'), std::string_view::npos);
+}
+
+namespace db_query_compile_time_split_test {
+
+template <typename query_type>
+concept has_distinct_on = requires(query_type& q, const db_expr& e) { q.distinct_on({e}); };
+template <typename query_type>
+concept has_from_function = requires(query_type& q, const db_expr& e) { q.from_function(e, "f"); };
+template <typename query_type>
+concept has_join_function = requires(query_type& q, const db_expr& e) { q.join_function(db_join_type::cross, e, {}, "f"); };
+template <typename query_type>
+concept has_update_from = requires(query_type& q) { q.update_from("src", "s"); };
+template <typename query_type>
+concept has_delete_using = requires(query_type& q) { q.delete_using("src", "s"); };
+template <typename query_type>
+concept compile_accepts_driver = requires(const query_type& q) { q.compile(db_driver::mariadb); };
+
+template <typename expr_type>
+concept has_clock_timestamp = requires { expr_type::clock_timestamp(); };
+template <typename expr_type>
+concept has_interval = requires { expr_type::interval("1 day"); };
+template <typename expr_type>
+concept has_array = requires(const db_expr& e) { expr_type::array({e}); };
+template <typename expr_type>
+concept has_jsonb_set = requires(const db_expr& e) { expr_type::jsonb_set(e, {"k"}, e); };
+template <typename expr_type>
+concept has_member_at_time_zone = requires(const expr_type& e) { e.at_time_zone("UTC"); };
+template <typename expr_type>
+concept has_member_filter = requires(const expr_type& e, const db_predicate& p) { e.filter(p); };
+template <typename expr_type>
+concept has_member_within_group = requires(const expr_type& e, const db_order_term& o) { e.within_group({o}); };
+template <typename expr_type>
+concept has_member_subscript = requires(const expr_type& e) { e.subscript(1); };
+template <typename expr_type>
+concept has_member_ilike = requires(const expr_type& e) { e.ilike("a%"); };
+template <typename expr_type>
+concept has_member_json_get = requires(const expr_type& e) { e.json_get("k"); };
+template <typename options_type>
+concept has_any_unique_key = requires(const options_type& o) { o.any_unique_key_; };
+
+// Portable db_query excludes PostgreSQL-only clauses at compile time.
+static_assert(!has_distinct_on<db_query>);
+static_assert(!has_from_function<db_query>);
+static_assert(!has_join_function<db_query>);
+static_assert(!has_update_from<db_query>);
+static_assert(!has_delete_using<db_query>);
+
+// pg_query exposes PostgreSQL-only clauses and locks compilation to PostgreSQL.
+static_assert(has_distinct_on<pg_query>);
+static_assert(has_from_function<pg_query>);
+static_assert(has_join_function<pg_query>);
+static_assert(has_update_from<pg_query>);
+static_assert(has_delete_using<pg_query>);
+static_assert(!compile_accepts_driver<pg_query>);
+static_assert(compile_accepts_driver<db_query>);
+
+// PostgreSQL-only expression helpers live exclusively in pg_expr.
+static_assert(!has_clock_timestamp<db_expr>);
+static_assert(!has_interval<db_expr>);
+static_assert(!has_array<db_expr>);
+static_assert(!has_jsonb_set<db_expr>);
+static_assert(!has_member_at_time_zone<db_expr>);
+static_assert(!has_member_filter<db_expr>);
+static_assert(!has_member_within_group<db_expr>);
+static_assert(!has_member_subscript<db_expr>);
+static_assert(!has_member_ilike<db_expr>);
+static_assert(!has_member_json_get<db_expr>);
+static_assert(has_clock_timestamp<pg_expr>);
+static_assert(has_interval<pg_expr>);
+static_assert(has_array<pg_expr>);
+static_assert(has_jsonb_set<pg_expr>);
+
+// pg_conflict_options excludes MariaDB's any_unique_key_ flag at compile time.
+static_assert(!has_any_unique_key<pg_conflict_options>);
+static_assert(has_any_unique_key<db_conflict_options>);
+
+}  // namespace db_query_compile_time_split_test
+
+TEST(Ruvia, pg_query_and_pg_expr_compose_postgresql_extensions_cleanly) {
+    pg_query upsert;
+    const borrowed_text target_cols[]{"id"};
+    const db_assignment updates[]{{"payload", pg_expr::json_concat(db_expr::column("payload"), db_expr::excluded("payload"))}};
+    upsert.insert_into("events", {"id", "payload"}, "e")
+        .values({db_expr::value(1), pg_expr::jsonb_build_object({db_expr::value("ts"), pg_expr::clock_timestamp()})})
+        .on_conflict({
+            .conflict_target_ = target_cols,
+            .index_predicate_ = pg_expr::ilike(db_expr::column("kind"), "metric%"),
+            .update_set_ = updates,
+            .update_where_ = pg_expr::json_get_text(db_expr::column("payload", "e"), "locked") != "true",
+        })
+        .returning({db_expr::column("id")});
+    const auto statement = upsert.compile();
+    EXPECT_TRUE(statement.sql().find("\"clock_timestamp\"()") != std::string_view::npos);
+    EXPECT_TRUE(statement.sql().find("ON CONFLICT (\"id\") WHERE (\"kind\" ILIKE ") != std::string_view::npos);
+    EXPECT_TRUE(statement.sql().find("DO UPDATE SET \"payload\" = (\"payload\" || excluded.\"payload\")") != std::string_view::npos);
+    EXPECT_TRUE(statement.sql().find("WHERE ((\"e\".\"payload\" ->> ") != std::string_view::npos);
 }
 
 }  // namespace

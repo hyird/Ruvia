@@ -6,7 +6,7 @@
 // curl -F file=@file.bin http://127.0.0.1:8082/streaming/upload/multipart
 // A chunk borrows reusable reader storage; consume it before the next read.
 
-#include "streaming.h"
+#include "ruvia/streaming.h"
 
 #include <chrono>
 #include <cstddef>
@@ -15,12 +15,12 @@
 #include <string>
 #include <system_error>
 
-#include "app.h"
-#include "borrowed_text.h"
-#include "controller.h"
-#include "http_multipart.h"
-#include "middleware.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/middleware.h"
+#include "ruvia/task_scope.h"
 class streaming_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/streaming")

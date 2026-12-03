@@ -19,11 +19,11 @@
 #include <vector>
 
 #include "backend_client_fixture.h"
-#include "db_executor.h"
-#include "db_query.h"
-#include "db_repository.h"
-#include "event_loop.h"
-#include "stop_token.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/stop_token.h"
 #include "worker_task_fixture.h"
 namespace db_repository_test {
 using namespace ruvia;
@@ -1669,9 +1669,9 @@ static_assert(incrementable_field<decltype(entity_type::column<"id">())>);
 
 template <typename executor_type>
 concept accepts_direct_query = requires(executor_type&& executor, const db_query& query) {
-    { std::forward<executor_type>(executor).query(query) } -> std::same_as<task<db_rows>>;
-    { std::forward<executor_type>(executor).execute(query) } -> std::same_as<task<db_exec_result>>;
-    { std::forward<executor_type>(executor).query_and_count(query, query) } -> std::same_as<task<std::pair<db_rows, std::uint64_t>>>;
+    { std::forward<executor_type>(executor).query(query) } -> std::same_as<scoped_task<db_rows>>;
+    { std::forward<executor_type>(executor).execute(query) } -> std::same_as<scoped_task<db_exec_result>>;
+    { std::forward<executor_type>(executor).query_and_count(query, query) } -> std::same_as<scoped_task<std::pair<db_rows, std::uint64_t>>>;
 };
 static_assert(accepts_direct_query<const db_executor&>);
 static_assert(accepts_direct_query<db_executor>);

@@ -22,22 +22,22 @@
 #include <asio/ssl.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
-#include "blocking_pool.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_header.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "request_stream.h"
-#include "stop_token.h"
-#include "task_scope.h"
-#include "websocket_connection.h"
-#include "websocket_handshake.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_server.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_handshake.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
-#include "http2_hpack.h"
 #include "http_server_fixture.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
@@ -68,9 +68,9 @@ struct observation final {
     unsigned exclusive_{};
     unsigned cancelled_{};
     std::string_view scenario_{"startup"};
-    std::optional<ruvia::task<std::optional<ruvia::websocket_message>>> expired_read_;
+    std::optional<ruvia::scoped_task<std::optional<ruvia::websocket_message>>> expired_read_;
     std::optional<ruvia::websocket> expired_session_;
-    std::optional<ruvia::task<ruvia::websocket_accept_result>> expired_accept_;
+    std::optional<ruvia::scoped_task<ruvia::websocket_accept_result>> expired_accept_;
     std::map<std::string, ruvia::websocket_rejection, std::less<>> rejections_;
     std::map<std::string, session_record, std::less<>> sessions_;
 
@@ -97,7 +97,7 @@ struct request_retirement final {
     }
 };
 
-ruvia::task<void> expect_read_interrupted(ruvia::task<std::optional<ruvia::websocket_message>> read, std::errc expected, bool& interrupted) {
+ruvia::task<void> expect_read_interrupted(ruvia::scoped_task<std::optional<ruvia::websocket_message>> read, std::errc expected, bool& interrupted) {
     try {
         (void)co_await std::move(read);
     } catch (const std::system_error& error) {
@@ -109,7 +109,7 @@ ruvia::task<void> read_to_end(ruvia::websocket& websocket, bool& ended) {
     ended = !(co_await websocket.read()).has_value();
 }
 
-ruvia::task<void> read_operation_to_end(ruvia::task<std::optional<ruvia::websocket_message>> operation, bool& ended) {
+ruvia::task<void> read_operation_to_end(ruvia::scoped_task<std::optional<ruvia::websocket_message>> operation, bool& ended) {
     ended = !(co_await std::move(operation)).has_value();
 }
 

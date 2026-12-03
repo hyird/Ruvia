@@ -17,40 +17,40 @@
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
 
-#include "asio_bridge.h"
-#include "borrowed_text.h"
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
-#include "context.h"
 #include "context_access.h"
-#include "decimal_text.h"
-#include "http1_connection_plan.h"
-#include "http1_server_response.h"
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
-#include "http2_connection.h"
-#include "http_authority.h"
-#include "http_content_negotiation.h"
-#include "http_error.h"
 #include "http_exchange_dispatch.h"
-#include "http_header.h"
-#include "http_request.h"
 #include "http_request_admission.h"
-#include "http_request_body_failure.h"
-#include "http_response.h"
-#include "http_response_stream.h"
 #include "http_tunnel_session.h"
-#include "inbound_buffer.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_stream_dispatch.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/context.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_body_failure.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/websocket_handshake.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "websocket_handshake.h"
 #include "worker_connections.h"
 
 namespace ruvia::detail {
@@ -62,13 +62,10 @@ namespace {
 // deadlines. Returns false when the read ends the connection. Once the preface
 // is complete, the HTTP/1 connection hands its pending bytes to the HTTP/2
 // session and returns its working memory first.
-template <typename stream_type>
-task<bool> read_more_cleartext_http2_preface(stream_type& stream, connection_scanner::entry& scanner_entry, connection_read_buffer& read_buffer) {
+task<bool> read_more_cleartext_http2_preface(server_byte_stream& stream, connection_scanner::entry& scanner_entry, connection_read_buffer& read_buffer) {
     scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
     const auto space = read_buffer.prepare_read();
-    auto read_completion = co_await ruvia::async_asio<std::size_t>([&stream, space](auto handler) mutable {
-        stream.async_read_some(asio::buffer(space), std::move(handler));
-    });
+    auto read_completion = co_await stream.read_some(space);
     if (read_completion.code()) {
         co_return false;
     }
@@ -78,12 +75,11 @@ task<bool> read_more_cleartext_http2_preface(stream_type& stream, connection_sca
 }
 #endif
 
-template <typename stream_type>
-task<http1_session_request_completion> dispatch_http_stream_body_route(http1_route_dispatch<stream_type> d, std::size_t head_bytes, const route_resolution& route_resolution_value, protocol_byte_limit body_limit, std::string_view request_bytes, std::string& pipeline_stash) {
+task<http1_session_request_completion> dispatch_http_stream_body_route(http1_route_dispatch d, std::size_t head_bytes, const route_resolution& route_resolution_value, protocol_byte_limit body_limit, std::string_view request_bytes, std::string& pipeline_stash) {
     const auto body_and_pipeline = http_body_and_pipeline(head_bytes, request_bytes);
 
     std::exception_ptr exception;
-    std::optional<body_reader_binding<stream_body_reader<stream_type>>> body_reader;
+    std::optional<body_reader_binding<stream_body_reader>> body_reader;
     try {
         // The reader's buffers are inbound memory: they count against the
         // connection's and the worker's inbound budgets.
@@ -112,18 +108,19 @@ task<http1_session_request_completion> dispatch_http_stream_body_route(http1_rou
 // one rule of its own: a CONNECT request cannot carry request content. A
 // successful handshake is access-logged through `tail` once its head reaches
 // the transport; a buffered answer is left to the session's ordinary tail.
-[[nodiscard]] http1_response_head_plan prepare_http1_tunnel_response_head_plan(const http_response& head_response, http_protocol_version version, bool udp) {
+[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_tunnel_response_head_plan(const http_response& head_response, http_protocol_version version, bool udp) {
     if (!udp) {
         return prepare_http1_connect_response_head(head_response, version);
     }
     return prepare_http1_connect_udp_response_head(head_response);
 }
 
-template <typename stream_type>
+template <typename concrete_stream_type>
 struct http1_tunnel_upgrade_commit final {
-    using transport_type = http_socket_tunnel_transport<stream_type>;
+    using transport_type = http_socket_tunnel_transport<concrete_stream_type>;
 
-    http1_route_dispatch<stream_type>& dispatch_;
+    http1_route_dispatch& dispatch_;
+    concrete_stream_type& concrete_stream_;
     http_response_tail& tail_;
     bool udp_;
     std::optional<tls_tunnel_output>& tls_output_;
@@ -133,8 +130,13 @@ struct http1_tunnel_upgrade_commit final {
     [[nodiscard]] task<transport_type> operator()(context& context_value, http_response& head_response) const {
         const auto& request = dispatch_.parsed_.request();
         const auto plan = !udp_ && request.known_method() != http_known_method::connect ? prepare_http1_upgrade_response_head(head_response, request) : prepare_http1_tunnel_response_head_plan(head_response, request.protocol_version(), udp_);
+        if (const auto* error = std::get_if<http_response_head_error>(&plan)) {
+            throw make_http1_response_head_exception(*error);
+        }
         http_response_head_buffer head;
-        append_http1_response_head(head_response, head, plan);
+        if (const auto appended = append_http1_response_head(head_response, head, std::get<http1_response_head_plan>(plan)); const auto* error = std::get_if<http_response_head_error>(&appended)) {
+            throw make_http1_response_head_exception(*error);
+        }
         context_access::commit_upgrade(context_value);
         if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), head_response.status(), head.view(), dispatch_.scanner_entry_); ec) {
             throw inbound_transport_error(ec, "CONNECT head write");
@@ -144,11 +146,11 @@ struct http1_tunnel_upgrade_commit final {
     }
 
     [[nodiscard]] transport_type make_transport() const {
-        if constexpr (requires { dispatch_.stream_.next_layer(); }) {
-            tls_output_.emplace(*dispatch_.stream_.native_handle(), dispatch_.stream_.lowest_layer(), dispatch_.base_route_services_.worker(), dispatch_.base_route_services_.connection_lifecycle_value());
+        if constexpr (std::is_same_v<concrete_stream_type, server_tls_stream>) {
+            tls_output_.emplace(*concrete_stream_.native_handle(), concrete_stream_.lowest_layer(), dispatch_.base_route_services_.worker(), dispatch_.base_route_services_.connection_lifecycle_value());
             tls_output_->start();
         }
-        return transport_type(dispatch_.stream_, tls_output_ ? &*tls_output_ : nullptr, &dispatch_.scanner_entry_);
+        return transport_type(concrete_stream_, tls_output_ ? &*tls_output_ : nullptr, &dispatch_.scanner_entry_);
     }
 
     [[nodiscard]] task<websocket_upgrade_attempt<transport_type>> accept_websocket(context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) const {
@@ -166,8 +168,22 @@ struct http1_tunnel_upgrade_commit final {
     }
 };
 
-template <typename stream_type>
-[[nodiscard]] task<std::optional<http1_session_request_completion>> dispatch_http_tunnel_route(http1_route_dispatch<stream_type> d, http_response_tail& tail, const resolved_route& resolved, bool udp, std::string_view pending) {
+template <typename concrete_stream_type>
+[[nodiscard]] task<std::optional<http_response>> start_http1_tunnel_upgrade(http1_route_dispatch& d, concrete_stream_type& concrete_stream, http_response_tail& tail, const resolved_route& resolved, bool udp, std::string_view pending, std::optional<tls_tunnel_output>& tls_output) {
+    const http1_tunnel_upgrade_commit<concrete_stream_type> commit{
+        .dispatch_ = d,
+        .concrete_stream_ = concrete_stream,
+        .tail_ = tail,
+        .udp_ = udp,
+        .tls_output_ = tls_output,
+    };
+    auto commit_websocket = [commit](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) {
+        return commit.accept_websocket(context_value, endpoint, headers);
+    };
+    return execute_tunnel_upgrade_session<http_socket_tunnel_transport<concrete_stream_type>>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, udp, pending, commit, std::move(commit_websocket));
+}
+
+[[nodiscard]] task<std::optional<http1_session_request_completion>> dispatch_http_tunnel_route(http1_route_dispatch d, http_response_tail& tail, const resolved_route& resolved, bool udp, std::string_view pending) {
     if (d.parsed_.body_plan().framing().requires_consumption()) {
         // A generated rejection does not inherit the negotiated coding promise.
         tail.disable_response_coding();
@@ -177,7 +193,7 @@ template <typename stream_type>
     // The pending bytes remain owned by the HTTP input budget until acceptance
     // hands them to the tunnel. A refusal uses the ordinary framed sink; its
     // peer monitor starts only when that refusal is actually committed.
-    http_lazy_buffered_body_route_state<stream_type> body_state;
+    http_lazy_buffered_body_route_state body_state;
     if (const auto setup_failure = try_prepare_http_lazy_buffered_body_route(body_state, d, protocol_byte_limit::unlimited(), pending)) {
         std::rethrow_exception(setup_failure);
     }
@@ -187,7 +203,7 @@ template <typename stream_type>
     d.base_route_services_.bind_stop_token(request_stop_token);
     http_response_head_buffer refusal_head;
     const auto refusal_plan = plan_http1_response_stream(d.parsed_, http1_close_policy::close_after_response, http1_request_body_consumption::complete);
-    response_stream_sink<stream_type> refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, refusal_plan, refusal_plan, body_state.body(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
+    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, refusal_plan, refusal_plan, body_state.body(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
     auto refusal_writer = make_response_stream_writer(refusal_sink);
     if (is_request_stream_tunnel_route(resolved.route())) {
         d.base_route_services_.bind_response_stream(refusal_writer);
@@ -197,17 +213,9 @@ template <typename stream_type>
     // a handler failure that execute_tunnel_upgrade_session surfaces.
     std::optional<http_response> buffered;
     std::exception_ptr failure;
-    const http1_tunnel_upgrade_commit<stream_type> commit{
-        .dispatch_ = d,
-        .tail_ = tail,
-        .udp_ = udp,
-        .tls_output_ = tls_output,
-    };
-    auto commit_websocket = [&commit](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) {
-        return commit.accept_websocket(context_value, endpoint, headers);
-    };
     try {
-        buffered = co_await execute_tunnel_upgrade_session<http_socket_tunnel_transport<stream_type>>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, udp, pending, commit, commit_websocket);
+        auto upgrade_task = d.stream_.is_tls() ? start_http1_tunnel_upgrade<server_tls_stream>(d, d.stream_.tls(), tail, resolved, udp, pending, tls_output) : start_http1_tunnel_upgrade<inbound_socket_stream>(d, d.stream_.plain(), tail, resolved, udp, pending, tls_output);
+        buffered = co_await std::move(upgrade_task);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -245,37 +253,44 @@ template <typename stream_type>
 // through `tail` once its handshake reaches the transport, then transfers
 // transport ownership to the websocket session, so no HTTP request completion
 // remains.
-template <typename stream_type>
+template <typename concrete_stream_type>
 struct http1_websocket_upgrade_commit final {
-    http1_route_dispatch<stream_type>& dispatch_;
+    http1_route_dispatch& dispatch_;
+    concrete_stream_type& concrete_stream_;
     http_response_tail& tail_;
     const websocket_route_endpoint& websocket_endpoint_;
 
-    [[nodiscard]] task<websocket_upgrade_commit<stream_type>> operator()(context& context_value, std::span<const http_header_view> response_headers_value) const {
+    [[nodiscard]] task<websocket_upgrade_commit<concrete_stream_type>> operator()(context& context_value, std::span<const http_header_view> response_headers_value) const {
         const auto handshake = prepare_http1_websocket_handshake(dispatch_.parsed_.request(), {.supported_subprotocols_ = websocket_endpoint_.subprotocols(), .response_headers_ = response_headers_value, .deflate_ = websocket_endpoint_.deflate()});
         context_access::commit_upgrade(context_value);
         if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), http_status::switching_protocols, &handshake, dispatch_.scanner_entry_); ec) {
             throw inbound_transport_error(ec, "WebSocket handshake write");
         }
         tail_.record_access(dispatch_.options_.access_log_, http_status::switching_protocols);
-        co_return websocket_upgrade_commit<stream_type>(dispatch_.stream_, handshake.compression(), handshake.subprotocol());
+        co_return websocket_upgrade_commit<concrete_stream_type>(concrete_stream_, handshake.compression(), handshake.subprotocol());
     }
 };
 
-template <typename stream_type>
-task<std::optional<http1_session_request_completion>> dispatch_http_websocket_route(http1_route_dispatch<stream_type> d, http_response_tail& tail, const resolved_route& resolved, std::string_view pending_frames) {
+template <typename concrete_stream_type>
+[[nodiscard]] task<std::optional<http_response>> start_http1_websocket_upgrade(http1_route_dispatch& d, concrete_stream_type& concrete_stream, http_response_tail& tail, const resolved_route& resolved, const websocket_route_endpoint& websocket_endpoint, std::string_view pending_frames) {
+    return execute_websocket_upgrade_session<concrete_stream_type>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, pending_frames,
+        http1_websocket_upgrade_commit<concrete_stream_type>{
+            .dispatch_ = d,
+            .concrete_stream_ = concrete_stream,
+            .tail_ = tail,
+            .websocket_endpoint_ = websocket_endpoint,
+        });
+}
+
+task<std::optional<http1_session_request_completion>> dispatch_http_websocket_route(http1_route_dispatch d, http_response_tail& tail, const resolved_route& resolved, std::string_view pending_frames) {
     const auto& websocket_endpoint = *resolved.route().endpoint().websocket();
     const auto handshake_validation = validate_http1_websocket_handshake(d.parsed_.request(), d.parsed_.body_plan(), websocket_endpoint.handshake_validation());
     if (const auto* failure = std::get_if<websocket_handshake_error>(&handshake_validation)) {
         d.response_ = co_await respond_websocket_handshake_failure(d.routes_, d.parsed_.request(), *failure, d.base_route_services_, tail);
         co_return close_with_framework_response(d.response_, d.parsed_.connection_plan());
     }
-    auto buffered = co_await execute_websocket_upgrade_session<stream_type>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, pending_frames,
-        http1_websocket_upgrade_commit<stream_type>{
-            .dispatch_ = d,
-            .tail_ = tail,
-            .websocket_endpoint_ = websocket_endpoint,
-        });
+    auto upgrade_task = d.stream_.is_tls() ? start_http1_websocket_upgrade<server_tls_stream>(d, d.stream_.tls(), tail, resolved, websocket_endpoint, pending_frames) : start_http1_websocket_upgrade<inbound_socket_stream>(d, d.stream_.plain(), tail, resolved, websocket_endpoint, pending_frames);
+    auto buffered = co_await std::move(upgrade_task);
     if (buffered) {
         d.response_ = std::move(*buffered);
         co_return finalize_closing_route_response(d.response_, d.parsed_.connection_plan());
@@ -365,8 +380,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
 
 }  // namespace
 
-template <typename stream_type>
-task<http_connection_close> worker_connections::run_stream(http_server_session_config& listener_value, stream_type& stream, tcp_socket_type& socket, context_services base_route_services) {
+task<http_connection_close> worker_connections::run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, context_services base_route_services) {
     // Resident connection identity (held for the whole connection): the scanner
     // entry, the keep-alive request sequence, the remote address, and the
     // inbound buffer budget. Everything a request needs beyond that is held
@@ -388,7 +402,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
     base_route_services = base_route_services.with_inbound_buffers(connection_buffers);
     base_route_services.bind_routes(routes_);
     http1_request_sequence request_sequence(options_.server_.max_requests_per_connection_, state_);
-    http1_connection_session<stream_type> session{
+    http1_connection_session session{
         .listener_ = listener_value,
         .stream_ = stream,
         .scanner_entry_ = scanner_entry,
@@ -403,7 +417,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
     // arrives while the connection holds no work set (see the idle wait below).
     std::array<char, idle_resident_read_bytes> idle_read_buffer;
 
-    if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>) {
+    if (!stream.is_tls()) {
         enable_plain_tcp_sync_write(socket);
     }
     for (;;) {
@@ -418,9 +432,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
         // Idle wait for the next keep-alive request uses idle_timeout;
         // the connection's first request uses request_header_timeout.
         scanner_entry.read_request_head(session.served_keepalive_request_ ? connection_scanner::phase::idle : connection_scanner::phase::reading_initial);
-        auto idle_completion = co_await ruvia::async_asio<std::size_t>([&stream, &idle_read_buffer](auto handler) mutable {
-            stream.async_read_some(asio::buffer(idle_read_buffer), std::move(handler));
-        });
+        auto idle_completion = co_await stream.read_some(idle_read_buffer);
         const auto idle_ec = idle_completion.code();
         const auto idle_bytes = idle_completion.value();
         // A clean peer end or timeout is answered as in the request read loop.
@@ -437,7 +449,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
             auto commit = [&](std::size_t extra_bytes) noexcept {
                 work_set->read_buffer_.commit_read(extra_bytes);
             };
-            if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>) {
+            if (!stream.is_tls()) {
                 (void)stream.drain_non_blocking_into(prepare, commit);
             } else {
                 (void)stream.drain_buffered_into(prepare, commit);
@@ -458,7 +470,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
             // The HTTP/1 request channels pointed into serve_requests' frame.
             auto http2_services = base_route_services;
             http2_services.bind_request_channels({});
-            co_return co_await run_http2_sans_io_session(stream, routes_, http2_sans_io_session_context(std::move(http2_services), options_, scanner_entry), pending_input);
+            co_return co_await run_http2_sans_io_session(stream.plain(), routes_, http2_sans_io_session_context(std::move(http2_services), options_, scanner_entry), pending_input);
         }
 #endif
     }
@@ -469,8 +481,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
 // work set and waits for the next request), cleartext_http2 on a complete
 // prior-knowledge preface, or how the connection closes. One frame per active
 // period: a pipelined burst stays in it.
-template <typename stream_type>
-task<std::variant<http1_serve_handoff, http_connection_close>> worker_connections::serve_requests(http1_connection_session<stream_type>& session, connection_work_set& work_set) {
+task<std::variant<http1_serve_handoff, http_connection_close>> worker_connections::serve_requests(http1_connection_session& session, connection_work_set& work_set) {
     auto& stream = session.stream_;
     auto& listener_value = session.listener_;
     auto& scanner_entry = session.scanner_entry_;
@@ -481,7 +492,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
     const auto& admission_policy = session.admission_policy_;
     const auto& file_output = session.file_output_;
     const auto remote_address = session.remote_address_;
-    constexpr bool plain_tcp = std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>;
+    const bool plain_tcp = !stream.is_tls();
     const auto* redirect = plain_tcp ? listener_value.redirect() : nullptr;
     auto& read_buffer = work_set.read_buffer_;
     auto& parsed_value = work_set.parsed_;
@@ -494,7 +505,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
     for (;;) {
         // Pipelined responses held back for one coalesced write. Bound to the
         // work set, which keeps any held output until it is written.
-        http1_response_output<stream_type> response_output(stream, response_head, work_set.deferred_access_, options_.access_log_, base_route_services.get_connection_info().remote().address(), scanner_entry);
+        http1_response_output response_output(stream, response_head, work_set.deferred_access_, options_.access_log_, base_route_services.get_connection_info().remote().address(), scanner_entry);
 
         // Work-set storage outlives this arena. Reset the parser for the next
         // request, releasing its descriptor block, on every exit (including
@@ -529,7 +540,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
         for (;;) {
             if (!read_buffer.empty()) {
 #if defined(RUVIA_ENABLE_HTTP2)
-                if constexpr (plain_tcp) {
+                if (plain_tcp) {
                     // The client preface must be the first bytes of the connection
                     // (RFC 9113 section 3.4). auto_https reserves the cleartext
                     // listener for HTTP/1 redirects, and a connection that already
@@ -636,8 +647,8 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                         break;
                     }
 
-                    const auto make_route_dispatch = [&]() -> http1_route_dispatch<stream_type> {
-                        return http1_route_dispatch<stream_type>{
+                    const auto make_route_dispatch = [&]() -> http1_route_dispatch {
+                        return http1_route_dispatch{
                             .stream_ = stream,
                             .scanner_entry_ = scanner_entry,
                             .parsed_ = parsed_value,
@@ -659,7 +670,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                         auto route_dispatch = make_route_dispatch();
                         auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(route_dispatch, admission->tail(), *resolved, admission->udp_tunnel(), pending) : co_await dispatch_http_websocket_route(route_dispatch, admission->tail(), *resolved, pending);
                         if (!completion) {
-                            co_return endpoint_kind == http_request_endpoint::websocket&& stream.lowest_layer().is_open() ? http_connection_close::linger : http_connection_close::abort;
+                            co_return endpoint_kind == http_request_endpoint::websocket&& stream.raw_socket().is_open() ? http_connection_close::linger : http_connection_close::abort;
                         }
                         request_completion.emplace(std::move(*completion));
                         break;
@@ -683,7 +694,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                         bool preread_known_body = false;
                         std::size_t preread_body_bytes = 0;
                         std::optional<request_body_loader> preread_loader;
-                        http_lazy_buffered_body_route_state<stream_type> body_state;
+                        http_lazy_buffered_body_route_state body_state;
                         std::optional<context_services> body_route_services;
                         if (has_body) {
                             const auto body_and_pipeline = http_body_and_pipeline(request_head_bytes, buffer_view);
@@ -723,10 +734,8 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
 
                 if (const auto* failure = head.get_if<http1_server_request_parse_failure>()) {
                     base_route_services.set_connection_close_reason(connection_close_reason::protocol_error);
-                    if constexpr (plain_tcp) {
-                        if (redirect == nullptr && ruvia::should_drop_invalid_cleartext_http1_input(buffer_view, failure->error())) {
-                            co_return http_connection_close::abort;
-                        }
+                    if (plain_tcp && redirect == nullptr && ruvia::should_drop_invalid_cleartext_http1_input(buffer_view, failure->error())) {
+                        co_return http_connection_close::abort;
                     }
                     request_rejection = http_request_rejection::error(make_http_protocol_error(failure->error()));
                     break;
@@ -760,9 +769,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                 throw std::logic_error("HTTP/1 request head filled the read buffer unrejected");
             }
 
-            auto read_completion = co_await ruvia::async_asio<std::size_t>([&stream, read_space](auto handler) mutable {
-                stream.async_read_some(asio::buffer(read_space), std::move(handler));
-            });
+            auto read_completion = co_await stream.read_some(read_space);
             const auto ec = read_completion.code();
             const auto bytes_read = read_completion.value();
             if (ec) {
@@ -816,13 +823,17 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
             std::optional<http1_response_write_start> started_write;
             bool file_response = false;
             bool head_failure_recovered = false;
-            std::optional<http1_file_response_body<stream_type>> file_body;
+            std::optional<http1_file_response_body> file_body;
             for (;;) {
                 const auto preparation = tail.prepare(response, options_, services.worker());
                 const auto* ready = preparation.ready();
                 const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options_, routes_value, services);
                 if (prepared.recovered_) {
-                    connection_plan = commit_http1_final_response(response, connection_plan);
+                    const auto committed = commit_http1_final_response(response, connection_plan);
+                    if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
+                        throw make_http1_response_head_exception(*error);
+                    }
+                    connection_plan = std::get<http1_request_connection_plan>(committed);
                     request_completion = request_completion->with_buffered_connection_plan(connection_plan);
                     connection_plan = request_completion->connection_plan();
                 }
@@ -845,7 +856,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                     // The first file chunk is read (and the file validated)
                     // before its head leaves, so a file that cannot be served
                     // still gets an error response.
-                    file_body.emplace(response, file_output);
+                    file_body.emplace(response, file_output, !plain_tcp);
                     if (!(co_await file_body->start(*planned_response))) {
                         const auto& file_failure = *file_body->failure();
                         options_.connection_failure_.invoke(remote_address, file_failure.fault());
@@ -947,10 +958,5 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
         request_pipelined = true;
     }
 }
-
-template task<http_connection_close> worker_connections::run_stream<inbound_socket_stream>(http_server_session_config&, inbound_socket_stream&, tcp_socket_type&, context_services);
-template task<http_connection_close> worker_connections::run_stream<server_tls_stream>(http_server_session_config&, server_tls_stream&, tcp_socket_type&, context_services);
-template task<std::variant<http1_serve_handoff, http_connection_close>> worker_connections::serve_requests<inbound_socket_stream>(http1_connection_session<inbound_socket_stream>&, connection_work_set&);
-template task<std::variant<http1_serve_handoff, http_connection_close>> worker_connections::serve_requests<server_tls_stream>(http1_connection_session<server_tls_stream>&, connection_work_set&);
 
 }  // namespace ruvia::detail

@@ -11,10 +11,10 @@
 #include <vector>
 
 #include "backend_client_fixture.h"
-#include "db_executor.h"
-#include "event_loop.h"
-#include "stop_token.h"
-#include "task_scope.h"
+#include "ruvia/db_executor.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
 namespace pipeline_test {

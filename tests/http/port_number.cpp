@@ -9,10 +9,10 @@
 #include <string_view>
 #include <utility>
 
-#include "borrowed_text.h"
-#include "http_authority.h"
-#include "http_request.h"
-#include "http_uri.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_uri.h"
 
 TEST(Ruvia, port_number_rejects_wide_inputs_without_changing_an_existing_origin) {
     const auto rejects = [](auto input) {

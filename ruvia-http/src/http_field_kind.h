@@ -8,7 +8,7 @@
 #include <span>
 #include <string_view>
 
-#include "http_header.h"
+#include "ruvia/http_header.h"
 
 namespace ruvia::detail {
 

@@ -1,4 +1,4 @@
-#include "stop_token.h"
+#include "ruvia/stop_token.h"
 
 #include <gtest/gtest.h>
 
@@ -30,13 +30,13 @@
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 
-#include "asio_bridge.h"
-#include "event_loop.h"
-#include "failure_report.h"
-#include "move_only_function.h"
-#include "operation_options.h"
-#include "task.h"
-#include "worker_runtime.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_runtime.h"
 
 namespace stop_token_test {
 

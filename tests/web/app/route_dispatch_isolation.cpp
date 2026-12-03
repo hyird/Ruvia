@@ -11,16 +11,16 @@
 
 #include <asio/io_context.hpp>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "request_stream.h"
-#include "server_connection.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/server_connection.h"
 namespace route_dispatch_isolation_test {
 
 using namespace std::chrono_literals;

@@ -22,21 +22,21 @@
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 
-#include "asio_bridge.h"
 #include "connection_scanner.h"
 #include "duplex_byte_transport.h"
-#include "http_tunnel.h"
-#include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "io_operation.h"
-#include "lifetimebound.h"
-#include "operation_scope.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "server_options.h"
-#include "task.h"
-#include "task_scope.h"
 #include "transport_stream_end.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
 
 namespace ruvia::detail {
 
@@ -278,12 +278,12 @@ private:
     static void wake_read(void* raw) noexcept;
     static void abort_thunk_default(void* raw) noexcept;
 
-    [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
-    [[nodiscard]] static task<void> finish_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static scoped_task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static scoped_task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
+    [[nodiscard]] static scoped_task<void> finish_thunk(void* raw, operation_options operation);
     static void abort_thunk(void* raw, bool malformed) noexcept;
-    [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
+    [[nodiscard]] static scoped_task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static scoped_task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
 
     void require_active() const;
     [[nodiscard]] task<bool> read_some();

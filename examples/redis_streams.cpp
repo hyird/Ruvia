@@ -13,11 +13,11 @@
 #include <iostream>
 #include <string>
 
-#include "app.h"
 #include "backend_config.h"
-#include "controller.h"
-#include "middleware.h"
-#include "redis_executor.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/redis_executor.h"
 
 namespace {
 
@@ -37,7 +37,7 @@ private:
     ruvia::task<ruvia::http_response> setup(ruvia::context& c) {
         // Commands without a typed convenience API still use the same bounded
         // pool, cancellation token, owning standard results, and error handling.
-        auto created = co_await c.redis().command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
+        auto created = co_await ruvia::redis(c).command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
         // command() returns Redis error replies as values; BUSYGROUP means the
         // group already exists and is reported, never recreated.
         if (created.is_error()) {
@@ -51,12 +51,12 @@ private:
 
     ruvia::task<ruvia::http_response> publish(ruvia::context& c) {
         const auto body = co_await c.request().body_text();
-        auto result_value = co_await c.redis().command("XADD", stream_key, "*", "body", body);
+        auto result_value = co_await ruvia::redis(c).command("XADD", stream_key, "*", "body", body);
         co_return c.text(result_value.string());
     }
 
     ruvia::task<ruvia::http_response> consume(ruvia::context& c) {
-        auto redis = c.redis().with_options({.timeout_ = std::chrono::seconds(2)});
+        auto redis = ruvia::redis(c).with_options({.timeout_ = std::chrono::seconds(2)});
         // ">" requests never-delivered entries. A real consumer also reclaims
         // abandoned pending work (XAUTOCLAIM) and makes its effects idempotent.
         const std::array<ruvia::redis_stream_read_view, 1> streams{{{stream_key, ">"}}};
@@ -91,7 +91,10 @@ int main() {
         auto config = example::redis_config(env_value);
         // Blocking readers do not occupy ordinary command connections.
         config.blocking_pool_size_per_worker_ = 2;
-        app.workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).listen({.address_ = "127.0.0.1", .http_ = 8095}).redis({.config_ = config}).run();
+        ruvia::use_redis(app, config)
+            .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .listen({.address_ = "127.0.0.1", .http_ = 8095})
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

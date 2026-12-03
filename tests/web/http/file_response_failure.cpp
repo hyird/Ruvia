@@ -22,11 +22,11 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_server.h"
 #include "worker_task_fixture.h"
 // A file body that fails before its head is sent is answered with an error
 // response, and only real faults reach the connection failure channel. The

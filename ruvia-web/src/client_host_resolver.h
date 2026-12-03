@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "dns_resolver.h"
+#include "ruvia/dns_resolver.h"
 #include "startup_config.h"
 
 namespace ruvia::detail {

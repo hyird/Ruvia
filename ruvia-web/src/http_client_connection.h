@@ -14,21 +14,21 @@
 #include "http2_client_session.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_io_buffer.h"
-#include "http_priority.h"
-#include "ip_address.h"
-#include "operation_options.h"
-#include "pool_lease.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "worker_ref.h"
-#include "worker_signal.h"
-#include "worker_timer.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http2_connection.h"
-#include "http2_frame.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
 #endif
 
 namespace ruvia::detail {
@@ -65,7 +65,7 @@ public:
         // promised. A stream timeout without a read since then evicts the
         // session instead of only resetting the stream.
         std::uint64_t input_mark_{0};
-        std::uint32_t stream_id_{0};
+        http_stream_id stream_id_{0};
         // Borrowed from the request or push driver while registered.
         const operation_deadline* timeout_{nullptr};
         std::string_view request_target_;
@@ -195,7 +195,7 @@ public:
 
     // http2_client_session handler.
     void on_http2_event(http2_event& event);
-    [[nodiscard]] task<void> deliver_http2_informational(std::uint32_t stream_id);
+    [[nodiscard]] task<void> deliver_http2_informational(http_stream_id stream_id);
     [[nodiscard]] std::optional<timeout_duration> http2_write_timeout() const noexcept;
     void on_http2_failure(const client_transport_result& transport, std::exception_ptr failure) noexcept;
     // http2_client_session handler: request-stream capacity grew, or the last
@@ -245,7 +245,7 @@ private:
         std::uint64_t cancellation_id_{};
         http2_state_waiter* next_{};
     };
-    [[nodiscard]] http2_stream* find_http2_stream(std::uint32_t stream_id) noexcept;
+    [[nodiscard]] http2_stream* find_http2_stream(http_stream_id stream_id) noexcept;
     [[nodiscard]] http2_stream* find_http2_request(std::uint64_t request_id) noexcept;
     [[nodiscard]] bool http2_exchange_complete(const http2_stream& stream) noexcept;
     void fail_http2_stream(http2_stream& stream, std::exception_ptr failure, bool reset_stream) noexcept;
@@ -266,9 +266,9 @@ private:
     // connection is in use and retired with the pool.
     [[nodiscard]] task<void> watch_idle_http1();
 #ifdef RUVIA_ENABLE_HTTP2
-    void publish_http2_head(http2_stream& stream, http2_response_head_event& event);
-    void consume_http2_data(std::uint32_t stream_id, std::string_view bytes, http_received_data_credit credit);
-    void finish_http2_message(std::uint32_t stream_id, http2_message_end_event& end);
+    void publish_http2_head(http2_stream& stream, http_stream_response_head_event& event);
+    void consume_http2_data(http_stream_id stream_id, std::string_view bytes, http_received_data_credit credit);
+    void finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end);
     [[nodiscard]] task<bool> send_http2_request_data(http2_stream& stream, std::string_view bytes, http2_end_stream end_stream, const http_client_output_queue* upload = nullptr);
     [[nodiscard]] task<void> stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload);
     // The one wait for a previous HTTP/2 generation to retire: its session and

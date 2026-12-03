@@ -21,17 +21,17 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_client.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_client.h"
+#include "ruvia/streaming.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
-#include "worker_timer.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_frame.h"
-#include "http2_hpack.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_hpack.h"
 #endif
 // Inbound buffer budgets on the streamed request body and CONNECT tunnel
 // paths. This executable owns its application with small inbound budgets.

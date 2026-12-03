@@ -1,4 +1,4 @@
-#include "http2_connection.h"
+#include "ruvia/http2_connection.h"
 
 #include <gtest/gtest.h>
 
@@ -20,9 +20,9 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http2_hpack.h"
-#include "http_response.h"
-#include "http_response_stream.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
 
 namespace {
 
@@ -147,7 +147,7 @@ ruvia::http2_connection prepared_client() {
     auto client = ruvia::http2_connection::client({});
     (void)ruvia::test::drain_output(client);
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-    if (!std::holds_alternative<std::uint32_t>(submitted)) {
+    if (!std::holds_alternative<ruvia::http_stream_id>(submitted)) {
         throw std::logic_error("test request was not submitted");
     }
     (void)ruvia::test::drain_output(client);
@@ -158,7 +158,7 @@ ruvia::http2_connection prepared_client_method(std::string_view method) {
     auto client = ruvia::http2_connection::client({});
     (void)ruvia::test::drain_output(client);
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = method, .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-    if (!std::holds_alternative<std::uint32_t>(submitted)) {
+    if (!std::holds_alternative<ruvia::http_stream_id>(submitted)) {
         throw std::logic_error("test request was not submitted");
     }
     (void)ruvia::test::drain_output(client);
@@ -167,14 +167,14 @@ ruvia::http2_connection prepared_client_method(std::string_view method) {
 
 struct data_output_observations final {
     struct entry_type final {
-        std::uint32_t stream_id_{};
+        ruvia::http_stream_id stream_id_{};
         std::size_t payload_bytes_{};
     };
     std::array<entry_type, 4> entries_{};
     std::size_t count_{};
     bool overflow_{};
 
-    static void observe(void* context, std::uint32_t stream_id, std::size_t payload_bytes) noexcept {
+    static void observe(void* context, ruvia::http_stream_id stream_id, std::size_t payload_bytes) noexcept {
         auto& self = *static_cast<data_output_observations*>(context);
         if (self.count_ == self.entries_.size()) {
             self.overflow_ = true;
@@ -184,7 +184,7 @@ struct data_output_observations final {
     }
 };
 
-ruvia::http_submit_status submit_buffered_response(ruvia::http2_connection& server, std::uint32_t stream_id, const ruvia::http_response& response) {
+ruvia::http_submit_status submit_buffered_response(ruvia::http2_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response) {
     std::variant<ruvia::http_buffered_response_write_plan, ruvia::http_response_head_error> head = ruvia::http_response_head_error::response_plan_mismatch;
     for (const auto method : {ruvia::http_known_method::get, ruvia::http_known_method::post, ruvia::http_known_method::options, ruvia::http_known_method::head, ruvia::http_known_method::put, ruvia::http_known_method::delete_, ruvia::http_known_method::patch, ruvia::http_known_method::connect, ruvia::http_known_method::unknown}) {
         head = server.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(method, response));
@@ -238,13 +238,13 @@ TEST(Ruvia, http2_public_request_submission_exposes_one_exclusive_success_or_fai
         EXPECT_TRUE(*failure == ruvia::http_submit_status::peer_capability_unavailable);
     }
     const auto regular = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"});
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(regular));
-    if (const auto* submitted = std::get_if<std::uint32_t>(&regular)) {
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(regular));
+    if (const auto* submitted = std::get_if<ruvia::http_stream_id>(&regular)) {
         EXPECT_EQ(*submitted, std::uint32_t{1});
     }
     const auto connect = client.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "example.test:443"});
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(connect));
-    if (const auto* submitted = std::get_if<std::uint32_t>(&connect)) {
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(connect));
+    if (const auto* submitted = std::get_if<ruvia::http_stream_id>(&connect)) {
         EXPECT_EQ(*submitted, std::uint32_t{3});
     }
     auto server = ruvia::http2_connection::server();
@@ -349,7 +349,7 @@ TEST(Ruvia, http2_public_client_refused_stream_reports_request_unprocessed) {
     }
     EXPECT_TRUE(unprocessed);
     EXPECT_TRUE(!client.connection_error().has_value());
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"})));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"})));
 
     auto started = prepared_client();
     auto started_wire = client_response_wire("", false, false);
@@ -359,7 +359,7 @@ TEST(Ruvia, http2_public_client_refused_stream_reports_request_unprocessed) {
     while (auto event = started.next_event()) {
         EXPECT_TRUE(event->request_unprocessed() == nullptr);
         if (const auto* closed = event->stream_closed()) {
-            reset = closed->error() == ruvia::http2_error_code::refused_stream;
+            reset = closed->error_as<ruvia::http2_error_code>() == ruvia::http2_error_code::refused_stream;
         }
     }
     EXPECT_TRUE(reset);
@@ -688,15 +688,15 @@ TEST(Ruvia, http2_public_queued_request_reset_preserves_later_compressed_fields)
     const std::array fields{ruvia::http_header_view{"x-repeated", "shared across request streams"}};
     const ruvia::http_request_head_view request{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/repeated", .headers_ = fields};
     const auto first = client.submit_request_head(request);
-    ASSERT_TRUE(std::holds_alternative<std::uint32_t>(first));
-    ASSERT_TRUE(client.submit_reset(std::get<std::uint32_t>(first), ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(first));
+    ASSERT_TRUE(client.submit_reset(std::get<ruvia::http_stream_id>(first), ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
     const auto second = client.submit_request_head(request);
-    ASSERT_TRUE(std::holds_alternative<std::uint32_t>(second));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(second));
     relay.transfer(client, server);
     bool received_second = false;
     while (auto event = server.next_event()) {
         if (auto* head = event->request_head()) {
-            if (head->stream_id() == std::get<std::uint32_t>(second)) {
+            if (head->stream_id() == std::get<ruvia::http_stream_id>(second)) {
                 const auto decoded = head->build_request();
                 EXPECT_EQ(decoded.header("x-repeated"), std::optional<std::string_view>{"shared across request streams"});
                 received_second = true;
@@ -728,7 +728,7 @@ TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
         decoder.set_max_dynamic_table_size(std::min(capacity, std::uint32_t{4096}));
         for (unsigned round = 0; round != 3; ++round) {
             const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/table"});
-            ASSERT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
+            ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
             relay.transfer(client, server);
             auto event = server.next_event();
             auto* head = event ? event->request_head() : nullptr;
@@ -767,7 +767,7 @@ TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed)
     const std::array credentials{ruvia::http_header_view{"authorization", "Bearer test-only"}, ruvia::http_header_view{"proxy-authorization", "Basic dGVzdC1vbmx5"}, ruvia::http_header_view{"cookie", "test-only=value"}};
     for (unsigned round = 0; round != 2; ++round) {
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/private", .headers_ = credentials});
-        ASSERT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
         const auto request_wire = ruvia::test::drain_output(client);
         const auto request_block = single_header_block(request_wire);
         for (const auto& field : credentials) {
@@ -1348,7 +1348,7 @@ TEST(Ruvia, http2_public_request_views_survive_connection_move_assignment) {
 TEST(Ruvia, http2_public_stream_receive_status_is_a_read_only_snapshot) {
     auto client = ruvia::http2_connection::client({});
     const auto stream_id = client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming()});
-    ASSERT_TRUE(std::holds_alternative<std::uint32_t>(stream_id));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(stream_id));
     (void)ruvia::test::drain_output(client);
     EXPECT_TRUE(client.stream_receive_status(1) == ruvia::http2_stream_receive_status::open);
     EXPECT_TRUE(client.stream_receive_status(3) == ruvia::http2_stream_receive_status::closed);
@@ -1521,7 +1521,7 @@ TEST(Ruvia, http2_public_terminate_sends_goaway_with_error_code) {
         EXPECT_EQ(goaways.front().error_code_, 0U);
         EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::no_error);
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-        EXPECT_FALSE(std::holds_alternative<std::uint32_t>(submitted));
+        EXPECT_FALSE(std::holds_alternative<ruvia::http_stream_id>(submitted));
     }
 }
 
@@ -1831,8 +1831,8 @@ TEST(Ruvia, http2_public_malformed_response_streams_do_not_consume_server_abuse_
     std::array<std::uint32_t, 32> stream_ids{};
     for (auto& stream_id : stream_ids) {
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-        EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
-        if (const auto* id = std::get_if<std::uint32_t>(&submitted)) {
+        EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        if (const auto* id = std::get_if<ruvia::http_stream_id>(&submitted)) {
             stream_id = *id;
         }
     }
@@ -1860,11 +1860,11 @@ TEST(Ruvia, http2_public_data_submission_stops_after_connection_failure) {
             append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, blocked_window ? std::string_view(zero_window.data(), zero_window.size()) : std::string_view{});
             EXPECT_TRUE(client.feed(settings) == ruvia::http2_feed_status::accepted);
             const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
-            EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
-            if (!std::holds_alternative<std::uint32_t>(submitted)) {
+            EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+            if (!std::holds_alternative<ruvia::http_stream_id>(submitted)) {
                 continue;
             }
-            const auto stream_id = std::get<std::uint32_t>(submitted);
+            const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
             (void)ruvia::test::drain_output(client);
 
             std::string invalid_ping;
@@ -1894,11 +1894,11 @@ TEST(Ruvia, http2_public_data_submission_continues_existing_stream_during_gracef
         append_peer_settings(settings);
         EXPECT_TRUE(client.feed(settings) == ruvia::http2_feed_status::accepted);
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
-        EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
-        if (!std::holds_alternative<std::uint32_t>(submitted)) {
+        EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        if (!std::holds_alternative<ruvia::http_stream_id>(submitted)) {
             continue;
         }
-        const auto stream_id = std::get<std::uint32_t>(submitted);
+        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
         if (peer_goaway) {
             constexpr std::array<char, 8> payload{0, 0, 0, 1, 0, 0, 0, 0};
             std::string goaway;
@@ -2015,11 +2015,11 @@ TEST(Ruvia, http2_public_failed_connection_retires_peer_finished_tunnel) {
     {
         auto client = ruvia::http2_connection::client({});
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "example.test:443"});
-        EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
-        if (!std::holds_alternative<std::uint32_t>(submitted)) {
+        EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        if (!std::holds_alternative<ruvia::http_stream_id>(submitted)) {
             return;
         }
-        const auto stream_id = std::get<std::uint32_t>(submitted);
+        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
         std::string wire;
         append_peer_settings(wire);
         std::string block;
@@ -2103,7 +2103,7 @@ TEST(Ruvia, http2_public_informational_metadata_does_not_frame_or_leak_into_fina
     for (const std::string_view length : {"0", "123"}) {
         auto client = prepared_client();
         const auto following = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"});
-        EXPECT_TRUE(std::holds_alternative<std::uint32_t>(following) && std::get<std::uint32_t>(following) == 3);
+        EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(following) && std::get<ruvia::http_stream_id>(following) == 3);
         std::string wire;
         append_peer_settings(wire);
         std::string block;
@@ -2218,7 +2218,7 @@ TEST(Ruvia, http2_public_client_rejects_informational_response_with_end_stream) 
         if (closed != nullptr) {
             EXPECT_EQ(closed->stream_id(), std::uint32_t{1});
             EXPECT_TRUE(closed->source() == ruvia::http_stream_close_source::local);
-            EXPECT_TRUE(closed->error() == ruvia::http2_error_code::protocol_error);
+            EXPECT_TRUE(closed->error_as<ruvia::http2_error_code>() == ruvia::http2_error_code::protocol_error);
         }
         EXPECT_TRUE(!client.next_event());
         EXPECT_TRUE(!client.connection_error());
@@ -2272,7 +2272,7 @@ TEST(Ruvia, http2_public_client_discards_response_trailers_not_permitted_as_trai
                 ++ends;
                 trailers = end->trailers().size();
             } else if (const auto* closed = event->stream_closed()) {
-                resets += closed->error() == ruvia::http2_error_code::protocol_error;
+                resets += closed->error_as<ruvia::http2_error_code>() == ruvia::http2_error_code::protocol_error;
             }
         }
         EXPECT_EQ(ends, malformed ? 0U : 1U);
@@ -2379,7 +2379,7 @@ TEST(Ruvia, http2_public_single_and_fragmented_response_fields_are_owned_and_kee
     for (const bool fragmented : {false, true}) {
         auto client = prepared_client();
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/two"});
-        EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
+        EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
         std::string head;
         ruvia::hpack_encoder::encode_status(head, ruvia::http_status::ok);
         const auto field_offset = head.size();
@@ -2655,7 +2655,7 @@ TEST(Ruvia, http2_public_data_credit_merge_rejects_different_connection_unchange
 TEST(Ruvia, http2_public_data_credit_merge_rejects_different_stream_unchanged) {
     auto client = prepared_client();
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/two"});
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
 
     std::string wire;
     append_peer_settings(wire);
@@ -2800,7 +2800,7 @@ TEST(Ruvia, http2_public_trailer_declaration_does_not_authorize_forbidden_actual
                 }
                 next_ends += end->stream_id() == 3;
             } else if (const auto* closed = event->stream_closed()) {
-                resets += closed->stream_id() == 1 && closed->error() == ruvia::http2_error_code::protocol_error;
+                resets += closed->stream_id() == 1 && closed->error_as<ruvia::http2_error_code>() == ruvia::http2_error_code::protocol_error;
             }
         }
         EXPECT_TRUE(first && next && next_ends == 1);

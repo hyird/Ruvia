@@ -7,9 +7,9 @@
 #include <optional>
 #include <string_view>
 
-#include "binary_text_encoding.h"
-#include "url_encoding.h"
-#include "utf8.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/url_encoding.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia::detail {
 

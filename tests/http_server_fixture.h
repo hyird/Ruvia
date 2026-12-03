@@ -52,27 +52,27 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include "app.h"
-#include "context.h"
-#include "decimal_text.h"
-#include "http_request_head_view.h"
-#include "http_server.h"
-#include "middleware.h"
-#include "test_app.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
+#include "ruvia/http2_connection.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_executor.h"
+#include "ruvia/redis_executor.h"
 #endif
 #if defined(RUVIA_TEST_CLIENT_OPERATIONS)
-#include "controller.h"
-#include "http_client.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "task_scope.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_client.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #endif
 
 namespace ruvia::test {
@@ -835,8 +835,8 @@ public:
     }
 };
 
-template <typename value_type>
-[[nodiscard]] ruvia::task<std::optional<std::error_code>> failure_of(ruvia::task<value_type> operation) {
+template <typename operation_type>
+[[nodiscard]] ruvia::task<std::optional<std::error_code>> failure_of(operation_type operation) {
     try {
         (void)co_await std::move(operation);
     } catch (const ruvia::http_client_error& error) {

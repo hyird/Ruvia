@@ -27,40 +27,40 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "byte_view.h"
 #include "client_host_resolver.h"
 #include "client_tcp_transport.h"
 #include "client_tls.h"
-#include "failure_report.h"
 #include "http1_client_exchange.h"
-#include "http2_push.h"
 #include "http3_client_connection.h"
-#include "http_authority.h"
-#include "http_client.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_header.h"
-#include "http_message.h"
-#include "http_priority.h"
-#include "http_request_head_view.h"
-#include "http_tunnel.h"
 #include "io_operation.h"
 #include "ip_address_conversion.h"
-#include "operation_options.h"
-#include "pool_lease.h"
-#include "stop_token.h"
-#include "task.h"
-#include "timeout_duration.h"
-#include "wait_result.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/http2_push.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/wait_result.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http2_frame.h"
+#include "ruvia/http2_frame.h"
 #endif
 
 namespace ruvia::detail {
@@ -1416,7 +1416,7 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
                 const auto error = malformed ? http2_error_code::protocol_error : http2_error_code::cancel;
                 auto& conn = *found;
                 if (conn.generation_ == state_value.connection_generation_ && error == http2_error_code::protocol_error && state_value.stream_id_ != 0) {
-                    conn.http2_.submit_reset(static_cast<std::uint32_t>(state_value.stream_id_), error);
+                    conn.http2_.submit_reset(state_value.stream_id_, error);
                 }
                 if (state_value.request_id_ != 0) {
                     conn.cancel_http2_stream(state_value.request_id_, client_abort_reason::cancelled, error);
@@ -1930,7 +1930,7 @@ const http2_push_request& http_client_push::request() const& {
     }
     return *state_value->promised_request_;
 }
-task<http_client_response> http_client_push::response(operation_options operation) & {
+scoped_task<http_client_response> http_client_push::response(operation_options operation) & {
     auto* state_value = response_.state_;
     (void)request();
     // Unlike an exchange, a push admits no second receive, even a cold one.

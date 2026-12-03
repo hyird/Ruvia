@@ -25,23 +25,23 @@
 #include <asio/socket_base.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "blocking_pool.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_client.h"
-#include "http_content_codec.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
-#include "http_server.h"
 #include "http_server_fixture.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_server.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_frame.h"
-#include "http2_hpack.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_hpack.h"
 #endif
 // Inline buffered-response compression on one worker, whose encoders are
 // reused across responses. This executable owns its application, so the

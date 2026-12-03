@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <string_view>
 
-#include "url_encoding.h"
+#include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
 

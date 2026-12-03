@@ -1,4 +1,4 @@
-#include "url_encoding.h"
+#include "ruvia/url_encoding.h"
 
 #include <cstddef>
 #include <optional>
@@ -7,9 +7,9 @@
 #include <string_view>
 #include <utility>
 
-#include "borrowed_text.h"
 #include "http_field_text.h"
 #include "http_uri_syntax.h"
+#include "ruvia/borrowed_text.h"
 
 namespace ruvia {
 

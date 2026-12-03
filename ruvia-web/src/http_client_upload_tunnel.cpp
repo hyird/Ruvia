@@ -10,21 +10,21 @@
 #include <utility>
 #include <vector>
 
-#include "byte_view.h"
-#include "http_capsule.h"
-#include "http_client.h"
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
-#include "http_client_types.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_tunnel.h"
 #include "io_operation.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_capsule.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
 
 namespace ruvia::detail {
 
@@ -110,7 +110,7 @@ struct http_client_upload_end_input final {
     std::vector<http_header> fields_;
 };
 
-task<http_client_response> http_client_response_handoff::receive(http_client_response pin, std::string_view head_message, operation_options operation) {
+scoped_task<http_client_response> http_client_response_handoff::receive(http_client_response pin, std::string_view head_message, operation_options operation) {
     return scope_.attach(receive_owned(std::move(pin), head_message, std::move(operation)));
 }
 
@@ -179,13 +179,13 @@ struct upload_output_policy final {
 };
 }  // namespace
 
-task<void> body_reader::pipe_to(http_client_request_body_writer& writer, operation_options operation) & {
+scoped_task<void> body_reader::pipe_to(http_client_request_body_writer& writer, operation_options operation) & {
     if (writer.state_ == nullptr || worker_ == nullptr || !worker_->is_current()) {
         throw std::logic_error("request body forwarding requires live endpoints on the current worker");
     }
     require_writable(*writer.state_);
     auto relay = writer.state_->upload_->output_.output_scope_.attach(writer.relay_body(http_client_response(writer.state_), *this, std::move(operation)));
-    return operation_scope_.attach([](task<void> transfer) -> task<void> {
+    return operation_scope_.attach([](scoped_task<void> transfer) -> task<void> {
         co_await std::move(transfer);
     }(std::move(relay)));
 }
@@ -294,7 +294,7 @@ void http_client_exchange::release() noexcept {
     body_.state_ = nullptr;
 }
 
-task<void> http_client_request_body_writer::write(outbound_bytes bytes_value, operation_options operation) & {
+scoped_task<void> http_client_request_body_writer::write(outbound_bytes bytes_value, operation_options operation) & {
     if (state_ == nullptr) {
         throw std::logic_error("HTTP request exchange is empty");
     }
@@ -304,7 +304,7 @@ task<void> http_client_request_body_writer::write(outbound_bytes bytes_value, op
     }
     return state_->upload_->output_.output_scope_.attach(detail::write_client_output<upload_output_policy>(state_, detail::http_client_output_write_input{http_client_response(state_), std::move(bytes_value).take_string(), std::move(operation)}));
 }
-task<void> http_client_request_body_writer::finish(argument_list<http_header_view> fields_value, operation_options operation) & {
+scoped_task<void> http_client_request_body_writer::finish(argument_list<http_header_view> fields_value, operation_options operation) & {
     if (state_ == nullptr) {
         throw std::logic_error("HTTP request exchange is empty");
     }
@@ -333,7 +333,7 @@ void http_client_request_body_writer::abandon() & noexcept {
     state_->upload_->output_.stop();
 }
 
-task<http_client_response> http_client_exchange::response(operation_options operation) & {
+scoped_task<http_client_response> http_client_exchange::response(operation_options operation) & {
     auto* state_value = response_.state_;
     if (state_value == nullptr || state_value->upload_->response_.taken()) {
         throw std::logic_error("HTTP exchange response has already been transferred");
@@ -442,12 +442,12 @@ http_client_tunnel_state::http_client_tunnel_state(http_client_response_state& r
     stream_(response.memory_domain().worker(), &response, &read, &write, &finish, &abort, {.capsules_ = true, .datagrams_ = udp}) {
     stream_.client_ = &response;
 }
-task<std::optional<std::span<const std::byte>>> http_client_tunnel_state::read(void* target, operation_options operation) {
+scoped_task<std::optional<std::span<const std::byte>>> http_client_tunnel_state::read(void* target, operation_options operation) {
     // The body operation binds to the response state, not to this handle.
     http_client_response pin(static_cast<http_client_response_state*>(target));
     return pin.body().read(std::move(operation));
 }
-task<void> http_client_tunnel_state::write(void* target, std::string&& bytes, operation_options operation) {
+scoped_task<void> http_client_tunnel_state::write(void* target, std::string&& bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
     require_output(&state_value, false);
     if (bytes.size() > state_value.tunnel_->config_.max_chunk_bytes_) {
@@ -455,7 +455,7 @@ task<void> http_client_tunnel_state::write(void* target, std::string&& bytes, op
     }
     return state_value.tunnel_->output_.output_scope_.attach(write_client_output<tunnel_output_policy>(&state_value, http_client_output_write_input{http_client_response(&state_value), std::move(bytes), std::move(operation)}));
 }
-task<void> http_client_tunnel_state::finish(void* target, operation_options operation) {
+scoped_task<void> http_client_tunnel_state::finish(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
     require_output(&state_value, true);
     return state_value.tunnel_->output_.output_scope_.attach(finish_client_output<tunnel_output_policy>(&state_value, http_client_response(&state_value), std::move(operation)));
@@ -468,13 +468,13 @@ void http_client_tunnel_state::bind_native_datagrams() noexcept {
     stream_.read_datagram_ = &read_datagram;
     stream_.write_datagram_ = &write_datagram;
 }
-task<std::optional<http_tunnel_input>> http_client_tunnel_state::read_datagram(void* target, operation_options operation) {
+scoped_task<std::optional<http_tunnel_input>> http_client_tunnel_state::read_datagram(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    return state_value.pool_->read_http3_tunnel_input(state_value, std::move(operation));
+    return state_value.body_operation_scope_.attach(state_value.pool_->read_http3_tunnel_input(state_value, std::move(operation)));
 }
-task<bool> http_client_tunnel_state::write_datagram(void* target, std::string_view bytes, operation_options operation) {
+scoped_task<bool> http_client_tunnel_state::write_datagram(void* target, std::string_view bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    return state_value.pool_->send_http3_datagram(state_value, bytes, std::move(operation));
+    return state_value.tunnel_->output_.output_scope_.attach(state_value.pool_->send_http3_datagram(state_value, bytes, std::move(operation)));
 }
 #endif
 }  // namespace ruvia::detail

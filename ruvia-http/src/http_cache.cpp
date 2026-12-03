@@ -1,4 +1,4 @@
-#include "http_cache.h"
+#include "ruvia/http_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -13,15 +13,15 @@
 #include <utility>
 #include <vector>
 
-#include "decimal_text.h"
-#include "http_content_coding.h"
-#include "http_date.h"
 #include "http_field_text.h"
-#include "http_header.h"
-#include "http_proxy_forwarding.h"
-#include "http_representation.h"
-#include "http_response.h"
-#include "http_structured_field.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_date.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_proxy_forwarding.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_structured_field.h"
 
 namespace ruvia {
 namespace {

@@ -2,9 +2,9 @@
 
 #include <array>
 
-#include "borrowed_text.h"
-#include "http_client_ip.h"
-#include "http_header.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_client_ip.h"
+#include "ruvia/http_header.h"
 
 TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     ruvia::http_client_ip_options config;

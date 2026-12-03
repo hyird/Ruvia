@@ -17,10 +17,10 @@
 #include <asio/write.hpp>
 #include <openssl/ssl.h>
 
-#include "app.h"
-#include "context.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/middleware.h"
 // A cleartext listener with auto_https_redirect_ answers every request with a
 // permanent redirect to the HTTPS service and closes. A client that accepts
 // no content coding cannot take the redirect's representation, so it gets a

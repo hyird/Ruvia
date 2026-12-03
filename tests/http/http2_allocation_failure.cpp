@@ -19,19 +19,19 @@
 #include <utility>
 #include <variant>
 
-#include "http1_chunked_body.h"
-#include "http1_client_request.h"
-#include "http1_connection_plan.h"
-#include "http1_message_body.h"
-#include "http1_server_response.h"
-#include "http2_connection.h"
-#include "http_content_codec.h"
-#include "http_cookie_jar.h"
-#include "http_multipart.h"
-#include "http_range.h"
-#include "http_response.h"
-#include "http_server_sent_events.h"
-#include "proxy_protocol.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_cookie_jar.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_range.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_server_sent_events.h"
+#include "ruvia/proxy_protocol.h"
 
 // Replacement operators belong only to this isolated test executable.
 // The thread-local arm confines each fault to one public operation.
@@ -229,7 +229,7 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
         transfer(client, server);
         for (unsigned round = 0; round != 2; ++round) {
             const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/fault"});
-            require(std::holds_alternative<std::uint32_t>(submitted), "request rejected");
+            require(std::holds_alternative<ruvia::http_stream_id>(submitted), "request rejected");
             transfer(client, server);
             auto request = server.next_event();
             auto* head = request ? request->request_head() : nullptr;

@@ -5,7 +5,7 @@
 #include <memory>
 #include <utility>
 
-#include "operation_interrupt.h"
+#include "ruvia/operation_interrupt.h"
 
 namespace ruvia::detail {
 

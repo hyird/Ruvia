@@ -8,9 +8,9 @@
 #include <string>
 #include <string_view>
 
-#include "http_io_buffer.h"
-#include "http_message.h"
-#include "inbound_buffer.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_message.h"
+#include "ruvia/inbound_buffer.h"
 
 namespace ruvia::detail {
 

@@ -9,10 +9,10 @@
 #include <utility>
 #include <vector>
 
-#include "http_cache.h"
-#include "http_content_negotiation.h"
-#include "http_header.h"
-#include "http_proxy_forwarding.h"
+#include "ruvia/http_cache.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_proxy_forwarding.h"
 
 namespace {
 template <typename source_type>

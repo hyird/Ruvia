@@ -1,4 +1,4 @@
-#include "http_cache.h"
+#include "ruvia/http_cache.h"
 
 #include <gtest/gtest.h>
 
@@ -14,8 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include "http_header.h"
-#include "http_response.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_response.h"
 
 TEST(RuviaHttpPublicApi, cache_age_uses_only_the_first_received_member) {
     EXPECT_EQ(ruvia::parse_http_age(" \t12 \t, 99"), 12U);

@@ -18,19 +18,19 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http1_chunked_body.h"
-#include "http_authority.h"
-#include "http_cache.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
-#include "http_date.h"
-#include "http_header.h"
-#include "http_representation.h"
-#include "http_request.h"
-#include "http_response.h"
-#include "http_response_stream.h"
-#include "http_target_origin.h"
-#include "http_uri.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_cache.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_date.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/http_target_origin.h"
+#include "ruvia/http_uri.h"
 
 namespace {
 

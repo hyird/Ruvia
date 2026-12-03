@@ -17,12 +17,12 @@
 #include <asio/cancellation_signal.hpp>
 #include <asio/write.hpp>
 
-#include "asio_bridge.h"
-#include "http_io_buffer.h"
-#include "http_tunnel.h"
-#include "inbound_buffer.h"
-#include "lifetimebound.h"
-#include "task.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/task.h"
 #include "transport_stream_end.h"
 
 namespace ruvia::detail {

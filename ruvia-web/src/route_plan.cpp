@@ -12,15 +12,15 @@
 #include <vector>
 
 #include "context_access.h"
-#include "controller.h"
-#include "function_ref.h"
-#include "http_error.h"
-#include "http_message.h"
-#include "http_request.h"
-#include "middleware.h"
 #include "route_path_segment.h"
 #include "route_table.h"
-#include "url_encoding.h"
+#include "ruvia/controller.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_request.h"
+#include "ruvia/middleware.h"
+#include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
 

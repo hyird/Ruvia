@@ -16,11 +16,11 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
-#include "asio_bridge.h"
-#include "failure_report.h"
-#include "move_only_function.h"
-#include "worker_ref.h"
-#include "worker_timer.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 

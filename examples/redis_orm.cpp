@@ -5,7 +5,7 @@
 // Run on port 8091. POST {"id":"1","name":"Ada","age":30} as JSON to
 // /users, then GET /users/1. GET /users performs the indexed adult search.
 // backend_config.h backend_tls() reads RUVIA_REDIS_TLS/CA/CERT/KEY for Redis transport.
-#include "redis_orm.h"
+#include "ruvia/redis_orm.h"
 
 #include <chrono>
 #include <cstdint>
@@ -16,10 +16,12 @@
 #include <string_view>
 #include <utility>
 
-#include "app.h"
 #include "backend_config.h"
-#include "controller.h"
-#include "middleware.h"
+#include "ruvia/app.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/model_binding.h"
 
 RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
 
@@ -60,7 +62,7 @@ private:
         user_value.set<"id">(request.get<"id">().view());
         user_value.set<"name">(request.get<"name">().view());
         user_value.set<"age">(request.get<"age">());
-        auto users = c.redis().repository<cached_user>(cached_user_mapping());
+        auto users = ruvia::redis(c).repository<cached_user>(cached_user_mapping());
         const auto result_value = co_await users.insert(user_value, {.ttl_ = std::chrono::hours(1)});
         if (result_value.affected_entities() == 0) {
             co_return c.error({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
@@ -70,7 +72,7 @@ private:
         co_return c.json(response, {.status_ = ruvia::http_status::created});
     }
     ruvia::task<ruvia::http_response> find(ruvia::context& c) {
-        auto user_value = co_await c.redis().repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
+        auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
         if (!user_value) {
             co_return c.error({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
         }
@@ -80,7 +82,7 @@ private:
     }
     ruvia::task<ruvia::http_response> adults(ruvia::context& c) {
         const ruvia::redis_find_options find_options{.where_ = cached_user::column<"age">() >= 18, .order_ = cached_user::column<"name">().asc(), .limit_ = 20};
-        auto users = co_await c.redis().repository<cached_user>(cached_user_mapping()).find(find_options);
+        auto users = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find(find_options);
         cached_users_response response;
         auto& output = response.ensure<"users">();
         for (const auto& user : users) {
@@ -99,7 +101,7 @@ int main(int argc, char** argv) {
         app.load_dotenv();
         const example::environment env_value(&app.env());
         auto config = example::redis_config(env_value);
-        app.redis({.config_ = config})
+        ruvia::use_redis(app, config)
             .listen({.address_ = "127.0.0.1", .http_ = 8091})
             .workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .on_start([create_index, &failed] {
@@ -111,7 +113,7 @@ int main(int argc, char** argv) {
             auto result_value = completion.get_future();
             const auto posted = workers.front().post([completion = std::move(completion)](ruvia::web_worker_context& worker_value) mutable -> ruvia::task<void> {
                 try {
-                    co_await worker_value.redis().repository<cached_user>(cached_user_mapping()).create_index();
+                    co_await ruvia::redis(worker_value).repository<cached_user>(cached_user_mapping()).create_index();
                     completion.set_value();
                 } catch (...) {
                     completion.set_exception(std::current_exception());

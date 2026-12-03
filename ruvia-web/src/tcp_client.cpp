@@ -1,4 +1,4 @@
-#include "tcp_client.h"
+#include "ruvia/tcp_client.h"
 
 #include <array>
 #include <cstddef>
@@ -15,22 +15,23 @@
 
 #include <asio/ssl/context.hpp>
 
-#include "asio_ip_endpoint.h"
-#include "byte_view.h"
 #include "client_host_resolver.h"
 #include "client_lifecycle.h"
 #include "client_tcp_transport.h"
 #include "client_tls.h"
-#include "event_loop.h"
-#include "http_client_types.h"
 #include "io_operation.h"
-#include "operation_options.h"
-#include "operation_scope.h"
-#include "task.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_ref.h"
 #include "tcp_socket_policy.h"
-#include "timeout_duration.h"
-#include "worker_cancellation.h"
-#include "worker_ref.h"
 
 namespace ruvia::detail {
 
@@ -95,7 +96,7 @@ public:
         alpn_(owned_alpn(config)),
         tls_config_(config.tls_),
         tls_context_(asio::ssl::context::tls_client),
-        transport_(loop.io_context(), tls_context_, worker, {host_, config.port_.value(), tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
+        transport_(asio_context(loop), tls_context_, worker, {host_, config.port_.value(), tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
         cancellation_(make_worker_cancellation_target(*this, worker)),
         worker_(worker),
         connect_timeout_(config.connect_timeout_),
@@ -200,15 +201,15 @@ public:
         lifecycle_.require_ready();
         return to_ip_endpoint(backend_.transport_.peer_endpoint());
     }
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options options) {
+    [[nodiscard]] scoped_task<std::optional<std::span<const std::byte>>> read(operation_options options) {
         lifecycle_.require_ready();
         return lifecycle_.operation_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
-    [[nodiscard]] task<void> write(std::string bytes, operation_options options) {
+    [[nodiscard]] scoped_task<void> write(std::string bytes, operation_options options) {
         lifecycle_.require_ready();
         return lifecycle_.operation_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
     }
-    [[nodiscard]] task<void> finish(operation_options options) {
+    [[nodiscard]] scoped_task<void> finish(operation_options options) {
         lifecycle_.require_ready();
         return lifecycle_.operation_scope().attach(finish_owned(shared_from_this(), std::move(options)));
     }
@@ -337,7 +338,7 @@ ip_endpoint tcp_client::peer_endpoint() const& {
     return state_->peer_endpoint();
 }
 
-task<std::optional<std::span<const std::byte>>> tcp_client::read(operation_options operation) & {
+scoped_task<std::optional<std::span<const std::byte>>> tcp_client::read(operation_options operation) & {
     return state_->read(std::move(operation));
 }
 
@@ -349,11 +350,11 @@ task<std::optional<std::string_view>> tcp_client::read_text(operation_options op
     co_return as_chars(*chunk);
 }
 
-task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
+scoped_task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
     return state_->write(std::move(bytes).take_string(), std::move(operation));
 }
 
-task<void> tcp_client::write(std::span<const byte_view> chunks, operation_options operation) & {
+scoped_task<void> tcp_client::write(std::span<const byte_view> chunks, operation_options operation) & {
     std::size_t total = 0;
     for (const auto chunk : chunks) {
         if (std::numeric_limits<std::size_t>::max() - total < chunk.size()) {
@@ -373,7 +374,7 @@ task<void> tcp_client::write(std::span<const byte_view> chunks, operation_option
     return state_->write(std::move(owned), std::move(operation));
 }
 
-task<void> tcp_client::finish(operation_options operation) & {
+scoped_task<void> tcp_client::finish(operation_options operation) & {
     return state_->finish(std::move(operation));
 }
 

@@ -17,15 +17,15 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http1_chunked_body.h"
-#include "http1_connection_plan.h"
-#include "http1_server_response.h"
-#include "http_authority.h"
-#include "http_content_coding.h"
-#include "http_content_negotiation.h"
-#include "http_header.h"
-#include "http_request.h"
-#include "http_response.h"
+#include "ruvia/http1_chunked_body.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_authority.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 
 namespace {
 

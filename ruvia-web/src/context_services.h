@@ -13,28 +13,28 @@
 #include <variant>
 #include <vector>
 
-#include "borrowed_text.h"
 #include "connection_lifecycle.h"
-#include "context.h"
-#include "function_ref.h"
-#include "http_client_ip.h"
-#include "http_client_types.h"
-#include "http_content_coding.h"
-#include "http_header.h"
-#include "http_priority.h"
-#include "http_request.h"
-#include "http_request_head_view.h"
-#include "http_response.h"
-#include "inbound_buffer.h"
 #include "io_operation.h"
-#include "operation_scope.h"
-#include "request_stream.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/context.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http_client_ip.h"
+#include "ruvia/http_client_types.h"
+#include "ruvia/http_content_coding.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_scope.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_services.h"
 #include "server_options.h"
-#include "stop_token.h"
-#include "streaming.h"
-#include "task.h"
-#include "worker_ref.h"
-#include "worker_services.h"
 
 namespace ruvia {
 
@@ -257,11 +257,11 @@ struct streaming_access final {
         return response_stream_writer(target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
     }
 
-    static void bind_worker(body_reader& reader, const worker_ref& worker_value) noexcept {
+    static void bind_worker(body_reader& reader, const worker_ref& worker_value) {
         reader.bind_worker(worker_value);
     }
 
-    static void bind_worker(response_stream_writer& writer, const worker_ref& worker_value) noexcept {
+    static void bind_worker(response_stream_writer& writer, const worker_ref& worker_value) {
         writer.bind_worker(worker_value);
     }
 
@@ -271,11 +271,11 @@ struct streaming_access final {
 
     // The preparation callback borrows its caller until this commit completes.
     // It runs inside the writer's output lane, before native head submission.
-    [[nodiscard]] static task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
+    [[nodiscard]] static scoped_task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
 
     // The internal consumer pins immutable bytes until the awaited write finishes.
     // Public write() still takes an owning snapshot before returning its cold task.
-    [[nodiscard]] static task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
+    [[nodiscard]] static scoped_task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
 
     static void bind_context(response_stream_writer& writer, context& context_value, stop_token stop_token_value) {
         writer.bind_context(context_value, std::move(stop_token_value));
@@ -335,7 +335,7 @@ public:
         write_sync_(write_sync) {}
 
     // An interrupted inform() resets the request of `context_value`.
-    [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
+    [[nodiscard]] scoped_task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
     // Answers a 100-continue expectation before the body is read, on the same
     // lane as inform() so the two heads never interleave. A final response
     // that has started already answered the expectation, and RFC 9110 §15.2

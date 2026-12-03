@@ -19,16 +19,17 @@
 #include <string_view>
 #include <utility>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
-#include "http_header.h"
-#include "http_server.h"
-#include "middleware.h"
-#include "model.h"
-#include "security_middleware.h"
-#include "session.h"
-#include "test_app.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_server.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/model_binding.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/session.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::string));
 
@@ -273,9 +274,7 @@ public:
     RUVIA_METHOD("PROPFIND", "/files", propfind);
     RUVIA_METHOD("PURGE", "/files", purge);
     RUVIA_METHOD("PROPFIND", "/dav-only", dav_only);
-#ifdef RUVIA_ENABLE_REDIS
     RUVIA_GET("/session-clear", clear_session);
-#endif
     RUVIA_ROUTES_END
     ruvia::task<ruvia::http_response> slash_test(ruvia::context& c) {
         co_return c.text("ok");
@@ -381,12 +380,10 @@ private:
         co_return c.body(std::string_view("dav"));
     }
 
-#ifdef RUVIA_ENABLE_REDIS
     ruvia::task<ruvia::http_response> clear_session(ruvia::context& c) {
         c.session().clear();
         co_return c.body("cleared");
     }
-#endif
 
     ruvia::task<ruvia::http_response> whoami(ruvia::context& c) {
         const auto& user_value = c.request_state<testing_facade_user>();
@@ -1416,19 +1413,34 @@ TEST(Ruvia, testing_facade_security_headers_own_configured_policy) {
     EXPECT_EQ(response.header("X-Custom-Security"), std::string_view(expected_custom_value));
 }
 
-#ifdef RUVIA_ENABLE_REDIS
+namespace {
+
+class testing_facade_noop_session_store final : public ruvia::session_store {
+public:
+    ruvia::task<std::optional<std::string>> load(std::string, ruvia::operation_options) override {
+        co_return std::nullopt;
+    }
+    ruvia::task<bool> save(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
+    ruvia::task<bool> rotate(std::string, std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
+    ruvia::task<bool> destroy(std::string, ruvia::operation_options) override {
+        co_return true;
+    }
+};
+
+}  // namespace
+
 TEST(Ruvia, testing_facade_session_middleware_owns_configured_cookie_policy) {
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
     {
         ruvia::session_config config;
-        const std::string redis_alias(80, 'r');
-        const std::string key_prefix(80, 'k');
-        config.redis_alias_ = redis_alias;
         config.cookie_name_ = "ruvia_session";
-        config.key_prefix_ = key_prefix;
         config.ttl_ = std::chrono::minutes(15);
-        app.use<ruvia::session_middleware>(config);
+        app.use<ruvia::session_middleware>(std::make_shared<testing_facade_noop_session_store>(), config);
     }
 
     const auto response = app.dispatch(ruvia::test_request::get("/t/session-clear"));
@@ -1453,7 +1465,7 @@ TEST(Ruvia, testing_facade_session_cookie_survives_response_replacement_after_ne
             ruvia::session_config config;
             config.cookie_name_ = "ruvia_session";
             config.ttl_ = std::chrono::minutes(15);
-            app.use<ruvia::session_middleware>(config);
+            app.use<ruvia::session_middleware>(std::make_shared<testing_facade_noop_session_store>(), config);
         }
 
         const auto response = app.dispatch(ruvia::test_request::get("/t/session-clear"));
@@ -1468,7 +1480,6 @@ TEST(Ruvia, testing_facade_session_cookie_survives_response_replacement_after_ne
         }
     }
 }
-#endif
 
 TEST(Ruvia, testing_facade_routes_an_extension_method_by_its_exact_token) {
     ruvia::test_app app;

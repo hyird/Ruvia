@@ -11,8 +11,8 @@
 #include <string_view>
 #include <vector>
 
-#include "borrowed_text.h"
-#include "http_header.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_header.h"
 
 // Small-buffer containers for short request-path data: field views and text
 // stay inline up to a compile-time capacity and spill into one heap block.

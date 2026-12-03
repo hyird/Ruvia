@@ -9,9 +9,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "borrowed_text.h"
 #include "content_decoding_fixture.h"
-#include "http_io_buffer.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_io_buffer.h"
 
 namespace {
 

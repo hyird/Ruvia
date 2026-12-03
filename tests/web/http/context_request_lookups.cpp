@@ -7,8 +7,8 @@
 #include <utility>
 #include <vector>
 
-#include "http_header.h"
 #include "http_server_fixture.h"
+#include "ruvia/http_header.h"
 using ruvia::http_header_view;
 
 #include <array>
@@ -25,27 +25,21 @@ using ruvia::http_header_view;
 #include <asio.hpp>
 #include <asio/io_context.hpp>
 
-#include "app.h"
-#include "asio_bridge.h"
-#include "context.h"
-#include "controller.h"
-#include "event_loop.h"
-#include "http_header.h"
-#include "http_representation.h"
-#include "http_response.h"
-#include "middleware.h"
-#include "model.h"
-#include "session.h"
-#include "task.h"
-#include "task_scope.h"
-#include "test_app.h"
+#include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_response.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model.h"
+#include "ruvia/session.h"
+#include "ruvia/task.h"
+#include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "db_repository.h"
-#endif
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_orm.h"
-#endif
 
 namespace {
 
@@ -657,35 +651,6 @@ TEST(Ruvia, context_request_query_preserves_many_decoded_values) {
     });
 }
 
-#if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
-TEST(Ruvia, context_rejects_unconfigured_worker_clients_consistently) {
-    const auto response = ruvia::test::with_context(ruvia::test_request::get("/capabilities"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-#ifdef RUVIA_ENABLE_DATABASE
-        bool database_rejected = false;
-        try {
-            static_cast<void>(context_value.db());
-        } catch (const ruvia::db_error& error) {
-            database_rejected = error.code() == ruvia::backend_error_code::not_configured;
-        }
-        EXPECT_TRUE(database_rejected);
-#endif
-
-#ifdef RUVIA_ENABLE_REDIS
-        bool redis_rejected = false;
-        try {
-            static_cast<void>(context_value.redis());
-        } catch (const ruvia::redis_error& error) {
-            redis_rejected = error.code() == ruvia::backend_error_code::not_configured;
-        }
-        EXPECT_TRUE(redis_rejected);
-#endif
-        co_return;
-    });
-    (void)response;
-}
-#endif
-
-#ifdef RUVIA_ENABLE_REDIS
 TEST(Ruvia, context_session_capability_requires_explicit_middleware_binding) {
     const auto response = ruvia::test::with_context(ruvia::test_request::get("/capabilities"), [&](ruvia::context& context_value) -> ruvia::task<void> {
         bool rejected = false;
@@ -700,7 +665,6 @@ TEST(Ruvia, context_session_capability_requires_explicit_middleware_binding) {
     });
     (void)response;
 }
-#endif
 
 // Setting response cookies, including prefixes and signatures.
 

@@ -1,4 +1,4 @@
-#include "http_date.h"
+#include "ruvia/http_date.h"
 
 #include <algorithm>
 #include <array>
@@ -11,9 +11,9 @@
 #include <string_view>
 #include <utility>
 
-#include "borrowed_text.h"
 #include "http_date_parts.h"
-#include "http_header.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_header.h"
 
 namespace ruvia::detail {
 

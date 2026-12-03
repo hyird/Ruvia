@@ -8,12 +8,12 @@
 #include <string_view>
 #include <vector>
 
-#include "http_cache.h"
-#include "http_cors.h"
-#include "http_header.h"
-#include "http_proxy_forwarding.h"
-#include "http_request.h"
-#include "http_response.h"
+#include "ruvia/http_cache.h"
+#include "ruvia/http_cors.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_proxy_forwarding.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 
 TEST(RuviaHttpPublicApi, cors_policy_preflight_and_response_rewrite) {
     ruvia::http_cors_policy_options config;

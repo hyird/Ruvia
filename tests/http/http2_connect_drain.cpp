@@ -20,9 +20,9 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
-#include "http2_connection.h"
-#include "http2_hpack.h"
-#include "http_response.h"
+#include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
+#include "ruvia/http_response.h"
 
 namespace {
 
@@ -181,7 +181,7 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
                 EXPECT_TRUE(request->snapshot().connect_pending_);
                 EXPECT_FALSE(request->snapshot().initial_end_stream_);
                 head.emplace(std::move(*request));
-            } else if (auto* data = event->tunnel_data()) {
+            } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                 EXPECT_EQ(data->stream_id(), 1U);
                 received.append(data->bytes());
                 if (credit) {
@@ -221,7 +221,7 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
         append_frame(more, ruvia::http2_frame_type::data, end_stream_flag, 1, "tail");
         EXPECT_TRUE(server.feed(more) == ruvia::http2_feed_status::accepted);
         auto tail = server.next_event();
-        EXPECT_TRUE(tail && tail->tunnel_data() != nullptr && tail->tunnel_data()->bytes() == "tail");
+        EXPECT_TRUE(tail && tail->data() != nullptr && tail->data()->kind() == ruvia::http_stream_data_kind::tunnel && tail->data()->bytes() == "tail");
         const auto end = server.next_event();
         EXPECT_TRUE(end && end->tunnel_end() != nullptr);
     }
@@ -239,7 +239,7 @@ TEST(Ruvia, http2_connect_data_with_end_stream_before_accept_ends_tunnel_after_a
     while (auto event = server.next_event()) {
         if (auto* request = event->request_head()) {
             head.emplace(std::move(*request));
-        } else if (auto* data = event->tunnel_data()) {
+        } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
             received.append(data->bytes());
         } else {
             EXPECT_TRUE(event->tunnel_end() == nullptr && event->stream_closed() == nullptr);
@@ -339,7 +339,7 @@ TEST(Ruvia, http2_websocket_connect_data_before_response_is_held_as_tunnel_data)
         EXPECT_TRUE(event->stream_closed() == nullptr);
         if (auto* request = event->request_head()) {
             head.emplace(std::move(*request));
-        } else if (auto* data = event->tunnel_data()) {
+        } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
             early_data = data->stream_id() == 1 && data->bytes() == "frame";
         }
     }
@@ -378,7 +378,7 @@ TEST(Ruvia, http2_connect_tunnel_ignores_alternative_service_and_origin_frames) 
     std::string received;
     while (auto event = server.next_event()) {
         EXPECT_TRUE(event->stream_closed() == nullptr);
-        if (auto* data = event->tunnel_data()) {
+        if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
             received.append(data->bytes());
         }
     }
@@ -398,6 +398,8 @@ TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack)
 
     EXPECT_TRUE(server.begin_drain() == ruvia::http_submit_status::accepted);
     EXPECT_TRUE(server.draining());
+    EXPECT_TRUE(server.local_draining());
+    EXPECT_FALSE(server.peer_draining());
     EXPECT_TRUE(!server.drain_final());
     const auto initial = take_frames(server);
     EXPECT_TRUE(goaway_last_stream_ids(initial) == std::vector<std::uint32_t>{0x7fffffffU});
@@ -661,7 +663,7 @@ TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
     append_frame(extension, ruvia::http2_frame_type::data, 0, 1, "after");
     EXPECT_TRUE(server.feed(extension) == ruvia::http2_feed_status::accepted);
     auto data = server.next_event();
-    EXPECT_TRUE(data && data->tunnel_data() != nullptr && data->tunnel_data()->bytes() == "after");
+    EXPECT_TRUE(data && data->data() != nullptr && data->data()->kind() == ruvia::http_stream_data_kind::tunnel && data->data()->bytes() == "after");
     EXPECT_TRUE(!server.next_event().has_value());
     EXPECT_TRUE(!has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1));
     EXPECT_TRUE(!server.stream_aborted(1));
@@ -728,7 +730,7 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         while (auto ev = server.next_event()) {
             if (auto* rh = ev->request_head()) {
                 head.emplace(std::move(*rh));
-            } else if (ev->tunnel_data()) {
+            } else if (const auto* data = ev->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                 saw_data = true;
             }
         }
@@ -759,7 +761,7 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         while (auto ev = server.next_event()) {
             if (auto* rh = ev->request_head()) {
                 head.emplace(std::move(*rh));
-            } else if (ev->tunnel_data()) {
+            } else if (const auto* data = ev->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                 saw_data = true;
             }
         }
@@ -1357,7 +1359,7 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     const auto receive_window = advertised_receive_window(ruvia::test::drain_output(client));
     EXPECT_TRUE(receive_window != 0);
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"});
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(submitted));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
     (void)ruvia::test::drain_output(client);
 
     std::string wire;
@@ -1622,7 +1624,7 @@ TEST(Ruvia, http2_locally_synthesized_push_has_no_received_pseudo_header_order) 
     relay.transfer(client, server);
     relay.transfer(server, client);
     relay.transfer(client, server);
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"})));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"})));
     relay.transfer(client, server);
     auto parent = take_request_head(server);
     EXPECT_TRUE(parent.has_value());
@@ -1709,7 +1711,7 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
 
     auto proxy_client = ruvia::http2_connection::client({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
     const auto proxy_submit = proxy_client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = utf8_path});
-    EXPECT_TRUE(std::holds_alternative<std::uint32_t>(proxy_submit));
+    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(proxy_submit));
 
     EXPECT_THROW((void)ruvia::http2_connection::server({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http2_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);

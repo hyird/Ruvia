@@ -21,13 +21,13 @@
 #include <asio/socket_base.hpp>
 #include <asio/write.hpp>
 
-#include "app.h"
-#include "context.h"
-#include "controller.h"
 #include "http_server_fixture.h"
-#include "middleware.h"
-#include "streaming.h"
-#include "task_scope.h"
+#include "ruvia/app.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/middleware.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_scope.h"
 namespace lifecycle_test {
 
 using namespace std::chrono_literals;
@@ -602,6 +602,8 @@ TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
 }
 
 #ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_executor.h"
+
 // A stop while a worker capability is still connecting cancels startup: run()
 // returns normally, and no worker handle was published before readiness.
 TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
@@ -614,7 +616,7 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1});
     app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-    app.redis({.config_ = {.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}});
+    ruvia::use_redis(app, {.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt});
 
     std::optional<app_run> run(std::in_place, app);
     silent_redis.non_blocking(true);
@@ -636,6 +638,6 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     run->join();
     EXPECT_TRUE(run->failure() == nullptr);
     run.reset();
-    app.redis(nullptr);
+    ruvia::use_redis(app, nullptr);
 }
 #endif
