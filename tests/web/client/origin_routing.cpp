@@ -226,7 +226,6 @@ private:
     template <typename stream_type>
     asio::awaitable<void> serve_http2(stream_type& stream, observed_connection& observed) {
         auto connection = ruvia::http2_connection::server();
-        std::deque<ruvia::http2_request_head_event> unreleased;
         std::string output;
         std::array<char, 16384> input{};
         for (;;) {
@@ -255,13 +254,6 @@ private:
                     ruvia::http_response response;
                     const auto submitted = connection.submit_response_head(request->stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
                     if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
-                        throw std::runtime_error("HTTP/2 response rejected");
-                    }
-                    if (built.target() == "/early") {
-                        // Keep receiving the request content after the
-                        // complete response, so only the client ends it.
-                        unreleased.push_back(std::move(*request));
-                    } else if (connection.release(std::move(*request)) != ruvia::http2_server_request_release_status::released) {
                         throw std::runtime_error("HTTP/2 response rejected");
                     }
                 }

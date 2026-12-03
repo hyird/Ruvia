@@ -19,7 +19,8 @@ struct redisReader;
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "http_client_pool.h"
+#include "client_support.h"
+#include "client_tcp_transport.h"
 #include "io_operation.h"
 #include "redis_executor.h"
 #include "redis_orm.h"
@@ -29,7 +30,10 @@ struct redisReader;
 #include "task.h"
 #include "task_scope.h"
 #include "tcp_socket_policy.h"
+#include "worker_cancellation.h"
 #include "worker_ref.h"
+#include "worker_signal.h"
+#include "worker_timer.h"
 #include "worker_wait.h"
 
 namespace ruvia::detail {

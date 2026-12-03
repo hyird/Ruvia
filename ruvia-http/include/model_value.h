@@ -7,7 +7,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -24,10 +23,6 @@
 #include "binary_text_encoding.h"
 #include "borrowed_text.h"
 #include "byte_view.h"
-#include "decimal_text.h"
-#include "fixed_string.h"
-#include "http_date.h"
-#include "http_header.h"
 #include "outbound_bytes.h"
 
 // Model value types shared by RUVIA_MODEL, SQL entities and Redis entities.
@@ -56,12 +51,6 @@ using civil_date = std::chrono::year_month_day;
 
 namespace ruvia::detail {
 
-[[nodiscard]] inline bool model_address_within(const void* address, const void* begin, std::size_t bytes_value) noexcept {
-    const auto value = reinterpret_cast<std::uintptr_t>(address);
-    const auto first = reinterpret_cast<std::uintptr_t>(begin);
-    return value >= first && value - first < bytes_value;
-}
-
 class model_text_storage final {
 public:
     explicit model_text_storage(std::string_view borrowed = {}) noexcept :
@@ -69,27 +58,8 @@ public:
 
     model_text_storage(const model_text_storage&) = delete;
     model_text_storage& operator=(const model_text_storage&) = delete;
-    model_text_storage(model_text_storage&& other) noexcept :
-        value_(std::move(other.value_)) {
-        other.assign_borrowed({});
-    }
-
-    model_text_storage& operator=(model_text_storage&& other) {
-        if (this != &other) {
-            if (const auto* borrowed = std::get_if<std::string_view>(&other.value_)) {
-                const auto* owned = std::get_if<std::string>(&value_);
-                if (owned != nullptr && model_address_within(borrowed->data(), owned->data(), owned->size())) {
-                    assign_owned(*borrowed);
-                } else {
-                    assign_borrowed(*borrowed);
-                }
-            } else {
-                assign_owned(std::move(std::get<std::string>(other.value_)));
-            }
-            other.assign_borrowed({});
-        }
-        return *this;
-    }
+    model_text_storage(model_text_storage&& other) noexcept;
+    model_text_storage& operator=(model_text_storage&& other);
 
     [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         if (const auto* borrowed = std::get_if<std::string_view>(&value_)) {
@@ -103,47 +73,16 @@ public:
         value_.emplace<std::string_view>(value);
     }
 
-    void assign_owned(std::string_view value) {
-        std::string owned(value);
-        value_.emplace<std::string>(std::move(owned));
-    }
-
-    void assign_owned(std::string&& value) noexcept {
-        value_.emplace<std::string>(std::move(value));
-    }
-
-    void own_borrowed_in_place() {
-        if (const auto* borrowed = std::get_if<std::string_view>(&value_)) {
-            assign_owned(*borrowed);
-        }
-    }
-
-    [[nodiscard]] model_text_storage rebind() const& {
-        return model_text_storage(std::string(view()));
-    }
-
-    [[nodiscard]] std::string take() && {
-        own_borrowed_in_place();
-        std::string taken(std::move(std::get<std::string>(value_)));
-        assign_borrowed({});
-        return taken;
-    }
-
-    [[nodiscard]] model_text_storage rebind() && {
-        return model_text_storage(std::move(*this).take());
-    }
-
-    void assign_owned_from(model_text_storage&& source_value) {
-        if (this == &source_value) {
-            return;
-        }
-        source_value.own_borrowed_in_place();
-        *this = std::move(source_value);
-    }
+    void assign_owned(std::string_view value);
+    void assign_owned(std::string&& value) noexcept;
+    void own_borrowed_in_place();
+    [[nodiscard]] model_text_storage rebind() const&;
+    [[nodiscard]] std::string take() &&;
+    [[nodiscard]] model_text_storage rebind() &&;
+    void assign_owned_from(model_text_storage&& source_value);
 
 private:
-    explicit model_text_storage(std::string&& owned) noexcept :
-        value_(std::in_place_type<std::string>, std::move(owned)) {}
+    explicit model_text_storage(std::string&& owned) noexcept;
 
     std::variant<std::string_view, std::string> value_;
 };
@@ -200,9 +139,7 @@ enum class model_string_storage : std::uint8_t {
     owned,
 };
 
-[[noreturn]] inline void throw_model_move_source_owns_destination() {
-    throw std::invalid_argument("model move source owns its destination");
-}
+[[noreturn]] void throw_model_move_source_owns_destination();
 
 struct model_value_rebind_access final {
     template <typename t_type>
@@ -263,7 +200,7 @@ struct model_value_rebind_access final {
 
     template <typename t_type>
     [[nodiscard]] static bool contains(const t_type& value, const void* address) noexcept {
-        return model_address_within(address, std::addressof(value), sizeof(t_type)) || owns(value, address);
+        return address_within_range(address, std::addressof(value), sizeof(t_type)) || owns(value, address);
     }
 };
 
@@ -325,13 +262,8 @@ class string final {
 public:
     string() noexcept = default;
 
-    string(std::string_view value) {
-        storage_.assign_owned(value);
-    }
-
-    string(const char* value) {
-        storage_.assign_owned(value == nullptr ? std::string_view{} : std::string_view(value));
-    }
+    string(std::string_view value);
+    string(const char* value);
 
     template <std::same_as<std::string> string_type>
     string(string_type&& value) noexcept {
@@ -341,16 +273,10 @@ public:
     string(const string&) = delete;
     string& operator=(const string&) = delete;
 
-    string(string&& other) noexcept = default;
+    string(string&& other) noexcept;
+    string& operator=(string&& other);
 
-    string& operator=(string&& other) {
-        storage_.assign_owned_from(std::move(other.storage_));
-        return *this;
-    }
-
-    [[nodiscard]] string clone() const {
-        return rebind_for_model();
-    }
+    [[nodiscard]] string clone() const;
 
     [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return storage_.view();
@@ -383,9 +309,7 @@ public:
         return left.view() == right;
     }
 
-    void assign(std::string_view value) & {
-        storage_.assign_owned(value);
-    }
+    void assign(std::string_view value) &;
     void assign(std::string_view) && = delete;
 
     template <std::same_as<std::string> string_type>
@@ -395,9 +319,7 @@ public:
     template <std::same_as<std::string> string_type>
     void assign(string_type&&) && = delete;
 
-    [[nodiscard]] std::string take_string() && {
-        return std::move(storage_).take();
-    }
+    [[nodiscard]] std::string take_string() &&;
     std::string take_string() & = delete;
 
 private:
@@ -410,17 +332,9 @@ private:
     explicit string(detail::model_text_storage&& storage) noexcept :
         storage_(std::move(storage)) {}
 
-    void own_for_model() {
-        storage_.own_borrowed_in_place();
-    }
-
-    [[nodiscard]] string rebind_for_model() const& {
-        return string(storage_.rebind());
-    }
-
-    [[nodiscard]] string rebind_for_model() && {
-        return string(std::move(storage_).rebind());
-    }
+    void own_for_model();
+    [[nodiscard]] string rebind_for_model() const&;
+    [[nodiscard]] string rebind_for_model() &&;
 
     detail::model_text_storage storage_;
 };
@@ -429,8 +343,7 @@ class bytes final {
 public:
     bytes() noexcept = default;
 
-    bytes(byte_view value) :
-        items_(value.begin(), value.end()) {}
+    bytes(byte_view value);
 
     template <std::same_as<std::vector<std::byte>> vector_type>
     bytes(vector_type&& value) noexcept :
@@ -439,22 +352,10 @@ public:
     bytes(const bytes&) = delete;
     bytes& operator=(const bytes&) = delete;
 
-    bytes(bytes&& other) noexcept :
-        items_(std::move(other.items_)) {
-        other.items_.clear();
-    }
+    bytes(bytes&& other) noexcept;
+    bytes& operator=(bytes&& other) noexcept;
 
-    bytes& operator=(bytes&& other) noexcept {
-        if (this != &other) {
-            items_ = std::move(other.items_);
-            other.items_.clear();
-        }
-        return *this;
-    }
-
-    [[nodiscard]] bytes clone() const {
-        return bytes(view());
-    }
+    [[nodiscard]] bytes clone() const;
 
     [[nodiscard]] byte_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return byte_view(items_);
@@ -481,10 +382,7 @@ public:
         return items_[index];
     }
 
-    void assign(byte_view value) & {
-        std::vector<std::byte> owned(value.begin(), value.end());
-        items_ = std::move(owned);
-    }
+    void assign(byte_view value) &;
     void assign(byte_view) && = delete;
 
     template <std::same_as<std::vector<std::byte>> vector_type>
@@ -494,49 +392,26 @@ public:
     template <std::same_as<std::vector<std::byte>> vector_type>
     void assign(vector_type&&) && = delete;
 
-    [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept {
-        std::vector<std::byte> taken(std::move(items_));
-        items_.clear();
-        return taken;
-    }
+    [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept;
     std::vector<std::byte> take_bytes() & = delete;
 
     friend bool operator==(const bytes& left, const bytes& right) noexcept {
-        return std::ranges::equal(left.view(), right.view());
+        return left.equals(right.view());
     }
 
     friend bool operator==(const bytes& left, byte_view right) noexcept {
-        return std::ranges::equal(left.view(), right);
+        return left.equals(right);
     }
 
 private:
     friend struct detail::model_value_rebind_access;
 
-    [[nodiscard]] bytes rebind_for_model() const& {
-        return bytes(view());
-    }
-
-    [[nodiscard]] bytes rebind_for_model() && noexcept {
-        bytes rebound;
-        rebound.items_ = std::move(items_);
-        items_.clear();
-        return rebound;
-    }
+    [[nodiscard]] bool equals(byte_view other) const noexcept;
+    [[nodiscard]] bytes rebind_for_model() const&;
+    [[nodiscard]] bytes rebind_for_model() && noexcept;
 
     std::vector<std::byte> items_;
 };
-
-inline outbound_bytes::outbound_bytes(const ruvia::bytes& value) :
-    storage_(std::in_place_type<std::string>, as_chars(value.view())) {}
-
-inline outbound_bytes::outbound_bytes(ruvia::bytes&& value) noexcept :
-    storage_(std::in_place_type<std::vector<std::byte>>, std::move(value).take_bytes()) {}
-
-inline outbound_bytes::outbound_bytes(const string& value) :
-    storage_(std::in_place_type<std::string>, value.view()) {}
-
-inline outbound_bytes::outbound_bytes(string&& value) :
-    storage_(std::in_place_type<std::string>, std::move(value).take_string()) {}
 
 // RFC 9562 128-bit UUID value type. Canonical text representation is 36-byte
 // lowercase 8-4-4-4-12 hexadecimal; input parsing accepts ASCII hex case-insensitively.
@@ -621,15 +496,8 @@ public:
         return std::string_view(buffer.data(), text_size);
     }
 
-    void append_to(std::string& output) const {
-        std::array<char, text_size> buffer{};
-        output.append(format_to(buffer));
-    }
-
-    [[nodiscard]] std::string to_string() const {
-        std::array<char, text_size> buffer{};
-        return std::string(format_to(buffer));
-    }
+    void append_to(std::string& output) const;
+    [[nodiscard]] std::string to_string() const;
 
     [[nodiscard]] friend constexpr auto operator<=>(const uuid& left, const uuid& right) noexcept = default;
     [[nodiscard]] friend constexpr bool operator==(const uuid& left, const uuid& right) noexcept = default;
@@ -662,13 +530,7 @@ public:
         lo_ = static_cast<std::uint64_t>(integer);
     }
 
-    explicit decimal(std::string_view text) {
-        const auto parsed = try_parse(text);
-        if (!parsed) {
-            throw std::invalid_argument("invalid decimal literal");
-        }
-        *this = *parsed;
-    }
+    explicit decimal(std::string_view text);
 
     [[nodiscard]] static constexpr decimal from_scaled(std::int64_t unscaled, std::uint8_t scale = 0) {
         if (scale > max_digits) {
@@ -759,50 +621,8 @@ public:
         return scale_;
     }
 
-    void append_to(std::string& output) const {
-        if (negative_) {
-            output.push_back('-');
-        }
-        std::array<char, 40> digits{};
-        std::size_t count = 0;
-        auto hi = hi_;
-        auto lo = lo_;
-        if (hi == 0 && lo == 0) {
-            digits[count++] = '0';
-        } else {
-            while (hi != 0 || lo != 0) {
-                digits[count++] = static_cast<char>('0' + divide_10(hi, lo));
-            }
-        }
-        if (scale_ == 0) {
-            for (std::size_t i = count; i > 0; --i) {
-                output.push_back(digits[i - 1]);
-            }
-            return;
-        }
-        if (count <= scale_) {
-            output.append("0.");
-            output.append(scale_ - count, '0');
-            for (std::size_t i = count; i > 0; --i) {
-                output.push_back(digits[i - 1]);
-            }
-            return;
-        }
-        for (std::size_t i = count; i > scale_; --i) {
-            output.push_back(digits[i - 1]);
-        }
-        output.push_back('.');
-        for (std::size_t i = scale_; i > 0; --i) {
-            output.push_back(digits[i - 1]);
-        }
-    }
-
-    [[nodiscard]] std::string to_string() const {
-        std::string result;
-        result.reserve(32);
-        append_to(result);
-        return result;
-    }
+    void append_to(std::string& output) const;
+    [[nodiscard]] std::string to_string() const;
 
     [[nodiscard]] friend constexpr std::strong_ordering operator<=>(const decimal& left, const decimal& right) noexcept {
         if (left.negative_ != right.negative_) {
@@ -970,69 +790,8 @@ template <typename enum_type>
 
 namespace detail {
 
-inline void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64) {
-    output.push_back('"');
-    switch (encoding) {
-        case bytes_encoding::base64: {
-            const auto encoded_size = base64_encoded_size(value.size(), base64_padding::required);
-            const auto start = output.size();
-            output.resize(start + encoded_size);
-            base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::standard, base64_padding::required);
-            break;
-        }
-        case bytes_encoding::base64url: {
-            const auto encoded_size = base64_encoded_size(value.size(), base64_padding::forbidden);
-            const auto start = output.size();
-            output.resize(start + encoded_size);
-            base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::url_safe, base64_padding::forbidden);
-            break;
-        }
-        case bytes_encoding::hex:
-            append_lower_hex(output, value);
-            break;
-    }
-    output.push_back('"');
-}
-
-[[nodiscard]] inline std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64) {
-    if (encoded.empty()) {
-        return bytes();
-    }
-    switch (encoding) {
-        case bytes_encoding::base64: {
-            if (encoded.size() % 4 != 0) {
-                return std::nullopt;
-            }
-            std::vector<std::byte> decoded(base64_decoded_size_bound(encoded.size()));
-            const auto decoded_size = base64_decode(encoded, decoded, base64_charset::standard, base64_padding::required);
-            if (!decoded_size) {
-                return std::nullopt;
-            }
-            decoded.resize(*decoded_size);
-            return bytes(std::move(decoded));
-        }
-        case bytes_encoding::base64url: {
-            std::vector<std::byte> decoded(base64_decoded_size_bound(encoded.size()));
-            const auto decoded_size = base64_decode(encoded, decoded, base64_charset::url_safe, base64_padding::optional);
-            if (!decoded_size) {
-                return std::nullopt;
-            }
-            decoded.resize(*decoded_size);
-            return bytes(std::move(decoded));
-        }
-        case bytes_encoding::hex: {
-            if (encoded.size() % 2 != 0) {
-                return std::nullopt;
-            }
-            std::vector<std::byte> decoded(encoded.size() / 2);
-            if (!decode_hex(encoded, decoded)) {
-                return std::nullopt;
-            }
-            return bytes(std::move(decoded));
-        }
-    }
-    return std::nullopt;
-}
+void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
+[[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
 [[nodiscard]] constexpr bool parse_fixed_digits(std::string_view text, std::size_t offset, std::size_t count, int& out) noexcept {
     if (offset + count > text.size()) {
@@ -1067,30 +826,13 @@ inline void append_model_binary(std::string& output, byte_view value, bytes_enco
     return ymd;
 }
 
-inline void append_padded_uint(std::string& out, unsigned value, std::size_t width) {
-    std::array<char, 8> buf{};
-    for (std::size_t i = width; i > 0; --i) {
-        buf[i - 1] = static_cast<char>('0' + (value % 10U));
-        value /= 10U;
-    }
-    out.append(buf.data(), width);
-}
-
-inline void append_civil_date(std::string& out, civil_date ymd) {
-    const int y = static_cast<int>(ymd.year());
-    if (!ymd.ok() || y < 0 || y > 9999) {
-        throw std::invalid_argument("civil_date must be a valid date in years 0000..9999");
-    }
-    append_padded_uint(out, static_cast<unsigned>(y), 4);
-    out.push_back('-');
-    append_padded_uint(out, static_cast<unsigned>(ymd.month()), 2);
-    out.push_back('-');
-    append_padded_uint(out, static_cast<unsigned>(ymd.day()), 2);
-}
+void append_civil_date(std::string& out, civil_date ymd);
+[[nodiscard]] std::optional<utc_microseconds> parse_model_rfc3339_utc(std::string_view text) noexcept;
+void append_model_rfc3339_utc(std::string& out, utc_microseconds tp, std::uint8_t subsecond_digits);
 
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
-    const auto parsed = ::ruvia::parse_rfc3339_utc(text);
+    const auto parsed = parse_model_rfc3339_utc(text);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
@@ -1099,21 +841,16 @@ template <typename duration_type>
 
 template <typename duration_type>
 inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
-    const auto precision = []() constexpr noexcept {
+    constexpr std::uint8_t subsecond_digits = []() constexpr noexcept -> std::uint8_t {
         if constexpr (std::same_as<duration_type, std::chrono::milliseconds>) {
-            return rfc3339_subsecond_precision::milliseconds;
+            return 3;
         } else if constexpr (std::same_as<duration_type, std::chrono::microseconds>) {
-            return rfc3339_subsecond_precision::microseconds;
+            return 6;
         } else {
-            return rfc3339_subsecond_precision::seconds;
+            return 0;
         }
     }();
-    std::array<char, rfc3339_utc_max_size> buffer{};
-    const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision);
-    if (!formatted.has_value()) {
-        throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
-    }
-    out.append(*formatted);
+    append_model_rfc3339_utc(out, utc_microseconds(tp), subsecond_digits);
 }
 
 template <typename t_type>
@@ -1342,7 +1079,7 @@ private:
     }
 
     [[nodiscard]] bool owns_for_model(const void* address) const noexcept {
-        if (detail::model_address_within(address, items_.data(), items_.size() * sizeof(t_type))) {
+        if (detail::address_within_range(address, items_.data(), items_.size() * sizeof(t_type))) {
             return true;
         }
         if constexpr (detail::model_value_rebind_access::can_own<t_type>()) {
@@ -1600,7 +1337,7 @@ private:
 
     [[nodiscard]] bool owns_for_model(const void* address) const noexcept {
         for (const auto* value : items_) {
-            if (detail::model_address_within(address, value, sizeof(t_type))) {
+            if (detail::address_within_range(address, value, sizeof(t_type))) {
                 return true;
             }
             if constexpr (detail::model_value_rebind_access::can_own<t_type>()) {
@@ -1812,7 +1549,7 @@ private:
     }
 
     [[nodiscard]] bool owns_for_model(const void* address) const noexcept {
-        if (detail::model_address_within(address, entries_.data(), entries_.size() * sizeof(entry_type))) {
+        if (detail::address_within_range(address, entries_.data(), entries_.size() * sizeof(entry_type))) {
             return true;
         }
         if constexpr (detail::model_value_rebind_access::can_own<v_type>()) {

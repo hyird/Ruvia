@@ -27,11 +27,11 @@ enum class worker_runtime_state : std::uint8_t {
 
 class event_loop;
 class worker_group;
-class worker_runtime_context;
 
 namespace detail {
 struct event_loop_state;
-}
+class worker_dispatcher;
+}  // namespace detail
 
 enum class worker_io_policy : std::uint8_t { synchronized,
     single_owner };
@@ -172,7 +172,7 @@ public:
 private:
     friend class worker_group;
     friend struct detail::event_loop_state;
-    [[nodiscard]] worker_runtime_context& context() & noexcept;
+    [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     // The first failure without taking ownership of it, for comparisons.
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
     void bind_group(worker_group& group);

@@ -224,7 +224,6 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
         EXPECT_TRUE(tail && tail->tunnel_data() != nullptr && tail->tunnel_data()->bytes() == "tail");
         const auto end = server.next_event();
         EXPECT_TRUE(end && end->tunnel_end() != nullptr);
-        EXPECT_TRUE(server.release(std::move(*head)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -284,7 +283,6 @@ TEST(Ruvia, http2_finish_stream_ends_an_accepted_tunnel) {
     }
     EXPECT_TRUE(ended);
     EXPECT_TRUE(server.finish_stream(3) == ruvia::http_finish_status::closed);
-    (void)server.release(std::move(*head));
 }
 
 // After a non-2xx CONNECT response the optimistic bytes are discarded with their
@@ -324,7 +322,6 @@ TEST(Ruvia, http2_connect_data_after_rejection_is_discarded_with_credit) {
     EXPECT_TRUE(server.feed(finish) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1));
     EXPECT_TRUE(!server.connection_error().has_value());
-    (void)server.release(std::move(head));
 }
 
 // RFC 6455 section 4.1 binds the WebSocket client to wait for the 2xx; it gives the
@@ -349,9 +346,6 @@ TEST(Ruvia, http2_websocket_connect_data_before_response_is_held_as_tunnel_data)
     EXPECT_TRUE(early_data);
     EXPECT_TRUE(!has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1));
     EXPECT_TRUE(!server.connection_error().has_value());
-    if (head) {
-        (void)server.release(std::move(*head));
-    }
 }
 
 // RFC 7838 section 4 and RFC 8336 section 2.1: a server MUST ignore ALTSVC, and
@@ -389,7 +383,6 @@ TEST(Ruvia, http2_connect_tunnel_ignores_alternative_service_and_origin_frames) 
         }
     }
     EXPECT_EQ(received, std::string("after"));
-    (void)server.release(std::move(*head));
 }
 
 // RFC 9113 section 6.8: the first GOAWAY advertises 2^31-1 so streams the client
@@ -435,7 +428,7 @@ TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack)
     append_frame(ack, ruvia::http2_frame_type::ping, 0x1, 0, *ping_payload);
     EXPECT_TRUE(server.feed(ack) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(server.drain_final());
-    // Streams 1 and 3 are still leased to their owners.
+    // Streams 1 and 3 are still open awaiting responses.
     EXPECT_TRUE(!server.drained());
     EXPECT_TRUE(goaway_last_stream_ids(take_frames(server)) == std::vector<std::uint32_t>{3});
 
@@ -472,7 +465,6 @@ TEST(Ruvia, http2_server_graceful_drain_bounds_streams_opened_before_ping_ack) {
         ruvia::http_response response;
         const auto submitted = server.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response));
         EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted));
-        (void)server.release(std::move(*head));
         const auto frames = take_frames(server);
         EXPECT_TRUE(goaway_last_stream_ids(frames).empty());
         EXPECT_TRUE(!has_frame(frames, ruvia::http2_frame_type::rst_stream, stream_id));
@@ -680,7 +672,6 @@ TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
     while (server.next_event()) {
     }
     EXPECT_TRUE(has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1));
-    (void)server.release(std::move(head));
 }
 
 // RFC 9110 section 8.6 makes Content-Length on CONNECT only a sender SHOULD NOT
@@ -723,7 +714,6 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
             EXPECT_TRUE(std::holds_alternative<std::monostate>(val));
             const auto sub = server.submit_websocket_handshake(1, req, val);
             EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
-            (void)server.release(std::move(*head));
         }
     }
     {
@@ -752,7 +742,6 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
             EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
             auto end_ev = server.next_event();
             EXPECT_TRUE(end_ev && end_ev->tunnel_end() != nullptr);
-            (void)server.release(std::move(*head));
         }
     }
     {
@@ -784,7 +773,6 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
             EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
             auto end_ev = server.next_event();
             EXPECT_TRUE(end_ev && end_ev->tunnel_end() != nullptr);
-            (void)server.release(std::move(*head));
         }
     }
 }

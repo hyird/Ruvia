@@ -99,7 +99,7 @@ public:
     [[nodiscard]] static http_request_content_plan bytes(std::span<const std::byte> value) noexcept {
         return bytes(std::string_view(reinterpret_cast<const char*>(value.data()), value.size()));
     }
-    template <detail::http_temporary_owning_range<std::byte> range_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> range_type>
     static http_request_content_plan bytes(range_type&&) = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, std::byte>

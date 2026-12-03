@@ -3,23 +3,23 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "connection_lifecycle.h"
+#include "static_root.h"
 #include "static_root_index.h"
 #include "stop_token.h"
 #include "task.h"
 #include "timeout_duration.h"
+#include "worker_ref.h"
 
 // The application's document-root refresher and each worker's adopted
 // document-root generations.
-namespace ruvia {
-class worker_ref;
-}  // namespace ruvia
-
 namespace ruvia::detail {
 
 struct http_server_options;
@@ -127,6 +127,62 @@ private:
     generation_owner current_;
     std::vector<generation_owner> retired_;
     const bool refreshes_;
+};
+
+// Shared state backing the public ruvia::document_root_publisher handle.
+// Decoupled from application(), supporting zero-interval on-demand refresh,
+// synchronous/async refresh_now(), direct snapshot() consumption and
+// standalone router mounting.
+class standalone_document_root_publisher_state final {
+public:
+    standalone_document_root_publisher_state(const std::filesystem::path& root, const document_root_publisher_options& options);
+
+    standalone_document_root_publisher_state(const standalone_document_root_publisher_state&) = delete;
+    standalone_document_root_publisher_state& operator=(const standalone_document_root_publisher_state&) = delete;
+
+    [[nodiscard]] std::filesystem::path path() const {
+        return root_;
+    }
+
+    [[nodiscard]] timeout_duration interval() const noexcept {
+        return interval_;
+    }
+
+    [[nodiscard]] std::size_t failures() const noexcept {
+        return failures_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] document_root_snapshot snapshot() const;
+
+    [[nodiscard]] bool refresh_sync();
+
+    [[nodiscard]] static task<bool> refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
+
+    [[nodiscard]] static task<void> run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
+
+private:
+    void record_failure(std::exception_ptr failure) noexcept;
+    void publish(document_root_snapshot next) noexcept;
+
+    std::filesystem::path root_;
+    timeout_duration interval_;
+    static_root_precompression_options precompression_;
+    static_root_resident_options resident_;
+    mutable std::mutex snapshot_mutex_;
+    document_root_snapshot current_;
+    std::mutex refresh_mutex_;
+    std::atomic<std::uint64_t> generation_{1};
+    std::atomic<std::size_t> failures_{0};
+};
+
+struct document_root_publisher_access final {
+    [[nodiscard]] static std::shared_ptr<standalone_document_root_publisher_state> state(const ::ruvia::document_root_publisher& publisher) noexcept {
+        return publisher.state_;
+    }
 };
 
 }  // namespace ruvia::detail

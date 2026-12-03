@@ -7,9 +7,9 @@
 #include <asio/ssl/context.hpp>
 
 #include "client_lifecycle.h"
+#include "client_support.h"
 #include "connection_lifecycle.h"
 #include "event_loop.h"
-#include "http_client_pool.h"
 #include "redis_pool.h"
 #include "startup_config.h"
 

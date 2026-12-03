@@ -31,6 +31,7 @@ class db_registry final {
 public:
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& default_config);
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, redis_registry* redis = nullptr);
+    db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy);
 #ifdef RUVIA_ENABLE_REDIS
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy);
 #endif
@@ -62,11 +63,10 @@ private:
     struct entry_type final {
         explicit entry_type(pool_owner_type pool) noexcept;
         pool_owner_type pool_;
-#ifdef RUVIA_ENABLE_REDIS
         std::unique_ptr<db_query_cache_state> cache_;
-#endif
     };
 
+    void attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias, bool tracks_redis_io_metrics = false);
 #ifdef RUVIA_ENABLE_REDIS
     void attach_cache(std::size_t index, const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias);
 #endif

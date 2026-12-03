@@ -53,6 +53,21 @@ namespace ruvia {
 // equivalent_failures) as one line, so one root cause shared by several units
 // is not repeated once per unit.
 //
+// Process-wide sink for report_unhandled_failure(). Receives the raw
+// `context` and formatted failure `detail` (UTF-8 for system_error on
+// Windows, "unknown exception" for non-std::exception). Must not throw.
+using unhandled_failure_sink = void (*)(std::string_view context, std::string_view detail) noexcept;
+
+// Installs `sink` as the process-wide unhandled-failure sink and returns the
+// previously installed sink (nullptr selects the built-in rate-limited stderr
+// reporter). Passing nullptr restores the built-in stderr reporter.
+// Thread-safe and lock-free.
+unhandled_failure_sink set_unhandled_failure_sink(unhandled_failure_sink sink) noexcept;
+
+// Returns the currently installed sink, or nullptr when the built-in
+// rate-limited stderr reporter is active.
+[[nodiscard]] unhandled_failure_sink get_unhandled_failure_sink() noexcept;
+
 // A std::system_error is described by system_error_text,
 // so the line stays UTF-8 on Windows.
 void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences = 1) noexcept;

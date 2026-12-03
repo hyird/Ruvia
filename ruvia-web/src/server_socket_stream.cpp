@@ -8,6 +8,7 @@
 #include <asio/buffer.hpp>
 #include <asio/ip/tcp.hpp>
 #include <openssl/ssl.h>
+#include <openssl/ssl3.h>
 
 #include "asio_bridge.h"
 #include "connection_scanner.h"
@@ -98,6 +99,24 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
 }
 
 }  // namespace
+
+static_assert(server_tls_max_record_plaintext_bytes == static_cast<std::size_t>(SSL3_RT_MAX_PLAIN_LENGTH));
+
+std::size_t server_tls_stream::pending_decrypted_bytes() noexcept {
+    const int pending = SSL_pending(native_handle());
+    return pending > 0 ? static_cast<std::size_t>(pending) : 0;
+}
+
+std::size_t server_tls_stream::read_pending_decrypted(std::span<char> buffer) noexcept {
+    if (buffer.empty()) {
+        return 0;
+    }
+    std::size_t bytes_read = 0;
+    if (SSL_read_ex(native_handle(), buffer.data(), buffer.size(), &bytes_read) != 1) {
+        return 0;
+    }
+    return bytes_read;
+}
 
 task<void> linger_http_connection(asio::ip::tcp::socket& socket, connection_scanner& scanner, const worker_ref& worker_value) {
     return close_gracefully(socket, nullptr, http_connection_close::linger, scanner, worker_value);

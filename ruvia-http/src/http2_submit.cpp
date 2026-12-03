@@ -152,8 +152,10 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     if (stream.tunnel().pending() != nullptr) {
         (void)stream.reject_connect();
     }
+    const auto stream_id = stream.id();
     release_local_request_stream_if_closed(stream);
     flush_session();
+    retire_stream_if_complete(stream_id);
     return true;
 }
 
@@ -279,6 +281,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
             release_local_request_stream_if_closed(*stream);
         }
         (void)send_data(stream_id, chunk.substr(0, consumed), terminal);
+        retire_stream_if_complete(stream_id);
     }
     return {consumed, complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
@@ -413,12 +416,14 @@ void http2_engine::end_local_stream(http2_stream_state& stream, bool empty_data)
         (void)stream.commit_local_end_stream();
         release_local_request_stream_if_closed(stream);
         send_data(stream_id, {}, http2_end_stream::end_stream);
+        retire_stream_if_complete(stream_id);
         return;
     }
     submit_header_frames(stream, http2_end_stream::end_stream);
     (void)stream.commit_local_end_stream();
     release_local_request_stream_if_closed(stream);
     flush_session();
+    retire_stream_if_complete(stream_id);
 }
 
 http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_error_code error) {
@@ -687,7 +692,7 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
     });
 }
 
-std::variant<std::uint32_t, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
+std::variant<http2_request_head_event, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
     const auto* parent_value = streams_.find(associated_stream_id);
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
     if (role_ != http_connection_role::server || !peer_settings_.has_value() || local_connection_state_.open() == nullptr || peer_goaway_ || !parent_value || parent_value->is_aborted() || (associated_stream_id & 1U) == 0 || !http2_remote_final_head_decoded(*parent_value) || parent_value->tunnel().not_connect() == nullptr || parent_value->local_send().end_stream_committed() || promised_id > http2_max_stream_id) {
@@ -714,6 +719,7 @@ std::variant<std::uint32_t, http2_push_submit_error> http2_engine::submit_push_p
     if (stream == nullptr) {
         return http2_push_submit_error::stream_limit;
     }
+    std::optional<http2_request_head_event> head_event;
     try {
         stream->assign_request_method(request.method_);
         stream->assign_request_scheme(request.scheme_);
@@ -750,6 +756,7 @@ std::variant<std::uint32_t, http2_push_submit_error> http2_engine::submit_push_p
         (void)stream->record_remote_head_end_stream();
         (void)stream->finalize_remote_content_head();
         stream->reserve_push(http2_push_reservation::local);
+        head_event.emplace(http2_request_head_event::from_stream(*stream, http2_server_request_snapshot{}));
         fields_.clear();
         fields_.reserve(request.headers_.size() + 4);
         fields_.add(":method", request.method_.view());
@@ -770,7 +777,7 @@ std::variant<std::uint32_t, http2_push_submit_error> http2_engine::submit_push_p
     }
     fields_.release();
     flush_session();
-    return promised_id;
+    return std::move(*head_event);
 }
 
 }  // namespace ruvia::detail

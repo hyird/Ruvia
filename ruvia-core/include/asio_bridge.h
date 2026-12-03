@@ -29,6 +29,7 @@
 
 namespace ruvia {
 
+class event_loop;
 class worker_ref;
 
 // The completion argument of async_start(). Void tasks complete with
@@ -166,6 +167,13 @@ template <typename result_type = void, typename initiate_type>
 // or attachment retires. Empty or detached worker refs throw std::logic_error;
 // stopping workers still expose it so already admitted operations can finish.
 [[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);
+
+// The loop's underlying io_context for native Asio interop. Borrows the
+// loop's physical context storage, so the loop owner must outlive any I/O
+// bound to it. Empty or retired loops throw std::logic_error.
+[[nodiscard]] asio::io_context& asio_context(const event_loop& loop RUVIA_LIFETIMEBOUND);
+asio::io_context& asio_context(event_loop&&) = delete;
+asio::io_context& asio_context(const event_loop&&) = delete;
 
 // Close a TCP socket and cancel any outstanding I/O.
 inline void close_socket(asio::ip::tcp::socket& socket) noexcept {

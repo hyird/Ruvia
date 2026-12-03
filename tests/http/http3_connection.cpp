@@ -2708,18 +2708,23 @@ TEST(Ruvia, http3_request_target_policy_preserves_utf8_and_rejects_unsafe_bytes)
         ruvia::test::http3_peers proxy_peers(opts, opts);
         ASSERT_TRUE(proxy_peers.bind());
         ASSERT_EQ(proxy_peers.client_.submit_request_head(0, {.authority_ = "example.test", .target_ = utf8_path}), ruvia::http_submit_status::accepted);
-        std::optional<ruvia::http_request> received_request;
+        bool saw_request = false;
         std::string received_raw_path;
+        std::string received_path;
+        std::string received_query;
         ASSERT_TRUE(proxy_peers.to_server([&](const ruvia::http3_event& event) {
             if (const auto* req = event.request_head()) {
+                saw_request = true;
                 received_raw_path.assign(req->head().path());
-                received_request = req->head().build_request();
+                const auto built = req->head().build_request();
+                received_path.assign(built.path());
+                received_query.assign(built.query_string());
             }
         }));
-        ASSERT_TRUE(received_request.has_value());
+        ASSERT_TRUE(saw_request);
         EXPECT_EQ(received_raw_path, utf8_path);
-        EXPECT_EQ(received_request->path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
-        EXPECT_EQ(received_request->query_string(), "k=\xE5\x80\xBC|2");
+        EXPECT_EQ(received_path, "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
+        EXPECT_EQ(received_query, "k=\xE5\x80\xBC|2");
     }
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/\x80"}) {
         ruvia::http3_connection_options opts{.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8};

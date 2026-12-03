@@ -20,63 +20,9 @@
 #include "failure_report.h"
 #include "move_only_function.h"
 #include "worker_ref.h"
-#include "worker_runtime_context.h"
 #include "worker_timer.h"
 
 namespace ruvia {
-
-worker_runtime_context::worker_runtime_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool) :
-    io_context_(&io_context),
-    dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context, queue_capacity, pool)),
-    worker_(detail::worker_dispatcher::make_ref(dispatcher_)) {}
-
-worker_runtime_context::~worker_runtime_context() {
-    detach();
-}
-
-asio::io_context& worker_runtime_context::io_context() const& noexcept {
-    return *io_context_;
-}
-
-const worker_ref& worker_runtime_context::worker() const& noexcept {
-    return worker_;
-}
-
-void worker_runtime_context::run() {
-    dispatcher_->run_context({}, {}, {});
-}
-
-void worker_runtime_context::run(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr)> failure_handler, move_only_function<void()> shutdown_handler) {
-    dispatcher_->run_context(std::move(startup_handler), std::move(failure_handler), std::move(shutdown_handler));
-}
-
-void worker_runtime_context::enable_external_runner() noexcept {
-    dispatcher_->enable_external_runner();
-}
-
-void worker_runtime_context::close() noexcept {
-    dispatcher_->close();
-}
-
-void worker_runtime_context::when_shutdown_notifications_complete(move_only_function<void()> callback) {
-    dispatcher_->when_shutdown_notifications_complete(std::move(callback));
-}
-
-void worker_runtime_context::when_idle(move_only_function<void()> callback) {
-    dispatcher_->when_idle(std::move(callback));
-}
-
-void worker_runtime_context::stop_timers() noexcept {
-    dispatcher_->stop_timers();
-}
-
-void worker_runtime_context::detach() noexcept {
-    dispatcher_->detach_context();
-}
-
-void worker_runtime_context::wait_for_reservations() noexcept {
-    dispatcher_->wait_for_reservations();
-}
 
 worker_shutdown_registration::~worker_shutdown_registration() {
     if (registry_) {
@@ -211,12 +157,34 @@ worker_dispatcher::~worker_dispatcher() {
     notify_waiters(shutdown_notification_waiters_.take_all(), false);
 }
 
-void worker_dispatcher::schedule_drain_locked() {
-    if (!drain_scheduled_) {
+void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollback_index) {
+    try {
         asio::post(io_context_, [self = shared_from_this()] {
             self->drain();
         });
-        drain_scheduled_ = true;
+    } catch (...) {
+        bool notify_pending = false;
+        bool removed = false;
+        {
+            std::lock_guard lock(mutex_);
+            drain_scheduled_ = false;
+            if (track_defer && --defer_count_ == 0 && !context_attached_) {
+                notify_pending = true;
+            }
+            if (rollback_index != no_node) {
+                removed = remove_ready_node_locked(rollback_index);
+            }
+        }
+        if (removed) {
+            release_abandoned_node(rollback_index);
+        }
+        if (notify_pending) {
+            pending_changed_.notify_all();
+        }
+        throw;
+    }
+    if (track_defer) {
+        finish_defer();
     }
 }
 
@@ -229,6 +197,30 @@ void worker_dispatcher::push_ready_locked(std::size_t index) noexcept {
     }
     ready_tail_ = index;
     ++ready_count_;
+}
+
+bool worker_dispatcher::remove_ready_node_locked(std::size_t target) noexcept {
+    std::size_t previous = no_node;
+    std::size_t current = ready_head_;
+    while (current != no_node) {
+        if (current == target) {
+            const auto next = nodes_[current].next_;
+            if (previous == no_node) {
+                ready_head_ = next;
+            } else {
+                nodes_[previous].next_ = next;
+            }
+            if (ready_tail_ == current) {
+                ready_tail_ = previous;
+            }
+            nodes_[current].next_ = no_node;
+            --ready_count_;
+            return true;
+        }
+        previous = current;
+        current = nodes_[current].next_;
+    }
+    return false;
 }
 
 post_status worker_dispatcher::reserve(std::size_t& index) noexcept {
@@ -270,20 +262,31 @@ post_status worker_dispatcher::post_factory(move_only_function<move_only_functio
 }
 
 void worker_dispatcher::publish(std::size_t index) {
-    std::unique_lock lock(mutex_);
-    if (!abandon_drain_ && context_attached_) {
-        try {
-            schedule_drain_locked();
-        } catch (...) {
-            lock.unlock();
-            release_abandoned_node(index);
-            throw;
+    bool published = false;
+    bool post_drain = false;
+    bool track_defer = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!abandon_drain_ && context_attached_) {
+            push_ready_locked(index);
+            published = true;
+            if (!drain_scheduled_) {
+                drain_scheduled_ = true;
+                track_defer = !running_on_worker();
+                if (track_defer) {
+                    ++defer_count_;
+                }
+                post_drain = true;
+            }
         }
-        push_ready_locked(index);
+    }
+    if (!published) {
+        release_abandoned_node(index);
         return;
     }
-    lock.unlock();
-    release_abandoned_node(index);
+    if (post_drain) {
+        post_drain_unlocked(track_defer, index);
+    }
 }
 
 void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
@@ -730,10 +733,11 @@ worker_id_type worker_dispatcher::id() const noexcept {
 }
 
 void worker_dispatcher::drain() {
-    // Each handler runs one spliced batch and then returns to the io_context.
-    // Work published meanwhile is left to a freshly posted handler, so I/O
-    // completions, timers, and deferred continuations interleave with a busy
-    // queue instead of starving behind it.
+    // Each handler runs at most `max_drain_batch` spliced tasks and then yields
+    // back to the io_context. Any remaining or newly published work is left to
+    // a freshly posted handler, so I/O completions, timers, and deferred
+    // continuations interleave with a busy queue instead of starving behind it.
+    constexpr std::size_t max_drain_batch = 128;
     std::size_t batch_head = no_node;
     std::size_t batch_count = 0;
     bool abandon = false;
@@ -746,9 +750,21 @@ void worker_dispatcher::drain() {
         } else if (ready_count_ == 0) {
             drain_scheduled_ = false;
         } else {
-            batch_head = std::exchange(ready_head_, no_node);
-            batch_count = std::exchange(ready_count_, 0);
-            ready_tail_ = no_node;
+            if (ready_count_ <= max_drain_batch) {
+                batch_head = std::exchange(ready_head_, no_node);
+                batch_count = std::exchange(ready_count_, 0);
+                ready_tail_ = no_node;
+            } else {
+                batch_head = ready_head_;
+                std::size_t split_tail = batch_head;
+                for (std::size_t count = 1; count < max_drain_batch; ++count) {
+                    split_tail = nodes_[split_tail].next_;
+                }
+                ready_head_ = nodes_[split_tail].next_;
+                nodes_[split_tail].next_ = no_node;
+                batch_count = max_drain_batch;
+                ready_count_ -= max_drain_batch;
+            }
             pending_count_ -= batch_count;
             active_count_ += batch_count;
         }
@@ -807,6 +823,8 @@ void worker_dispatcher::drain() {
         index = next;
     }
 
+    bool post_next_drain = false;
+    bool track_defer = false;
     {
         // The finished batch returns to the free list. A post failure leaves
         // drain unscheduled and escapes as a worker failure, whose handling
@@ -815,12 +833,20 @@ void worker_dispatcher::drain() {
         nodes_[batch_tail].next_ = free_head_;
         free_head_ = batch_head;
         active_count_ -= batch_count;
-        drain_scheduled_ = false;
         abandon = abandon_drain_;
-        if (!abandon && ready_count_ != 0) {
-            schedule_drain_locked();
+        if (!abandon && context_attached_ && ready_count_ != 0) {
+            track_defer = !running_on_worker();
+            if (track_defer) {
+                ++defer_count_;
+            }
+            post_next_drain = true;
+        } else {
+            drain_scheduled_ = false;
         }
         callbacks = take_idle_callbacks_locked();
+    }
+    if (post_next_drain) {
+        post_drain_unlocked(track_defer);
     }
     notify_waiters(callbacks);
     if (abandon) {

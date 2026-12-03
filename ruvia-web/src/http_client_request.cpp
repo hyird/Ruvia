@@ -21,8 +21,6 @@
 
 #include "borrowed_text.h"
 #include "client_host_resolver.h"
-#include "context.h"
-#include "context_access.h"
 #include "event_loop.h"
 #include "http_authority.h"
 #include "http_client.h"

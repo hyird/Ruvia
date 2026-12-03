@@ -1333,3 +1333,112 @@ TEST(Ruvia, blocking_pool_joined_cancellation_after_claim_waits_for_callable) {
     ASSERT_EQ(result.status(), blocking_status::completed);
     EXPECT_EQ(std::move(result).take_value(), 99);
 }
+
+TEST(Ruvia, event_loop_pool_join_joins_owned_blocking_pool_only) {
+    // Owned blocking pool: event_loop_pool::join() must wait for running pool
+    // tasks to complete rather than letting ~blocking_pool() detach them.
+    {
+        std::binary_semaphore task_started{0};
+        std::binary_semaphore release_task{0};
+        std::atomic_bool task_finished{false};
+        std::atomic_bool pool_joined{false};
+
+        ruvia::event_loop_pool loops({
+            .loop_count_ = 1,
+            .blocking_pool_ = blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4},
+        });
+        loops.start();
+        const auto loop = loops.loop(0);
+        auto* const owned_pool = loop.worker().blocking_pool();
+        ASSERT_NE(owned_pool, nullptr);
+
+        ASSERT_EQ(owned_pool->post([&] {
+            task_started.release();
+            ASSERT_TRUE(release_task.try_acquire_for(offload_test_wait));
+            task_finished.store(true, std::memory_order_release);
+        }),
+            post_status::accepted);
+        ASSERT_TRUE(task_started.try_acquire_for(offload_test_wait));
+
+        std::thread joiner([&] {
+            loops.join();
+            pool_joined.store(true, std::memory_order_release);
+        });
+
+        // Wait until event_loop_pool::join() has entered owned_pool->join() and
+        // closed pool admission while still blocked on the running task.
+        const auto deadline = std::chrono::steady_clock::now() + offload_test_wait;
+        bool pool_stopping = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (owned_pool->post([] {}) == post_status::stopping) {
+                pool_stopping = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(pool_stopping);
+        EXPECT_FALSE(task_finished.load(std::memory_order_acquire));
+        EXPECT_FALSE(pool_joined.load(std::memory_order_acquire));
+
+        release_task.release();
+        joiner.join();
+        EXPECT_TRUE(pool_joined.load(std::memory_order_acquire));
+        EXPECT_TRUE(task_finished.load(std::memory_order_acquire));
+    }
+
+    // Borrowed blocking pool: event_loop_pool::join() must not stop or join it.
+    {
+        blocking_pool borrowed({.thread_count_ = 1, .queue_capacity_ = 4});
+        {
+            ruvia::event_loop_pool loops({
+                .loop_count_ = 1,
+                .blocking_pool_ = &borrowed,
+            });
+            loops.start();
+            const auto loop = loops.loop(0);
+            EXPECT_EQ(loop.worker().blocking_pool(), &borrowed);
+            loops.join();
+        }
+        std::binary_semaphore ran{0};
+        ASSERT_EQ(borrowed.post([&] {
+            ran.release();
+        }),
+            post_status::accepted);
+        EXPECT_TRUE(ran.try_acquire_for(offload_test_wait));
+        borrowed.join();
+    }
+}
+
+TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_error) {
+    // Result type identical to variant's other alternatives (exception_ptr, blocking_status).
+    auto err_val = std::make_exception_ptr(std::runtime_error("payload"));
+    auto completed_ptr = ruvia::blocking_result<std::exception_ptr>::from_value(err_val);
+    EXPECT_TRUE(completed_ptr.completed());
+    EXPECT_FALSE(completed_ptr.failed());
+    EXPECT_EQ(completed_ptr.status(), blocking_status::completed);
+    EXPECT_EQ(completed_ptr.error(), nullptr);
+    EXPECT_EQ(completed_ptr.value(), err_val);
+    EXPECT_EQ(std::move(completed_ptr).take_value(), err_val);
+
+    auto completed_status = ruvia::blocking_result<blocking_status>::from_value(blocking_status::queue_full);
+    EXPECT_TRUE(completed_status.completed());
+    EXPECT_EQ(completed_status.status(), blocking_status::completed);
+    EXPECT_EQ(completed_status.error(), nullptr);
+    EXPECT_EQ(completed_status.value(), blocking_status::queue_full);
+
+    auto failed_original = ruvia::blocking_result<int>::from_error(std::make_exception_ptr(std::runtime_error("boom")));
+    auto failed_moved(std::move(failed_original));
+    EXPECT_TRUE(failed_original.failed());
+    EXPECT_NE(failed_original.error(), nullptr);
+    EXPECT_TRUE(failed_moved.failed());
+    EXPECT_NE(failed_moved.error(), nullptr);
+    EXPECT_THROW((void)failed_original.value(), std::runtime_error);
+    EXPECT_THROW((void)std::move(failed_moved).take_value(), std::runtime_error);
+
+    auto rejected = ruvia::blocking_result<void>::from_status(blocking_status::queue_full);
+    EXPECT_FALSE(rejected.completed());
+    EXPECT_FALSE(rejected.failed());
+    EXPECT_EQ(rejected.status(), blocking_status::queue_full);
+    EXPECT_EQ(rejected.error(), nullptr);
+    EXPECT_THROW(rejected.value(), ruvia::blocking_operation_rejected);
+}

@@ -147,7 +147,7 @@ TEST(Ruvia, http2_public_server_release_before_message_end_keeps_terminal_event)
     EXPECT_TRUE(request && request->request_head() != nullptr);
     ruvia::http_response response;
     EXPECT_TRUE(submit_buffered_response(server, 1, response) == ruvia::http_submit_status::accepted);
-    EXPECT_TRUE(server.release(std::move(*request->request_head())) == ruvia::http2_server_request_release_status::released);
+    request.reset();
 
     auto end = server.next_event();
     EXPECT_TRUE(end && end->message_end() != nullptr);
@@ -241,7 +241,6 @@ TEST(Ruvia, http2_public_semantically_invalid_expectations_preserve_upload_bound
         EXPECT_EQ(ends, 1u);
         ruvia::http_response reply;
         EXPECT_TRUE(submit_buffered_response(server, 1, reply) == ruvia::http_submit_status::accepted);
-        EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
 
         block.clear();
         ruvia::hpack_encoder::encode_header(block, ":method", "GET");
@@ -257,7 +256,6 @@ TEST(Ruvia, http2_public_semantically_invalid_expectations_preserve_upload_bound
             EXPECT_EQ(next->request_head()->stream_id(), std::uint32_t{3});
             EXPECT_EQ(next->request_head()->request_view().path_, "/next");
             EXPECT_TRUE(submit_buffered_response(server, 3, reply) == ruvia::http_submit_status::accepted);
-            EXPECT_TRUE(server.release(std::move(*next->request_head())) == ruvia::http2_server_request_release_status::released);
         }
         auto end = server.next_event();
         EXPECT_TRUE(end && end->message_end());
@@ -304,7 +302,6 @@ TEST(Ruvia, http2_public_server_request_snapshot_body_open_survives_batched_cont
         }
         const auto end = server.next_event();
         EXPECT_TRUE(end && end->message_end() != nullptr);
-        EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -367,12 +364,12 @@ TEST(Ruvia, http2_public_streaming_known_length_keeps_upload_open_for_trailers) 
         EXPECT_TRUE(std::holds_alternative<std::uint32_t>(head));
         exchange_value(client, server);
         bool saw_end = false;
-        std::optional<ruvia::http2_request_head_event> lease;
+        std::optional<ruvia::http2_request_head_event> received_head;
         while (auto event = server.next_event()) {
             if (auto* request = event->request_head()) {
                 const auto built_req = request->build_request();
                 EXPECT_EQ(built_req.header("content-length").value_or(""), length == 0 ? "0" : "3");
-                lease.emplace(std::move(*request));
+                received_head.emplace(std::move(*request));
             }
             saw_end |= event->message_end() != nullptr;
         }
@@ -449,12 +446,10 @@ TEST(Ruvia, http2_public_push_request_lease_preserves_fields_and_releases_repeat
                 }
             }
             EXPECT_TRUE(promised == 1 && ended == 1);
-            EXPECT_TRUE(server.release(std::move(std::get<0>(pushed))) == ruvia::http2_server_request_release_status::released);
             exchange_value(client, server);
             while (server.next_event()) {
             }
         }
-        EXPECT_TRUE(server.release(std::move(*parent)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -479,7 +474,6 @@ TEST(Ruvia, http2_public_request_reset_keeps_events_consumable) {
             if (auto* request = event->request_head()) {
                 ++request_heads;
                 EXPECT_EQ(request->request_view().path_, std::string_view("/upload"));
-                EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
             }
         }
         EXPECT_TRUE(saw_close);
@@ -511,9 +505,6 @@ TEST(Ruvia, http2_public_closed_request_lease_does_not_overflow_settings) {
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view(settings, sizeof(settings)));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!server.connection_error().has_value());
-    if (request_head != nullptr) {
-        EXPECT_TRUE(server.release(std::move(*request_head)) == ruvia::http2_server_request_release_status::released);
-    }
 }
 
 TEST(Ruvia, http2_public_server_refuses_stream_beyond_advertised_concurrency) {
@@ -674,7 +665,6 @@ TEST(Ruvia, http2_public_received_te_accepts_empty_lists_without_dropping_fields
         EXPECT_TRUE(!server.connection_error());
         ruvia::http_response response;
         EXPECT_TRUE(submit_buffered_response(server, 1, response) == ruvia::http_submit_status::accepted);
-        EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -731,7 +721,6 @@ TEST(Ruvia, http2_public_normalized_request_capacity_accepts_many_fields_within_
                         }
                         ruvia::http_response reply;
                         EXPECT_TRUE(submit_buffered_response(server, id, reply) == ruvia::http_submit_status::accepted);
-                        EXPECT_TRUE(server.release(std::move(*head)) == ruvia::http2_server_request_release_status::released);
                     } else if (const auto* end = event->message_end()) {
                         if (end->stream_id() == 1) {
                             ++first_ends;
@@ -928,7 +917,6 @@ TEST(Ruvia, http2_public_trace_zero_length_accepts_header_or_empty_data_endings)
         EXPECT_TRUE(!server.next_event());
         ruvia::http_response reply;
         EXPECT_TRUE(submit_buffered_response(server, 1, reply) == ruvia::http_submit_status::accepted);
-        EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -979,7 +967,6 @@ TEST(Ruvia, http2_public_known_empty_requests_never_wait_for_continue_or_send_co
             EXPECT_TRUE(!server.next_event());
             ruvia::http_response reply;
             EXPECT_TRUE(submit_buffered_response(server, 1, reply) == ruvia::http_submit_status::accepted);
-            EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
         }
     }
 }
@@ -1040,7 +1027,6 @@ TEST(Ruvia, http2_public_options_without_content_type_preserves_body_and_followi
                 if (request) {
                     ruvia::http_response reply;
                     EXPECT_TRUE(submit_buffered_response(server, request->stream_id(), reply) == ruvia::http_submit_status::accepted);
-                    EXPECT_TRUE(server.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
                 }
             }
         }
@@ -1111,7 +1097,6 @@ TEST(Ruvia, http2_public_opaque_metadata_preserves_request_and_response_bodies) 
                 if (request != nullptr) {
                     ruvia::http_response reply;
                     EXPECT_TRUE(submit_buffered_response(connection, 1, reply) == ruvia::http_submit_status::accepted);
-                    EXPECT_TRUE(connection.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
                 }
             }
         }
@@ -1469,7 +1454,6 @@ TEST(Ruvia, http2_public_response_data_counts_only_consumed_bytes_toward_content
         const auto suffix_frame = ruvia::parse_http2_frame_header(ruvia::as_bytes(suffix));
         EXPECT_TRUE(suffix_frame && suffix_frame->length_ == 2 && (suffix_frame->flags_ & 1U) != 0);
         EXPECT_TRUE(std::string_view(suffix).substr(ruvia::http2_frame_header_bytes) == "cd");
-        EXPECT_TRUE(server.release(std::move(*head)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -2005,7 +1989,6 @@ TEST(Ruvia, http2_public_websocket_handshake_validates_required_subprotocols_and
         EXPECT_TRUE(!negotiation->compression().server_no_context_takeover_);
         EXPECT_TRUE(negotiation->compression().client_no_context_takeover_);
     }
-    EXPECT_TRUE(server.release(std::move(*head1)) == ruvia::http2_server_request_release_status::released);
 
     auto event3 = server.next_event();
     auto* head3 = event3 ? event3->request_head() : nullptr;
@@ -2030,7 +2013,6 @@ TEST(Ruvia, http2_public_websocket_handshake_validates_required_subprotocols_and
         EXPECT_TRUE(negotiation->subprotocol().empty());
         EXPECT_TRUE(!negotiation->compression().enabled_);
     }
-    EXPECT_TRUE(server.release(std::move(*head3)) == ruvia::http2_server_request_release_status::released);
 }
 
 TEST(Ruvia, http2_public_websocket_handshake_ignores_rfc6455_key_exchange_fields) {
@@ -2078,7 +2060,6 @@ TEST(Ruvia, http2_public_websocket_handshake_ignores_rfc6455_key_exchange_fields
         if (const auto* negotiation = std::get_if<ruvia::websocket_extended_connect_negotiation>(&submitted)) {
             EXPECT_EQ(negotiation->subprotocol(), std::string_view(i == 2 ? "chat" : ""));
         }
-        EXPECT_TRUE(server.release(std::move(*head)) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -2134,7 +2115,7 @@ TEST(Ruvia, http2_public_outbound_request_headers_and_trailers_lowercase_standar
         for (const auto& field : normalized) {
             EXPECT_EQ(built_push.header(field.name()).value_or(""), field.value());
         }
-        (void)server.release(std::move(std::get<0>(pushed)));
+        EXPECT_TRUE(server.submit_reset(std::get<0>(pushed).stream_id(), ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
     }
     exchange_value(server, client);
     auto promise = client.next_event();
@@ -2160,7 +2141,6 @@ TEST(Ruvia, http2_public_outbound_request_headers_and_trailers_lowercase_standar
         }
         const auto result = server.submit_response_head(parent->stream_id(), response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response));
         EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(result));
-        (void)server.release(std::move(*parent));
         exchange_value(server, client);
         bool received_response = false;
         while (auto event = client.next_event()) {
@@ -2262,9 +2242,6 @@ TEST(Ruvia, http2_public_client_refused_stream_after_informational_is_not_unproc
     }
     EXPECT_TRUE(!saw_unprocessed);
     EXPECT_TRUE(saw_closed);
-    if (sreq) {
-        (void)server.release(std::move(*sreq));
-    }
 }
 
 // CONNECT 成功时保留但忽略长度；拒绝响应仍按普通 HTTP 正文分帧处理。
@@ -2356,7 +2333,6 @@ TEST(Ruvia, http2_public_built_request_exposes_extended_protocol) {
         // RFC 8441/9298: :protocol selects the tunnel protocol, so a WebSocket
         // CONNECT must not validate as CONNECT-UDP.
         EXPECT_EQ(ruvia::validate_http_connect_udp_request(request).has_value(), protocol == "websocket");
-        (void)server.release(std::move(*request_head_event));
     }
 }
 

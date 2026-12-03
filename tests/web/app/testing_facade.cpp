@@ -1787,3 +1787,60 @@ TEST(Ruvia, testing_facade_supports_typed_params_queries_const_handlers_json_arr
     const auto proxied_conn = app.dispatch(ruvia::test_request::get("/t/conn-info").remote("10.1.2.3", 12345).header("X-Forwarded-For", "203.0.113.9"));
     EXPECT_EQ(proxied_conn.body(), "10.1.2.3:12345/203.0.113.9/proxy/plain");
 }
+
+TEST(Ruvia, testing_facade_reuses_external_event_loop_and_pool) {
+    EXPECT_THROW((void)ruvia::test_app(ruvia::event_loop{}), std::invalid_argument);
+
+    ruvia::event_loop_pool pool({.loop_count_ = 2});
+    pool.start();
+    const auto loop0 = pool.loop(0);
+    const auto loop1 = pool.loop(1);
+
+    {
+        ruvia::test_app app_a(loop0);
+        EXPECT_EQ(app_a.worker().id(), loop0.worker().id());
+        app_a.controllers<testing_facade_controller>().use_worker_state<testing_facade_counter>();
+
+        const auto worker_resp = app_a.dispatch(ruvia::test_request::get("/t/worker"));
+        EXPECT_EQ(worker_resp.body(), "valid/current");
+        const auto count_one = app_a.dispatch(ruvia::test_request::get("/t/count"));
+        EXPECT_EQ(count_one.body(), "1");
+        const auto count_two = app_a.dispatch(ruvia::test_request::get("/t/count"));
+        EXPECT_EQ(count_two.body(), "2");
+    }
+
+    // Destroying app_a must leave the external loop running and reusable with fresh per-app state.
+    EXPECT_TRUE(loop0.valid());
+    EXPECT_TRUE(loop0.worker().accepting());
+
+    {
+        ruvia::test_app app_b(loop0);
+        EXPECT_EQ(app_b.worker().id(), loop0.worker().id());
+        app_b.controllers<testing_facade_controller>().use_worker_state<testing_facade_counter>();
+        const auto count_fresh = app_b.dispatch(ruvia::test_request::get("/t/count"));
+        EXPECT_EQ(count_fresh.body(), "1");
+    }
+
+    // A startup failure on an external loop must not tear down the shared loop.
+    {
+        ruvia::test_app failing(loop0);
+        failing.controllers<testing_facade_controller>().use_worker_state<testing_facade_startup_failure_state>([]() -> testing_facade_startup_failure_state {
+            throw testing_facade_startup_error("external loop startup failure");
+        });
+        EXPECT_THROW((void)failing.dispatch(ruvia::test_request::get("/t/hello")), testing_facade_startup_error);
+    }
+
+    // Constructing directly from an event_loop_pool reuses one of the pool's loops.
+    {
+        ruvia::test_app app_c(pool);
+        const auto assigned_id = app_c.worker().id();
+        EXPECT_TRUE(assigned_id == loop0.worker().id() || assigned_id == loop1.worker().id());
+        app_c.controllers<testing_facade_controller>();
+        const auto response = app_c.dispatch(ruvia::test_request::get("/t/hello"));
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.body(), "hello");
+    }
+
+    pool.request_stop();
+    pool.join();
+}

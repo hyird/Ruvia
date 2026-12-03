@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -9,10 +10,14 @@
 #include <vector>
 
 #include "borrowed_text.h"
+#include "stop_token.h"
+#include "task.h"
+#include "timeout_duration.h"
 
 namespace ruvia {
 
 class static_root;
+class worker_ref;
 
 struct static_mime_type final {
     borrowed_text extension_{};
@@ -72,6 +77,8 @@ namespace detail {
 
 class static_root_access;
 struct static_root_state;
+class standalone_document_root_publisher_state;
+struct document_root_publisher_access;
 
 }  // namespace detail
 
@@ -143,6 +150,71 @@ private:
     friend class detail::static_root_access;
 
     std::unique_ptr<detail::static_root_state, state_deleter_type> state_;
+};
+
+struct document_root_publisher_options final {
+    static_root_options static_options_{};
+    // Zero disables periodic full-tree rebuilds; snapshots update only when
+    // refresh_now() is invoked.
+    timeout_duration refresh_interval_{std::chrono::milliseconds{0}};
+    bool precompress_gzip_{false};
+    bool precompress_brotli_{false};
+    bool precompress_zstd_{false};
+    std::size_t precompress_min_bytes_{1024};
+    std::size_t precompress_max_bytes_{std::size_t{256} * 1024};
+};
+
+// Composable, thread-safe publisher of immutable static_root snapshots,
+// independent of application(). Copies share one publisher state and may be
+// mounted onto per-worker routers (router::set_document_root) or consumed
+// directly via snapshot() inside http_server callbacks.
+//
+// Resident limits default to 64 KiB per file and 16 MiB total when unspecified
+// in static_options_ (matching application::document_root); an explicit zero
+// disables residency. When refresh_interval_ is zero, no background full-tree
+// scan runs and snapshots change only on explicit refresh_now() calls. Failed
+// refreshes keep the previous complete snapshot active and increment
+// refresh_failures().
+class document_root_publisher final {
+public:
+    explicit document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options = {});
+    document_root_publisher(const document_root_publisher&) noexcept = default;
+    document_root_publisher& operator=(const document_root_publisher&) noexcept = default;
+    document_root_publisher(document_root_publisher&&) noexcept = default;
+    document_root_publisher& operator=(document_root_publisher&&) noexcept = default;
+    ~document_root_publisher();
+
+    [[nodiscard]] bool valid() const noexcept {
+        return state_ != nullptr;
+    }
+
+    [[nodiscard]] std::filesystem::path path() const;
+    [[nodiscard]] timeout_duration refresh_interval() const noexcept;
+    [[nodiscard]] std::size_t refresh_failures() const noexcept;
+    // Monotonic snapshot generation starting at 1; advances only when a rebuild
+    // publishes a changed tree.
+    [[nodiscard]] std::uint64_t generation() const noexcept;
+
+    // Returns the currently published immutable snapshot. Safe from any thread.
+    [[nodiscard]] std::shared_ptr<const static_root> snapshot() const;
+
+    // Rebuilds the root synchronously on the calling thread and atomically
+    // publishes the new snapshot if the tree changed. Returns true when a new
+    // snapshot was published, false when unchanged or when the rebuild failed.
+    [[nodiscard]] bool refresh_now();
+
+    // Rebuilds the root off the worker on its blocking pool and atomically
+    // publishes the new snapshot if the tree changed.
+    [[nodiscard]] task<bool> refresh_now(const worker_ref& worker, const stop_token& stop = {});
+
+    // Periodic refresh loop for caller-managed runtimes. Returns immediately
+    // without arming a timer when refresh_interval() is zero.
+    [[nodiscard]] task<void> run_periodic_refresh(const worker_ref& worker, const stop_token& stop = {});
+
+private:
+    friend struct detail::document_root_publisher_access;
+
+    std::shared_ptr<detail::standalone_document_root_publisher_state> state_;
 };
 
 }  // namespace ruvia

@@ -278,7 +278,7 @@ public:
     void release_content() noexcept;
     void abort() noexcept;
     [[nodiscard]] std::variant<chunk, http1_request_content_write_error> plan_chunk(std::span<const char> payload RUVIA_LIFETIMEBOUND) noexcept;
-    template <detail::http_temporary_owning_range<char> payload_type>
+    template <detail::temporary_owning_contiguous_range<char> payload_type>
     std::variant<chunk, http1_request_content_write_error> plan_chunk(payload_type&&) noexcept = delete;
     std::variant<chunk, http1_request_content_write_error> plan_chunk(std::initializer_list<char>) noexcept = delete;
     void commit_chunk();

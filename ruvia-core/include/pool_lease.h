@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "operation_options.h"
 #include "stop_token.h"
@@ -32,6 +33,7 @@ public:
 
     [[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) &;
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
+    [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;
 
     void release(std::size_t slot) noexcept;
     [[nodiscard]] bool close() noexcept;

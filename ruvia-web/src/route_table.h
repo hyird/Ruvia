@@ -68,7 +68,6 @@
 #include "streaming.h"
 #include "websocket.h"
 #include "websocket_handshake.h"
-#include "websocket_session.h"
 #include "worker_state.h"
 #ifdef RUVIA_ENABLE_DATABASE
 #include "db_pool.h"
@@ -78,6 +77,8 @@
 #endif
 
 namespace ruvia::detail {
+
+[[nodiscard]] websocket_lifecycle_options normalize_websocket_lifecycle_options(websocket_lifecycle_options options);
 
 enum class request_body_mode : std::uint8_t { buffered,
     stream };

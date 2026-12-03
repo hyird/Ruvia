@@ -120,12 +120,12 @@ flowchart LR
 | --- | --- | --- | --- |
 | `task.h` | 协程 | `task`、`task_awaiter` | [3.1](#api-task-h) |
 | `task_scope.h` | 结构化并发 | `task_scope`、`task_scope::join_operation` | [3.2](#api-task-scope-h) |
-| `asio_bridge.h` | Asio 互操作 | `task_completion_result`、`asio_completion`、`asio_completion_awaiter`、`async_asio`、`asio_executor`、`close_socket`、`try_parse_asio_ip_address`、`parse_asio_ip_address`、`async_start`、`as_awaitable` | [3.3](#api-asio-bridge-h) |
+| `asio_bridge.h` | Asio 互操作 | `task_completion_result`、`asio_completion`、`asio_completion_awaiter`、`async_asio`、`asio_executor`、`asio_context`、`close_socket`、`try_parse_asio_ip_address`、`parse_asio_ip_address`、`async_start`、`as_awaitable` | [3.3](#api-asio-bridge-h) |
 | `operation_scope.h` | 宿主操作域 | `operation_scope`、`operation_scope::join_operation`、`capability_link`、`capability_registration` | [3.4](#api-operation-scope-h) |
 | `event_loop.h` | 事件循环 | `root_task`、`event_loop_submit_rejected`、`event_loop_submit_result`、`event_loop_stop_registration`、`event_loop`、`event_loop_attachment_options`、`event_loop_attachment`、`event_loop_pool_options`、`event_loop_pool` | [4.1](#api-event-loop-h) |
 | `worker_ref.h` | 派发端点 | `worker_id_type`、`worker_selection_hash`、`worker_shutdown_observer`、`worker_shutdown_registration`、`worker_ref` | [4.2](#api-worker-ref-h) |
 | `worker_runtime.h` | 底层 Worker 生命周期 | `worker_runtime_state`、`worker_io_policy`、`worker_runtime_options`、`worker_runtime_hooks`、`worker_runtime`、`worker_group`、`collect_thread_heap` | [4.3](#api-worker-runtime-h) |
-| `failure_report.h` | 失败文本与上报 | `error_code_text`、`system_error_text`、`report_unhandled_failure`、`equivalent_failures` | [4.4](#api-failure-report-h) |
+| `failure_report.h` | 失败文本与上报 | `error_code_text`、`system_error_text`、`unhandled_failure_sink`、`set_unhandled_failure_sink`、`get_unhandled_failure_sink`、`report_unhandled_failure`、`equivalent_failures` | [4.4](#api-failure-report-h) |
 | `lifetimebound.h` | 生命周期属性 | `RUVIA_LIFETIMEBOUND` | [5.1](#api-lifetimebound-h) |
 | `delivery_result.h` | 投递结果 | `delivery_result`、`post_status`、`post_result` | [5.2](#api-delivery-result-h) |
 | `move_only_function.h` | 拥有型可调用包装 | `move_only_function` | [5.3](#api-move-only-function-h) |
@@ -405,6 +405,7 @@ flowchart LR
 | --- | --- |
 | `template <typename result_type = void, typename initiate_type> [[nodiscard]] auto async_asio(initiate_type&& initiate);` | 把回调式 Asio 发起闭包适配为 Ruvia 协程等待物；`initiate` 接收一个形如 `(std::error_code[, result_type])` 的处理器，`co_await` 返回 `asio_completion<result_type>` |
 | `[[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);` | 取得绑定 Worker 的原生 `io_context` 执行器；空或已分离 `worker_ref` 抛 `std::logic_error`，停机排空期间仍可取得以完成已准入操作 |
+| `[[nodiscard]] asio::io_context& asio_context(const event_loop& loop RUVIA_LIFETIMEBOUND);`<br>`asio::io_context& asio_context(event_loop&&) = delete;`、`asio::io_context& asio_context(const event_loop&&) = delete;` | 取得循环底层 `asio::io_context` 引用供原生 Asio 互操作；借用循环底层存储（循环宿主须活过其上全部 I/O），空或已退役循环抛 `std::logic_error` |
 | `inline void close_socket(asio::ip::tcp::socket& socket) noexcept;` | 依次 `cancel`、`shutdown(shutdown_both)`、`close` 并忽略底层错误码 |
 | `[[nodiscard]] std::optional<asio::ip::address> try_parse_asio_ip_address(std::string_view text) noexcept;` | 严格解析完整 IP 字面量（拒绝内嵌 NUL、方括号、端口与前导零 IPv4 段） |
 | `[[nodiscard]] inline asio::ip::address parse_asio_ip_address(std::string_view text);` | 严格入口：非法字面量抛 `std::invalid_argument` |
@@ -727,12 +728,15 @@ flowchart LR
 | --- | --- |
 | `[[nodiscard]] std::string error_code_text(const std::error_code& error);` | UTF-8 描述；Windows 上 `std::system_category()` 与 `asio::system_category()` 经 `FormatMessageW` 转 UTF-8，无系统消息时为 `<category>:<value>`（`value` 为带符号十进制）；其他类别与 POSIX 使用 `message()` |
 | `[[nodiscard]] std::string system_error_text(const std::system_error& error);` | `what()` 以 `<what_arg>: <code().message()>` 结尾时替换为 `error_code_text(code())` 的文本；否则只返回 `error_code_text(code())` |
-| `void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences = 1) noexcept;` | 向 stderr 写一行 `ruvia: <context> failed: <what>`；上下文与异常文本中的 ASCII 控制字节转义为 `\xhh` |
+| `using unhandled_failure_sink = void (*)(std::string_view context, std::string_view detail) noexcept;` | `report_unhandled_failure()` 的进程级回调类型：接收原始 `context` 与格式化后的失败描述 `detail`（Windows 上 `std::system_error` 为 UTF-8，非 `std::exception` 为 `"unknown exception"`），不得抛异常 |
+| `unhandled_failure_sink set_unhandled_failure_sink(unhandled_failure_sink sink) noexcept;` | 安装进程级无主失败出口并返回先前的 sink（`nullptr` 表示内置限流 stderr 上报器）；线程安全且无锁 |
+| `[[nodiscard]] unhandled_failure_sink get_unhandled_failure_sink() noexcept;` | 返回当前安装的 sink；内置限流 stderr 上报器生效时返回 `nullptr` |
+| `void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences = 1) noexcept;` | 已安装进程级 sink 时直接回调（不经过内置 stderr 限流）；否则向 stderr 写一行 `ruvia: <context> failed: <what>`，上下文与异常文本中的 ASCII 控制字节转义为 `\xhh` |
 | `[[nodiscard]] bool equivalent_failures(const std::exception_ptr& left, const std::exception_ptr& right) noexcept;` | 同一异常对象，或两个动态类型相同且 `what()` 相同的 `std::exception` 为真；空指针仅与空指针等价 |
 
 - **上报用途**：分离任务或回调抛出、没有应用失败出口、也无调用方会重抛时使用；既不丢弃也不终止进程。
-- **上报格式**：`occurrences > 1` 时追加 ` (x<occurrences>)`；被限流丢弃的行数随下一条输出追加 ` (+<n> suppressed)`；`std::system_error` 经 `system_error_text` 保持 UTF-8；非 `std::exception` 写作 `unknown exception`；空 `exception` 不输出。
-- **限流**：每 1 秒窗口最多输出 20 行；需要每条失败的应用应安装所在层的失败出口。
+- **上报格式**：`occurrences > 1` 时追加 ` (x<occurrences>)`；默认 stderr 路径被限流丢弃的行数随下一条输出追加 ` (+<n> suppressed)`；`std::system_error` 经 `system_error_text` 保持 UTF-8；非 `std::exception` 写作 `unknown exception`；空 `exception` 或 `occurrences == 0` 不输出。
+- **进程级出口与限流**：默认内置 stderr 上报器每 1 秒窗口最多输出 20 行；通过 `set_unhandled_failure_sink` 安装自定义出口后全部上报直接交由该 sink 处理，传 `nullptr` 恢复内置限流 stderr 上报。
 - **尽力而为**：stderr 关闭、写满或重定向时写入可能失败，不再有其他出口。
 - **重抛责任**：重抛多个失败之一的生命周期所有者只上报未重抛的部分，被重抛的由调用方负责。
 
@@ -1094,7 +1098,8 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity);` | 借用目标（不保留共享引用），分配新 id 并写入 `identity`；空目标或不在其 Worker 上 `std::terminate()` |
-| `worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&) = delete;`、`worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&) = delete;` | 目标须由调用方持续持有直到 `reset()` join 回调 |
+| `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity, std::uint64_t operation_id);` | 借用目标（不保留共享引用），使用显式非零 `operation_id` 并写入 `identity`；空目标、不在其 Worker 上或 `operation_id == 0` 时 `std::terminate()` |
+| `worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&) = delete;`、`worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&) = delete;`<br>`worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;`、`worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;` | 目标须由调用方持续持有直到 `reset()` join 回调 |
 | `worker_cancellation_registration(const worker_cancellation_registration&) = delete;`、`worker_cancellation_registration& operator=(const worker_cancellation_registration&) = delete;` | 固定地址 |
 | `worker_cancellation_registration(worker_cancellation_registration&&) = delete;`、`worker_cancellation_registration& operator=(worker_cancellation_registration&&) = delete;` | 同上 |
 | `~worker_cancellation_registration();` | 等同 `reset()` |
@@ -1344,6 +1349,7 @@ flowchart LR
 | `~pool_lease_scheduler();` | 仍有存活的 `pool_lease_acquire_operation`（冷或已启动）时 `std::terminate()` |
 | `[[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) &;` | 冷获取，复制入参 |
 | `pool_lease_acquire_operation acquire(operation_options = {}) && = delete;` | 拒绝临时调度器 |
+| `[[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;` | 非阻塞尝试同步租出一个空闲槽位；已关闭或无空闲槽位时返回 `std::nullopt` |
 | `void release(std::size_t slot) noexcept;` | 在绑定 Worker 归还调用方拥有的槽位；归还未租出或越界槽位 `std::terminate()` |
 | `[[nodiscard]] bool close() noexcept;` | 拒绝新获取并以 `closed` 完成全部排队者；已在关闭时返回 `false` |
 | `[[nodiscard]] bool closed() const noexcept;` | 是否已关闭 |
@@ -1352,7 +1358,7 @@ flowchart LR
 - **关闭**：`close()` 先提交全部 `closed` 结果，再在后续轮次恢复等待者，调用方的关闭序列先于任何等待者观察到关闭。
 - **销毁前**：不得把 `release()` 或 `close()` 的返回视为排队协程已完成；销毁调度器前须等待已启动的获取完成。
 
-**`class pool_lease_acquire_operation final`**：冷操作规则见 [2.2](#22-惰性任务与冷操作)。公开继承 `detail::waiter_link`，该基类不属于公开 API。
+**`class pool_lease_acquire_operation final`**：冷操作规则见 [2.2](#22-惰性任务与冷操作)。
 
 | 声明 | 契约 |
 | --- | --- |

@@ -18,9 +18,8 @@
 
 #include "binary_text_encoding.h"
 #include "borrowed_text.h"
+#include "client_support.h"
 #include "connection_lifecycle.h"
-#include "http_client_pool.h"
-#include "http_header.h"
 #include "io_operation.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
@@ -136,7 +135,7 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
 }
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
-    return http_ascii_equals_ignore_case(value, token);
+    return client_ascii_equals_ignore_case(value, token);
 }
 
 enum class redis_stream_read_kind : bool { read,

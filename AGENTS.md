@@ -168,7 +168,7 @@ sequenceDiagram
 - **HTTP/1.x 分帧与语义**：强制绑定 `Host` 至 `target.authority_`，裸 `LF` 即拒，`chunked` 必消费终止零块，同时收 `Upgrade` 与 `100-continue` 先发 `100`；客户端交换状态与请求存储寿命解耦，非 `HEAD` 的 `205` 消费分帧但不产出正文，未声明长度的 `HEAD` 响应省略 `Content-Length`。
 - **内容编码、Range 与 Cookie**：传输解压逆序级联零内部暂存，内容编码限制层数与中间块上限（Zstd 锁定 8 MiB 窗口），应用编码自动弱化强 `ETag` 并合并 `Vary`；`Range` 单遍原地归并，多段 `Range` 遇已编码表示回退完整表示；`Set-Cookie` 按 `(name, domain, path, partitioned)` 四元键原地去重。
 - **HTTP/2 流控与防洪（RFC 9113）**：`DATA` 先预留容量再扣窗口，丢弃帧立即归还窗口，移除流时 `flush_window_debt` 防连接窗口萎缩；内置 `PING / SETTINGS`、Rapid-Reset 净差值（防 CVE-2023-44487）、畸形流与空闲流优先级防洪预算；入站正文采用双缓冲队列，未决流租约登记至定长账本随流控确认解锁。
-- **HPACK 状态同步**：出站编码支持 `checkpoint` 原子回滚，入站首部块异常继续消费当前块并转入 `discarded_header_stream_` 保持动态表同步，敏感首部标 `never_indexed`。
+- **HPACK 状态同步**：由 `nghttp2` 统一维护动态表与编解码状态（HTTP/2 连接复用 `nghttp2` 会话，独立 `hpack_decoder` / `hpack_encoder` 封装其 inflater/deflater）；回调拒收时继续解完当前首部块以保持动态表同步，压缩错误或分配失败置毒直至 `reset()`，敏感首部（`authorization`、`proxy-authorization`、`cookie`、`set-cookie`）标 `never-indexed`。
 - **HTTP/3 与 QUIC（RFC 9000 / RFC 9114）**：`ruvia-http` 封装 `nghttp3` / `ngtcp2` 状态机，`ruvia-web` 驱动 Retry 地址验证、无状态重置、连接迁移与 0-RTT 重放防线（非安全方法拒绝早期数据）；多路复用流与 HTTP/2 共享连接终止、流唤醒与流控信用回收契约。
 - **全双工会话（WebSocket / SSE / Capsule）**：读、写、心跳与关闭保持单向线性通道互斥（读活跃驱动心跳超时，写超期独立判定失活），任一方向出错或关闭协同唤醒排空另一方向；WebSocket 写通道仅在完整消息边界间轮询控制帧，`permessage-deflate` 禁用单帧压缩时绕过字典更新；`CONNECT-UDP`（RFC 9298）强制 `Capsule-Protocol: ?1`，未知 Capsule 零缓冲流式跳过。
 

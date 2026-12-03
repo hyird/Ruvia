@@ -27,6 +27,7 @@
 #include "db_query.h"
 #include "db_repository.h"
 #include "event_loop.h"
+#include "http_date.h"
 #include "stop_token.h"
 #include "task_scope.h"
 #include "worker_task_fixture.h"

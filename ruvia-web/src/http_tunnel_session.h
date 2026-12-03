@@ -23,24 +23,20 @@
 #include <openssl/ssl.h>
 
 #include "asio_bridge.h"
-#include "byte_view.h"
 #include "connection_scanner.h"
-#include "context.h"
-#include "context_access.h"
-#include "event_loop.h"
+#include "duplex_byte_transport.h"
 #include "http_tunnel.h"
 #include "inbound_buffer.h"
 #include "inbound_buffer_ops.h"
 #include "io_operation.h"
-#include "middleware.h"
+#include "lifetimebound.h"
 #include "operation_scope.h"
 #include "server_options.h"
-#include "server_socket_stream.h"
 #include "task.h"
 #include "task_scope.h"
 #include "transport_stream_end.h"
 #include "worker_ref.h"
-#include "worker_wait.h"
+#include "worker_signal.h"
 
 namespace ruvia::detail {
 
@@ -252,261 +248,53 @@ private:
     connection_scanner::entry* write_scanner_entry_;
 };
 
-inline constexpr const char* tunnel_lane_in_progress = "HTTP tunnel operation already in progress on this direction";
-
-// A tunnel over an HTTP/1 socket transport or one HTTP/2 or HTTP/3 stream. Received
-// chunks charge the connection's and worker's inbound buffer budgets. Every
-// read or write that moves tunnel bytes renews its idle clock. One running
-// read and one running output operation are allowed; each belongs to the
-// session's operation scope, which join() retires.
-template <typename transport_type>
-class http_tunnel_session final {
+// Non-template HTTP tunnel session state machine compiled once in
+// http_tunnel_session.cpp over a borrowed duplex_byte_transport.
+class http_tunnel_session_core final {
 public:
-    http_tunnel_session(transport_type transport, const worker_ref& worker_value, inbound_buffer_account* inbound, bool datagrams, std::string_view pending = {}) :
-        transport_(std::move(transport)),
-        inbound_(inbound),
-        read_reservation_(inbound),
-        pending_reservation_(inbound),
-        delivered_reservation_(inbound),
-        facade_(worker_value, this, &read_thunk, &write_thunk, &finish_thunk, &abort_thunk, {.capsules_ = datagrams, .datagrams_ = datagrams}) {
-        facade_.inbound_ = inbound;
-        operations_.bind_worker(worker_value);
-        if (!pending.empty()) {
-            inbound_append(pending_, pending_reservation_, pending);
-        }
-        if constexpr (requires(transport_type& value, std::string_view bytes) {
-                          value.read_datagram([] {}, asio::cancellation_slot{});
-                          value.write_datagram(bytes);
-                      }) {
-            facade_.read_datagram_ = &read_datagram_thunk;
-            facade_.write_datagram_ = &write_datagram_thunk;
-        }
-    }
-    http_tunnel_session(transport_type, worker_ref&&, inbound_buffer_account*, bool, std::string_view = {}) = delete;
-    [[nodiscard]] http_tunnel& tunnel() noexcept {
-        return facade_;
-    }
-    void abort(bool malformed = false) noexcept {
-        aborted_ = true;
-        transport_.abort(malformed);
-    }
-    [[nodiscard]] task<void> finish(operation_options operation = {}) {
-        if (!ended_) {
-            operation_interrupt interrupt(interrupts_, facade_.worker_, operation, this, &abort_thunk_default, "HTTP tunnel finish");
-            const write_activity activity(*this);
-            const auto error = co_await transport_.write_bytes({}, http_stream_end::end);
-            interrupt.throw_if_interrupted();
-            if (error) {
-                throw inbound_transport_error(error, "HTTP tunnel finish");
-            }
-            ended_ = true;
-        }
-    }
+    http_tunnel_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending = {});
+    http_tunnel_session_core(duplex_byte_transport&, worker_ref&&, inbound_buffer_account*, std::string_view = {}) = delete;
+    http_tunnel_session_core(const http_tunnel_session_core&) = delete;
+    http_tunnel_session_core& operator=(const http_tunnel_session_core&) = delete;
+
+    void abort(bool malformed = false) noexcept;
+    [[nodiscard]] task<void> finish(operation_options operation = {});
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_;
     }
     // Aborts the transport once no tunnel byte has moved for `timeout`; the
     // scanner check stays registered until the session is destroyed.
-    void watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
-        if (timeout.has_value()) {
-            idle_timeout_ms_ = timeout->value().count();
-            scanner.register_periodic_check(idle_check_, this, &idle_tick);
-        }
-    }
-    [[nodiscard]] task<void> drain() {
-        inbound_discard(delivered_, delivered_reservation_);
-        while (!receive_ended_) {
-            receive_ended_ = !(co_await read_some());
-        }
-    }
-    [[nodiscard]] operation_scope::join_operation join() {
-        if (read_active_ || write_active_) {
-            abort();
-        }
-        return operations_.close_and_join();
-    }
+    void watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept;
+    [[nodiscard]] task<void> drain();
+    [[nodiscard]] operation_scope::join_operation join();
 
 private:
-    // A write in flight is not idle: the transport's write timeouts bound it.
-    // Its end renews the idle clock.
-    class write_activity final {
-    public:
-        explicit write_activity(http_tunnel_session& owner) noexcept :
-            owner_(owner) {
-            ++owner_.writes_in_flight_;
-        }
-        ~write_activity() {
-            --owner_.writes_in_flight_;
-            owner_.last_transfer_ms_ = steady_stamp_ms();
-        }
-        write_activity(const write_activity&) = delete;
-        write_activity& operator=(const write_activity&) = delete;
+    template <typename>
+    friend class http_tunnel_session;
 
-    private:
-        http_tunnel_session& owner_;
-    };
-    static void idle_tick(void* raw, std::int64_t now) noexcept {
-        auto& self = *static_cast<http_tunnel_session*>(raw);
-        if (!self.aborted_ && self.writes_in_flight_ == 0 && now - self.last_transfer_ms_ >= self.idle_timeout_ms_) {
-            self.abort();
-        }
-    }
-    [[nodiscard]] task<bool> read_some() {
-        if (!pending_.empty()) {
-            inbound_discard(pending_, pending_reservation_);
-            co_return true;
-        }
-        read_buffer_.clear();
-        bool more = false;
-        if constexpr (requires { transport_.read_more(read_buffer_, &read_reservation_); }) {
-            more = co_await transport_.read_more(read_buffer_, &read_reservation_);
-        } else {
-            more = co_await transport_.read_more(read_buffer_);
-        }
-        last_transfer_ms_ = steady_stamp_ms();
-        co_return more;
-    }
-    static void wake_read(void* raw) noexcept {
-        static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
-    }
-    void require_active() const {
-        if (!facade_.worker_.is_current()) {
-            std::terminate();
-        }
-        if (!operations_.active()) {
-            throw std::logic_error("HTTP tunnel session has expired");
-        }
-    }
-    // The http_tunnel entries validate when called and return cold operations
-    // of this session's scope.
-    static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation) {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        owner_value.require_active();
-        return owner_value.operations_.attach(owner_value.read_chunk(std::move(operation)));
-    }
-    static task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation) {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        owner_value.require_active();
-        if (owner_value.ended_) {
-            throw std::logic_error("HTTP tunnel send direction has ended");
-        }
-        return owner_value.operations_.attach(owner_value.write_chunk(std::move(bytes_value), std::move(operation)));
-    }
-    static task<void> finish_thunk(void* raw, operation_options operation) {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        owner_value.require_active();
-        return owner_value.operations_.attach(owner_value.finish_output(std::move(operation)));
-    }
-    static void abort_thunk(void* raw, bool malformed) noexcept {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        if (!owner_value.facade_.worker_.is_current()) {
-            std::terminate();
-        }
-        if (owner_value.operations_.active()) {
-            owner_value.abort(malformed);
-        }
-    }
-    static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation) {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        owner_value.require_active();
-        return owner_value.operations_.attach(owner_value.read_datagram(std::move(operation)));
-    }
-    static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
-        auto& owner_value = *static_cast<http_tunnel_session*>(raw);
-        owner_value.require_active();
-        return owner_value.operations_.attach(owner_value.write_datagram(bytes, std::move(operation)));
-    }
-    static void abort_thunk_default(void* raw) noexcept {
-        static_cast<http_tunnel_session*>(raw)->abort();
-    }
-    // The returned view borrows delivered_ (preread input) or read_buffer_
-    // until the next read starts; an empty chunk is never returned.
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation) {
-        auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
-        inbound_discard(delivered_, delivered_reservation_);
-        operation_interrupt interrupt(interrupts_, facade_.worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
-        if (!pending_.empty()) {
-            delivered_reservation_.swap(pending_reservation_);
-            delivered_ = std::exchange(pending_, std::string{});
-            co_return as_bytes(std::string_view(delivered_));
-        }
-        while (!receive_ended_) {
-            interrupt.throw_if_interrupted();
-            read_buffer_.clear();
-            bool has_more = false;
-            if constexpr (requires(transport_type& t, std::string& b, asio::cancellation_slot sl, inbound_buffer_reservation* r) { t.read_more(b, [] {}, sl, r); }) {
-                has_more = co_await transport_.read_more(read_buffer_, [&interrupt] {
-                    interrupt.throw_if_interrupted();
-                }, read_cancellation_.slot(), &read_reservation_);
-            } else {
-                has_more = co_await transport_.read_more(read_buffer_, [&interrupt] {
-                    interrupt.throw_if_interrupted();
-                }, read_cancellation_.slot());
-            }
-            last_transfer_ms_ = steady_stamp_ms();
-            if (!has_more) {
-                receive_ended_ = true;
-            } else if (!read_buffer_.empty()) {
-                co_return as_bytes(std::string_view(read_buffer_));
-            }
-        }
-        co_return std::nullopt;
-    }
-    [[nodiscard]] task<void> write_chunk(std::string bytes_value, operation_options operation) {
-        auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
-        if (ended_) {
-            throw std::logic_error("HTTP tunnel send direction has ended");
-        }
-        operation_interrupt interrupt(interrupts_, facade_.worker_, operation, this, &abort_thunk_default, "HTTP tunnel write");
-        const write_activity activity(*this);
-        const auto error = co_await transport_.write_bytes(bytes_value, http_stream_end::keep_open);
-        interrupt.throw_if_interrupted();
-        if (error) {
-            throw inbound_transport_error(error, "HTTP tunnel write");
-        }
-    }
-    [[nodiscard]] task<void> finish_output(operation_options operation) {
-        auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
-        co_await finish(std::move(operation));
-    }
-    [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(operation_options operation) {
-        auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
-        inbound_discard(delivered_, delivered_reservation_);
-        operation_interrupt interrupt(interrupts_, facade_.worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
-        if (!pending_.empty()) {
-            pending_reservation_.clear();
-            co_return http_tunnel_input{std::exchange(pending_, std::string{}), false};
-        }
-        if (receive_ended_) {
-            co_return std::nullopt;
-        }
-        auto input = co_await transport_.read_datagram([&interrupt] {
-            interrupt.throw_if_interrupted();
-        }, read_cancellation_.slot());
-        last_transfer_ms_ = steady_stamp_ms();
-        if (!input) {
-            receive_ended_ = true;
-        }
-        co_return input;
-    }
-    [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation) {
-        auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
-        if (ended_) {
-            throw std::logic_error("HTTP tunnel send direction has ended");
-        }
-        operation_interrupt interrupt(interrupts_, facade_.worker_, operation, this, &abort_thunk_default, "HTTP tunnel write");
-        const write_activity activity(*this);
-        try {
-            const bool sent = co_await transport_.write_datagram(bytes);
-            interrupt.throw_if_interrupted();
-            co_return sent;
-        } catch (...) {
-            interrupt.throw_if_interrupted();
-            throw;
-        }
-    }
-    transport_type transport_;
-    inbound_buffer_account* inbound_;
+    class write_activity;
+
+    static void idle_tick(void* raw, std::int64_t now) noexcept;
+    static void wake_read(void* raw) noexcept;
+    static void abort_thunk_default(void* raw) noexcept;
+
+    [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
+    [[nodiscard]] static task<void> finish_thunk(void* raw, operation_options operation);
+    static void abort_thunk(void* raw, bool malformed) noexcept;
+    [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
+
+    void require_active() const;
+    [[nodiscard]] task<bool> read_some();
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation);
+    [[nodiscard]] task<void> write_chunk(std::string bytes_value, operation_options operation);
+    [[nodiscard]] task<void> finish_output(operation_options operation);
+    [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(operation_options operation);
+    [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation);
+
+    duplex_byte_transport& transport_;
+    const worker_ref& worker_;
     std::string read_buffer_;
     inbound_buffer_reservation read_reservation_;
     std::string pending_;
@@ -526,40 +314,67 @@ private:
     asio::cancellation_signal read_cancellation_;
     operation_interrupt_source interrupts_;
     ::ruvia::operation_scope operations_;
-    http_tunnel facade_;
     // Declared last so destruction unregisters before the state it reads.
     connection_scanner::periodic_check_registration idle_check_;
 };
 
+// A tunnel over an HTTP/1 socket transport or one HTTP/2 or HTTP/3 stream.
+// Wraps the transport adapter around the compiled http_tunnel_session_core.
 template <typename transport_type>
-[[nodiscard]] task<void> finish_tunnel_session(http_tunnel_session<transport_type>& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
-    if (failure != nullptr) {
-        session_value.abort();
-    } else if (!session_value.aborted()) {
-        struct drain_deadline final {
-            http_tunnel_session<transport_type>& session_;
-            std::int64_t deadline_;
-            connection_scanner::periodic_check_registration registration_;
-            static void tick(void* raw, std::int64_t now) noexcept {
-                auto& self = *static_cast<drain_deadline*>(raw);
-                if (now >= self.deadline_) {
-                    self.session_.abort();
-                }
-            }
-        } deadline{session_value, steady_deadline_ms(steady_stamp_ms(), timeout.value()), {}};
-        scanner.register_periodic_check(deadline.registration_, &deadline, &drain_deadline::tick);
-        try {
-            co_await session_value.finish();
-            co_await session_value.drain();
-        } catch (...) {
-            session_value.abort();
+class http_tunnel_session final {
+public:
+    http_tunnel_session(transport_type transport, const worker_ref& worker_value, inbound_buffer_account* inbound, bool datagrams, std::string_view pending = {}) :
+        transport_(std::move(transport)),
+        core_(transport_, worker_value, inbound, pending),
+        facade_(worker_value, &core_, &http_tunnel_session_core::read_thunk, &http_tunnel_session_core::write_thunk, &http_tunnel_session_core::finish_thunk, &http_tunnel_session_core::abort_thunk, {.capsules_ = datagrams, .datagrams_ = datagrams}) {
+        facade_.inbound_ = inbound;
+        if (transport_.traits().supports_datagrams_) {
+            facade_.read_datagram_ = &http_tunnel_session_core::read_datagram_thunk;
+            facade_.write_datagram_ = &http_tunnel_session_core::write_datagram_thunk;
         }
     }
-    co_await session_value.join();
-    if (failure != nullptr) {
-        sink_value.invoke(remote, failure);
-        std::rethrow_exception(failure);
+    http_tunnel_session(transport_type, worker_ref&&, inbound_buffer_account*, bool, std::string_view = {}) = delete;
+    http_tunnel_session(const http_tunnel_session&) = delete;
+    http_tunnel_session& operator=(const http_tunnel_session&) = delete;
+
+    [[nodiscard]] http_tunnel& tunnel() noexcept {
+        return facade_;
     }
+    void abort(bool malformed = false) noexcept {
+        core_.abort(malformed);
+    }
+    [[nodiscard]] task<void> finish(operation_options operation = {}) {
+        return core_.finish(std::move(operation));
+    }
+    [[nodiscard]] bool aborted() const noexcept {
+        return core_.aborted();
+    }
+    void watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
+        core_.watch_idle(scanner, timeout);
+    }
+    [[nodiscard]] task<void> drain() {
+        return core_.drain();
+    }
+    [[nodiscard]] operation_scope::join_operation join() {
+        return core_.join();
+    }
+    [[nodiscard]] http_tunnel_session_core& core() & noexcept RUVIA_LIFETIMEBOUND {
+        return core_;
+    }
+    http_tunnel_session_core& core() && = delete;
+
+private:
+    // Declared before core_ so transport_ outlives core_'s scanner check.
+    tunnel_duplex_byte_transport<transport_type> transport_;
+    http_tunnel_session_core core_;
+    http_tunnel facade_;
+};
+
+[[nodiscard]] task<void> finish_tunnel_session_core(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout);
+
+template <typename transport_type>
+[[nodiscard]] task<void> finish_tunnel_session(http_tunnel_session<transport_type>& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
+    return finish_tunnel_session_core(session_value.core(), std::move(failure), sink_value, remote, scanner, timeout);
 }
 
 }  // namespace ruvia::detail

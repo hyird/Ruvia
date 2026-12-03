@@ -1540,3 +1540,34 @@ TEST(Ruvia, PoolLeaseAcquireCompletesWithWorkerStopping) {
     ruvia::test::run_worker_tasks(attachment, exercise_acquire_observes_worker_stop(attachment, worker_value, success));
     EXPECT_TRUE(success);
 }
+
+TEST(Ruvia, PoolLeaseSchedulerTryAcquire) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    bool ok = false;
+    asio::post(io_context, [&] {
+        ruvia::pool_lease_scheduler scheduler(2, worker);
+        const auto first = scheduler.try_acquire();
+        const auto second = scheduler.try_acquire();
+        const auto saturated = scheduler.try_acquire();
+        bool valid = first.has_value() && second.has_value() && *first != *second && !saturated.has_value();
+        if (first.has_value()) {
+            scheduler.release(*first);
+        }
+        const auto reacquired = scheduler.try_acquire();
+        valid = valid && reacquired.has_value() && first.has_value() && *reacquired == *first;
+        if (reacquired.has_value()) {
+            scheduler.release(*reacquired);
+        }
+        if (second.has_value()) {
+            scheduler.release(*second);
+        }
+        valid = valid && scheduler.close() && !scheduler.try_acquire().has_value();
+        ok = valid;
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_TRUE(ok);
+}

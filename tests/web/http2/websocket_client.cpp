@@ -286,14 +286,11 @@ void exercise_closing_peer(closing_peer behavior) {
             if (behavior == closing_peer::clean_release || behavior == closing_peer::end_without_close || behavior == closing_peer::no_close_after_end || behavior == closing_peer::error_after_end) {
                 EXPECT_TRUE(connection.submit_data(1, {}, ruvia::http2_end_stream::end_stream, 65535).status_ == ruvia::http_data_submit_status::complete);
             }
-            // Publish the DATA/END_STREAM before releasing the real server lease.
+            // Publish the DATA/END_STREAM before resetting the half-open stream.
             // Its half-open retirement emits NO_ERROR, in the same socket write.
             ruvia::test::drain_output(connection, output);
             if (behavior == closing_peer::clean_release || behavior == closing_peer::no_close || behavior == closing_peer::no_close_after_end) {
-                if (behavior == closing_peer::no_close) {
-                    EXPECT_TRUE(connection.submit_reset(1, ruvia::http2_error_code::no_error) == ruvia::http_submit_status::accepted);
-                }
-                EXPECT_TRUE(connection.release(std::move(*request)) == ruvia::http2_server_request_release_status::released);
+                EXPECT_TRUE(connection.submit_reset(1, ruvia::http2_error_code::no_error) == ruvia::http_submit_status::accepted);
                 released_request = true;
             } else if (behavior != closing_peer::end_without_close) {
                 const auto error = behavior == closing_peer::cancel_after_close ? ruvia::http2_error_code::cancel : ruvia::http2_error_code::protocol_error;

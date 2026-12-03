@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -193,6 +194,32 @@ public:
 #endif
     }
 
+    // Plain TCP has no decryption buffer above the socket; nothing to drain.
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_buffered_into(prepare_type&&, commit_type&&) noexcept {
+        return 0;
+    }
+
+    // Opportunistically drains readable bytes from a non-blocking socket into
+    // space provided by `prepare()`, committing any read bytes via `commit(n)`.
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_non_blocking_into(prepare_type&& prepare, commit_type&& commit) {
+        if (!non_blocking()) {
+            return 0;
+        }
+        const std::span<char> space = prepare();
+        if (space.empty()) {
+            return 0;
+        }
+        std::error_code error;
+        const auto extra_bytes = read_some(asio::buffer(space), error);
+        if (error || extra_bytes == 0) {
+            return 0;
+        }
+        commit(extra_bytes);
+        return extra_bytes;
+    }
+
 private:
     friend class inbound_immediate_executor;
     template <typename, bool>
@@ -363,7 +390,45 @@ private:
     inbound_socket_stream& socket_;
 };
 
-using server_tls_stream = asio::ssl::stream<tls_socket_transport>;
+// Maximum plaintext bytes in one TLS record (RFC 8446 §5.1 / SSL3_RT_MAX_PLAIN_LENGTH).
+inline constexpr std::size_t server_tls_max_record_plaintext_bytes = 16384;
+
+// Server TLS stream over tls_socket_transport, encapsulating OpenSSL
+// buffered-plaintext draining so protocol sessions do not touch SSL_* directly.
+class server_tls_stream final : public asio::ssl::stream<tls_socket_transport> {
+public:
+    using base_type = asio::ssl::stream<tls_socket_transport>;
+    using base_type::base_type;
+
+    // Drains decrypted plaintext already buffered inside OpenSSL without
+    // performing socket I/O. Stops when no pending bytes remain, `prepare()`
+    // yields empty space, or OpenSSL returns no bytes.
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_buffered_into(prepare_type&& prepare, commit_type&& commit) noexcept(noexcept(prepare()) && noexcept(commit(std::size_t{}))) {
+        std::size_t total = 0;
+        for (;;) {
+            const auto pending = pending_decrypted_bytes();
+            if (pending == 0) {
+                break;
+            }
+            const std::span<char> space = prepare();
+            if (space.empty()) {
+                break;
+            }
+            const auto read_bytes = read_pending_decrypted(space.first((std::min)(space.size(), pending)));
+            if (read_bytes == 0) {
+                break;
+            }
+            commit(read_bytes);
+            total += read_bytes;
+        }
+        return total;
+    }
+
+private:
+    [[nodiscard]] std::size_t pending_decrypted_bytes() noexcept;
+    [[nodiscard]] std::size_t read_pending_decrypted(std::span<char> buffer) noexcept;
+};
 
 // How a TCP connection session ended, which decides how its socket closes.
 // A stopping worker closes every connection immediately, whatever its mode.

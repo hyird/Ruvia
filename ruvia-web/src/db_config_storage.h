@@ -4,14 +4,14 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-#include "client_host_resolver.h"
+#include "client_support.h"
 #include "db_executor.h"
-#include "http_client_pool.h"
 #include "startup_config.h"
 #include "timeout_duration.h"
 
@@ -97,7 +97,6 @@ inline void validate_db_config(const db_config& config) {
 validated_db_config_view validated_db_config(db_config&&) = delete;
 validated_db_config_view validated_db_config(const db_config&&) = delete;
 
-#ifdef RUVIA_ENABLE_REDIS
 struct db_cache_config_storage final {
     template <typename config_type>
     db_cache_config_storage(const config_type& source_value) :
@@ -114,7 +113,6 @@ struct db_cache_config_storage final {
     bool ignore_errors_;
     std::string key_prefix_;
 };
-#endif
 
 // Worker/app-owned copy of the public startup configuration. Retained runtime
 // state is explicitly rebound to its owning PMR domain here.
@@ -191,25 +189,25 @@ private:
         reconnect_(resolved_reconnect(source_value)) {}
 };
 
-#ifdef RUVIA_ENABLE_REDIS
 struct db_query_cache_registration_storage final {
     db_query_cache_registration_storage(const db_query_cache_registration& source_value) :
         redis_alias_(source_value.redis_alias_),
-        policy_(source_value.policy_) {
-        validate_capability_alias(redis_alias_, "database query cache Redis alias must not be empty");
+        policy_(source_value.policy_),
+        store_(source_value.store_) {
+        if (!store_) {
+            validate_capability_alias(redis_alias_, "database query cache Redis alias must not be empty");
+        }
     }
     std::string redis_alias_;
     db_cache_config_storage policy_;
+    std::shared_ptr<db_query_cache_store> store_;
 };
-#endif
 
 struct db_definition final {
     using config_storage_type = db_config_storage;
     std::string alias_;
     db_config_storage config_;
-#ifdef RUVIA_ENABLE_REDIS
     std::optional<db_query_cache_registration_storage> query_cache_{};
-#endif
 };
 
 }  // namespace ruvia::detail

@@ -398,8 +398,24 @@ private:
     // within max_open_, or waits within the acquisition bound. The returned
     // connection counts this request among its users_.
     [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
-    void release_tcp_connection(http_client_connection& connection) noexcept;
     [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
+    // Unified connection-slot lifecycle helpers across TCP and HTTP/3 pools.
+    template <typename callback_type>
+    void for_each_connection(callback_type&& callback);
+    template <typename callback_type>
+    void for_each_connection(callback_type&& callback) const;
+    template <typename predicate_type>
+    [[nodiscard]] bool any_connection(predicate_type&& predicate) noexcept;
+    template <typename predicate_type>
+    [[nodiscard]] bool any_connection(predicate_type&& predicate) const noexcept;
+    template <typename owner_type>
+    [[nodiscard]] bool reclaim_connection_slots(std::vector<owner_type>& owners) noexcept;
+    template <typename owner_type, typename factory_type>
+    [[nodiscard]] auto* emplace_connection_slot(std::vector<owner_type>& owners, bool fresh, factory_type&& factory);
+    template <typename connection_type>
+    void claim_connection(connection_type& connection, request_admission& admission) noexcept;
+    template <typename connection_type>
+    void release_connection(connection_type& connection) noexcept;
     // One wait for admission_changed(), the acquisition deadline or a stop;
     // the caller re-checks every condition. Throws timeout once the bound expired.
     [[nodiscard]] task<void> wait_for_admission(const operation_deadline& acquire_timeout);
@@ -442,7 +458,6 @@ private:
     [[nodiscard]] alternative_service* find_alternative_service(const http_client_route& route, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] task<bool> execute_http3(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] http3_client_connection* find_http3_connection(const http_client_response_state& state) noexcept;
-    void release_http3_connection(http3_client_connection& connection) noexcept;
 #endif
     asio::io_context& io_context_;
     worker_ref worker_;

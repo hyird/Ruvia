@@ -23,6 +23,8 @@
 #include "borrowed_text.h"
 #include "byte_view.h"
 #include "client_transport_config.h"
+#include "db_config.h"
+#include "db_query_cache_store.h"
 #include "db_sql_scan.h"
 #include "decimal_text.h"
 #include "entity_storage.h"
@@ -41,112 +43,6 @@
 namespace ruvia {
 
 class db_value;
-
-enum class db_driver : std::uint8_t {
-    unspecified,
-    mariadb,
-    postgresql,
-};
-
-enum class db_transaction_isolation : std::uint8_t {
-    default_,
-    read_uncommitted,
-    read_committed,
-    repeatable_read,
-    serializable,
-};
-
-enum class db_transaction_access_mode : std::uint8_t {
-    default_,
-    read_write,
-    read_only,
-};
-
-struct db_transaction_options final {
-    db_transaction_isolation isolation_{db_transaction_isolation::default_};
-    db_transaction_access_mode access_mode_{db_transaction_access_mode::default_};
-};
-
-// Each worker owns a fixed pool per database alias. Standalone db_client uses
-// one pool on its bound event loop; db_migrator uses a dedicated connection.
-// PostgreSQL query() and execute() keep a bounded set of named server-side
-// prepared statements per connection, so the server may reuse a generic plan
-// (see its plan_cache_mode); a pooler between client and server must support
-// protocol-level prepared statements. Streams run as unnamed statements.
-// Outside a transaction, concurrent PostgreSQL query() and execute() calls on
-// one worker share its connections in pipeline mode, several statements in
-// flight on one connection, each ending its own implicit transaction; session
-// state one of them changes (SET, an explicit BEGIN) is seen by the others.
-struct db_config final {
-    db_driver driver_{db_driver::unspecified};
-    // Host name or unbracketed address only; keep the port in port.
-    std::string host_{"127.0.0.1"};
-    // Absence selects the driver's standard port: 3306 or 5432. Explicit values
-    // are checked before narrowing and must be non-zero. Unlike redis_config
-    // there is no tcp_ policy: the driver library opens the socket itself.
-    std::optional<port_number> port_{};
-    std::string username_;
-    std::string password_;
-    client_tls_config tls_{};
-    std::string database_;
-    // Opened at startup; must be positive. Total application connections per
-    // alias are worker_count * pool_size_per_worker. A transaction or streaming
-    // result holds its connection until completed or released.
-    std::size_t pool_size_per_worker_{1};
-    // Absence disables the corresponding timeout. Integer chrono inputs are
-    // rounded up to milliseconds and saturated before any signed narrowing.
-    std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
-    // Bound one socket wait for readability or writability, for both drivers,
-    // with millisecond precision (including exclusive transactions and streams).
-    std::optional<timeout_duration> read_timeout_{};
-    std::optional<timeout_duration> write_timeout_{};
-    std::optional<timeout_duration> command_timeout_{std::chrono::seconds(30)};
-    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
-    // Overall deadline of one connection lease: a transaction from the moment
-    // begin_transaction() holds its connection (before BEGIN) through commit()
-    // or rollback(), and a streaming result from query_stream() until it is
-    // exhausted or closed. Every statement inside runs under the earlier of its
-    // own deadline (operation timeout and command_timeout_) and the remaining
-    // lease time. Expiry while a statement runs fails that statement with
-    // backend_error_code::timeout and ends the transaction or stream. Expiry
-    // while the caller holds the lease between operations closes the
-    // connection at once, so the server rolls the transaction back and
-    // releases its locks; the next operation, commit() included, then fails
-    // with timeout. The connection is never returned to the pool after expiry.
-    // db_migrator applies the same value to transactional migrations.
-    std::optional<timeout_duration> transaction_timeout_{std::chrono::seconds(60)};
-};
-
-// Query-result caching stores rows in Redis. The types are declared in every
-// build so the public layout does not depend on feature macros; registering a
-// cache in a build without Redis support is rejected at configuration time.
-// A result whose entry the Redis capability's max_reply_bytes_ could not read
-// back is returned but not stored. Concurrent misses of one key on one worker
-// run one database query; the other callers wait for it within their own
-// timeout and stop token.
-struct db_cache_config final {
-    std::chrono::milliseconds duration_{1000};
-    bool always_enabled_{false};
-    bool ignore_errors_{false};
-    // Use a distinct namespace for databases sharing one Redis database.
-    std::string key_prefix_{"ruvia:query-result-cache"};
-};
-
-// application startup resolves this alias to its existing worker-local Redis capability.
-struct db_query_cache_registration final {
-    std::string redis_alias_{"default"};
-    db_cache_config policy_{};
-};
-
-// Per-query cache setting.
-struct db_cache_options final {
-    // Empty: the key is derived from the SQL and its parameters.
-    borrowed_text id_{};
-    // Empty: db_cache_config::duration_. Must be positive.
-    std::optional<std::chrono::milliseconds> duration_{};
-    // false: opt this query out even under db_cache_config::always_enabled_.
-    bool enabled_{true};
-};
 
 namespace detail {
 
@@ -1140,12 +1036,13 @@ struct db_result_access final {
 class db_executor;
 class db_transaction;
 class db_transaction_operations;
+class db_statement_runner;
 class db_query;
-template <typename entity_type, typename executor_type>
+template <typename entity_type>
 class db_repository;
-template <typename entity_type, typename executor_type>
+template <typename entity_type>
 class db_query_builder;
-template <typename entity_type, typename executor_type>
+template <typename entity_type>
 class db_write_query_builder;
 #ifdef RUVIA_ENABLE_REDIS
 class redis_executor;
@@ -1433,12 +1330,7 @@ protected:
     ~db_command_set() = default;
 
 private:
-    template <typename, typename>
-    friend class db_repository;
-    template <typename, typename>
-    friend class db_query_builder;
-    template <typename, typename>
-    friend class db_write_query_builder;
+    friend class db_statement_runner;
 
     // Copyable capabilities are read through const; only their transaction
     // target claims the single-operation state and connection. Each supplies
@@ -1459,20 +1351,8 @@ private:
     [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
     [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
     [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
-    // ORM plumbing: a compiled db_query that returns no rows, trusted SQL
-    // without parameters, and row-returning queries decoded by a mapper.
+    // Compiled db_query that returns no rows.
     [[nodiscard]] static task<db_exec_result> execute_query(surface_reference receiver, const db_query& query);
-    [[nodiscard]] static task<db_exec_result> execute_prepared(surface_reference receiver, std::string sql);
-    template <typename result_type, typename mapper_type>
-    [[nodiscard]] static task<result_type> query_mapped(surface_reference receiver, const db_query& query, mapper_type mapper) {
-        auto task_value = receiver.query_task(query);
-        return receiver.registration_.attach(detail::map_db_query<result_type>(std::move(task_value), std::move(mapper)));
-    }
-    template <typename result_type, typename mapper_type>
-    [[nodiscard]] static task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(surface_reference receiver, const db_query& query, const db_query& count, mapper_type mapper) {
-        auto task_value = receiver.query_and_count_task(query, count);
-        return receiver.registration_.attach(detail::map_db_query_and_count<result_type>(std::move(task_value), std::move(mapper)));
-    }
 };
 
 // Statement and completion operations are lazy. Inputs are owned before the
@@ -1505,9 +1385,9 @@ public:
     db_transaction_operations with_options(operation_options) && = delete;
 
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_transaction> repository() &;
+    [[nodiscard]] db_repository<entity_type> repository() &;
     template <typename entity_type>
-    db_repository<entity_type, db_transaction> repository() && = delete;
+    db_repository<entity_type> repository() && = delete;
 
     [[nodiscard]] task<void> commit(operation_options options = {}) &;
     task<void> commit(operation_options = {}) && = delete;
@@ -1558,12 +1438,7 @@ private:
     friend class db_executor;
     friend class db_command_set<db_transaction>;
     friend class db_transaction_operations;
-    template <typename, typename>
-    friend class db_repository;
-    template <typename, typename>
-    friend class db_query_builder;
-    template <typename, typename>
-    friend class db_write_query_builder;
+    friend class db_statement_runner;
 
     [[nodiscard]] db_driver query_driver() const;
     [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params, operation_options options = {});
@@ -1675,17 +1550,12 @@ public:
         return db_transaction_operations(*transaction_, override_operation_options(options_, std::move(options)));
     }
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_transaction_operations> repository() const;
+    [[nodiscard]] db_repository<entity_type> repository() const;
 
 private:
     friend class db_transaction;
     friend class db_command_set<db_transaction_operations>;
-    template <typename, typename>
-    friend class db_repository;
-    template <typename, typename>
-    friend class db_query_builder;
-    template <typename, typename>
-    friend class db_write_query_builder;
+    friend class db_statement_runner;
 
     db_transaction_operations(db_transaction& transaction, operation_options options) noexcept :
         transaction_(&transaction),
@@ -1714,7 +1584,6 @@ private:
     ::ruvia::capability_registration<&db_transaction::expire_capability>& registration_;
 };
 
-#ifdef RUVIA_ENABLE_REDIS
 class db_query_result_cache final {
 public:
     db_query_result_cache(const db_query_result_cache& other) noexcept;
@@ -1741,7 +1610,6 @@ private:
     stop_token request_stop_;
     ::ruvia::capability_registration<&db_query_result_cache::expire_capability> registration_;
 };
-#endif
 
 class db_executor final : public db_command_set<db_executor> {
 public:
@@ -1755,12 +1623,10 @@ public:
     [[nodiscard]] db_executor with_options(operation_options options) const;
     [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
-#ifdef RUVIA_ENABLE_REDIS
     [[nodiscard]] db_query_result_cache query_result_cache() const;
-#endif
 
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_executor> repository() const;
+    [[nodiscard]] db_repository<entity_type> repository() const;
 
     [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const;
     task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete;
@@ -1826,12 +1692,7 @@ private:
     }
     friend class detail::db_registry;
     friend class db_command_set<db_executor>;
-    template <typename, typename>
-    friend class db_repository;
-    template <typename, typename>
-    friend class db_query_builder;
-    template <typename, typename>
-    friend class db_write_query_builder;
+    friend class db_statement_runner;
 
     [[nodiscard]] db_driver query_driver() const;
     [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params) const;
@@ -1860,6 +1721,54 @@ private:
     ::ruvia::capability_registration<&db_executor::expire_capability> registration_;
 };
 
+// Lightweight non-templated statement execution handle shared by ORM
+// repositories and query builders across pooled executors, transactions and
+// transaction option views.
+class db_statement_runner final {
+public:
+    explicit db_statement_runner(const db_executor& executor) noexcept;
+    explicit db_statement_runner(db_transaction& transaction) noexcept;
+    db_statement_runner(db_transaction&&) = delete;
+    explicit db_statement_runner(const db_transaction_operations& transaction) noexcept;
+    db_statement_runner(const db_statement_runner&) noexcept = default;
+    db_statement_runner& operator=(const db_statement_runner&) = delete;
+    db_statement_runner(db_statement_runner&&) noexcept = default;
+    db_statement_runner& operator=(db_statement_runner&&) = delete;
+    ~db_statement_runner() = default;
+
+    [[nodiscard]] db_driver query_driver() const;
+    [[nodiscard]] task<db_rows> query(const db_query& query) const;
+    [[nodiscard]] task<db_exec_result> execute(const db_query& query) const;
+    [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
+    void require_streamable() const;
+    [[nodiscard]] task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
+
+    template <typename result_type, typename mapper_type>
+    [[nodiscard]] task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
+        auto prepared = start_query_task(query);
+        return attach_task(detail::map_db_query<result_type>(std::move(prepared), std::move(mapper)));
+    }
+
+    template <typename result_type, typename mapper_type>
+    [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
+        auto prepared = start_query_and_count_task(query, count);
+        return attach_task(detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper)));
+    }
+
+private:
+    [[nodiscard]] task<db_rows> start_query_task(const db_query& query) const;
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
+    [[nodiscard]] ::ruvia::operation_scope& operation_scope() const;
+
+    template <typename result_type>
+    [[nodiscard]] task<result_type> attach_task(task<result_type> task_value) const {
+        return operation_scope().attach(std::move(task_value));
+    }
+
+    std::variant<db_executor, db_transaction*, db_transaction_operations> target_;
+};
+
 #ifdef RUVIA_ENABLE_DATABASE
 // One database pool bound to one Ruvia event loop. It is the standalone
 // counterpart of worker_services_access::db(): application-created and attached workers use
@@ -1867,6 +1776,9 @@ private:
 class db_client final {
 public:
     db_client(event_loop loop, const db_config& config);
+    // Cache operations delegate to a caller-supplied db_query_cache_store on
+    // the same worker. Shut this client down before retiring the store's dependencies.
+    db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
 #ifdef RUVIA_ENABLE_REDIS
     // Cache operations borrow an existing Redis capability on the same worker.
     // Connect Redis first and shut this client down before its Redis owner.

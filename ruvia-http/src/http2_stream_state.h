@@ -784,7 +784,7 @@ enum class http2_push_reservation : std::uint8_t { none,
 // Ruvia's message-level view of one stream: decoded request/response storage,
 // content accounting and the semantic half-states. Framing, stream state and
 // flow control belong to the connection's nghttp2 session; this record outlives
-// the nghttp2 stream while an owner lease or delivered DATA credit still names it.
+// the nghttp2 stream only while delivered DATA credit still names it.
 class http2_stream_state final {
     std::uint32_t id_{0};
     http2_push_reservation push_reservation_{http2_push_reservation::none};
@@ -804,6 +804,7 @@ class http2_stream_state final {
     bool has_cookie_ : 1 {false};
     bool regular_header_seen_ : 1 {false};
     bool has_informational_response_ : 1 {false};
+    bool completion_counted_ : 1 {false};
     std::uint16_t scheme_default_port_{0};
     std::uint16_t host_header_index_{0};
     std::optional<http_received_status> response_status_;
@@ -821,8 +822,6 @@ class http2_stream_state final {
     http2_header_list headers_;
     std::vector<http_header> trailers_;
     http2_local_request_content_gate local_request_content_gate_{http2_local_request_content_gate::open};
-    bool pinned_{false};
-    std::size_t pending_events_{0};
 
 public:
     explicit http2_stream_state(std::uint32_t stream_id) noexcept :
@@ -845,26 +844,12 @@ public:
         return id_;
     }
 
-    [[nodiscard]] bool pinned() const noexcept {
-        return pinned_;
+    [[nodiscard]] bool completion_counted() const noexcept {
+        return completion_counted_;
     }
 
-    void set_pinned(bool pinned_value) noexcept {
-        pinned_ = pinned_value;
-    }
-
-    // Queued connection events naming this stream; an owner-lease release waits for zero.
-    [[nodiscard]] bool has_pending_events() const noexcept {
-        return pending_events_ != 0;
-    }
-    void add_pending_event() noexcept {
-        ++pending_events_;
-    }
-    void remove_pending_event() noexcept {
-        if (pending_events_ == 0) {
-            std::terminate();
-        }
-        --pending_events_;
+    void mark_completion_counted() noexcept {
+        completion_counted_ = true;
     }
 
     void add_window_debt(std::uint32_t bytes_value) noexcept {
@@ -1347,7 +1332,7 @@ public:
     return remote.head_end_stream_pending() != nullptr || remote.connect_pending_end_stream() != nullptr || remote.end_stream() != nullptr || remote.aborted() != nullptr;
 }
 
-// Protocol closure is independent of whether request-view storage remains pinned.
+// Protocol closure is independent of whether delivered DATA credit remains.
 // A reset closes both halves immediately; otherwise both peer END_STREAM and a
 // committed local END_STREAM are required.
 [[nodiscard]] inline bool http2_stream_is_closed(const http2_stream_state& stream) noexcept {

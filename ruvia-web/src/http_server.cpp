@@ -42,6 +42,7 @@
 #include "response_coding_policy.h"
 #include "runtime_control.h"
 #include "server_listener.h"
+#include "server_listener_backend.h"
 #include "server_options.h"
 #include "stop_token.h"
 #include "task_scope.h"
@@ -144,16 +145,6 @@ listener_candidate load_candidate(const std::vector<std::shared_ptr<owned_listen
     return result;
 }
 
-void prepare_sessions(listener_candidate& candidate, std::size_t count, bool observe) {
-    candidate.sessions_.resize(count);
-    for (auto& worker : candidate.sessions_) {
-        worker.reserve(candidate.definitions_.size());
-        for (const auto& definition : candidate.definitions_) {
-            worker.push_back(std::holds_alternative<http_server_listener_definition::tls>(definition.transport_) ? prepare_http_server_session_config(definition, observe) : prepared_http_server_session{});
-        }
-    }
-}
-
 bool needs_tls_preparation(const std::vector<std::shared_ptr<owned_listen_configs>>& inputs, const definitions& existing = {}) {
     for (const auto& input : inputs) {
         if (input->needs_tls_preparation()) {
@@ -166,15 +157,6 @@ bool needs_tls_preparation(const std::vector<std::shared_ptr<owned_listen_config
         }
     }
     return false;
-}
-
-template <typename function_type>
-task<std::invoke_result_t<function_type&>> prepare_blocking_work(worker_ref caller, function_type function) {
-    auto result = co_await run_blocking(caller, std::move(function));
-    if (!caller.accepting()) {
-        throw std::logic_error("HTTP server caller is stopping");
-    }
-    co_return std::move(result).take_value();
 }
 
 void require_caller_accepting(const worker_ref& caller) {
@@ -279,45 +261,6 @@ public:
         require_running();
         return connections_.close_connection(id);
     }
-    void remove(const asio::ip::tcp::endpoint& target, std::shared_ptr<void> receipt = {}, listener_remove_options options = {}) {
-        require_current();
-        require_running();
-        const auto index = find(target);
-#if defined(_WIN32)
-        if (!services_[index].external_ && worker_index_ == 0) {
-            struct removal_command final {
-                std::shared_ptr<void> receipt_;
-                std::shared_ptr<http_server_state> owner_;
-                std::size_t index_;
-                void operator()() {
-                    owner_->acceptor_->remove_listener(index_, receipt_);
-                }
-            };
-            if (!acceptor_->post_control(removal_command{receipt, shared_from_this(), index})) {
-                throw std::logic_error("HTTP server acceptor is stopping");
-            }
-        }
-#endif
-        connections_.remove_listener(index, std::move(receipt), options);
-        services_[index].active_ = false;
-    }
-#ifndef _WIN32
-    listener_sockets duplicate(const asio::ip::tcp::endpoint& target) {
-        require_current();
-        require_running();
-        const auto index = find(target);
-        listener_sockets sockets;
-        auto& tcp = std::holds_alternative<http_server_listener_definition::tls>(services_[index].definition_.transport_) ? sockets.https_ : sockets.http_;
-        tcp.reserve(1);
-        sockets.http3_.reserve(1);
-        const auto result = connections_.duplicate_listener(index);
-        tcp.push_back(result.tcp_);
-        if (result.udp_ != invalid_native_socket) {
-            sockets.http3_.push_back(result.udp_);
-        }
-        return sockets;
-    }
-#endif
     void request_close() noexcept {
         const auto self = shared_from_this();
         close_server_group(group_);
@@ -496,25 +439,6 @@ private:
         }
     }
 #endif
-    static task<void> discard_range(std::shared_ptr<http_server_state> self, std::size_t first) {
-        runtime_control_completion retired(self->worker_);
-        auto receipt = std::make_shared<runtime_control_completion::receipt>(retired.make_receipt());
-        for (auto index = first; index != self->services_.size(); ++index) {
-            self->connections_.discard_listener(index, receipt);
-            self->services_[index].active_ = false;
-            self->services_[index].definition_.inherited_sockets_.reset();
-#if defined(_WIN32)
-            if (self->acceptor_ && !self->services_[index].external_ && self->worker_index_ == 0) {
-                co_await on_acceptor(self, [self, index, receipt] {
-                    self->acceptor_->discard_listener(index, receipt);
-                });
-            }
-#endif
-        }
-        receipt.reset();
-        co_await retired.wait();
-        (void)retired.failure();
-    }
     static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, sessions prepared) {
         self->require_current();
         self->require_open();
@@ -678,7 +602,7 @@ private:
     event_loop_stop_registration stop_registration_;
 };
 
-class http_server_group_state final : public listener_backend, public std::enable_shared_from_this<http_server_group_state> {
+class http_server_group_state final : public server_listener_backend<http_server_group_state>, public std::enable_shared_from_this<http_server_group_state> {
 public:
     http_server_group_state(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
         callbacks_factory_(std::move(callbacks)) {
@@ -777,31 +701,9 @@ public:
     task<void> start(worker_ref caller) {
         return start_owned(shared_from_this(), std::move(caller));
     }
-    task<void> add_connection_service(worker_ref caller, std::shared_ptr<owned_listen_configs> input) {
-        return add_owned(shared_from_this(), std::move(caller), std::move(input), true);
+    task<void> add_connection_service(worker_ref caller, owned_listen_configs input) {
+        return add_connection_service_owned(shared_from_this(), std::move(caller), std::move(input));
     }
-    task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) override {
-        // Allocation precedes the move, so a failure still closes inherited sockets.
-        auto owned = std::make_shared<owned_listen_configs>(std::move(input));
-        return add_owned(shared_from_this(), std::move(caller), std::move(owned), false, std::move(transaction));
-    }
-    task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) override {
-        return remove_owned(shared_from_this(), std::move(caller), target, options);
-    }
-    task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) override {
-        return replace_owned(shared_from_this(), std::move(caller), target, std::move(config));
-    }
-    task<bool> close_connection(worker_ref caller, std::uint64_t id) override {
-        return close_connection_owned(shared_from_this(), std::move(caller), id);
-    }
-    task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) override {
-        return wait_connections_owned(shared_from_this(), std::move(caller), target, std::move(options));
-    }
-#ifndef _WIN32
-    task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) override {
-        return duplicate_owned(shared_from_this(), std::move(caller), target);
-    }
-#endif
     task<void> adopt(worker_ref caller, std::size_t index, owned_endpoint endpoint, socket_owner socket, owned_adopt_options options) {
         return adopt_owned(shared_from_this(), std::move(caller), index, std::move(endpoint), std::move(socket), std::move(options));
     }
@@ -828,19 +730,6 @@ public:
         acceptor_->request_stop();
 #endif
     }
-    http_server_stats stats() const override {
-        http_server_stats result;
-        for (const auto& worker : workers_) {
-            const auto value = worker->stats();
-            result.active_connections_ += value.active_connections_;
-            result.connections_refused_ += value.connections_refused_;
-            result.connection_failures_ += value.connection_failures_;
-            result.accept_failures_ += value.accept_failures_;
-            result.worker_failures_ += value.worker_failures_;
-            append_listener_stats(result, value);
-        }
-        return result;
-    }
     std::size_t worker_count() const noexcept {
         return workers_.size();
     }
@@ -854,6 +743,292 @@ public:
     }
 
 private:
+    friend class server_listener_backend<http_server_group_state>;
+
+    struct group_listener_entry final {
+        http_server_listener_definition definition_;
+        std::size_t slot_{0};
+        bool external_{false};
+        bool active_{true};
+    };
+
+    struct empty_pin final {
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return true;
+        }
+    };
+
+    [[nodiscard]] std::shared_ptr<http_server_group_state> pin_backend() const noexcept {
+        return std::const_pointer_cast<http_server_group_state>(shared_from_this());
+    }
+
+    [[nodiscard]] runtime_control_gate& control_gate() noexcept {
+        return gate_;
+    }
+
+    [[nodiscard]] empty_pin pin_running_runtime(const char*) const {
+        require_running();
+        return {};
+    }
+
+    [[nodiscard]] empty_pin try_pin_stats_runtime() const noexcept {
+        return {};
+    }
+
+    [[nodiscard]] std::size_t stats_worker_count(empty_pin) const noexcept {
+        return workers_.size();
+    }
+
+    [[nodiscard]] http_server_stats worker_stats(empty_pin, std::size_t worker_index) const {
+        return workers_[worker_index]->stats();
+    }
+
+    void append_host_stats(empty_pin, http_server_stats& total) const {
+#if defined(_WIN32)
+        total.connections_refused_ += acceptor_->refused();
+        total.accept_failures_ += acceptor_->accept_failures();
+#else
+        (void)total;
+#endif
+    }
+
+    [[nodiscard]] std::size_t backend_worker_count(empty_pin) const noexcept {
+        return workers_.size();
+    }
+
+    [[nodiscard]] bool backend_running(empty_pin) const noexcept {
+        if (closing_.load(std::memory_order_acquire) || !started_) {
+            return false;
+        }
+        return std::ranges::all_of(workers_, [](const auto& worker) {
+            return worker->loop_.valid() && worker->loop_.worker().accepting();
+        });
+    }
+
+    [[nodiscard]] bool post_worker_control(empty_pin, std::size_t worker_index, move_only_function<void()> command) const {
+        return workers_[worker_index]->loop_.defer_cleanup(std::move(command));
+    }
+
+    [[nodiscard]] stop_token backend_stop_token(empty_pin) const noexcept {
+        return workers_.front()->token_;
+    }
+
+#if defined(_WIN32)
+    [[nodiscard]] windows_acceptor* backend_acceptor(empty_pin) const noexcept {
+        return acceptor_.get();
+    }
+#endif
+
+#if defined(RUVIA_ENABLE_HTTP3)
+    [[nodiscard]] http3_worker_directory* backend_http3_directory(empty_pin) const noexcept {
+        return directory_.get();
+    }
+#endif
+
+    void validate_new_group_listeners(const definitions& definitions_value) const {
+        require_open();
+        for (const auto& existing : group_listeners_) {
+            if (existing.active_) {
+                ensure_new_listener_endpoints(std::span<const http_server_listener_definition>(&existing.definition_, 1), definitions_value);
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t find_group_listener(const asio::ip::tcp::endpoint& target) const {
+        for (std::size_t index = 0; index != group_listeners_.size(); ++index) {
+            if (group_listeners_[index].active_ && group_listeners_[index].definition_.endpoint_ == target) {
+                return index;
+            }
+        }
+        throw std::invalid_argument("no connection service serves this endpoint");
+    }
+
+    void collect_connection_waiters(empty_pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<connection_count>>& counts, std::vector<stop_token>& stops) const {
+        require_running();
+        counts.reserve(workers_.size());
+        stops.reserve(workers_.size());
+        for (const auto& worker : workers_) {
+            counts.push_back(worker->connections_.listener_connections(target));
+            stops.push_back(worker->token_);
+        }
+    }
+
+    [[nodiscard]] bool close_worker_connection(empty_pin, std::size_t worker_index, std::uint64_t id) const {
+        return workers_[worker_index]->close_connection(id);
+    }
+
+    [[nodiscard]] listener_slot_info resolve_listener_slot(empty_pin, const asio::ip::tcp::endpoint& target) const {
+        require_running();
+        const auto& entry = group_listeners_[find_group_listener(target)];
+        return {
+            .slot_ = entry.slot_,
+            .is_https_ = std::holds_alternative<http_server_listener_definition::tls>(entry.definition_.transport_),
+            .has_http3_ = entry.definition_.http3_.has_value(),
+            .external_ = entry.external_,
+        };
+    }
+
+    [[nodiscard]] std::size_t validate_replace_tls(empty_pin, const asio::ip::tcp::endpoint& target, const tls_config& config) const {
+        require_running();
+        const auto& entry = group_listeners_[find_group_listener(target)];
+        const auto* policy = std::get_if<http_server_listener_definition::tls>(&entry.definition_.transport_);
+        if (policy == nullptr) {
+            throw std::invalid_argument("the connection service does not use TLS");
+        }
+        ensure_same_http_server_tls_policy(*policy, config);
+        return entry.slot_;
+    }
+
+    void adopt_worker_tls(empty_pin, std::size_t worker_index, std::size_t slot, const std::shared_ptr<const http_server_tls_identities>& identities) const {
+        auto& state = *workers_[worker_index];
+        state.require_running();
+        state.connections_.adopt_tls_identities(slot, identities);
+        std::get<http_server_listener_definition::tls>(state.services_[slot].definition_.transport_).identities_ = identities;
+    }
+
+    void commit_replace_tls(empty_pin, const asio::ip::tcp::endpoint& target, std::shared_ptr<const http_server_tls_identities> identities, std::shared_ptr<const http_server_tls_identities>& retired) {
+        require_running();
+        auto& entry = group_listeners_[find_group_listener(target)];
+        auto& stored = std::get<http_server_listener_definition::tls>(entry.definition_.transport_).identities_;
+        retired = std::exchange(stored, std::move(identities));
+    }
+
+    void remove_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt, listener_remove_options options) const {
+        auto& state = *workers_[worker_index];
+        state.require_running();
+        state.connections_.remove_listener(slot, std::move(receipt), options);
+        state.services_[slot].active_ = false;
+    }
+
+    void commit_remove_listener(empty_pin, const asio::ip::tcp::endpoint& target, std::size_t, std::optional<http_server_listener_definition>& retired) {
+        require_running();
+        const auto index = find_group_listener(target);
+        retired.emplace(std::move(group_listeners_[index].definition_));
+        group_listeners_[index].active_ = false;
+    }
+
+#if !defined(_WIN32)
+    [[nodiscard]] listener_socket_duplicates duplicate_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot) const {
+        auto& state = *workers_[worker_index];
+        state.require_running();
+        return state.connections_.duplicate_listener(slot);
+    }
+#endif
+
+    [[nodiscard]] task<listener_candidate> prepare_addition_candidate(empty_pin, worker_ref caller, owned_listen_configs input, bool external) {
+        auto owned = std::make_shared<owned_listen_configs>(std::move(input));
+        const auto& source = workers_.front();
+        const bool blocking = owned->needs_tls_preparation();
+        auto prepare_fn = [owned = std::move(owned), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_]() mutable {
+            auto candidate = load_candidate({owned}, external, config, callbacks, count, origin);
+            candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
+            return candidate;
+        };
+        require_caller_accepting(caller);
+        if (blocking) {
+            co_return co_await run_listener_control_blocking(std::move(caller), std::move(prepare_fn));
+        }
+        co_return prepare_fn();
+    }
+
+    [[nodiscard]] task<listener_addition_slots> allocate_addition_slots(empty_pin, worker_ref caller, listener_candidate& candidate, bool external) {
+        require_running();
+        validate_new_group_listeners(candidate.definitions_);
+        listener_addition_slots slots;
+        slots.first_slot_ = listener_slots_;
+        slots.external_ = external;
+        slots.http3_slots_.reserve(candidate.definitions_.size());
+        auto next_http3 = http3_slot_count_;
+        for (const auto& definition : candidate.definitions_) {
+            slots.http3_slots_.push_back(definition.http3_ ? std::optional<std::size_t>(next_http3++) : std::nullopt);
+        }
+        auto staged = std::make_shared<std::vector<std::vector<http_server_state::service>>>();
+        staged->reserve(workers_.size());
+        for (std::size_t worker = 0; worker != workers_.size(); ++worker) {
+            auto& entries = staged->emplace_back();
+            entries.reserve(candidate.definitions_.size());
+            for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
+                entries.push_back({candidate.definitions_[index].clone(), external, true, slots.http3_slots_[index]});
+            }
+        }
+        if (!caller.accepting()) {
+            throw std::logic_error("HTTP server caller is stopping");
+        }
+        std::exception_ptr append_failure;
+        try {
+            for (std::size_t index = 0; index != workers_.size(); ++index) {
+                co_await control(caller, workers_[index], [staged, index, next_http3](http_server_state& state) {
+                    state.require_open();
+                    state.services_.reserve(state.services_.size() + (*staged)[index].size());
+                    for (auto& entry : (*staged)[index]) {
+                        state.services_.push_back(std::move(entry));
+                    }
+                    state.http3_slots_ = next_http3;
+                });
+            }
+        } catch (...) {
+            append_failure = std::current_exception();
+        }
+        if (append_failure) {
+            close();
+            co_await join_closed(caller);
+            std::rethrow_exception(append_failure);
+        }
+        listener_slots_ += candidate.definitions_.size();
+        http3_slot_count_ = next_http3;
+        co_return slots;
+    }
+
+    void prepare_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot, std::optional<std::size_t> http3_slot, listener_candidate& candidate, std::size_t definition_index, bool external) const {
+        auto& state = *workers_[worker_index];
+        state.require_open();
+        auto& configured = state.services_[slot];
+        if (!configured.active_) {
+            return;
+        }
+#if defined(RUVIA_ENABLE_HTTP3)
+        state.connections_.prepare_listener(slot, http3_slot, configured.definition_, external, std::move(candidate.sessions_[worker_index][definition_index]), directory_.get());
+#else
+        state.connections_.prepare_listener(slot, http3_slot, configured.definition_, external, std::move(candidate.sessions_[worker_index][definition_index]));
+#endif
+        configured.definition_.inherited_sockets_.reset();
+    }
+
+    void open_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot) const noexcept {
+        auto& state = *workers_[worker_index];
+        if (!state.closing_.load(std::memory_order_acquire) && slot < state.services_.size() && state.services_[slot].active_) {
+            state.connections_.open_listener(slot);
+            state.services_[slot].published_ = true;
+            state.started_ = true;
+        }
+    }
+
+    void discard_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt) const noexcept {
+        auto& state = *workers_[worker_index];
+        state.connections_.discard_listener(slot, std::move(receipt));
+        if (slot < state.services_.size()) {
+            state.services_[slot].active_ = false;
+            state.services_[slot].definition_.inherited_sockets_.reset();
+        }
+    }
+
+    void commit_addition(empty_pin, listener_candidate& candidate, const listener_addition_slots& slots, std::vector<std::shared_ptr<inherited_listener_sockets>>& released_sockets) {
+        require_running();
+        released_sockets.reserve(candidate.definitions_.size());
+        group_listeners_.reserve(group_listeners_.size() + candidate.definitions_.size());
+        for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
+            released_sockets.push_back(std::move(candidate.definitions_[index].inherited_sockets_));
+            group_listeners_.push_back({std::move(candidate.definitions_[index]), slots.first_slot_ + index, slots.external_, true});
+        }
+    }
+
+    [[nodiscard]] const http_server_listener_definition& addition_definition(const listener_candidate& candidate, std::size_t index) const noexcept {
+        return candidate.definitions_[index];
+    }
+
+    [[nodiscard]] std::size_t addition_definition_count(const listener_candidate& candidate) const noexcept {
+        return candidate.definitions_.size();
+    }
     task<void> build_callbacks(worker_ref caller) {
         if (!callbacks_factory_) {
             co_return;
@@ -951,7 +1126,7 @@ private:
             throw std::logic_error("HTTP server group worker has retired");
         }
     }
-    static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t first, std::shared_ptr<prepared_listener_state> transaction = {}) {
+    static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t first) {
         runtime_control_completion completion(caller);
         std::vector<move_only_function<void()>> commands;
         commands.reserve(self->workers_.size());
@@ -981,9 +1156,6 @@ private:
             receipt.complete();
         }));
 #endif
-        if (transaction) {
-            co_await transaction->checkpoint(self->workers_.front()->token_);
-        }
         self->require_open();
         bool posted = true;
         std::exception_ptr failure;
@@ -1047,11 +1219,11 @@ private:
                 for (auto& definition : loaded.definitions_) {
                     existing->definitions_.push_back(std::move(definition));
                 }
-                prepare_sessions(*existing, count, static_cast<bool>(callbacks->tls_client_hello_));
+                existing->sessions_ = prepare_listener_sessions(existing->definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
             };
             require_caller_accepting(caller);
             if (blocking) {
-                co_await prepare_blocking_work(caller, std::move(prepare_fn));
+                co_await run_listener_control_blocking(caller, std::move(prepare_fn));
             } else {
                 prepare_fn();
             }
@@ -1067,6 +1239,15 @@ private:
                     }
                     state.append(*added, false);
                 });
+            }
+            self->group_listeners_.reserve(existing->definitions_.size());
+            for (auto index = first; index != existing->definitions_.size(); ++index) {
+                if (existing->definitions_[index].http3_.has_value()) {
+                    ++self->http3_slot_count_;
+                }
+                auto stored = existing->definitions_[index].clone();
+                stored.inherited_sockets_.reset();
+                self->group_listeners_.push_back({std::move(stored), index, false, true});
             }
             self->listener_slots_ = existing->definitions_.size();
 #if defined(_WIN32)
@@ -1098,211 +1279,62 @@ private:
             std::rethrow_exception(failure);
         }
     }
-    static task<void> add_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::shared_ptr<owned_listen_configs> input, bool external, std::shared_ptr<prepared_listener_state> transaction = {}) {
+    static task<void> add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input) {
         auto lease = co_await self->gate_.acquire(caller);
         self->require_open();
-        if (!external) {
-            self->require_running();
+        if (self->started_) {
+            co_await run_add_locked(std::move(self), std::move(caller), std::move(input), true, {});
+            co_return;
         }
         co_await self->build_callbacks(caller);
+        auto owned = std::make_shared<owned_listen_configs>(std::move(input));
         const auto& source = self->workers_.front();
-        const bool blocking = input->needs_tls_preparation();
-        auto prepare_fn = [input = std::move(input), external, config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_, running = self->started_] {
-            auto candidate = load_candidate({input}, external, config, callbacks, count, origin);
-            if (running) {
-                prepare_sessions(candidate, count, static_cast<bool>(callbacks->tls_client_hello_));
-            }
-            return candidate;
+        const bool blocking = owned->needs_tls_preparation();
+        auto prepare_fn = [owned = std::move(owned), config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_] {
+            return load_candidate({owned}, true, config, callbacks, count, origin);
         };
         require_caller_accepting(caller);
-        auto prepared = blocking ? co_await prepare_blocking_work(caller, std::move(prepare_fn)) : prepare_fn();
-        auto candidate = std::make_shared<listener_candidate>(std::move(prepared));
+        auto candidate = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare_fn)) : prepare_fn();
         self->require_open();
-        for (const auto& worker : self->workers_) {
-            co_await control(caller, worker, [candidate](http_server_state& state) {
-                state.validate_new(candidate->definitions_);
-                state.services_.reserve(state.services_.size() + candidate->definitions_.size());
-            });
-        }
+        self->validate_new_group_listeners(candidate.definitions_);
         auto staged = std::make_shared<std::vector<std::vector<http_server_state::service>>>();
         staged->reserve(self->workers_.size());
-        auto next_http3 = source->http3_slots_;
         for (std::size_t worker = 0; worker != self->workers_.size(); ++worker) {
             auto& entries = staged->emplace_back();
-            entries.reserve(candidate->definitions_.size());
-            next_http3 = source->http3_slots_;
-            for (const auto& definition : candidate->definitions_) {
-                const auto slot = definition.http3_ ? std::optional<std::size_t>(next_http3++) : std::nullopt;
-                entries.push_back({definition.clone(), external, true, slot});
+            entries.reserve(candidate.definitions_.size());
+            for (const auto& definition : candidate.definitions_) {
+                entries.push_back({definition.clone(), true, true, std::nullopt});
             }
         }
         const auto first = self->listener_slots_;
-        std::exception_ptr failure;
-        bool appended = false;
         if (!caller.accepting()) {
             throw std::logic_error("HTTP server caller is stopping");
         }
+        std::exception_ptr failure;
         try {
             for (std::size_t index = 0; index != self->workers_.size(); ++index) {
-                co_await control(caller, self->workers_[index], [staged, index, next_http3](http_server_state& state) {
+                co_await control(caller, self->workers_[index], [staged, index](http_server_state& state) {
                     state.require_open();
+                    state.services_.reserve(state.services_.size() + (*staged)[index].size());
                     for (auto& entry : (*staged)[index]) {
                         state.services_.push_back(std::move(entry));
                     }
-                    state.http3_slots_ = next_http3;
-                });
-            }
-            self->listener_slots_ += candidate->definitions_.size();
-            appended = true;
-            if (!self->started_) {
-                co_return;
-            }
-            for (std::size_t index = 0; index != self->workers_.size(); ++index) {
-#if defined(_WIN32)
-                co_await async_control(caller, self->workers_[index], [first, prepared = std::move(candidate->sessions_[index])](auto owner) mutable {
-                    return http_server_state::prepare_range(std::move(owner), first, std::move(prepared));
-                });
-#else
-                co_await control(caller, self->workers_[index], [first, prepared = std::move(candidate->sessions_[index])](http_server_state& state) mutable {
-                    http_server_state::prepare_range(state, first, std::move(prepared));
-                });
-#endif
-            }
-            if (!caller.accepting()) {
-                throw std::logic_error("HTTP server caller is stopping");
-            }
-            self->require_open();
-            co_await open_prepared(self, caller, first, std::move(transaction));
-            self->require_open();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        if (failure) {
-            if (!appended) {
-                self->close();
-                co_await self->join_closed(caller);
-                std::rethrow_exception(failure);
-            }
-            for (const auto& worker : self->workers_) {
-                try {
-                    co_await async_control(caller, worker, [first](auto owner) {
-                        return http_server_state::discard_range(std::move(owner), first);
-                    });
-                } catch (...) {
-                    self->close();
-                }
-            }
-#if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
-            for (std::size_t index = 0; index != self->workers_.front()->http3_slots_; ++index) {
-                self->directory_->close_unclaimed_listener_sockets(index);
-            }
-#endif
-            std::rethrow_exception(failure);
-        }
-    }
-    static task<void> remove_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, asio::ip::tcp::endpoint endpoint, listener_remove_options options) {
-        auto lease = co_await self->gate_.acquire(caller);
-        self->require_running();
-        // Removal's native accepts hold this receipt until their completion.
-        runtime_control_completion completion(caller);
-        auto lifetime = std::make_shared<runtime_control_completion::receipt>(completion.make_receipt());
-        std::exception_ptr failure;
-        try {
-            for (const auto& worker : self->workers_) {
-                co_await control(caller, worker, [endpoint, lifetime, options](http_server_state& state) {
-                    state.remove(endpoint, lifetime, options);
                 });
             }
         } catch (...) {
             failure = std::current_exception();
         }
-        lifetime.reset();
-        co_await completion.wait();
-        (void)completion.failure();
         if (failure) {
+            self->close();
+            co_await self->join_closed(caller);
             std::rethrow_exception(failure);
         }
-    }
-    static task<bool> close_connection_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::uint64_t id) {
-        auto lease = co_await self->gate_.acquire(caller);
-        self->require_running();
-        for (const auto& worker : self->workers_) {
-            bool closed = false;
-            co_await control(caller, worker, [&closed, id](http_server_state& state) {
-                closed = state.close_connection(id);
-            });
-            if (closed) {
-                co_return true;
-            }
+        self->group_listeners_.reserve(self->group_listeners_.size() + candidate.definitions_.size());
+        for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
+            self->group_listeners_.push_back({std::move(candidate.definitions_[index]), first + index, true, true});
         }
-        co_return false;
+        self->listener_slots_ += candidate.definitions_.size();
     }
-    static task<void> replace_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, asio::ip::tcp::endpoint endpoint, owned_tls_config input) {
-        struct target final {
-            std::size_t slot_;
-            std::shared_ptr<const http_server_tls_identities> retired_;
-        };
-        std::vector<target> targets;
-        auto lease = co_await self->gate_.acquire(caller);
-        self->require_running();
-        targets.reserve(self->workers_.size());
-        for (const auto& worker : self->workers_) {
-            co_await control(caller, worker, [&targets, endpoint, &input](http_server_state& state) {
-                state.require_running();
-                const auto slot = state.find(endpoint);
-                const auto* policy = std::get_if<http_server_listener_definition::tls>(&state.services_[slot].definition_.transport_);
-                if (!policy) {
-                    throw std::invalid_argument("the connection service does not use TLS");
-                }
-                ensure_same_http_server_tls_policy(*policy, input.config_);
-                targets.push_back({slot, policy->identities_});
-            });
-        }
-        require_caller_accepting(caller);
-        auto identities = co_await prepare_blocking_work(caller, [input = std::move(input)] {
-            return load_http_server_tls_identities(input.config_);
-        });
-        self->require_running();
-        for (std::size_t index = 0; index != self->workers_.size(); ++index) {
-            co_await control(caller, self->workers_[index], [slot = targets[index].slot_, identities](http_server_state& state) {
-                state.require_running();
-                state.connections_.adopt_tls_identities(slot, identities);
-                std::get<http_server_listener_definition::tls>(state.services_[slot].definition_.transport_).identities_ = identities;
-            });
-        }
-    }
-#ifndef _WIN32
-    static task<listener_sockets> duplicate_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, asio::ip::tcp::endpoint endpoint) {
-        auto lease = co_await self->gate_.acquire(caller);
-        self->require_running();
-        listener_sockets result;
-        result.http_.reserve(self->workers_.size());
-        result.https_.reserve(self->workers_.size());
-        result.http3_.reserve(self->workers_.size());
-        try {
-            for (const auto& worker : self->workers_) {
-                co_await control(caller, worker, [&result, endpoint](http_server_state& state) {
-                    auto sockets = state.duplicate(endpoint);
-                    result.http_.insert(result.http_.end(), sockets.http_.begin(), sockets.http_.end());
-                    result.https_.insert(result.https_.end(), sockets.https_.begin(), sockets.https_.end());
-                    result.http3_.insert(result.http3_.end(), sockets.http3_.begin(), sockets.http3_.end());
-                });
-            }
-        } catch (...) {
-            for (const auto socket : result.http_) {
-                close_native_socket(socket);
-            }
-            for (const auto socket : result.https_) {
-                close_native_socket(socket);
-            }
-            for (const auto socket : result.http3_) {
-                close_native_socket(socket);
-            }
-            throw;
-        }
-        co_return result;
-    }
-#endif
     static task<void> adopt_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t index, owned_endpoint endpoint, socket_owner socket, owned_adopt_options options) {
         auto lease = co_await self->gate_.acquire(caller);
         self->require_running();
@@ -1312,25 +1344,6 @@ private:
         co_await control(caller, self->workers_[index], [&socket, &endpoint, &options](http_server_state& state) {
             state.adopt(endpoint.view(), std::exchange(socket.socket_, invalid_native_socket), options.view());
         });
-    }
-    static task<void> wait_connections_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
-        operation_steps steps(options);
-        std::vector<std::shared_ptr<connection_count>> counts;
-        std::vector<stop_token> stops;
-        {
-            auto lease = co_await self->gate_.acquire(caller);
-            self->require_running();
-            counts.reserve(self->workers_.size());
-            stops.reserve(self->workers_.size());
-            for (const auto& worker : self->workers_) {
-                counts.push_back(worker->connections_.listener_connections(target));
-                stops.push_back(worker->token_);
-            }
-        }
-        stop_group stopping(stops);
-        for (const auto& count : counts) {
-            co_await connection_count::wait(count, caller, steps.next("wait_connections_closed"), stopping.token());
-        }
     }
     static task<void> shutdown_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller) {
         self->close();
@@ -1425,7 +1438,9 @@ private:
     std::exception_ptr failure_;
     bool failure_observed_{};
     bool started_{};
+    std::vector<group_listener_entry> group_listeners_;
     std::size_t listener_slots_{};
+    std::size_t http3_slot_count_{};
 };
 
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept {
@@ -1481,7 +1496,8 @@ task<void> http_server::add_listener(listen_config config) & {
 }
 task<void> http_server::add_connection_service(listen_config config) & {
     const auto state = state_;
-    return state->add_connection_service(worker(), detail::own_listen(std::move(config)));
+    detail::owned_listen_configs input(std::move(config));
+    return state->add_connection_service(worker(), std::move(input));
 }
 void http_server::adopt(const listener_endpoint& service, native_socket socket, adopt_options options) & {
     state_->member().adopt(service, socket, options);
@@ -1576,7 +1592,8 @@ http_server_group& http_server_group::listen(listen_config config) & {
 }
 task<void> http_server_group::add_connection_service(worker_ref caller, listen_config config) & {
     const auto state = state_;
-    return state->add_connection_service(std::move(caller), detail::own_listen(std::move(config)));
+    detail::owned_listen_configs input(std::move(config));
+    return state->add_connection_service(std::move(caller), std::move(input));
 }
 http_server_group& http_server_group::trusted_proxies(trusted_proxy_config config) & {
     state_->trusted_proxies(std::move(config));

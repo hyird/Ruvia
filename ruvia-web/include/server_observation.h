@@ -16,10 +16,10 @@
 #include "move_only_function.h"
 
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http2_connection.h"
+#include "http2_observation.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "http3_connection.h"
+#include "http3_observation.h"
 #endif
 
 namespace ruvia {
@@ -28,6 +28,13 @@ namespace detail {
 struct access_log_record_access;
 struct connection_failure_record_access;
 }  // namespace detail
+
+// One request-scoped key/value attribute attached to an access_log_record
+// (such as trace_id or tenant_id). Views are valid only for the callback.
+struct access_log_attribute final {
+    std::string_view key_{};
+    std::string_view value_{};
+};
 
 // One terminal response outcome with a committed final status, passed to the
 // access-log callback after a complete buffered response head has reached the
@@ -79,8 +86,23 @@ public:
     [[nodiscard]] constexpr std::uint64_t redis_duration_micros() const noexcept {
         return redis_duration_micros_;
     }
+
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
         return protocol_version_;
+    }
+
+    [[nodiscard]] constexpr std::uint64_t bytes_sent() const noexcept {
+        return bytes_sent_;
+    }
+
+    // Matched route template (for example "/users/:id"); empty when no route
+    // matched or the request was served outside routing.
+    [[nodiscard]] constexpr std::string_view route_pattern() const noexcept {
+        return route_pattern_;
+    }
+
+    [[nodiscard]] constexpr std::span<const access_log_attribute> attributes() const noexcept {
+        return attributes_;
     }
 
 private:
@@ -99,11 +121,16 @@ private:
         std::uint64_t db_duration_micros_{0};
         std::uint64_t redis_count_{0};
         std::uint64_t redis_duration_micros_{0};
+        std::uint64_t bytes_sent_{0};
+        std::string_view route_pattern_{};
+        std::span<const access_log_attribute> attributes_{};
     };
 
     explicit constexpr access_log_record(const fields_type& fields) noexcept :
         method_(fields.method_),
         path_(fields.path_),
+        route_pattern_(fields.route_pattern_),
+        attributes_(fields.attributes_),
         remote_address_(fields.remote_address_),
         client_address_(fields.client_address_),
         duration_micros_(fields.duration_micros_),
@@ -111,12 +138,15 @@ private:
         db_duration_micros_(fields.db_duration_micros_),
         redis_count_(fields.redis_count_),
         redis_duration_micros_(fields.redis_duration_micros_),
+        bytes_sent_(fields.bytes_sent_),
         status_(fields.status_),
         known_method_(fields.known_method_),
         protocol_version_(fields.protocol_version_) {}
 
     std::string_view method_;
     std::string_view path_;
+    std::string_view route_pattern_{};
+    std::span<const access_log_attribute> attributes_{};
     ip_address remote_address_{};
     ip_address client_address_{};
     std::uint64_t duration_micros_;
@@ -124,6 +154,7 @@ private:
     std::uint64_t db_duration_micros_{0};
     std::uint64_t redis_count_{0};
     std::uint64_t redis_duration_micros_{0};
+    std::uint64_t bytes_sent_{0};
     http_status_code status_;
     http_known_method known_method_;
     http_protocol_version protocol_version_;

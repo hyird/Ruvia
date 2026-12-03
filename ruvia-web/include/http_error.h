@@ -11,9 +11,9 @@
 #include "borrowed_text.h"
 #include "http_response.h"
 #include "http_status.h"
-#include "model.h"
 #include "move_only_function.h"
 #include "task.h"
+#include "validation_issue.h"
 
 namespace ruvia {
 

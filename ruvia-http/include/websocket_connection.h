@@ -147,7 +147,7 @@ public:
         return websocket_message(opcode, as_chars(borrowed.view()));
     }
 
-    template <detail::http_temporary_owning_range<std::byte> range_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> range_type>
     static websocket_message borrow(websocket_opcode, range_type&&) = delete;
 
     websocket_message(const websocket_message&) noexcept = default;
@@ -495,7 +495,7 @@ public:
     explicit websocket_borrowed_payload(bytes_type&& bytes) noexcept :
         bytes_(as_chars(borrowed_bytes(std::forward<bytes_type>(bytes)).view())) {}
 
-    template <detail::http_temporary_owning_range<std::byte> range_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> range_type>
     explicit websocket_borrowed_payload(range_type&&) = delete;
 
     [[nodiscard]] constexpr std::string_view bytes() const noexcept {

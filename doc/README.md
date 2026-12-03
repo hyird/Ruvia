@@ -29,9 +29,9 @@
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2` | 启用 nghttp2 会话与 HTTP/2 公开 API；仅在 HTTP/3 也关闭时可关闭 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3` | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；开启时自动开启 `RUVIA_ENABLE_HTTP2` |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | 启用 MariaDB 驱动与 `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE` | 启用 PostgreSQL 驱动、ORM 与 `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS` | 启用 `"redis_executor.h"` / `"redis_orm.h"` / `"session.h"`、服务端 `session_middleware` 与数据库查询缓存 |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | 启用 MariaDB 驱动与 `"db_config.h"` / `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_query_cache_store.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE` | 启用 PostgreSQL 驱动、ORM 与 `"db_config.h"` / `"db_entity.h"` / `"db_entity_codec.h"` / `"db_executor.h"` / `"db_migration.h"` / `"db_query.h"` / `"db_query_cache_store.h"` / `"db_repository.h"` / `"db_schema.h"` / `"db_sql_scan.h"` 公开头 |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS` | 启用 `"redis_config.h"` / `"redis_executor.h"` / `"redis_orm.h"`、Redis 后端会话（`make_redis_session_store` 及 `session_middleware` 默认 Redis 后端，`"session.h"` 本身无条件安装并支持自定义 `session_store`）与 Redis 查询缓存后端 |
 | `RUVIA_ENABLE_JWT` | `OFF` | `RUVIA_ENABLE_JWT` | 启用 `"jwt.h"` |
 
 顶层构建在未指定 `CMAKE_TOOLCHAIN_FILE` 时从环境变量 `VCPKG_ROOT` 选择 vcpkg，并加载项目 triplet、按开关选择 manifest 特性。子项目由宿主提供工具链与依赖清单。未启用功能不编译对应源码，也不安装相应公开头文件。

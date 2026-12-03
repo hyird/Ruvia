@@ -490,7 +490,7 @@ private:
                         const auto built = request->build_request();
                         requests_[received++].assign(built.header("cookie").value_or(std::string_view{}));
                         const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.release(std::move(*request)) != ruvia::http2_server_request_release_status::released) {
+                        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head)) {
                             throw std::runtime_error("cookie test response rejected");
                         }
                     }

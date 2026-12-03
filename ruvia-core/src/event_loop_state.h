@@ -11,9 +11,9 @@
 #include <asio/io_context.hpp>
 
 #include "move_only_function.h"
+#include "worker_dispatcher.h"
 #include "worker_ref.h"
 #include "worker_runtime.h"
-#include "worker_runtime_context.h"
 
 namespace ruvia::detail {
 
@@ -198,9 +198,14 @@ private:
 // and the same worker stop chain that a pool loop's worker_runtime owns.
 struct attached_context final {
     attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr)> failure);
+    ~attached_context();
+
+    attached_context(const attached_context&) = delete;
+    attached_context& operator=(const attached_context&) = delete;
 
     external_context_claim claim_;
-    worker_runtime_context runtime_;
+    std::shared_ptr<worker_dispatcher> dispatcher_;
+    worker_ref worker_;
     worker_stop_chain stop_;
     move_only_function<void(std::exception_ptr)> failure_;
 };
@@ -261,7 +266,8 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     context_ownership_type context_ownership_;
     asio::io_context* const io_context_;
     asio::io_context::executor_type executor_;
-    worker_runtime_context& runtime_;
+    worker_dispatcher& dispatcher_;
+    const worker_ref& worker_;
     std::atomic_bool stopping_{false};
     // Bound once before publication to the stable pool owner or weak attachment
     // owner. Root tasks and stop callbacks borrow it through the loop state

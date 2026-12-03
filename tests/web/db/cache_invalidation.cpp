@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "backend_client_fixture.h"
 #include "db_executor.h"
 #include "db_query.h"
+#include "db_query_cache_store.h"
 #include "db_repository.h"
 #include "event_loop.h"
 #include "redis_orm.h"
@@ -838,4 +840,140 @@ TEST(Ruvia, db_query_result_cache_remove_detaches_inflight_fills) {
     EXPECT_TRUE(!after.error_.has_value());
     EXPECT_TRUE(after.value_ == "fresh");
     EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
+}
+
+namespace query_cache_test {
+
+class memory_query_cache_store final : public ruvia::db_query_cache_store {
+public:
+    explicit memory_query_cache_store(std::optional<std::size_t> max_entry_bytes = std::nullopt) noexcept :
+        max_entry_bytes_(max_entry_bytes) {}
+
+    ruvia::task<std::optional<std::string>> get(std::string key, ruvia::operation_options) override {
+        ++get_count_;
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            co_return std::nullopt;
+        }
+        co_return it->second;
+    }
+
+    ruvia::task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, ruvia::operation_options) override {
+        ++set_count_;
+        if (ttl.count() <= 0) {
+            throw std::invalid_argument("cache ttl must be positive");
+        }
+        entries_[std::move(key)] = std::move(value);
+        co_return;
+    }
+
+    ruvia::task<void> remove(std::vector<std::string> keys, ruvia::operation_options) override {
+        ++remove_count_;
+        for (const auto& key : keys) {
+            entries_.erase(key);
+        }
+        co_return;
+    }
+
+    ruvia::task<void> clear_prefix(std::string prefix, ruvia::operation_options) override {
+        ++clear_count_;
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->first.starts_with(prefix)) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        co_return;
+    }
+
+    [[nodiscard]] bool accepts_entry_size(std::size_t encoded_bytes) const noexcept override {
+        return !max_entry_bytes_.has_value() || encoded_bytes <= *max_entry_bytes_;
+    }
+
+    void set_max_entry_bytes(std::optional<std::size_t> limit) noexcept {
+        max_entry_bytes_ = limit;
+    }
+
+    std::map<std::string, std::string> entries_{};
+    std::optional<std::size_t> max_entry_bytes_{};
+    std::size_t get_count_{0};
+    std::size_t set_count_{0};
+    std::size_t remove_count_{0};
+    std::size_t clear_count_{0};
+};
+
+}  // namespace query_cache_test
+
+TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
+    using peer_type = ruvia::test::backend_startup_peer;
+    peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        std::vector<peer_type::postgres_reply>({
+            {.rows_ = std::vector<std::string>({std::string("first"), std::string("second")})},
+            {.rows_ = std::vector<std::string>({std::string("after-remove")})},
+            {.rows_ = std::vector<std::string>({std::string("after-clear")})},
+            {.rows_ = std::vector<std::string>({std::string("coalesced")}), .deferred_ = true},
+            {.rows_ = std::vector<std::string>({std::string(128, 'z')})},
+            {.rows_ = std::vector<std::string>({std::string("uncached-again")})},
+        }));
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
+
+    EXPECT_THROW((void)ruvia::db_client(attachment.loop(), database_peer.config(), std::shared_ptr<ruvia::db_query_cache_store>{}, ruvia::db_cache_config{}), std::invalid_argument);
+
+    ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
+    ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const std::vector<std::string> first_rows({std::string("first"), std::string("second")});
+        EXPECT_EQ(co_await read_many(handle), first_rows);
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{1});
+        EXPECT_EQ(store->set_count_, std::size_t{1});
+
+        // Second read is served from the custom store without touching the database.
+        EXPECT_EQ(co_await read_many(handle), first_rows);
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{1});
+
+        // remove() invalidates the id in the custom store.
+        co_await handle.query_result_cache().remove(cache_id);
+        EXPECT_EQ(store->remove_count_, std::size_t{1});
+        EXPECT_TRUE(store->entries_.empty());
+        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("after-remove")}));
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
+
+        // clear() invokes clear_prefix() on the custom store.
+        // The third execution of read_many reuses the prepared statement cached on its second run.
+        co_await handle.query_result_cache().clear();
+        EXPECT_EQ(store->clear_count_, std::size_t{1});
+        EXPECT_TRUE(store->entries_.empty());
+        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("after-clear")}));
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
+
+        // Concurrent misses coalesce into one database query through the map-backed fills_ table.
+        const auto gets_before = store->get_count_;
+        std::array<query_cache_test::read_outcome, 3> outcomes;
+        ruvia::task_scope readers(connected.worker());
+        for (auto& outcome : outcomes) {
+            readers.spawn(query_cache_test::read_sql_into(handle, "coalesce-key", outcome));
+        }
+        co_await query_cache_test::wait_until(connected.worker(), [&] {
+            return store->get_count_ >= gets_before + 3 && database_peer.postgres_parses().size() == 3;
+        });
+        database_peer.release_replies();
+        co_await readers.join();
+        for (const auto& outcome : outcomes) {
+            EXPECT_FALSE(outcome.error_.has_value());
+            EXPECT_EQ(outcome.value_, "coalesced");
+        }
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{3});
+
+        // accepts_entry_size() returning false skips storing the oversized entry.
+        // Second read_sql_cached prepares the statement (parse #4); third reuses it.
+        store->set_max_entry_bytes(std::size_t{64});
+        const auto sets_before = store->set_count_;
+        EXPECT_EQ(co_await read_sql_cached(handle, "oversized"), std::string(128, 'z'));
+        EXPECT_EQ(store->set_count_, sets_before);
+        EXPECT_EQ(co_await read_sql_cached(handle, "oversized"), "uncached-again");
+        EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{4});
+    });
 }

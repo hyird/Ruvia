@@ -32,7 +32,7 @@ struct http_udp_datagram_view final {
 // RFC 9298: context ID zero carries a UDP payload; unknown contexts are dropped.
 // The payload view borrows `input`.
 [[nodiscard]] std::optional<http_udp_datagram_view> decode_http_udp_datagram(byte_view input RUVIA_LIFETIMEBOUND) noexcept;
-template <detail::http_temporary_owning_range<std::byte> input_type>
+template <detail::temporary_owning_contiguous_range<std::byte> input_type>
 std::optional<http_udp_datagram_view> decode_http_udp_datagram(input_type&&) noexcept = delete;
 template <typename element_type>
     requires std::same_as<std::remove_cv_t<element_type>, std::byte>
@@ -190,7 +190,7 @@ public:
         receive_open_ = false;
     }
     [[nodiscard]] std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
-    template <detail::http_temporary_owning_range<std::byte> payload_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> payload_type>
     std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, std::byte>
@@ -200,7 +200,7 @@ public:
     // the receive side is closed, or `connect_udp` saw an unknown Context ID.
     // Only `connect_udp` reports errors (malformed Context ID, oversized payload).
     [[nodiscard]] std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
-    template <detail::http_temporary_owning_range<std::byte> input_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> input_type>
     std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, std::byte>

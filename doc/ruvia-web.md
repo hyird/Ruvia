@@ -17,9 +17,9 @@
 - [11. 出站客户端与异步拨号](#web-client)：`client_transport_config.h`、`http_client_types.h`、`http_client.h`、`tcp_client.h`、`dns_resolver.h`
 - [12. 请求模型绑定与校验中间件](#web-model)：`model_binding.h`
 - [13. 后端共享存储与实体序列化](#web-entity-storage)：`entity_storage.h`
-- [14. SQL 数据库、迁移与 SQL 构建](#web-database)：`db_sql_scan.h`、`db_executor.h`、`db_migration.h`、`db_query.h`、`db_schema.h`
+- [14. SQL 数据库、迁移与 SQL 构建](#web-database)：`db_sql_scan.h`、`db_executor.h`、`db_migration.h`、`db_query.h`、`db_schema.h`、`db_config.h`、`db_query_cache_store.h`
 - [15. 关系型 ORM](#web-orm)：`db_entity.h`、`db_entity_codec.h`、`db_repository.h`
-- [16. Redis 与 RediSearch ORM](#web-redis)：`redis_executor.h`、`redis_orm.h`
+- [16. Redis 与 RediSearch ORM](#web-redis)：`redis_executor.h`、`redis_orm.h`、`redis_config.h`
 - [17. JWT](#web-jwt)：`jwt.h`
 - [18. 内存测试门面](#web-testing)：`test_app.h`
 - [19. 密码学字节原语](#web-crypto)：`crypto.h`
@@ -48,9 +48,9 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `RUVIA_BUILD_WEB` | `ON` | 基础安装集（下表无门槛的头）；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | — | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
 | `RUVIA_ENABLE_HTTP2` | `ON` | 头内 `RUVIA_ENABLE_HTTP2` 段（HTTP/2 服务端会话、客户端、观测类型） | `RUVIA_ENABLE_HTTP2`（由 `ruvia::http` 传递） | — |
 | `RUVIA_ENABLE_HTTP3` | `ON` | 头内 `RUVIA_ENABLE_HTTP3` 段（HTTP/3 / QUIC 监听、客户端、观测类型）；开启时强制开启 `RUVIA_ENABLE_HTTP2` | `RUVIA_ENABLE_HTTP3`（由 `ruvia::http` 传递） | `ngtcp2` OpenSSL QUIC crypto |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | 8 个数据库头（第 14、15 章）、`application::db()`、`db()` 执行器入口 | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | `unofficial-libmariadb` |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | 10 个数据库头（第 14、15 章，含 `db_config.h` 与 `db_query_cache_store.h`）、`application::db()`、`db()` 执行器入口 | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | `unofficial-libmariadb` |
 | `RUVIA_ENABLE_POSTGRESQL` | `OFF` | 同上（PostgreSQL 驱动） | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE` | `PostgreSQL` |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `redis_executor.h`、`redis_orm.h`、`session.h`、`application::redis()`、`redis()` 执行器入口；与数据库同时开启时提供数据库查询缓存 | `RUVIA_ENABLE_REDIS` | `hiredis` |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `redis_config.h`、`redis_executor.h`、`redis_orm.h`、`application::redis()`、`redis()` 执行器入口、`make_redis_session_store`（`session_middleware` 默认 Redis 后端，`"session.h"` 本身无条件安装）与 `make_redis_query_cache_store`（数据库查询缓存默认 Redis 后端） | `RUVIA_ENABLE_REDIS` | `hiredis` |
 | `RUVIA_ENABLE_JWT` | `OFF` | `jwt.h` | `RUVIA_ENABLE_JWT` | — |
 
 - **门槛单一来源**：安装头集合由 [`ruvia-web/CMakeLists.txt`](../ruvia-web/CMakeLists.txt) 的 `ruvia_install_public_headers(web ...)` 显式列出；未启用功能既不编译源码也不安装对应头。
@@ -82,12 +82,12 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `middleware.h` | [8.1](#api-middleware-h) | — | 中间件与 `next` |
 | `security_middleware.h` | [8.2](#api-security-middleware-h) | — | 安全响应头与 CSRF |
 | `rate_limiting.h` | [8.3](#api-rate-limiting-h) | — | 限流 |
-| `session.h` | [8.4](#api-session-h) | `RUVIA_ENABLE_REDIS` | Redis 服务端会话中间件与独立 `session_store` |
+| `session.h` | [8.4](#api-session-h) | — | 服务端会话中间件、抽象 `session_store`、独立 `session_cookie_policy`（Redis 后端随 `RUVIA_ENABLE_REDIS` 启用） |
 | `request_stream.h` | [9.1](#api-request-stream-h) | — | 请求流分发 |
 | `streaming.h` | [9.2](#api-streaming-h) | — | 流式请求体、流式响应、SSE |
 | `websocket.h` | [9.3](#api-websocket-h) | — | WebSocket 会话 |
 | `http_tunnel.h` | [9.4](#api-http-tunnel-h) | — | `CONNECT` / `CONNECT-UDP` 隧道 |
-| `static_root.h` | [10.1](#api-static-root-h) | — | 静态文件快照与直接索引查询 |
+| `static_root.h` | [10.1](#api-static-root-h) | — | 静态文件快照、直接索引查询与独立 `document_root_publisher` |
 | `client_transport_config.h` | [11.1](#api-client-transport-config-h) | — | 出站传输 / TLS 配置（含内存 CA PEM） |
 | `http_client_types.h` | [11.2](#api-http-client-types-h) | — | HTTP 客户端值类型与配置 |
 | `http_client.h` | [11.3](#api-http-client-h) | — | HTTP 客户端 |
@@ -96,17 +96,20 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `model_binding.h` | [12.1](#api-model-binding-h) | — | 请求来源绑定与校验中间件（`RUVIA_MODEL` 本体位于 [`ruvia-http`](ruvia-http.md#api-model-h)） |
 | `entity_storage.h` | [13.1](#api-entity-storage-h) | — | 后端共享错误、存储、实体 JSON 序列化与模型互转 |
 | `db_sql_scan.h` | [14.1](#api-db-sql-scan-h) | `RUVIA_ENABLE_DATABASE` | 仅 `detail`：SQL 字面量与注释跳读 |
-| `db_executor.h` | [14.2](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | 连接池、执行器、事务与保存点作用域 |
+| `db_executor.h` | [14.2](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | 连接池、执行器、事务、保存点作用域与 `db_statement_runner` |
 | `db_migration.h` | [14.3](#api-db-migration-h) | `RUVIA_ENABLE_DATABASE` | 迁移 |
 | `db_query.h` | [14.4](#api-db-query-h) | `RUVIA_ENABLE_DATABASE` | SQL 构建器 |
 | `db_schema.h` | [14.5](#api-db-schema-h) | `RUVIA_ENABLE_DATABASE` | DDL / 过程构建 |
+| `db_config.h` | [14.6](#api-db-config-h) | `RUVIA_ENABLE_DATABASE` | 数据库与查询缓存配置叶子头（`db_config`、`db_cache_config` 等） |
+| `db_query_cache_store.h` | [14.7](#api-db-query-cache-store-h) | `RUVIA_ENABLE_DATABASE` | 可插拔查询缓存存储接口 `db_query_cache_store` 与 `make_redis_query_cache_store` |
 | `db_entity.h` | [15.1](#api-db-entity-h) | `RUVIA_ENABLE_DATABASE` | 实体、富类型列、关系构造与字段引用 |
 | `db_entity_codec.h` | [15.2](#api-db-entity-codec-h) | `RUVIA_ENABLE_DATABASE` | 字段与实体映射 |
 | `db_repository.h` | [15.3](#api-db-repository-h) | `RUVIA_ENABLE_DATABASE` | 仓储与查询构建 |
 | `redis_executor.h` | [16.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | Redis 客户端与命令 |
 | `redis_orm.h` | [16.2](#api-redis-orm-h) | `RUVIA_ENABLE_REDIS` | Redis 实体与 RediSearch |
+| `redis_config.h` | [16.3](#api-redis-config-h) | `RUVIA_ENABLE_REDIS` | Redis 连接池配置叶子头（`redis_config`） |
 | `jwt.h` | [17.1](#api-jwt-h) | `RUVIA_ENABLE_JWT` | JWT 签发、验证与 `RUVIA_MODEL` 声明载荷 |
-| `test_app.h` | [18.1](#api-test-app-h) | — | 内存测试门面（含私有循环与客户端借入） |
+| `test_app.h` | [18.1](#api-test-app-h) | — | 内存测试门面（含私有或复用外部循环与客户端借入） |
 | `crypto.h` | [19](#api-crypto-h) | — | SHA-256、HMAC、常量时间比较、CSPRNG 与签名 Cookie 原语 |
 
 <a id="web-quickstart"></a>
@@ -294,15 +297,15 @@ int main() {
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `alias_` | [`borrowed_text`](ruvia-http.md#api-borrowed-text-h) | `{"default"}` | 注册别名，`db(alias)` 按此解析 |
-| `config_` | `db_config`（[`"db_executor.h"`](#api-db-executor-h)） | `{}` | 每 worker 连接池配置 |
-| `query_cache_` | `std::optional<db_query_cache_registration>` | `{}` | 查询缓存；需 Redis 支持（`RUVIA_ENABLE_REDIS`），未启用时 `db()` 拒绝有值配置 |
+| `config_` | `db_config`（[`"db_config.h"`](#api-db-config-h)） | `{}` | 每 worker 连接池配置 |
+| `query_cache_` | `std::optional<db_query_cache_registration>`（[`"db_config.h"`](#api-db-config-h)） | `{}` | 查询缓存；默认解析 Redis 别名，也可提供自定义 `store_`（[`db_query_cache_store`](#api-db-query-cache-store-h)）；未启用 `RUVIA_ENABLE_REDIS` 时必须设置 `store_` |
 
 **`redis_registration_config`**（仅 `RUVIA_ENABLE_REDIS`）
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `alias_` | `borrowed_text` | `{"default"}` | 注册别名 |
-| `config_` | `redis_config`（[`"redis_executor.h"`](#api-redis-executor-h)） | `{}` | 每 worker 连接池配置 |
+| `config_` | `redis_config`（[`"redis_config.h"`](#api-redis-config-h)） | `{}` | 每 worker 连接池配置 |
 
 **`enum class process_signal_handler_policy : std::uint8_t`**
 
@@ -1085,9 +1088,11 @@ ruvia::app().callbacks({
 });
 ```
 
-#### 5.4.1 `class access_log_record final`
+#### 5.4.1 `struct access_log_attribute final` 与 `class access_log_record final`
 
-一次带最终状态的终态响应：完整缓冲响应头到达传输、流式头已提交、或 CONNECT/WebSocket 握手头到达传输（长期处理器运行前）后交付。
+`struct access_log_attribute final`：附加到 `access_log_record` 的单条请求级键值属性（如 `trace_id`、`tenant_id`）；成员 `std::string_view key_{}`、`std::string_view value_{}`，视图仅在回调期间有效。
+
+`class access_log_record final`：一次带最终状态的终态响应——完整缓冲响应头到达传输、流式头已提交、或 CONNECT/WebSocket 握手头到达传输（长期处理器运行前）后交付。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1103,6 +1108,9 @@ ruvia::app().callbacks({
 | `constexpr std::uint64_t redis_count() const noexcept` | Redis 操作数 |
 | `constexpr std::uint64_t redis_duration_micros() const noexcept` | Redis 耗时 |
 | `constexpr http_protocol_version protocol_version() const noexcept` | 协议版本 |
+| `constexpr std::uint64_t bytes_sent() const noexcept` | 本次响应已发送字节数 |
+| `constexpr std::string_view route_pattern() const noexcept` | 命中的路由模板（如 `"/users/:id"`）；未命中路由或绕过路由服务时为空 |
+| `constexpr std::span<const access_log_attribute> attributes() const noexcept` | 请求级自定义键值属性视图；仅在回调期间有效 |
 
 #### 5.4.2 `class connection_failure_record final`
 
@@ -1615,6 +1623,7 @@ ruvia::http_server server(loop,
 | `router& bind_db(std::string_view alias, const db_client& client) &` | 仅 `RUVIA_ENABLE_DATABASE`：按别名借入 [`db_client`](#api-db-executor-h)（右值 router 与右值 `db_client&&` 重载均 `= delete`） |
 | `router& bind_http_client(std::string_view alias, const http_client& client) &` | 借入 [`http_client`](#api-http-client-h)；`alias` 在本 router 中命名该客户端的默认配置（右值 router 与右值 `http_client&&` 重载均 `= delete`） |
 | `template <typename state_type> router& bind_worker_state(state_type& state) &` | 借入调用方拥有的状态实例，每类型一份，router 从不销毁它（`&& = delete`） |
+| `router& set_document_root(document_root_publisher publisher) & RUVIA_LIFETIMEBOUND`<br>`router& set_document_root(std::nullptr_t) & RUVIA_LIFETIMEBOUND` | 在 `freeze()` 前为独立 router 挂载或清除 [`document_root_publisher`](#api-static-root-h)；未命中路由的请求先查询发布者最新快照再回退到 `on_not_found()`，快照更新在请求间隙原子生效（右值重载 `&& = delete`） |
 | `void freeze() &` / `void freeze() && = delete` | 编译共享的路由/方法/参数/中间件引擎并创建本 worker 的控制器与中间件实例；失败保持配置可编辑，成功封存全部注册；重复 `freeze()` 为逻辑错误 |
 | `task<void> dispatch(request_stream& stream) &` / `task<void> dispatch(request_stream&) && = delete` | 每请求单次、须在选择其他响应前调用；使用传输的取消、正文预算、响应写出、WebSocket/隧道接受与连接服务；冷操作保留 router 状态并归属请求作用域，保存的操作与处理器都不得长于请求 |
 
@@ -1956,7 +1965,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `body_reader& request_body() &` | `stream_body` 路由的流式正文；缓冲路由抛 `std::logic_error`（[`streaming.h`](#api-streaming-h)） |
 | `body_reader& request_body() && = delete` | 拒绝从右值 context 取读取器引用（读取器属于 context） |
 | `std::exception_ptr exception() const noexcept` | 使当前中间件/处理器分发失败的异常，无则空；与构造错误响应的 `error()` 无关 |
-| `ruvia::session session() &` | 仅 `RUVIA_ENABLE_REDIS`：本请求绑定的会话（[`session.h`](#api-session-h)）；未绑定 `session_middleware` 抛 `std::logic_error`；右值重载已删除 |
+| `ruvia::session session() &` | 本请求绑定的会话（[`session.h`](#api-session-h)，无条件可用）；未绑定 `session_middleware` 抛 `std::logic_error`；右值重载已删除 |
 | `template <typename t_type> request_state_binding<t_type> bind_request_state(const t_type& value)` | 按地址绑定请求级状态，作用于下游动态 `next()` 作用域 |
 | `template <typename t_type> requires(!std::is_lvalue_reference_v<t_type>) request_state_binding<std::remove_cvref_t<t_type>> bind_request_state(t_type&&) = delete` | 拒绝绑定临时对象 |
 | `template <typename t_type> const std::remove_cvref_t<t_type>& request_state() const& RUVIA_LIFETIMEBOUND` | 读取绑定状态（`const&&` 已删除）；未绑定抛 `std::logic_error` |
@@ -2362,24 +2371,28 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 
 <a id="api-session-h"></a>
 
-### 8.4 `"session.h"` —— Redis 服务端会话
+### 8.4 `"session.h"` —— 服务端会话
 
 源码：[../ruvia-web/include/session.h](../ruvia-web/include/session.h)
 
-编译门槛：仅 `RUVIA_ENABLE_REDIS`（整个头内容及 `context::session()` 都只在该宏下声明）。
+编译门槛：无条件安装（`session`、`session_config`、`session_cookie_policy`、`session_store`、`session_store_factory`、`session_middleware` 与 `context::session()` 均无条件可用）；内置 Redis 后端（`make_redis_session_store` 及 `session_middleware` 默认 Redis 别名路径）仅在 `RUVIA_ENABLE_REDIS` 下启用。
 
 示例：[../examples/sessions.cpp](../examples/sessions.cpp)
 
 #### 8.4.1 定位要点
 
-- **加载**：`session_middleware` 只在 Cookie 中的 ID 恰为 48 个小写十六进制字符（本中间件铸造的固定长度）时读取，其他 ID 视为不存在且不触碰其拼出的 Redis 键；从 `key_prefix_ + id`（默认 `sess:<id>`）载入 blob 到 context。会话 Cookie 重复出现视同缺失（不加载，写入时签发新 ID）。
+- **可插拔存储**：`session_middleware` 支持自定义 [`session_store`](#api-session-h)（共享实例或每 worker `session_store_factory`）以及内置 Redis 后端（经 `config.redis_alias_` 解析，需 `RUVIA_ENABLE_REDIS`）。自定义存储虚函数按值接收拥有型 `std::string`，可直接实现为惰性协程而不悬垂视图。
+- **加载**：`session_middleware` 只在 Cookie 中的 ID 恰为 48 个小写十六进制字符（本中间件铸造的固定长度）时读取，其他 ID 视为不存在且不触碰后端存储；会话 Cookie 重复出现视同缺失（不加载，写入时签发新 ID）。
 - **提交**：在响应头（含流头、WebSocket/CONNECT 握手）发送前，按 TTL 持久化变更或删除会话；新会话铸造随机 ID 写入 HttpOnly Cookie。提交开始后 `set()`、`clear()`、`regenerate()` 抛 `std::logic_error`，`payload()` 仍可读。
-- **Redis 解析**：`redis_alias_` 经 `c.redis(alias)` 解析：`application` 宿主取其注册的 Redis，独立 `router` 取 [`bind_redis()`](#api-router-h) 借入。
-- **命名空间**：同一 Redis 数据库与相同 `key_prefix_` 共享会话命名空间，隔离由配置方负责。blob 格式由应用决定（可配合 JSON）。
+- **Redis 解析**：未提供自定义 `session_store` 时，默认按 `redis_alias_` 经 `c.redis(alias)` 解析（`application` 取其注册的 Redis，独立 `router` 取 [`bind_redis()`](#api-router-h) 借入），键名为 `key_prefix_ + id`（默认 `sess:<id>`）；同一 Redis 库与相同 `key_prefix_` 共享会话命名空间，隔离由配置方负责。
 - **冲突**：替换已过期或已撤销的会话失败为 HTTP `409`（code `session_conflict`）。
 
 ```cpp
+// 使用内置 Redis 后端（RUVIA_ENABLE_REDIS）：
 app.use<ruvia::session_middleware>(ruvia::session_config{.ttl_ = std::chrono::hours(2)});
+
+// 或使用自定义 session_store（无需开启 Redis）：
+app.use<ruvia::session_middleware>(my_store, ruvia::session_config{.ttl_ = std::chrono::hours(2)});
 
 ruvia::task<ruvia::http_response> login(ruvia::context& c) {
     auto session = c.session();      // 未绑定 session_middleware 抛 std::logic_error
@@ -2405,41 +2418,55 @@ ruvia::task<ruvia::http_response> login(ruvia::context& c) {
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `redis_alias_` | `std::string` | `"default"` | 解析 Redis 的别名 |
+| `redis_alias_` | `std::string` | `"default"` | Redis 别名构造路径使用的别名；提供自定义 `session_store` 时忽略 |
 | `cookie_name_` | `std::string` | `"sid"` | 会话 Cookie 名 |
-| `key_prefix_` | `std::string` | `"sess:"` | Redis 键前缀 |
+| `key_prefix_` | `std::string` | `"sess:"` | 内置 Redis 会话后端的键前缀；提供自定义 `session_store` 时忽略 |
 | `ttl_` | `std::chrono::seconds` | `std::chrono::hours(24)` | 会话 TTL；须为正且可表示为 `std::chrono::milliseconds`，否则构造抛 `std::invalid_argument` |
 | `path_` | `std::string` | `"/"` | Cookie `Path` 属性 |
 | `domain_` | `std::string` | `{}` | Cookie `Domain` 属性（空则省略） |
 | `same_site_` | [`cookie_same_site`](ruvia-http.md#api-http-cookie-h) | `cookie_same_site::lax` | Cookie `SameSite` 属性 |
 | `secure_` | `std::optional<bool>` | `{}` | `nullopt` 时按 `connection.scheme() == https` 自动决定 `Secure`；显式布尔值强制发送或省略 |
-| `secret_` | `std::string` | `{}` | 可选 HMAC-SHA256 签名密钥：非空时将会话 ID 签名为 `<id>.<sig>`，并在访问 Redis 前以常量时间验签 |
+| `secret_` | `std::string` | `{}` | 可选 HMAC-SHA256 签名密钥：非空时将会话 ID 签名为 `<id>.<sig>`，并在查存储前以常量时间验签 |
 
-`class session_store final`：不依赖 `session_middleware` 的独立 Redis 会话存储原语，供自定义处理器、WebSocket 握手或 `request_stream` 直接管理会话生命周期。
+`class session_cookie_policy final`：独立的服务端会话 Cookie 签名、ID 校验与属性策略原语，供自定义处理器、WebSocket 握手或 `request_stream` 在 `session_middleware` 之外与任意 `session_store` 组合使用。
 
 | 声明 | 说明 |
 | --- | --- |
-| `explicit session_store(const session_config& config = {})` | 校验并复制会话配置 |
-| `std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND` / `key_prefix() const& noexcept RUVIA_LIFETIMEBOUND` | Cookie 名与键前缀视图（`const&& = delete`） |
+| `explicit session_cookie_policy(const session_config& config = {})` | 校验并复制 Cookie 与签名配置 |
+| `std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND` | Cookie 名视图（`const&& = delete`） |
 | `std::chrono::seconds ttl() const noexcept` | 会话 TTL |
 | `std::optional<std::string_view> verify_cookie_id(std::string_view cookie_value RUVIA_LIFETIMEBOUND) const noexcept` | 从原始 Cookie 值提取并（配置 `secret_` 时）验签 48 位小写十六进制会话 ID；篡改或格式不符返回 `nullopt` |
 | `std::string format_cookie_value(std::string_view session_id) const` | 格式化原始或 HMAC 签名后的 Cookie 值 |
 | `cookie_options cookie_attributes(bool connection_secure) const noexcept` / `deletion_cookie_attributes(bool connection_secure) const noexcept` | 签发或清除会话 Cookie 的属性选项 |
-| `task<std::string> create(const redis_executor& redis, std::string_view payload, operation_options options = {}) const` | 铸造新 48 位十六进制 ID、按 TTL 写入 `payload` 并返回新 ID |
-| `task<std::optional<std::string>> load(const redis_executor& redis, std::string_view session_id, operation_options options = {}) const` | 读取已校验 48 位 ID 的载荷；不存在或非法返回 `nullopt` |
-| `task<std::optional<std::string>> rotate(const redis_executor& redis, std::string_view old_session_id, std::string_view payload, operation_options options = {}) const` | 原子将 `old_session_id` 轮换为新 ID 并写入 `payload` + TTL；旧会话已过期或被撤销返回 `nullopt` |
-| `task<bool> destroy(const redis_executor& redis, std::string_view session_id, operation_options options = {}) const` | 删除指定会话键 |
+| `static std::string generate_id()` | 生成密码学随机的 48 字符小写十六进制会话 ID |
+| `static bool is_valid_id(std::string_view session_id) noexcept` | 校验是否为合法的 48 字符小写十六进制 ID |
+
+`class session_store`：服务端会话的可插拔存储抽象基类（不可拷贝、不可移动）；`session_middleware` 在调用 `save()` / `rotate()` 前完成 Cookie 校验并铸造 48 位小写十六进制会话 ID。
+
+| 声明 | 说明 |
+| --- | --- |
+| `virtual ~session_store() = default` | 虚析构（拷贝/移动构造与赋值均 `= delete`） |
+| `virtual task<std::optional<std::string>> load(std::string session_id, operation_options options = {}) = 0` | 加载 `session_id` 对应载荷；不存在或已过期返回 `std::nullopt` |
+| `virtual task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0` | 仅当 `session_id` 尚不存在时按正 `ttl` 写入（insert-only）；发生 ID 冲突返回 `false` |
+| `virtual task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0` | 原子将已存在的 `old_session_id` 替换为携带 `payload` 与正 `ttl` 的 `new_session_id`；旧 ID 已过期/被撤销或新 ID 已存在返回 `false` |
+| `virtual task<bool> destroy(std::string session_id, operation_options options = {}) = 0` | 删除 `session_id`；条目存在且被删除返回 `true` |
+
+**工厂函数与别名**
+
+| 声明 | 说明 |
+| --- | --- |
+| `std::shared_ptr<session_store> make_redis_session_store(const redis_executor& redis, std::string key_prefix = "sess:")` | 仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 会话存储，借用所属 worker 上的 `redis`；`key_prefix` 不可为空 |
+| `using session_store_factory = std::function<std::shared_ptr<session_store>()>;` | 每 worker 工厂：向 `application` 或 `router` 注册 `session_middleware` 时为每个 worker 独立构造 worker 本地 `session_store` |
 
 `class session_middleware final`：
 
 | 声明 | 说明 |
 | --- | --- |
-| `session_middleware()` | 默认配置 |
-| `explicit session_middleware(const session_config& config)` | 校验并复制配置 |
-| `session_middleware(const session_middleware&) = delete` | 不可复制：框架在每个 worker 原位构造实例 |
-| `session_middleware& operator=(const session_middleware&) = delete` | 不可复制赋值 |
-| `session_middleware(session_middleware&&) = delete` | 不可移动 |
-| `session_middleware& operator=(session_middleware&&) = delete` | 不可移动赋值 |
+| `session_middleware()` | 默认配置（使用内置 Redis 别名 `"default"`，需 `RUVIA_ENABLE_REDIS`） |
+| `explicit session_middleware(const session_config& config)` | 校验并复制配置（使用内置 Redis 别名 `config.redis_alias_`，需 `RUVIA_ENABLE_REDIS`） |
+| `explicit session_middleware(std::shared_ptr<session_store> store, const session_config& config = {})` | 使用调用方提供的共享 `session_store`（多 worker 下须线程安全）；忽略 `redis_alias_` 与 `key_prefix_` |
+| `explicit session_middleware(session_store_factory store_factory, const session_config& config = {})` | 每个 worker 构造中间件时调用 `store_factory()` 取得 worker 局部 `session_store`；忽略 `redis_alias_` 与 `key_prefix_` |
+| `session_middleware(const session_middleware&) = delete` / `operator=(const session_middleware&) = delete` / `session_middleware(session_middleware&&) = delete` / `operator=(session_middleware&&) = delete` | 不可复制或移动：框架在每个 worker 原位构造实例 |
 | `task<void> invoke(context& c, next& next)` | 加载会话、绑定 `c.session()`、运行下游，并在响应头发送前提交 |
 
 ---
@@ -3023,7 +3050,7 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 
 <a id="api-static-root-h"></a>
 
-### 10.1 `"static_root.h"` —— 不可变目录索引
+### 10.1 `"static_root.h"` —— 不可变目录索引与快照发布者
 
 源码：[../ruvia-web/include/static_root.h](../ruvia-web/include/static_root.h)
 
@@ -3031,7 +3058,7 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 
 - **一次建索引**：构造函数扫描根目录，为每个条目记录大小、`ETag`、`Last-Modified` 与身份（设备、inode、修改时间）；服务请求时查索引，不再访问目录。相对 URL 键在所有平台使用通用 UTF-8 形式，文件系统 I/O 使用原生路径。
 - **独立根不刷新**：独立 `static_root` 永不刷新、不压缩。目录变化后：被修改的文件打开时身份校验失败、该请求出错（不以旧大小发送新内容）；新增文件不在索引中，回 `404`；删除的文件打开失败、请求出错；索引构建中任何文件系统操作失败即整体失败。这些状态持续到构造新的 `static_root`。
-- **文档根刷新**：`application::document_root()` 由应用唯一的刷新者在 worker 之外重建替换快照（默认每秒），各 worker 在请求间隙采纳；失败保留上一份完整快照。
+- **文档根刷新与独立发布者**：`application::document_root()` 由应用唯一的刷新者在 worker 之外重建替换快照（默认每秒），各 worker 在请求间隙采纳；脱离 `application()` 时可使用可组合的线程安全 `document_root_publisher`（支持 `refresh_interval_ == 0` 禁用轮询并经 `refresh_now()` 按需刷新，或经 `run_periodic_refresh()` 驱动定时刷新），挂载到独立 [`router::set_document_root()`](#api-router-h) 或直接在 `http_server` 回调中经 `snapshot()` 消费。重建失败时均保留上一份完整快照。
 - **驻留文件**：不超过 `resident_max_bytes_` 的文件字节按索引顺序驻留内存，总量不超过 `resident_budget_bytes_`；驻留文件在下一次快照前按索引内容服务，即使磁盘已修改。
 - **发送生命周期**：驻留文件及内存预压缩版本的完整响应只保活选中的不可变缓冲，不持有整个快照；部分范围仍复制切片。
 - **安全默认**：默认拒绝点文件；`static_file()` 的相对路径含 `.` / `..` 段、空中间段、绝对路径或 NUL 一律 `403`。Linux 在保留的根目录句柄之下打开条目（`openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`，不支持时逐段 `O_NOFOLLOW`），不会服务根目录之外的文件；Windows 以卷序列号与 FileId 身份校验。
@@ -3121,6 +3148,37 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::context& c) {
 | `std::size_t entry_count() const noexcept` | 索引中的文件条目总数 |
 | `std::optional<static_file_metadata> find(std::string_view relative_path) const& noexcept RUVIA_LIFETIMEBOUND` | 精确规范相对路径查找（如 `"assets/app.js"`），不触碰文件系统（`const&& = delete`） |
 | `std::optional<static_file_metadata> resolve(std::string_view relative_path) const& RUVIA_LIFETIMEBOUND` | 规范化相对路径并解析目录索引文件（如 `""` 或 `"docs/"` 解析至 `index_file_`）；含前导 `/`、`.` / `..`、非法路径或未命中条目返回 `nullopt`（`const&& = delete`） |
+
+#### 10.1.8 `struct document_root_publisher_options final` 与 `class document_root_publisher final`
+
+独立于 `application()` 的可组合、线程安全 `static_root` 快照发布者；拷贝共享同一发布者状态，可挂载到各 worker 的独立 [`router::set_document_root()`](#api-router-h) 或在 `http_server` 回调中通过 `snapshot()` 直接消费。驻留上限在 `static_options_` 未指定时默认与 `application::document_root` 一致（单文件 64 KiB、总计 16 MiB），显式设为 0 禁用驻留；重建失败保持上一份完整快照并递增 `refresh_failures()`。
+
+`document_root_publisher_options`：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `static_options_` | `static_root_options` | `{}` | 静态目录索引选项 |
+| `refresh_interval_` | [`timeout_duration`](ruvia-core.md#api-timeout-duration-h) | `std::chrono::milliseconds{0}` | 定时刷新间隔；`0` 禁用周期全树扫描，仅在显式调用 `refresh_now()` 时更新快照 |
+| `precompress_gzip_` | `bool` | `false` | 预生成 gzip 变体 |
+| `precompress_brotli_` | `bool` | `false` | 预生成 br 变体 |
+| `precompress_zstd_` | `bool` | `false` | 预生成 zstd 变体 |
+| `precompress_min_bytes_` | `std::size_t` | `1024` | 预压缩下限 |
+| `precompress_max_bytes_` | `std::size_t` | `std::size_t{256} * 1024` | 预压缩上限 |
+
+`class document_root_publisher final`：
+
+| 声明 | 说明 |
+| --- | --- |
+| `explicit document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options = {})` | 构建初始完整快照并初始化发布者状态；拷贝/移动均 `noexcept = default`（拷贝共享同一底层状态） |
+| `bool valid() const noexcept` | 是否持有有效发布者状态（移走后为 `false`） |
+| `std::filesystem::path path() const` | 根目录路径 |
+| `timeout_duration refresh_interval() const noexcept` | 配置的刷新间隔 |
+| `std::size_t refresh_failures() const noexcept` | 累计刷新失败次数 |
+| `std::uint64_t generation() const noexcept` | 单调快照代际（从 1 开始）；仅在重建发布变更后的新快照时递增 |
+| `std::shared_ptr<const static_root> snapshot() const` | 获取当前已发布的不可变快照；任意线程安全 |
+| `bool refresh_now()` | 在调用线程同步重建索引，若目录树有变化则原子发布新快照；发布新快照返回 `true`，无变化或失败返回 `false` |
+| `task<bool> refresh_now(const worker_ref& worker, const stop_token& stop = {})` | 将重建卸载到 `worker` 的阻塞池执行，并在目录树变化时原子发布新快照 |
+| `task<void> run_periodic_refresh(const worker_ref& worker, const stop_token& stop = {})` | 面向自管运行时的周期刷新协程；当 `refresh_interval()` 为 0 时不布置定时器直接返回 |
 
 ---
 
@@ -4272,7 +4330,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 源码：[../ruvia-web/include/db_executor.h](../ruvia-web/include/db_executor.h)
 
-编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；`db_client` 另需 `RUVIA_ENABLE_DATABASE`（随前者自动定义）；`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 的缓存构造函数需 `RUVIA_ENABLE_REDIS`。
+编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（`RUVIA_ENABLE_DATABASE` 随前者自动定义）；公开包含 [`"db_config.h"`](#api-db-config-h) 与 [`"db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
 
 #### 14.2.1 定位与使用指引
 
@@ -4326,68 +4384,19 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 - **事务**：未 `commit()` 即析构时回滚并回收连接。语句与完成操作都是惰性的；冷操作可在语句运行时准备，只有“启动重叠操作”抛 `std::logic_error`，且被拒绝的操作不中止已持有事务的语句。
 - **逐次事务选项**：`tx.with_options(options)` 派生 `db_transaction_operations` 视图，支持全部 `query` / `execute` 形式与 `.repository<E>()`；视图按值复制选项、不复制租约，视图存活期间不得移动或销毁事务。
 - **PostgreSQL 专属**：`db_executor::notify`、`db_transaction::notify`、全部 `advisory_lock` / `try_advisory_lock`（事务级 `pg_advisory_xact_lock`，字符串键经 `hashtextextended(key, seed)`）与游标操作在 MariaDB 连接上抛 `std::invalid_argument`。
-- **查询结果缓存**（需 `RUVIA_ENABLE_REDIS`）：注册时以 `db_query_cache_registration` 指向已注册的 Redis 别名；单条查询以 `db_query::cache(db_cache_options)` 或 ORM 选项开启。读回超过 Redis `max_reply_bytes_` 的条目照常返回但不写入；同一 Worker 上同键并发未命中只执行一次数据库查询，其余调用方在各自超时与停止令牌内等待。未启用 Redis 的构建中注册缓存在配置阶段被拒绝；类型本身在所有构建中声明，公开布局不随宏变化。
+- **查询结果缓存**：注册时经 [`db_query_cache_registration`](#api-db-config-h) 指向已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`）或提供自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)（无需开启 Redis）；单条查询以 `db_query::cache(db_cache_options)` 或 ORM 选项开启。被存储拒绝（`accepts_entry_size()` 返回 `false`，如超出 Redis `max_reply_bytes_`）的条目照常返回但不写入；同一 Worker 上同键并发未命中只执行一次数据库查询，其余调用方在各自超时与停止令牌内等待。
 
 #### 14.2.2 枚举
 
+`db_driver`、`db_transaction_isolation`、`db_transaction_access_mode` 定义于叶子头 [`"db_config.h"`](#api-db-config-h)（本头仍包含之）。本头定义：
+
 | 枚举 | 枚举值 | 说明 |
 | --- | --- | --- |
-| `enum class db_driver : std::uint8_t` | `unspecified`, `mariadb`, `postgresql` | 驱动 / SQL 方言；`unspecified` 用于“按占位符推断”与未指定配置 |
-| `enum class db_transaction_isolation : std::uint8_t` | `default_`, `read_uncommitted`, `read_committed`, `repeatable_read`, `serializable` | 事务隔离级别；`default_` 沿用服务端默认 |
-| `enum class db_transaction_access_mode : std::uint8_t` | `default_`, `read_write`, `read_only` | 事务读写模式 |
 | `enum class db_value_type : std::uint8_t` | `null`, `string`, `signed_value`, `unsigned_value`, `double_`, `bool_`, `bytes` | `db_value::type()` 的判别结果 |
 
 #### 14.2.3 配置结构
 
-**`struct db_transaction_options final`**
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `isolation_` | `db_transaction_isolation` | `db_transaction_isolation::default_` | 隔离级别 |
-| `access_mode_` | `db_transaction_access_mode` | `db_transaction_access_mode::default_` | 读写模式 |
-
-**`struct db_config final`**
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `driver_` | `db_driver` | `db_driver::unspecified` | 必须选定 `mariadb` 或 `postgresql` |
-| `host_` | `std::string` | `"127.0.0.1"` | 主机名或不带方括号的地址；端口放在 `port_` |
-| `port_` | `std::optional<port_number>` | `{}` | 缺省取驱动标准端口 3306 / 5432；显式值先检查再窄化且必须非零。无 `tcp_` 策略（驱动库自行建 socket）。`port_number` 见 [`ip_address.h`](ruvia-http.md#api-ip-address-h) |
-| `username_` | `std::string` | 空 | 登录用户 |
-| `password_` | `std::string` | 空 | 登录密码 |
-| `tls_` | `client_tls_config` | `{}` | 出站 TLS 配置，见 [`client_transport_config.h`](#api-client-transport-config-h) |
-| `database_` | `std::string` | 空 | 数据库名 |
-| `pool_size_per_worker_` | `std::size_t` | `1` | 启动时打开；必须为正 |
-| `connect_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 建连期限；`std::nullopt` 关闭。整数 chrono 输入向上取整为毫秒并在窄化前饱和（以下各超时同）。`timeout_duration` 见 [`timeout_duration.h`](ruvia-core.md#api-timeout-duration-h) |
-| `read_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可读等待上限（毫秒精度，含独占事务与流），两种驱动均适用 |
-| `write_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可写等待上限 |
-| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 单条语句期限 |
-| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 等待池中空闲连接的期限 |
-| `transaction_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(60)` | 单次连接租约（事务 / 流）的整体截止期，语义见 14.2.1；`db_migrator` 对事务型迁移同样适用 |
-
-**`struct db_cache_config final`**（缓存策略；注册需 `RUVIA_ENABLE_REDIS`）
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `duration_` | `std::chrono::milliseconds` | `1000` | 默认缓存时长 |
-| `always_enabled_` | `bool` | `false` | `true` 时所有可缓存查询默认走缓存 |
-| `ignore_errors_` | `bool` | `false` | 缓存读写错误是否被忽略 |
-| `key_prefix_` | `std::string` | `"ruvia:query-result-cache"` | 键前缀；多个数据库共用一个 Redis 库时应区分 |
-
-**`struct db_query_cache_registration final`**（启动时解析为同一 Worker 上已存在的 Redis 能力）
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `redis_alias_` | `std::string` | `"default"` | Redis 别名 |
-| `policy_` | `db_cache_config` | `{}` | 缓存策略 |
-
-**`struct db_cache_options final`**（单条查询缓存设置）
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `id_` | `borrowed_text` | `{}` | 空时按 SQL 与参数派生键；非空时按 id 存储，`remove(id)` 可整体失效。`borrowed_text` 见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h) |
-| `duration_` | `std::optional<std::chrono::milliseconds>` | `{}` | 空取 `db_cache_config::duration_`；必须为正 |
-| `enabled_` | `bool` | `true` | `false` 使本查询退出缓存，即使 `always_enabled_` |
+`db_transaction_options`、`db_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options` 定义于叶子头 [`"db_config.h"`](#api-db-config-h)（本头仍包含之），详细字段与契约见 [14.6](#api-db-config-h)；可插拔缓存存储接口 `db_query_cache_store` 见 [14.7 `"db_query_cache_store.h"`](#api-db-query-cache-store-h)。
 
 #### 14.2.4 `db_error`
 
@@ -4571,8 +4580,8 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `db_executor with_options(operation_options options) const` | 派生带选项的句柄；继承空令牌，提供的令牌替换用户取消，超时只能收紧；累积请用 `linked_operation_options`；请求链接的取消不可替换 |
 | `const worker_ref& worker() const&` | 所属 Worker（[`worker_ref.h`](ruvia-core.md#api-worker-ref-h)） |
 | `const worker_ref& worker() const&& = delete` | 禁止临时句柄 |
-| `db_query_result_cache query_result_cache() const` | 仅 `RUVIA_ENABLE_REDIS`；本别名的结果缓存控制器 |
-| `template <typename entity_type> db_repository<entity_type, db_executor> repository() const` | 实体仓储，见 [`db_repository.h`](#api-db-repository-h) |
+| `db_query_result_cache query_result_cache() const` | 本别名的结果缓存控制器（支持自定义 `db_query_cache_store` 或 Redis 后端） |
+| `template <typename entity_type> db_repository<entity_type> repository() const` | 实体仓储，见 [`db_repository.h`](#api-db-repository-h) |
 | `task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const` | 流式查询 |
 | `task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete` | 拒绝花括号临时参数表 |
 | `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_stream_result> query_stream(params_type&&... params) const` | 编译期校验的流式查询 |
@@ -4597,8 +4606,8 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `bool active() const noexcept` | 是否仍可用 |
 | `db_transaction_operations with_options(operation_options options) &` | 借用事务的选项视图；视图、其仓储与冷任务都不得超过事务寿命 |
 | `db_transaction_operations with_options(operation_options) && = delete` | 禁止临时事务 |
-| `template <typename entity_type> db_repository<entity_type, db_transaction> repository() &` | 事务内实体仓储 |
-| `template <typename entity_type> db_repository<entity_type, db_transaction> repository() && = delete` | 禁止临时事务 |
+| `template <typename entity_type> db_repository<entity_type> repository() &` | 事务内实体仓储 |
+| `template <typename entity_type> db_repository<entity_type> repository() && = delete` | 禁止临时事务 |
 | `task<void> commit(operation_options options = {}) &` | 提交 |
 | `task<void> commit(operation_options = {}) && = delete` | 禁止在临时事务上提交：操作借用事务的地址稳定状态 |
 | `task<void> rollback(operation_options options = {}) &` | 回滚 |
@@ -4643,13 +4652,13 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `db_transaction_operations& operator=(const db_transaction_operations&) = delete` | 不可赋值 |
 | `~db_transaction_operations()` | 注销借用 |
 | `db_transaction_operations with_options(operation_options options) const` | 在当前选项上再派生（只能收紧）；事务已失效时拒绝 |
-| `template <typename entity_type> db_repository<entity_type, db_transaction_operations> repository() const` | 带选项的事务内仓储 |
+| `template <typename entity_type> db_repository<entity_type> repository() const` | 带选项的事务内仓储 |
 
 另继承 14.2.7 的全部 `const&` 形式 `query` / `execute`。
 
-#### 14.2.10 `db_query_result_cache`（仅 `RUVIA_ENABLE_REDIS`）
+#### 14.2.10 `db_query_result_cache`
 
-`class db_query_result_cache final`：由 `db_executor::query_result_cache()` 取得的缓存控制器。
+`class db_query_result_cache final`：由 `db_executor::query_result_cache()` 取得的缓存控制器（作用于已配置的 Redis 或自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)）。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -4659,13 +4668,29 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；键视图在删除命令取得自有参数后即可释放（`std::initializer_list<std::string_view>` 重载已删除） |
 | `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
-#### 14.2.11 `db_client`（`RUVIA_ENABLE_DATABASE`）
+#### 14.2.11 `db_statement_runner`
+
+`class db_statement_runner final`：轻量、非模板的语句执行句柄，由 ORM 单参 [`db_repository<entity_type>`](#api-db-repository-h) 及读写 Builder 跨池化执行器、事务与事务选项视图统一共享（消除对执行器类型的二次模板展开）。
+
+| 声明 | 说明 |
+| --- | --- |
+| `explicit db_statement_runner(const db_executor& executor) noexcept` | 绑定池化执行器（按值复制能力句柄） |
+| `explicit db_statement_runner(db_transaction& transaction) noexcept` / `db_statement_runner(db_transaction&&) = delete` | 借用事务指针（`runner` 及基于它的仓储/Builder 存活期间不得移动或销毁事务） |
+| `explicit db_statement_runner(const db_transaction_operations& transaction) noexcept` | 绑定带选项的事务视图（按值复制视图） |
+| `db_statement_runner(const db_statement_runner&) noexcept = default` / `db_statement_runner(db_statement_runner&&) noexcept = default` | 可拷贝/移动构造；拷贝赋值与移动赋值均 `= delete` |
+| `db_driver query_driver() const` | 返回底层连接池/事务的驱动方言 |
+| `task<db_rows> query(const db_query& query) const` / `task<db_exec_result> execute(const db_query& query) const` / `task<db_exec_result> execute_prepared(std::string sql) const` / `task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const` | 执行 AST 查询、写入、已编译 SQL 或查询+计数 |
+| `void require_streamable() const` / `task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const` | 校验并执行池化流式查询；非池化 `db_executor` 目标抛 `std::logic_error` |
+| `template <typename result_type, typename mapper_type> task<result_type> query_mapped(const db_query& query, mapper_type mapper) const`<br>`template <typename result_type, typename mapper_type> task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const` | 执行查询并在宿主操作域内直接运行结果映射器 |
+
+#### 14.2.12 `db_client`（`RUVIA_ENABLE_DATABASE`）
 
 `class db_client final`：绑定到一个 Ruvia 事件循环的单池独立客户端，是 Worker 资源 `db()` 的独立对应物。
 
 | 声明 | 说明 |
 | --- | --- |
 | `db_client(event_loop loop, const db_config& config)` | 构造时仅拥有配置并纯校验（[`event_loop.h`](ruvia-core.md#api-event-loop-h)），不读取凭据；连接时的 DNS、TLS 与原生启动使用循环的阻塞池 |
+| `db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy)` | 缓存操作委托给同一 Worker 上的调用方 [`db_query_cache_store`](#api-db-query-cache-store-h)；在回收 `cache_store` 依赖前先关闭本客户端 |
 | `db_client(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy)` | 仅 `RUVIA_ENABLE_REDIS`；缓存操作借用同一 Worker 上已有的 Redis 能力（[`redis_executor.h`](#api-redis-executor-h)）：先连接 Redis，并在其拥有者之前关闭本客户端 |
 | `~db_client()` | 销毁 |
 | `db_client(const db_client&) = delete` | 不可拷贝构造：句柄与操作借用客户端生命周期 |
@@ -5437,13 +5462,100 @@ auto report = ruvia::db_migrator::run(config, migrations);
 | `std::vector<db_migration> compile(std::string_view id) const` | | 生成迁移（批次规则见 14.5.1） |
 | `db_driver driver() const noexcept` | | 目标方言 |
 
+<a id="api-db-config-h"></a>
+
+### 14.6 `"db_config.h"` —— 数据库与查询缓存配置叶子头
+
+源码：[../ruvia-web/include/db_config.h](../ruvia-web/include/db_config.h)
+
+编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（[`"db_executor.h"`](#api-db-executor-h) 与 [`"app.h"`](#api-app-h) 均包含本头；仅需配置类型的调用方可单独包含本头而不引入完整执行器）。
+
+**枚举**
+
+| 枚举 | 枚举值 | 说明 |
+| --- | --- | --- |
+| `enum class db_driver : std::uint8_t` | `unspecified`, `mariadb`, `postgresql` | 驱动 / SQL 方言；`unspecified` 用于“按占位符推断”与未指定配置 |
+| `enum class db_transaction_isolation : std::uint8_t` | `default_`, `read_uncommitted`, `read_committed`, `repeatable_read`, `serializable` | 事务隔离级别；`default_` 沿用服务端默认 |
+| `enum class db_transaction_access_mode : std::uint8_t` | `default_`, `read_write`, `read_only` | 事务读写模式 |
+
+**`struct db_transaction_options final`**
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `isolation_` | `db_transaction_isolation` | `db_transaction_isolation::default_` | 隔离级别 |
+| `access_mode_` | `db_transaction_access_mode` | `db_transaction_access_mode::default_` | 读写模式 |
+
+**`struct db_config final`**
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `driver_` | `db_driver` | `db_driver::unspecified` | 必须选定 `mariadb` 或 `postgresql` |
+| `host_` | `std::string` | `"127.0.0.1"` | 主机名或不带方括号的地址；端口放在 `port_` |
+| `port_` | `std::optional<port_number>` | `{}` | 缺省取驱动标准端口 3306 / 5432；显式值先检查再窄化且必须非零。无 `tcp_` 策略（驱动库自行建 socket）。`port_number` 见 [`ip_address.h`](ruvia-http.md#api-ip-address-h) |
+| `username_` | `std::string` | 空 | 登录用户 |
+| `password_` | `std::string` | 空 | 登录密码 |
+| `tls_` | `client_tls_config` | `{}` | 出站 TLS 配置，见 [`client_transport_config.h`](#api-client-transport-config-h) |
+| `database_` | `std::string` | 空 | 数据库名 |
+| `pool_size_per_worker_` | `std::size_t` | `1` | 启动时打开；必须为正 |
+| `connect_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 建连期限；`std::nullopt` 关闭。整数 chrono 输入向上取整为毫秒并在窄化前饱和（以下各超时同）。`timeout_duration` 见 [`timeout_duration.h`](ruvia-core.md#api-timeout-duration-h) |
+| `read_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可读等待上限（毫秒精度，含独占事务与流），两种驱动均适用 |
+| `write_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可写等待上限 |
+| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 单条语句期限 |
+| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 等待池中空闲连接的期限 |
+| `transaction_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(60)` | 单次连接租约（事务 / 流）的整体截止期，语义见 14.2.1；`db_migrator` 对事务型迁移同样适用 |
+
+**`struct db_cache_config final`**
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `duration_` | `std::chrono::milliseconds` | `1000` | 默认缓存时长 |
+| `always_enabled_` | `bool` | `false` | `true` 时所有可缓存查询默认走缓存 |
+| `ignore_errors_` | `bool` | `false` | 缓存读写错误是否被忽略（取消/关闭与分配失败始终传播） |
+| `key_prefix_` | `std::string` | `"ruvia:query-result-cache"` | 键前缀；多个数据库共用同一底层存储时应区分 |
+
+**`struct db_query_cache_registration final`**
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `redis_alias_` | `std::string` | `"default"` | 应用启动时解析为同一 Worker 上已注册的 Redis 别名；当设置 `store_` 时忽略 |
+| `policy_` | `db_cache_config` | `{}` | 缓存策略 |
+| `store_` | `std::shared_ptr<db_query_cache_store>` | `{}` | 可选自定义缓存存储（[`"db_query_cache_store.h"`](#api-db-query-cache-store-h)）；非空时忽略 `redis_alias_` |
+
+**`struct db_cache_options final`**（单条查询缓存设置）
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `id_` | `borrowed_text` | `{}` | 空时按 SQL 与参数派生键；非空时按 id 存储，`remove(id)` 可整体失效。`borrowed_text` 见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h) |
+| `duration_` | `std::optional<std::chrono::milliseconds>` | `{}` | 空取 `db_cache_config::duration_`；必须为正 |
+| `enabled_` | `bool` | `true` | `false` 使本查询退出缓存，即使 `always_enabled_` |
+
+<a id="api-db-query-cache-store-h"></a>
+
+### 14.7 `"db_query_cache_store.h"` —— 可插拔数据库查询缓存存储
+
+源码：[../ruvia-web/include/db_query_cache_store.h](../ruvia-web/include/db_query_cache_store.h)
+
+编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（[`"db_executor.h"`](#api-db-executor-h) 仍包含本头）；`make_redis_query_cache_store` 另需 `RUVIA_ENABLE_REDIS`。
+
+`class db_query_cache_store`：数据库查询结果缓存的可插拔存储抽象基类（不可拷贝、不可移动）。所有虚操作按值接收拥有型键/值参数，以便派生类直接实现为惰性协程而不悬垂视图。致命取消/关闭错误（`backend_error_code::cancelled` / `closing`、`std::errc::operation_canceled`）与分配失败始终传播；其余存储错误遵循 `db_cache_config::ignore_errors_`。
+
+| 声明 | 说明 |
+| --- | --- |
+| `virtual ~db_query_cache_store() = default` | 虚析构（拷贝/移动构造与赋值均 `= delete`） |
+| `virtual task<std::optional<std::string>> get(std::string key, operation_options options) = 0` | 读取 `key` 对应的原始缓存字节；未命中返回 `std::nullopt` |
+| `virtual task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) = 0` | 按正 `ttl` 写入 `key` 对应的原始缓存字节 |
+| `virtual task<void> remove(std::vector<std::string> keys, operation_options options) = 0` | 删除给定的非空精确键集合 |
+| `virtual task<void> clear_prefix(std::string prefix, operation_options options) = 0` | 删除所有以 `prefix` 开头的缓存条目 |
+| `virtual bool accepts_entry_size(std::size_t encoded_bytes) const noexcept` | 默认返回 `true`；判断存储能否安全写入并读回 `encoded_bytes` 字节条目，返回 `false` 时跳过写入但不使查询失败 |
+| `std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis)` | 仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 查询缓存存储，借用所属 Worker 上的 `redis` |
+
 ---
 
 <a id="web-orm"></a>
 
 ## 15. 关系型 ORM
 
-以宏声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<E, Executor>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::web` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器与事务见 [`"db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"db_query.h"`](#api-db-query-h)，DDL 生成见 [`"db_schema.h"`](#api-db-schema-h)。
+以宏声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::web` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"db_query.h"`](#api-db-query-h)，DDL 生成见 [`"db_schema.h"`](#api-db-schema-h)。
 
 示例：[../examples/orm.cpp](../examples/orm.cpp)、[../examples/orm_columns.cpp](../examples/orm_columns.cpp)、[../examples/orm_relations.cpp](../examples/orm_relations.cpp)。
 
@@ -5812,12 +5924,12 @@ while (auto row = co_await stream.read()) {
 
 源码：[../ruvia-web/include/db_repository.h](../ruvia-web/include/db_repository.h)
 
-编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；查询结果缓存（`cache_` / `cache()` 生效）另需 `RUVIA_ENABLE_REDIS`，配置见 [#api-db-executor-h](#api-db-executor-h)。
+编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；查询结果缓存（`cache_` / `cache()`）支持自定义 [`db_query_cache_store`](#api-db-query-cache-store-h) 或 `RUVIA_ENABLE_REDIS` 后端，配置见 [`"db_config.h"`](#api-db-config-h)。
 
 #### 15.3.1 定位要点
 
-- **获取**：Repository 构造函数私有，只经执行器取得：`db_executor::repository<E>() const`、`db_transaction::repository<E>() &`（`&&` 删除）、`db_transaction_operations::repository<E>() const`（声明见 [#api-db-executor-h](#api-db-executor-h)）。`E` 须由 `RUVIA_DB_ENTITY` 声明（`static_assert(db_entity<E>)`）。
-- **执行器持有方式**：`db_executor`、`db_transaction_operations` 按值复制进 Repository 与 Builder；`db_transaction` 按引用借用，Repository / Builder 存活期间事务不得移动或销毁。
+- **单参模板与非模板执行句柄**：`db_repository<entity_type>`、`db_query_builder<entity_type>` 与 `db_write_query_builder<entity_type>` 仅以实体类型为模板参数，内部统一持有非模板的 [`db_statement_runner`](#api-db-executor-h)。既可通过 `db_executor::repository<E>() const`、`db_transaction::repository<E>() &`（`&&` 删除）、`db_transaction_operations::repository<E>() const` 取得，也可直接由 `db_statement_runner` 构造。`E` 须由 `RUVIA_DB_ENTITY` 声明（`static_assert(db_entity<E>)`）。
+- **执行目标持有方式**：经 `db_statement_runner` 包装后，`db_executor` 与 `db_transaction_operations` 按值复制进 Repository 与 Builder；`db_transaction` 按指针借用，Repository / Builder 存活期间事务不得移动或销毁。
 - **冷任务**：所有执行入口返回 [`task<T>`](ruvia-core.md#api-task-h)，入口在返回前完成 SQL 构建与参数复制。
 - **软删除**：实体有 `delete_date_` 列时，`find*` / `count` / `exists` 与读 Builder 的执行入口自动追加 `delete_date IS NULL`；`with_deleted_` / `with_deleted()` 关闭该过滤。读 Builder 作为子查询、`exists`、`join`、`combine` 来源，或写 Builder 的 `update_from` / `delete_using` / `insert_from` 来源时同样带过滤；经 `query()` 借出的 AST 不带过滤。
 - **生命周期盖章**：`update_builder()` 创建即写入 `update_date_ = now()` 与 `version_ = version_ + 1`；之后对同列 `set` 覆盖盖章。`update(...)`、`soft_delete`、`restore` 沿用此规则；`save()` 冲突分支、`upsert()` 与 `on_conflict()` 的 `DO UPDATE` 仅在至少更新一个其他列时盖章，`do_nothing_` 不盖章；直接 `db_query` 不盖章。
@@ -5881,7 +5993,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `cache_` | `std::optional<db_cache_options>` | `{}` | 查询结果缓存；空表示沿用配置 |
 | `with_deleted_` | `bool` | `false` | 包含软删除行 |
 
-`borrowed_span` / `borrowed_text` 见 [ruvia-http.md#api-borrowed-text-h](ruvia-http.md#api-borrowed-text-h)；`db_selection`、`db_predicate`、`db_order_term`、`db_lock_options` 见 [#api-db-query-h](#api-db-query-h)；`db_cache_options` 见 [#api-db-executor-h](#api-db-executor-h)。
+`borrowed_span` / `borrowed_text` 见 [ruvia-http.md#api-borrowed-text-h](ruvia-http.md#api-borrowed-text-h)；`db_selection`、`db_predicate`、`db_order_term`、`db_lock_options` 见 [#api-db-query-h](#api-db-query-h)；`db_cache_options` 见 [#api-db-config-h](#api-db-config-h)。
 
 #### 15.3.4 `class db_values_builder final`
 
@@ -5899,20 +6011,20 @@ auto changed = co_await w.get_first<employee_summary>();
 | `std::span<const std::string> columns() const&& = delete` | 删除：临时对象借出的列名会悬垂 |
 | `std::vector<std::string> take_columns() && noexcept` | 移出列名存储（左值重载 `& = delete`） |
 
-#### 15.3.5 `template <typename entity_type, typename executor_type> class db_repository final`
+#### 15.3.5 `template <typename entity_type> class db_repository final`
 
-`executor_type` 为 `db_executor`、`db_transaction` 或 `db_transaction_operations`。
+通过非模板 [`db_statement_runner`](#api-db-executor-h) 统一承接 `db_executor`、`db_transaction` 与 `db_transaction_operations`；构造入口：`explicit db_repository(db_statement_runner runner) noexcept`。
 
 **Builder 工厂**
 
 | 声明 | 说明 |
 | --- | --- |
-| `db_query_builder<entity_type, executor_type> query_builder(std::string_view alias = {}) const` | 读 Builder，`SELECT` 全部实体列；空别名取去掉 schema 前缀的表名 |
-| `db_write_query_builder<entity_type, executor_type> update_builder(std::string_view alias = {}) const` | `UPDATE` Builder，已带生命周期盖章 |
-| `db_write_query_builder<entity_type, executor_type> delete_builder(std::string_view alias = {}) const` | `DELETE` Builder |
-| `db_write_query_builder<entity_type, executor_type> insert_builder(std::string_view alias = {}) const` | 空 `INSERT` Builder，之后用 `values` 或 `insert_from` |
-| `db_write_query_builder<entity_type, executor_type> insert_builder(const entity_type& entity, std::string_view alias = {}) const` | 以一个实体开始 |
-| `db_write_query_builder<entity_type, executor_type> insert_builder(std::span<const entity_type> entities, std::string_view alias = {}) const` | 以一批实体开始；空批次抛 `std::invalid_argument` |
+| `db_query_builder<entity_type> query_builder(std::string_view alias = {}) const` | 读 Builder，`SELECT` 全部实体列；空别名取去掉 schema 前缀的表名 |
+| `db_write_query_builder<entity_type> update_builder(std::string_view alias = {}) const` | `UPDATE` Builder，已带生命周期盖章 |
+| `db_write_query_builder<entity_type> delete_builder(std::string_view alias = {}) const` | `DELETE` Builder |
+| `db_write_query_builder<entity_type> insert_builder(std::string_view alias = {}) const` | 空 `INSERT` Builder，之后用 `values` 或 `insert_from` |
+| `db_write_query_builder<entity_type> insert_builder(const entity_type& entity, std::string_view alias = {}) const` | 以一个实体开始 |
+| `db_write_query_builder<entity_type> insert_builder(std::span<const entity_type> entities, std::string_view alias = {}) const` | 以一批实体开始；空批次抛 `std::invalid_argument` |
 
 **读取**（应用软删除过滤，除非 `with_deleted_`）
 
@@ -5945,7 +6057,7 @@ auto changed = co_await w.get_first<employee_summary>();
 
 `db_conflict_options`、`db_assignment` 见 [#api-db-query-h](#api-db-query-h)；`db_exec_result` 见 [#api-db-executor-h](#api-db-executor-h)。
 
-#### 15.3.6 `template <typename entity_type, typename executor_type> class db_query_builder final`
+#### 15.3.6 `template <typename entity_type> class db_query_builder final`
 
 由 `db_repository::query_builder()` 创建。表达式、谓词与排序项中的实体表名限定会重绑定到 Builder 别名。
 
@@ -5975,7 +6087,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `template <typename joined_type> db_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {})` | 连接另一实体表（`static_assert(db_entity<joined_type>)`） |
 | `template <typename joined_type> db_query_builder& join(db_join_type type, std::string_view alias, std::span<const std::string_view> using_columns)` | `USING (...)` |
 | `template <typename joined_type> db_query_builder& join(db_join_type type, std::string_view alias, std::initializer_list<std::string_view> using_columns)` | 花括号 `USING` 列 |
-| `template <typename source, typename source_executor_type> db_query_builder& join(db_join_type type, const db_query_builder<source, source_executor_type>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 以另一读 Builder（含软删过滤）为子查询来源 |
+| `template <typename source> db_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 以另一读 Builder（含软删过滤）为子查询来源 |
 | `db_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 无实体子查询；`.lateral_ = true` 生成 `JOIN LATERAL` |
 | `db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {})` | 连接 CTE |
 | `db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns)` | CTE `USING` |
@@ -5985,8 +6097,8 @@ auto changed = co_await w.get_first<employee_summary>();
 | `db_query_builder& inner_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {})` | 按关系内连接（不预加载） |
 | `template <typename joined_type> db_query_builder& left_join(std::string_view alias, const db_predicate& on = {})` | 等价 `join<joined_type>(db_join_type::left, ...)` |
 | `template <typename joined_type> db_query_builder& inner_join(std::string_view alias, const db_predicate& on = {})` | 等价 `join<joined_type>(db_join_type::inner, ...)` |
-| `template <typename source, typename source_executor_type> db_query_builder& left_join(const db_query_builder<source, source_executor_type>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | Builder 子查询左连接 |
-| `template <typename source, typename source_executor_type> db_query_builder& inner_join(const db_query_builder<source, source_executor_type>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | Builder 子查询内连接 |
+| `template <typename source> db_query_builder& left_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | Builder 子查询左连接 |
+| `template <typename source> db_query_builder& inner_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | Builder 子查询内连接 |
 | `db_query_builder& left_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 无实体子查询左连接 |
 | `db_query_builder& inner_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 无实体子查询内连接 |
 | `db_query_builder& left_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {})` | 按关系路径左连接并预加载到实体关系成员；要求无显式投影、非空别名、无写入 CTE |
@@ -5999,7 +6111,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `template <typename source_type> requires { source.query() } -> const db_query& db_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {})` | 以任意有 `query()` 的源（读/写 Builder）定义 CTE |
 | `db_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {})` | 以 `db_query` 定义 CTE；含写入时禁止关系预加载 |
 | `db_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_)` | `VALUES` CTE（带列名） |
-| `template <typename source, typename source_executor_type> db_query_builder& combine(db_set_operation operation, const db_query_builder<source, source_executor_type>& source_value)` | `UNION` / `INTERSECT` / `EXCEPT`（两侧均不可预加载） |
+| `template <typename source> db_query_builder& combine(db_set_operation operation, const db_query_builder<source>& source_value)` | `UNION` / `INTERSECT` / `EXCEPT`（两侧均不可预加载） |
 | `const db_query& query() const&` | 借出平面 AST（不含软删过滤）；有关系预加载时抛 `std::invalid_argument` |
 | `const db_query& query() const&& = delete` | 删除：临时 Builder 借出的 AST 会悬垂，先保存为具名 Builder |
 | `db_expr subquery() const` | 作为标量子查询（含软删过滤） |
@@ -6047,13 +6159,13 @@ auto changed = co_await w.get_first<employee_summary>();
 | `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const` | 同一结果集的实体与原始行；允许额外具名列 |
 | `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列；无行或 `NULL` 为 `std::nullopt` |
 | `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)` |
-| `task<db_stream_result> stream() const requires std::same_as<executor_type, db_executor>` | 流式读取（仅 `db_executor`） |
+| `task<db_stream_result> stream() const` | 流式读取（运行时经 `db_statement_runner::require_streamable()` 校验仅池化 `db_executor` 可用，事务路径抛 `std::logic_error`） |
 | `task<std::uint64_t> get_count() const` | 忽略排序、锁与分页的计数；预加载时按根主键去重 |
 | `task<bool> get_exists() const` | 存在性 |
 | `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const` | 当前页与总数；含写入 CTE 时抛 `std::invalid_argument` |
 | `db_statement compile() const` | 按执行器驱动编译最终语句（含软删过滤与预加载改写） |
 
-#### 15.3.7 `template <typename entity_type, typename executor_type> class db_write_query_builder final`
+#### 15.3.7 `template <typename entity_type> class db_write_query_builder final`
 
 由 `update_builder` / `delete_builder` / `insert_builder` 创建。
 
@@ -6081,13 +6193,13 @@ auto changed = co_await w.get_first<employee_summary>();
 | 声明 | 说明 |
 | --- | --- |
 | `template <typename source> db_write_query_builder& update_from(std::string_view alias = {})` | `UPDATE ... FROM` 实体表 |
-| `template <typename source, typename source_executor_type> db_write_query_builder& update_from(const db_query_builder<source, source_executor_type>& source_value, std::string_view alias)` | 以读 Builder（含软删过滤）为来源 |
+| `template <typename source> db_write_query_builder& update_from(const db_query_builder<source>& source_value, std::string_view alias)` | 以读 Builder（含软删过滤）为来源 |
 | `db_write_query_builder& update_from_cte(std::string_view name, std::string_view alias = {})` | 以 CTE 为来源 |
 | `template <typename source> db_write_query_builder& delete_using(std::string_view alias = {})` | `DELETE ... USING` 实体表 |
-| `template <typename source, typename source_executor_type> db_write_query_builder& delete_using(const db_query_builder<source, source_executor_type>& source_value, std::string_view alias)` | 以读 Builder 为来源 |
+| `template <typename source> db_write_query_builder& delete_using(const db_query_builder<source>& source_value, std::string_view alias)` | 以读 Builder 为来源 |
 | `db_write_query_builder& delete_using_cte(std::string_view name, std::string_view alias = {})` | 以 CTE 为来源 |
 | `template <typename joined_type> db_write_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {})` | 连接实体表 |
-| `template <typename source, typename source_executor_type> db_write_query_builder& join(db_join_type type, const db_query_builder<source, source_executor_type>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 连接读 Builder 子查询 |
+| `template <typename source> db_write_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 连接读 Builder 子查询 |
 | `db_write_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 连接无实体子查询 |
 | `db_write_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {})` | 连接 CTE |
 | `db_write_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {})` | 连接表函数 |
@@ -6099,7 +6211,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `db_write_query_builder& values(const entity_type& entity)` | 追加一行 |
 | `db_write_query_builder& values(std::initializer_list<entity_type> entities)` | 追加多行 |
 | `db_write_query_builder& values(std::span<const entity_type> entities)` | 追加多行；列按首次出现的批次合并，缺失字段补 `DEFAULT`；空批次抛 `std::invalid_argument`；失败批次不改变已有 SQL |
-| `template <typename source, typename source_executor_type> db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query_builder<source, source_executor_type>& source_value)` | `INSERT ... SELECT`；目标列须为可写实体列；非通配投影时源列数须等于目标列数 |
+| `template <typename source> db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query_builder<source>& source_value)` | `INSERT ... SELECT`；目标列须为可写实体列；非通配投影时源列数须等于目标列数 |
 | `db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query& source_value)` | 以 `SELECT` 查询为来源 |
 | `db_write_query_builder& on_conflict(const db_conflict_options& options)` | 冲突处理（默认 `SET` 为已插入的可冲突更新列，并盖章） |
 
@@ -6127,20 +6239,20 @@ auto changed = co_await w.get_first<employee_summary>();
 
 ## 16. Redis 与 RediSearch ORM
 
-本章覆盖 Redis 客户端（连接池、类型化命令表、pipeline/事务、阻塞读、Streams、Pub/Sub、独立客户端）与基于 RediSearch 的 HASH 实体 ORM。两个头均仅在 `RUVIA_ENABLE_REDIS` 下安装；`ruvia::web` 以 PUBLIC 方式传播该宏。
-注册入口见 [`application::redis`](#api-app-h)，请求内取句柄见 [`worker_services_access::redis`](#api-worker-services-h)，独立客户端借给路由见 [`router::bind_redis`](#api-router-h)，Redis 会话中间件见 [`session.h`](#api-session-h)；共享的 `backend_error_code`、`conversion_error`、`order_direction`、`query_row_count`、`entity_rows` 定义于 [`entity_storage.h`](#api-entity-storage-h)。
+本章覆盖 Redis 客户端（配置叶子头、连接池、类型化命令表、pipeline/事务、阻塞读、Streams、Pub/Sub、独立客户端）与基于 RediSearch 的 HASH 实体 ORM。三个头（`redis_config.h`、`redis_executor.h`、`redis_orm.h`）均仅在 `RUVIA_ENABLE_REDIS` 下安装；`ruvia::web` 以 PUBLIC 方式传播该宏。
+注册入口见 [`application::redis`](#api-app-h)，请求内取句柄见 [`worker_services_access::redis`](#api-worker-services-h)，独立客户端借给路由见 [`router::bind_redis`](#api-router-h)，Redis 会话后端见 [`session.h`](#api-session-h)；共享的 `backend_error_code`、`conversion_error`、`order_direction`、`query_row_count`、`entity_rows` 定义于 [`entity_storage.h`](#api-entity-storage-h)。
 
 <a id="api-redis-executor-h"></a>
 
 ### 16.1 `"redis_executor.h"` —— Redis 客户端、命令表、批处理与 Pub/Sub
 
 源码：[../ruvia-web/include/redis_executor.h](../ruvia-web/include/redis_executor.h)
-编译门槛：仅 `RUVIA_ENABLE_REDIS`（头仅在该选项下安装；`redis_client` 另位于头内 `#ifdef RUVIA_ENABLE_REDIS`）。
+编译门槛：仅 `RUVIA_ENABLE_REDIS`（公开包含 [`"redis_config.h"`](#api-redis-config-h)；头仅在该选项下安装，`redis_client` 另位于头内 `#ifdef RUVIA_ENABLE_REDIS`）。
 示例：[../examples/redis.cpp](../examples/redis.cpp)、[../examples/redis_pubsub.cpp](../examples/redis_pubsub.cpp)、[../examples/redis_streams.cpp](../examples/redis_streams.cpp)。
 
 #### 16.1.1 定位要点
 
-- **两层连接池**：每个 worker 每个别名维护 `pool_size_per_worker_` 条常规连接（命令在共享连接上流水线化）与 `blocking_pool_size_per_worker_` 条按需建连的阻塞连接；阻塞命令只走阻塞池，不占用常规连接。
+- **两层连接池**：每个 worker 每个别名维护 `pool_size_per_worker_` 条常规连接（每条普通命令或显式 `pipeline()` / `transaction()` 批次在其持续期间独占一条池化连接租约）与 `blocking_pool_size_per_worker_` 条按需建连的阻塞连接；阻塞命令只走阻塞池，不占用常规连接。
 - **唯一命令表**：类型化命令只声明于 `redis_command_set<surface_type>`；`redis_executor` 继承后逐条 `co_await` 并解码，`redis_pipeline` / `redis_transaction` 继承后入队并返回自身。
 - **执行器专有**：`command`（原始命令）、`blpop`、`brpop`、`xread_group`、`pipeline`、`transaction`、`subscription`、`repository`、`with_options`、`worker` 只在 `redis_executor` 上；阻塞读与订阅不进入批处理。
 - **参数所有权**：每个命令入口在返回前把全部参数编码进操作或批处理自有存储；`std::string_view` / span 只需活过调用本身。
@@ -6310,26 +6422,7 @@ co_await client.shutdown();
 
 #### 16.1.3 连接配置 `redis_config`
 
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `host_` | `std::string` | `"127.0.0.1"` | 经校验的不带方括号的传输主机；DNS 名可保留一个结尾点；非 IP 字面量在事件循环阻塞池上解析 |
-| `port_` | [`port_number`](ruvia-http.md#api-ip-address-h) | `6379` | 窄化前检查范围；必须非零 |
-| `username_` | `std::string` | 空 | ACL 用户名；非空时连接后发送 `AUTH` |
-| `password_` | `std::string` | 空 | 口令；非空时连接后发送 `AUTH` |
-| `tls_` | [`client_tls_config`](#api-client-transport-config-h) | `{}` | 出站 TLS 配置 |
-| `database_` | `std::uint32_t` | `0` | 逻辑库编号；非零时连接后 `SELECT` |
-| `pool_size_per_worker_` | `std::size_t` | `4` | 每 worker 常规连接数；必须大于零；普通命令在共享连接上流水线化 |
-| `blocking_pool_size_per_worker_` | `std::size_t` | `1` | 每 worker 阻塞池连接数（同别名下独立、懒建连）；必须大于零 |
-| `connect_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 一个截止期统一覆盖 DNS、凭据／默认 CA 准备、TCP/TLS 建立、`AUTH` 与 `SELECT`；`std::nullopt` 关闭 |
-| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 常规池上整条逻辑命令或整个 pipeline（写出与全部回复读取）的总期限，不按 I/O 等待重启；启动命令取两者较早者；阻塞池不继承；`std::nullopt` 关闭 |
-| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 获取连接槽的期限；`std::nullopt` 关闭 |
-| `max_reply_bytes_` | `std::optional<std::size_t>` | `64 * 1024 * 1024` | 单个回复字节上限；`std::nullopt` 关闭；配置值必须大于零 |
-| `max_array_depth_` | `std::size_t` | `64` | 回复数组嵌套深度上限；必须大于零 |
-| `tcp_` | [`client_tcp_config`](#api-client-transport-config-h) | `{.keep_alive_ = tcp_keep_alive_policy::system_default}` | TCP 选项 |
-| `subscription_ping_interval_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 订阅连接在 `read()` 等待期间的空闲探活间隔（语义见 16.1.2 Pub/Sub）；`std::nullopt` 关闭；配置值必须大于零 |
-
-- **校验时机**：构造 `redis_client` 或注册别名时校验；端口为零、池大小为零、配置的超时/字节上限/深度/探活间隔非正抛 `std::invalid_argument`。
-- **超时类型**：`timeout_duration` 见 [ruvia-core.md#api-timeout-duration-h](ruvia-core.md#api-timeout-duration-h)。
+`redis_config` 定义于叶子头 [`"redis_config.h"`](#api-redis-config-h)（本头仍包含之），完整字段与校验规则见 [16.3](#api-redis-config-h)。
 
 #### 16.1.4 命令选项与参数类型
 
@@ -7264,6 +7357,37 @@ auto reply = co_await redis.command(std::move(command));
 | `task<void> create_index() const` | 执行 `compile_create_index()`；服务端错误回复（包括索引已存在）抛 `redis_error(command_failed)` |
 | `task<void> drop_index() const` | 执行 `compile_drop_index()`，保留文档 |
 
+<a id="api-redis-config-h"></a>
+
+### 16.3 `"redis_config.h"` —— Redis 连接池配置叶子头
+
+源码：[../ruvia-web/include/redis_config.h](../ruvia-web/include/redis_config.h)
+
+编译门槛：仅 `RUVIA_ENABLE_REDIS`（[`"redis_executor.h"`](#api-redis-executor-h) 与 [`"app.h"`](#api-app-h) 均包含本头；仅需配置类型的调用方可单独包含本头而不引入完整执行器与命令表）。
+
+**`struct redis_config final`**
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `host_` | `std::string` | `"127.0.0.1"` | 经校验的不带方括号的传输主机；DNS 名可保留一个结尾点；非 IP 字面量在事件循环阻塞池上解析 |
+| `port_` | [`port_number`](ruvia-http.md#api-ip-address-h) | `6379` | 窄化前检查范围；必须非零 |
+| `username_` | `std::string` | 空 | ACL 用户名；非空时连接后发送 `AUTH` |
+| `password_` | `std::string` | 空 | 口令；非空时连接后发送 `AUTH` |
+| `tls_` | [`client_tls_config`](#api-client-transport-config-h) | `{}` | 出站 TLS 配置 |
+| `database_` | `std::uint32_t` | `0` | 逻辑库编号；非零时连接后 `SELECT` |
+| `pool_size_per_worker_` | `std::size_t` | `4` | 每 worker 常规连接数；必须大于零；每条普通命令或显式 pipeline/transaction 批次在其持续期间独占一条池化连接租约 |
+| `blocking_pool_size_per_worker_` | `std::size_t` | `1` | 每 worker 阻塞池连接数（同别名下独立、懒建连）；必须大于零 |
+| `connect_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 一个截止期统一覆盖 DNS、凭据／默认 CA 准备、TCP/TLS 建立、`AUTH` 与 `SELECT`；`std::nullopt` 关闭 |
+| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 常规池上整条逻辑命令或整个 pipeline（写出与全部回复读取）的总期限，不按 I/O 等待重启；启动命令取两者较早者；阻塞池不继承；`std::nullopt` 关闭 |
+| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 获取连接槽的期限；`std::nullopt` 关闭 |
+| `max_reply_bytes_` | `std::optional<std::size_t>` | `64 * 1024 * 1024` | 单个回复字节上限；`std::nullopt` 关闭；配置值必须大于零 |
+| `max_array_depth_` | `std::size_t` | `64` | 回复数组嵌套深度上限；必须大于零 |
+| `tcp_` | [`client_tcp_config`](#api-client-transport-config-h) | `{.keep_alive_ = tcp_keep_alive_policy::system_default}` | TCP 选项 |
+| `subscription_ping_interval_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 订阅连接在 `read()` 等待期间的空闲探活间隔（语义见 16.1.2 Pub/Sub）；`std::nullopt` 关闭；配置值必须大于零 |
+
+- **校验时机**：构造 `redis_client` 或注册别名时校验；端口为零、池大小为零、配置的超时/字节上限/深度/探活间隔非正抛 `std::invalid_argument`。
+- **超时类型**：`timeout_duration` 见 [ruvia-core.md#api-timeout-duration-h](ruvia-core.md#api-timeout-duration-h)。
+
 ---
 
 <a id="web-jwt"></a>
@@ -7612,15 +7736,17 @@ auto res = app.dispatch(
 
 #### 18.1.2 `class test_app final : public dispatch_configuration<test_app>`
 
-构造廉价；私有 worker 与路由表归实例独占，因此不可复制、不可移动。
+构造廉价；路由表与（默认构造时的）私有 worker 归实例独占，因此不可复制、不可移动。也可传入外部运行中的 `event_loop` / `event_loop_pool` 复用共享测试循环，避免每个测试用例重复派生线程。
 
 | 声明 | 说明 |
 | --- | --- |
-| `test_app()` / `~test_app()` | 构造与退役私有 worker（拷贝/移动构造与赋值均 `= delete`） |
+| `test_app()` / `~test_app()` | 默认构造创建并拥有私有事件循环与阻塞池；析构退役私有 worker（拷贝/移动构造与赋值均 `= delete`） |
+| `explicit test_app(event_loop loop)` | 复用调用方拥有且已在另一线程运行的 [`event_loop`](ruvia-core.md#api-event-loop-h)，不派生私有事件循环与阻塞池线程；外部循环须活过本 `test_app`，`test_app` 从不停止或 join 它 |
+| `explicit test_app(event_loop_pool& pool)` / `explicit test_app(event_loop_pool&&) = delete` | 复用调用方拥有的 [`event_loop_pool`](ruvia-core.md#api-event-loop-h) 中的运行中循环（右值池重载 `= delete`），寿命约束同上 |
 | `template <typename... controller_types> requires(sizeof...(controller_types) > 0) test_app& controllers() & RUVIA_LIFETIMEBOUND` | 追加要服务的控制器（`&& = delete`） |
 | `test_app& server(server_config config) & RUVIA_LIFETIMEBOUND` | 服务器配置（正文上限、压缩、CORS 等），见 [`server_config`](#api-http-server-h)（`&& = delete`） |
 | `test_app& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND` / `trusted_proxies(std::nullptr_t) &` | 设置或清空可信代理（`&& = delete`） |
-| `event_loop loop() const& noexcept` / `const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 私有测试 worker 的 [`event_loop`](ruvia-core.md#api-event-loop-h) 与 [`worker_ref`](ruvia-core.md#api-worker-ref-h)，用于在测试线程构造同循环客户端并借入（`const&& = delete`） |
+| `event_loop loop() const& noexcept` / `const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 本 `test_app` 执行所在的 [`event_loop`](ruvia-core.md#api-event-loop-h) 与 [`worker_ref`](ruvia-core.md#api-worker-ref-h)（默认构造为其私有循环，或外部传入的循环），用于在测试线程构造同循环客户端并借入（`const&& = delete`） |
 | `test_app& bind_redis(std::string_view alias, const redis_client& client) & RUVIA_LIFETIMEBOUND` | 仅 `RUVIA_ENABLE_REDIS`：借入绑定在 `loop()` 上的 `redis_client`（右值宿主与右值客户端均 `= delete`） |
 | `test_app& bind_db(std::string_view alias, const db_client& client) & RUVIA_LIFETIMEBOUND` | 仅 `RUVIA_ENABLE_DATABASE`：借入绑定在 `loop()` 上的 `db_client`（右值宿主与右值客户端均 `= delete`） |
 | `test_app& bind_http_client(std::string_view alias, const http_client& client) & RUVIA_LIFETIMEBOUND` | 借入绑定在 `loop()` 上的 `http_client`（右值宿主与右值客户端均 `= delete`） |

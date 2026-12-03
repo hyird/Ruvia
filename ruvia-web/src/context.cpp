@@ -21,20 +21,13 @@
 #include <variant>
 #include <vector>
 
-#include <asio.hpp>
 #include <asio/error.hpp>
 
-#include "app.h"
 #include "blocking_pool.h"
 #include "borrowed_text.h"
 #include "byte_view.h"
 #include "connection_lifecycle.h"
 #include "context_access.h"
-#include "db_executor.h"
-#include "event_loop.h"
-#include "http_cache.h"
-#include "http_client.h"
-#include "http_client_pool.h"
 #include "http_content_codec.h"
 #include "http_content_coding.h"
 #include "http_content_negotiation.h"
@@ -51,14 +44,12 @@
 #include "middleware.h"
 #include "model.h"
 #include "operation_options.h"
-#include "redis_orm.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "secret_encoding.h"
 #include "stop_token.h"
 #include "streaming.h"
 #include "task.h"
-#include "task_scope.h"
 #include "worker_ref.h"
 
 namespace ruvia {
@@ -336,11 +327,9 @@ task<http_response> detail::context_access::commit_streaming_head(context& conte
     if (context_access::has_response(context_value)) {
         throw std::logic_error("a complete response is already selected");
     }
-#ifdef RUVIA_ENABLE_REDIS
-    if (session_access::available(context_value) && !session_access::try_commit_sync(context_value)) {
-        co_await session_access::commit(context_value);
+    if (!context_access::try_before_commit_sync(context_value)) {
+        co_await context_access::run_before_commit(context_value);
     }
-#endif
     auto response = context_value.streaming_head();
     detail::apply_alternative_service(response, context_value.runtime_services().alternative_service());
     co_return response;
@@ -760,11 +749,6 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
 
 }  // namespace ruvia
 
-#ifdef RUVIA_ENABLE_DATABASE
-#endif
-
-#ifdef RUVIA_ENABLE_REDIS
-#endif
 namespace ruvia {
 
 context::context(const http_request& request, const detail::context_services& services) :

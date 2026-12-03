@@ -26,9 +26,10 @@
 // - drain_final(): the final local GOAWAY is queued. HTTP/2 also enters it on
 //   a valid peer GOAWAY; HTTP/3 only through its own finish_drain().
 // - drained(): drain_final() and no stream it admitted remains. HTTP/2 counts
-//   every tracked stream, owner leases included; HTTP/3 counts the
-//   client-initiated request streams below its final GOAWAY. It therefore
-//   becomes true after a peer GOAWAY on HTTP/2 but never on HTTP/3.
+//   every tracked stream (open streams plus streams awaiting returned DATA
+//   credit); HTTP/3 counts the client-initiated request streams below its
+//   final GOAWAY. It therefore becomes true after a peer GOAWAY on HTTP/2 but
+//   never on HTTP/3.
 namespace ruvia {
 
 enum class http_connection_role : std::uint8_t {
@@ -87,7 +88,7 @@ enum class http_finish_status : std::uint8_t {
 enum class http_data_submit_status : std::uint8_t {
     complete,
     backpressured,
-    // HTTP/2 only: request content is held until 100 (Continue).
+    // Request content is held until 100 (Continue) or release_request_content().
     expectation_pending,
     closed,
     invalid_message,

@@ -1,9 +1,9 @@
 #pragma once
 
-#ifdef RUVIA_ENABLE_REDIS
-
 #include <chrono>
 #include <concepts>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,18 +60,13 @@ private:
     friend class context;
 };
 
-// Server-side session backed by Redis (RUVIA_ENABLE_REDIS). Reads the configured
-// cookie only when its ID is exactly 48 lowercase hexadecimal characters, the
-// fixed length minted by this middleware; other IDs are treated as absent.
-// Loads the blob at key_prefix_ + id (by default sess:<id>) into the context.
-// Before the response head is sent, persists changes with the configured TTL
-// or deletes the session. A new session mints a random ID in an HttpOnly cookie.
-// The blob format is the application's; pair it with JSON if desired.
-class redis_executor;
-
 struct session_config final {
+    // Used by the Redis-alias session_middleware constructors; ignored when a
+    // custom session_store is supplied.
     std::string redis_alias_{"default"};
     std::string cookie_name_{"sid"};
+    // Key prefix for the built-in Redis session backend; ignored when a custom
+    // session_store is supplied.
     std::string key_prefix_{"sess:"};
     // Must be positive and representable in std::chrono::milliseconds;
     // otherwise construction throws std::invalid_argument.
@@ -83,24 +78,21 @@ struct session_config final {
     // bool forces emit or omit.
     std::optional<bool> secure_{};
     // Optional HMAC secret: when non-empty, signs the session ID cookie and
-    // verifies incoming cookies with constant-time HMAC-SHA256 before Redis lookup.
+    // verifies incoming cookies with constant-time HMAC-SHA256 before store lookup.
     std::string secret_{};
 };
 
-// Standalone Redis session store for custom handlers, WebSocket handshakes, or
-// standalone routers that manage session lifecycles outside session_middleware.
-class session_store final {
+// Cookie signing, ID validation, and attribute policy for server-side sessions.
+// Standalone handlers and WebSocket handshakes can compose this with any
+// session_store outside session_middleware.
+class session_cookie_policy final {
 public:
-    explicit session_store(const session_config& config = {});
+    explicit session_cookie_policy(const session_config& config = {});
 
     [[nodiscard]] std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND {
         return cookie_name_;
     }
     std::string_view cookie_name() const&& = delete;
-    [[nodiscard]] std::string_view key_prefix() const& noexcept RUVIA_LIFETIMEBOUND {
-        return key_prefix_;
-    }
-    std::string_view key_prefix() const&& = delete;
     [[nodiscard]] std::chrono::seconds ttl() const noexcept {
         return ttl_;
     }
@@ -113,22 +105,12 @@ public:
     [[nodiscard]] cookie_options cookie_attributes(bool connection_secure) const noexcept;
     [[nodiscard]] cookie_options deletion_cookie_attributes(bool connection_secure) const noexcept;
 
-    // Mints a fresh 48-hex session ID, stores `payload` under TTL, and returns the new ID.
-    [[nodiscard]] task<std::string> create(const redis_executor& redis, std::string_view payload, operation_options options = {}) const;
-    // Loads the payload for a validated 48-hex `session_id`, or nullopt if absent/invalid.
-    [[nodiscard]] task<std::optional<std::string>> load(const redis_executor& redis, std::string_view session_id, operation_options options = {}) const;
-    // Atomically rotates `old_session_id` -> fresh 48-hex ID with `payload` and TTL;
-    // returns nullopt if `old_session_id` already expired or was revoked.
-    [[nodiscard]] task<std::optional<std::string>> rotate(const redis_executor& redis, std::string_view old_session_id, std::string_view payload, operation_options options = {}) const;
-    [[nodiscard]] task<bool> destroy(const redis_executor& redis, std::string_view session_id, operation_options options = {}) const;
+    // Generates a cryptographically random 48-character lowercase hex session ID.
+    [[nodiscard]] static std::string generate_id();
+    [[nodiscard]] static bool is_valid_id(std::string_view session_id) noexcept;
 
 private:
-    friend class session_middleware;
-    friend struct detail::session_access;
-
-    std::string redis_alias_;
     std::string cookie_name_;
-    std::string key_prefix_;
     std::chrono::seconds ttl_;
     std::string path_;
     std::string domain_;
@@ -137,10 +119,65 @@ private:
     std::string secret_;
 };
 
+// Pluggable storage backend for server-side sessions.
+//
+// Virtual operations take owning std::string parameters by value so overrides
+// may be implemented directly as lazy coroutines without dangling views.
+// session_middleware validates cookie format and mints 48-character lowercase
+// hex session IDs before calling save() or rotate().
+class session_store {
+public:
+    virtual ~session_store() = default;
+
+    session_store(const session_store&) = delete;
+    session_store& operator=(const session_store&) = delete;
+    session_store(session_store&&) = delete;
+    session_store& operator=(session_store&&) = delete;
+
+    // Loads the stored payload for `session_id`, or std::nullopt if absent or expired.
+    [[nodiscard]] virtual task<std::optional<std::string>> load(std::string session_id, operation_options options = {}) = 0;
+
+    // Persists a newly minted `session_id` with `payload` and positive `ttl`
+    // only when `session_id` does not already exist (insert-only). Returns
+    // false on ID collision.
+    [[nodiscard]] virtual task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0;
+
+    // Atomically replaces an existing `old_session_id` with `new_session_id`
+    // carrying `payload` and positive `ttl`. Returns false if `old_session_id`
+    // already expired or was revoked, or if `new_session_id` already exists.
+    [[nodiscard]] virtual task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0;
+
+    // Removes `session_id`. Returns true if an entry existed and was deleted.
+    [[nodiscard]] virtual task<bool> destroy(std::string session_id, operation_options options = {}) = 0;
+
+protected:
+    session_store() noexcept = default;
+};
+
+#ifdef RUVIA_ENABLE_REDIS
+class redis_executor;
+
+// Creates the built-in Redis-backed session_store borrowing `redis` on its
+// owning worker. `key_prefix` must not be empty.
+[[nodiscard]] std::shared_ptr<session_store> make_redis_session_store(const redis_executor& redis, std::string key_prefix = "sess:");
+#endif
+
+// Per-worker factory for creating worker-local session_store instances when
+// registering session_middleware on an application or router.
+using session_store_factory = std::function<std::shared_ptr<session_store>()>;
+
+// Server-side session middleware backed by Redis (via config.redis_alias_) or a
+// caller-supplied session_store. Reads the configured cookie only when its ID
+// is exactly 48 lowercase hexadecimal characters; other IDs are treated as
+// absent. Before the response head is sent, persists changes with the
+// configured TTL or deletes the session. A new or mutated session mints a
+// random ID in an HttpOnly cookie.
 class session_middleware final {
 public:
     session_middleware();
     explicit session_middleware(const session_config& config);
+    explicit session_middleware(std::shared_ptr<session_store> store, const session_config& config = {});
+    explicit session_middleware(session_store_factory store_factory, const session_config& config = {});
 
     session_middleware(const session_middleware&) = delete;
     session_middleware& operator=(const session_middleware&) = delete;
@@ -152,9 +189,10 @@ public:
 private:
     friend struct detail::session_access;
 
-    session_store store_;
+    session_cookie_policy cookie_policy_;
+    std::shared_ptr<session_store> store_;
+    std::string redis_alias_;
+    std::string key_prefix_;
 };
 
 }  // namespace ruvia
-
-#endif  // RUVIA_ENABLE_REDIS

@@ -38,6 +38,7 @@
 #include "inbound_buffer.h"
 #include "inline_storage.h"
 #include "request_stream.h"
+#include "response_coding_policy.h"
 #include "route_table.h"
 #include "server_options.h"
 #include "server_socket_stream.h"

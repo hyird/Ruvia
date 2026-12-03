@@ -1127,24 +1127,17 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             handler_invoked = true;
             co_await handler(context_value);
         } else {
-#ifdef RUVIA_ENABLE_REDIS
-            // The stream terminal: a websocket or tunnel upgrade commits the
-            // session the middleware chain opened before its handshake head,
-            // then the handler runs. A response stream commits it explicitly
-            // with commit() (or finish() for an empty response).
+            // The stream terminal: a websocket or tunnel upgrade runs any
+            // registered before-commit hooks (such as session commit) before its
+            // handshake head, then the handler runs. A response stream runs them
+            // explicitly during commit() (or finish() for an empty response).
             auto terminal = [&handler_invoked, &handler, &route](context& terminal_context) -> task<void> {
-                if (route.endpoint().response_stream() == nullptr && session_access::available(terminal_context) && !session_access::try_commit_sync(terminal_context)) {
-                    co_await session_access::commit(terminal_context);
+                if (route.endpoint().response_stream() == nullptr && !context_access::try_before_commit_sync(terminal_context)) {
+                    co_await context_access::run_before_commit(terminal_context);
                 }
                 handler_invoked = true;
                 co_await handler(terminal_context);
             };
-#else
-            auto terminal = [&handler_invoked, &handler](context& terminal_context) -> task<void> {
-                handler_invoked = true;
-                co_await handler(terminal_context);
-            };
-#endif
             auto chain = route_chain(route);
             chain.terminal_ = route_stream_handler(terminal);
             co_await run_chain(chain, context_value);

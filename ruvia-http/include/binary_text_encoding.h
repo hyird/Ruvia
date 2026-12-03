@@ -61,12 +61,8 @@ namespace detail {
     if (input.size() % 2 != 0 || input.size() / 2 > output.size()) {
         return std::nullopt;
     }
-    if (!std::is_constant_evaluated() && !input.empty()) {
-        const auto first = reinterpret_cast<std::uintptr_t>(input.data());
-        const auto target = reinterpret_cast<std::uintptr_t>(output.data());
-        if (target > first && target - first < input.size()) {
-            return std::nullopt;
-        }
+    if (!std::is_constant_evaluated() && !input.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(input.data()) && detail::address_within_range(output.data(), input.data(), input.size())) {
+        return std::nullopt;
     }
     for (std::size_t i = 0; i < input.size() / 2; ++i) {
         const auto high = decode_hex_nibble(input[2 * i]);
@@ -129,10 +125,8 @@ inline void append_hex(std::string& output, byte_view bytes) {
     if (bytes.size() > (output.max_size() - start) / 2) {
         throw std::length_error("hex output length is not representable");
     }
-    const auto first = reinterpret_cast<std::uintptr_t>(output.data());
-    const auto bytes_address = reinterpret_cast<std::uintptr_t>(bytes.data());
-    const bool aliased = !bytes.empty() && bytes_address >= first && bytes_address - first <= start;
-    const auto offset = aliased ? static_cast<std::size_t>(bytes_address - first) : 0;
+    const bool aliased = !bytes.empty() && address_within_closed_range(bytes.data(), output.data(), start);
+    const auto offset = aliased ? static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(bytes.data()) - reinterpret_cast<std::uintptr_t>(output.data())) : 0;
     output.resize(start + bytes.size() * 2);
     // An aliased source ends at the latest at the old terminating NUL, index
     // start, which resize rewrote with the same NUL.
@@ -380,12 +374,8 @@ inline std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND
         return std::nullopt;
     }
     // Overlap needs reinterpret_cast, which constant evaluation excludes.
-    if (!std::is_constant_evaluated() && !data.empty()) {
-        const auto encoded = reinterpret_cast<std::uintptr_t>(data.data());
-        const auto output_address = reinterpret_cast<std::uintptr_t>(output.data());
-        if (output_address > encoded && output_address - encoded < data.size()) {
-            return std::nullopt;
-        }
+    if (!std::is_constant_evaluated() && !data.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(data.data()) && detail::address_within_range(output.data(), data.data(), data.size())) {
+        return std::nullopt;
     }
     const auto value_of = [charset](char c) noexcept {
         if (charset == base64_charset::both && (c == '-' || c == '_')) {

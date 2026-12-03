@@ -50,8 +50,7 @@ class env;
 class static_root;
 // Capabilities a handler reaches through context; include the defining header
 // where they are used: http_client.h, websocket.h (websocket), http_tunnel.h
-// (http_tunnel), streaming.h (multipart_reader) and session.h (session, with
-// RUVIA_ENABLE_REDIS).
+// (http_tunnel), streaming.h (multipart_reader) and session.h (session).
 class http_client_ref;
 class http_client_response;
 class websocket;
@@ -64,12 +63,12 @@ class server_connection;
 class sse_writer;
 class multipart_reader;
 class multipart_part;
+class session;
 #ifdef RUVIA_ENABLE_DATABASE
 class db_executor;
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 class redis_executor;
-class session;
 #endif
 namespace detail {
 template <typename... model_types>
@@ -78,10 +77,8 @@ class context_request_storage;
 class context_request_body_source;
 class context_response_output;
 class context_response_state;
-#ifdef RUVIA_ENABLE_REDIS
 class context_session_state;
 struct session_access;
-#endif
 template <typename t_type>
 [[nodiscard]] request_binding_guard<t_type> bind_validated_model(context& context_value, const t_type& model);
 template <typename t_type>
@@ -823,9 +820,7 @@ private:
     friend class context_response_editor;
     friend class http_client_response;
     friend struct detail::context_access;
-#ifdef RUVIA_ENABLE_REDIS
     friend struct detail::session_access;
-#endif
     template <typename t_type>
     friend detail::request_binding_guard<t_type> detail::bind_validated_model(context& context_value, const t_type& model);
 
@@ -860,11 +855,9 @@ public:
         return error_;
     }
 
-#ifdef RUVIA_ENABLE_REDIS
     // Present only while session_middleware is bound for this request.
     [[nodiscard]] ruvia::session session() &;
     ruvia::session session() && = delete;
-#endif
 
     // Request-scoped typed state: how a middleware hands a value it computed --
     // an authenticated user, a resolved tenant, a trace span -- to everything it
@@ -993,10 +986,8 @@ private:
     [[nodiscard]] const detail::context_response_output& response_output() const noexcept;
     [[nodiscard]] detail::context_response_state& response_state() noexcept;
     [[nodiscard]] const detail::context_response_state& response_state() const noexcept;
-#ifdef RUVIA_ENABLE_REDIS
-    [[nodiscard]] detail::context_session_state& session_state() noexcept;
-    [[nodiscard]] const detail::context_session_state& session_state() const noexcept;
-#endif
+    [[nodiscard]] detail::context_session_state*& session_state_slot() noexcept;
+    [[nodiscard]] detail::context_session_state* session_state_slot() const noexcept;
     [[nodiscard]] detail::request_bindings& request_bindings() noexcept;
     [[nodiscard]] const detail::request_bindings& request_bindings() const noexcept;
 

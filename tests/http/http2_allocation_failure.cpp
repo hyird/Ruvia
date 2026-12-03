@@ -281,7 +281,6 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
                 require(received_end && received_end->message_end() != nullptr, "peer lost response end");
                 require(!client.connection_error(), "peer compression state was corrupted");
             }
-            (void)server.release(std::move(*head));
         }
     }
     require(live_allocations.load() == initial_live, "connection or encoder leaked an allocation");

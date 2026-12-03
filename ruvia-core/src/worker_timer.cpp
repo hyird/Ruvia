@@ -294,11 +294,18 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
 
 void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64_t generation, bool notify) noexcept {
     if (current_worker_dispatcher() != this) {
-        std::lock_guard lock(mutex_);
-        if (timers_stopping_.load(std::memory_order_acquire) || !context_attached_) {
-            return;
+        bool post_remote = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (timers_stopping_.load(std::memory_order_acquire) || !context_attached_) {
+                return;
+            }
+            if (!io_context_.get_executor().running_in_this_thread()) {
+                ++defer_count_;
+                post_remote = true;
+            }
         }
-        if (!io_context_.get_executor().running_in_this_thread()) {
+        if (post_remote) {
             try {
                 // A stopped io_context can be restarted; queue the cancellation
                 // so a destroyed registration cannot leave a live slot that
@@ -312,8 +319,10 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
                     }
                 });
             } catch (...) {
+                finish_defer();
                 std::terminate();
             }
+            finish_defer();
             return;
         }
     }

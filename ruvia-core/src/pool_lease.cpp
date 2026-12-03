@@ -155,6 +155,15 @@ public:
 
     using cancellation_target_type = worker_cancellation_target<waiter_state_type>;
 
+    [[nodiscard]] std::optional<std::size_t> try_acquire_immediate() noexcept {
+        if (closing_ || free_head_ == no_free_slot) {
+            return std::nullopt;
+        }
+        const auto slot = free_head_;
+        free_head_ = std::exchange(next_free_[slot], slot_leased);
+        return slot;
+    }
+
     [[nodiscard]] std::optional<acquire_result_type> try_acquire(const wait_bounds& bounds) {
         if (closing_) {
             return acquire_result_type::from_status(wait_status::closed);
@@ -162,19 +171,17 @@ public:
         if (bounds.stop_requested()) {
             return acquire_result_type::from_status(wait_status::cancelled);
         }
-        if (free_head_ == no_free_slot) {
-            const auto* const dispatcher = detail::worker_dispatcher::of(worker_);
-            if (waiter_state_->stopping_ || !worker_.accepting() || dispatcher == nullptr || dispatcher->timers_stopping()) {
-                return acquire_result_type::from_status(wait_status::worker_stopping);
-            }
-            if (bounds.deadline_passed()) {
-                return acquire_result_type::from_status(wait_status::timed_out);
-            }
-            return std::nullopt;
+        if (const auto slot = try_acquire_immediate()) {
+            return acquire_result_type::from_value(*slot);
         }
-        const auto slot = free_head_;
-        free_head_ = std::exchange(next_free_[slot], slot_leased);
-        return acquire_result_type::from_value(slot);
+        const auto* const dispatcher = detail::worker_dispatcher::of(worker_);
+        if (waiter_state_->stopping_ || !worker_.accepting() || dispatcher == nullptr || dispatcher->timers_stopping()) {
+            return acquire_result_type::from_status(wait_status::worker_stopping);
+        }
+        if (bounds.deadline_passed()) {
+            return acquire_result_type::from_status(wait_status::timed_out);
+        }
+        return std::nullopt;
     }
 
     void release(std::size_t slot) noexcept {
@@ -220,6 +227,10 @@ pool_lease_scheduler::~pool_lease_scheduler() = default;
 
 pool_lease_acquire_operation pool_lease_scheduler::acquire(operation_options options) & {
     return pool_lease_acquire_operation(*impl_, std::move(options));
+}
+
+std::optional<std::size_t> pool_lease_scheduler::try_acquire() noexcept {
+    return impl_->try_acquire_immediate();
 }
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler::impl_type& owner_value, operation_options options) noexcept :

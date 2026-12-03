@@ -9,20 +9,18 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "db_config_storage.h"
 #include "db_executor.h"
 #include "db_query.h"
+#include "db_query_cache_store.h"
 #include "db_query_plan.h"
 #include "operation_options.h"
 #include "stop_token.h"
 #include "task.h"
 #include "worker_ref.h"
-
-#ifdef RUVIA_ENABLE_REDIS
-#include "redis_executor.h"
-#endif
 
 namespace ruvia::detail {
 
@@ -74,9 +72,8 @@ private:
     std::vector<db_value> params_;
 };
 
-// One database alias's Redis-backed query-result cache (Redis builds only).
+// One database alias's query-result cache backed by a db_query_cache_store.
 // Worker-local: concurrent misses of one key on this worker share one fill.
-#ifdef RUVIA_ENABLE_REDIS
 struct shared_cache_bytes final {
     explicit shared_cache_bytes(std::string bytes) noexcept :
         bytes_(std::move(bytes)) {}
@@ -109,7 +106,7 @@ using shared_cache_bytes_ptr = std::unique_ptr<shared_cache_bytes, shared_cache_
 class db_query_cache_state final {
 public:
     // `prefix` is the alias's db_cache_prefix().
-    db_query_cache_state(const redis_executor& redis, const db_cache_config_storage& config, std::string prefix);
+    db_query_cache_state(const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& config, std::string prefix, bool tracks_redis_io_metrics = false);
     ~db_query_cache_state();
     void close_now() noexcept;
     [[nodiscard]] std::optional<std::string> key(const db_query& query, const db_statement& statement, db_driver driver);
@@ -157,13 +154,11 @@ private:
     std::chrono::milliseconds duration_;
     bool always_enabled_;
     bool ignore_errors_;
-    // The store's reply limit: a GET of a larger entry fails on every hit, so
-    // such an entry is never written.
-    std::optional<std::size_t> max_entry_reply_bytes_;
+    bool tracks_redis_io_metrics_;
     std::string prefix_;
-    redis_executor redis_;
-    std::vector<fill_pointer> fills_;
+    std::shared_ptr<db_query_cache_store> store_;
+    // Keys borrow the immutable fill::key_ owned by each mapped fill_pointer.
+    std::unordered_map<std::string_view, fill_pointer> fills_;
 };
-#endif
 
 }  // namespace ruvia::detail

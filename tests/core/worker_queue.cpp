@@ -14,6 +14,8 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -28,6 +30,7 @@
 #include "asio_bridge.h"
 #include "channel.h"
 #include "event_loop.h"
+#include "failure_report.h"
 #include "function_ref.h"
 #include "move_only_function.h"
 #include "operation_interrupt.h"
@@ -715,4 +718,196 @@ TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_inte
     EXPECT_TRUE(stopping_cancelled);
     EXPECT_TRUE(post_stop_rejected);
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
+}
+
+namespace {
+
+struct captured_failure_record final {
+    std::string context_;
+    std::string detail_;
+};
+
+std::mutex& captured_failures_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<captured_failure_record>& captured_failures() noexcept {
+    static std::vector<captured_failure_record> records;
+    return records;
+}
+
+void record_test_unhandled_failure(std::string_view context, std::string_view detail) noexcept {
+    try {
+        const std::lock_guard lock(captured_failures_mutex());
+        captured_failures().push_back({std::string(context), std::string(detail)});
+    } catch (...) {
+    }
+}
+
+struct scoped_failure_sink_guard final {
+    ruvia::unhandled_failure_sink previous_;
+
+    explicit scoped_failure_sink_guard(ruvia::unhandled_failure_sink replacement) noexcept :
+        previous_(ruvia::set_unhandled_failure_sink(replacement)) {}
+
+    ~scoped_failure_sink_guard() {
+        ruvia::set_unhandled_failure_sink(previous_);
+    }
+
+    scoped_failure_sink_guard(const scoped_failure_sink_guard&) = delete;
+    scoped_failure_sink_guard& operator=(const scoped_failure_sink_guard&) = delete;
+};
+
+}  // namespace
+
+TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
+    {
+        const std::lock_guard lock(captured_failures_mutex());
+        captured_failures().clear();
+    }
+    EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
+
+    {
+        const scoped_failure_sink_guard guard(&record_test_unhandled_failure);
+        EXPECT_EQ(guard.previous_, nullptr);
+        EXPECT_EQ(ruvia::get_unhandled_failure_sink(), &record_test_unhandled_failure);
+
+        ruvia::report_unhandled_failure("ctx-std", std::make_exception_ptr(std::runtime_error("boom")));
+        ruvia::report_unhandled_failure("ctx-multi", std::make_exception_ptr(std::runtime_error("dup")), 3);
+        ruvia::report_unhandled_failure("ctx-unknown", std::make_exception_ptr(42));
+        ruvia::report_unhandled_failure("ctx-null", nullptr);
+        ruvia::report_unhandled_failure("ctx-zero", std::make_exception_ptr(std::runtime_error("ignored")), 0);
+
+        // Custom sink bypasses the built-in stderr rate limiter (burst = 20).
+        for (int index = 0; index < 25; ++index) {
+            ruvia::report_unhandled_failure("ctx-burst", std::make_exception_ptr(std::runtime_error("burst")));
+        }
+
+        const std::lock_guard lock(captured_failures_mutex());
+        ASSERT_EQ(captured_failures().size(), 28U);
+        EXPECT_EQ(captured_failures()[0].context_, "ctx-std");
+        EXPECT_EQ(captured_failures()[0].detail_, "boom");
+        EXPECT_EQ(captured_failures()[1].context_, "ctx-multi");
+        EXPECT_EQ(captured_failures()[1].detail_, "dup (x3)");
+        EXPECT_EQ(captured_failures()[2].context_, "ctx-unknown");
+        EXPECT_EQ(captured_failures()[2].detail_, "unknown exception");
+        EXPECT_EQ(captured_failures()[27].context_, "ctx-burst");
+        EXPECT_EQ(captured_failures()[27].detail_, "burst");
+    }
+
+    EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
+}
+
+TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
+    using namespace core_public_surface_test;
+
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+
+    bool invalid_size_rejected = false;
+    bool all_slots_acquired = false;
+    bool targeted_cancel_ok = false;
+    bool stale_and_oob_ignored = false;
+    bool closed_refuses_acquire = false;
+
+    asio::post(io, [&] {
+        slot_driver owner;
+        try {
+            ruvia::slot_pool<slot_driver::policy> oversized(owner, ruvia::slot_pool<slot_driver::policy>::max_slot_count + 1, worker);
+            static_cast<void>(oversized);
+        } catch (const std::invalid_argument&) {
+            invalid_size_rejected = true;
+        }
+
+        ruvia::slot_pool<slot_driver::policy> pool(owner, 8, worker);
+        std::vector<std::size_t> leased;
+        while (const auto slot = pool.try_acquire()) {
+            leased.push_back(*slot);
+        }
+        all_slots_acquired = leased.size() == 8 && !pool.try_acquire().has_value();
+
+        const auto slot_a = leased[0];
+        const auto slot_b = leased[5];
+        ruvia::stop_source stop_a;
+        ruvia::stop_source stop_b;
+        std::uint64_t stale_b_id = 0;
+        {
+            ruvia::slot_pool<slot_driver::policy>::cancellation_guard guard_a(pool, slot_a, stop_a.token());
+            ruvia::slot_pool<slot_driver::policy>::cancellation_guard guard_b(pool, slot_b, stop_b.token());
+            stale_b_id = guard_b.id();
+            const bool encoded_ok = (guard_a.id() & ruvia::slot_pool<slot_driver::policy>::slot_index_mask) == slot_a && (guard_b.id() & ruvia::slot_pool<slot_driver::policy>::slot_index_mask) == slot_b && (guard_a.id() >> ruvia::slot_pool<slot_driver::policy>::slot_index_bits) != 0 && (guard_b.id() >> ruvia::slot_pool<slot_driver::policy>::slot_index_bits) > (guard_a.id() >> ruvia::slot_pool<slot_driver::policy>::slot_index_bits);
+            stop_b.request_stop();
+            targeted_cancel_ok = encoded_ok && owner.cancelled_slot_ == slot_b && pool.aborted(slot_b) && !pool.aborted(slot_a);
+        }
+
+        owner.cancelled_slot_.reset();
+        ruvia::stop_source fresh_b;
+        {
+            ruvia::slot_pool<slot_driver::policy>::cancellation_guard guard_b2(pool, slot_b, fresh_b.token());
+            // Stale generation for slot_b and out-of-range slot index must both be ignored.
+            pool.cancel_operation_by_id(stale_b_id);
+            pool.cancel_operation_by_id((std::uint64_t{1} << ruvia::slot_pool<slot_driver::policy>::slot_index_bits) | 99U);
+            pool.cancel_operation_by_id(0);
+            stale_and_oob_ignored = !owner.cancelled_slot_.has_value() && !pool.aborted(slot_b);
+        }
+
+        for (const auto slot : leased) {
+            pool.release(slot);
+        }
+        closed_refuses_acquire = pool.close() && !pool.try_acquire().has_value();
+        attachment.request_stop();
+    });
+    attachment.run();
+
+    EXPECT_TRUE(invalid_size_rejected);
+    EXPECT_TRUE(all_slots_acquired);
+    EXPECT_TRUE(targeted_cancel_ok);
+    EXPECT_TRUE(stale_and_oob_ignored);
+    EXPECT_TRUE(closed_refuses_acquire);
+}
+
+TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
+    ruvia::event_loop empty_loop;
+    EXPECT_THROW(static_cast<void>(ruvia::asio_context(empty_loop)), std::logic_error);
+
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 512});
+    const auto loop = loops.loop(0);
+    EXPECT_EQ(&ruvia::asio_context(loop), &loop.io_context());
+
+    constexpr std::size_t total_tasks = 300;
+    std::atomic<std::size_t> completed{0};
+    std::atomic<std::size_t> observed_at_interleave{0};
+    std::atomic_bool order_ok{true};
+    std::promise<void> all_done;
+
+    const auto worker = loop.worker();
+    for (std::size_t index = 0; index < total_tasks; ++index) {
+        ASSERT_EQ(worker.post([index, &completed, &order_ok, &all_done] {
+            const auto prior = completed.fetch_add(1, std::memory_order_acq_rel);
+            if (prior != index) {
+                order_ok.store(false, std::memory_order_relaxed);
+            }
+            if (prior + 1 == total_tasks) {
+                all_done.set_value();
+            }
+        }),
+            ruvia::post_status::accepted);
+    }
+
+    // Queued behind the first drain() handler; bounded drain yields after 128 tasks.
+    asio::post(ruvia::asio_context(loop), [&] {
+        observed_at_interleave.store(completed.load(std::memory_order_acquire), std::memory_order_release);
+    });
+
+    loops.start();
+    ASSERT_EQ(all_done.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    loops.join();
+
+    EXPECT_TRUE(order_ok.load());
+    EXPECT_EQ(completed.load(), total_tasks);
+    EXPECT_EQ(observed_at_interleave.load(), 128U);
+    EXPECT_THROW(static_cast<void>(ruvia::asio_context(loop)), std::logic_error);
 }

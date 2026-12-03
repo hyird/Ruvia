@@ -228,7 +228,6 @@ int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view
 http2_engine::http2_engine(http_connection_role role, const http2_connection_options& options) :
     memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
     streams_(options.max_concurrent_streams_),
-    leases_(streams_.max_streams()),
     local_settings_{
         .header_table_size_ = options.header_table_size_,
         .max_concurrent_streams_ = options.max_concurrent_streams_,
@@ -450,33 +449,12 @@ void http2_engine::consume_event() noexcept {
     if (event_offset_ >= events_.size()) {
         std::terminate();
     }
-    // Snapshot the ids first: a lease retry may publish events and reallocate the queue.
-    std::array<std::uint32_t, 2> stream_ids{};
-    std::size_t stream_count = 0;
-    events_[event_offset_++].for_each_referenced_stream([&](std::uint32_t stream_id) noexcept {
-        stream_ids[stream_count++] = stream_id;
-    });
-    // Only the consumed event's streams can newly satisfy a deferred lease release.
-    bool lease_retried = false;
-    for (std::size_t index = 0; index < stream_count; ++index) {
-        if (auto* stream = streams_.find(stream_ids[index])) {
-            stream->remove_pending_event();
-        }
-        lease_retried = retry_deferred_stream_lease(stream_ids[index]) || lease_retried;
-    }
-    if (lease_retried) {
-        flush_output();
-    }
+    ++event_offset_;
 }
 
 void http2_engine::publish_event(http2_queued_event event) {
     reserve_geometric(events_, events_.size() + 1);
     events_.push_back(std::move(event));
-    events_.back().for_each_referenced_stream([this](std::uint32_t stream_id) noexcept {
-        if (auto* stream = streams_.find(stream_id)) {
-            stream->add_pending_event();
-        }
-    });
 }
 
 // --- inbound -----------------------------------------------------------------
@@ -1006,8 +984,7 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
         if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->tunnel().rejected() != nullptr && stream->local_send().connect_pending() != nullptr) {
             (void)stream->reject_local_connect();
-            release_local_request_stream_if_closed(*stream);
-            retry_deferred_stream_lease(stream_id);
+            retire_stream_if_complete(stream_id);
         }
     }
     return 0;
@@ -1153,14 +1130,6 @@ void http2_engine::consume_received(std::uint32_t stream_id, std::size_t bytes) 
     check_nghttp2(nghttp2_session_consume(session_.get(), static_cast<std::int32_t>(stream_id), bytes));
 }
 
-void http2_engine::flush_window_debt(http2_stream_state& stream) {
-    const auto debt = stream.take_window_debt();
-    if (debt == 0 || local_connection_state_.fatal_failure() != nullptr) {
-        return;
-    }
-    check_nghttp2(nghttp2_session_consume_connection(session_.get(), debt));
-}
-
 bool http2_engine::release_received_data(std::uint32_t stream_id, std::uint32_t bytes_value) {
     auto* stream = streams_.find(stream_id);
     if (stream == nullptr || bytes_value == 0 || bytes_value > stream->window_debt()) {
@@ -1176,6 +1145,9 @@ std::size_t http2_engine::pending_data_output_bytes(std::uint32_t stream_id) con
 }
 
 std::optional<http2_send_window_state> http2_engine::send_window_state(std::uint32_t stream_id) const noexcept {
+    if (local_connection_state_.fatal_failure() != nullptr) {
+        return std::nullopt;
+    }
     const auto* stream = streams_.find(stream_id);
     if (stream == nullptr || http2_stream_is_closed(*stream)) {
         return std::nullopt;
@@ -1198,63 +1170,24 @@ bool http2_engine::can_send_empty_end_stream(std::uint32_t stream_id) const noex
 }
 
 bool http2_engine::stream_aborted(std::uint32_t stream_id) const noexcept {
+    if (local_connection_state_.fatal_failure() != nullptr) {
+        return true;
+    }
     const auto* stream = streams_.find(stream_id);
     return stream == nullptr || stream->is_aborted();
 }
 
-// --- stream leases ------------------------------------------------------------
-
-void http2_engine::lease_submitted_request(const std::variant<std::uint32_t, http_submit_status>& result) noexcept {
-    const auto* submitted = std::get_if<std::uint32_t>(&result);
-    if (submitted == nullptr) {
-        return;
-    }
-    pin_stream(*submitted);
-}
-
-void http2_engine::release_stream_lease(std::uint32_t stream_id) {
-    const auto* stream = streams_.find(stream_id);
-    if (stream != nullptr && (stream->window_debt() != 0 || stream->has_pending_events())) {
-        leases_.defer_release(stream_id, http2_stream_lease_ledger::release_kind_type::after_credits);
-        return;
-    }
-    unpin_stream(stream_id);
-    leases_.erase_release(stream_id);
-}
-
-void http2_engine::release_stream_lease_after_remote_end(std::uint32_t stream_id) noexcept {
-    leases_.defer_release(stream_id, http2_stream_lease_ledger::release_kind_type::after_remote_end);
-}
-
-void http2_engine::abandon_stream_lease_checked(std::uint32_t stream_id) {
-    const auto* stream = streams_.find(stream_id);
-    if (stream == nullptr) {
-        leases_.erase_release(stream_id);
-        return;
-    }
-    if (!stream->is_aborted() && !http2_stream_is_closed(*stream)) {
-        const auto error = stream->local_send().end_stream_committed() != nullptr ? http2_error_code::no_error : http2_error_code::cancel;
-        (void)submit_reset(stream_id, error);
-    }
-    release_stream_lease(stream_id);
-}
+// --- receive credit & stream retirement ---------------------------------------
 
 void http2_engine::return_received_data(std::uint32_t stream_id, std::uint32_t bytes) noexcept {
     try {
         (void)release_received_data(stream_id, bytes);
-        retry_deferred_stream_lease(stream_id);
     } catch (...) {
-        leases_.defer_credit(stream_id, bytes);
+        if (auto* stream = streams_.find(stream_id)) {
+            (void)stream->take_window_debt(bytes);
+        }
     }
-    flush_output();
-}
-
-void http2_engine::abandon_stream_lease(std::uint32_t stream_id) noexcept {
-    try {
-        abandon_stream_lease_checked(stream_id);
-    } catch (...) {
-        leases_.defer_release(stream_id, http2_stream_lease_ledger::release_kind_type::abandon);
-    }
+    retire_stream_if_complete(stream_id);
     flush_output();
 }
 
@@ -1266,106 +1199,25 @@ void http2_engine::flush_output() noexcept {
     }
 }
 
-bool http2_engine::retry_deferred_stream_lease(std::uint32_t stream_id) noexcept {
-    if (leases_.release_count() == 0) {
-        return false;
-    }
-    const auto* pending = leases_.release(stream_id);
-    if (pending == nullptr) {
-        return false;
-    }
-    using kind_type = http2_stream_lease_ledger::release_kind_type;
-    if (pending->kind_ == kind_type::abandon) {
-        try {
-            abandon_stream_lease_checked(stream_id);
-            return true;
-            // NOLINTNEXTLINE(bugprone-empty-catch)
-        } catch (...) {
-        }
-        return false;
-    }
-    const auto* stream = streams_.find(stream_id);
-    if (stream != nullptr && (stream->window_debt() != 0 || stream->has_pending_events() || (pending->kind_ == kind_type::after_remote_end && !connection_error() && !http2_stream_is_closed(*stream)))) {
-        return false;
-    }
-    try {
-        unpin_stream(stream_id);
-        leases_.erase_release(stream_id);
-        return true;
-        // NOLINTNEXTLINE(bugprone-empty-catch)
-    } catch (...) {
-    }
-    return false;
-}
-
-void http2_engine::retry_deferred_stream_leases() noexcept {
-    if (leases_.credit_count() == 0 && leases_.release_count() == 0) {
-        return;
-    }
-    std::size_t index = 0;
-    while (index < leases_.credit_count()) {
-        const auto pending = leases_.credit_at(index);
-        try {
-            (void)release_received_data(pending.stream_id_, pending.bytes_);
-            leases_.erase_credit(pending.stream_id_);
-            (void)retry_deferred_stream_lease(pending.stream_id_);
-        } catch (...) {
-            ++index;
-        }
-    }
-    index = 0;
-    while (index < leases_.release_count()) {
-        const auto release = leases_.release_at(index);
-        (void)retry_deferred_stream_lease(release.stream_id_);
-        if (index < leases_.release_count() && leases_.release_at(index).stream_id_ == release.stream_id_) {
-            ++index;
-        }
-    }
-    flush_output();
-}
-
 // --- stream records & lifecycle -----------------------------------------------
 
-void http2_engine::pin_stream(std::uint32_t stream_id) noexcept {
-    if (auto* const stream = streams_.find(stream_id)) {
-        stream->set_pinned(true);
-    }
-}
-
-void http2_engine::unpin_stream(std::uint32_t stream_id) {
+void http2_engine::retire_stream_if_complete(std::uint32_t stream_id) noexcept {
     auto* stream = streams_.find(stream_id);
-    if (stream == nullptr) {
-        std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-            return entry_value.stream_id_ == stream_id;
-        });
+    if (stream == nullptr || !http2_stream_is_closed(*stream)) {
         return;
     }
-    if (stream->is_aborted()) {
-        flush_window_debt(*stream);
-        std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-            return entry_value.stream_id_ == stream_id;
-        });
-        release_local_request_stream(*stream);
-        streams_.remove(stream_id);
-        return;
-    }
-    if (http2_stream_is_closed(*stream)) {
-        flush_window_debt(*stream);
+    if (!stream->is_aborted() && !stream->completion_counted()) {
+        stream->mark_completion_counted();
         ++completed_responses_;
-        release_local_request_stream_if_closed(*stream);
-        std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-            return entry_value.stream_id_ == stream_id;
-        });
-        streams_.remove(stream_id);
+    }
+    release_local_request_stream(*stream);
+    std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
+        return entry_value.stream_id_ == stream_id;
+    });
+    if (stream->window_debt() != 0) {
         return;
     }
-    const auto error = stream->local_send().end_stream_committed() != nullptr ? http2_error_code::no_error : http2_error_code::cancel;
-    (void)submit_reset(stream_id, error);
-    if (auto* retained_stream = streams_.find(stream_id)) {
-        flush_window_debt(*retained_stream);
-        release_local_request_stream(*retained_stream);
-        streams_.remove(stream_id);
-    }
+    streams_.remove(stream_id);
 }
 
 bool http2_engine::close_stream_impl(std::uint32_t stream_id, http_stream_close_source source_value, http2_error_code error, close_notification_type notification) {
@@ -1376,7 +1228,6 @@ bool http2_engine::close_stream_impl(std::uint32_t stream_id, http_stream_close_
     if (header_block_.has_value() && &header_block_->context_.stream_ == stream) {
         header_block_.reset();
     }
-    const bool pinned = stream->pinned();
     release_local_request_stream(*stream);
     std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
         return entry_value.stream_id_ == stream_id;
@@ -1385,10 +1236,7 @@ bool http2_engine::close_stream_impl(std::uint32_t stream_id, http_stream_close_
     if (notification == close_notification_type::emit_event) {
         publish_event(http2_queued_event(http_stream_event_access::make<http2_stream_closed_event>(stream_id, std::optional<http2_error_code>(error), std::optional<http_stream_close_source>(source_value))));
     }
-    if (!pinned) {
-        flush_window_debt(*stream);
-        streams_.remove(stream_id);
-    }
+    retire_stream_if_complete(stream_id);
     return true;
 }
 
@@ -1464,28 +1312,13 @@ http2_stream_state* http2_engine::stream(std::uint32_t stream_id) & noexcept {
 }
 
 http2_stream_receive_status http2_engine::stream_receive_status(std::uint32_t stream_id) const noexcept {
+    if (local_connection_state_.fatal_failure() != nullptr) {
+        return http2_stream_receive_status::closed;
+    }
     const auto* current = streams_.find(stream_id);
     if (current == nullptr || current->is_aborted()) {
         return http2_stream_receive_status::closed;
     }
     return http2_remote_peer_half_closed(*current) ? http2_stream_receive_status::ended : http2_stream_receive_status::open;
-}
-
-std::optional<http2_server_request_view> http2_engine::server_request_view(std::uint32_t stream_id) const noexcept {
-    if (role_ != http_connection_role::server) {
-        return std::nullopt;
-    }
-    const auto* stream_state = streams_.find(stream_id);
-    if (stream_state == nullptr || stream_state->request_method().empty()) {
-        return std::nullopt;
-    }
-    return http2_server_request_view{
-        .method_ = stream_state->request_method(),
-        .scheme_ = stream_state->request_scheme(),
-        .path_ = stream_state->request_path(),
-        .authority_ = http2_effective_request_authority(*stream_state),
-        .protocol_ = stream_state->request_protocol(),
-        .pseudo_header_order_ = stream_state->request_pseudo_header_order(),
-    };
 }
 }  // namespace ruvia::detail

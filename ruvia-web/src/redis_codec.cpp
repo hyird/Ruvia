@@ -20,8 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "client_support.h"
 #include "decimal_text.h"
-#include "http_header.h"
 #include "json_codec.h"
 #include "redis_orm.h"
 
@@ -445,13 +445,13 @@ bool decode_redis_integer_bool(redis_value&& value) {
 }
 
 void decode_redis_ok(redis_value&& value) {
-    if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
+    if (!client_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
         throw redis_error(backend_error_code::command_failed, "unexpected redis status reply");
     }
 }
 
 void decode_redis_pong(redis_value&& value) {
-    if (!http_ascii_equals_ignore_case(redis_value_string(value), "PONG")) {
+    if (!client_ascii_equals_ignore_case(redis_value_string(value), "PONG")) {
         throw redis_error(backend_error_code::command_failed, "unexpected redis ping reply");
     }
 }
@@ -492,7 +492,7 @@ redis_set_result decode_redis_set_reply(redis_value&& value, const redis_set_opt
         return redis_types_access::set_result(applied);
     }
     if (!returns_previous) {
-        if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
+        if (!client_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
             throw redis_error(backend_error_code::command_failed, "unexpected redis set reply");
         }
         return redis_types_access::set_result(true);
@@ -701,13 +701,13 @@ redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
 // argument-less PING echoes an empty argument.
 bool is_redis_subscription_pong(const redis_value& value) {
     if (value.kind() == redis_value::kind_type::string) {
-        return http_ascii_equals_ignore_case(value.string(), "PONG");
+        return client_ascii_equals_ignore_case(value.string(), "PONG");
     }
     if (value.kind() != redis_value::kind_type::array) {
         return false;
     }
     const auto items = value.array();
-    return items.size() == 2 && items[0].kind() == redis_value::kind_type::string && http_ascii_equals_ignore_case(items[0].string(), "pong") && items[1].kind() == redis_value::kind_type::string && items[1].string().empty();
+    return items.size() == 2 && items[0].kind() == redis_value::kind_type::string && client_ascii_equals_ignore_case(items[0].string(), "pong") && items[1].kind() == redis_value::kind_type::string && items[1].string().empty();
 }
 
 }  // namespace ruvia::detail

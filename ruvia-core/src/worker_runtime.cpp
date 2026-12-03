@@ -23,8 +23,8 @@
 #include "failure_report.h"
 #include "move_only_function.h"
 #include "runtime_thread.h"
+#include "worker_dispatcher.h"
 #include "worker_ref.h"
-#include "worker_runtime_context.h"
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -116,8 +116,9 @@ public:
 
     explicit impl_type(worker_runtime_options options) :
         io_context_(asio::config_from_concurrency_hint(options.io_policy_ == worker_io_policy::single_owner ? ASIO_CONCURRENCY_HINT_UNSAFE_IO : ASIO_CONCURRENCY_HINT_DEFAULT)),
-        context_(io_context_, options.queue_capacity_, options.blocking_pool_),
-        stop_(context_) {
+        dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context_, options.queue_capacity_, options.blocking_pool_)),
+        worker_(detail::worker_dispatcher::make_ref(dispatcher_)),
+        stop_(*dispatcher_) {
         stop_.configure({
             .stop_admission_ =
                 [this] {
@@ -131,6 +132,10 @@ public:
             }
         },
         });
+    }
+
+    ~impl_type() {
+        dispatcher_->detach_context();
     }
 
     // Returns true for the winning failure.
@@ -285,7 +290,7 @@ public:
         }
         // A worker that already stops never notifies the loop; retire its
         // admission directly.
-        if (!context_.worker().register_shutdown(created, &detail::event_loop_state::shutdown_registration_)) {
+        if (!worker_.register_shutdown(created, &detail::event_loop_state::shutdown_registration_)) {
             created->stop();
         }
         return created;
@@ -332,7 +337,7 @@ public:
             return phase != phase_type::pending || failure_.failed();
         };
         if (!resolved()) {
-            if (context_.worker().is_current()) {
+            if (worker_.is_current()) {
                 lock.unlock();
                 throw std::logic_error("cannot wait for a pending worker runtime phase from its owner");
             }
@@ -415,7 +420,7 @@ public:
         // Losing the lifecycle transition does not imply its winner has
         // closed admission yet: it may still be notifying a group.
         // Every caller establishes the closed gate.
-        context_.close();
+        dispatcher_->close();
         if (!dispatch) {
             return;
         }
@@ -458,7 +463,7 @@ public:
 
     void run(bool launch_startup) noexcept {
         try {
-            context_.run([this, launch_startup] {
+            dispatcher_->run_context([this, launch_startup] {
                 if (launch_startup && hooks_.startup_) {
                     hooks_.startup_();
                 }
@@ -474,7 +479,7 @@ public:
         }
         // Detach before the context or domain owners can disappear. Unfinished
         // post factories own their stable endpoint, not this execution context.
-        context_.detach();
+        dispatcher_->detach_context();
         {
             const std::lock_guard lock(mutex_);
             (void)lifecycle_.request_stop();
@@ -492,7 +497,7 @@ public:
 
 #if defined(_WIN32)
     std::uintptr_t prepare_thread_join() {
-        if (context_.worker().is_current()) {
+        if (worker_.is_current()) {
             throw std::logic_error("cannot join a worker runtime from its owner");
         }
         request_stop();
@@ -519,7 +524,7 @@ public:
 #endif
 
     void join() {
-        if (context_.worker().is_current()) {
+        if (worker_.is_current()) {
             throw std::logic_error("cannot join a worker runtime from its owner");
         }
         request_stop();
@@ -567,7 +572,8 @@ public:
     }
 
     asio::io_context io_context_;
-    worker_runtime_context context_;
+    std::shared_ptr<detail::worker_dispatcher> dispatcher_;
+    worker_ref worker_;
     detail::worker_stop_chain stop_;
     runtime_lifecycle lifecycle_;
     worker_runtime_hooks hooks_;
@@ -729,7 +735,7 @@ asio::io_context& worker_runtime::io_context() & noexcept {
 }
 
 const worker_ref& worker_runtime::worker() const& noexcept {
-    return impl_->context_.worker();
+    return impl_->worker_;
 }
 
 event_loop worker_runtime::loop() & {
@@ -740,17 +746,17 @@ void worker_runtime::finish_loop_stop_admission() noexcept {
     impl_->finish_loop_stop_admission();
 }
 
-worker_runtime_context& worker_runtime::context() & noexcept {
-    return impl_->context_;
+detail::worker_dispatcher& worker_runtime::dispatcher() & noexcept {
+    return *impl_->dispatcher_;
 }
 
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
-worker_stop_chain::worker_stop_chain(worker_runtime_context& context) :
-    context_(context),
-    work_(asio::make_work_guard(context.io_context())) {}
+worker_stop_chain::worker_stop_chain(worker_dispatcher& dispatcher) :
+    dispatcher_(dispatcher),
+    work_(asio::make_work_guard(dispatcher.io_context())) {}
 
 void worker_stop_chain::configure(hooks_type hooks) noexcept {
     hooks_ = std::move(hooks);
@@ -764,12 +770,12 @@ void worker_stop_chain::request_stop() noexcept {
         }
         stop_requested_ = true;
     }
-    context_.close();
+    dispatcher_.close();
     try {
         // close() can lose the race to a dispatcher failure that is still
         // notifying listeners. Keep the work guard until all of them have
         // published their cleanup.
-        context_.when_shutdown_notifications_complete([this] {
+        dispatcher_.when_shutdown_notifications_complete([this] {
             {
                 const std::lock_guard lock(mutex_);
                 ++control_posts_;
@@ -813,7 +819,7 @@ bool worker_stop_chain::post_control(move_only_function<void()> control) noexcep
 void worker_stop_chain::post_counted_control(move_only_function<void()> control) noexcept {
     // Both guard releases wait for the count, so the context keeps running
     // until the control is queued.
-    worker_ref_access::defer_or_terminate(context_.worker(), std::move(control));
+    dispatcher_.defer_or_terminate(std::move(control));
     // Notified under the mutex: a released guard lets finalize_ destroy the
     // chain as soon as the waiter reacquires it.
     const std::lock_guard lock(mutex_);
@@ -831,7 +837,7 @@ void worker_stop_chain::abandon() noexcept {
             release_work_locked(lock, work);
         }
     }
-    context_.stop_timers();
+    dispatcher_.stop_timers();
 }
 
 void worker_stop_chain::release_work_locked(std::unique_lock<std::mutex>& lock, std::optional<work_guard_type>& work) noexcept {
@@ -860,7 +866,7 @@ void worker_stop_chain::apply_stop() noexcept {
         } catch (...) {
             std::terminate();
         }
-        context_.stop_timers();
+        dispatcher_.stop_timers();
     }
     // Declared before the hook so the work guard is released after it.
     std::optional<work_guard_type> work;

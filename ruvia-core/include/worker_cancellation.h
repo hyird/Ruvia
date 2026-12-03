@@ -152,8 +152,16 @@ public:
         id_(require_target(target).next_operation_id()) {
         identity = id_;
     }
+    worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity, std::uint64_t operation_id) :
+        target_(target.get()),
+        identity_(&identity),
+        id_(require_operation_id(require_target(target), operation_id)) {
+        identity = id_;
+    }
     worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&) = delete;
     worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&) = delete;
+    worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;
+    worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;
     worker_cancellation_registration(const worker_cancellation_registration&) = delete;
     worker_cancellation_registration& operator=(const worker_cancellation_registration&) = delete;
     worker_cancellation_registration(worker_cancellation_registration&&) = delete;
@@ -191,6 +199,12 @@ private:
             std::terminate();
         }
         return *target;
+    }
+    static std::uint64_t require_operation_id(target_type& target, std::uint64_t operation_id) noexcept {
+        if (!target.worker().is_current() || operation_id == 0) {
+            std::terminate();
+        }
+        return operation_id;
     }
     target_type* target_;
     std::uint64_t* identity_{};

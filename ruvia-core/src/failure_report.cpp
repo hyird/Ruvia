@@ -1,6 +1,7 @@
 #include "failure_report.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -72,6 +73,45 @@ namespace {
 // The count is not lost: the next line that gets through carries it.
 constexpr std::size_t burst = 20;
 constexpr auto window = std::chrono::seconds(1);
+
+std::atomic<unhandled_failure_sink> g_unhandled_failure_sink{nullptr};
+
+void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
+    if (occurrences > 1) {
+        char suffix[32] = "";
+        const int length = std::snprintf(suffix, sizeof(suffix), " (x%zu)", occurrences);
+        if (length > 0 && static_cast<std::size_t>(length) < sizeof(suffix)) {
+            try {
+                std::string combined;
+                combined.reserve(detail.size() + static_cast<std::size_t>(length));
+                combined.append(detail);
+                combined.append(suffix, static_cast<std::size_t>(length));
+                sink(context_value, combined);
+                return;
+            } catch (...) {
+                // Allocation failed; still deliver the unannotated detail.
+            }
+        }
+    }
+    sink(context_value, detail);
+}
+
+void dispatch_to_sink(unhandled_failure_sink sink, std::string_view context_value, std::exception_ptr exception, std::size_t occurrences) noexcept {
+    try {
+        std::rethrow_exception(exception);
+    } catch (const std::system_error& error) {
+        try {
+            const auto text = system_error_text(error);
+            invoke_sink(sink, context_value, text, occurrences);
+        } catch (...) {
+            invoke_sink(sink, context_value, error.what(), occurrences);
+        }
+    } catch (const std::exception& error) {
+        invoke_sink(sink, context_value, error.what(), occurrences);
+    } catch (...) {
+        invoke_sink(sink, context_value, "unknown exception", occurrences);
+    }
+}
 
 std::mutex& rate_mutex() noexcept {
     static std::mutex mutex;
@@ -222,8 +262,20 @@ std::string system_error_text(const std::system_error& error) {
 #endif
     return error.what();
 }
+unhandled_failure_sink set_unhandled_failure_sink(unhandled_failure_sink sink) noexcept {
+    return g_unhandled_failure_sink.exchange(sink, std::memory_order_acq_rel);
+}
+
+unhandled_failure_sink get_unhandled_failure_sink() noexcept {
+    return g_unhandled_failure_sink.load(std::memory_order_acquire);
+}
+
 void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences) noexcept {
     if (exception == nullptr || occurrences == 0) {
+        return;
+    }
+    if (const auto sink = g_unhandled_failure_sink.load(std::memory_order_acquire); sink != nullptr) {
+        dispatch_to_sink(sink, context_value, std::move(exception), occurrences);
         return;
     }
     const auto decision = admit(occurrences);

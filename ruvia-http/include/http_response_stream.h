@@ -44,7 +44,7 @@ private:
 // synchronous protocol submission. The input storage must outlive its use.
 [[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
 
-template <detail::http_temporary_owning_range<http_header_view> headers_type>
+template <detail::temporary_owning_contiguous_range<http_header_view> headers_type>
 http_response_trailer_section validate_http_response_trailers(headers_type&&) = delete;
 http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>) = delete;
 

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,21 +21,15 @@
 #include "http_request.h"
 #include "inline_storage.h"
 #include "middleware.h"
-#include "redis_orm.h"
 #include "secret_encoding.h"
+#include "session_state.h"
 #include "task.h"
+#ifdef RUVIA_ENABLE_REDIS
+#include "redis_executor.h"
+#endif
 
 namespace ruvia {
 namespace detail {
-
-void context_session_state::bind(const session_middleware* owner_value) {
-    if (available_) {
-        throw std::logic_error("session middleware is already bound");
-    }
-    require_mutable();
-    owner_ = owner_value;
-    available_ = true;
-}
 
 void context_session_state::require_mutable() const {
     if (phase_ != phase_type::active) {
@@ -43,7 +38,7 @@ void context_session_state::require_mutable() const {
 }
 
 bool context_session_state::try_commit_sync() {
-    if (!available_ || phase_ == phase_type::committed) {
+    if (phase_ == phase_type::committed) {
         return true;
     }
     if (phase_ == phase_type::failed) {
@@ -129,6 +124,13 @@ void assign_session_payload(std::variant<session_untouched, session_unrecognized
     value.template emplace<session_persist_new>(std::string(std::forward<payload_type>(payload)));
 }
 
+[[nodiscard]] context_response_state& require_unbound_session_response_state(context& context_value) {
+    if (session_access::available(context_value)) {
+        throw std::logic_error("session middleware is already bound");
+    }
+    return context_access::response_state(context_value);
+}
+
 }  // namespace
 
 void context_session_state::load_recognized(std::string_view payload) {
@@ -205,6 +207,24 @@ std::string_view context_session_state::payload() const& noexcept {
     return {};
 }
 
+session_access::binding_guard::binding_guard(context& context_value, context_session_state& state_value) :
+    context_(context_value),
+    before_commit_(require_unbound_session_response_state(context_value), &state_value, &session_access::try_commit_sync, &session_access::commit) {
+    context_.session_state_slot() = &state_value;
+}
+
+session_access::binding_guard::~binding_guard() {
+    context_.session_state_slot() = nullptr;
+}
+
+bool session_access::try_commit_sync(void* target, context&) {
+    return static_cast<context_session_state*>(target)->try_commit_sync();
+}
+
+task<void> session_access::commit(void* target, context& context_value) {
+    return commit(context_value, *static_cast<context_session_state*>(target));
+}
+
 }  // namespace detail
 
 std::string_view session::payload() const& noexcept {
@@ -228,41 +248,37 @@ void session::regenerate() {
 }
 
 session context::session() & {
-    if (!session_state().available()) {
+    auto* state = session_state_slot();
+    if (state == nullptr) {
         throw std::logic_error("session capability is not bound for this request");
     }
-    return ruvia::session(session_state());
+    return ruvia::session(*state);
 }
 
-detail::context_session_state& context::session_state() noexcept {
+detail::context_session_state*& context::session_state_slot() noexcept {
     return request_storage().session_state_;
 }
 
-const detail::context_session_state& context::session_state() const noexcept {
+detail::context_session_state* context::session_state_slot() const noexcept {
     return request_storage().session_state_;
 }
 
 namespace {
 
-// "<key prefix><session id>", inline for typical key sizes.
-using session_key = detail::inline_text_concat<128>;
-
-const session_config& validate_session_config(const session_config& source_value) {
-    if (source_value.redis_alias_.empty()) {
-        throw std::invalid_argument("session Redis alias must not be empty");
+void validate_session_ttl(std::chrono::seconds ttl) {
+    if (ttl.count() <= 0) {
+        throw std::invalid_argument("session TTL must be greater than zero");
     }
+    if (ttl > std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max())) {
+        throw std::invalid_argument("session TTL must be representable in milliseconds");
+    }
+}
+
+const session_config& validate_cookie_config(const session_config& source_value) {
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
         throw std::invalid_argument("session cookie name must be a valid HTTP token");
     }
-    if (source_value.key_prefix_.empty()) {
-        throw std::invalid_argument("session key prefix must not be empty");
-    }
-    if (source_value.ttl_.count() <= 0) {
-        throw std::invalid_argument("session TTL must be greater than zero");
-    }
-    if (source_value.ttl_ > std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max())) {
-        throw std::invalid_argument("session TTL must be representable in milliseconds");
-    }
+    validate_session_ttl(source_value.ttl_);
     const cookie_options check_attrs{
         .path_ = source_value.path_,
         .domain_ = source_value.domain_,
@@ -274,12 +290,116 @@ const session_config& validate_session_config(const session_config& source_value
     return source_value;
 }
 
+[[nodiscard]] std::shared_ptr<session_store> invoke_session_store_factory(const session_store_factory& factory) {
+    if (!factory) {
+        throw std::invalid_argument("session store factory must not be null");
+    }
+    return factory();
+}
+
+#ifdef RUVIA_ENABLE_REDIS
+// "<key prefix><session id>", inline for typical key sizes.
+using session_key = detail::inline_text_concat<128>;
+
+[[nodiscard]] task<std::optional<std::string>> redis_load_session(const redis_executor& redis, std::string_view key_prefix, std::string_view session_id, operation_options options) {
+    if (!detail::is_valid_session_id(session_id)) {
+        co_return std::nullopt;
+    }
+    auto get_task = [&] {
+        const session_key key({key_prefix, session_id});
+        return redis.with_options(std::move(options)).get(key.view());
+    }();
+    co_return co_await std::move(get_task);
+}
+
+[[nodiscard]] task<bool> redis_save_session(const redis_executor& redis, std::string_view key_prefix, std::string_view session_id, std::string_view payload, std::chrono::seconds ttl, operation_options options) {
+    if (!detail::is_valid_session_id(session_id)) {
+        throw std::invalid_argument("session ID must be 48 lowercase hexadecimal characters");
+    }
+    if (payload.empty()) {
+        throw std::invalid_argument("session payload must not be empty");
+    }
+    validate_session_ttl(ttl);
+    auto set_task = [&] {
+        const session_key key({key_prefix, session_id});
+        redis_set_options set_opts;
+        set_opts.condition_ = redis_set_condition::if_absent;
+        set_opts.expiration_ = redis_set_expiration::expires_after(ttl);
+        return redis.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
+    }();
+    const auto result_value = co_await std::move(set_task);
+    co_return result_value.applied();
+}
+
+[[nodiscard]] task<bool> redis_rotate_session(const redis_executor& redis, std::string_view key_prefix, std::string_view old_session_id, std::string_view new_session_id, std::string_view payload, std::chrono::seconds ttl, operation_options options) {
+    if (!detail::is_valid_session_id(old_session_id) || !detail::is_valid_session_id(new_session_id) || payload.empty()) {
+        co_return false;
+    }
+    validate_session_ttl(ttl);
+    static const redis_script rotation_script(detail::session_rotation_script);
+    auto eval_task = [&] {
+        const session_key old_key({key_prefix, old_session_id});
+        const session_key new_key({key_prefix, new_session_id});
+        std::array<char, max_decimal_size> ttl_buffer;
+        const auto ttl_text = format_decimal(ttl_buffer, static_cast<std::uint64_t>(ttl.count()));
+        const std::array<std::string_view, 2> keys{old_key.view(), new_key.view()};
+        const std::array<std::string_view, 2> args{payload, ttl_text};
+        return redis.with_options(std::move(options)).eval_script(rotation_script, keys, args);
+    }();
+    const auto result_value = co_await std::move(eval_task);
+    if (result_value.kind() == redis_value::kind_type::error) {
+        throw redis_error(backend_error_code::command_failed, result_value.error());
+    }
+    co_return result_value.integer() == 1;
+}
+
+[[nodiscard]] task<bool> redis_destroy_session(const redis_executor& redis, std::string_view key_prefix, std::string_view session_id, operation_options options) {
+    if (!detail::is_valid_session_id(session_id)) {
+        co_return false;
+    }
+    auto del_task = [&] {
+        const session_key key({key_prefix, session_id});
+        return redis.with_options(std::move(options)).del(key.view());
+    }();
+    co_return (co_await std::move(del_task)) > 0;
+}
+
+class redis_session_store final : public session_store {
+public:
+    redis_session_store(redis_executor redis, std::string key_prefix) :
+        redis_(std::move(redis)),
+        key_prefix_(std::move(key_prefix)) {
+        if (key_prefix_.empty()) {
+            throw std::invalid_argument("session key prefix must not be empty");
+        }
+    }
+
+    task<std::optional<std::string>> load(std::string session_id, operation_options options) override {
+        co_return co_await redis_load_session(redis_, key_prefix_, session_id, std::move(options));
+    }
+
+    task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
+        co_return co_await redis_save_session(redis_, key_prefix_, session_id, payload, ttl, std::move(options));
+    }
+
+    task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
+        co_return co_await redis_rotate_session(redis_, key_prefix_, old_session_id, new_session_id, payload, ttl, std::move(options));
+    }
+
+    task<bool> destroy(std::string session_id, operation_options options) override {
+        co_return co_await redis_destroy_session(redis_, key_prefix_, session_id, std::move(options));
+    }
+
+private:
+    redis_executor redis_;
+    std::string key_prefix_;
+};
+#endif
+
 }  // namespace
 
-session_store::session_store(const session_config& config) :
-    redis_alias_(validate_session_config(config).redis_alias_),
-    cookie_name_(config.cookie_name_),
-    key_prefix_(config.key_prefix_),
+session_cookie_policy::session_cookie_policy(const session_config& config) :
+    cookie_name_(validate_cookie_config(config).cookie_name_),
     ttl_(config.ttl_),
     path_(config.path_),
     domain_(config.domain_),
@@ -287,7 +407,7 @@ session_store::session_store(const session_config& config) :
     secure_(config.secure_),
     secret_(config.secret_) {}
 
-std::optional<std::string_view> session_store::verify_cookie_id(std::string_view cookie_value) const noexcept {
+std::optional<std::string_view> session_cookie_policy::verify_cookie_id(std::string_view cookie_value) const noexcept {
     const auto candidate = secret_.empty() ? std::optional<std::string_view>(cookie_value) : verify_signed_cookie_value(secret_, cookie_name_, cookie_value);
     if (!candidate.has_value() || !detail::is_valid_session_id(*candidate)) {
         return std::nullopt;
@@ -295,7 +415,7 @@ std::optional<std::string_view> session_store::verify_cookie_id(std::string_view
     return *candidate;
 }
 
-std::string session_store::format_cookie_value(std::string_view session_id) const {
+std::string session_cookie_policy::format_cookie_value(std::string_view session_id) const {
     if (!detail::is_valid_session_id(session_id)) {
         throw std::invalid_argument("session ID must be 48 lowercase hexadecimal characters");
     }
@@ -305,7 +425,7 @@ std::string session_store::format_cookie_value(std::string_view session_id) cons
     return sign_cookie_value(secret_, cookie_name_, session_id);
 }
 
-cookie_options session_store::cookie_attributes(bool connection_secure) const noexcept {
+cookie_options session_cookie_policy::cookie_attributes(bool connection_secure) const noexcept {
     return cookie_options{
         .path_ = path_,
         .domain_ = domain_,
@@ -315,115 +435,87 @@ cookie_options session_store::cookie_attributes(bool connection_secure) const no
     };
 }
 
-cookie_options session_store::deletion_cookie_attributes(bool connection_secure) const noexcept {
+cookie_options session_cookie_policy::deletion_cookie_attributes(bool connection_secure) const noexcept {
     auto attrs = cookie_attributes(connection_secure);
     attrs.expires_ = cookie_deletion_expires;
     return attrs;
 }
 
-task<std::string> session_store::create(const redis_executor& redis, std::string_view payload, operation_options options) const {
-    if (payload.empty()) {
-        throw std::invalid_argument("session payload must not be empty");
-    }
+std::string session_cookie_policy::generate_id() {
     std::array<char, detail::secure_token_size> id_buffer;
-    std::string new_id(detail::generate_secure_token(id_buffer));
-    auto set_task = [&] {
-        const session_key key({key_prefix_, new_id});
-        redis_set_options set_opts;
-        set_opts.condition_ = redis_set_condition::if_absent;
-        set_opts.expiration_ = redis_set_expiration::expires_after(ttl_);
-        return redis.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
-    }();
-    const auto result_value = co_await std::move(set_task);
-    if (!result_value.applied()) {
-        throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
-    }
-    co_return new_id;
+    return std::string(detail::generate_secure_token(id_buffer));
 }
 
-task<std::optional<std::string>> session_store::load(const redis_executor& redis, std::string_view session_id, operation_options options) const {
-    if (!detail::is_valid_session_id(session_id)) {
-        co_return std::nullopt;
-    }
-    auto get_task = [&] {
-        const session_key key({key_prefix_, session_id});
-        return redis.with_options(std::move(options)).get(key.view());
-    }();
-    co_return co_await std::move(get_task);
+bool session_cookie_policy::is_valid_id(std::string_view session_id) noexcept {
+    return detail::is_valid_session_id(session_id);
 }
 
-task<std::optional<std::string>> session_store::rotate(const redis_executor& redis, std::string_view old_session_id, std::string_view payload, operation_options options) const {
-    if (!detail::is_valid_session_id(old_session_id) || payload.empty()) {
-        co_return std::nullopt;
-    }
-    std::array<char, detail::secure_token_size> id_buffer;
-    std::string new_id(detail::generate_secure_token(id_buffer));
-    static const redis_script rotation_script(detail::session_rotation_script);
-    auto eval_task = [&] {
-        const session_key old_key({key_prefix_, old_session_id});
-        const session_key new_key({key_prefix_, new_id});
-        std::array<char, max_decimal_size> ttl_buffer;
-        const auto ttl_text = format_decimal(ttl_buffer, static_cast<std::uint64_t>(ttl_.count()));
-        const std::array<std::string_view, 2> keys{old_key.view(), new_key.view()};
-        const std::array<std::string_view, 2> args{payload, ttl_text};
-        return redis.with_options(std::move(options)).eval_script(rotation_script, keys, args);
-    }();
-    const auto result_value = co_await std::move(eval_task);
-    if (result_value.kind() == redis_value::kind_type::error) {
-        throw redis_error(backend_error_code::command_failed, result_value.error());
-    }
-    if (result_value.integer() != 1) {
-        co_return std::nullopt;
-    }
-    co_return new_id;
+#ifdef RUVIA_ENABLE_REDIS
+std::shared_ptr<session_store> make_redis_session_store(const redis_executor& redis, std::string key_prefix) {
+    return std::make_shared<redis_session_store>(redis, std::move(key_prefix));
 }
+#endif
 
-task<bool> session_store::destroy(const redis_executor& redis, std::string_view session_id, operation_options options) const {
-    if (!detail::is_valid_session_id(session_id)) {
-        co_return false;
-    }
-    auto del_task = [&] {
-        const session_key key({key_prefix_, session_id});
-        return redis.with_options(std::move(options)).del(key.view());
-    }();
-    co_return (co_await std::move(del_task)) > 0;
-}
-
-task<void> detail::session_access::commit(context& context_value) {
-    auto& state_value = context_value.session_state();
+task<void> detail::session_access::commit(context& context_value, context_session_state& state_value) {
     if (!state_value.begin_commit()) {
         co_return;
     }
     try {
         if (const auto* owner = state_value.owner()) {
-            const auto& store = owner->store_;
+            const auto& policy = owner->cookie_policy_;
             const auto connection = context_value.connection();
             const bool secure = connection.scheme() == http_scheme::https;
+            const operation_options store_options{.stop_token_ = context_value.stop_token()};
             // Session Cookie 属于明确的跨替换响应策略，只在最终交付/流提交时应用。
-            // Redis 成功后通过无分配移动发布完整字段，既有 commit guard 保证只持久化一次。
+            // 存储成功后通过无分配移动发布完整字段，既有 commit guard 保证只持久化一次。
             auto& response = detail::context_access::response_policy(context_value);
             auto staged = response.headers().clone(1);
             const auto publish = [&]() noexcept {
                 response.commit_headers(std::move(staged));
             };
             if (const auto* cleared = state_value.cleared()) {
-                detail::set_session_cookie(staged, store.cookie_name_, "", store.deletion_cookie_attributes(secure));
+                detail::set_session_cookie(staged, policy.cookie_name(), "", policy.deletion_cookie_attributes(secure));
                 if (cleared->old_id_.has_value()) {
-                    (void)(co_await store.destroy(context_value.redis(store.redis_alias_), *cleared->old_id_));
+                    if (owner->store_) {
+                        (void)(co_await owner->store_->destroy(*cleared->old_id_, store_options));
+                    } else {
+#ifdef RUVIA_ENABLE_REDIS
+                        (void)(co_await redis_destroy_session(context_value.redis(owner->redis_alias_), owner->key_prefix_, *cleared->old_id_, {}));
+#endif
+                    }
                 }
                 publish();
             } else if (const auto* rotated = state_value.rotate()) {
-                const auto new_id = co_await store.rotate(context_value.redis(store.redis_alias_), rotated->old_id_, rotated->payload_);
-                if (!new_id.has_value()) {
+                std::string new_id = session_cookie_policy::generate_id();
+                bool rotated_ok = false;
+                if (owner->store_) {
+                    rotated_ok = co_await owner->store_->rotate(rotated->old_id_, new_id, rotated->payload_, policy.ttl(), store_options);
+                } else {
+#ifdef RUVIA_ENABLE_REDIS
+                    rotated_ok = co_await redis_rotate_session(context_value.redis(owner->redis_alias_), owner->key_prefix_, rotated->old_id_, new_id, rotated->payload_, policy.ttl(), {});
+#endif
+                }
+                if (!rotated_ok) {
                     throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
                 }
-                const auto wire_value = store.format_cookie_value(*new_id);
-                detail::set_session_cookie(staged, store.cookie_name_, wire_value, store.cookie_attributes(secure));
+                const auto wire_value = policy.format_cookie_value(new_id);
+                detail::set_session_cookie(staged, policy.cookie_name(), wire_value, policy.cookie_attributes(secure));
                 publish();
             } else {
-                const auto new_id = co_await store.create(context_value.redis(store.redis_alias_), state_value.persist_new()->payload_);
-                const auto wire_value = store.format_cookie_value(new_id);
-                detail::set_session_cookie(staged, store.cookie_name_, wire_value, store.cookie_attributes(secure));
+                std::string new_id = session_cookie_policy::generate_id();
+                bool saved_ok = false;
+                if (owner->store_) {
+                    saved_ok = co_await owner->store_->save(new_id, state_value.persist_new()->payload_, policy.ttl(), store_options);
+                } else {
+#ifdef RUVIA_ENABLE_REDIS
+                    saved_ok = co_await redis_save_session(context_value.redis(owner->redis_alias_), owner->key_prefix_, new_id, state_value.persist_new()->payload_, policy.ttl(), {});
+#endif
+                }
+                if (!saved_ok) {
+                    throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
+                }
+                const auto wire_value = policy.format_cookie_value(new_id);
+                detail::set_session_cookie(staged, policy.cookie_name(), wire_value, policy.cookie_attributes(secure));
                 publish();
             }
         }
@@ -439,25 +531,58 @@ session_middleware::session_middleware() :
     session_middleware(session_config{}) {}
 
 session_middleware::session_middleware(const session_config& config) :
-    store_(config) {}
+    cookie_policy_(config),
+    redis_alias_(config.redis_alias_),
+    key_prefix_(config.key_prefix_) {
+#ifdef RUVIA_ENABLE_REDIS
+    if (redis_alias_.empty()) {
+        throw std::invalid_argument("session Redis alias must not be empty");
+    }
+    if (key_prefix_.empty()) {
+        throw std::invalid_argument("session key prefix must not be empty");
+    }
+#else
+    throw std::invalid_argument("session middleware requires a session_store or Redis support");
+#endif
+}
+
+session_middleware::session_middleware(std::shared_ptr<session_store> store, const session_config& config) :
+    cookie_policy_(config),
+    store_(std::move(store)) {
+    if (!store_) {
+        throw std::invalid_argument("session store must not be null");
+    }
+}
+
+session_middleware::session_middleware(session_store_factory store_factory, const session_config& config) :
+    session_middleware(invoke_session_store_factory(store_factory), config) {}
 
 task<void> session_middleware::invoke(context& c, next& next_value) {
-    detail::session_access::bind(c, this);
+    detail::context_session_state state_value(this);
+    const detail::session_access::binding_guard binding(c, state_value);
     // A repeated session cookie is treated as absent: loading either occurrence
     // would let an injected cookie fixate or shadow the session.
-    const auto cookie = c.request().unique_cookie(store_.cookie_name_);
+    const auto cookie = c.request().unique_cookie(cookie_policy_.cookie_name());
     if (cookie.status_ == unique_lookup_status::found) {
-        if (const auto verified_id = store_.verify_cookie_id(cookie.value_)) {
-            detail::session_access::observe_presented_id(c, *verified_id);
-            if (auto stored = co_await store_.load(c.redis(store_.redis_alias_), *verified_id)) {
-                detail::session_access::load(c, std::move(*stored));
+        if (const auto verified_id = cookie_policy_.verify_cookie_id(cookie.value_)) {
+            state_value.observe_presented_id(*verified_id);
+            std::optional<std::string> stored;
+            if (store_) {
+                stored = co_await store_->load(std::string(*verified_id), {.stop_token_ = c.stop_token()});
+            } else {
+#ifdef RUVIA_ENABLE_REDIS
+                stored = co_await redis_load_session(c.redis(redis_alias_), key_prefix_, *verified_id, {});
+#endif
+            }
+            if (stored) {
+                state_value.load_recognized(std::move(*stored));
             }
         }
     }
 
     co_await next_value();
-    if (!detail::session_access::try_commit_sync(c)) {
-        co_await detail::session_access::commit(c);
+    if (!state_value.try_commit_sync()) {
+        co_await detail::session_access::commit(c, state_value);
     }
 }
 

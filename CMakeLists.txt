@@ -72,8 +72,10 @@ endif()
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json" _ruvia_manifest)
 string(JSON _ruvia_version GET "${_ruvia_manifest}" version-string)
 
-set(CMAKE_MSVC_RUNTIME_LIBRARY
-    "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 project(ruvia VERSION ${_ruvia_version} LANGUAGES C CXX)
 
@@ -85,9 +87,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
-include(cmake/release.cmake)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_link_options(-static-libgcc -static-libstdc++)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(cmake/release.cmake)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_link_options(-static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 include(GNUInstallDirs)

@@ -37,10 +37,10 @@
 #include "web_worker.h"
 #include "worker_ref.h"
 #ifdef RUVIA_ENABLE_DATABASE
-#include "db_executor.h"
+#include "db_config.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_executor.h"
+#include "redis_config.h"
 #endif
 
 namespace ruvia {
@@ -54,7 +54,8 @@ struct app_state;
 struct db_registration_config final {
     borrowed_text alias_{"default"};
     db_config config_{};
-    // Requires Redis support; without it, db() rejects a present value.
+    // Uses Redis unless a custom db_query_cache_store is supplied; without
+    // Redis support, db() requires store_ to be set.
     std::optional<db_query_cache_registration> query_cache_{};
 };
 #endif

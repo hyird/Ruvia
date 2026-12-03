@@ -25,10 +25,9 @@
 #include <openssl/evp.h>
 
 #include "borrowed_text.h"
+#include "client_support.h"
 #include "connection_lifecycle.h"
 #include "event_loop.h"
-#include "http_client_pool.h"
-#include "http_header.h"
 #include "redis_codec.h"
 #include "stop_token.h"
 namespace ruvia::detail {
@@ -300,7 +299,7 @@ redis_connection::request_buffer_guard::~request_buffer_guard() noexcept {
     if (content_ == redis_request_content::credential) {
         OPENSSL_cleanse(buffer_.data(), buffer_.size());
     }
-    http_clear_string_retaining_small(buffer_, redis_retained_write_buffer_bytes);
+    clear_string_retaining_small(buffer_, redis_retained_write_buffer_bytes);
 }
 
 bool redis_connection::reusable_idle() noexcept {

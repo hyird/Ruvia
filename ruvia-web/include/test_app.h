@@ -221,6 +221,14 @@ private:
 class test_app final : public dispatch_configuration<test_app> {
 public:
     test_app();
+    // Reuses a caller-owned running event_loop (for example from a shared
+    // event_loop_pool) instead of spawning private event-loop and
+    // blocking-pool threads. The loop must stay valid and driven on another
+    // thread for the lifetime of this test_app; test_app never stops or joins
+    // it.
+    explicit test_app(event_loop loop);
+    explicit test_app(event_loop_pool& pool);
+    explicit test_app(event_loop_pool&&) = delete;
     ~test_app();
 
     test_app(const test_app&) = delete;
@@ -247,9 +255,11 @@ public:
     test_app& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     test_app& trusted_proxies(std::nullptr_t) && = delete;
 
-    // The private worker event loop and handle, so tests can construct and
-    // connect standalone db_client / redis_client / http_client instances on
-    // the exact worker that executes test_app requests and lend them below.
+    // The worker event loop and handle this test_app executes on (its private
+    // loop for the default constructor, or the borrowed external loop), so
+    // tests can construct and connect standalone db_client / redis_client /
+    // http_client instances on the exact worker that executes test_app requests
+    // and lend them below.
     [[nodiscard]] event_loop loop() const& noexcept;
     event_loop loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;

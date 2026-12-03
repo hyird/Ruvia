@@ -17,6 +17,7 @@
 
 #include "borrowed_text.h"
 #include "byte_view.h"
+#include "http3_observation.h"
 #include "http3_request_head.h"
 #include "http_client_response_head.h"
 #include "http_connection_advertisement.h"
@@ -64,22 +65,6 @@ enum class http3_error_code : std::uint64_t {
     qpack_encoder_stream_error = 0x0201,
     qpack_decoder_stream_error = 0x0202,
     datagram_error = 0x33,
-};
-
-// HTTP/3 frame types (RFC 9114 §7.2, RFC 9412 §2, RFC 9218 §7.2). A frame
-// type outside this list, including the reserved ones of §7.2.8, keeps its
-// exact value.
-enum class http3_frame_type : std::uint64_t {
-    data = 0x0,
-    headers = 0x1,
-    cancel_push = 0x3,
-    settings = 0x4,
-    push_promise = 0x5,
-    goaway = 0x7,
-    origin = 0xc,
-    max_push_id = 0xd,
-    priority_update_request = 0xf0700,
-    priority_update_push = 0xf0701,
 };
 
 // Codec input and output driven by the QUIC owner: read_stream(),
@@ -404,48 +389,6 @@ struct http3_stream_output final {
     bool fin_{false};
 };
 
-// A frame header the codec read on a request stream or on the peer's control
-// stream (RFC 9114 §7.1), before the frame's payload is processed.
-// observation_sequence_ counts the observed frame headers of the connection
-// from zero, in the order read_stream() received them. Unknown and reserved
-// types are observed with their exact value. Observation does not imply
-// acceptance: validation and the mandatory error handling still run.
-struct http3_frame_metadata final {
-    std::uint64_t observation_sequence_{0};
-    std::int64_t stream_id_{-1};
-    http3_frame_type type_{http3_frame_type::data};
-    std::uint64_t payload_length_{0};
-};
-
-enum class http3_field_section_kind : std::uint8_t { header,
-    trailer };
-enum class http3_field_observation_phase : std::uint8_t { begin,
-    field,
-    end };
-
-// QPACK decoder facts for one received field section (RFC 9204), not
-// validated request or response fields. begin precedes the first field;
-// field follows QPACK decoding and precedes HTTP validation, including for a
-// field that causes rejection; end means the section decoded completely, not
-// that HTTP semantics accepted it. A blocked section (RFC 9204 §2.1.2) is
-// observed once its dynamic table references resolve. name_/value_ borrow
-// decoder storage only for this callback; both are empty on begin and end.
-struct http3_field_metadata final {
-    std::int64_t stream_id_{-1};
-    http3_field_section_kind section_{http3_field_section_kind::header};
-    std::size_t field_index_{0};
-    http3_field_observation_phase phase_{http3_field_observation_phase::begin};
-    std::string_view name_{};
-    std::string_view value_{};
-};
-
-// Invoked synchronously inside read_stream(), never from next_event().
-// Observers must not mutate, re-enter, move or destroy the connection until
-// read_stream() returns. The context is borrowed for the lifetime of the
-// connection. nullptr disables an observer with no extra work or allocation.
-using http3_frame_observer_type = void (*)(void*, const http3_frame_metadata&) noexcept;
-using http3_field_observer_type = void (*)(void*, const http3_field_metadata&) noexcept;
-
 // Receives returned DATA credit: the application consumed `bytes` of
 // `stream_id`'s payload, so the QUIC owner may extend the stream and
 // connection receive windows by that amount (RFC 9000 §4.1). Called
@@ -515,7 +458,7 @@ public:
 
     // ts_nanoseconds uses one monotonic clock and never decreases.
     [[nodiscard]] http3_transport_result read_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool fin, std::uint64_t ts_nanoseconds);
-    template <detail::http_temporary_owning_range<std::byte> bytes_type>
+    template <detail::temporary_owning_contiguous_range<std::byte> bytes_type>
         requires(!std::same_as<std::remove_cvref_t<bytes_type>, borrowed_span<std::byte>>)
     http3_transport_result read_stream(std::int64_t, bytes_type&&, bool, std::uint64_t) = delete;
     http3_transport_result read_stream(std::int64_t, std::initializer_list<std::byte>, bool, std::uint64_t) = delete;

@@ -24,9 +24,9 @@
 #include "fnv1a.h"
 #include "move_only_function.h"
 #include "task.h"
+#include "worker_dispatcher.h"
 #include "worker_ref.h"
 #include "worker_runtime.h"
-#include "worker_runtime_context.h"
 
 namespace ruvia {
 
@@ -58,6 +58,9 @@ struct event_loop_pool::impl_type final {
             throw std::invalid_argument("event loop queue capacity must be greater than zero");
         }
         const auto pool = resolve_blocking_pool(options.blocking_pool_);
+        if (std::holds_alternative<blocking_pool_options>(options.blocking_pool_)) {
+            owned_blocking_pool_ = pool;
+        }
         loops_.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
             loops_.push_back(std::make_shared<detail::event_loop_state>(options.queue_capacity_, pool));
@@ -129,7 +132,7 @@ struct event_loop_pool::impl_type final {
     [[nodiscard]] std::exception_ptr join() noexcept {
         auto failure = group_.join();
         for (const auto& loop : loops_) {
-            loop->runtime_.wait_for_reservations();
+            loop->dispatcher_.wait_for_reservations();
         }
         const std::lock_guard lock(failure_mutex_);
         if (joined_) {
@@ -139,6 +142,7 @@ struct event_loop_pool::impl_type final {
         return failure;
     }
 
+    std::shared_ptr<blocking_pool> owned_blocking_pool_;
     std::vector<std::shared_ptr<detail::event_loop_state>> loops_;
     worker_group group_;
     std::mutex failure_mutex_;
@@ -156,7 +160,7 @@ event_loop_pool::event_loop_pool(event_loop_pool_options options) :
 
 event_loop_pool::~event_loop_pool() {
     if (std::ranges::any_of(impl_->loops_, [](const auto& loop) {
-        return loop->runtime_.worker().is_current();
+        return loop->worker_.is_current();
     })) {
         std::terminate();
     }
@@ -179,12 +183,23 @@ void event_loop_pool::request_stop() noexcept {
 
 void event_loop_pool::join() {
     if (std::ranges::any_of(impl_->loops_, [](const auto& loop) {
-        return loop->runtime_.worker().is_current();
+        return loop->worker_.is_current();
     })) {
         throw std::logic_error("cannot join an event loop pool from one of its workers");
     }
     impl_->request_stop();
-    if (const auto failure = impl_->join()) {
+    const auto failure = impl_->join();
+    if (impl_->owned_blocking_pool_) {
+        try {
+            impl_->owned_blocking_pool_->join();
+        } catch (...) {
+            if (failure) {
+                report_unhandled_failure("event loop pool", failure);
+            }
+            throw;
+        }
+    }
+    if (failure) {
         std::rethrow_exception(failure);
     }
 }
@@ -323,10 +338,15 @@ void external_context_claim::release(event_loop_state* state_value) noexcept {
 
 attached_context::attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr)> failure) :
     claim_(io_context),
-    runtime_(io_context, queue_capacity, pool),
-    stop_(runtime_),
+    dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, pool)),
+    worker_(worker_dispatcher::make_ref(dispatcher_)),
+    stop_(*dispatcher_),
     failure_(std::move(failure)) {
-    runtime_.enable_external_runner();
+    dispatcher_->enable_external_runner();
+}
+
+attached_context::~attached_context() {
+    dispatcher_->detach_context();
 }
 
 // The callback owner is kept alive by the completion handler until both the
@@ -433,20 +453,23 @@ event_loop_state::event_loop_state(std::size_t queue_capacity, std::shared_ptr<b
     context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = blocking_pool_.get()}),
     io_context_(&owned_runtime().io_context()),
     executor_(io_context_->get_executor()),
-    runtime_(owned_runtime().context()) {}
+    dispatcher_(owned_runtime().dispatcher()),
+    worker_(owned_runtime().worker()) {}
 
 event_loop_state::event_loop_state(worker_runtime& runtime) :
     context_ownership_(std::in_place_type<borrowed_runtime>, &runtime),
     io_context_(&runtime.io_context()),
     executor_(io_context_->get_executor()),
-    runtime_(runtime.context()) {}
+    dispatcher_(runtime.dispatcher()),
+    worker_(runtime.worker()) {}
 
 event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool, move_only_function<void(std::exception_ptr)> failure) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, blocking_pool_.get(), std::move(failure)),
     io_context_(std::addressof(external_context)),
     executor_(external_context.get_executor()),
-    runtime_(std::get_if<attached_context>(&context_ownership_)->runtime_) {}
+    dispatcher_(*std::get_if<attached_context>(&context_ownership_)->dispatcher_),
+    worker_(std::get_if<attached_context>(&context_ownership_)->worker_) {}
 
 void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
     auto& attached = *std::get_if<attached_context>(&context_ownership_);
@@ -460,7 +483,7 @@ void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
         // Releasing the claim can destroy this state together with its chain;
         // the chain then releases its work guard on the still-running context.
         .finalize_ = [this, &attached] {
-        runtime_.detach();
+        dispatcher_.detach_context();
         attached.claim_.release(this);
     },
     });
@@ -479,11 +502,11 @@ void event_loop_state::shutdown_external_context() noexcept {
     }
     stopping_.store(true, std::memory_order_release);
     attached.stop_.abandon();
-    runtime_.detach();
-    runtime_.wait_for_reservations();
+    dispatcher_.detach_context();
+    dispatcher_.wait_for_reservations();
 }
 void event_loop_state::install_shutdown_registration() {
-    if (!runtime_.worker().register_shutdown(shared_from_this(), &event_loop_state::shutdown_registration_)) {
+    if (!worker_.register_shutdown(shared_from_this(), &event_loop_state::shutdown_registration_)) {
         throw std::runtime_error("cannot register an event loop on a stopping worker");
     }
 }
@@ -547,18 +570,18 @@ void event_loop_state::complete_stop_admission() noexcept {
 }
 
 void event_loop_state::schedule_finalize_when_idle() noexcept {
-    if (!runtime_.worker().valid()) {
+    if (!worker_.valid()) {
         return;
     }
     const std::weak_ptr<event_loop_state> weak = weak_from_this();
     try {
-        runtime_.when_idle([weak] {
+        dispatcher_.when_idle([weak] {
             if (const auto idle_state = weak.lock()) {
                 idle_state->retirement_.seal();
             }
         });
     } catch (...) {
-        if (!runtime_.worker().valid()) {
+        if (!worker_.valid()) {
             return;
         }
         fail_teardown_start(std::current_exception());
@@ -566,7 +589,7 @@ void event_loop_state::schedule_finalize_when_idle() noexcept {
 }
 
 void event_loop_state::defer_finalize_stop(std::shared_ptr<event_loop_state> self) noexcept {
-    const auto worker_value = runtime_.worker();
+    const auto worker_value = worker_;
     try {
         // A detached context ran shutdown_external_context(), which
         // already abandoned the stop chain this would finalize.
@@ -634,13 +657,17 @@ bool event_loop::valid() const noexcept {
 }
 
 asio::io_context& event_loop::io_context() const& {
-    if (!state_ || !state_->runtime_.worker().valid()) {
+    if (!state_ || !state_->worker_.valid()) {
         if (state_) {
             throw std::logic_error("event loop execution context is detached");
         }
         throw std::logic_error("cannot access a default-constructed event loop");
     }
     return *state_->io_context_;
+}
+
+asio::io_context& asio_context(const event_loop& loop) {
+    return loop.io_context();
 }
 
 asio::io_context::executor_type event_loop::executor() const {
@@ -650,7 +677,7 @@ asio::io_context::executor_type event_loop::executor() const {
 
 const worker_ref& event_loop::worker() const& noexcept {
     if (state_) {
-        return state_->runtime_.worker();
+        return state_->worker_;
     }
     static const worker_ref empty_worker;
     return empty_worker;
@@ -709,7 +736,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
     };
     cleanup_control control(state_);
     control.task_ = prepare();
-    return state_->runtime_.worker().defer_completion(std::move(control));
+    return state_->worker_.defer_completion(std::move(control));
 }
 
 event_loop_stop_registration event_loop::register_stop_callback(move_only_function<task<void>()> callback_value) const {
@@ -719,10 +746,10 @@ event_loop_stop_registration event_loop::register_stop_callback(move_only_functi
     if (!callback_value) {
         throw std::invalid_argument("event loop stop callback must be callable");
     }
-    if (!state_->runtime_.worker().accepting()) {
+    if (!state_->worker_.accepting()) {
         throw std::runtime_error("cannot register a stop callback on a stopping event loop");
     }
-    auto listener_value = std::make_shared<detail::event_loop_stop_listener>(state_->runtime_.worker(), state_->executor_, std::move(callback_value), state_);
+    auto listener_value = std::make_shared<detail::event_loop_stop_listener>(state_->worker_, state_->executor_, std::move(callback_value), state_);
     listener_value->install_shutdown_registration();
     return event_loop_stop_registration(std::move(listener_value));
 }
@@ -752,7 +779,7 @@ event_loop_attachment::event_loop_attachment(event_loop_attachment&& other) noex
     state_(std::move(other.state_)) {}
 
 bool event_loop_attachment::valid() const noexcept {
-    return state_ != nullptr && state_->runtime_.worker().valid();
+    return state_ != nullptr && state_->worker_.valid();
 }
 
 event_loop event_loop_attachment::loop() const& noexcept {
@@ -764,10 +791,10 @@ void event_loop_attachment::run() & {
     if (!state_value) {
         throw std::logic_error("cannot run an invalid event loop attachment");
     }
-    if (!state_value->runtime_.worker().valid()) {
+    if (!state_value->worker_.valid()) {
         throw std::logic_error("event loop execution context is detached");
     }
-    state_value->runtime_.run();
+    state_value->dispatcher_.run_context({}, {}, {});
 }
 
 void event_loop_attachment::request_stop() noexcept {

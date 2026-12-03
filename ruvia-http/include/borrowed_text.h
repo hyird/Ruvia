@@ -22,18 +22,16 @@ namespace ruvia::detail {
 }
 
 // std::span<const element_type> parameters bind every contiguous range,
-// including temporary std::string, std::vector, and std::array values. Use this
-// shared predicate on deleted overloads of span entry points whose results
-// borrow the input; borrowed ranges (span, string_view) and lvalues still bind.
-template <typename range_type, typename element_type>
-concept http_temporary_owning_range = !std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && !std::ranges::borrowed_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>;
+// including temporary std::string, std::vector, and std::array values. Reuse
+// byte_view.h's shared predicate on deleted overloads of span entry points
+// whose results borrow the input; borrowed ranges and lvalues still bind.
 
 // Zero-copy protocol values frequently retain views into caller-owned character
 // storage. Use this shared predicate on deleted overloads so a temporary owning
 // char container (std::string, std::vector<char>, std::array<char, N>) cannot
 // silently satisfy a std::string_view parameter and leave the returned view dangling.
 template <typename range_type>
-concept http_temporary_owning_char_string = http_temporary_owning_range<range_type, char>;
+concept http_temporary_owning_char_string = temporary_owning_contiguous_range<range_type, char>;
 
 }  // namespace ruvia::detail
 
@@ -193,7 +191,7 @@ public:
     constexpr borrowed_span(range_type&& values) noexcept :
         values_(std::ranges::data(values), std::ranges::size(values)) {}
 
-    template <detail::http_temporary_owning_range<element_type> range_type>
+    template <detail::temporary_owning_contiguous_range<element_type> range_type>
     borrowed_span(range_type&&) = delete;
 
     constexpr borrowed_span(std::initializer_list<element_type>) = delete;
@@ -215,7 +213,7 @@ public:
         return *this;
     }
 
-    template <detail::http_temporary_owning_range<element_type> range_type>
+    template <detail::temporary_owning_contiguous_range<element_type> range_type>
     borrowed_span& operator=(range_type&&) = delete;
 
     constexpr borrowed_span& operator=(std::initializer_list<element_type>) = delete;

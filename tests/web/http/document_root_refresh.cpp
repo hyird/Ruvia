@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -20,9 +22,12 @@
 
 #include "app.h"
 #include "context.h"
+#include "event_loop.h"
 #include "http_server.h"
 #include "http_server_fixture.h"
 #include "middleware.h"
+#include "router.h"
+#include "static_root.h"
 #include "task_scope.h"
 #include "worker_task_fixture.h"
 // A multi-worker application serves a document root that changes while it
@@ -317,4 +322,175 @@ TEST(Ruvia, document_root_refresh_failures_count_once_per_application) {
         return !ec;
     }));
     server.finish();
+}
+
+TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes_on_demand) {
+    const ruvia::test::scoped_temp_directory directory("ruvia-document-root-on-demand");
+    const auto root = directory.path() / "root";
+    const auto retired = directory.path() / "retired";
+    const auto file = root / "hello.txt";
+    fs::create_directories(root);
+    {
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        output << "v1";
+    }
+
+    EXPECT_THROW((void)ruvia::document_root_publisher(fs::path{}), std::invalid_argument);
+    {
+        ruvia::document_root_publisher_options invalid;
+        invalid.refresh_interval_ = std::chrono::milliseconds{-1};
+        EXPECT_THROW((void)ruvia::document_root_publisher(root, std::move(invalid)), std::invalid_argument);
+    }
+
+    ruvia::document_root_publisher_options options;
+    options.refresh_interval_ = std::chrono::milliseconds{0};
+    options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
+    ruvia::document_root_publisher publisher(root, std::move(options));
+
+    EXPECT_TRUE(publisher.valid());
+    EXPECT_EQ(publisher.refresh_interval(), ruvia::timeout_duration{std::chrono::milliseconds{0}});
+    EXPECT_EQ(publisher.generation(), 1U);
+    EXPECT_EQ(publisher.refresh_failures(), 0U);
+    {
+        const auto initial = publisher.snapshot();
+        ASSERT_NE(initial, nullptr);
+        const auto meta = initial->find("hello.txt");
+        ASSERT_TRUE(meta.has_value());
+        EXPECT_EQ(meta->size_, 2U);
+    }
+
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    pool.start();
+    const auto loop = pool.loop(0);
+
+    // Zero refresh interval disables periodic polling: run_periodic_refresh returns immediately.
+    loop.submit(publisher.run_periodic_refresh(loop.worker())).take_value().take_value();
+
+    {
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        output << "version-two";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_EQ(publisher.generation(), 1U);
+    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 2U);
+
+    // Synchronous on-demand refresh detects the change and atomically swaps snapshots.
+    EXPECT_TRUE(publisher.refresh_now());
+    EXPECT_EQ(publisher.generation(), 2U);
+    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 11U);
+    EXPECT_FALSE(publisher.refresh_now());
+    EXPECT_EQ(publisher.generation(), 2U);
+
+    // Async on-demand refresh offloads rebuild to the worker's blocking pool.
+    {
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        output << "version-three-async";
+    }
+    const bool async_changed = loop.submit(publisher.refresh_now(loop.worker())).take_value().take_value();
+    EXPECT_TRUE(async_changed);
+    EXPECT_EQ(publisher.generation(), 3U);
+    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 19U);
+
+    // A failed on-demand refresh keeps the previous complete snapshot and counts the failure.
+    fs::rename(root, retired);
+    EXPECT_FALSE(publisher.refresh_now());
+    EXPECT_EQ(publisher.refresh_failures(), 1U);
+    EXPECT_EQ(publisher.generation(), 3U);
+    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 19U);
+
+    pool.request_stop();
+    pool.join();
+}
+
+TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_and_http_server) {
+    const ruvia::test::scoped_temp_directory directory("ruvia-router-document-root");
+    const auto root = directory.path() / "www";
+    const auto asset = root / "asset.txt";
+    fs::create_directories(root);
+    {
+        std::ofstream output(asset, std::ios::binary | std::ios::trunc);
+        output << "initial-router-doc";
+    }
+
+    ruvia::document_root_publisher_options options;
+    options.refresh_interval_ = std::chrono::milliseconds{0};
+    options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
+    ruvia::document_root_publisher publisher(root, std::move(options));
+
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    pool.start();
+    const auto loop = pool.loop(0);
+
+    std::unique_ptr<ruvia::router> standalone_router;
+    loop.submit([&]() -> ruvia::task<void> {
+        standalone_router = std::make_unique<ruvia::router>(loop.worker());
+        ruvia::document_root_publisher moved_source(publisher);
+        ruvia::document_root_publisher moved_target(std::move(moved_source));
+        EXPECT_FALSE(moved_source.valid());
+        EXPECT_THROW(standalone_router->set_document_root(moved_source), std::invalid_argument);
+        standalone_router->get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("pong");
+        });
+        standalone_router->set_document_root(std::move(moved_target));
+        standalone_router->freeze();
+        EXPECT_THROW(standalone_router->set_document_root(publisher), std::logic_error);
+        co_return;
+    }())
+        .take_value()
+        .take_value();
+
+    auto& io = ruvia::test::new_test_io_context();
+    ruvia::test::tcp_port_reservation port(io);
+    const auto endpoint = port.endpoint();
+
+    std::unique_ptr<ruvia::http_server> server;
+    loop.submit([&]() -> ruvia::task<void> {
+        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                                .request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await standalone_router->dispatch(stream);
+        },
+                                                            });
+        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        co_await server->start();
+    }())
+        .take_value()
+        .take_value();
+
+    const auto ping = exchange(io, endpoint, "/api/ping");
+    EXPECT_TRUE(ping.starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(ping.ends_with("pong"));
+
+    const auto initial_resp = exchange(io, endpoint, "/asset.txt");
+    EXPECT_TRUE(initial_resp.starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(initial_resp.ends_with("initial-router-doc"));
+
+    const auto missing = exchange(io, endpoint, "/missing.txt");
+    EXPECT_TRUE(missing.starts_with("HTTP/1.1 404"));
+
+    // Updating the file on disk does not take effect until refresh_now() runs.
+    {
+        const auto staged = root / ".asset.txt.next";
+        std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+        output << "updated-on-demand-router-doc";
+        output.close();
+        fs::rename(staged, asset);
+    }
+    const auto before_refresh = exchange(io, endpoint, "/asset.txt");
+    EXPECT_TRUE(before_refresh.starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(before_refresh.ends_with("initial-router-doc"));
+
+    EXPECT_TRUE(publisher.refresh_now());
+    const auto after_refresh = exchange(io, endpoint, "/asset.txt");
+    EXPECT_TRUE(after_refresh.starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(after_refresh.ends_with("updated-on-demand-router-doc"));
+
+    loop.submit([&]() -> ruvia::task<void> {
+        co_await server->shutdown();
+        server.reset();
+        standalone_router.reset();
+    }())
+        .take_value()
+        .take_value();
+    pool.request_stop();
+    pool.join();
 }

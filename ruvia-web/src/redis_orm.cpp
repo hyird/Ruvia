@@ -18,8 +18,6 @@
 
 #include "connection_lifecycle.h"
 #include "decimal_text.h"
-#include "http_client_pool.h"
-#include "http_header.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
 

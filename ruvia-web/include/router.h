@@ -2,6 +2,7 @@
 
 #include <array>
 #include <concepts>
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -24,6 +25,7 @@ namespace ruvia {
 
 class request_stream;
 class http_client;
+class document_root_publisher;
 #ifdef RUVIA_ENABLE_DATABASE
 class db_client;
 #endif
@@ -279,6 +281,15 @@ public:
     }
     template <typename state_type>
     router& bind_worker_state(state_type&) && = delete;
+
+    // Mounts a document-root publisher onto this standalone router before
+    // freeze(). Unmatched requests check the publisher's latest snapshot before
+    // falling back to on_not_found(); snapshot updates take effect atomically
+    // between requests. Pass nullptr to clear.
+    router& set_document_root(document_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
+    router& set_document_root(document_root_publisher) && = delete;
+    router& set_document_root(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
+    router& set_document_root(std::nullptr_t) && = delete;
 
     // Compiles the shared route/method/parameter/middleware engine and creates
     // this worker's middleware once. Failure leaves configuration editable;

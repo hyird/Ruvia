@@ -13,11 +13,14 @@ set(ruvia_web_sources
     src/document_root_publisher.cpp
     src/env.cpp
     src/file_response.cpp
+    src/http1_body_reader.cpp
     src/http1_client_exchange.cpp
+    src/http1_response_writer.cpp
     src/http1_server_session.cpp
     src/http_client.cpp
     src/http_client_advertisement.cpp
     src/http_client_connection.cpp
+    src/http_client_context_pipe.cpp
     src/http_client_pool.cpp
     src/http_client_request.cpp
     src/http_client_response.cpp
@@ -41,6 +44,7 @@ set(ruvia_web_sources
     src/server_listener.cpp
     src/server_options.cpp
     src/server_socket_stream.cpp
+    src/session.cpp
     src/static_root.cpp
     src/streaming.cpp
     src/tcp_client.cpp
@@ -49,6 +53,7 @@ set(ruvia_web_sources
     src/tls_server.cpp
     src/web_worker_runtime.cpp
     src/websocket.cpp
+    src/websocket_session.cpp
     src/windows_acceptor.cpp
     src/worker_capabilities.cpp
     src/worker_connections.cpp
@@ -75,17 +80,15 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         src/db_migration.cpp
         src/db_pool.cpp
         src/db_query.cpp
+        src/db_query_cache.cpp
         src/db_query_compiler.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
         src/db_slot_socket.cpp
         src/db_transaction.cpp
+        src/worker_capabilities_db.cpp
     )
-    # The database query-result cache stores rows in Redis.
-    if(RUVIA_ENABLE_REDIS)
-        list(APPEND ruvia_web_sources src/db_query_cache.cpp)
-    endif()
 endif()
 if(RUVIA_ENABLE_MARIADB)
     list(APPEND ruvia_web_sources
@@ -105,7 +108,7 @@ if(RUVIA_ENABLE_REDIS)
         src/redis_orm.cpp
         src/redis_pool.cpp
         src/redis_subscription.cpp
-        src/session.cpp
+        src/worker_capabilities_redis.cpp
     )
 endif()
 if(RUVIA_ENABLE_JWT)
@@ -166,6 +169,7 @@ set(ruvia_web_headers
     include/security_middleware.h
     include/server_connection.h
     include/server_observation.h
+    include/session.h
     include/static_root.h
     include/streaming.h
     include/tcp_client.h
@@ -178,11 +182,13 @@ set(ruvia_web_headers
 )
 if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
     list(APPEND ruvia_web_headers
+        include/db_config.h
         include/db_entity.h
         include/db_entity_codec.h
         include/db_executor.h
         include/db_migration.h
         include/db_query.h
+        include/db_query_cache_store.h
         include/db_repository.h
         include/db_schema.h
         include/db_sql_scan.h
@@ -190,9 +196,9 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
 endif()
 if(RUVIA_ENABLE_REDIS)
     list(APPEND ruvia_web_headers
+        include/redis_config.h
         include/redis_executor.h
         include/redis_orm.h
-        include/session.h
     )
 endif()
 if(RUVIA_ENABLE_JWT)

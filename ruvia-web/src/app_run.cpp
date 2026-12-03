@@ -252,11 +252,11 @@ private:
         };
 
         if (state_.document_root_config_.has_value()) {
-            // Refreshing the index reads the filesystem on the blocking pool.
-            if (!state_.blocking_pool_.has_value()) {
+            const auto& document_root = *state_.document_root_config_;
+            // Periodic refresh reads the filesystem on the blocking pool.
+            if (document_root.refresh_interval_.value().count() > 0 && !state_.blocking_pool_.has_value()) {
                 throw std::invalid_argument("document root refresh cannot run while the blocking pool is disabled");
             }
-            const auto& document_root = *state_.document_root_config_;
             // Precompressed variants are negotiated by the compression policy,
             // so without it the refresher never builds them.
             const auto precompression = prepared_options.compression_.has_value() ? document_root.precompression_ : detail::static_root_precompression_options{};

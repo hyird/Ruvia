@@ -18,11 +18,11 @@
 #include <variant>
 #include <vector>
 
+#include "client_support.h"
 #include "connection_lifecycle.h"
 #include "db_executor.h"
 #include "decimal_text.h"
 #include "event_loop.h"
-#include "http_client_pool.h"
 #include "startup_config.h"
 #include "stop_token.h"
 

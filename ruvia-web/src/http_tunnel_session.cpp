@@ -2,22 +2,50 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <new>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
+#include <asio/buffer.hpp>
+#include <asio/cancellation_signal.hpp>
+#include <asio/write.hpp>
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include "asio_bridge.h"
+#include "byte_view.h"
 #include "connection_lifecycle.h"
+#include "connection_scanner.h"
+#include "duplex_byte_transport.h"
+#include "inbound_buffer.h"
+#include "inbound_buffer_ops.h"
+#include "io_operation.h"
+#include "operation_scope.h"
+#include "server_options.h"
 #include "task.h"
+#include "transport_stream_end.h"
 #include "worker_ref.h"
+
 namespace ruvia::detail {
+namespace {
+
+constexpr const char* tunnel_lane_in_progress = "HTTP tunnel operation already in progress on this direction";
+
+void throw_if_tunnel_interrupted(void* raw) {
+    static_cast<operation_interrupt*>(raw)->throw_if_interrupted();
+}
+
+}  // namespace
 
 const std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> tls_tunnel_output::bio_method_ = [] {
     std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "Ruvia TLS tunnel output"), &BIO_meth_free);
@@ -192,6 +220,269 @@ task_scope::join_operation tls_tunnel_output::join() {
     stopping_ = true;
     available_.notify();
     return tasks_.join();
+}
+
+// A write in flight is not idle: the transport's write timeouts bound it.
+// Its end renews the idle clock.
+class http_tunnel_session_core::write_activity final {
+public:
+    explicit write_activity(http_tunnel_session_core& owner) noexcept :
+        owner_(owner) {
+        ++owner_.writes_in_flight_;
+    }
+    ~write_activity() {
+        --owner_.writes_in_flight_;
+        owner_.last_transfer_ms_ = steady_stamp_ms();
+    }
+    write_activity(const write_activity&) = delete;
+    write_activity& operator=(const write_activity&) = delete;
+
+private:
+    http_tunnel_session_core& owner_;
+};
+
+http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending) :
+    transport_(transport),
+    worker_(worker_value),
+    read_reservation_(inbound),
+    pending_reservation_(inbound),
+    delivered_reservation_(inbound) {
+    operations_.bind_worker(worker_value);
+    if (!pending.empty()) {
+        try {
+            inbound_append(pending_, pending_reservation_, pending);
+        } catch (...) {
+            transport_.abort();
+            throw;
+        }
+    }
+}
+
+void http_tunnel_session_core::abort(bool malformed) noexcept {
+    aborted_ = true;
+    transport_.abort(malformed);
+}
+
+task<void> http_tunnel_session_core::finish(operation_options operation) {
+    if (!ended_) {
+        operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk_default, "HTTP tunnel finish");
+        const write_activity activity(*this);
+        const auto error = co_await transport_.write_bytes({}, http_stream_end::end);
+        interrupt.throw_if_interrupted();
+        if (error) {
+            throw inbound_transport_error(error, "HTTP tunnel finish");
+        }
+        ended_ = true;
+    }
+}
+
+void http_tunnel_session_core::watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
+    if (timeout.has_value()) {
+        idle_timeout_ms_ = timeout->value().count();
+        scanner.register_periodic_check(idle_check_, this, &idle_tick);
+    }
+}
+
+task<void> http_tunnel_session_core::drain() {
+    inbound_discard(delivered_, delivered_reservation_);
+    while (!receive_ended_) {
+        receive_ended_ = !(co_await read_some());
+    }
+}
+
+operation_scope::join_operation http_tunnel_session_core::join() {
+    if (read_active_ || write_active_) {
+        abort();
+    }
+    return operations_.close_and_join();
+}
+
+void http_tunnel_session_core::idle_tick(void* raw, std::int64_t now) noexcept {
+    auto& self = *static_cast<http_tunnel_session_core*>(raw);
+    if (!self.aborted_ && self.writes_in_flight_ == 0 && now - self.last_transfer_ms_ >= self.idle_timeout_ms_) {
+        self.abort();
+    }
+}
+
+void http_tunnel_session_core::wake_read(void* raw) noexcept {
+    static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
+}
+
+void http_tunnel_session_core::abort_thunk_default(void* raw) noexcept {
+    static_cast<http_tunnel_session_core*>(raw)->abort();
+}
+
+void http_tunnel_session_core::require_active() const {
+    if (!worker_.is_current()) {
+        std::terminate();
+    }
+    if (!operations_.active()) {
+        throw std::logic_error("HTTP tunnel session has expired");
+    }
+}
+
+task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    owner_value.require_active();
+    return owner_value.operations_.attach(owner_value.read_chunk(std::move(operation)));
+}
+
+task<void> http_tunnel_session_core::write_thunk(void* raw, std::string&& bytes_value, operation_options operation) {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    owner_value.require_active();
+    if (owner_value.ended_) {
+        throw std::logic_error("HTTP tunnel send direction has ended");
+    }
+    return owner_value.operations_.attach(owner_value.write_chunk(std::move(bytes_value), std::move(operation)));
+}
+
+task<void> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    owner_value.require_active();
+    return owner_value.operations_.attach(owner_value.finish_output(std::move(operation)));
+}
+
+void http_tunnel_session_core::abort_thunk(void* raw, bool malformed) noexcept {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    if (!owner_value.worker_.is_current()) {
+        std::terminate();
+    }
+    if (owner_value.operations_.active()) {
+        owner_value.abort(malformed);
+    }
+}
+
+task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram_thunk(void* raw, operation_options operation) {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    owner_value.require_active();
+    return owner_value.operations_.attach(owner_value.read_datagram(std::move(operation)));
+}
+
+task<bool> http_tunnel_session_core::write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
+    auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
+    owner_value.require_active();
+    return owner_value.operations_.attach(owner_value.write_datagram(bytes, std::move(operation)));
+}
+
+task<bool> http_tunnel_session_core::read_some() {
+    if (!pending_.empty()) {
+        inbound_discard(pending_, pending_reservation_);
+        co_return true;
+    }
+    read_buffer_.clear();
+    const bool more = co_await transport_.read_more_string(read_buffer_, duplex_read_check{}, asio::cancellation_slot{}, &read_reservation_);
+    last_transfer_ms_ = steady_stamp_ms();
+    co_return more;
+}
+
+// The returned view borrows delivered_ (preread input) or read_buffer_
+// until the next read starts; an empty chunk is never returned.
+task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_chunk(operation_options operation) {
+    auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
+    inbound_discard(delivered_, delivered_reservation_);
+    operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
+    if (!pending_.empty()) {
+        delivered_reservation_.swap(pending_reservation_);
+        delivered_ = std::exchange(pending_, std::string{});
+        co_return as_bytes(std::string_view(delivered_));
+    }
+    while (!receive_ended_) {
+        interrupt.throw_if_interrupted();
+        read_buffer_.clear();
+        const bool has_more = co_await transport_.read_more_string(read_buffer_, duplex_read_check{&interrupt, &throw_if_tunnel_interrupted}, read_cancellation_.slot(), &read_reservation_);
+        last_transfer_ms_ = steady_stamp_ms();
+        if (!has_more) {
+            receive_ended_ = true;
+        } else if (!read_buffer_.empty()) {
+            co_return as_bytes(std::string_view(read_buffer_));
+        }
+    }
+    co_return std::nullopt;
+}
+
+task<void> http_tunnel_session_core::write_chunk(std::string bytes_value, operation_options operation) {
+    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    if (ended_) {
+        throw std::logic_error("HTTP tunnel send direction has ended");
+    }
+    operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk_default, "HTTP tunnel write");
+    const write_activity activity(*this);
+    const auto error = co_await transport_.write_bytes(bytes_value, http_stream_end::keep_open);
+    interrupt.throw_if_interrupted();
+    if (error) {
+        throw inbound_transport_error(error, "HTTP tunnel write");
+    }
+}
+
+task<void> http_tunnel_session_core::finish_output(operation_options operation) {
+    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    co_await finish(std::move(operation));
+}
+
+task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram(operation_options operation) {
+    auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
+    inbound_discard(delivered_, delivered_reservation_);
+    operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
+    if (!pending_.empty()) {
+        pending_reservation_.clear();
+        co_return http_tunnel_input{std::exchange(pending_, std::string{}), false};
+    }
+    if (receive_ended_) {
+        co_return std::nullopt;
+    }
+    auto input = co_await transport_.read_datagram(duplex_read_check{&interrupt, &throw_if_tunnel_interrupted}, read_cancellation_.slot());
+    last_transfer_ms_ = steady_stamp_ms();
+    if (!input) {
+        receive_ended_ = true;
+    }
+    co_return input;
+}
+
+task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, operation_options operation) {
+    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    if (ended_) {
+        throw std::logic_error("HTTP tunnel send direction has ended");
+    }
+    operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk_default, "HTTP tunnel write");
+    const write_activity activity(*this);
+    try {
+        const bool sent = co_await transport_.write_datagram(bytes);
+        interrupt.throw_if_interrupted();
+        co_return sent;
+    } catch (...) {
+        interrupt.throw_if_interrupted();
+        throw;
+    }
+}
+
+task<void> finish_tunnel_session_core(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
+    if (failure != nullptr) {
+        session_value.abort();
+    } else if (!session_value.aborted()) {
+        struct drain_deadline final {
+            http_tunnel_session_core& session_;
+            std::int64_t deadline_;
+            connection_scanner::periodic_check_registration registration_;
+            static void tick(void* raw, std::int64_t now) noexcept {
+                auto& self = *static_cast<drain_deadline*>(raw);
+                if (now >= self.deadline_) {
+                    self.session_.abort();
+                }
+            }
+        } deadline{session_value, steady_deadline_ms(steady_stamp_ms(), timeout.value()), {}};
+        scanner.register_periodic_check(deadline.registration_, &deadline, &drain_deadline::tick);
+        try {
+            co_await session_value.finish();
+            co_await session_value.drain();
+        } catch (...) {
+            session_value.abort();
+        }
+    }
+    co_await session_value.join();
+    if (failure != nullptr) {
+        sink_value.invoke(remote, failure);
+        std::rethrow_exception(failure);
+    }
 }
 
 }  // namespace ruvia::detail

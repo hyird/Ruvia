@@ -13,7 +13,6 @@
 
 #include "delivery_result.h"
 #include "move_only_function.h"
-#include "worker_timer.h"
 
 namespace ruvia {
 

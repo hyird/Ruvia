@@ -3,9 +3,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -13,6 +16,7 @@
 #include "connection_lifecycle.h"
 #include "failure_report.h"
 #include "server_options.h"
+#include "startup_config.h"
 #include "static_root.h"
 #include "static_root_index.h"
 #include "stop_token.h"
@@ -32,6 +36,41 @@ using snapshot_owner = std::unique_ptr<static_root>;
     return document_root_snapshot(std::move(owner));
 }
 
+[[nodiscard]] document_root_snapshot build_initial_snapshot(const std::filesystem::path& root, const static_root_config_storage& config, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
+    auto initial = static_root_access::make(root, config);
+    static_root_access::install_resident_bodies(*initial, nullptr, resident);
+    static_root_access::install_precompressed_variants(*initial, nullptr, precompression);
+    return share_snapshot(std::move(initial));
+}
+
+[[nodiscard]] snapshot_owner rebuild_candidate_if_changed(const std::filesystem::path& root, const document_root_snapshot& previous) {
+    auto built = static_root_access::make(root, static_root_access::copy_config(*previous));
+    if (static_root_access::fingerprint(*built) == static_root_access::fingerprint(*previous) && static_root_access::same_snapshot(*built, *previous)) {
+        built.reset();
+    }
+    return built;
+}
+
+[[nodiscard]] snapshot_owner install_snapshot_variants(snapshot_owner candidate, const document_root_snapshot& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
+    static_root_access::install_resident_bodies(*candidate, previous.get(), resident);
+    static_root_access::install_precompressed_variants(*candidate, previous.get(), precompression);
+    return candidate;
+}
+
+[[nodiscard]] static_root_precompression_options make_precompression_options(const document_root_publisher_options& options) {
+    ensure_positive_size(options.precompress_min_bytes_, "document root precompression minimum size must be greater than zero");
+    if (options.precompress_max_bytes_ < options.precompress_min_bytes_) {
+        throw std::invalid_argument("document root precompression maximum size must not be smaller than the minimum size");
+    }
+    return static_root_precompression_options{
+        .gzip_ = options.precompress_gzip_,
+        .brotli_ = options.precompress_brotli_,
+        .zstd_ = options.precompress_zstd_,
+        .min_bytes_ = options.precompress_min_bytes_,
+        .max_bytes_ = options.precompress_max_bytes_,
+    };
+}
+
 }  // namespace
 
 document_root_publisher::document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, timeout_duration interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
@@ -39,12 +78,8 @@ document_root_publisher::document_root_publisher(const std::filesystem::path& ro
     interval_(interval),
     precompression_(precompression),
     resident_(resident),
-    mailboxes_(worker_count) {
-    auto initial = static_root_access::make(root, config);
-    static_root_access::install_resident_bodies(*initial, nullptr, resident_);
-    static_root_access::install_precompressed_variants(*initial, nullptr, precompression_);
-    current_ = share_snapshot(std::move(initial));
-}
+    current_(build_initial_snapshot(root, config, precompression_, resident_)),
+    mailboxes_(worker_count) {}
 
 document_root_publisher::~document_root_publisher() = default;
 
@@ -94,11 +129,7 @@ task<void> document_root_publisher::refresh(const worker_ref& worker, const http
         // The unchanged-snapshot comparison walks every entry, so it runs on
         // the pool with the rebuild; an unchanged root yields no candidate.
         auto rebuilt = co_await ruvia::run_blocking(worker, [previous, root = root_] {
-            auto built = static_root_access::make(root, static_root_access::copy_config(*previous));
-            if (static_root_access::fingerprint(*built) == static_root_access::fingerprint(*previous) && static_root_access::same_snapshot(*built, *previous)) {
-                built.reset();
-            }
-            return built;
+            return rebuild_candidate_if_changed(root, previous);
         }, {.stop_token_ = stop});
         if (!rebuilt.completed()) {
             // A refresh is transactional: keep serving the last complete
@@ -125,9 +156,7 @@ task<void> document_root_publisher::refresh(const worker_ref& worker, const http
     if (precompression_.enabled() || resident_.enabled()) {
         try {
             auto prepared = co_await ruvia::run_blocking(worker, [candidate = std::move(candidate), previous, precompression = precompression_, resident = resident_]() mutable {
-                static_root_access::install_resident_bodies(*candidate, previous.get(), resident);
-                static_root_access::install_precompressed_variants(*candidate, previous.get(), precompression);
-                return std::move(candidate);
+                return install_snapshot_variants(std::move(candidate), previous, precompression, resident);
             }, {.stop_token_ = stop});
             if (!prepared.completed()) {
                 if (prepared.failed()) {
@@ -197,6 +226,9 @@ task<void> static_root_runtime::refresh(const stop_token& stop) {
         std::terminate();
     }
     const auto interval = publisher_->interval();
+    if (interval.value().count() <= 0) {
+        co_return;
+    }
     for (;;) {
         if (!http_server_worker_running(state_)) {
             co_return;
@@ -228,4 +260,197 @@ task<void> static_root_runtime::refresh(const stop_token& stop) {
     }
 }
 
+standalone_document_root_publisher_state::standalone_document_root_publisher_state(const std::filesystem::path& root, const document_root_publisher_options& options) :
+    root_(root),
+    interval_(options.refresh_interval_),
+    precompression_(make_precompression_options(options)),
+    resident_{
+        .max_file_bytes_ = options.static_options_.resident_max_bytes_.value_or(std::size_t{64} * 1024),
+        .budget_bytes_ = options.static_options_.resident_budget_bytes_.value_or(std::size_t{16} * 1024 * 1024),
+    } {
+    if (root_.empty()) {
+        throw std::invalid_argument("document root must not be empty");
+    }
+    if (interval_.value().count() < 0) {
+        throw std::invalid_argument("document root refresh interval must not be negative");
+    }
+    validate_static_root_options(options.static_options_);
+    const auto stored_config = store_validated_static_root_config(options.static_options_);
+    current_ = build_initial_snapshot(root_, stored_config, precompression_, resident_);
+}
+
+document_root_snapshot standalone_document_root_publisher_state::snapshot() const {
+    std::lock_guard lock(snapshot_mutex_);
+    return current_;
+}
+
+void standalone_document_root_publisher_state::record_failure(std::exception_ptr failure) noexcept {
+    failures_.fetch_add(1, std::memory_order_relaxed);
+    ruvia::report_unhandled_failure("document root refresh", std::move(failure));
+}
+
+void standalone_document_root_publisher_state::publish(document_root_snapshot next) noexcept {
+    document_root_snapshot retired;
+    {
+        std::lock_guard lock(snapshot_mutex_);
+        retired = std::move(current_);
+        current_ = std::move(next);
+        generation_.fetch_add(1, std::memory_order_release);
+    }
+}
+
+bool standalone_document_root_publisher_state::refresh_sync() {
+    std::lock_guard refresh_lock(refresh_mutex_);
+    const auto previous = snapshot();
+    try {
+        auto candidate = rebuild_candidate_if_changed(root_, previous);
+        if (candidate == nullptr) {
+            return false;
+        }
+        if (precompression_.enabled() || resident_.enabled()) {
+            candidate = install_snapshot_variants(std::move(candidate), previous, precompression_, resident_);
+        }
+        publish(share_snapshot(std::move(candidate)));
+        return true;
+    } catch (...) {
+        record_failure(std::current_exception());
+        return false;
+    }
+}
+
+task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop) {
+    if (stop.stop_requested() || !worker.accepting()) {
+        co_return false;
+    }
+    const auto previous = self->snapshot();
+    snapshot_owner candidate(nullptr);
+    try {
+        auto rebuilt = co_await ruvia::run_blocking(worker, [previous, root = self->root_] {
+            return rebuild_candidate_if_changed(root, previous);
+        }, {.stop_token_ = stop});
+        if (!rebuilt.completed()) {
+            if (rebuilt.failed()) {
+                self->record_failure(rebuilt.error());
+            }
+            co_return false;
+        }
+        candidate = std::move(rebuilt).take_value();
+    } catch (...) {
+        self->record_failure(std::current_exception());
+        co_return false;
+    }
+
+    if (candidate == nullptr || stop.stop_requested()) {
+        co_return false;
+    }
+
+    if (self->precompression_.enabled() || self->resident_.enabled()) {
+        try {
+            auto prepared = co_await ruvia::run_blocking(worker, [candidate = std::move(candidate), previous, precompression = self->precompression_, resident = self->resident_]() mutable {
+                return install_snapshot_variants(std::move(candidate), previous, precompression, resident);
+            }, {.stop_token_ = stop});
+            if (!prepared.completed()) {
+                if (prepared.failed()) {
+                    self->record_failure(prepared.error());
+                }
+                co_return false;
+            }
+            candidate = std::move(prepared).take_value();
+        } catch (...) {
+            self->record_failure(std::current_exception());
+            co_return false;
+        }
+        if (stop.stop_requested()) {
+            co_return false;
+        }
+    }
+
+    try {
+        self->publish(share_snapshot(std::move(candidate)));
+        co_return true;
+    } catch (...) {
+        self->record_failure(std::current_exception());
+        co_return false;
+    }
+}
+
+task<void> standalone_document_root_publisher_state::run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop) {
+    const auto interval = self->interval();
+    if (interval.value().count() <= 0) {
+        co_return;
+    }
+    for (;;) {
+        if (stop.stop_requested() || !worker.accepting()) {
+            co_return;
+        }
+        if (co_await sleep_for(worker, interval, stop) == sleep_status::stop_requested) {
+            co_return;
+        }
+        if (stop.stop_requested() || !worker.accepting()) {
+            co_return;
+        }
+        (void)co_await refresh_async(self, worker, stop);
+    }
+}
+
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+namespace {
+
+[[nodiscard]] detail::standalone_document_root_publisher_state& require_publisher_state(const std::shared_ptr<detail::standalone_document_root_publisher_state>& state) {
+    if (!state) {
+        throw std::logic_error("document_root_publisher is empty");
+    }
+    return *state;
+}
+
+}  // namespace
+
+document_root_publisher::document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options) :
+    state_(std::make_shared<detail::standalone_document_root_publisher_state>(root, options)) {}
+
+document_root_publisher::~document_root_publisher() = default;
+
+std::filesystem::path document_root_publisher::path() const {
+    return require_publisher_state(state_).path();
+}
+
+timeout_duration document_root_publisher::refresh_interval() const noexcept {
+    return state_ ? state_->interval() : timeout_duration{};
+}
+
+std::size_t document_root_publisher::refresh_failures() const noexcept {
+    return state_ ? state_->failures() : 0;
+}
+
+std::uint64_t document_root_publisher::generation() const noexcept {
+    return state_ ? state_->generation() : 0;
+}
+
+std::shared_ptr<const static_root> document_root_publisher::snapshot() const {
+    return require_publisher_state(state_).snapshot();
+}
+
+bool document_root_publisher::refresh_now() {
+    return require_publisher_state(state_).refresh_sync();
+}
+
+task<bool> document_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {
+    (void)require_publisher_state(state_);
+    if (!worker.valid()) {
+        throw std::invalid_argument("document root refresh requires a valid worker");
+    }
+    return detail::standalone_document_root_publisher_state::refresh_async(state_, worker, stop);
+}
+
+task<void> document_root_publisher::run_periodic_refresh(const worker_ref& worker, const stop_token& stop) {
+    (void)require_publisher_state(state_);
+    if (!worker.valid()) {
+        throw std::invalid_argument("document root refresh requires a valid worker");
+    }
+    return detail::standalone_document_root_publisher_state::run_periodic(state_, worker, stop);
+}
+
+}  // namespace ruvia

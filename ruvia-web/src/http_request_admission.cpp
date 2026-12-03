@@ -22,6 +22,7 @@
 #include "server_options.h"
 #include "static_root_index.h"
 #include "task.h"
+#include "tls.h"
 #include "worker_ref.h"
 
 namespace ruvia::detail {

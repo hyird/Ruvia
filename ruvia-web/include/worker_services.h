@@ -179,6 +179,30 @@ public:
     {
     }
 
+#if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
+    constexpr worker_client_registry_view(http_client_registry& http_clients
+#ifdef RUVIA_ENABLE_DATABASE
+        ,
+        db_registry* databases
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+        ,
+        redis_registry* redis
+#endif
+        ) noexcept :
+        http_clients_(&http_clients)
+#ifdef RUVIA_ENABLE_DATABASE
+        ,
+        databases_(databases)
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+        ,
+        redis_(redis)
+#endif
+    {
+    }
+#endif
+
     explicit constexpr worker_client_registry_view(const borrowed_clients& borrowed) noexcept :
         borrowed_(&borrowed) {}
 

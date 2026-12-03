@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include "lifetimebound.h"
@@ -57,10 +58,15 @@ public:
     using deadline_kind_type = typename policy_type::deadline_kind_type;
     using cancellation_target_type = worker_cancellation_target<slot_pool>;
 
+    static constexpr unsigned slot_index_bits = 16;
+    static constexpr std::size_t max_slot_count = std::size_t{1} << slot_index_bits;
+    static constexpr std::uint64_t slot_index_mask = (std::uint64_t{1} << slot_index_bits) - 1;
+    static constexpr std::uint64_t max_cancellation_generation = (std::uint64_t{1} << (64 - slot_index_bits)) - 1;
+
     slot_pool(owner_type& owner_value RUVIA_LIFETIMEBOUND, std::size_t slot_count, const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
         owner_(owner_value),
         worker_(worker_value),
-        slots_(slot_count),
+        slots_(checked_slot_count(slot_count)),
         scheduler_(slot_count, worker_),
         cancellation_target_(make_worker_cancellation_target(*this, worker_)) {}
 
@@ -120,16 +126,8 @@ public:
     // Leases a free slot without waiting; nullopt while every slot is leased
     // or the pool is closing. A free slot is exactly what acquire() leases
     // without suspending.
-    [[nodiscard]] std::optional<std::size_t> try_acquire() {
-        auto acquire = scheduler_.acquire();
-        if (!acquire.await_ready()) {
-            return std::nullopt;
-        }
-        const auto result_value = acquire.await_resume();
-        if (!result_value.has_value()) {
-            return std::nullopt;
-        }
-        return result_value.value();
+    [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept {
+        return scheduler_.try_acquire();
     }
 
     // A release that names no live lease is a caller bug and cannot be
@@ -189,7 +187,7 @@ public:
     class cancellation_guard final {
     public:
         cancellation_guard(slot_pool& pool, std::size_t slot, const stop_token& stop_token_value) :
-            registration_(pool.cancellation_target_, pool.slots_[slot].cancellation_id_) {
+            registration_(pool.cancellation_target_, pool.slots_[slot].cancellation_id_, pool.next_cancellation_id(slot)) {
             pool.reset_abort(slot);
             registration_.arm(stop_token_value);
         }
@@ -215,17 +213,18 @@ public:
         if (cancellation_id == 0) {
             return;
         }
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
-            auto& slot = slots_[index];
-            if (slot.cancellation_id_ != cancellation_id) {
-                continue;
-            }
-            slot.cancellation_id_ = 0;
-            if (slot.abort_reason_ != pool_slot_abort_reason::closing) {
-                slot.abort_reason_ = pool_slot_abort_reason::cancelled;
-                policy_type::cancel_slot(owner_, index);
-            }
+        const auto index = static_cast<std::size_t>(cancellation_id & slot_index_mask);
+        if (index >= slots_.size()) {
             return;
+        }
+        auto& slot = slots_[index];
+        if (slot.cancellation_id_ != cancellation_id) {
+            return;
+        }
+        slot.cancellation_id_ = 0;
+        if (slot.abort_reason_ != pool_slot_abort_reason::closing) {
+            slot.abort_reason_ = pool_slot_abort_reason::cancelled;
+            policy_type::cancel_slot(owner_, index);
         }
     }
 
@@ -350,11 +349,28 @@ private:
         std::size_t size_;
     };
 
+    [[nodiscard]] static std::size_t checked_slot_count(std::size_t slot_count) {
+        if (slot_count > max_slot_count) {
+            throw std::invalid_argument("slot pool size exceeds maximum addressable slot count");
+        }
+        return slot_count;
+    }
+
+    // Packs a non-zero 48-bit monotonic generation with the 16-bit slot index
+    // so cancel_operation_by_id() locates the target slot in O(1).
+    [[nodiscard]] std::uint64_t next_cancellation_id(std::size_t slot) noexcept {
+        if (++next_cancellation_generation_ > max_cancellation_generation) {
+            next_cancellation_generation_ = 1;
+        }
+        return (next_cancellation_generation_ << slot_index_bits) | static_cast<std::uint64_t>(slot);
+    }
+
     owner_type& owner_;
     const worker_ref& worker_;
     slot_array slots_;
     pool_lease_scheduler scheduler_;
     std::shared_ptr<cancellation_target_type> cancellation_target_;
+    std::uint64_t next_cancellation_generation_{0};
 };
 
 }  // namespace ruvia

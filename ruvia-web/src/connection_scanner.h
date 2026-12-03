@@ -14,6 +14,7 @@
 
 #include "stop_token.h"
 #include "worker_ref.h"
+#include "worker_timer.h"
 
 // Worker-local connection timeouts: per-phase inactivity and completion
 // deadlines, the write stall clock, graceful drain requests, and eviction of

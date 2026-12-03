@@ -27,6 +27,7 @@
 #include "borrowed_text.h"
 #include "controller.h"
 #include "middleware.h"
+#include "redis_executor.h"
 
 namespace {
 

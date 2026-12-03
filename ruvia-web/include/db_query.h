@@ -39,9 +39,7 @@ struct db_query_plan;
 struct qualified_expression_importer;
 struct db_expr_tree;
 class db_owned_expression;
-#ifdef RUVIA_ENABLE_REDIS
 class db_query_cache_state;
-#endif
 }  // namespace detail
 
 enum class db_data_type : unsigned char { inferred,
@@ -1092,7 +1090,7 @@ private:
     template <typename>
     friend class db_command_set;
     friend struct detail::db_query_plan;
-    template <typename, typename>
+    template <typename>
     friend class db_query_builder;
     db_statement(std::string sql, std::vector<db_value> params, bool rows) :
         sql_(std::move(sql)),
@@ -1244,16 +1242,14 @@ private:
     friend class detail::db_relation_plan;
     friend struct detail::qualified_expression_importer;
     friend class db_schema;
-#ifdef RUVIA_ENABLE_REDIS
     // The result cache reads each statement's cache options.
     friend class detail::db_query_cache_state;
     friend struct detail::db_query_plan;
-#endif
-    template <typename, typename>
+    template <typename>
     friend class db_query_builder;
-    template <typename, typename>
+    template <typename>
     friend class db_write_query_builder;
-    template <typename, typename>
+    template <typename>
     friend class db_repository;
     template <typename e_type, typename c_type>
     friend db_expression detail::entity_column_value(db_query& query, const e_type& entity);

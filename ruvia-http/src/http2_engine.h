@@ -25,6 +25,7 @@
 #include "http2_connection.h"
 #include "http2_frame.h"
 #include "http2_stream_state.h"
+#include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
 #include "http_client_response_head.h"
@@ -44,132 +45,7 @@
 
 namespace ruvia::detail {
 
-// The field section handed to one nghttp2 HEADERS/PUSH_PROMISE submission.
-// Entries either borrow caller text that outlives the submission or own a copy
-// (lowercased names, formatted values). nghttp2 copies every name and value
-// while submitting, so nothing here is retained past that call; nghttp2's
-// session deflater is the only HPACK encoder.
-class http2_field_list final {
-public:
-    http2_field_list() noexcept = default;
-
-    void clear() noexcept {
-        owned_.clear();
-        entries_.clear();
-        nv_.clear();
-    }
-
-    // Keep common sections warm; return oversized storage so one large field
-    // section cannot pin descriptor buffers to an idle connection.
-    void release() noexcept {
-        http_clear_string_retaining_small(owned_);
-        if (entries_.capacity() > http_retained_string_bytes / sizeof(entry_type)) {
-            entries_ = std::vector<entry_type>();
-        } else {
-            entries_.clear();
-        }
-        if (nv_.capacity() > http_retained_string_bytes / sizeof(nghttp2_nv)) {
-            nv_ = std::vector<nghttp2_nv>();
-        } else {
-            nv_.clear();
-        }
-    }
-
-    void reserve(std::size_t fields) {
-        entries_.reserve(entries_.size() + fields);
-        nv_.reserve(entries_.size() + fields);
-    }
-
-    // `name` must already be lowercase; both views must outlive the submission.
-    void add(std::string_view name, std::string_view value) {
-        add(name, value, http_field_never_indexed(name));
-    }
-
-    void add(std::string_view name, std::string_view value, bool sensitive) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = text_type::borrowed(value), .sensitive_ = sensitive});
-    }
-
-    // Copies `value`, which may be a temporary formatting buffer.
-    void add_owned_value(std::string_view name, std::string_view value) {
-        add_owned_value(name, value, http_field_never_indexed(name));
-    }
-
-    void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        const auto owned_value = own(value);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = owned_value, .sensitive_ = sensitive});
-    }
-
-    // HTTP/2 field names are lowercase on the wire (RFC 9113 §8.2.1).
-    void add_lowercase(std::string_view name, std::string_view value) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        const auto offset = owned_.size();
-        const auto lower = http_lower_header_name(name, [this, offset](std::size_t size) {
-            reserve_geometric(owned_, offset + size);
-            owned_.resize(offset + size);
-            return owned_.data() + offset;
-        });
-        const auto entry_name = lower.data() == name.data() ? text_type::borrowed(name) : text_type{.data_ = nullptr, .offset_ = offset, .size_ = lower.size()};
-        entries_.push_back(entry_type{.name_ = entry_name, .value_ = text_type::borrowed(value), .sensitive_ = http_field_never_indexed(lower)});
-    }
-
-    template <typename field_range_type>
-    void add_lowercase_fields(const field_range_type& fields) {
-        for (const auto& field : fields) {
-            add_lowercase(field.name(), field.value());
-        }
-    }
-
-    // Resolves owned offsets once every entry is final.
-    [[nodiscard]] std::span<const nghttp2_nv> nv() {
-        nv_.clear();
-        nv_.reserve(entries_.size());
-        for (const auto& entry : entries_) {
-            const auto name = resolve(entry.name_);
-            const auto value = resolve(entry.value_);
-            nv_.push_back(nghttp2_nv{
-                .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
-                .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
-                .namelen = name.size(),
-                .valuelen = value.size(),
-                .flags = static_cast<std::uint8_t>(entry.sensitive_ ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE),
-            });
-        }
-        return nv_;
-    }
-
-private:
-    struct text_type final {
-        const char* data_{nullptr};
-        std::size_t offset_{0};
-        std::size_t size_{0};
-
-        [[nodiscard]] static text_type borrowed(std::string_view text) noexcept {
-            return text_type{.data_ = text.data(), .offset_ = 0, .size_ = text.size()};
-        }
-    };
-    struct entry_type final {
-        text_type name_;
-        text_type value_;
-        bool sensitive_{false};
-    };
-
-    [[nodiscard]] text_type own(std::string_view text) {
-        const auto offset = owned_.size();
-        reserve_geometric(owned_, offset + text.size());
-        owned_.append(text.data(), text.size());
-        return text_type{.data_ = nullptr, .offset_ = offset, .size_ = text.size()};
-    }
-
-    [[nodiscard]] std::string_view resolve(const text_type& text) const noexcept {
-        return text.data_ != nullptr ? std::string_view(text.data_, text.size_) : std::string_view(owned_).substr(text.offset_, text.size_);
-    }
-
-    std::string owned_;
-    std::vector<entry_type> entries_;
-    std::vector<nghttp2_nv> nv_;
-};
+using http2_field_list = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NONE>;
 
 // SETTINGS_MAX_HEADER_LIST_SIZE limits the decoded field section, not the
 // serialized HPACK block. Huffman coding can spend up to 30 bits per decoded
@@ -379,20 +255,8 @@ struct http2_header_decode_context final {
     return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream) && http2_websocket_connect_content_acceptable(stream);
 }
 
-// Queue records for the events whose public form the facade materializes from
-// stream storage or binds to its owner endpoint when the event is taken.
-struct http2_message_head_record final {
-    std::uint32_t stream_id_{0};
-    std::optional<http_client_request_content_signal> request_content_signal_;
-    // The HEADERS frame left the peer send half open. Server side: message
-    // content events follow this head (a pending CONNECT reads as closed).
-    // Client side: the final response head did not carry END_STREAM. Captured
-    // when the head is published; the same input batch may already have
-    // delivered later frames to the core.
-    bool body_open_{false};
-    bool initial_end_stream_{false};
-};
-
+// Queue records for DATA events whose public form binds receive flow-control
+// credit to the connection owner endpoint when the event is taken.
 // The bytes borrow the accepted feed() input until the next consuming feed().
 struct http2_message_data_record final {
     std::uint32_t stream_id_{0};
@@ -406,16 +270,12 @@ struct http2_tunnel_data_record final {
     std::uint32_t flow_control_bytes_{0};
 };
 
-struct http2_message_end_record final {
-    std::uint32_t stream_id_{0};
-};
-
 // One queued protocol event. Events that need no owner binding are stored in
 // their public form and moved out unchanged. There is deliberately no none
 // alternative: an empty queue is represented by peek_event() returning null.
 class http2_queued_event final {
 public:
-    using value_type = std::variant<http2_informational_head_event, http2_message_head_record, http2_message_data_record, http2_message_end_record, http2_tunnel_data_record, http2_tunnel_end_event, http2_stream_closed_event, http2_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
+    using value_type = std::variant<http2_informational_head_event, http2_request_head_event, http2_response_head_event, http2_message_data_record, http2_message_end_event, http2_tunnel_data_record, http2_tunnel_end_event, http2_stream_closed_event, http2_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
 
     template <typename event_type>
         requires(!std::is_same_v<event_type, http2_queued_event>)
@@ -425,22 +285,6 @@ public:
     http2_queued_event& operator=(const http2_queued_event&) = delete;
     http2_queued_event(http2_queued_event&&) noexcept = default;
     http2_queued_event& operator=(http2_queued_event&&) = delete;
-
-    // Visits each stream id whose storage the owner may read when taking this event.
-    template <typename visitor_type>
-    void for_each_referenced_stream(visitor_type&& visitor) const noexcept {
-        std::visit([&visitor](const auto& event) noexcept {
-            using event_type = std::decay_t<decltype(event)>;
-            if constexpr (std::is_same_v<event_type, http2_push_promise_event>) {
-                visitor(event.associated_stream_id_);
-                visitor(event.promised_stream_id_);
-            } else if constexpr (requires { event.stream_id(); }) {
-                visitor(event.stream_id());
-            } else if constexpr (std::is_same_v<event_type, http2_message_head_record> || std::is_same_v<event_type, http2_message_data_record> || std::is_same_v<event_type, http2_message_end_record> || std::is_same_v<event_type, http2_tunnel_data_record>) {
-                visitor(event.stream_id_);
-            }
-        }, value_);
-    }
 
     [[nodiscard]] value_type& value() & noexcept {
         return value_;
@@ -1109,115 +953,6 @@ private:
     state_type state_;
 };
 
-// Owner-lease releases and DATA credits that could not be applied yet. A pinned
-// stream is released only after its delivered DATA credit and queued events are
-// gone; a release or credit whose application failed is retried later. Both sets
-// are bounded by the stream-table capacity, so they never allocate.
-class http2_stream_lease_ledger final {
-public:
-    enum class release_kind_type : std::uint8_t {
-        after_credits,
-        after_remote_end,
-        abandon,
-    };
-    struct release_type final {
-        std::uint32_t stream_id_;
-        release_kind_type kind_;
-    };
-    struct credit_type final {
-        std::uint32_t stream_id_;
-        std::uint32_t bytes_;
-    };
-
-    explicit http2_stream_lease_ledger(std::size_t max_streams = 512) :
-        releases_(max_streams),
-        credits_(max_streams) {}
-
-    [[nodiscard]] const release_type* release(std::uint32_t stream_id) const noexcept {
-        for (std::size_t index = 0; index < release_count_; ++index) {
-            if (releases_[index].stream_id_ == stream_id) {
-                return &releases_[index];
-            }
-        }
-        return nullptr;
-    }
-
-    // abandon and after_remote_end override a pending release; after_credits only
-    // replaces abandon, whose reset has then been sent.
-    void defer_release(std::uint32_t stream_id, release_kind_type kind) noexcept {
-        for (std::size_t index = 0; index < release_count_; ++index) {
-            auto& existing = releases_[index];
-            if (existing.stream_id_ != stream_id) {
-                continue;
-            }
-            if (kind != release_kind_type::after_credits || existing.kind_ == release_kind_type::abandon) {
-                existing.kind_ = kind;
-            }
-            return;
-        }
-        if (release_count_ == releases_.size()) {
-            std::terminate();
-        }
-        releases_[release_count_++] = release_type{stream_id, kind};
-    }
-
-    void erase_release(std::uint32_t stream_id) noexcept {
-        for (std::size_t index = 0; index < release_count_; ++index) {
-            if (releases_[index].stream_id_ == stream_id) {
-                releases_[index] = releases_[--release_count_];
-                return;
-            }
-        }
-    }
-
-    [[nodiscard]] std::size_t release_count() const noexcept {
-        return release_count_;
-    }
-    [[nodiscard]] const release_type& release_at(std::size_t index) const noexcept {
-        return releases_[index];
-    }
-
-    void defer_credit(std::uint32_t stream_id, std::uint32_t bytes) noexcept {
-        for (std::size_t index = 0; index < credit_count_; ++index) {
-            auto& existing = credits_[index];
-            if (existing.stream_id_ != stream_id) {
-                continue;
-            }
-            if (bytes > (std::numeric_limits<std::uint32_t>::max)() - existing.bytes_) {
-                std::terminate();
-            }
-            existing.bytes_ += bytes;
-            return;
-        }
-        if (credit_count_ == credits_.size()) {
-            std::terminate();
-        }
-        credits_[credit_count_++] = credit_type{stream_id, bytes};
-    }
-
-    void erase_credit(std::uint32_t stream_id) noexcept {
-        for (std::size_t index = 0; index < credit_count_; ++index) {
-            if (credits_[index].stream_id_ == stream_id) {
-                credits_[index] = credits_[--credit_count_];
-                return;
-            }
-        }
-    }
-
-    [[nodiscard]] std::size_t credit_count() const noexcept {
-        return credit_count_;
-    }
-    [[nodiscard]] credit_type credit_at(std::size_t index) const noexcept {
-        return credits_[index];
-    }
-
-private:
-    std::vector<release_type> releases_;
-    std::size_t release_count_{0};
-    std::vector<credit_type> credits_;
-    std::size_t credit_count_{0};
-};
-
 // An ORIGIN or ALTSVC payload handed to nghttp2_submit_extension(). It lives on
 // the submitting call's stack; nghttp2 packs it while that call drains the
 // session, and the single in-tree payload encoder writes exactly size_ bytes.
@@ -1255,14 +990,12 @@ public:
     [[nodiscard]] http2_queued_event* peek_event() && = delete;
     void consume_event() noexcept;
 
-    // Access an assembled request head / stream for the owner to build an http_request.
+    // Access a tracked stream for validation or snapshot refresh.
     [[nodiscard]] http2_stream_state* stream(std::uint32_t stream_id) & noexcept;
     [[nodiscard]] http2_stream_state* stream(std::uint32_t) && = delete;
-    // New outbound work is closed after a fatal connection error. Owner cleanup
-    // uses the raw stream lookup so outstanding leases remain releasable.
+    // New outbound work is closed after a fatal connection error.
     [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
     [[nodiscard]] http2_stream_receive_status stream_receive_status(std::uint32_t stream_id) const noexcept;
-    [[nodiscard]] std::optional<http2_server_request_view> server_request_view(std::uint32_t stream_id) const noexcept;
 
     // --- outbound --------------------------------------------------------------
     [[nodiscard]] http2_output_batch_result drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer_type observer, void* observer_context);
@@ -1279,7 +1012,7 @@ public:
     [[nodiscard]] http_submit_status submit_interim_response_head(std::uint32_t stream_id, const http_interim_response_head& response);
     [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options);
     [[nodiscard]] http_submit_status submit_connect_response_head(std::uint32_t stream_id, const http_response& response);
-    [[nodiscard]] std::variant<std::uint32_t, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] std::variant<http2_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
     [[nodiscard]] http_finish_status finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers = {});
     [[nodiscard]] http_finish_status finish_response(std::uint32_t stream_id, const http_response_trailer_section& trailers);
     [[nodiscard]] http_finish_status finish_stream(std::uint32_t stream_id);
@@ -1326,8 +1059,8 @@ public:
 
     // A DATA event borrows bytes from the accepted input and retains the matching
     // receive-window debt; destroying its credit hands the bytes to
-    // nghttp2_session_consume(). A no-op once the stream or its debt is gone;
-    // a failed release is deferred to the lease ledger. Never throws.
+    // nghttp2_session_consume() and retires the stream once closed and debt-free.
+    // Never throws.
     void return_received_data(std::uint32_t stream_id, std::uint32_t bytes) noexcept;
     [[nodiscard]] http_request_content_release_status release_request_content(std::uint32_t stream_id) noexcept;
     [[nodiscard]] std::size_t pending_data_output_bytes(std::uint32_t stream_id) const noexcept;
@@ -1340,25 +1073,9 @@ public:
         return received_stream_progress_;
     }
 
-    // A request/response built from a stream holds views into its decoded
-    // storage, so the stream must outlive an in-flight handler. While pinned, a
-    // peer reset only marks it aborted (emitting stream_closed) instead of
-    // freeing it.
-    void pin_stream(std::uint32_t stream_id) noexcept;
-    void lease_submitted_request(const std::variant<std::uint32_t, http_submit_status>& result) noexcept;
-    // Ends an owner lease. The stream is unpinned once its delivered DATA credit
-    // and queued events are gone; until then the release stays deferred.
-    void release_stream_lease(std::uint32_t stream_id);
-    // Response/tunnel EOF releases the client lease only after both halves close.
-    void release_stream_lease_after_remote_end(std::uint32_t stream_id) noexcept;
-    // Destruction path of an unreleased lease: resets a live stream, then
-    // releases it. Never throws; a failure is retried later.
-    void abandon_stream_lease(std::uint32_t stream_id) noexcept;
-    bool retry_deferred_stream_lease(std::uint32_t stream_id) noexcept;
-    void retry_deferred_stream_leases() noexcept;
     // Sends whatever nghttp2 queued outside a flushing operation (WINDOW_UPDATE
-    // after a credit, RST_STREAM after an abandoned lease). Failures have
-    // already failed the connection and are observed by the next operation.
+    // after a returned credit). Failures have already failed the connection and
+    // are observed by the next operation.
     void flush_output() noexcept;
 
 private:
@@ -1480,13 +1197,10 @@ private:
     [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source);
     void release_local_request_stream_if_closed(http2_stream_state& stream) noexcept;
     void release_local_request_stream(http2_stream_state& stream) noexcept;
-    void unpin_stream(std::uint32_t stream_id);
+    void retire_stream_if_complete(std::uint32_t stream_id) noexcept;
     [[nodiscard]] bool release_received_data(std::uint32_t stream_id, std::uint32_t bytes);
-    void abandon_stream_lease_checked(std::uint32_t stream_id);
     // Return consumed receive credit to nghttp2's WINDOW_UPDATE accounting.
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
-    // Preserve a removed stream's unacknowledged debt as connection credit.
-    void flush_window_debt(http2_stream_state& stream);
 
     // Submits HEADERS for `stream` from the staged field list.
     void submit_header_frames(http2_stream_state& stream, http2_end_stream end_stream);
@@ -1561,7 +1275,6 @@ private:
     std::vector<idle_priority_entry> priorities_;
     std::vector<http2_queued_event> events_;
     std::size_t event_offset_{0};
-    http2_stream_lease_ledger leases_;
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;

@@ -75,7 +75,7 @@ public:
     [[nodiscard]] std::optional<http_request_trailer_error> append_received(fields_type&& fields) {
         return append_received_owned(std::move(fields));
     }
-    template <detail::http_temporary_owning_range<http_header> fields_type>
+    template <detail::temporary_owning_contiguous_range<http_header> fields_type>
         requires(!std::same_as<fields_type, std::vector<http_header>>)
     std::optional<http_request_trailer_error> append_received(fields_type&&) = delete;
     [[nodiscard]] std::vector<http_header> take_fields() && noexcept {

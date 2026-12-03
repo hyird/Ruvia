@@ -362,9 +362,6 @@ TEST(Ruvia, http2_push_response_events_survive_a_reset_in_the_same_input_batch) 
         EXPECT_TRUE(!client.connection_error());
         EXPECT_TRUE(!server.connection_error());
         EXPECT_TRUE(request && request->request_head());
-        if (request && request->request_head()) {
-            EXPECT_TRUE(server.release(std::move(*request->request_head())) == ruvia::http2_server_request_release_status::released);
-        }
     }
 }
 
@@ -402,7 +399,6 @@ TEST(Ruvia, http2_push_finish_releases_peer_concurrency_while_its_request_lease_
         EXPECT_TRUE(server.finish_response(id, trailers) == ruvia::http_finish_status::accepted);
         EXPECT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(server.submit_streaming_response_head(std::get<0>(second).stream_id(), ruvia::http_response{})));
         EXPECT_EQ(std::get<0>(first).request_view().path_, "/one");
-        EXPECT_TRUE(server.release(std::move(std::get<0>(first))) == ruvia::http2_server_request_release_status::released);
     }
 }
 
@@ -443,9 +439,6 @@ TEST(Ruvia, http2_push_refused_up_front_when_peer_concurrency_admits_no_pushed_s
         EXPECT_TRUE(refused.index() == 1 && std::get<1>(refused) == ruvia::http2_push_submit_error::stream_limit);
         EXPECT_TRUE(ruvia::test::drain_output(server).empty());
         EXPECT_TRUE(!server.connection_error().has_value());
-        if (opened) {
-            (void)server.release(std::move(*opened));
-        }
     }
 }
 
@@ -584,9 +577,6 @@ TEST(Ruvia, http2_push_rejects_incomplete_parent_and_discards_promises_after_goa
     EXPECT_TRUE(connect_req && connect_req->request_head());
     const auto push_on_connect = connect_server.submit_push_request(1, {.authority_ = "example.test", .target_ = "/a"});
     EXPECT_TRUE(push_on_connect.index() == 1 && std::get<1>(push_on_connect) == ruvia::http2_push_submit_error::invalid_state);
-    if (connect_req && connect_req->request_head()) {
-        (void)connect_server.release(std::move(*connect_req->request_head()));
-    }
 
     std::string push_block;
     ruvia::hpack_encoder::encode_header(push_block, ":method", "GET");
@@ -676,10 +666,7 @@ TEST(Ruvia, http2_server_goaway_ignores_completed_push_stream_retained_by_lease)
     const auto draining = server.next_event();
     EXPECT_TRUE(draining && draining->goaway());
     EXPECT_TRUE(!server.next_event());
-    EXPECT_TRUE(server.release(std::move(std::get<0>(pushed))) == ruvia::http2_server_request_release_status::released);
-    if (req_head && req_head->request_head()) {
-        EXPECT_TRUE(server.release(std::move(*req_head->request_head())) == ruvia::http2_server_request_release_status::released);
-    }
+    EXPECT_EQ(std::get<0>(pushed).request_view().path_, "/completed");
 }
 
 TEST(Ruvia, http2_reserved_push_does_not_crowd_out_max_concurrent_client_streams) {
@@ -715,10 +702,6 @@ TEST(Ruvia, http2_reserved_push_does_not_crowd_out_max_concurrent_client_streams
     }
     EXPECT_EQ(held_heads.size(), std::size_t{128});
     EXPECT_TRUE(ruvia::test::drain_output(server).empty());
-    (void)server.release(std::move(std::get<0>(pushed)));
-    for (auto& head : held_heads) {
-        (void)server.release(std::move(head));
-    }
 }
 
 TEST(Ruvia, http2_goaway_closes_more_reserved_pushes_than_the_concurrency_limit) {
@@ -769,9 +752,6 @@ TEST(Ruvia, http2_goaway_closes_more_reserved_pushes_than_the_concurrency_limit)
         }
     }
     EXPECT_EQ(closed_count, push_count);
-    for (auto& head : held_heads) {
-        (void)server.release(std::move(head));
-    }
 }
 
 TEST(Ruvia, http2_push_promise_on_connected_tunnel_is_a_stream_error) {
@@ -833,7 +813,6 @@ TEST(Ruvia, http2_push_promise_on_connected_tunnel_is_a_stream_error) {
         EXPECT_EQ(promised->stream_id_, 2u);
         EXPECT_EQ(static_cast<unsigned char>(output.back()), static_cast<unsigned char>(ruvia::http2_error_code::cancel));
     }
-    (void)server.release(std::move(*connect_head));
 }
 
 // A5H2-01: Releasing >128 push stream leases while GOAWAY stream_closed events
@@ -866,7 +845,8 @@ TEST(Ruvia, http2_push_releasing_more_than_max_concurrent_streams_leases_before_
     }
     const std::array<char, 17> goaway{0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     EXPECT_TRUE(server.feed(std::string_view(goaway.data(), goaway.size())) == ruvia::http2_feed_status::accepted);
-    // Release all 131 held leases BEFORE draining server.next_event()!
+    // Dropping all 131 held request heads BEFORE draining server.next_event()
+    // must not interfere with queued stream_closed events.
     held_heads.clear();
     std::size_t closed_events = 0;
     while (auto ev = server.next_event()) {
@@ -1045,17 +1025,13 @@ TEST(Ruvia, http2_connection_advertisement_validates_stream_state_and_ignores_tu
         EXPECT_TRUE(server.submit_alternative_service_advertisement(pushed_id, "", "h3=\":443\"") == ruvia::http_submit_status::invalid_state);
         EXPECT_TRUE(server.submit_interim_response_head(pushed_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints)) == ruvia::http_submit_status::accepted);
         EXPECT_TRUE(server.submit_alternative_service_advertisement(pushed_id, "", "h3=\":443\"") == ruvia::http_submit_status::accepted);
-        (void)server.release(std::move(std::get<0>(pushed)));
     }
 
     ruvia::http_response resp;
     resp.status(ruvia::http_status::no_content);
     EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(server.submit_response_head(1, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp))));
-    // Stream 1 is now closed (retained only by req1 lease); ALTSVC submission must be rejected.
+    // Stream 1 is now closed; ALTSVC submission must be rejected.
     EXPECT_TRUE(server.submit_alternative_service_advertisement(1, "", "h3=\":443\"") == ruvia::http_submit_status::invalid_state);
-    if (req1 && req1->request_head()) {
-        (void)server.release(std::move(*req1->request_head()));
-    }
     relay.transfer(server, client);
     bool pushed_altsvc_seen = false;
     while (auto event = client.next_event()) {
@@ -1119,13 +1095,6 @@ TEST(Ruvia, http2_connection_advertisement_validates_stream_state_and_ignores_tu
         EXPECT_TRUE(!client.connection_error());
         EXPECT_TRUE(!client.next_event().has_value());
         EXPECT_TRUE(ruvia::test::drain_output(client).empty());
-        (void)server.release(std::move(std::get<0>(pushed2)));
-    }
-    if (connect_lease) {
-        (void)server.release(std::move(*connect_lease));
-    }
-    if (req3_lease) {
-        (void)server.release(std::move(*req3_lease));
     }
 }
 
@@ -1194,14 +1163,6 @@ TEST(Ruvia, http2_connection_ignores_valid_altsvc_on_tunnel_idle_and_closed_stre
     server_origin.append(hdr.data(), hdr.size());
     EXPECT_TRUE(client.feed(server_origin) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!client.connection_error().has_value());
-
-    (void)server.release(std::move(std::get<0>(pushed)));
-    if (get_req) {
-        (void)server.release(std::move(*get_req));
-    }
-    if (connect_req) {
-        (void)server.release(std::move(*connect_req));
-    }
 }
 
 TEST(Ruvia, http2_priority_update_client_submission_and_server_event) {
@@ -1303,7 +1264,6 @@ TEST(Ruvia, http2_priority_update_on_idle_stream_is_attached_to_snapshot_and_cle
         ruvia::http_response resp;
         resp.status(ruvia::http_status::no_content);
         (void)server.submit_response_head(1, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp));
-        (void)server.release(std::move(*req_head));
     }
 }
 

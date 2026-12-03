@@ -81,7 +81,7 @@ public:
     // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
     // in `fields` alone, without status or connection-specific field checks.
     [[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
-    template <detail::http_temporary_owning_range<http_header> fields_type>
+    template <detail::temporary_owning_contiguous_range<http_header> fields_type>
     std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, http_header>

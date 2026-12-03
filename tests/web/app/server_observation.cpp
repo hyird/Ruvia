@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <set>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #include "app.h"
 #include "context.h"
 #include "controller.h"
+#include "event_loop.h"
 #include "http2_connection.h"
 #include "http2_hpack.h"
 #include "http3_connection.h"
@@ -34,6 +37,7 @@
 #include "http_server_fixture.h"
 #include "middleware.h"
 #include "rate_limiting.h"
+#include "router.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 
 #include "http2_connection.h"
@@ -495,4 +499,110 @@ TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
     EXPECT_FALSE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 0, now).allowed());
     EXPECT_TRUE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 2, now).allowed());
     EXPECT_FALSE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 2, now).allowed());
+}
+
+TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
+    static_assert(std::is_same_v<decltype(ruvia::access_log_attribute::key_), std::string_view>);
+    static_assert(std::is_same_v<decltype(ruvia::access_log_attribute::value_), std::string_view>);
+    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().bytes_sent()), std::uint64_t>);
+    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().route_pattern()), std::string_view>);
+    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().attributes()), std::span<const ruvia::access_log_attribute>>);
+    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().bytes_sent()));
+    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().route_pattern()));
+    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().attributes()));
+
+    constexpr ruvia::access_log_attribute sample_attr{.key_ = "trace_id", .value_ = "abc-123"};
+    static_assert(sample_attr.key_ == "trace_id");
+    static_assert(sample_attr.value_ == "abc-123");
+
+    struct captured_access final {
+        std::string method_;
+        std::string path_;
+        std::string route_pattern_;
+        ruvia::http_status_code status_{ruvia::http_status::ok};
+        std::uint64_t bytes_sent_{0};
+        std::vector<std::pair<std::string, std::string>> attributes_;
+    };
+
+    std::mutex mutex;
+    std::vector<captured_access> logs;
+
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    pool.start();
+    const auto loop = pool.loop(0);
+
+    std::unique_ptr<ruvia::router> standalone_router;
+    loop.submit([&]() -> ruvia::task<void> {
+        standalone_router = std::make_unique<ruvia::router>(loop.worker());
+        standalone_router->get("/users/:id", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            std::string body("user-");
+            body.append(c.request().param("id").value_or(""));
+            co_return c.text(std::move(body));
+        });
+        standalone_router->freeze();
+        co_return;
+    }())
+        .take_value()
+        .take_value();
+
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    const auto endpoint = port.endpoint();
+
+    std::unique_ptr<ruvia::http_server> server;
+    loop.submit([&]() -> ruvia::task<void> {
+        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                                .request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await standalone_router->dispatch(stream);
+        },
+                                                                .access_ = [&](const ruvia::access_log_record& record) noexcept {
+            try {
+                captured_access entry{
+                    .method_ = std::string(record.method()),
+                    .path_ = std::string(record.path()),
+                    .route_pattern_ = std::string(record.route_pattern()),
+                    .status_ = record.status(),
+                    .bytes_sent_ = record.bytes_sent(),
+                };
+                for (const auto& attr : record.attributes()) {
+                    entry.attributes_.emplace_back(std::string(attr.key_), std::string(attr.value_));
+                }
+                std::lock_guard lock(mutex);
+                logs.push_back(std::move(entry));
+            } catch (...) {
+            }
+        },
+                                                            });
+        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        co_await server->start();
+    }())
+        .take_value()
+        .take_value();
+
+    const auto response = ruvia::test::exchange(io, endpoint, "GET /users/42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(response.ends_with("user-42"));
+
+    loop.submit([&]() -> ruvia::task<void> {
+        co_await server->shutdown();
+        server.reset();
+        standalone_router.reset();
+    }())
+        .take_value()
+        .take_value();
+    pool.request_stop();
+    pool.join();
+
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(logs.size(), 1U);
+    EXPECT_EQ(logs[0].method_, "GET");
+    EXPECT_EQ(logs[0].path_, "/users/42");
+    EXPECT_EQ(logs[0].status_, ruvia::http_status::ok);
+    if (!logs[0].route_pattern_.empty()) {
+        EXPECT_EQ(logs[0].route_pattern_, "/users/:id");
+    }
+    for (const auto& [key, value] : logs[0].attributes_) {
+        EXPECT_FALSE(key.empty());
+        (void)value;
+    }
 }

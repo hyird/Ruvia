@@ -2000,7 +2000,59 @@ static_assert(db_cache_allows_const_clear<ruvia::db_query_result_cache>);
 static_assert(db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::span<const ruvia::db_value>>);
 static_assert(!db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
 static_assert(!db_command_set_allows_execute<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_executor&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
+static_assert(std::same_as<decltype(std::declval<ruvia::db_transaction&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_transaction_operations&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_repository<db_repository_test::entity_type>&>().query_builder()), ruvia::db_query_builder<db_repository_test::entity_type>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_repository<db_repository_test::entity_type>&>().update_builder()), ruvia::db_write_query_builder<db_repository_test::entity_type>>);
 }  // namespace
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+namespace db_repository_runner_test {
+
+ruvia::task<std::string> run_shared_repository_query(const ruvia::db_repository<db_repository_test::entity_type>& repository, std::int64_t id) {
+    auto builder = repository.query_builder();
+    builder.where(db_repository_test::entity_type::column<"id">() == id);
+    const auto compiled = builder.compile();
+    EXPECT_EQ(compiled.sql(), "SELECT \"items\".\"id\", \"items\".\"name\" FROM \"items\" AS \"items\" WHERE (\"items\".\"id\" = $1)");
+    auto rows = co_await builder.get_raw_many();
+    co_return rows.empty() ? std::string{} : std::string(rows.front()[std::size_t{0}].value().value_or(""));
+}
+
+}  // namespace db_repository_runner_test
+
+TEST(Ruvia, db_repository_single_template_param_works_across_executor_and_transaction) {
+    using peer_type = ruvia::test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        std::vector<peer_type::postgres_reply>({
+            {.rows_ = std::vector<std::string>({std::string("from-executor")})},
+            {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'},
+            {.rows_ = std::vector<std::string>({std::string("from-tx")}), .status_ = 'T'},
+            {.rows_ = std::vector<std::string>({std::string("from-tx-options")}), .status_ = 'T'},
+            {.column_ = std::string(""), .command_ = std::string("COMMIT")},
+        }));
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::db_client client(attachment.loop(), peer.config());
+    ruvia::test::drive_backend_client(attachment, client, [&](ruvia::db_client& connected) -> ruvia::task<void> {
+        const auto handle = connected.db();
+        EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(handle.repository<db_repository_test::entity_type>(), 1), "from-executor");
+
+        auto tx = co_await handle.begin_transaction();
+        {
+            const auto tx_repo = tx.repository<db_repository_test::entity_type>();
+            EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(tx_repo, 2), "from-tx");
+            EXPECT_THROW((void)tx_repo.query_builder().stream(), std::logic_error);
+
+            const auto tx_opts_repo = tx.with_options({.timeout_ = std::chrono::seconds(5)}).repository<db_repository_test::entity_type>();
+            EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(tx_opts_repo, 3), "from-tx-options");
+            EXPECT_THROW((void)tx_opts_repo.query_builder().stream(), std::logic_error);
+        }
+
+        co_await tx.commit();
+    });
+}
+#endif
 
 TEST(Ruvia, db_entity_rows_and_statement_support_zero_copy_take) {
     ruvia::entity_rows<db_repository_test::entity_type> rows;

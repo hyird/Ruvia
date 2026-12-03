@@ -42,6 +42,11 @@ struct test_app::impl_type final {
         ready,
         failed };
 
+    struct owned_runtime final {
+        blocking_pool blocking_pool_{{.thread_count_ = 1}};
+        event_loop_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
+    };
+
     detail::app_configuration configuration_;
     std::vector<detail::controller_registrar> registrars_{};
     detail::controller_store controllers_;
@@ -51,11 +56,10 @@ struct test_app::impl_type final {
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
     detail::http_server_options options_{};
-    // The pool the in-memory worker's event loop borrows, created with the loop.
-    blocking_pool blocking_pool_{{.thread_count_ = 1}};
-    event_loop_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
-    event_loop event_loop_{event_loop_pool_.loop(0)};
-    worker_ref worker_{event_loop_.worker()};
+    // Private runtime when constructed without an external event_loop.
+    std::optional<owned_runtime> owned_runtime_;
+    event_loop event_loop_;
+    worker_ref worker_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
     detail::borrowed_clients clients_;
@@ -63,7 +67,24 @@ struct test_app::impl_type final {
     lifecycle_type lifecycle_{lifecycle_type::configuring};
     std::exception_ptr startup_failure_{};
 
-    impl_type() {
+    static event_loop require_valid_loop(event_loop loop) {
+        if (!loop.valid()) {
+            throw std::invalid_argument("test_app requires a valid event loop");
+        }
+        return loop;
+    }
+
+    impl_type() :
+        owned_runtime_(std::in_place),
+        event_loop_(owned_runtime_->event_loop_pool_.loop(0)),
+        worker_(event_loop_.worker()) {
+        options_.codecs_ = &codecs_;
+    }
+
+    explicit impl_type(event_loop loop) :
+        owned_runtime_(std::nullopt),
+        event_loop_(require_valid_loop(std::move(loop))),
+        worker_(event_loop_.worker()) {
         options_.codecs_ = &codecs_;
     }
 
@@ -71,15 +92,22 @@ struct test_app::impl_type final {
         if (lifecycle_ == lifecycle_type::ready) {
             stop_source_.request_stop();
             try {
-                event_loop_.submit(capabilities_->stop()).take_value().take_value();
+                auto stopped = event_loop_.submit(capabilities_->stop());
+                if (!stopped.accepted()) {
+                    std::terminate();
+                }
+                std::move(stopped).take_value().take_value();
             } catch (...) {
                 std::terminate();
             }
         }
-        blocking_pool_.request_stop();
-        event_loop_pool_.request_stop();
-        event_loop_pool_.join();
-        blocking_pool_.join();
+        capabilities_.reset();
+        if (owned_runtime_.has_value()) {
+            owned_runtime_->blocking_pool_.request_stop();
+            owned_runtime_->event_loop_pool_.request_stop();
+            owned_runtime_->event_loop_pool_.join();
+            owned_runtime_->blocking_pool_.join();
+        }
     }
 
     void require_configurable() const {
@@ -120,8 +148,14 @@ struct test_app::impl_type final {
                     .file_io_timeout_ = options_.server_.write_timeout_,
                     .connection_failure_ = &options_.connection_failure_,
                 });
-            event_loop_pool_.start();
-            event_loop_.submit(capabilities_->start()).take_value().take_value();
+            if (owned_runtime_.has_value()) {
+                owned_runtime_->event_loop_pool_.start();
+            }
+            auto started = event_loop_.submit(capabilities_->start());
+            if (!started.accepted()) {
+                throw std::logic_error("test_app event loop is not accepting work");
+            }
+            std::move(started).take_value().take_value();
             lifecycle_ = lifecycle_type::ready;
         } catch (...) {
             startup_failure_ = std::current_exception();
@@ -220,6 +254,17 @@ struct test_app::impl_type final {
 test_app::test_app() :
     impl_(std::make_unique<impl_type>()) {}
 
+test_app::test_app(event_loop loop) :
+    impl_(std::make_unique<impl_type>(std::move(loop))) {}
+
+test_app::test_app(event_loop_pool& pool) :
+    test_app([&pool] {
+        if (pool.loop_count() == 0) {
+            throw std::invalid_argument("test_app requires an event_loop_pool with at least one loop");
+        }
+        return pool.next_loop();
+    }()) {}
+
 test_app::~test_app() = default;
 
 test_app& test_app::server(server_config config) & {
@@ -284,7 +329,11 @@ test_app& test_app::add_controllers(std::span<const detail::controller_registrar
 dispatch_response test_app::dispatch(const test_request& request) & {
     impl_->finalize();
 
-    return impl_->event_loop_.submit(impl_->execute_request(request)).take_value().take_value();
+    auto submitted = impl_->event_loop_.submit(impl_->execute_request(request));
+    if (!submitted.accepted()) {
+        throw std::logic_error("test_app event loop is not accepting work");
+    }
+    return std::move(submitted).take_value().take_value();
 }
 
 }  // namespace ruvia

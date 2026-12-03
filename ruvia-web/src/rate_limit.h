@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "binary_text_encoding.h"
 #include "borrowed_text.h"
 #include "http_error.h"
 #include "http_response.h"

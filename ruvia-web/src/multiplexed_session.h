@@ -26,6 +26,7 @@
 #include "context_access.h"
 #include "event_loop.h"
 #include "http_error.h"
+#include "http_exchange_dispatch.h"
 #include "http_header.h"
 #include "http_multiplexed_stream.h"
 #include "http_priority.h"
@@ -136,6 +137,16 @@ private:
     bool open_{false};
 };
 
+// Product limit on a drain's wait between the shutdown-notice GOAWAY and the
+// final one (a request cap or a connection timeout; a stop closes at once).
+inline constexpr std::chrono::milliseconds multiplexed_drain_round_trip_bound{std::chrono::seconds(1)};
+
+enum class multiplexed_stream_deadline_expiry : std::uint8_t {
+    none,
+    request_body,
+    output_wait,
+};
+
 // A timeout drain must end the connection at its bound; an ordinary drain only
 // finalizes GOAWAY. Protocol owners keep their own wake/close ordering.
 class multiplexed_drain_timer final {
@@ -170,6 +181,50 @@ public:
             }
         } catch (...) {
             on_failure();
+        }
+    }
+
+    template <typename begin_type, typename finish_type>
+    void request_timeout_drain(begin_type&& begin_drain, finish_type&& finish_if_ready) noexcept {
+        request_timeout();
+        begin_drain();
+        finish_if_ready();
+    }
+
+    template <typename duration_type, typename expired_type, typename failure_type>
+    void arm_if_needed(const worker_ref& worker_value, bool terminated, bool final_boundary, duration_type bound, expired_type&& on_expired, failure_type&& on_failure) noexcept {
+        if (!needed(terminated, final_boundary)) {
+            return;
+        }
+        arm(worker_value, bound, std::forward<expired_type>(on_expired), std::forward<failure_type>(on_failure));
+    }
+
+    // Handles expiry of the drain round-trip timer: finishes the protocol
+    // GOAWAY boundary, wakes the writer, marks timeout expiry, and checks
+    // whether the connection can now conclude its drain. `finish_protocol`
+    // returns false when it already terminated the session.
+    template <typename finish_protocol_type, typename wake_type, typename finish_ready_type>
+    void handle_expired(bool open, bool terminated, finish_protocol_type&& finish_protocol, wake_type&& wake_writer, finish_ready_type&& finish_if_ready) noexcept {
+        if (!open || terminated) {
+            return;
+        }
+        if (!finish_protocol()) {
+            return;
+        }
+        mark_expired();
+        wake_writer();
+        finish_if_ready();
+    }
+
+    template <typename clean_finish_type, typename timeout_finish_type>
+    void finish_if_ready(bool ready_to_finish, bool all_drained, clean_finish_type&& on_clean_finish, timeout_finish_type&& on_timeout_finish) noexcept {
+        if (!ready_to_finish) {
+            return;
+        }
+        if (all_drained) {
+            on_clean_finish();
+        } else if (expired()) {
+            on_timeout_finish();
         }
     }
 
@@ -712,6 +767,17 @@ private:
     bool trailers_published_{false};
 };
 
+// Checks per-stream request body and output-wait deadlines for one scanner tick.
+[[nodiscard]] inline multiplexed_stream_deadline_expiry check_multiplexed_stream_deadlines(multiplexed_request_stream_state& stream, std::int64_t now_ms, const server_config& server) noexcept {
+    if (stream.request_body_overdue(now_ms, server.request_body_timeout_, server.body_completion_timeout_)) {
+        return multiplexed_stream_deadline_expiry::request_body;
+    }
+    if (auto* signal = stream.signal(); signal != nullptr && signal->output_wait_expired(now_ms, server.write_timeout_, server.write_completion_timeout_)) {
+        return multiplexed_stream_deadline_expiry::output_wait;
+    }
+    return multiplexed_stream_deadline_expiry::none;
+}
+
 // Streams of one multiplexed connection that may open or read a file body on
 // the blocking pool at once; the rest wait holding no read buffer and no pool
 // task.
@@ -832,7 +898,6 @@ public:
     }
 
     void bind_context(context* context_value) {
-        interim_output_ = context_value != nullptr ? context_access::interim_output(*context_value) : nullptr;
         state_.bind_context(context_value);
     }
 
@@ -903,14 +968,9 @@ public:
             state_.ensure_trailers_allowed();
         }
         if (compression_.active()) {
-            try {
-                compression_.finish();
-            } catch (...) {
-                state_.mark_aborted();
-                throw;
-            }
-            co_await write_encoded(compression_.output());
-            compression_.release_output();
+            co_await finish_streaming_response_compression(compression_, state_, [this](std::string_view encoded) {
+                return write_encoded(encoded);
+            });
         }
         try {
             if constexpr (std::is_void_v<decltype(derived().finish_stream_response(trailer_section))>) {
@@ -954,7 +1014,6 @@ protected:
     stream_type& stream_;
     multiplexed_stream_signal& signal_;
     response_stream_state state_;
-    http_interim_response_output* interim_output_{};
     http_known_method request_method_{http_known_method::unknown};
     const http_cors_policy* cors_;
     http_streaming_response_compression compression_;
@@ -971,34 +1030,20 @@ private:
     task<void> commit_head(http_response_trailer_intent trailer_intent) {
         throw_if_terminated();
         throw_if_body_failed();
-        try {
-            if (context_access::output_committed(state_.bound_context())) {
-                throw std::logic_error("the request's tunnel is already established");
-            }
-            auto response = co_await context_access::commit_streaming_head(state_.bound_context());
-            validate_response_stream_status(context_access::request(state_.bound_context()), response);
-            if (cors_ != nullptr) {
-                (void)cors_->apply_response_headers(context_access::request(state_.bound_context()), response);
-            }
+        co_await commit_streaming_response_head(
+            state_, compression_, cors_,
+            [this] {
             throw_if_terminated();
             throw_if_body_failed();
-            compression_.prepare(context_access::request(state_.bound_context()), response);
+        },
+            [this, trailer_intent](http_response&& response) {
             const auto commit_body_plan = plan_http_response_body(request_method_, response.status());
             compression_.activate(commit_body_plan);
             const auto submitted_head = derived().submit_streaming_head(std::move(response), trailer_intent);
-            if (interim_output_ != nullptr) {
-                interim_output_->commit_final();
-            }
             stream_.mark_response_committed();
-            state_.mark_committed(submitted_head);
-            derived().wake_writer();
-        } catch (...) {
-            if (!state_.committed()) {
-                compression_.abort();
-                state_.mark_aborted();
-            }
-            throw;
-        }
+            return submitted_head;
+        });
+        derived().wake_writer();
     }
 };
 
@@ -1163,16 +1208,6 @@ private:
 [[nodiscard]] inline task<http_response> respond_http_request_body_failure(const route_table& routes, const http_request& request, http_request_body_failure failure, const context_services& services, http_response_tail& tail) {
     tail.disable_response_coding();
     return respond_http_request_rejection(routes, request, http_request_rejection::error(make_http_protocol_error(failure)), services);
-}
-
-// The error response of a WebSocket handshake that failed validation. A
-// generated rejection does not inherit the negotiated coding promise.
-[[nodiscard]] inline task<http_response> respond_websocket_handshake_failure(const route_table& routes, const http_request& request, websocket_handshake_error failure, const context_services& services, http_response_tail& tail) {
-    tail.disable_response_coding();
-    const auto protocol_error = make_http_protocol_error(failure);
-    auto response = co_await routes.respond_error(request, http_error_info({.status_ = protocol_error.status(), .code_ = protocol_error.code(), .message_ = std::string_view(protocol_error.what())}), services);
-    apply_websocket_handshake_error_headers(failure, response);
-    co_return response;
 }
 
 // What a request head decides before any content arrives, alike for HTTP/2
@@ -1398,6 +1433,246 @@ template <typename transport_type, typename sink_type, typename commit_upgrade_t
         co_return std::nullopt;
     }
     co_return buffered;
+}
+
+// Committed head metadata returned by a multiplexed buffered-response adapter.
+struct multiplexed_committed_head final {
+    http_status_code status_{http_status::ok};
+    bool send_body_{false};
+};
+
+// Shared file-body streaming loop for HTTP/2 and HTTP/3 buffered response
+// writers. Reads each chunk only after protocol send capacity is available and
+// a bounded file-read slot is held; releases the read buffer right after each
+// chunk submission.
+template <typename adapter_type>
+[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_file_body(adapter_type adapter, multiplexed_file_read_limiter& file_reads, response_file_source& source, http_status_code committed_status) {
+    adapter.on_file_body_start();
+    for (;;) {
+        std::optional<multiplexed_file_read_limiter::slot> slot;
+        std::size_t max_bytes = response_file_read_ahead_bytes;
+        if (source.file_bytes_pending()) {
+            if (!(co_await adapter.await_send_capacity())) {
+                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+            }
+            auto acquired = co_await file_reads.acquire([&adapter]() noexcept {
+                return adapter.stream_ended();
+            });
+            if (!acquired) {
+                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+            }
+            slot.emplace(std::move(*acquired));
+            if (adapter.stream_ended()) {
+                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+            }
+            const auto capacity = adapter.available_send_capacity();
+            if (!capacity.has_value()) {
+                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+            }
+            if (*capacity == 0) {
+                continue;
+            }
+            max_bytes = *capacity;
+        }
+        const auto chunk = co_await source.next(max_bytes);
+        if (chunk.kind() == response_body_chunk::kind_type::failed) {
+            adapter.reset_internal_error();
+            co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status, .file_failure_ = *source.failure()};
+        }
+        if (chunk.kind() == response_body_chunk::kind_type::end) {
+            co_await adapter.finish_file_body();
+            co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+        }
+        if (adapter.stream_aborted_before_chunk()) {
+            co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+        }
+        const bool ok = co_await adapter.write_file_chunk(chunk.bytes());
+        source.release_buffer();
+        if (!ok) {
+            co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+        }
+    }
+}
+
+// Shared synchronous fast path for HTTP/2 and HTTP/3 buffered response writers.
+template <typename adapter_type>
+[[nodiscard]] bool try_write_multiplexed_prepared_sync(adapter_type adapter, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+    if (adapter.stream_ended()) {
+        return true;
+    }
+    if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
+        return false;
+    }
+    const auto head_commit = adapter.submit_head(response, std::move(write_plan));
+    if (!head_commit) {
+        return true;
+    }
+    committed_status = head_commit->status_;
+    if (!head_commit->send_body_) {
+        adapter.on_bodyless_committed();
+        return true;
+    }
+    return adapter.try_write_memory_body_sync(response.body(), remaining_body);
+}
+
+// Shared asynchronous buffered/file response writer for HTTP/2 and HTTP/3.
+template <typename adapter_type>
+[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_buffered_response(adapter_type adapter, multiplexed_file_read_limiter& file_reads, const response_file_io& file_io, const http_response& response, http_buffered_response_write_plan write_plan) {
+    if (adapter.stream_ended()) {
+        co_return multiplexed_buffered_response_write_result{};
+    }
+    std::optional<response_file_source> source;
+    if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
+        if (const auto open_failure = co_await file_reads.open_file_body(source, response, file_io, [&adapter]() noexcept {
+            return adapter.stream_ended();
+        })) {
+            co_return *open_failure;
+        }
+    }
+    const auto head_commit = adapter.submit_head(response, std::move(write_plan));
+    if (!head_commit) {
+        co_return multiplexed_buffered_response_write_result{};
+    }
+    const auto committed_status = head_commit->status_;
+    if (!head_commit->send_body_) {
+        adapter.on_bodyless_committed();
+        co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+    }
+    if (source) {
+        co_return co_await write_multiplexed_file_body(std::move(adapter), file_reads, *source, committed_status);
+    }
+    co_await adapter.write_memory_body(response.body());
+    co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+}
+
+// Shared request-stream dispatch spine for HTTP/2 and HTTP/3 after the
+// protocol-specific request head and channels have been assembled:
+//   admit -> bind body reader / combined stop -> early/body-failure check ->
+//   endpoint switch (rejection / tunnel / websocket / response_stream /
+//   buffered / stream_body) -> sync/async buffered response finish.
+template <typename adapter_type>
+[[nodiscard]] task<void> dispatch_multiplexed_request_stream(adapter_type adapter, multiplexed_request_stream_state& stream, multiplexed_stream_signal& signal, const http_request& request, http_server_expectation_plan expectation_plan, std::chrono::steady_clock::time_point request_start, bool connect_pending, const http_request_admission_policy& admission_policy, const context_services& admission_services, http_interim_response_output& interim_output, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound_buffers, std::string_view remote_address) {
+    using body_reader_type = typename adapter_type::body_reader_type;
+    using response_sink_type = typename adapter_type::response_sink_type;
+    using tunnel_transport_type = typename adapter_type::tunnel_transport_type;
+
+    const auto& resolution = stream.resolution();
+    const bool streaming_body = stream.body_mode() == request_body_mode::stream;
+    auto admission = admit_http_request(
+        {
+            .request_ = request,
+            .resolution_ = resolution,
+            .coding_ = http_response_coding_selection_for(request),
+            .expectation_ = &expectation_plan,
+            .start_ = request_start,
+        },
+        admission_policy, admission_services);
+    const auto& request_services = admission.services();
+    const auto* resolved = admission.resolved();
+
+    std::optional<body_reader_binding<body_reader_type>> body_reader_storage;
+    if (streaming_body && !connect_pending && !stream.body_failure().has_value()) {
+        const bool continue_on_read = expectation_plan == http_server_expectation_plan::send_continue && resolved != nullptr;
+        adapter.emplace_body_reader(body_reader_storage, continue_on_read ? &interim_output : nullptr);
+    }
+    auto dispatch_services = request_services;
+    if (body_reader_storage) {
+        dispatch_services.bind_streaming_request_body(body_reader_storage->facade());
+    }
+    dispatch_services.bind_lazy_stop_token(&signal, &multiplexed_stream_signal::resolve_combined_stop_token);
+
+    const auto reset_dispatch_stream = [&adapter](bool cancelled) noexcept {
+        adapter.reset_stream(cancelled);
+    };
+    http_response response;
+    bool body_failure_handled = false;
+    if (adapter.handle_early_response(response, admission.tail())) {
+        body_failure_handled = true;
+    } else if (const auto& body_failure = stream.body_failure(); body_failure.has_value() && admission.endpoint() != http_request_endpoint::rejection) {
+        body_failure_handled = true;
+        response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, admission.tail());
+    } else {
+        switch (admission.endpoint()) {
+            case http_request_endpoint::rejection:
+                admission.tail().disable_response_coding();
+                response = co_await respond_http_request_rejection(routes, request, *admission.rejection(), request_services);
+                break;
+            case http_request_endpoint::tunnel: {
+                if (!adapter.can_accept_tunnel()) {
+                    adapter.reset_stream(false);
+                    co_return;
+                }
+                auto commit = [&adapter, &admission](context& context_value, const http_response& head_response) {
+                    adapter.submit_connect_head(head_response);
+                    return adapter.finish_upgrade_commit(head_response.status(), context_value, admission.tail());
+                };
+                auto commit_websocket = [&adapter, &request, &admission](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
+                    const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
+                    if (const auto* failure = std::get_if<websocket_handshake_error>(&validation)) {
+                        return reject_request_stream_websocket(context_value, *failure);
+                    }
+                    const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
+                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, admission.tail()), handshake.compression(), handshake.subprotocol());
+                };
+                std::optional<response_sink_type> refusal_sink;
+                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *admission.tail().coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, admission.tail().cors(options));
+                auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.udp_tunnel(), admission.tail(), commit, commit_websocket);
+                if (!buffered) {
+                    co_return;
+                }
+                response = std::move(*buffered);
+                break;
+            }
+            case http_request_endpoint::websocket: {
+                const auto& endpoint = *resolved->route().endpoint().websocket();
+                const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
+                if (const auto* failure = std::get_if<websocket_handshake_error>(&validation)) {
+                    response = co_await respond_websocket_handshake_failure(routes, request, *failure, request_services, admission.tail());
+                    break;
+                }
+                if (!adapter.can_accept_websocket()) {
+                    adapter.reset_stream(false);
+                    co_return;
+                }
+                auto commit = [&adapter, &request, &validation, &endpoint, &admission](context& context_value, std::span<const http_header_view> headers) {
+                    const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
+                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, admission.tail()), handshake.compression(), handshake.subprotocol());
+                };
+                auto buffered = co_await execute_websocket_upgrade_session<tunnel_transport_type>(routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, std::string_view{}, commit);
+                if (!buffered) {
+                    co_return;
+                }
+                response = std::move(*buffered);
+                break;
+            }
+            case http_request_endpoint::response_stream: {
+                adapter.prepare_response_stream_dispatch();
+                std::optional<response_sink_type> sink_value;
+                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *admission.tail().coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, admission.tail().cors(options));
+                auto result_value = co_await dispatch_response_stream_with(*sink_value, routes, request, *resolved, dispatch_services, [&adapter]() noexcept {
+                    return adapter.stream_aborted();
+                });
+                if (complete_multiplexed_response_stream_dispatch(result_value, stream.body_failure().has_value(), options, remote_address, admission.tail(), response, body_failure_handled, reset_dispatch_stream)) {
+                    co_return;
+                }
+                break;
+            }
+            case http_request_endpoint::buffered:
+                if (resolved == nullptr) {
+                    co_await routes.dispatch_buffered_response(request, resolution, options.document_root_.binding(), dispatch_services, admission.static_file_mode(), response);
+                    break;
+                }
+                [[fallthrough]];
+            case http_request_endpoint::stream_body:
+                body_failure_handled = co_await dispatch_resolved_buffered_route(routes, request, *resolved, dispatch_services, &stream.body_failure(), response);
+                break;
+        }
+    }
+
+    multiplexed_sync_finish_state sync_finish;
+    if (!try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, admission.tail(), adapter.writer(), reset_dispatch_stream, sync_finish)) {
+        co_await finish_multiplexed_buffered_response(adapter.stream_id(), stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, admission.tail(), adapter.writer(), reset_dispatch_stream, std::move(sync_finish));
+    }
 }
 
 }  // namespace ruvia::detail

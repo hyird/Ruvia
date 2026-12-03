@@ -10,8 +10,9 @@
 #include <system_error>
 #include <utility>
 
+#include "client_support.h"
+#include "client_tcp_transport.h"
 #include "connection_lifecycle.h"
-#include "http_client_pool.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
 

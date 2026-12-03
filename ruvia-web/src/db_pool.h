@@ -20,12 +20,12 @@
 #include <asio/io_context.hpp>
 
 #include "blocking_pool.h"
+#include "client_support.h"
 #include "connection_lifecycle.h"
 #include "db_config_storage.h"
 #include "db_executor.h"
 #include "db_pipeline.h"
 #include "db_slot_socket.h"
-#include "http_client_pool.h"
 #include "mariadb_driver.h"
 #include "operation_options.h"
 #include "postgresql_driver.h"

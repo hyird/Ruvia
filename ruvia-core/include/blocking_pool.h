@@ -187,11 +187,19 @@ namespace detail {
 
 template <typename t_type>
 struct blocking_payload final {
-    using value_storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, std::optional<t_type>>;
+    using value_storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
+    // Index 0: completed value (or std::monostate for void);
+    // index 1: failed non-null exception_ptr;
+    // index 2: rejection blocking_status (never completed or failed).
+    using outcome_type = std::variant<value_storage_type, std::exception_ptr, blocking_status>;
 
-    blocking_status status_{blocking_status::completed};
-    [[no_unique_address]] value_storage_type value_{};
-    std::exception_ptr error_;
+    blocking_payload() noexcept = default;
+
+    template <std::size_t index, typename... args_type>
+    explicit blocking_payload(std::in_place_index_t<index>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<outcome_type, std::in_place_index_t<index>, args_type&&...>) :
+        outcome_(std::in_place_index<index>, std::forward<args_type>(args)...) {}
+
+    outcome_type outcome_{std::in_place_index<2>, blocking_status::pool_stopped};
 };
 
 template <typename t_type>
@@ -253,9 +261,7 @@ public:
         if (state_ == nullptr) {
             return;
         }
-        blocking_payload<t_type> payload;
-        payload.status_ = blocking_status::pool_stopped;
-        answer(std::move(payload));
+        answer(blocking_payload<t_type>(std::in_place_index<2>, blocking_status::pool_stopped));
     }
 
     [[nodiscard]] bool try_start() noexcept {
@@ -271,12 +277,9 @@ public:
         try {
             (void)completion.complete(std::move(payload_value));
         } catch (...) {
-            blocking_payload<t_type> failure;
-            failure.status_ = blocking_status::failed;
-            failure.error_ = std::current_exception();
             // An error-only payload has no result value to move, so it remains transportable
             // even when moving the callable's result was what failed above.
-            (void)completion.complete(std::move(failure));
+            (void)completion.complete(blocking_payload<t_type>(std::in_place_index<1>, std::current_exception()));
         }
     }
 
@@ -301,28 +304,37 @@ public:
         requires std::is_move_constructible_v<detail::blocking_payload<t_type>>
         :
         payload_(std::move(other.payload_)) {
-        if (payload_.error_ != nullptr) {
-            other.payload_.error_ = payload_.error_;
+        if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
+            if (auto* const other_err = std::get_if<1>(&other.payload_.outcome_)) {
+                *other_err = *err;
+            }
         }
     }
     blocking_result& operator=(blocking_result&&) = delete;
 
     [[nodiscard]] blocking_status status() const noexcept {
-        return payload_.status_;
+        if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
+            return *rejected_status;
+        }
+        return payload_.outcome_.index() == 0 ? blocking_status::completed : blocking_status::failed;
     }
 
     // True when execution and result delivery both completed without error.
     [[nodiscard]] bool completed() const noexcept {
-        return status() == blocking_status::completed;
+        return payload_.outcome_.index() == 0;
     }
 
     // Execution or result delivery failed; value() rethrows the exception.
     [[nodiscard]] bool failed() const noexcept {
-        return status() == blocking_status::failed;
+        return payload_.outcome_.index() == 1;
     }
 
     [[nodiscard]] const std::exception_ptr& error() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_.error_;
+        if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
+            return *err;
+        }
+        static const std::exception_ptr no_error;
+        return no_error;
     }
     const std::exception_ptr& error() const&& = delete;
 
@@ -332,7 +344,7 @@ public:
         requires(!std::is_void_v<self_type>)
     [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND {
         rethrow_if_not_completed();
-        return *payload_.value_;
+        return std::get<0>(payload_.outcome_);
     }
 
     void value() const&
@@ -352,7 +364,7 @@ public:
         requires(!std::is_void_v<t_type>)
     {
         rethrow_if_not_completed();
-        return std::move(*payload_.value_);
+        return std::move(std::get<0>(payload_.outcome_));
     }
 
     void take_value() &&
@@ -365,15 +377,13 @@ public:
     template <typename u_type>
         requires(!std::is_void_v<t_type> && std::constructible_from<t_type, u_type&&>)
     [[nodiscard]] static blocking_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) {
-        blocking_result result_value(blocking_status::completed);
-        result_value.payload_.value_.emplace(std::forward<u_type>(value));
-        return result_value;
+        return blocking_result(std::in_place_index<0>, std::forward<u_type>(value));
     }
 
     [[nodiscard]] static blocking_result from_value() noexcept
         requires std::is_void_v<t_type>
     {
-        return blocking_result(blocking_status::completed);
+        return blocking_result(std::in_place_index<0>);
     }
 
     // Execution or result delivery failed with this non-null exception.
@@ -381,9 +391,7 @@ public:
         if (error == nullptr) {
             throw std::invalid_argument("blocking error result requires an exception");
         }
-        blocking_result result_value(blocking_status::failed);
-        result_value.payload_.error_ = std::move(error);
-        return result_value;
+        return blocking_result(std::in_place_index<1>, std::move(error));
     }
 
     // The operation produced no result of its own; rejection statuses only.
@@ -391,30 +399,25 @@ public:
         if (status == blocking_status::completed || status == blocking_status::failed) {
             throw std::invalid_argument("blocking status result requires a rejection status");
         }
-        return blocking_result(status);
+        return blocking_result(std::in_place_index<2>, status);
     }
 
 private:
     friend blocking_result detail::completed_blocking_result<t_type>(detail::blocking_payload<t_type>&&);
 
-    explicit blocking_result(blocking_status status) noexcept {
-        payload_.status_ = status;
-    }
+    template <std::size_t index, typename... args_type>
+    explicit blocking_result(std::in_place_index_t<index>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::blocking_payload<t_type>, std::in_place_index_t<index>, args_type&&...>) :
+        payload_(std::in_place_index<index>, std::forward<args_type>(args)...) {}
 
     explicit blocking_result(detail::blocking_payload<t_type>&& payload_value) noexcept(std::is_nothrow_move_constructible_v<detail::blocking_payload<t_type>>) :
         payload_(std::move(payload_value)) {}
 
     void rethrow_if_not_completed() const {
-        if (payload_.error_ != nullptr) {
-            std::rethrow_exception(payload_.error_);
+        if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
+            std::rethrow_exception(*err);
         }
-        if (payload_.status_ != blocking_status::completed) {
-            throw blocking_operation_rejected(payload_.status_);
-        }
-        if constexpr (!std::is_void_v<t_type>) {
-            if (!payload_.value_.has_value()) {
-                std::terminate();
-            }
+        if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
+            throw blocking_operation_rejected(*rejected_status);
         }
     }
 
@@ -430,8 +433,8 @@ struct blocking_pool_access final {
 // A completed payload always holds a value or an error.
 template <typename t_type>
 [[nodiscard]] blocking_result<t_type> completed_blocking_result(blocking_payload<t_type>&& payload_value) {
-    if (payload_value.error_ != nullptr) {
-        return blocking_result<t_type>::from_error(std::move(payload_value.error_));
+    if (auto* const err = std::get_if<1>(&payload_value.outcome_)) {
+        return blocking_result<t_type>::from_error(std::move(*err));
     }
     return blocking_result<t_type>(std::move(payload_value));
 }
@@ -499,12 +502,12 @@ template <blocking_callable fn_type>
             try {
                 if constexpr (std::is_void_v<result_type>) {
                     call();
+                    payload_value.outcome_.template emplace<0>();
                 } else {
-                    payload_value.value_.emplace(call());
+                    payload_value.outcome_.template emplace<0>(call());
                 }
             } catch (...) {
-                payload_value.status_ = blocking_status::failed;
-                payload_value.error_ = std::current_exception();
+                payload_value.outcome_.template emplace<1>(std::current_exception());
             }
             guard.answer(std::move(payload_value));
         });
@@ -520,11 +523,11 @@ template <blocking_callable fn_type>
         }
         if (waited->has_value()) {
             auto payload_value = std::move(*waited).take_value();
-            if (payload_value.error_ != nullptr) {
-                co_return outcome_type::from_error(std::move(payload_value.error_));
+            if (auto* const err = std::get_if<1>(&payload_value.outcome_)) {
+                co_return outcome_type::from_error(std::move(*err));
             }
-            if (payload_value.status_ != blocking_status::completed) {
-                co_return outcome_type::from_status(payload_value.status_);
+            if (const auto* const rejected_status = std::get_if<2>(&payload_value.outcome_)) {
+                co_return outcome_type::from_status(*rejected_status);
             }
             co_return completed_blocking_result(std::move(payload_value));
         }

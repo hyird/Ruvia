@@ -30,6 +30,7 @@
 #include "context.h"
 #include "context_access.h"
 #include "controller.h"
+#include "document_root_publisher.h"
 #include "event_loop.h"
 #include "function_ref.h"
 #include "http1_server_response.h"
@@ -44,6 +45,7 @@
 #include "rate_limit.h"
 #include "request_stream.h"
 #include "route_table.h"
+#include "static_root.h"
 #include "static_root_index.h"
 #include "stop_token.h"
 #include "streaming.h"
@@ -273,10 +275,18 @@ public:
                     throw;
                 }
             }
+            std::unique_ptr<document_root_generation> initial_document_root;
+            std::uint64_t initial_document_root_generation = 0;
+            if (document_root_) {
+                initial_document_root_generation = document_root_->generation();
+                initial_document_root = std::make_unique<document_root_generation>(document_root_->snapshot());
+            }
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
             table_ = std::move(table);
             limiter_ = std::move(limiter);
+            current_document_root_ = std::move(initial_document_root);
+            adopted_document_root_generation_ = initial_document_root_generation;
             phase_ = phase::frozen;
         } catch (...) {
             phase_ = phase::editable;
@@ -318,7 +328,8 @@ public:
             auto buffered_services = services;
             buffered_services.response_output() = {};
             http_response response;
-            co_await table.dispatch_buffered_response(request, resolution, document_root_binding::none(), buffered_services, static_file_selection_mode::identity_only, response);
+            const auto static_mode = buffered_services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only;
+            co_await table.dispatch_buffered_response(request, resolution, self->bind_document_root(), buffered_services, static_mode, response);
             stream.respond(std::move(response));
             co_return;
         }
@@ -388,8 +399,35 @@ public:
     std::vector<controller_registrar> controller_registrars_{};
     std::vector<registration> registrations_{};
     borrowed_clients clients_;
+    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
 
 private:
+    void sync_document_root() {
+        if (!document_root_) {
+            return;
+        }
+        if (!retired_document_roots_.empty()) {
+            std::erase_if(retired_document_roots_, [](const std::unique_ptr<document_root_generation>& generation) {
+                return !generation->leased();
+            });
+        }
+        const auto latest = document_root_->generation();
+        if (current_document_root_ != nullptr && latest == adopted_document_root_generation_) {
+            return;
+        }
+        auto next = std::make_unique<document_root_generation>(document_root_->snapshot());
+        if (current_document_root_ != nullptr && current_document_root_->leased()) {
+            retired_document_roots_.push_back(std::move(current_document_root_));
+        }
+        current_document_root_ = std::move(next);
+        adopted_document_root_generation_ = latest;
+    }
+
+    [[nodiscard]] document_root_binding bind_document_root() {
+        sync_document_root();
+        return current_document_root_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_document_root_);
+    }
+
     enum class phase { editable,
         freezing,
         frozen };
@@ -460,6 +498,9 @@ private:
     std::unique_ptr<route_table> table_;
     std::unique_ptr<rate_limiter> limiter_;
     std::optional<worker_state_registry> worker_states_;
+    std::uint64_t adopted_document_root_generation_{0};
+    std::unique_ptr<document_root_generation> current_document_root_;
+    std::vector<std::unique_ptr<document_root_generation>> retired_document_roots_;
 };
 
 }  // namespace ruvia::detail
@@ -519,6 +560,22 @@ namespace ruvia {
 ::ruvia::router& ::ruvia::router::bind_http_client(std::string_view alias, const http_client& clients) & {
     state_->require_editable();
     state_->clients_.bind_http_client(state_->worker_, alias, clients);
+    return *this;
+}
+
+::ruvia::router& ::ruvia::router::set_document_root(document_root_publisher publisher) & {
+    state_->require_editable();
+    auto publisher_state = detail::document_root_publisher_access::state(publisher);
+    if (!publisher_state) {
+        throw std::invalid_argument("document root publisher must be valid");
+    }
+    state_->document_root_ = std::move(publisher_state);
+    return *this;
+}
+
+::ruvia::router& ::ruvia::router::set_document_root(std::nullptr_t) & {
+    state_->require_editable();
+    state_->document_root_.reset();
     return *this;
 }
 

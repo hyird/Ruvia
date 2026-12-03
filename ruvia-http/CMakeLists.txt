@@ -45,6 +45,8 @@ set(ruvia_http_sources
     src/http_zlib_codec.cpp
     src/http_zstd_codec.cpp
     src/ip_address.cpp
+    src/json_codec.cpp
+    src/model_value.cpp
     src/proxy_protocol.cpp
     src/tls_client_hello.cpp
     src/url_encoding.cpp
@@ -67,9 +69,12 @@ endif()
 if(RUVIA_ENABLE_HTTP3)
     list(APPEND ruvia_http_sources
         src/http3_connection.cpp
+        src/http3_control_extension.cpp
         src/http3_fingerprint.cpp
+        src/http3_inbound.cpp
         src/http3_quic_connection.cpp
         src/http3_request_head.cpp
+        src/http3_submit.cpp
     )
 endif()
 add_library(ruvia-http STATIC ${ruvia_http_sources})
@@ -162,6 +167,7 @@ set(ruvia_http_headers
     include/tls_client_hello.h
     include/url_encoding.h
     include/utf8.h
+    include/validation_issue.h
     include/websocket_client_handshake.h
     include/websocket_connection.h
     include/websocket_frame.h
@@ -171,11 +177,13 @@ if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_headers
         include/http2_connection.h
         include/http2_hpack.h
+        include/http2_observation.h
     )
 endif()
 if(RUVIA_ENABLE_HTTP3)
     list(APPEND ruvia_http_headers
         include/http3_connection.h
+        include/http3_observation.h
         include/http3_quic_connection.h
         include/http3_request_head.h
     )

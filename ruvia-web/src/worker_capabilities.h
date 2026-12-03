@@ -5,11 +5,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <asio/io_context.hpp>
 
-#include "context_access.h"
+#include "context_services.h"
 #include "http_client_ip.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
@@ -23,8 +24,7 @@
 #include "worker_ref.h"
 #include "worker_state.h"
 #ifdef RUVIA_ENABLE_DATABASE
-#include "db_pool.h"
-#include "db_registry.h"
+#include "db_config_storage.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_pool.h"
@@ -39,6 +39,96 @@ class env;
 namespace ruvia::detail {
 
 struct connection_failure_sink;
+#ifdef RUVIA_ENABLE_DATABASE
+class db_registry;
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+class redis_registry;
+#endif
+
+// Type-erased lifecycle operations for an optional worker-local capability
+// registry (database or Redis). Registered lazily by the corresponding backend
+// translation unit so binaries that never configure DB or Redis do not pull
+// their pools or native drivers into the static link closure.
+struct erased_capability_ops final {
+    void (*destroy_)(void*) noexcept {nullptr};
+    bool (*empty_)(const void*) noexcept {nullptr};
+    task<void> (*connect_)(void*){nullptr};
+    void (*close_now_)(void*) noexcept {nullptr};
+};
+
+class erased_capability_registry final {
+public:
+    constexpr erased_capability_registry() noexcept = default;
+    erased_capability_registry(void* instance, const erased_capability_ops* ops) noexcept :
+        instance_(instance),
+        ops_(ops) {}
+    ~erased_capability_registry() {
+        reset();
+    }
+
+    erased_capability_registry(const erased_capability_registry&) = delete;
+    erased_capability_registry& operator=(const erased_capability_registry&) = delete;
+    erased_capability_registry(erased_capability_registry&& other) noexcept :
+        instance_(std::exchange(other.instance_, nullptr)),
+        ops_(std::exchange(other.ops_, nullptr)) {}
+    erased_capability_registry& operator=(erased_capability_registry&& other) noexcept {
+        if (this != &other) {
+            reset();
+            instance_ = std::exchange(other.instance_, nullptr);
+            ops_ = std::exchange(other.ops_, nullptr);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        auto* const instance = std::exchange(instance_, nullptr);
+        const auto* const ops = std::exchange(ops_, nullptr);
+        if (instance != nullptr && ops != nullptr && ops->destroy_ != nullptr) {
+            ops->destroy_(instance);
+        }
+    }
+
+    [[nodiscard]] void* raw() const noexcept {
+        return instance_;
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return instance_ == nullptr || ops_ == nullptr || ops_->empty_ == nullptr || ops_->empty_(instance_);
+    }
+
+    [[nodiscard]] task<void> connect() {
+        return ops_->connect_(instance_);
+    }
+
+    void close_now() noexcept {
+        if (instance_ != nullptr && ops_ != nullptr && ops_->close_now_ != nullptr) {
+            ops_->close_now_(instance_);
+        }
+    }
+
+private:
+    void* instance_{nullptr};
+    const erased_capability_ops* ops_{nullptr};
+};
+
+#ifdef RUVIA_ENABLE_REDIS
+struct redis_capability_backend final {
+    void* (*create_)(asio::io_context&, std::span<const redis_definition_type>, const worker_ref&){nullptr};
+    erased_capability_ops ops_{};
+};
+
+void register_redis_capability_backend(const redis_capability_backend& backend) noexcept;
+#endif
+
+#ifdef RUVIA_ENABLE_DATABASE
+struct db_capability_backend final {
+    void* (*create_)(asio::io_context&, const worker_ref&, std::span<const db_definition>, redis_registry*){nullptr};
+    erased_capability_ops ops_{};
+};
+
+void register_db_capability_backend(const db_capability_backend& backend) noexcept;
+#endif
 
 struct worker_capability_definitions final {
 #ifdef RUVIA_ENABLE_DATABASE
@@ -105,10 +195,10 @@ public:
 private:
     const worker_ref& worker_;
 #ifdef RUVIA_ENABLE_REDIS
-    redis_registry redis_;
+    erased_capability_registry redis_;
 #endif
 #ifdef RUVIA_ENABLE_DATABASE
-    db_registry databases_;
+    erased_capability_registry databases_;
 #endif
     http_client_worker_services http_client_services_;
     http_client_registry http_clients_;

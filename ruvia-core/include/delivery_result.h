@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -33,11 +32,13 @@ namespace ruvia {
 template <typename t_type, typename status_type, status_type accepted_status, typename accepted_type = void>
 class delivery_result final {
     using accepted_storage_type = std::conditional_t<std::is_void_v<accepted_type>, std::monostate, accepted_type>;
+    // Index 0: empty / consumed; index 1: rejected payload; index 2: accepted value (non-void only).
+    using storage_type = std::conditional_t<std::is_void_v<accepted_type>, std::variant<std::monostate, t_type>, std::variant<std::monostate, t_type, accepted_type>>;
 
 public:
     delivery_result(const delivery_result&) = delete;
     delivery_result& operator=(const delivery_result&) = delete;
-    delivery_result(delivery_result&&) noexcept(std::is_nothrow_move_constructible_v<t_type> && std::is_nothrow_move_constructible_v<accepted_storage_type>) = default;
+    delivery_result(delivery_result&&) noexcept(std::is_nothrow_move_constructible_v<storage_type>) = default;
     delivery_result& operator=(delivery_result&&) = delete;
 
     [[nodiscard]] status_type status() const noexcept {
@@ -62,21 +63,21 @@ public:
     [[nodiscard]] self_type take_value() && {
         auto& accepted_value = require_accepted();
         struct clear_accepted final {
-            std::optional<accepted_storage_type>& accepted_;
+            storage_type& storage_;
             const int exceptions_{std::is_nothrow_move_constructible_v<accepted_storage_type> ? 0 : std::uncaught_exceptions()};
             ~clear_accepted() {
                 if constexpr (std::is_nothrow_move_constructible_v<accepted_storage_type>) {
-                    accepted_.reset();
+                    storage_.template emplace<0>();
                 } else if (std::uncaught_exceptions() == exceptions_) {
-                    accepted_.reset();
+                    storage_.template emplace<0>();
                 }
             }
-        } clear{accepted_};
+        } clear{storage_};
         return std::move(accepted_value);
     }
 
     [[nodiscard]] const t_type* rejected() const& noexcept RUVIA_LIFETIMEBOUND {
-        return rejected_ ? std::addressof(*rejected_) : nullptr;
+        return std::get_if<1>(&storage_);
     }
 
     const t_type* rejected() const&& = delete;
@@ -84,21 +85,22 @@ public:
     // A failed extraction retains the payload, in the state its move left it.
     // Only successful return-value construction consumes the rejected value.
     [[nodiscard]] t_type take_rejected() && {
-        if (status_ == accepted_status || !rejected_) {
+        auto* const rejected_value = std::get_if<1>(&storage_);
+        if (status_ == accepted_status || rejected_value == nullptr) {
             throw std::logic_error("delivery result has no rejected value");
         }
         struct clear_rejected final {
-            std::optional<t_type>& rejected_;
+            storage_type& storage_;
             const int exceptions_{std::is_nothrow_move_constructible_v<t_type> ? 0 : std::uncaught_exceptions()};
             ~clear_rejected() {
                 if constexpr (std::is_nothrow_move_constructible_v<t_type>) {
-                    rejected_.reset();
+                    storage_.template emplace<0>();
                 } else if (std::uncaught_exceptions() == exceptions_) {
-                    rejected_.reset();
+                    storage_.template emplace<0>();
                 }
             }
-        } clear{rejected_};
-        return std::move(*rejected_);
+        } clear{storage_};
+        return std::move(*rejected_value);
     }
 
     friend bool operator==(const delivery_result& outcome, status_type status) noexcept {
@@ -112,35 +114,45 @@ private:
     friend struct detail::delivery_access;
 
     explicit delivery_result(status_type status) noexcept :
-        status_(status) {}
-
-    delivery_result(status_type status, std::in_place_t, accepted_storage_type&& accepted_value) noexcept(std::is_nothrow_move_constructible_v<accepted_storage_type>) :
         status_(status),
-        accepted_(std::move(accepted_value)) {}
+        storage_(std::in_place_index<0>) {}
+
+    delivery_result(status_type status, std::in_place_t, accepted_storage_type&& accepted_value) noexcept(std::is_nothrow_move_constructible_v<accepted_storage_type>)
+        requires(!std::is_void_v<accepted_type>)
+        :
+        status_(status),
+        storage_(std::in_place_index<2>, std::move(accepted_value)) {}
 
     template <typename rejected_value_type>
         requires std::constructible_from<t_type, rejected_value_type&&>
     delivery_result(status_type status, rejected_value_type&& rejected) noexcept(std::is_nothrow_constructible_v<t_type, rejected_value_type&&>) :
         status_(status),
-        rejected_(std::in_place, std::forward<rejected_value_type>(rejected)) {}
+        storage_(std::in_place_index<1>, std::forward<rejected_value_type>(rejected)) {}
 
     [[nodiscard]] const accepted_storage_type& require_accepted() const {
-        if (status_ != accepted_status || !accepted_) {
-            throw std::logic_error("delivery result has no accepted value");
+        if constexpr (!std::is_void_v<accepted_type>) {
+            if (status_ == accepted_status) {
+                if (const auto* const value_ptr = std::get_if<2>(&storage_)) {
+                    return *value_ptr;
+                }
+            }
         }
-        return *accepted_;
+        throw std::logic_error("delivery result has no accepted value");
     }
 
     [[nodiscard]] accepted_storage_type& require_accepted() {
-        if (status_ != accepted_status || !accepted_) {
-            throw std::logic_error("delivery result has no accepted value");
+        if constexpr (!std::is_void_v<accepted_type>) {
+            if (status_ == accepted_status) {
+                if (auto* const value_ptr = std::get_if<2>(&storage_)) {
+                    return *value_ptr;
+                }
+            }
         }
-        return *accepted_;
+        throw std::logic_error("delivery result has no accepted value");
     }
 
     status_type status_;
-    std::optional<t_type> rejected_;
-    [[no_unique_address]] std::conditional_t<std::is_void_v<accepted_type>, std::monostate, std::optional<accepted_storage_type>> accepted_;
+    storage_type storage_;
 };
 
 // Admission of one callable into a worker queue or the blocking pool.

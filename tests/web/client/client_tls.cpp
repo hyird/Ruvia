@@ -857,7 +857,6 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
                             response.body("ok");
                             (void)connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
                             (void)connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535);
-                            (void)connection.release(std::move(*request));
                         }
                     }
                 }

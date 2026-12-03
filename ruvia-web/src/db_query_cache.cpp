@@ -6,12 +6,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -19,12 +21,15 @@
 #include "connection_lifecycle.h"
 #include "crypto.h"
 #include "db_executor.h"
-#include "redis_codec.h"
-#include "redis_executor.h"
-#include "redis_pool.h"
 #include "stop_token.h"
 #include "task.h"
 #include "worker_timer.h"
+
+#ifdef RUVIA_ENABLE_REDIS
+#include "redis_codec.h"
+#include "redis_executor.h"
+#include "redis_pool.h"
+#endif
 
 namespace ruvia::detail {
 namespace {
@@ -317,7 +322,7 @@ namespace {
     throw db_error(backend_error_code::timeout, std::nullopt, "database query cache operation timed out");
 }
 
-// The options of one Redis operation under the deadline it shares with the
+// The options of one store operation under the deadline it shares with the
 // query it caches.
 [[nodiscard]] operation_options remaining_cache_options(const operation_options& base, const operation_deadline& timeout) {
     if (timeout.expired()) {
@@ -326,19 +331,54 @@ namespace {
     return db_remaining_options(base, timeout);
 }
 
-bool is_fatal_redis_cache_error(const redis_error& error) noexcept {
-    return error.code() == backend_error_code::cancelled || error.code() == backend_error_code::closing;
+[[nodiscard]] bool is_fatal_cache_error_code(const std::error_code& code) noexcept {
+    return code == backend_error_code::cancelled || code == backend_error_code::closing || code == std::errc::operation_canceled;
 }
 
-void rethrow_or_timeout_redis_cache_error(const redis_error& error, const operation_deadline& deadline, bool ignore_errors) {
-    if (is_fatal_redis_cache_error(error)) {
-        throw;
+void handle_cache_store_error(std::exception_ptr failure, const operation_deadline& deadline, bool ignore_errors) {
+    try {
+        std::rethrow_exception(failure);
     }
-    if (deadline.expired()) {
-        throw_db_cache_timeout();
+#ifdef RUVIA_ENABLE_REDIS
+    catch (const redis_error& error) {
+        if (is_fatal_cache_error_code(error.code())) {
+            throw;
+        }
+        if (deadline.expired()) {
+            throw_db_cache_timeout();
+        }
+        if (!ignore_errors) {
+            throw;
+        }
     }
-    if (!ignore_errors) {
-        throw;
+#endif
+    catch (const db_error& error) {
+        if (is_fatal_cache_error_code(error.code())) {
+            throw;
+        }
+        if (deadline.expired()) {
+            throw_db_cache_timeout();
+        }
+        if (!ignore_errors) {
+            throw;
+        }
+    } catch (const std::system_error& error) {
+        if (is_fatal_cache_error_code(error.code())) {
+            throw;
+        }
+        if (deadline.expired()) {
+            throw_db_cache_timeout();
+        }
+        if (!ignore_errors) {
+            throw;
+        }
+    } catch (const std::runtime_error&) {
+        if (deadline.expired()) {
+            throw_db_cache_timeout();
+        }
+        if (!ignore_errors) {
+            throw;
+        }
     }
 }
 
@@ -368,45 +408,27 @@ template <typename source_type>
     return rows;
 }
 
-[[nodiscard]] std::optional<task<std::int64_t>> start_delete_key_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
-    if (keys.empty()) {
-        return std::nullopt;
-    }
-    try {
-        static constexpr std::size_t inline_capacity = 64;
-        if (keys.size() <= inline_capacity) {
-            std::array<std::string_view, inline_capacity> inline_views;
-            for (std::size_t i = 0; i < keys.size(); ++i) {
-                inline_views[i] = keys[i];
-            }
-            // DEL owns its arguments before returning its cold operation.
-            return redis.with_options(remaining_cache_options(options, deadline_value)).del(std::span<const std::string_view>(inline_views.data(), keys.size()));
-        }
-        std::vector<std::string_view> heap_views;
-        heap_views.reserve(keys.size());
-        for (const auto& key : keys) {
-            heap_views.emplace_back(key);
-        }
-        return redis.with_options(remaining_cache_options(options, deadline_value)).del(heap_views);
-    } catch (const redis_error& error) {
-        rethrow_or_timeout_redis_cache_error(error, deadline_value, false);
-        throw;
-    }
-}
-
-task<void> remove_keys(redis_executor redis, std::vector<std::string> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
+task<void> remove_keys(std::shared_ptr<db_query_cache_store> store, std::vector<std::string> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
     const linked_operation_options linked(caller_options, shutdown, request_stop);
     const operation_options& options = linked.options();
     scoped_request_io_timer timer(io_metrics, request_io_kind::redis);
     const operation_deadline deadline_value(options.timeout_);
-    auto deletion = start_delete_key_batch(redis, keys, options, deadline_value);
-    // The command owns the keys; release their source before network IO.
+    if (keys.empty()) {
+        co_return;
+    }
+    std::optional<task<void>> deletion;
+    try {
+        deletion.emplace(store->remove(std::move(keys), remaining_cache_options(options, deadline_value)));
+    } catch (...) {
+        handle_cache_store_error(std::current_exception(), deadline_value, false);
+    }
+    // The store task owns the keys; release any leftover source before awaiting I/O.
     std::vector<std::string>().swap(keys);
     if (deletion) {
         try {
-            (void)co_await std::move(*deletion);
-        } catch (const redis_error& error) {
-            rethrow_or_timeout_redis_cache_error(error, deadline_value, false);
+            co_await std::move(*deletion);
+        } catch (...) {
+            handle_cache_store_error(std::current_exception(), deadline_value, false);
         }
         if (deadline_value.expired()) {
             throw_db_cache_timeout();
@@ -414,32 +436,79 @@ task<void> remove_keys(redis_executor redis, std::vector<std::string> keys, requ
     }
 }
 
-task<void> clear_keys(redis_executor redis, std::string pattern, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
+task<void> clear_keys(std::shared_ptr<db_query_cache_store> store, std::string prefix, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
     const linked_operation_options linked(caller_options, shutdown, request_stop);
     const operation_options& options = linked.options();
     scoped_request_io_timer timer(io_metrics, request_io_kind::redis);
+    const operation_deadline deadline_value(options.timeout_);
+    std::optional<task<void>> clear_task;
+    try {
+        clear_task.emplace(store->clear_prefix(std::move(prefix), remaining_cache_options(options, deadline_value)));
+    } catch (...) {
+        handle_cache_store_error(std::current_exception(), deadline_value, false);
+    }
+    std::string().swap(prefix);
+    if (clear_task) {
+        try {
+            co_await std::move(*clear_task);
+        } catch (...) {
+            handle_cache_store_error(std::current_exception(), deadline_value, false);
+        }
+        if (deadline_value.expired()) {
+            throw_db_cache_timeout();
+        }
+    }
+}
+
+#ifdef RUVIA_ENABLE_REDIS
+task<void> completed_void_task() {
+    co_return;
+}
+
+task<void> discard_redis_set_result(task<redis_set_result> op) {
+    (void)co_await std::move(op);
+}
+
+task<void> discard_redis_del_result(task<std::int64_t> op) {
+    (void)co_await std::move(op);
+}
+
+[[nodiscard]] std::optional<task<std::int64_t>> start_redis_delete_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
+    if (keys.empty()) {
+        return std::nullopt;
+    }
+    static constexpr std::size_t inline_capacity = 64;
+    if (keys.size() <= inline_capacity) {
+        std::array<std::string_view, inline_capacity> inline_views;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            inline_views[i] = keys[i];
+        }
+        // DEL owns its arguments before returning its cold operation.
+        return redis.with_options(remaining_cache_options(options, deadline_value)).del(std::span<const std::string_view>(inline_views.data(), keys.size()));
+    }
+    std::vector<std::string_view> heap_views;
+    heap_views.reserve(keys.size());
+    for (const auto& key : keys) {
+        heap_views.emplace_back(key);
+    }
+    return redis.with_options(remaining_cache_options(options, deadline_value)).del(heap_views);
+}
+
+task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operation_options options) {
     const operation_deadline deadline_value(options.timeout_);
     std::optional<redis_scan_cursor> cursor;
     do {
         std::optional<redis_scan_result> result;
-        try {
-            result.emplace(co_await redis.with_options(remaining_cache_options(options, deadline_value)).scan({.cursor_ = cursor, .match_ = std::string_view(pattern), .count_ = 256}));
-        } catch (const redis_error& error) {
-            rethrow_or_timeout_redis_cache_error(error, deadline_value, false);
-        }
+        result.emplace(co_await redis.with_options(remaining_cache_options(options, deadline_value)).scan({.cursor_ = cursor, .match_ = std::string_view(pattern), .count_ = 256}));
         if (deadline_value.expired()) {
             throw_db_cache_timeout();
         }
         cursor = result->next_cursor();
-        auto deletion = start_delete_key_batch(redis, result->entries(), options, deadline_value);
+        auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
         // Preserve only the cursor while the owned DEL waits for its reply.
         result.reset();
         if (deletion) {
-            try {
-                (void)co_await std::move(*deletion);
-            } catch (const redis_error& error) {
-                rethrow_or_timeout_redis_cache_error(error, deadline_value, false);
-            }
+            (void)co_await std::move(*deletion);
             if (deadline_value.expired()) {
                 throw_db_cache_timeout();
             }
@@ -447,17 +516,60 @@ task<void> clear_keys(redis_executor redis, std::string pattern, request_io_metr
     } while (cursor);
 }
 
+class redis_query_cache_store final : public db_query_cache_store {
+public:
+    explicit redis_query_cache_store(const redis_executor& redis) :
+        max_entry_reply_bytes_(redis_client_runtime::executor_config(redis).max_reply_bytes_),
+        redis_(redis.with_options({})) {}
+
+    task<std::optional<std::string>> get(std::string key, operation_options options) override {
+        return redis_.with_options(std::move(options)).get(key);
+    }
+
+    task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
+        auto op = redis_.with_options(std::move(options)).set(key, value, {.expiration_ = redis_set_expiration::expires_after(ttl)});
+        return discard_redis_set_result(std::move(op));
+    }
+
+    task<void> remove(std::vector<std::string> keys, operation_options options) override {
+        if (keys.empty()) {
+            return completed_void_task();
+        }
+        const operation_deadline deadline_value(options.timeout_);
+        auto deletion = start_redis_delete_batch(redis_, keys, options, deadline_value);
+        return deletion ? discard_redis_del_result(std::move(*deletion)) : completed_void_task();
+    }
+
+    task<void> clear_prefix(std::string prefix, operation_options options) override {
+        prefix.push_back('*');
+        return clear_redis_pattern(redis_, std::move(prefix), std::move(options));
+    }
+
+    bool accepts_entry_size(std::size_t encoded_bytes) const noexcept override {
+        return !max_entry_reply_bytes_.has_value() || resp_bulk_serialized_size(encoded_bytes) <= *max_entry_reply_bytes_;
+    }
+
+private:
+    std::optional<std::size_t> max_entry_reply_bytes_;
+    redis_executor redis_;
+};
+#endif
+
 }  // namespace
 
-db_query_cache_state::db_query_cache_state(const redis_executor& redis, const db_cache_config_storage& config, std::string prefix) :
-    worker_(redis.worker()),
+db_query_cache_state::db_query_cache_state(const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& config, std::string prefix, bool tracks_redis_io_metrics) :
+    worker_(worker_value),
     duration_(config.duration_),
     always_enabled_(config.always_enabled_),
     ignore_errors_(config.ignore_errors_),
-    max_entry_reply_bytes_(redis_client_runtime::executor_config(redis).max_reply_bytes_),
+    tracks_redis_io_metrics_(tracks_redis_io_metrics),
     prefix_(std::move(prefix)),
-    redis_(redis.with_options({})),
-    fills_() {}
+    store_(std::move(store)),
+    fills_() {
+    if (!store_) {
+        throw std::invalid_argument("database query cache store must not be null");
+    }
+}
 
 db_query_cache_state::~db_query_cache_state() = default;
 
@@ -504,23 +616,24 @@ void db_query_cache_state::require_open() const {
 }
 
 void db_query_cache_state::unlist_fill(const fill& ended) noexcept {
-    std::erase_if(fills_, [&ended](const fill_pointer& listed) noexcept {
-        return listed.get() == &ended;
-    });
+    const auto it = fills_.find(ended.key_);
+    if (it != fills_.end() && it->second.get() == &ended) {
+        fills_.erase(it);
+    }
 }
 
 void db_query_cache_state::unlist_fills(std::span<const std::string> keys) noexcept {
-    std::erase_if(fills_, [keys](const fill_pointer& listed) noexcept {
-        if (std::ranges::find(keys, listed->key_) != keys.end()) {
-            listed->invalidated_ = true;
-            return true;
+    for (const auto& key : keys) {
+        const auto it = fills_.find(key);
+        if (it != fills_.end()) {
+            it->second->invalidated_ = true;
+            fills_.erase(it);
         }
-        return false;
-    });
+    }
 }
 
 void db_query_cache_state::unlist_all_fills() noexcept {
-    for (const auto& listed : fills_) {
+    for (const auto& [_, listed] : fills_) {
         listed->invalidated_ = true;
     }
     fills_.clear();
@@ -540,7 +653,7 @@ task<db_rows> db_query_cache_state::wrap(std::optional<std::chrono::milliseconds
 
 // Key, deferred database statement and options belong to this cold frame. On
 // a hit the statement is destroyed without starting. Decoded rows own their
-// fields independently of the Redis reply and later cache operations.
+// fields independently of the cache reply and later cache operations.
 //
 // A miss joins the fill already running for the same key on this worker, if
 // any (Pingora read_through), and waits for it within the caller's own
@@ -555,22 +668,20 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     for (;;) {
         std::optional<std::string> bytes_value;
         try {
-            bytes_value = co_await redis_.with_options(remaining_cache_options(options, deadline)).get(key);
-        } catch (const redis_error& error) {
-            rethrow_or_timeout_redis_cache_error(error, deadline, ignore_errors_);
+            bytes_value = co_await store_->get(key, remaining_cache_options(options, deadline));
+        } catch (...) {
+            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
         if (bytes_value.has_value()) {
             if (auto rows = decode_cached_rows(std::move(*bytes_value), deadline, ignore_errors_)) {
                 co_return std::move(*rows);
             }
         }
-        const auto running = std::ranges::find_if(fills_, [&key](const fill_pointer& listed) noexcept {
-            return listed->key_ == key;
-        });
+        const auto running = fills_.find(key);
         if (running == fills_.end()) {
             break;
         }
-        const auto joined = *running;
+        const auto joined = running->second;
         joined->awaited_ = true;
         sleep_status woken{};
         {
@@ -596,7 +707,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     }
 
     auto listed = std::make_shared<fill>(key);
-    fills_.push_back(listed);
+    fills_.emplace(std::string_view(listed->key_), listed);
     fill_lead lead(*this, std::move(listed));
     if (deadline.expired()) {
         throw_db_cache_timeout();
@@ -613,37 +724,41 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         co_return rows;
     }
     const auto total_bytes = encoded_db_cache_rows_size(rows);
-    // An entry whose GET reply would exceed the store's reply limit would fail
-    // every hit and cost a Redis connection each time; like Pingora's
-    // ResponseTooLarge, the result stays valid but is not cached.
-    const bool fits = !max_entry_reply_bytes_.has_value() || resp_bulk_serialized_size(total_bytes) <= *max_entry_reply_bytes_;
+    // An entry whose reply would exceed the store's limit would fail every hit;
+    // like Pingora's ResponseTooLarge, the result stays valid but is not cached.
+    const bool fits = store_->accepts_entry_size(total_bytes);
     if ((!store || !fits) && !publish_waiters) {
         co_return rows;
     }
     std::string encoded_bytes;
     write_encoded_db_cache_rows(rows, total_bytes, encoded_bytes);
-    std::optional<task<redis_set_result>> write;
+    std::string waiter_bytes;
+    if (publish_waiters && store && fits) {
+        waiter_bytes = encoded_bytes;
+    }
+    std::optional<task<void>> write;
     if (store && fits) {
         try {
-            // SET owns its arguments before returning the cold operation.
-            write.emplace(redis_.with_options(remaining_cache_options(options, deadline)).set(key, encoded_bytes, {.expiration_ = redis_set_expiration::expires_after(duration - elapsed)}));
-        } catch (const redis_error& error) {
-            rethrow_or_timeout_redis_cache_error(error, deadline, ignore_errors_);
+            // The store task owns key and value before returning the cold operation.
+            write.emplace(store_->set(std::move(key), std::move(encoded_bytes), duration - elapsed, remaining_cache_options(options, deadline)));
+        } catch (...) {
+            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
     }
     // Waiters take the result from memory; neither the key nor the serialized
-    // rows are retained here while the SET waits on IO.
+    // rows are retained here while the write waits on IO.
     if (publish_waiters) {
-        filled.result_.reset(new shared_cache_bytes(std::move(encoded_bytes)));
+        filled.result_.reset(new shared_cache_bytes(store && fits ? std::move(waiter_bytes) : std::move(encoded_bytes)));
     }
+    std::string().swap(waiter_bytes);
     std::string().swap(encoded_bytes);
     std::string().swap(key);
     lead.finish();
     if (write.has_value()) {
         try {
-            (void)co_await std::move(*write);
-        } catch (const redis_error& error) {
-            rethrow_or_timeout_redis_cache_error(error, deadline, ignore_errors_);
+            co_await std::move(*write);
+        } catch (...) {
+            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
         if (deadline.expired()) {
             throw_db_cache_timeout();
@@ -666,21 +781,24 @@ task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, r
         append_db_cache_id_keys(keys, prefix_, id);
     }
     unlist_fills(keys);
-    return remove_keys(redis_, std::move(keys), io_metrics, std::move(options), stop_.token(), std::move(request_stop));
+    return remove_keys(store_, std::move(keys), tracks_redis_io_metrics_ ? io_metrics : nullptr, std::move(options), stop_.token(), std::move(request_stop));
 }
 
 task<void> db_query_cache_state::clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     require_open();
-    std::string pattern;
-    pattern.reserve(prefix_.size() + 1);
-    pattern.append(prefix_);
-    pattern.push_back('*');
     unlist_all_fills();
-    return clear_keys(redis_, std::move(pattern), io_metrics, std::move(options), stop_.token(), std::move(request_stop));
+    return clear_keys(store_, prefix_, tracks_redis_io_metrics_ ? io_metrics : nullptr, std::move(options), stop_.token(), std::move(request_stop));
 }
 }  // namespace ruvia::detail
 
 namespace ruvia {
+
+#ifdef RUVIA_ENABLE_REDIS
+std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis) {
+    return std::make_shared<detail::redis_query_cache_store>(redis);
+}
+#endif
+
 db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
     state_(&state_value),
     io_metrics_(io_metrics),

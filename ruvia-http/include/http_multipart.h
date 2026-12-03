@@ -369,6 +369,6 @@ multipart_body_parse_result parse_multipart_body(body_type&&, multipart_parse_op
     return parse_multipart_body(as_chars(body), std::move(options));
 }
 
-template <detail::http_temporary_owning_range<std::byte> body_type>
+template <detail::temporary_owning_contiguous_range<std::byte> body_type>
 multipart_body_parse_result parse_multipart_body(body_type&&, multipart_parse_options) = delete;
 }  // namespace ruvia

@@ -45,9 +45,7 @@ namespace detail {
 
 struct request_io_metrics;
 
-#ifdef RUVIA_ENABLE_REDIS
 class db_query_cache_state;
-#endif
 
 // Where a plan's statements run: a pooled connection, or the slot an open
 // transaction holds. A value adapter, not a lease owner.
@@ -61,21 +59,17 @@ struct db_query_backend final {
     bool* backend_failed_{nullptr};
     bool keep_on_command_failure_{false};
     bool* lease_kept_{nullptr};
-#ifdef RUVIA_ENABLE_REDIS
     // Pooled backends only: a transaction's reads may include its own
     // uncommitted writes, which the shared cache must never see or replace.
     db_query_cache_state* cache_{nullptr};
-#endif
 };
 
 struct db_query_step final {
     std::string sql_;
     std::vector<db_value> params_;
-#ifdef RUVIA_ENABLE_REDIS
     // Present only when a configured cache applies to this statement.
     std::optional<std::string> cache_key_;
     std::optional<std::chrono::milliseconds> cache_duration_;
-#endif
 };
 
 // Preparation owns every statement and cache key before returning a cold task.

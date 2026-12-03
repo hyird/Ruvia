@@ -117,7 +117,7 @@ private:
         ruvia::http_response response;
         response.body("ok");
         const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete || connection.release(std::move(request)) != ruvia::http2_server_request_release_status::released) {
+        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("HTTP/2 liveness peer response rejected");
         }
         responded_ = std::chrono::steady_clock::now();
@@ -278,7 +278,7 @@ public:
         ruvia::http_response response;
         response.body(body);
         const auto head = connection_.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection_.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete || connection_.release(std::move(request)) != ruvia::http2_server_request_release_status::released) {
+        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection_.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("scripted HTTP/2 response rejected");
         }
     }
@@ -286,7 +286,6 @@ public:
         if (connection_.submit_reset(request.stream_id(), error) != ruvia::http_submit_status::accepted) {
             throw std::runtime_error("scripted HTTP/2 reset rejected");
         }
-        (void)connection_.release(std::move(request));
     }
     // An abrupt end of the connection, without GOAWAY.
     void close() {
@@ -425,7 +424,7 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
         const auto built = request.build_request();
         ruvia::http_response response;
         const auto submitted = connections[index].submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) || connections[index].release(std::move(request)) != ruvia::http2_server_request_release_status::released) {
+        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
             throw std::runtime_error("HTTP/2 capacity test response rejected");
         }
     };
@@ -563,7 +562,7 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
                     ruvia::http_response response;
                     response.body("first-ok");
                     const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete || connection.release(std::move(*request)) != ruvia::http2_server_request_release_status::released) {
+                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
                         throw std::runtime_error("HTTP/2 response submission failed");
                     }
                     answered = true;
@@ -679,7 +678,6 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
                         response.body("h2-ok");
                         (void)connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
                         (void)connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535);
-                        (void)connection.release(std::move(*request));
                         // GOAWAY precedes the close so the client retires this
                         // session deterministically: seen before the next send it
                         // opens a new connection; the PING round trip then

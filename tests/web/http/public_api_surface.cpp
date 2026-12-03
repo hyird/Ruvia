@@ -625,7 +625,7 @@ TEST(Ruvia, session_store_cookie_signing_and_redis_entity_interop) {
     using namespace public_api_surface_test;
 
     const std::string valid_id(48, 'a');
-    ruvia::session_store signed_store({
+    ruvia::session_cookie_policy signed_store({
         .cookie_name_ = "app_sid",
         .path_ = "/app",
         .domain_ = "example.com",

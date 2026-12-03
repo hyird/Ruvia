@@ -20,9 +20,6 @@
 #include <vector>
 
 #include "byte_view.h"
-#include "context.h"
-#include "context_access.h"
-#include "decimal_text.h"
 #include "http_client.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
@@ -36,16 +33,12 @@
 #include "http_io_buffer.h"
 #include "http_message.h"
 #include "http_priority.h"
-#include "http_proxy_forwarding.h"
 #include "http_response_body.h"
-#include "http_response_headers.h"
 #include "http_status.h"
 #include "io_operation.h"
 #include "operation_options.h"
 #include "operation_scope.h"
-#include "request_stream.h"
 #include "stop_token.h"
-#include "streaming.h"
 #include "task.h"
 #include "worker_ref.h"
 #include "worker_timer.h"
@@ -608,91 +601,6 @@ detail::http_client_response_state& require_response_body_state(detail::http_cli
     check_response_operation_affinity(&state);
     return state;
 }
-
-void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output) {
-    auto& head = detail::context_access::mutable_stream_head(output.context_);
-    const auto fields = std::span<const http_header>(state.headers_);
-    const auto nominated = parse_http_connection_nominated_fields(fields);
-    if (nominated.status() != http_connection_fields_status::valid) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
-    }
-    const bool had_existing_headers = !head.headers().empty();
-    auto staged = had_existing_headers ? head.headers().clone(fields.size() + 1) : http_response_headers{};
-    if (had_existing_headers) {
-        staged.remove_header("content-length");
-        staged.remove_header("transfer-encoding");
-    } else {
-        staged.reserve(fields.size() + 1);
-    }
-    bool saw_content_length = false;
-    bool saw_transfer_encoding = false;
-    for (auto field = fields.begin(); field != fields.end(); ++field) {
-        const auto name = field->name();
-        if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
-            saw_content_length = true;
-            continue;
-        }
-        if (name.size() == std::string_view("transfer-encoding").size() && http_ascii_equals_ignore_case(name, "transfer-encoding")) {
-            saw_transfer_encoding = true;
-        }
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated)) {
-            const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
-                return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
-            });
-            staged.header(name, field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
-        }
-    }
-    const auto status = state.status_.status();
-    const auto body_plan = plan_http_response_body(output.request_method_, status);
-    std::optional<std::uint64_t> length;
-    if (body_plan.explicit_content_length_allowed()) {
-        if (state.request_method_ == http_known_method::head && !body_plan.body_suppressed()) {
-            // A HEAD's representation length is not a body available to forward.
-            length = 0;
-        } else if (state.content_length_ && saw_content_length &&
-            !saw_transfer_encoding &&
-            !is_http_hop_by_hop_or_nominated_field("content-length", nominated) &&
-            (state.framing_ == http_client_response_framing::fixed_length || state.framing_ == http_client_response_framing::none || state.framing_ == http_client_response_framing::stream)) {
-            // Raw wire length survives decoding in state, but not in normalized
-            // fields. Only an unchanged representation has a usable length.
-            length = *state.content_length_ - std::min(*state.content_length_, state.consumed_body_bytes_);
-        }
-        if (output.protocol_version_ == http_protocol_version::http11 &&
-            (!state.trailers_.empty() || (state.framing_ == http_client_response_framing::stream && !state.receive_complete()))) {
-            // Multiplexed streams may still deliver unannounced trailing fields.
-            // HTTP/1.1 needs chunked to preserve them without buffering the body.
-            length.reset();
-        }
-    }
-    if (length) {
-        std::array<char, max_decimal_size> digits{};
-        staged.header("content-length", format_decimal(digits, *length));
-    }
-    head.status(status);
-    head.commit_headers(std::move(staged));
-}
-
-// Keep borrowed nomination storage out of the forwarding coroutine frame.
-std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state) {
-    std::vector<http_header_view> trailers;
-    trailers.reserve(state.trailers_.size());
-    const auto nominated = parse_http_connection_nominated_fields(state.headers_);
-    if (nominated.status() != http_connection_fields_status::valid) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
-    }
-    for (const auto& field : state.trailers_) {
-        if (!is_http_hop_by_hop_trailer_field(field.name(), nominated)) {
-            trailers.emplace_back(field.name(), field.value());
-        }
-    }
-    return trailers;
-}
-
-// Each frame binds one scope. The destination frame also pins response storage
-// while its source-bound consumer commits headers, writes and finishes.
-task<void> pipe_response_in_destination([[maybe_unused]] http_client_response response, task<void> source) {
-    co_await std::move(source);
-}
 }  // namespace
 
 http_client_response::http_client_response(detail::http_client_pool& pool) :
@@ -1060,35 +968,13 @@ task<std::optional<std::string_view>> http_client_response_body::read_text(opera
 }
 
 template <typename view>
-task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail::http_client_response_state::consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t> output) {
+task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail::http_client_response_state::consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t>) {
+    static_assert(!std::is_void_v<view>, "void consume_body is specialized in http_client_context_pipe.cpp");
     auto& state_value = *this;
     auto activity = claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
-    [[maybe_unused]] const operation_steps steps(operation);
     const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
-    if constexpr (std::is_void_v<view>) {
-        if (output.forwarded_) {
-            state_value.throw_if_read_interrupted();
-            state_value.release_consumed_body_prefix();
-            auto prepare = [&] {
-                prepare_forwarded_response_head(state_value, *output.forwarded_);
-            };
-            try {
-                if (co_await streaming_access::commit_prepared(output.writer_, function_ref<void()>(prepare), state_value.downstream_step(steps)) == stream_commit_result::completed) {
-                    co_return;
-                }
-            } catch (...) {
-                state_value.rethrow_downstream_failure(steps);
-            }
-        }
-    }
     for (;;) {
-        // A forward is bounded as a whole: its bound also ends it between
-        // chunks that are already buffered.
-        if constexpr (std::is_void_v<view>) {
-            state_value.throw_if_read_interrupted();
-        }
-        // Reclaim a returned borrow only at the next consumption step. A pipe
-        // commits its cursor only after the downstream write succeeds.
+        // Reclaim a returned borrow only at the next consumption step.
         state_value.release_consumed_body_prefix();
         while ((state_value.body_decode_required_ && !state_value.receive_complete()) || (state_value.buffered_.empty() && state_value.pending_.empty() && !state_value.receive_complete())) {
             state_value.throw_if_read_interrupted();
@@ -1098,49 +984,26 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
         if (state_value.offset_ == state_value.buffered_.size()) {
             state_value.rethrow_response_failure();
             if (state_value.pool_closed_) {
-                constexpr auto message = std::is_void_v<view> ? "HTTP response body forwarding failed" : "HTTP response body read failed";
-                throw http_client_error(make_error_code(http_client_errc::closing), message, std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
             }
             state_value.discard_response_body();
-            if constexpr (std::is_void_v<view>) {
-                if (output.forwarded_) {
-                    const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value);
-                    try {
-                        co_await output.writer_.finish(trailers, state_value.downstream_step(steps));
-                    } catch (...) {
-                        state_value.rethrow_downstream_failure(steps);
-                    }
-                }
-                co_return;
-            } else {
-                co_return std::nullopt;
-            }
+            co_return std::nullopt;
         }
         const auto available = state_value.buffered_.size() - state_value.offset_;
-        const auto count = std::is_void_v<view> ? available : std::min(response_body_read_chunk_bytes, available);
+        const auto count = std::min(response_body_read_chunk_bytes, available);
         const auto chunk = std::string_view(state_value.buffered_).substr(state_value.offset_, count);
-        if constexpr (std::is_void_v<view>) {
-            try {
-                co_await streaming_access::write_borrowed(output.writer_, chunk, state_value.downstream_step(steps));
-            } catch (...) {
-                state_value.rethrow_downstream_failure(steps);
-            }
-        }
         state_value.offset_ += count;
         state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(count));
-        if constexpr (!std::is_void_v<view>) {
-            if constexpr (std::same_as<view, std::string_view>) {
-                co_return chunk;
-            } else {
-                co_return std::as_bytes(std::span(chunk.data(), chunk.size()));
-            }
+        if constexpr (std::same_as<view, std::string_view>) {
+            co_return chunk;
+        } else {
+            co_return std::as_bytes(std::span(chunk.data(), chunk.size()));
         }
     }
 }
 
 template task<std::optional<std::span<const std::byte>>> detail::http_client_response_state::consume_body<std::span<const std::byte>>(operation_options, std::nullptr_t);
 template task<std::optional<std::string_view>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
-template task<void> detail::http_client_response_state::consume_body<void>(operation_options, detail::http_client_response_output);
 
 task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
@@ -1258,11 +1121,6 @@ task<result_type> detail::http_client_response_state::collect_body(std::size_t m
     co_return state_value.finish_collection<result_type>(effective_limit, parse);
 }
 
-task<void> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
-    auto& state_value = require_response_body_state(state_);
-    return state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {output}));
-}
-
 std::optional<std::string_view> http_client_response::header(std::string_view name) const& {
     return find_first_http_header(require_response_state(state_).headers_, name);
 }
@@ -1273,29 +1131,6 @@ http_unique_field_lookup http_client_response::unique_header(std::string_view na
 
 std::optional<std::string_view> http_client_response::trailer(std::string_view name) const& {
     return find_first_http_header(require_response_state(state_).trailers_, name);
-}
-
-task<void> http_client_response::pipe_to(context& output, operation_options operation) & {
-    return pipe_to_destination(output, output.stream(), output.operation_scope_, std::move(operation));
-}
-
-task<void> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
-    return pipe_to_destination(output.context_, output.stream(), output.operation_scope_, std::move(operation));
-}
-
-task<void> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
-    if (state_ == nullptr) {
-        throw std::logic_error("response owner has moved");
-    }
-    state_->require_owner_worker("HTTP response requires its owner worker");
-    if (!state_->body_operation_scope_.active() || !destination.active()) {
-        throw std::logic_error("HTTP response pipe_to scope is closed");
-    }
-    detail::http_client_response_output target{
-        writer, detail::http_client_forwarded_response{output, output.request().known_method(), output.request().protocol_version()}
-    };
-    auto source = state_->body_operation_scope_.attach(state_->consume_body<void>(std::move(operation), target));
-    return destination.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));
 }
 
 }  // namespace ruvia

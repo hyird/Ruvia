@@ -8,17 +8,17 @@
 #include <variant>
 
 #include "client_lifecycle.h"
+#include "client_support.h"
 #include "db_config_storage.h"
 #include "db_executor.h"
 #include "db_pool.h"
+#include "db_query_cache.h"
 #include "db_registry.h"
 #include "event_loop.h"
-#include "http_client_pool.h"
-#include "redis_pool.h"
 #include "startup_config.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "db_query_cache.h"
 #include "redis_executor.h"
+#include "redis_pool.h"
 #endif
 
 namespace ruvia::detail {
@@ -26,6 +26,7 @@ namespace ruvia::detail {
 class db_client_state final : public std::enable_shared_from_this<db_client_state> {
 public:
     db_client_state(event_loop loop, const db_config& config);
+    db_client_state(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
 #ifdef RUVIA_ENABLE_REDIS
     db_client_state(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
 #endif
@@ -71,6 +72,12 @@ db_client_state::db_client_state(event_loop loop, const db_config& config) :
     databases_(loop_.io_context(), worker_, config),
     lifecycle_(*this, loop_, worker_) {}
 
+db_client_state::db_client_state(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
+    loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
+    worker_(loop_.worker()),
+    databases_(loop_.io_context(), worker_, config, std::move(cache_store), cache_policy),
+    lifecycle_(*this, loop_, worker_) {}
+
 #ifdef RUVIA_ENABLE_REDIS
 db_client_state::db_client_state(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
@@ -94,6 +101,11 @@ namespace ruvia {
 
 db_client::db_client(event_loop loop, const db_config& config) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config)) {
+    state_->bind_stop();
+}
+
+db_client::db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
+    state_(std::make_shared<detail::db_client_state>(std::move(loop), config, std::move(cache_store), cache_policy)) {
     state_->bind_stop();
 }
 
@@ -139,13 +151,11 @@ namespace {
     }, owner_value);
 }
 
-#ifdef RUVIA_ENABLE_REDIS
 [[nodiscard]] const detail::db_config_storage& pool_config(const detail::db_registry::pool_owner_type& owner_value) noexcept {
     return std::visit([](const auto& value) noexcept -> const detail::db_config_storage& {
         return value->config();
     }, owner_value);
 }
-#endif
 
 }  // namespace
 
@@ -165,18 +175,36 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
     entries_.reserve(databases.size());
     for (const auto& definition : databases) {
         add(io_context, worker_value, db_config_storage(definition.config_));
-#ifdef RUVIA_ENABLE_REDIS
         if (definition.query_cache_) {
-            if (redis == nullptr) {
-                throw std::invalid_argument("database query cache requires an existing Redis registry");
-            }
-            const auto store_value = redis->get(definition.query_cache_->redis_alias_, cache_scope_, nullptr);
-            attach_cache(entries_.size() - 1, worker_value, store_value, definition.query_cache_->policy_, definition.config_, definition.alias_);
-        }
+            if (definition.query_cache_->store_) {
+                attach_cache(entries_.size() - 1, worker_value, definition.query_cache_->store_, definition.query_cache_->policy_, definition.config_, definition.alias_);
+            } else {
+#ifdef RUVIA_ENABLE_REDIS
+                if (redis == nullptr) {
+                    throw std::invalid_argument("database query cache requires an existing Redis registry");
+                }
+                const auto store_value = redis->get(definition.query_cache_->redis_alias_, cache_scope_, nullptr);
+                attach_cache(entries_.size() - 1, worker_value, store_value, definition.query_cache_->policy_, definition.config_, definition.alias_);
 #else
-        (void)redis;
+                (void)redis;
+                throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
 #endif
+            }
+        }
     }
+}
+
+detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy) :
+    db_registry(io_context, worker_value, config) {
+    attach_cache(0, worker_value, std::move(store), db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
+}
+
+void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias, bool tracks_redis_io_metrics) {
+    if (!store) {
+        throw std::invalid_argument("database query cache store must not be null");
+    }
+    auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
+    entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, std::move(store), policy, std::move(prefix), tracks_redis_io_metrics);
 }
 
 #ifdef RUVIA_ENABLE_REDIS
@@ -189,8 +217,7 @@ void detail::db_registry::attach_cache(std::size_t index, const worker_ref& work
     if (redis.worker().id() != worker_value.id()) {
         throw std::invalid_argument("database query cache Redis capability must belong to the same worker");
     }
-    auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
-    entries_[index].cache_ = std::make_unique<db_query_cache_state>(redis, policy, std::move(prefix));
+    attach_cache(index, worker_value, make_redis_query_cache_store(redis), policy, config, alias, true);
 }
 #endif
 
@@ -236,11 +263,9 @@ task<void> detail::db_registry::connect(operation_options options) {
 
 void detail::db_registry::close_now() noexcept {
     for (auto& entry : entries_) {
-#ifdef RUVIA_ENABLE_REDIS
         if (entry.cache_) {
             entry.cache_->close_now();
         }
-#endif
         visit_db_pool_if_present(pool_ref(entry.pool_), [](auto& pool) noexcept {
             pool.close_now();
         });
@@ -248,12 +273,7 @@ void detail::db_registry::close_now() noexcept {
 }
 
 db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-#ifdef RUVIA_ENABLE_REDIS
-    detail::db_query_cache_state* const cache = entry.cache_.get();
-#else
-    detail::db_query_cache_state* const cache = nullptr;
-#endif
-    return db_executor(pool_ref(entry.pool_), operation_scope, io_metrics, cache);
+    return db_executor(pool_ref(entry.pool_), operation_scope, io_metrics, entry.cache_.get());
 }
 
 bool detail::db_registry::empty() const noexcept {

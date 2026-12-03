@@ -1,0 +1,878 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "borrowed_text.h"
+#include "connection_lifecycle.h"
+#include "context.h"
+#include "function_ref.h"
+#include "http_client_ip.h"
+#include "http_client_types.h"
+#include "http_content_coding.h"
+#include "http_header.h"
+#include "http_priority.h"
+#include "http_request.h"
+#include "http_request_head_view.h"
+#include "http_response.h"
+#include "inbound_buffer.h"
+#include "io_operation.h"
+#include "operation_scope.h"
+#include "request_stream.h"
+#include "server_options.h"
+#include "stop_token.h"
+#include "streaming.h"
+#include "task.h"
+#include "worker_ref.h"
+#include "worker_services.h"
+
+namespace ruvia {
+
+class body_reader;
+class response_stream_writer;
+class websocket;
+class http_tunnel;
+class http_request_trailers;
+class env;
+
+namespace detail {
+
+class request_body_loader;
+class context_request_body_source;
+class context_response_output;
+class rate_limiter;
+class http_interim_response_output;
+class route_table;
+class tls_served_certificate;
+class worker_state_registry;
+
+// A context always has exactly one request-body source. The buffered alternative
+// means the complete bytes are already exposed by http_request; the other two
+// borrow non-null runtime facades for the duration of dispatch.
+class context_buffered_request_body_source final {
+private:
+    friend class context_request_body_source;
+    constexpr context_buffered_request_body_source() noexcept = default;
+};
+
+class context_lazy_request_body_source final {
+public:
+    [[nodiscard]] constexpr request_body_loader& loader() const noexcept {
+        return *loader_;
+    }
+
+private:
+    friend class context_request_body_source;
+
+    explicit constexpr context_lazy_request_body_source(request_body_loader& loader) noexcept :
+        loader_(&loader) {}
+
+    request_body_loader* loader_;
+};
+
+class context_streaming_request_body_source final {
+public:
+    [[nodiscard]] constexpr body_reader& reader() const noexcept {
+        return *reader_;
+    }
+
+private:
+    friend class context_request_body_source;
+
+    explicit constexpr context_streaming_request_body_source(body_reader& reader_value) noexcept :
+        reader_(&reader_value) {}
+
+    body_reader* reader_;
+};
+
+class context_request_body_source final {
+public:
+    constexpr context_request_body_source() noexcept :
+        value_(context_buffered_request_body_source{}) {}
+
+    [[nodiscard]] static constexpr context_request_body_source lazy(request_body_loader& loader) noexcept {
+        return context_request_body_source(context_lazy_request_body_source(loader));
+    }
+
+    [[nodiscard]] static constexpr context_request_body_source streaming(body_reader& reader_value) noexcept {
+        return context_request_body_source(context_streaming_request_body_source(reader_value));
+    }
+
+    [[nodiscard]] constexpr const context_lazy_request_body_source* lazy() const& noexcept {
+        return std::get_if<context_lazy_request_body_source>(&value_);
+    }
+    [[nodiscard]] constexpr const context_lazy_request_body_source* lazy() const&& = delete;
+
+    [[nodiscard]] constexpr const context_streaming_request_body_source* streaming() const& noexcept {
+        return std::get_if<context_streaming_request_body_source>(&value_);
+    }
+    [[nodiscard]] constexpr const context_streaming_request_body_source* streaming() const&& = delete;
+
+private:
+    using value_type = std::variant<context_buffered_request_body_source, context_lazy_request_body_source, context_streaming_request_body_source>;
+
+    template <typename source>
+    explicit constexpr context_request_body_source(source source_value) noexcept :
+        value_(source_value) {}
+
+    value_type value_;
+};
+
+// A context likewise has exactly one response output. The buffered alternative
+// uses the ordinary http_response return path; long-lived outputs borrow one
+// non-null runtime facade and cannot coexist in the same context. Every
+// alternative but buffered and an uncommitted response stream means the
+// response head is on the wire and no HTTP response can follow.
+class context_buffered_response_output final {
+private:
+    friend class context_response_output;
+    constexpr context_buffered_response_output() noexcept = default;
+};
+
+class context_response_stream_output final {
+public:
+    [[nodiscard]] constexpr response_stream_writer& writer() const noexcept {
+        return *writer_;
+    }
+
+private:
+    friend class context_response_output;
+
+    explicit constexpr context_response_stream_output(response_stream_writer& writer) noexcept :
+        writer_(&writer) {}
+
+    response_stream_writer* writer_;
+};
+
+class context_websocket_output final {
+public:
+    [[nodiscard]] constexpr websocket& get_websocket() const noexcept {
+        return *websocket_;
+    }
+
+private:
+    friend class context_response_output;
+
+    explicit constexpr context_websocket_output(websocket& websocket_value) noexcept :
+        websocket_(&websocket_value) {}
+
+    websocket* websocket_;
+};
+
+class context_tunnel_output final {
+public:
+    [[nodiscard]] constexpr http_tunnel& tunnel() const noexcept {
+        return *tunnel_;
+    }
+
+private:
+    friend class context_response_output;
+    explicit constexpr context_tunnel_output(http_tunnel& tunnel) noexcept :
+        tunnel_(&tunnel) {}
+    http_tunnel* tunnel_;
+};
+
+// The upgrade or CONNECT handshake head was handed to the transport. Holds
+// while no websocket/tunnel facade is bound -- before the session binds one and
+// after it restores this output -- so a buffered error built by middleware can
+// never be mistaken for a sendable response.
+class context_upgraded_response_output final {
+private:
+    friend class context_response_output;
+    constexpr context_upgraded_response_output() noexcept = default;
+};
+
+class context_response_output final {
+public:
+    constexpr context_response_output() noexcept :
+        value_(context_buffered_response_output{}) {}
+
+    [[nodiscard]] static constexpr context_response_output response_stream(response_stream_writer& writer) noexcept {
+        return context_response_output(context_response_stream_output(writer));
+    }
+
+    [[nodiscard]] static constexpr context_response_output websocket_value(websocket& websocket_value) noexcept {
+        return context_response_output(context_websocket_output(websocket_value));
+    }
+
+    [[nodiscard]] static constexpr context_response_output tunnel(http_tunnel& tunnel) noexcept {
+        return context_response_output(context_tunnel_output(tunnel));
+    }
+
+    [[nodiscard]] static constexpr context_response_output upgraded() noexcept {
+        return context_response_output(context_upgraded_response_output{});
+    }
+
+    // Whether the response head already reached the transport.
+    [[nodiscard]] bool committed() const noexcept;
+
+    [[nodiscard]] constexpr const context_tunnel_output* tunnel() const& noexcept {
+        return std::get_if<context_tunnel_output>(&value_);
+    }
+    const context_tunnel_output* tunnel() const&& = delete;
+    [[nodiscard]] constexpr const context_buffered_response_output* buffered() const& noexcept {
+        return std::get_if<context_buffered_response_output>(&value_);
+    }
+    [[nodiscard]] constexpr const context_buffered_response_output* buffered() const&& = delete;
+
+    [[nodiscard]] constexpr const context_response_stream_output* response_stream() const& noexcept {
+        return std::get_if<context_response_stream_output>(&value_);
+    }
+    [[nodiscard]] constexpr const context_response_stream_output* response_stream() const&& = delete;
+
+    [[nodiscard]] constexpr const context_websocket_output* get_websocket() const& noexcept {
+        return std::get_if<context_websocket_output>(&value_);
+    }
+    [[nodiscard]] constexpr const context_websocket_output* get_websocket() const&& = delete;
+
+private:
+    using value_type = std::variant<context_buffered_response_output, context_response_stream_output, context_websocket_output, context_tunnel_output, context_upgraded_response_output>;
+
+    template <typename output_type>
+    explicit constexpr context_response_output(output_type output) noexcept :
+        value_(output) {}
+
+    value_type value_;
+};
+
+using http_error_handler_ref = function_ref<task<http_response>(context&, http_error_info)>;
+using http_not_found_handler_ref = function_ref<task<http_response>(context&)>;
+
+struct streaming_access final {
+    [[nodiscard]] static body_reader make_body_reader(void* target, body_reader::read_type::invoke_type read) noexcept {
+        return body_reader(target, read);
+    }
+
+    [[nodiscard]] static response_stream_writer make_response_stream_writer(void* target, operation_interrupt_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
+        return response_stream_writer(target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
+    }
+
+    static void bind_worker(body_reader& reader, const worker_ref& worker_value) noexcept {
+        reader.bind_worker(worker_value);
+    }
+
+    static void bind_worker(response_stream_writer& writer, const worker_ref& worker_value) noexcept {
+        writer.bind_worker(worker_value);
+    }
+
+    [[nodiscard]] static bool& output_lane(response_stream_writer& writer) noexcept {
+        return writer.output_active_;
+    }
+
+    // The preparation callback borrows its caller until this commit completes.
+    // It runs inside the writer's output lane, before native head submission.
+    [[nodiscard]] static task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
+
+    // The internal consumer pins immutable bytes until the awaited write finishes.
+    // Public write() still takes an owning snapshot before returning its cold task.
+    [[nodiscard]] static task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
+
+    static void bind_context(response_stream_writer& writer, context& context_value, stop_token stop_token_value) {
+        writer.bind_context(context_value, std::move(stop_token_value));
+    }
+
+    static void release_context(response_stream_writer& writer) noexcept {
+        writer.release_context();
+    }
+};
+
+// Borrows the request's connection.
+class http_push_output final {
+public:
+    using submit_type = bool (*)(void*, http_request_head_view);
+    http_push_output(void* target, submit_type submit) noexcept :
+        target_(target),
+        submit_(submit) {}
+    // Header-list bounds are enforced by the HTTP/2 submit path.
+    [[nodiscard]] bool push(http_request_head_view request) {
+        return submit_(target_, request);
+    }
+
+private:
+    void* target_;
+    submit_type submit_;
+};
+
+// Request-scoped typed access to the owning connection's advertisement lane.
+class http_connection_advertisement_output final {
+public:
+    using origins_type = void (*)(void*, std::span<const std::string_view>);
+    using alternative_service_type = void (*)(void*, std::string_view);
+    http_connection_advertisement_output(void* target, origins_type origins, alternative_service_type service) noexcept :
+        target_(target),
+        origins_(origins),
+        service_(service) {}
+    void advertise_origins(std::span<const std::string_view> origins);
+    void advertise_alternative_service(std::string_view value);
+
+private:
+    void* target_;
+    origins_type origins_;
+    alternative_service_type service_;
+};
+
+// One request's typed interim output lane. The protocol driver outlives this
+// object; operations own their fields until completion.
+class http_interim_response_output final {
+public:
+    using write_type = task<void> (*)(void*, const http_interim_response_head&);
+    using sync_write_type = void (*)(void*, const http_interim_response_head&);
+    http_interim_response_output(void* target, write_type write) noexcept :
+        target_(target),
+        write_(write) {}
+    http_interim_response_output(void* target, sync_write_type write_sync) noexcept :
+        target_(target),
+        write_sync_(write_sync) {}
+
+    // An interrupted inform() resets the request of `context_value`.
+    [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
+    // Answers a 100-continue expectation before the body is read, on the same
+    // lane as inform() so the two heads never interleave. A final response
+    // that has started already answered the expectation, and RFC 9110 §15.2
+    // forbids any 1xx after it, so then nothing is written.
+    [[nodiscard]] bool try_send_continue_sync() {
+        if (write_sync_ == nullptr) {
+            return false;
+        }
+        if (final_committed_) {
+            return true;
+        }
+        auto lease = claim_operation_lane(output_active_, "interim response output is already active");
+        write_sync_(target_, http_interim_response_head(http_status::continue_));
+        return true;
+    }
+    task<void> send_continue();
+    void commit_final() {
+        if (output_active_) {
+            throw std::logic_error("interim response output is still active");
+        }
+        final_committed_ = true;
+    }
+
+private:
+    [[nodiscard]] task<void> write_owned(http_status_code status, std::vector<http_header> fields, operation_options operation, context& context_value);
+    void* target_;
+    write_type write_{nullptr};
+    sync_write_type write_sync_{nullptr};
+    bool final_committed_{};
+    bool output_active_{};
+    operation_interrupt_source interrupts_;
+    operation_scope scope_;
+};
+
+struct context_worker_services final {
+    std::reference_wrapper<const worker_ref> worker_;
+    worker_client_registry_view clients_{worker_client_registry_view::detached()};
+    rate_limiter* rate_limiter_{};
+    const ruvia::env* env_{};
+    std::size_t max_decoded_body_bytes_{default_max_buffered_body_bytes};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+    const worker_state_registry* states_{};
+    bool precompressed_static_files_{};
+    // Bounds each blocking-pool wait of a file response's open, as the body
+    // reads the transport waits on are bounded: the server write_timeout_.
+    std::optional<timeout_duration> file_io_timeout_{};
+    // Where a file response's real faults (no blocking pool, a stalled open)
+    // are reported; the worker's connection failure outlet, never null.
+    const connection_failure_sink* connection_failure_{};
+    const http_client_ip_extractor* trusted_proxies_{};
+};
+
+struct context_connection_services final {
+    connection_info info_;
+    inbound_buffer_account* inbound_buffers_{};
+    const route_table* routes_{};
+    rate_limiter* route_rate_limiter_{};
+    // Whether the peer is a configured trusted proxy. Decided once per
+    // connection: the peer address never changes, so its IP parse and block
+    // match are not repeated per request.
+    bool peer_trusted_{false};
+    // The certificate a TLS connection presented; null for cleartext.
+    tls_served_certificate* served_certificate_{};
+    // The Alt-Svc field value (RFC 7838 §3) this connection's listener
+    // advertises on every response; empty when it advertises none.
+    std::string_view alternative_service_{};
+    // Set for a listener_dispatch::request_stream connection: every request
+    // goes to this callback instead of the routes.
+    request_stream_callback_ref request_stream_{};
+    connection_lifecycle* lifecycle_{};
+    // A router's borrowed clients and worker states, bound for its dispatches
+    // like routes_; null keeps the worker's own.
+    const borrowed_clients* router_clients_{};
+    const worker_state_registry* router_states_{};
+};
+
+// The code request_stream::reset() chose; monostate selects the protocol's
+// cancellation code (HTTP/2 CANCEL, H3_REQUEST_CANCELLED).
+using request_reset_code = std::variant<std::monostate, http2_error_code, http3_error_code>;
+
+struct request_stream_control final {
+    function_ref<void(request_reset_code)> reset_;
+    bool reset_requested_{false};
+};
+
+// Borrowed protocol channels outlive every context for this request.
+struct context_request_channels final {
+    http_interim_response_output* interim_output_{};
+    http_connection_advertisement_output* connection_advertisements_{};
+    http_push_output* push_output_{};
+    const std::optional<http_priority>* priority_update_{};
+};
+
+struct context_request_services final {
+    using lazy_stop_token_fn_type = const stop_token* (*)(void*, const stop_token&) noexcept;
+
+    std::reference_wrapper<const stop_token> stop_token_;
+    lazy_stop_token_fn_type lazy_stop_token_fn_{nullptr};
+    void* lazy_stop_target_{nullptr};
+    context_request_body_source body_source_{};
+    const http_request_trailers* trailers_{};
+    const bool* trailers_published_{};
+    context_request_channels channels_{};
+    context_response_output response_output_{};
+    std::size_t dispatch_depth_{};
+    // The matched route's declared body_limit; 0 when it declares none.
+    std::size_t route_body_limit_{};
+    request_io_metrics* io_metrics_{nullptr};
+    // Admission's Accept-Encoding selection for this request; empty for a
+    // context created outside admission.
+    std::optional<http_response_coding_selection> response_coding_{};
+    // The arrival instant the request's owner pinned for rate-limit decisions
+    // (test_app); empty when those decisions read the steady clock.
+    std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
+    bool early_data_{false};
+    request_body_state body_state_{};
+    request_stream_control* stream_control_{};
+};
+
+class context_services final {
+public:
+    context_services() = delete;
+
+    context_services(const context_worker_services& worker_services, const stop_token& stop_token_value) :
+        worker_services_(&worker_services),
+        worker_stop_token_(stop_token_value),
+        request_services_{.stop_token_ = stop_token_value} {
+        if (!worker_services_->worker_.get().valid()) {
+            throw std::invalid_argument("context services require a valid worker");
+        }
+    }
+    context_services(context_worker_services&&, const stop_token&) = delete;
+    context_services(const context_worker_services&, stop_token&&) = delete;
+
+    [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
+        return connection_services_.router_clients_ != nullptr ? worker_client_registry_view(*connection_services_.router_clients_) : worker_services_->clients_;
+    }
+
+    // Either argument may be null to keep the worker's own capability.
+    void bind_router_capabilities(const borrowed_clients* clients, const worker_state_registry* states) noexcept {
+        connection_services_.router_clients_ = clients;
+        connection_services_.router_states_ = states;
+    }
+
+    [[nodiscard]] detail::rate_limiter* rate_limiter() const noexcept {
+        return connection_services_.route_rate_limiter_ != nullptr ? connection_services_.route_rate_limiter_ : worker_services_->rate_limiter_;
+    }
+
+    [[nodiscard]] const ruvia::env* env() const noexcept {
+        return worker_services_->env_;
+    }
+
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
+        return connection_services_.inbound_buffers_;
+    }
+
+    [[nodiscard]] context_services with_inbound_buffers(inbound_buffer_account& account) const noexcept {
+        auto services = *this;
+        services.connection_services_.inbound_buffers_ = &account;
+        return services;
+    }
+    context_services with_inbound_buffers(inbound_buffer_account&&) const = delete;
+    [[nodiscard]] constexpr std::size_t max_decoded_body_bytes() const noexcept {
+        return worker_services_->max_decoded_body_bytes_;
+    }
+
+    [[nodiscard]] constexpr http_request_target_policy request_target_policy() const noexcept {
+        return worker_services_->request_target_policy_;
+    }
+
+    // Ceiling for this request's decoded Content-Encoding representation. A
+    // route's body_limit bounds what the route reads, not only the wire
+    // bytes: a small compressed body must not inflate past it up to the
+    // worker-wide bound.
+    [[nodiscard]] constexpr std::size_t max_decoded_request_body_bytes() const noexcept {
+        const auto route_limit = request_services_.route_body_limit_;
+        return route_limit != 0 && route_limit < worker_services_->max_decoded_body_bytes_ ? route_limit : worker_services_->max_decoded_body_bytes_;
+    }
+
+    void bind_route_body_limit(std::size_t limit) noexcept {
+        request_services_.route_body_limit_ = limit;
+    }
+
+    [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
+        return request_services_.io_metrics_;
+    }
+
+    void bind_io_metrics(request_io_metrics* metrics) noexcept {
+        request_services_.io_metrics_ = metrics;
+    }
+
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return worker_services_->worker_.get();
+    }
+
+    [[nodiscard]] const stop_token& get_stop_token() const noexcept {
+        if (request_services_.lazy_stop_token_fn_ != nullptr) {
+            return *request_services_.lazy_stop_token_fn_(request_services_.lazy_stop_target_, request_services_.stop_token_.get());
+        }
+        return request_services_.stop_token_.get();
+    }
+
+    [[nodiscard]] const stop_token& worker_stop_token() const noexcept {
+        return worker_stop_token_.get();
+    }
+
+    // A transport that can observe the client leaving binds a request stop
+    // that also fires then, on a request-local copy; `token` must observe the previous one and
+    // outlive every context dispatched with these services.
+    void bind_stop_token(const stop_token& token) noexcept {
+        request_services_.stop_token_ = token;
+        request_services_.lazy_stop_token_fn_ = nullptr;
+        request_services_.lazy_stop_target_ = nullptr;
+    }
+    void bind_stop_token(stop_token&&) = delete;
+
+    void bind_lazy_stop_token(void* target, context_request_services::lazy_stop_token_fn_type resolve) noexcept {
+        request_services_.lazy_stop_target_ = target;
+        request_services_.lazy_stop_token_fn_ = resolve;
+    }
+
+    void bind_early_data(bool value) noexcept {
+        request_services_.early_data_ = value;
+    }
+    [[nodiscard]] bool early_data() const noexcept {
+        return request_services_.early_data_;
+    }
+
+    void bind_body_state(request_body_state state) noexcept {
+        request_services_.body_state_ = state;
+    }
+    [[nodiscard]] request_body_state body_state() const noexcept {
+        return request_services_.body_state_;
+    }
+    void bind_stream_control(request_stream_control& control) noexcept {
+        request_services_.stream_control_ = &control;
+    }
+    [[nodiscard]] bool request_reset() const noexcept {
+        const auto* control = request_services_.stream_control_;
+        return control != nullptr && control->reset_requested_;
+    }
+    void reset_request(request_reset_code error) const {
+        if (auto* control = request_services_.stream_control_) {
+            if (!control->reset_requested_) {
+                control->reset_requested_ = true;
+                control->reset_(error);
+            }
+        } else {
+            abort_connection();
+        }
+    }
+
+    [[nodiscard]] const route_table* routes() const noexcept {
+        return connection_services_.routes_;
+    }
+
+    // Every dispatch path hands the context the table it may re-enter, which
+    // also selects the not-found handler for the request path when the
+    // handler asks for one. The route table is server-owned and outlives every
+    // dispatched request.
+    void bind_routes(const route_table& routes_value) noexcept {
+        connection_services_.routes_ = &routes_value;
+    }
+    void bind_routes(route_table&&) = delete;
+    void bind_route_rate_limiter(detail::rate_limiter& limiter) noexcept {
+        connection_services_.route_rate_limiter_ = &limiter;
+    }
+
+    [[nodiscard]] constexpr const context_request_body_source& request_body_source() const noexcept {
+        return request_services_.body_source_;
+    }
+
+    // Bind on a request-local copy; the worker and connection views stay shared.
+    void bind_streaming_request_body(body_reader& value) noexcept {
+        streaming_access::bind_worker(value, worker());
+        request_services_.body_source_ = context_request_body_source::streaming(value);
+    }
+    void bind_lazy_request_body(request_body_loader& value) noexcept {
+        request_services_.body_source_ = context_request_body_source::lazy(value);
+    }
+
+    [[nodiscard]] const http_request_trailers* request_trailers() const noexcept {
+        if (request_services_.trailers_published_ != nullptr && !*request_services_.trailers_published_) {
+            return nullptr;
+        }
+        return request_services_.trailers_;
+    }
+
+    // Bound by whichever layer owns the request body, alongside its source.
+    // When `published` is supplied, the terminal section stays hidden until
+    // the owner marks the body complete at EOF.
+    void bind_request_trailers(const http_request_trailers& trailers, const bool* published = nullptr) noexcept {
+        request_services_.trailers_ = &trailers;
+        request_services_.trailers_published_ = published;
+    }
+    void bind_request_trailers(http_request_trailers&&) = delete;
+
+    [[nodiscard]] http_interim_response_output* interim_output() const noexcept {
+        return request_services_.channels_.interim_output_;
+    }
+
+    [[nodiscard]] http_connection_advertisement_output* connection_advertisements() const noexcept {
+        return request_services_.channels_.connection_advertisements_;
+    }
+
+    [[nodiscard]] http_push_output* push_output() const noexcept {
+        return request_services_.channels_.push_output_;
+    }
+
+    [[nodiscard]] const std::optional<http_priority>* request_priority_update() const noexcept {
+        return request_services_.channels_.priority_update_;
+    }
+
+    void bind_request_channels(const context_request_channels& channels) noexcept {
+        request_services_.channels_ = channels;
+    }
+
+    void bind_interim_output(http_interim_response_output& output) noexcept {
+        request_services_.channels_.interim_output_ = &output;
+    }
+
+    [[nodiscard]] constexpr context_response_output& response_output() noexcept {
+        return request_services_.response_output_;
+    }
+
+    [[nodiscard]] constexpr const context_response_output& response_output() const noexcept {
+        return request_services_.response_output_;
+    }
+
+    void bind_response_stream(response_stream_writer& value) noexcept {
+        streaming_access::bind_worker(value, worker());
+        request_services_.response_output_ = context_response_output::response_stream(value);
+    }
+
+    [[nodiscard]] std::size_t dispatch_depth() const noexcept {
+        return request_services_.dispatch_depth_;
+    }
+
+    // Subrequests inherit the parent connection identity, one dispatch level deeper.
+    [[nodiscard]] context_services for_subrequest(const stop_token& stop_token_value) const {
+        context_services services(*worker_services_, worker_stop_token_.get());
+        services.bind_stop_token(stop_token_value);
+        services.connection_services_.info_ = connection_services_.info_;
+        services.connection_services_.inbound_buffers_ = connection_services_.inbound_buffers_;
+        services.connection_services_.routes_ = connection_services_.routes_;
+        services.connection_services_.route_rate_limiter_ = connection_services_.route_rate_limiter_;
+        services.connection_services_.lifecycle_ = connection_services_.lifecycle_;
+        services.connection_services_.router_clients_ = connection_services_.router_clients_;
+        services.connection_services_.router_states_ = connection_services_.router_states_;
+        services.request_services_.dispatch_depth_ = request_services_.dispatch_depth_ + 1;
+        services.request_services_.io_metrics_ = request_services_.io_metrics_;
+        services.request_services_.early_data_ = request_services_.early_data_;
+        services.request_services_.pinned_arrival_ = request_services_.pinned_arrival_;
+        return services;
+    }
+    context_services for_subrequest(stop_token&&) const = delete;
+
+    // Server-owned static-file policy. When response compression is enabled,
+    // static_file() may negotiate an indexed precompressed variant. It never
+    // performs request-time file compression.
+    [[nodiscard]] constexpr bool precompressed_static_files() const noexcept {
+        return worker_services_->precompressed_static_files_;
+    }
+
+    [[nodiscard]] constexpr std::optional<timeout_duration> file_io_timeout() const noexcept {
+        return worker_services_->file_io_timeout_;
+    }
+
+    [[nodiscard]] const connection_failure_sink& connection_failure() const noexcept {
+        return *worker_services_->connection_failure_;
+    }
+
+    // The request's Accept-Encoding selection as admission folded it, or
+    // null for a context created outside admission. A failed negotiation is a
+    // selection whose acceptable() is false.
+    [[nodiscard]] const http_response_coding_selection* response_coding() const noexcept {
+        return request_services_.response_coding_ ? &*request_services_.response_coding_ : nullptr;
+    }
+
+    void bind_response_coding(const http_response_coding_selection& selection) noexcept {
+        request_services_.response_coding_ = selection;
+    }
+
+    [[nodiscard]] const std::optional<std::chrono::steady_clock::time_point>& pinned_arrival() const noexcept {
+        return request_services_.pinned_arrival_;
+    }
+
+    void pin_arrival(std::chrono::steady_clock::time_point arrival) noexcept {
+        request_services_.pinned_arrival_ = arrival;
+    }
+
+    [[nodiscard]] const worker_state_registry* worker_states() const noexcept {
+        return connection_services_.router_states_ != nullptr ? connection_services_.router_states_ : worker_services_->states_;
+    }
+
+    [[nodiscard]] constexpr const connection_info& get_connection_info() const noexcept {
+        return connection_services_.info_;
+    }
+
+    // The connection metadata one request sees. Identical to get_connection_info() unless
+    // the peer is a configured trusted proxy, in which case its forwarding
+    // headers name the client. Resolved per request rather than per connection:
+    // each keep-alive request may carry different forwarding headers. Admission
+    // resolves it once and binds the result with bind_connection_info, so every
+    // context created for the request reads get_connection_info().
+    [[nodiscard]] connection_info resolve_connection_info(const http_request& request) const noexcept;
+
+    void bind_connection_info(const connection_info& resolved) noexcept {
+        connection_services_.info_ = resolved;
+    }
+
+    // The RFC 9110 §7.4 facts of the transport connection, never of a
+    // forwarded hop: whether its peer is a trusted gateway, and the
+    // certificate it presented (null for cleartext and for subrequests).
+    [[nodiscard]] constexpr bool peer_trusted() const noexcept {
+        return connection_services_.peer_trusted_;
+    }
+
+    [[nodiscard]] constexpr tls_served_certificate* served_certificate() const noexcept {
+        return connection_services_.served_certificate_;
+    }
+    [[nodiscard]] connection_lifecycle* connection_lifecycle_value() const noexcept {
+        return connection_services_.lifecycle_;
+    }
+    void note_connection_request() const noexcept {
+        if (auto* lifecycle = connection_services_.lifecycle_) {
+            lifecycle->note_request();
+        }
+    }
+    void set_connection_close_reason(connection_close_reason reason) const noexcept {
+        if (auto* lifecycle = connection_services_.lifecycle_) {
+            lifecycle->set_reason(reason);
+        }
+    }
+    [[nodiscard]] std::shared_ptr<void> connection_state() const noexcept {
+        const auto* lifecycle = connection_services_.lifecycle_;
+        return lifecycle == nullptr ? std::shared_ptr<void>{} : lifecycle->state();
+    }
+    void abort_connection() const noexcept {
+        if (auto* lifecycle = connection_services_.lifecycle_) {
+            lifecycle->abort();
+        }
+    }
+    [[nodiscard]] bool connection_aborted() const noexcept {
+        const auto* lifecycle = connection_services_.lifecycle_;
+        return lifecycle != nullptr && lifecycle->aborted();
+    }
+    [[nodiscard]] std::string_view remote_address() const noexcept {
+        return connection_services_.info_.remote_text_;
+    }
+
+    [[nodiscard]] context_services with_connection_lifecycle(connection_lifecycle& lifecycle) const noexcept {
+        auto services = *this;
+        services.connection_services_.lifecycle_ = &lifecycle;
+        services.connection_services_.info_.assign_endpoints(lifecycle.endpoints());
+        if (lifecycle.forwarding_trust_restricted()) {
+            const auto& hop = lifecycle.nearest_hop();
+            services.connection_services_.peer_trusted_ = services.connection_services_.peer_trusted_ && hop.has_value() && services.trusts_peer(*hop);
+        }
+        return services;
+    }
+
+    // Views borrow connection-owned storage and remain valid for every context
+    // created while that connection is dispatched. `connection_id` is the
+    // worker's connection_info::connection_id() for the connection, zero without one.
+    [[nodiscard]] context_services with_plain_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) const noexcept {
+        auto services = *this;
+        services.connection_services_.info_ = connection_info::plain(transport_endpoints(connection_id, remote_address, remote_port), remote_address);
+        services.connection_services_.peer_trusted_ = trusts_peer(services.connection_services_.info_.remote().address());
+        services.connection_services_.served_certificate_ = nullptr;
+        return services;
+    }
+
+    template <typename traits_type, typename allocator_type>
+    context_services with_plain_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t) const = delete;
+
+    // The transport's views borrow the connection's SSL, which outlives it.
+    [[nodiscard]] context_services with_tls_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port, const tls_connection_transport& transport, tls_served_certificate& served_certificate) const noexcept {
+        auto services = *this;
+        services.connection_services_.info_ = connection_info::tls(transport_endpoints(connection_id, remote_address, remote_port), remote_address, transport);
+        services.connection_services_.peer_trusted_ = trusts_peer(services.connection_services_.info_.remote().address());
+        services.connection_services_.served_certificate_ = &served_certificate;
+        return services;
+    }
+
+    template <typename traits_type, typename allocator_type>
+    context_services with_tls_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t, const tls_connection_transport&, tls_served_certificate&) const = delete;
+
+    [[nodiscard]] constexpr std::string_view alternative_service() const noexcept {
+        return connection_services_.alternative_service_;
+    }
+
+    // Empty unless the connection's listener is a listener_dispatch::request_stream one.
+    [[nodiscard]] constexpr request_stream_callback_ref request_stream() const noexcept {
+        return connection_services_.request_stream_;
+    }
+
+    [[nodiscard]] context_services with_request_stream(request_stream_callback_ref callback) const noexcept {
+        auto services = *this;
+        services.connection_services_.request_stream_ = callback;
+        return services;
+    }
+
+    // `value` borrows listener-owned storage that outlives the connection.
+    [[nodiscard]] context_services with_alternative_service(std::string_view value) const noexcept {
+        auto services = *this;
+        services.connection_services_.alternative_service_ = value;
+        return services;
+    }
+
+    template <typename traits_type, typename allocator_type>
+    context_services with_alternative_service(std::basic_string<char, traits_type, allocator_type>&&) const = delete;
+
+private:
+    [[nodiscard]] bool trusts_peer(const ip_address& remote_address) const noexcept {
+        return worker_services_->trusted_proxies_ != nullptr && worker_services_->trusted_proxies_->is_trusted_proxy(remote_address);
+    }
+
+    // Provisional until with_connection_lifecycle() supplies the local side.
+    [[nodiscard]] static connection_endpoints transport_endpoints(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) noexcept {
+        return connection_endpoints(connection_id, {}, ip_endpoint(ip_address::try_parse(remote_address).value_or(ip_address{}), remote_port));
+    }
+
+    const context_worker_services* worker_services_;
+    std::reference_wrapper<const stop_token> worker_stop_token_;
+    context_connection_services connection_services_{.info_ = connection_info::plain({}, {})};
+    context_request_services request_services_;
+};
+
+// Adds the listener's Alt-Svc advertisement (RFC 7838 §3) to a final
+// response. An application that set its own Alt-Svc field keeps it: the
+// advertisement is a default, never a second, conflicting field.
+inline void apply_alternative_service(http_response& response, std::string_view value) {
+    if (!value.empty() && !response.header("Alt-Svc").has_value()) {
+        response.header("Alt-Svc", value);
+    }
+}
+
+}  // namespace detail
+}  // namespace ruvia

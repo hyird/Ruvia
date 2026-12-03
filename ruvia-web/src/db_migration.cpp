@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "binary_text_encoding.h"
-#include "client_host_resolver.h"
+#include "client_support.h"
 #include "crypto.h"
 #include "db_config_storage.h"
 #include "db_executor.h"
@@ -24,7 +24,6 @@
 #include "db_sql_dialect.h"
 #include "db_sql_scan.h"
 #include "event_loop.h"
-#include "http_header.h"
 #include "io_operation.h"
 #include "operation_options.h"
 #include "startup_config.h"
@@ -94,7 +93,7 @@ namespace {
 // binary collation, but a table created before that still compares loosely, so
 // the ambiguity is refused at the source instead.
 [[nodiscard]] bool migration_ids_collide(std::string_view left, std::string_view right) noexcept {
-    return http_ascii_equals_ignore_case(left, right);
+    return client_ascii_equals_ignore_case(left, right);
 }
 
 // A migration is one statement. Both backends enforce that anyway -- libpq's

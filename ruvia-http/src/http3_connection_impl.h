@@ -1,0 +1,300 @@
+#pragma once
+
+#include <nghttp3/nghttp3.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <exception>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "byte_view.h"
+#include "http3_connection.h"
+#include "http3_control_extension.h"
+#include "http3_request_head.h"
+#include "http_binary_fields.h"
+#include "http_binary_message.h"
+#include "http_c_library_memory.h"
+#include "http_connection_advertisement.h"
+#include "http_header.h"
+#include "http_message.h"
+#include "http_multiplexed_stream.h"
+#include "http_request_head_view.h"
+#include "http_response.h"
+#include "http_response_framing.h"
+#include "http_status.h"
+#include "outbound_bytes.h"
+
+namespace ruvia::detail {
+
+using http3_field_list = http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NONE>;
+
+// Where escaped DATA credits return. Intrusively reference-counted so a credit
+// can outlive the codec: the codec detaches the sink before it is destroyed,
+// after which returned credit is dropped.
+class http3_received_data_ledger final : public http_received_data_target {
+public:
+    http3_received_data_ledger(http3_received_data_credit_sink_type sink, void* context) noexcept :
+        sink_(sink),
+        context_(context) {}
+
+    void return_credit(std::uint64_t stream_id, std::size_t bytes) noexcept override {
+        if (sink_ != nullptr && bytes != 0) {
+            sink_(context_, static_cast<std::int64_t>(stream_id), bytes);
+        }
+    }
+
+    void detach() noexcept {
+        sink_ = nullptr;
+        context_ = nullptr;
+    }
+
+private:
+    http3_received_data_credit_sink_type sink_;
+    void* context_;
+};
+
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
+class http3_connection::impl final {
+public:
+    struct body_chunk final {
+        explicit body_chunk(byte_view bytes) :
+            bytes_(std::vector<std::byte>(bytes.begin(), bytes.end())) {}
+        explicit body_chunk(outbound_bytes&& bytes) noexcept :
+            bytes_(std::move(bytes)) {}
+
+        outbound_bytes bytes_;
+        std::size_t acknowledged_{0};
+        bool provided_{false};
+    };
+
+    enum class send_phase : std::uint8_t {
+        head_pending,
+        head_ended,
+        body_open,
+        body_ended,
+        trailers_ended,
+    };
+
+    struct stream_state final {
+        stream_state() noexcept :
+            building_header_size_(0) {}
+
+        std::deque<body_chunk> body_;
+        // The section being decoded; server requests pack into contiguous arena.
+        std::optional<std::vector<http_header>> building_fields_;
+        std::optional<std::vector<http3_request_head::field_slice>> building_request_slices_;
+        std::string building_request_storage_;
+        std::size_t building_field_count_{0};
+        std::optional<http_received_status> building_status_;
+        bool building_status_invalid_{false};
+        // The received trailer section, published with the message end.
+        std::vector<http_header> received_trailers_;
+        detail::binary_field_section_size building_header_size_;
+        // Submitted DATA payload not yet acknowledged by the peer.
+        std::size_t pending_bytes_{0};
+        detail::http_local_content_state local_content_;
+        detail::http_local_content_state remote_content_;
+        http_known_method request_method_{http_known_method::unknown};
+        send_phase send_phase_{send_phase::head_pending};
+        bool building_trailers_{false};
+        bool received_head_{false};
+        // Client: the request waits for 100 (Continue) (RFC 9110 §10.1.1).
+        bool continue_pending_{false};
+        bool request_content_canceled_{false};
+        bool connect_{false};
+        bool websocket_{false};
+        // Server: the head is an RFC 9220 WebSocket bootstrap that left the
+        // stream open and declared no content.
+        bool websocket_bootstrap_{false};
+        // Client: the final response carries no content semantics (a HEAD
+        // response, 204 or 304).
+        bool metadata_only_{false};
+        // Client: a non-HEAD 205 response whose framed DATA is consumed and discarded.
+        bool discard_content_{false};
+        bool early_data_{false};
+        bool read_aborted_{false};
+        bool write_aborted_{false};
+        // Client: reported as http3_request_unprocessed_event; no later
+        // event names the stream.
+        bool unprocessed_{false};
+
+        [[nodiscard]] bool head_submitted() const noexcept {
+            return send_phase_ != send_phase::head_pending;
+        }
+        [[nodiscard]] bool body_open() const noexcept {
+            return !write_aborted_ && send_phase_ == send_phase::body_open;
+        }
+        [[nodiscard]] bool body_finished() const noexcept {
+            return send_phase_ == send_phase::body_ended || send_phase_ == send_phase::trailers_ended;
+        }
+    };
+
+    // The codec's reference to its credit ledger, released even when the
+    // constructor fails after acquiring it.
+    struct credit_ledger_reference final {
+        explicit credit_ledger_reference(detail::http3_received_data_ledger* ledger) noexcept :
+            ledger_(ledger) {}
+        credit_ledger_reference(const credit_ledger_reference&) = delete;
+        credit_ledger_reference& operator=(const credit_ledger_reference&) = delete;
+        ~credit_ledger_reference() {
+            ledger_->detach();
+            ledger_->release();
+        }
+        detail::http3_received_data_ledger* ledger_;
+    };
+
+    impl(http_connection_role role, const http3_connection_options& options);
+    ~impl();
+    impl(const impl&) = delete;
+    impl& operator=(const impl&) = delete;
+
+    // --- lifecycle & status mapping (http3_connection.cpp) --------------------
+    [[nodiscard]] http3_transport_result fail(int library_error) noexcept;
+    [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
+    [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
+    void throw_if_no_memory(int result);
+    void rethrow_callback_error();
+
+    template <typename function_type>
+    static int callback_guard(impl& self, function_type&& function) noexcept {
+        try {
+            function();
+            return 0;
+        } catch (...) {
+            self.callback_error_ = std::current_exception();
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+    }
+
+    template <typename event_type>
+    void publish(event_type event) {
+        events_.push_back(http3_event(std::move(event)));
+    }
+
+    void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
+        publish(http3_transport_action_event(stream_id, action, error, origin));
+    }
+
+    [[nodiscard]] stream_state& ensure_stream(std::int64_t stream_id) {
+        auto [position, inserted] = streams_.try_emplace(stream_id);
+        (void)inserted;
+        return position->second;
+    }
+
+    [[nodiscard]] stream_state* find_stream(std::int64_t stream_id) noexcept {
+        const auto position = streams_.find(stream_id);
+        return position == streams_.end() ? nullptr : &position->second;
+    }
+
+    void abandon_header_block(stream_state& stream) noexcept;
+    void reset_drained_events(bool preserve_packet_events = false) noexcept;
+
+    // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
+    void observe_field(std::int64_t stream_id, const stream_state& stream, http3_field_observation_phase phase, std::size_t index, std::string_view name = {}, std::string_view value = {}) const noexcept;
+    void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
+    void reject_received_message(std::int64_t stream_id, stream_state& stream);
+    void report_unprocessed(std::int64_t stream_id, stream_state& stream, bool read_open, bool write_open);
+    [[nodiscard]] bool validate_received_response_trailers(stream_state& stream, std::vector<http_header>& fields);
+    [[nodiscard]] bool validate_received_request_trailers(stream_state& stream, const std::vector<http_header>& fields) noexcept;
+    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended);
+    void receive_section(std::int64_t stream_id, stream_state& stream, std::vector<http_header> fields, std::optional<http_received_status> status, bool status_invalid, bool trailers, bool stream_ended);
+    void receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended);
+    void report_goaway_unprocessed(std::int64_t goaway_id);
+    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open) noexcept;
+
+    static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
+    static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
+    static int deferred_consume_callback(nghttp3_conn*, std::int64_t stream_id, std::size_t bytes, void* user_data, void*) noexcept;
+    static int begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, bool trailers) noexcept;
+    static int begin_headers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
+    static int begin_trailers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
+    static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept;
+    static int end_headers_callback(nghttp3_conn*, std::int64_t stream_id, int fin, void* user_data, void* stream_user_data) noexcept;
+    static int stop_sending_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept;
+    static int reset_stream_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept;
+    static int end_stream_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept;
+    static int shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept;
+    static int recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept;
+    static int end_origin_callback(nghttp3_conn*, void* user_data) noexcept;
+    static int stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept;
+
+    // --- outbound submission & pull body (http3_submit.cpp) -------------------
+    static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept;
+    static nghttp3_ssize read_body_callback(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t vector_count, std::uint32_t* flags, void*, void* stream_user_data) noexcept;
+
+    [[nodiscard]] http_submit_status submit_head(std::int64_t stream_id, const nghttp3_nv* fields, std::size_t field_count, bool end_stream, bool request, std::optional<std::uint64_t> content_length = std::nullopt);
+    [[nodiscard]] http_submit_status submit_regular_request(std::int64_t stream_id, const http_request_head_view& request);
+    [[nodiscard]] http_submit_status submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
+    [[nodiscard]] http_submit_status submit_extended_connect_request(std::int64_t stream_id, std::string_view requested_protocol, std::string_view scheme, std::string_view authority, std::string_view target, std::span<const http_header_view> headers, http_request_field_source source);
+    [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(std::int64_t stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
+    [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
+    [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
+    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length);
+    [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
+    [[nodiscard]] std::variant<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
+    [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
+    [[nodiscard]] http_finish_status submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count);
+
+    struct field_release_guard final {
+        detail::http3_field_list& fields_;
+        ~field_release_guard() {
+            fields_.release();
+        }
+    };
+
+    http_connection_role role_;
+    detail::http_c_library_memory memory_;
+    nghttp3_mem memory_table_;
+    std::uint64_t max_field_section_size_;
+    std::size_t max_stream_output_bytes_;
+    bool own_data_events_;
+    bool enable_h3_datagram_;
+    http_request_target_policy request_target_policy_;
+    http3_frame_observer_type frame_observer_;
+    http3_field_observer_type field_observer_;
+    void* observer_context_;
+    // Declared before events_ so queued credits never outlive it.
+    credit_ledger_reference credit_ledger_;
+    std::optional<http3_peer_settings> peer_settings_;
+    std::optional<http3_peer_settings> remembered_settings_;
+    nghttp3_conn* connection_{nullptr};
+    detail::http3_field_list fields_;
+    std::vector<http3_event> events_;
+    std::size_t event_offset_{0};
+    std::unordered_map<std::int64_t, stream_state> streams_;
+    // Per received stream, only with a frame observer.
+    struct stream_frame_scanner final {
+        std::int64_t stream_id_{0};
+        detail::http3_received_frame_scanner scanner_;
+    };
+    std::vector<stream_frame_scanner> frame_scanners_;
+    std::uint64_t frame_observation_sequence_{0};
+    std::vector<char> initial_origin_payload_;
+    nghttp3_vec initial_origin_vec_{};
+    std::optional<std::int64_t> control_stream_id_;
+    detail::http3_control_extension_output control_output_;
+    std::optional<http_origin_advertisement> building_origins_;
+    std::uint64_t building_origin_bytes_{0};
+    std::uint64_t received_stream_progress_{0};
+    std::size_t active_header_blocks_{0};
+    std::optional<http3_error_code> connection_error_;
+    std::exception_ptr callback_error_;
+    bool control_streams_bound_{false};
+    bool packet_input_{false};
+    bool suppress_transport_callbacks_{false};
+    bool draining_{false};
+    bool drain_final_{false};
+};
+
+}  // namespace ruvia
