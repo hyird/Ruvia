@@ -40,9 +40,12 @@ namespace ruvia {
 // 返回 true 不代表整个请求可发送，不保留输入或跨调用状态。
 [[nodiscard]] bool is_valid_http_request_application_field(std::string_view name, std::string_view value) noexcept;
 
-enum class http_request_trailer_error : unsigned char { invalid_field,
+enum class http_request_trailer_status : unsigned char {
+    accepted,
+    invalid_field,
     forbidden_field,
-    section_too_large };
+    section_too_large,
+};
 
 // Owns decoded terminal request fields, separately from the initial head.
 // Drivers populate this object before reporting successful body completion.
@@ -56,12 +59,12 @@ public:
     http_request_trailers& operator=(const http_request_trailers&) = delete;
     // Appends one field or a span of fields all-or-nothing. A name not permitted
     // in request trailers (RFC 9110 section 6.5.1) reports forbidden_field.
-    [[nodiscard]] std::optional<http_request_trailer_error> append(std::string_view name, std::string_view value);
-    [[nodiscard]] std::optional<http_request_trailer_error> append(std::span<const http_header_view> fields);
-    [[nodiscard]] std::optional<http_request_trailer_error> append(std::initializer_list<http_header_view> fields) {
+    [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
+    [[nodiscard]] http_request_trailer_status append(std::span<const http_header_view> fields);
+    [[nodiscard]] http_request_trailer_status append(std::initializer_list<http_header_view> fields) {
         return append(std::span<const http_header_view>(fields.begin(), fields.size()));
     }
-    [[nodiscard]] std::optional<http_request_trailer_error> append(std::span<const http_header> fields);
+    [[nodiscard]] http_request_trailer_status append(std::span<const http_header> fields);
     // Appends a received trailer section all-or-nothing, as decoded by any
     // protocol version (http1_chunked_body_decoder, HTTP/2 or HTTP/3 message
     // end events). Every field must be a valid regular field with a lowercase
@@ -70,14 +73,14 @@ public:
     // received field is charged to the byte budget; fields not permitted in
     // request trailers are discarded rather than retained (RFC 9110 section
     // 6.5.1, RFC 9112 section 7.1.2).
-    [[nodiscard]] std::optional<http_request_trailer_error> append_received(std::span<const http_header> fields);
+    [[nodiscard]] http_request_trailer_status append_received(std::span<const http_header> fields);
     template <std::same_as<std::vector<http_header>> fields_type>
-    [[nodiscard]] std::optional<http_request_trailer_error> append_received(fields_type&& fields) {
+    [[nodiscard]] http_request_trailer_status append_received(fields_type&& fields) {
         return append_received_owned(std::move(fields));
     }
     template <detail::temporary_owning_contiguous_range<http_header> fields_type>
         requires(!std::same_as<fields_type, std::vector<http_header>>)
-    std::optional<http_request_trailer_error> append_received(fields_type&&) = delete;
+    http_request_trailer_status append_received(fields_type&&) = delete;
     [[nodiscard]] std::vector<http_header> take_fields() && noexcept {
         budget_ = http_trailer_section_budget();
         return std::move(fields_);
@@ -91,7 +94,7 @@ public:
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 
 private:
-    [[nodiscard]] std::optional<http_request_trailer_error> append_received_owned(std::vector<http_header>&& fields);
+    [[nodiscard]] http_request_trailer_status append_received_owned(std::vector<http_header>&& fields);
 
     std::vector<http_header> fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};

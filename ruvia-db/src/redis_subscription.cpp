@@ -11,10 +11,9 @@
 #include <utility>
 
 #include "client_support.h"
-#include "client_tcp_transport.h"
-#include "connection_lifecycle.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
+#include "ruvia/client_tcp_transport.h"
 
 namespace ruvia::detail {
 
@@ -407,10 +406,10 @@ redis_subscription::redis_subscription(detail::redis_subscription_set& subscript
 redis_subscription::~redis_subscription() = default;
 
 void redis_subscription::expire_capability() noexcept {
-    connection_->abort(detail::client_abort_reason::closing);
+    connection_->abort(client_abort_reason::closing);
 }
 
-scoped_task<void> redis_subscription::send(std::string_view command, std::span<const std::string_view> names, bool require_names) {
+task<void> redis_subscription::send(std::string_view command, std::span<const std::string_view> names, bool require_names) {
     registration_.require_active();
     if (require_names && names.empty()) {
         throw std::invalid_argument("redis subscription requires at least one channel or pattern");
@@ -418,23 +417,23 @@ scoped_task<void> redis_subscription::send(std::string_view command, std::span<c
     return registration_.attach(connection_->send(detail::make_owned_redis_command(command, names)));
 }
 
-scoped_task<void> redis_subscription::subscribe(std::span<const std::string_view> channels) & {
+task<void> redis_subscription::subscribe(std::span<const std::string_view> channels) & {
     return send("SUBSCRIBE", channels, true);
 }
 
-scoped_task<void> redis_subscription::psubscribe(std::span<const std::string_view> patterns) & {
+task<void> redis_subscription::psubscribe(std::span<const std::string_view> patterns) & {
     return send("PSUBSCRIBE", patterns, true);
 }
 
-scoped_task<void> redis_subscription::unsubscribe(std::span<const std::string_view> channels) & {
+task<void> redis_subscription::unsubscribe(std::span<const std::string_view> channels) & {
     return send("UNSUBSCRIBE", channels, false);
 }
 
-scoped_task<void> redis_subscription::punsubscribe(std::span<const std::string_view> patterns) & {
+task<void> redis_subscription::punsubscribe(std::span<const std::string_view> patterns) & {
     return send("PUNSUBSCRIBE", patterns, false);
 }
 
-scoped_task<std::optional<redis_pubsub_event>> redis_subscription::read(operation_options operation) & {
+task<std::optional<redis_pubsub_event>> redis_subscription::read(operation_options operation) & {
     return registration_.attach(connection_->read(std::move(operation)));
 }
 
@@ -442,7 +441,7 @@ void redis_subscription::abort() noexcept {
     if (!connection_->worker().is_current()) {
         std::terminate();
     }
-    connection_->abort(detail::client_abort_reason::closing);
+    connection_->abort(client_abort_reason::closing);
 }
 
 }  // namespace ruvia

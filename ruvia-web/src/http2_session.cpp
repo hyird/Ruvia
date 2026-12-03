@@ -1737,7 +1737,7 @@ void http2_sans_io_session_engine::on_message_end(http_stream_message_end_event&
         return;
     }
     stream_runtimes_.mark_request_body_closed(stream_id);
-    if (stream_runtime->trailers().append_received(std::move(message_end).take_trailers()).has_value()) {
+    if (stream_runtime->trailers().append_received(std::move(message_end).take_trailers()) != http_request_trailer_status::accepted) {
         throw std::logic_error("HTTP/2 decoder published invalid request trailers");
     }
     if (stream_runtime->route_selected() && stream_runtime->body_mode() == request_body_mode::stream) {

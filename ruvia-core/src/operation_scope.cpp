@@ -11,27 +11,27 @@
 namespace ruvia {
 
 // Keeps a reentrant join from publishing retirement during frame/capability
-// cleanup. Its registration is a value, not a frame-owner base class.
+// cleanup. Its stack header acts as a sentinel in the intrusive list.
 struct operation_scope::drain_guard final {
     explicit drain_guard(operation_scope& scope) noexcept {
-        scope.link(registration_);
-        registration_.phase_ = detail::scoped_operation_registration::phase::retiring;
+        scope.link(sentinel_);
+        sentinel_.phase_ = detail::task_frame_header::scope_phase::retiring;
     }
 
     ~drain_guard() {
-        auto* scope = registration_.scope_;
+        auto* scope = sentinel_.scope_;
         // Keep the drain registered while capability callbacks run: a join
         // started by one of them must not publish retirement prematurely.
-        if (scope->head_ == &registration_ && registration_.next_ == nullptr && scope->join_continuation_ == nullptr) {
+        if (scope->head_ == &sentinel_ && sentinel_.next_ == nullptr && scope->join_continuation_ == nullptr) {
             scope->expire_capabilities();
         }
-        registration_.phase_ = detail::scoped_operation_registration::phase::expired;
-        scope->unlink(registration_);
+        sentinel_.phase_ = detail::task_frame_header::scope_phase::expired;
+        scope->unlink(sentinel_);
         // The joiner may retire this scope's owner once resumed. No further scope access.
         scope->resume_joiner();
     }
 
-    detail::scoped_operation_registration registration_;
+    detail::task_frame_header sentinel_{0};
 };
 
 operation_scope::join_operation::join_operation(join_operation&& other) noexcept :
@@ -81,7 +81,7 @@ void operation_scope::close() noexcept {
         return;
     }
     for (auto* operation = head_; operation != nullptr; operation = operation->next_) {
-        if (operation->phase_ == detail::scoped_operation_registration::phase::running || operation->phase_ == detail::scoped_operation_registration::phase::completing || (active_ && operation->phase_ == detail::scoped_operation_registration::phase::retiring)) {
+        if (operation->phase_ == detail::task_frame_header::scope_phase::running || operation->phase_ == detail::task_frame_header::scope_phase::completing || (active_ && operation->phase_ == detail::task_frame_header::scope_phase::retiring)) {
             std::terminate();
         }
     }
@@ -107,13 +107,13 @@ operation_scope::join_operation operation_scope::close_and_join() & noexcept {
 void operation_scope::retire_cold_operations() noexcept {
     for (;;) {
         auto* operation = head_;
-        while (operation != nullptr && operation->phase_ != detail::scoped_operation_registration::phase::cold) {
+        while (operation != nullptr && operation->phase_ != detail::task_frame_header::scope_phase::cold) {
             operation = operation->next_;
         }
         if (operation == nullptr) {
             return;
         }
-        operation->retire_frame();
+        operation->retire_from_scope();
         // Cleanup may remove sibling cold frames; search the live chain again.
     }
 }
@@ -137,22 +137,15 @@ void operation_scope::resume_joiner() noexcept {
         return;
     }
     auto continuation = std::exchange(join_continuation_, {});
-    // The bound worker_ref outlives the scope, so the borrowed pointer stays a
-    // valid stack snapshot even after the joiner retires the scope.
     const auto* bound_worker = worker_;
     expire_capabilities();
     join_complete_ = true;
-    // The last operation completes from its frame's final suspend; waking the
-    // joiner in a later loop turn keeps that frame off the joiner's stack. The
-    // deferred callable holds only the handle, never this scope.
     const auto resume = [continuation] {
         continuation.resume();
     };
     if ((bound_worker != nullptr ? *bound_worker : worker_ref::current()).defer_completion(resume)) {
         return;
     }
-    // No attached event loop owns this thread (or its context has detached):
-    // no later turn exists, so resuming inline is the only way to finish the join.
     continuation.resume();
 }
 
@@ -277,14 +270,12 @@ void capability_link::expire() noexcept {
     auto* target = target_;
     active_ = false;
     unlink();
-    // Cleanup may destroy this registration or remove sibling capabilities.
-    // Never access the registration after calling its typed owner.
     if (cleanup != nullptr) {
         cleanup(target);
     }
 }
 
-void operation_scope::link(detail::scoped_operation_registration& operation) noexcept {
+void operation_scope::link(detail::task_frame_header& operation) noexcept {
     operation.scope_ = this;
     operation.next_ = head_;
     if (head_ != nullptr) {
@@ -293,7 +284,7 @@ void operation_scope::link(detail::scoped_operation_registration& operation) noe
     head_ = &operation;
 }
 
-void operation_scope::unlink(detail::scoped_operation_registration& operation) noexcept {
+void operation_scope::unlink(detail::task_frame_header& operation) noexcept {
     if (operation.previous_ != nullptr) {
         operation.previous_->next_ = operation.next_;
     } else if (head_ == &operation) {
@@ -309,119 +300,80 @@ void operation_scope::unlink(detail::scoped_operation_registration& operation) n
 
 namespace detail {
 
-void scoped_operation_registration::move_scoped_from(scoped_operation_registration&& other, void* new_frame_target) noexcept {
-    if (other.phase_ == phase::running || other.phase_ == phase::retiring) {
-        std::terminate();
-    }
-    if (other.phase_ == phase::unscoped) {
-        return;
-    }
-    scope_ = other.scope_;
-    previous_ = other.previous_;
-    next_ = other.next_;
-    phase_ = other.phase_;
-    frame_target_ = other.frame_target_ != nullptr ? new_frame_target : nullptr;
-    retire_cold_ = other.retire_cold_;
-    if (scope_ != nullptr) {
-        if (previous_ != nullptr) {
-            previous_->next_ = this;
-        } else {
-            scope_->head_ = this;
-        }
-        if (next_ != nullptr) {
-            next_->previous_ = this;
-        }
-    }
-    other.scope_ = nullptr;
-    other.previous_ = nullptr;
-    other.next_ = nullptr;
-    other.phase_ = phase::unscoped;
-    other.clear_frame_binding();
-}
-
-void scoped_operation_registration::bind(operation_scope& scope, void* target, void (*retire_cold)(void*) noexcept) {
-    if (phase_ != phase::unscoped || retire_cold == nullptr || retire_cold_ != nullptr) {
+void task_frame_header::bind_scope(operation_scope& scope) {
+    if (phase_ != scope_phase::unscoped || started_ || coroutine_address_ == nullptr) {
         throw std::logic_error("scoped operation registration is already bound");
     }
     if (!scope.active()) {
         scope.check_worker();
-        phase_ = phase::retiring;
-        retire_cold(target);
-        phase_ = phase::expired;
+        phase_ = scope_phase::retiring;
+        inc_ref();
+        destroy_coroutine_frame();
+        phase_ = scope_phase::expired;
+        dec_ref();
         return;
     }
-    phase_ = phase::cold;
-    frame_target_ = target;
-    retire_cold_ = retire_cold;
+    phase_ = scope_phase::cold;
     scope.link(*this);
 }
 
-void scoped_operation_registration::clear_frame_binding() noexcept {
-    frame_target_ = nullptr;
-    retire_cold_ = nullptr;
-}
-
-void scoped_operation_registration::prepare_start() const {
-    if (phase_ == phase::expired) {
+void task_frame_header::prepare_start_slow() const {
+    if (phase_ == scope_phase::expired) {
         throw std::logic_error("capability operation scope has expired");
     }
-    if (phase_ != phase::cold) {
+    if (phase_ != scope_phase::unscoped && phase_ != scope_phase::cold) {
         throw std::logic_error("capability operation can only be awaited once");
     }
-    scope_->check_worker();
+    if (phase_ == scope_phase::cold) {
+        scope_->check_worker();
+    }
+    if (coroutine_address_ == nullptr || started_) {
+        throw std::logic_error("cannot start an empty ruvia::task");
+    }
 }
 
-void scoped_operation_registration::start() noexcept {
-    if (phase_ != phase::cold) {
+void task_frame_header::prepare_completion() noexcept {
+    if (phase_ != scope_phase::running || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
-    phase_ = phase::running;
+    phase_ = scope_phase::completing;
 }
 
-void scoped_operation_registration::prepare_completion() noexcept {
-    if (phase_ != phase::running || !scope_->on_bound_worker()) {
+void task_frame_header::finish_completion() noexcept {
+    if (phase_ == scope_phase::unscoped) {
+        destroy_coroutine_frame();
+        dec_ref();
+        return;
+    }
+    if (phase_ != scope_phase::completing) [[unlikely]] {
         std::terminate();
     }
-    // The final suspend point permits owner relocation, not early retirement:
-    // the registration stays linked until the frame has been destroyed.
-    phase_ = phase::completing;
-}
-
-void scoped_operation_registration::complete() noexcept {
-    if (phase_ != phase::completing) {
-        std::terminate();
-    }
-    phase_ = phase::complete;
-    clear_frame_binding();
+    destroy_coroutine_frame();
+    phase_ = scope_phase::complete;
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
-        // The joiner may retire the owner once resumed; no further registration access.
         scope->resume_joiner();
     }
+    dec_ref();
 }
 
-void scoped_operation_registration::retire_frame() noexcept {
-    if (phase_ == phase::running || phase_ == phase::completing || phase_ == phase::retiring) {
+void task_frame_header::retire_from_scope() noexcept {
+    if (phase_ != scope_phase::cold || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
-    if (phase_ == phase::cold) {
-        if (!scope_->on_bound_worker()) {
-            std::terminate();
-        }
-        phase_ = phase::retiring;
-        const auto retire_cold = retire_cold_;
-        auto* target = frame_target_;
-        clear_frame_binding();
-        retire_cold(target);
-    }
-    phase_ = phase::expired;
+    // Pin the header across frame destruction in case a cold coroutine local's
+    // destructor reentrantly destroys the owning task<T> handle.
+    inc_ref();
+    phase_ = scope_phase::retiring;
+    destroy_coroutine_frame();
+    phase_ = scope_phase::expired;
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
-        // The joiner may retire the owner once resumed; no further registration access.
         scope->resume_joiner();
     }
+    dec_ref();
 }
 
 }  // namespace detail

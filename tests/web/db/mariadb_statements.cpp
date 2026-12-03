@@ -161,31 +161,50 @@ inline ruvia::task<void> execute_with(ruvia::db_executor handle, std::string_vie
 
 }  // namespace mariadb_statement_test
 
-// A statement is prepared on its second use and executed in the binary
-// protocol from then on, while it runs alone on its connection.
-TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_from_its_second_use) {
+// Parameterized statements prepare and execute in the binary protocol from
+// their first use and reuse the cached handle afterwards; parameterless
+// statements prepare on their second hit.
+TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_and_reuses_cached_handle) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({
+                       {.rows_ = std::vector<std::string>({std::string("a")})},
+                       {.rows_ = std::vector<std::string>({std::string("b")})},
+                       {.rows_ = std::vector<std::string>({std::string("c")})},
+                       {.rows_ = std::vector<std::string>({std::string("d")})},
+                       {.rows_ = std::vector<std::string>({std::string("e")})},
+                   }),
+        peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
-    std::array<pipeline_test::outcome, 3> outcomes;
+    std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        for (auto& result : outcomes) {
-            co_await pipeline_test::query_id(handle, "SELECT v FROM t WHERE id = ?", 7, result);
+        for (std::size_t i = 0; i < 3; ++i) {
+            co_await pipeline_test::query_id(handle, "SELECT v FROM t WHERE id = ?", 7, outcomes[i]);
         }
+        co_await pipeline_test::query(handle, "SELECT v FROM t", outcomes[3]);
+        co_await pipeline_test::query(handle, "SELECT v FROM t", outcomes[4]);
     });
     EXPECT_TRUE(outcomes[0].value_ == "a");
     EXPECT_TRUE(outcomes[1].value_ == "b");
     EXPECT_TRUE(outcomes[2].value_ == "c");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t WHERE id = 7"), std::string("prepare:SELECT v FROM t WHERE id = ?"), std::string("execute:1:i:7"), std::string("execute:1:i:7")})));
+    EXPECT_TRUE(outcomes[3].value_ == "d");
+    EXPECT_TRUE(outcomes[4].value_ == "e");
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("prepare:SELECT v FROM t WHERE id = ?"),
+                                              std::string("execute:1:i:7"),
+                                              std::string("execute:1:i:7"),
+                                              std::string("execute:1:i:7"),
+                                              std::string("query:SELECT v FROM t"),
+                                              std::string("prepare:SELECT v FROM t"),
+                                              std::string("execute:2:"),
+                                          })));
 }
 
-// Parameters travel in the binary protocol with the types their literals
-// read as: an unsigned integer within INT64_MAX is a signed BIGINT, as its
-// literal is.
+// Parameters travel in the binary protocol with their exact native C++ types,
+// including unsigned BIGINT.
 TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
@@ -207,33 +226,33 @@ TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     EXPECT_TRUE(results[0] == "a");
     EXPECT_TRUE(results[1] == "b");
     const auto commands = peer.maria_commands();
-    EXPECT_EQ(commands.size(), std::size_t{3});
-    EXPECT_TRUE(commands.front() ==
-        "query:SELECT v FROM t WHERE a = 42 AND b = 'it''s' AND c = 1.5e0 AND d <=> NULL "
-        "AND e = 1 AND f = 7");
-    EXPECT_TRUE(commands.back() == "execute:1:i:42,s:it's,d:1.5,null,t:1,i:7");
+    ASSERT_EQ(commands.size(), std::size_t{3});
+    EXPECT_EQ(commands[0], "prepare:SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? AND e = ? AND f = ?");
+    EXPECT_EQ(commands[1], "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7");
+    EXPECT_EQ(commands[2], "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7");
 }
 
-// Values read in the binary protocol become the text the text protocol sends
-// for them. Each expected text below was read from MariaDB 11.8's text
-// protocol for the same stored value.
-TEST(Ruvia, db_mariadb_prepared_reals_read_as_the_text_protocol_sends_them) {
+// Binary DOUBLE and FLOAT columns decode into typed scalar db_fields with
+// exact IEEE-754 values, shortest round-trip std::to_chars text, and strict
+// non-finite rejection in as<T>().
+TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<std::pair<double, std::string>> doubles(
-        {{0.1, std::string("0.1")}, {1e20, std::string("1e20")}, {1e15, std::string("1e15")}, {123456789012345.0, std::string("123456789012345")}, {1.5e-15, std::string("0.0000000000000015")}, {1e-5, std::string("0.00001")}, {-0.000123, std::string("-0.000123")}, {1.0 / 3, std::string("0.3333333333333333")}, {1e-14, std::string("0.00000000000001")}, {2.5e300, std::string("2.5e300")}, {12345678901234567890.0, std::string("1.2345678901234567e19")}, {1e16, std::string("1e16")},
-            // dtoa reports an overflow for infinity and NaN, which the server
-            // writes as 0 (VARIANCE() of values near DBL_MAX overflows).
-            {std::numeric_limits<double>::infinity(), "0"}, {-std::numeric_limits<double>::infinity(), std::string("0")}, {std::numeric_limits<double>::quiet_NaN(), std::string("0")}});
-    const std::vector<std::pair<float, std::string>> floats({{0.1F, std::string("0.1")}, {3.14159265F, std::string("3.14159")}, {16777217.0F, std::string("16777200")}, {-1.17549435e-38F, std::string("-1.17549e-38")}, {3.4e38F, std::string("3.4e38")}, {1e-5F, std::string("0.00001")}, {0.33333334F, std::string("0.333333")}, {1e-7F, std::string("0.0000001")}, {1234567.0F, std::string("1234570")}, {1e10F, std::string("10000000000")}, {123456.0F, std::string("123456")}, {2.5F, std::string("2.5")}, {std::numeric_limits<float>::infinity(), std::string("0")}, {-std::numeric_limits<float>::infinity(), std::string("0")}, {std::numeric_limits<float>::quiet_NaN(), std::string("0")}});
+    const std::vector<double> doubles{0.1, 1e20, -0.000123, 2.5e300, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
+    const std::vector<float> floats{0.1F, 3.1415927F, -1.17549435e-38F, 2.5F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
     std::vector<binary_row> rows{};
-    std::vector<std::optional<std::string>> expected{};
     for (std::size_t index = 0; index < doubles.size(); ++index) {
-        rows.push_back(binary_row({real(doubles[index].first), single(floats[index].first)}));
-        expected.emplace_back(std::in_place, doubles[index].second);
-        expected.emplace_back(std::in_place, floats[index].second);
+        rows.push_back(binary_row({real(doubles[index]), single(floats[index])}));
     }
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>({{.name_ = std::string("d"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22}, {.name_ = std::string("f"), .type_ = type_float, .decimals_ = not_fixed, .length_ = 12}}), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({
+                       {.rows_ = std::vector<std::string>({std::string("x")})},
+                       {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>({
+                            {.name_ = std::string("d"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
+                            {.name_ = std::string("f"), .type_ = type_float, .decimals_ = not_fixed, .length_ = 12},
+                        }),
+                           .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)},
+                   }),
+        peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
@@ -242,16 +261,28 @@ TEST(Ruvia, db_mariadb_prepared_reals_read_as_the_text_protocol_sends_them) {
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f FROM reals", text_rows, prepared_rows);
     });
-    EXPECT_TRUE(prepared_rows.has_value());
-    EXPECT_TRUE((values(*prepared_rows) == expected));
+    ASSERT_TRUE(prepared_rows.has_value());
+    ASSERT_EQ(prepared_rows->size(), doubles.size());
+    for (std::size_t index = 0; index < 4; ++index) {
+        const auto& row = (*prepared_rows)[index];
+        EXPECT_EQ(row["d"].type(), db_value_type::double_);
+        EXPECT_EQ(row["f"].type(), db_value_type::double_);
+        EXPECT_DOUBLE_EQ(row["d"].as<double>().value(), doubles[index]);
+        EXPECT_FLOAT_EQ(row["f"].as<float>().value(), floats[index]);
+    }
+    EXPECT_EQ((*prepared_rows)[0]["d"].value(), std::optional<std::string_view>("0.1"));
+    EXPECT_EQ((*prepared_rows)[0]["f"].value(), std::optional<std::string_view>("0.1"));
+    for (std::size_t index = 4; index < doubles.size(); ++index) {
+        EXPECT_THROW((void)(*prepared_rows)[index]["d"].as<double>(), conversion_error);
+        EXPECT_THROW((void)(*prepared_rows)[index]["f"].as<float>(), conversion_error);
+    }
 }
 
-TEST(Ruvia, db_mariadb_prepared_values_read_as_the_text_protocol_sends_them) {
+TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("fd"), .type_ = type_float, .decimals_ = 3, .length_ = 9}, {.name_ = std::string("z"), .type_ = type_long, .flags_ = unsigned_flag | zerofill_flag, .length_ = 8}, {.name_ = std::string("dt3"), .type_ = type_datetime, .decimals_ = 3, .length_ = 23}, {.name_ = std::string("t3"), .type_ = type_time, .decimals_ = 3, .length_ = 14}, {.name_ = std::string("t"), .type_ = type_time, .length_ = 10}, {.name_ = std::string("da"), .type_ = type_date, .length_ = 10}, {.name_ = std::string("de"), .type_ = type_newdecimal, .decimals_ = 10, .length_ = 32}, {.name_ = std::string("bu"), .type_ = type_longlong, .flags_ = unsigned_flag, .length_ = 20}, {.name_ = std::string("b"), .type_ = type_longlong, .length_ = 20}, {.name_ = std::string("bl"), .type_ = type_blob, .flags_ = 128, .length_ = 65535}, {.name_ = std::string("n"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22}});
-    const std::vector<binary_row> rows({binary_row({std::string(real(1.5)), std::string(single(1.5F)), std::string(little(42, 4)), std::string(datetime(2001, 2, 3, 4, 5, 6, 789000)), std::string(time(true, 34, 22, 59, 59, 500000)), std::string(time(false, 1, 1, 0, 0)), std::string(datetime(0, 0, 0)), std::string(text("-1.5000000000")), std::string(little(18446744073709551615ULL, 8)), std::string(little(static_cast<std::uint64_t>(INT64_MIN), 8)), std::string(text(std::string("\0\xff\x10", 3))), std::nullopt}), binary_row({std::string(real(123456789.123457)), std::string(single(0.1F)), std::string(little(0, 4)), std::string(datetime(0, 0, 0)), std::string(time(true, 0, 0, 0, 0, 500000)), std::string(time(false, 34, 22, 59, 59)), std::string(datetime(2024, 2, 29)), std::string(text("0.0000000001")), std::string(little(0, 8)), std::string(little(7, 8)), std::string(text("")), std::string(real(0.1))}), binary_row({std::string(real(1e10)), std::string(single(2.001F)), std::string(little(99999999, 4)), std::string(datetime(2038, 1, 19, 3, 14, 7, 999000)), std::string(time(false, 0, 12, 34, 56, 1000)), std::string(time(false, 0, 0, 0, 1)), std::string(datetime(9999, 12, 31)), std::string(text("12345678901234567890.0000000000")), std::string(little(1, 8)), std::string(little(static_cast<std::uint64_t>(-1), 8)), std::string(text("x")), std::nullopt})});
-    const std::vector<std::optional<std::string>> expected({std::string("1.500000"), std::string("1.500"), std::string("00000042"), std::string("2001-02-03 04:05:06.789"), std::string("-838:59:59.500"), std::string("25:00:00"), std::string("0000-00-00"), std::string("-1.5000000000"), std::string("18446744073709551615"), std::string("-9223372036854775808"), std::string("\0\xff\x10", 3), std::nullopt, std::string("123456789.123457"), std::string("0.100"), std::string("00000000"), std::string("0000-00-00 00:00:00.000"), std::string("-00:00:00.500"), std::string("838:59:59"), std::string("2024-02-29"), std::string("0.0000000001"), std::string("0"), std::string("7"), std::string(""), std::string("0.1"), std::string("10000000000.000000"), std::string("2.001"), std::string("99999999"), std::string("2038-01-19 03:14:07.999"), std::string("12:34:56.001"), std::string("00:00:01"), std::string("9999-12-31"), std::string("12345678901234567890.0000000000"), std::string("1"), std::string("-1"), std::string("x"), std::nullopt});
+    const std::vector<binary_row> rows({binary_row({std::string(real(1.5)), std::string(single(1.5F)), std::string(little(42, 4)), std::string(datetime(2001, 2, 3, 4, 5, 6, 789000)), std::string(time(true, 34, 22, 59, 59, 500000)), std::string(time(false, 1, 1, 0, 0)), std::string(datetime(0, 0, 0)), std::string(text("-1.5000000000")), std::string(little(18446744073709551615ULL, 8)), std::string(little(static_cast<std::uint64_t>(INT64_MIN), 8)), std::string(text(std::string("\0\xff\x10", 3))), std::nullopt}), binary_row({std::string(real(123456789.125)), std::string(single(0.1F)), std::string(little(0, 4)), std::string(datetime(0, 0, 0)), std::string(time(true, 0, 0, 0, 0, 500000)), std::string(time(false, 34, 22, 59, 59)), std::string(datetime(2024, 2, 29)), std::string(text("0.0000000001")), std::string(little(0, 8)), std::string(little(7, 8)), std::string(text("")), std::string(real(0.1))})});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
@@ -261,9 +292,36 @@ TEST(Ruvia, db_mariadb_prepared_values_read_as_the_text_protocol_sends_them) {
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM typed", text_rows, prepared_rows);
     });
-    EXPECT_TRUE(prepared_rows.has_value());
-    EXPECT_TRUE((values(*prepared_rows) == expected));
-    EXPECT_TRUE((prepared_rows->front()["dt3"].value() == std::optional<std::string_view>("2001-02-03 04:05:06.789")));
+    ASSERT_TRUE(prepared_rows.has_value());
+    ASSERT_EQ(prepared_rows->size(), std::size_t{2});
+    const auto& r0 = (*prepared_rows)[0];
+    EXPECT_DOUBLE_EQ(r0["dd"].as<double>().value(), 1.5);
+    EXPECT_FLOAT_EQ(r0["fd"].as<float>().value(), 1.5F);
+    EXPECT_EQ(r0["z"].value(), std::optional<std::string_view>("00000042"));
+    EXPECT_EQ(r0["z"].as<std::uint32_t>(), std::optional<std::uint32_t>(42));
+    EXPECT_EQ(r0["dt3"].value(), std::optional<std::string_view>("2001-02-03 04:05:06.789"));
+    EXPECT_EQ(r0["t3"].value(), std::optional<std::string_view>("-838:59:59.500"));
+    EXPECT_EQ(r0["t"].value(), std::optional<std::string_view>("25:00:00"));
+    EXPECT_EQ(r0["da"].value(), std::optional<std::string_view>("0000-00-00"));
+    EXPECT_EQ(r0["de"].value(), std::optional<std::string_view>("-1.5000000000"));
+    EXPECT_EQ(r0["bu"].type(), db_value_type::unsigned_value);
+    EXPECT_EQ(r0["bu"].as<std::uint64_t>(), std::optional<std::uint64_t>(18446744073709551615ULL));
+    EXPECT_EQ(r0["b"].type(), db_value_type::signed_value);
+    EXPECT_EQ(r0["b"].as<std::int64_t>(), std::optional<std::int64_t>(INT64_MIN));
+    EXPECT_EQ(r0["bl"].value(), std::optional<std::string_view>(std::string_view("\0\xff\x10", 3)));
+    EXPECT_TRUE(r0["n"].is_null());
+
+    const auto& r1 = (*prepared_rows)[1];
+    EXPECT_DOUBLE_EQ(r1["dd"].as<double>().value(), 123456789.125);
+    EXPECT_FLOAT_EQ(r1["fd"].as<float>().value(), 0.1F);
+    EXPECT_EQ(r1["z"].value(), std::optional<std::string_view>("00000000"));
+    EXPECT_EQ(r1["dt3"].value(), std::optional<std::string_view>("0000-00-00 00:00:00.000"));
+    EXPECT_EQ(r1["t3"].value(), std::optional<std::string_view>("-00:00:00.500"));
+    EXPECT_EQ(r1["t"].value(), std::optional<std::string_view>("838:59:59"));
+    EXPECT_EQ(r1["da"].value(), std::optional<std::string_view>("2024-02-29"));
+    EXPECT_EQ(r1["bu"].as<std::uint64_t>(), std::optional<std::uint64_t>(0));
+    EXPECT_EQ(r1["b"].as<std::int64_t>(), std::optional<std::int64_t>(7));
+    EXPECT_EQ(r1["n"].as<double>(), std::optional<double>(0.1));
 }
 
 // A statement the server will not prepare runs as text from then on.
@@ -342,8 +400,9 @@ TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text
     EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("execute:1:"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t")})));
 }
 
-// Inside a transaction a statement is prepared on its second use as well.
-TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_from_its_second_use) {
+// Inside a transaction a parameterized statement prepares on its first use and
+// reuses the cached handle on subsequent executions.
+TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_and_reuses_handle) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("a")}), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("b")}), .status_ = 3}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
@@ -361,7 +420,7 @@ TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_from_its_second_use) 
     });
     EXPECT_TRUE(results[0] == "a");
     EXPECT_TRUE(results[1] == "b");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:START TRANSACTION"), std::string("query:SELECT v FROM t WHERE id = 3"), std::string("prepare:SELECT v FROM t WHERE id = ?"), std::string("execute:1:i:3"), std::string("query:COMMIT")})));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:START TRANSACTION"), std::string("prepare:SELECT v FROM t WHERE id = ?"), std::string("execute:1:i:3"), std::string("execute:1:i:3"), std::string("query:COMMIT")})));
 }
 
 // The least recently used statement is closed on the server when a new one
@@ -420,103 +479,148 @@ TEST(Ruvia, db_mariadb_prepared_server_error_above_the_client_range_is_the_state
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
-// A call runs prepared only with parameters the server reads as it reads
-// their literals, and a statement is prepared for each set of parameter
-// types, since the server fixes result types when it prepares. A negative
-// number reads as a literal's unary minus, which binds looser than COLLATE
-// and turns -? of INT64_MIN into an overflow only as a parameter; an
-// unsigned value above INT64_MAX makes arithmetic unsigned only as a
-// parameter (3 - ? with 5 is -2 as text, an error prepared). Those calls run
-// as text, while the statement stays prepared for the others.
-TEST(Ruvia, db_mariadb_parameters_read_otherwise_than_their_literals_run_as_text) {
+// Negative signed integers, INT64_MIN, unsigned BIGINT up to UINT64_MAX,
+// negative and signed-zero doubles, and strings with embedded NUL bytes all
+// execute natively in the binary protocol keyed by parameter type.
+TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_protocol) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     constexpr std::string_view sql = "SELECT v FROM t WHERE a = ?";
-    peer_type peer(std::vector<reply>(10, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<reply>(9, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
-    std::array<pipeline_test::outcome, 10> outcomes;
+    std::array<pipeline_test::outcome, 9> outcomes;
+    const std::string with_nul("a\0b", 3);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await query_with(handle, sql, outcomes[0], std::int64_t{5});
-        co_await query_with(handle, sql, outcomes[1], std::int64_t{6});
-        co_await query_with(handle, sql, outcomes[2], std::int64_t{-1});
-        co_await query_with(handle, sql, outcomes[3], (std::numeric_limits<std::int64_t>::min)());
-        co_await query_with(handle, sql, outcomes[4], (std::numeric_limits<std::uint64_t>::max)());
-        co_await query_with(handle, sql, outcomes[5], std::uint64_t{7});
-        co_await query_with(handle, sql, outcomes[6], 1.5);
-        co_await query_with(handle, sql, outcomes[7], 2.5);
-        co_await query_with(handle, sql, outcomes[8], -2.5);
-        co_await query_with(handle, sql, outcomes[9], -0.0);
+        co_await query_with(handle, sql, outcomes[1], std::int64_t{-1});
+        co_await query_with(handle, sql, outcomes[2], (std::numeric_limits<std::int64_t>::min)());
+        co_await query_with(handle, sql, outcomes[3], (std::numeric_limits<std::uint64_t>::max)());
+        co_await query_with(handle, sql, outcomes[4], std::uint64_t{7});
+        co_await query_with(handle, sql, outcomes[5], 1.5);
+        co_await query_with(handle, sql, outcomes[6], -2.5);
+        co_await query_with(handle, sql, outcomes[7], -0.0);
+        co_await query_with(handle, sql, outcomes[8], std::string_view(with_nul));
     });
     for (const auto& result : outcomes) {
         EXPECT_TRUE(result.value_ == "v");
     }
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t WHERE a = 5"), std::string("prepare:SELECT v FROM t WHERE a = ?"), std::string("execute:1:i:6"), std::string("query:SELECT v FROM t WHERE a = -1"), std::string("query:SELECT v FROM t WHERE a = -9223372036854775808"), std::string("query:SELECT v FROM t WHERE a = 18446744073709551615"), std::string("execute:1:i:7"), std::string("query:SELECT v FROM t WHERE a = 1.5e0"), std::string("prepare:SELECT v FROM t WHERE a = ?"), std::string("execute:2:d:2.5"), std::string("query:SELECT v FROM t WHERE a = -2.5e0"), std::string("query:SELECT v FROM t WHERE a = -0e0")})));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
+                                              std::string("execute:1:i:5"),
+                                              std::string("execute:1:i:-1"),
+                                              std::string("execute:1:i:-9223372036854775808"),
+                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
+                                              std::string("execute:2:u:18446744073709551615"),
+                                              std::string("execute:2:u:7"),
+                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
+                                              std::string("execute:3:d:1.5"),
+                                              std::string("execute:3:d:-2.5"),
+                                              std::string("execute:3:d:-0"),
+                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
+                                              std::string("execute:4:s:") + with_nul,
+                                          })));
 }
 
-// Where the text protocol takes only an integer literal (LIMIT, OFFSET and
-// FETCH counts), it refuses a string, a real, NULL or a negative number with
-// a syntax error, while a parameter there would take them: such a call runs
-// as text. Parameters elsewhere in the statement are not restricted.
-TEST(Ruvia, db_mariadb_integer_only_placeholders_run_prepared_only_with_integers) {
+// Multiple pooled connections on the same worker execute cached prepared
+// statements concurrently in the binary protocol without disabling MYSQL_STMT,
+// and parameterized query_stream() streams binary rows (including columns
+// exceeding the initial unbuffered scratch buffer).
+TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_stream_fetches_binary_rows) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    constexpr std::string_view limit = "SELECT v FROM t LIMIT ?";
-    constexpr std::string_view filtered = "SELECT v FROM t WHERE w = ? LIMIT ?, ?";
-    constexpr std::string_view fetch = "SELECT v FROM t ORDER BY v OFFSET ? ROWS FETCH FIRST ? ROWS ONLY";
-    peer_type peer(std::vector<reply>(19, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::array<pipeline_test::outcome, 19> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        auto* result = outcomes.data();
-        co_await query_with(handle, limit, *result++, std::int64_t{2});
-        co_await query_with(handle, limit, *result++, std::int64_t{3});
-        for (int use = 0; use < 2; ++use) {
-            co_await query_with(handle, limit, *result++, std::string_view("4"));
-            co_await query_with(handle, limit, *result++, 1.5);
-            co_await query_with(handle, limit, *result++, nullptr);
-            co_await query_with(handle, limit, *result++, true);
-        }
-        co_await query_with(handle, limit, *result++, std::uint64_t{5});
-        for (int use = 0; use < 2; ++use) {
-            co_await query_with(handle, filtered, *result++, std::string_view("x"), std::int64_t{1}, std::int64_t{2});
-        }
-        for (int use = 0; use < 2; ++use) {
-            co_await query_with(handle, filtered, *result++, std::string_view("x"), std::string_view("1"), std::int64_t{2});
-        }
-        for (int use = 0; use < 2; ++use) {
-            co_await query_with(handle, fetch, *result++, std::int64_t{1}, std::int64_t{2});
-        }
-        for (int use = 0; use < 2; ++use) {
-            co_await query_with(handle, fetch, *result++, std::int64_t{1}, 2.0);
-        }
-    });
-    for (const auto& result : outcomes) {
-        EXPECT_TRUE(result.value_ == "v");
+    {
+        peer_type peer(
+            std::vector<reply>({
+                {.rows_ = std::vector<std::string>({std::string("warm0")})},
+                {.rows_ = std::vector<std::string>({std::string("p0")}), .hold_ = 1},
+                {.rows_ = std::vector<std::string>({std::string("p1")}), .hold_ = 1},
+                {.rows_ = std::vector<std::string>({std::string("after")})},
+            }),
+            peer_type::after_startup::reaccept, 2);
+        auto cfg = config(peer);
+        cfg.pool_size_per_worker_ = 2;
+        auto& context_value = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+        db_client client(attachment.loop(), cfg);
+        std::array<pipeline_test::outcome, 2> warm;
+        std::array<pipeline_test::outcome, 2> concurrent;
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            co_await query_with(handle, "SELECT v FROM t WHERE id = ?", warm[0], std::int64_t{10});
+            task_scope parallel(connected.worker());
+            parallel.spawn(query_with(handle, "SELECT v FROM t WHERE id = ?", concurrent[0], std::int64_t{11}));
+            parallel.spawn(query_with(handle, "SELECT v FROM t WHERE id = ?", concurrent[1], std::int64_t{12}));
+            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(30));
+            peer.release_hold(1);
+            co_await parallel.join();
+            co_await query_with(handle, "SELECT v FROM t WHERE id = ?", warm[1], std::int64_t{13});
+        });
+        EXPECT_EQ(warm[0].value_, "warm0");
+        EXPECT_EQ(warm[1].value_, "after");
+        EXPECT_TRUE((concurrent[0].value_ == "p0" && concurrent[1].value_ == "p1") || (concurrent[0].value_ == "p1" && concurrent[1].value_ == "p0"));
+        EXPECT_EQ(peer.maria_queries().size(), std::size_t{0});
     }
-    const std::vector<std::string> expected({std::string("query:SELECT v FROM t LIMIT 2"), std::string("prepare:SELECT v FROM t LIMIT ?"), std::string("execute:1:i:3"), std::string("query:SELECT v FROM t LIMIT '4'"), std::string("query:SELECT v FROM t LIMIT 1.5e0"), std::string("query:SELECT v FROM t LIMIT NULL"), std::string("query:SELECT v FROM t LIMIT 1"), std::string("query:SELECT v FROM t LIMIT '4'"), std::string("query:SELECT v FROM t LIMIT 1.5e0"), std::string("query:SELECT v FROM t LIMIT NULL"), std::string("query:SELECT v FROM t LIMIT 1"), std::string("execute:1:i:5"), std::string("query:SELECT v FROM t WHERE w = 'x' LIMIT 1, 2"), std::string("prepare:SELECT v FROM t WHERE w = ? LIMIT ?, ?"), std::string("execute:2:s:x,i:1,i:2"), std::string("query:SELECT v FROM t WHERE w = 'x' LIMIT '1', 2"), std::string("query:SELECT v FROM t WHERE w = 'x' LIMIT '1', 2"), std::string("query:SELECT v FROM t ORDER BY v OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY"), std::string("prepare:SELECT v FROM t ORDER BY v OFFSET ? ROWS FETCH FIRST ? ROWS ONLY"), std::string("execute:3:i:1,i:2"), std::string("query:SELECT v FROM t ORDER BY v OFFSET 1 ROWS FETCH FIRST 2e0 ROWS ONLY"), std::string("query:SELECT v FROM t ORDER BY v OFFSET 1 ROWS FETCH FIRST 2e0 ROWS ONLY")});
-    EXPECT_TRUE((peer.maria_commands() == expected));
+    {
+        const std::string wide_payload(600, 'w');
+        std::string binary_wide;
+        binary_wide.push_back('\xfc');
+        binary_wide.append(little(wide_payload.size(), 2));
+        binary_wide.append(wide_payload);
+        peer_type peer(
+            std::vector<reply>({
+                {
+                    .columns_ = std::vector<column>({
+                        {.name_ = std::string("id"), .type_ = type_longlong, .length_ = 20},
+                        {.name_ = std::string("payload"), .type_ = type_blob, .length_ = 65535},
+                    }),
+                    .binary_rows_ = std::vector<binary_row>({
+                        binary_row({little(static_cast<std::uint64_t>(-99), 8), binary_wide}),
+                        binary_row({little(42, 8), text("short")}),
+                    }),
+                },
+                {.rows_ = std::vector<std::string>({std::string("reused")})},
+            }),
+            peer_type::after_startup::idle);
+        auto& context_value = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+        db_client client(attachment.loop(), config(peer));
+        std::vector<std::pair<std::int64_t, std::string>> streamed;
+        pipeline_test::outcome after;
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            auto stream = co_await handle.query_stream("SELECT id, payload FROM items WHERE k = ?", std::string_view("alpha"));
+            while (auto row = co_await stream.read()) {
+                streamed.emplace_back((*row)["id"].as<std::int64_t>().value(), std::string((*row)["payload"].value().value()));
+            }
+            co_await pipeline_test::query(handle, "SELECT v FROM after_stream", after);
+        });
+        ASSERT_EQ(streamed.size(), std::size_t{2});
+        EXPECT_EQ(streamed[0].first, std::int64_t{-99});
+        EXPECT_EQ(streamed[0].second, wide_payload);
+        EXPECT_EQ(streamed[1].first, std::int64_t{42});
+        EXPECT_EQ(streamed[1].second, "short");
+        EXPECT_EQ(after.value_, "reused");
+        EXPECT_EQ(peer.startups(), std::size_t{1});
+        EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                                  std::string("prepare:SELECT id, payload FROM items WHERE k = ?"),
+                                                  std::string("execute:1:s:alpha"),
+                                                  std::string("close:1"),
+                                                  std::string("query:SELECT v FROM after_stream"),
+                                              })));
+    }
 }
 
-// Statements the binary protocol cannot run as the text protocol does are
-// never prepared, however they are written: a CALL (its OUT parameters come
-// back as an extra result set only when prepared) also behind a comment, a
-// statement with RETURNING (a re-run after its result changed shape would
-// repeat its writes), one led by an executable comment, whose content the
-// server runs, and a LOAD. A statement in parentheses is prepared as usual.
+// CALL, leading executable comments, and LOAD are never cached as prepared,
+// whereas RETURNING and parenthesized SELECT prepare and execute normally.
 TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_prepared) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    constexpr std::array<std::string_view, 4> text_only{"/* note */ CALL p()", "INSERT INTO t (v) VALUES (1) RETURNING v", "/*!100000 SELECT v FROM t */", "LOAD XML INFILE 'x' INTO TABLE t"};
-    // The tenth answers the read-back of the tracked variables after the
-    // CALL and the executable comment.
+    constexpr std::array<std::string_view, 3> text_only{"/* note */ CALL p()", "/*!100000 SELECT v FROM t */", "LOAD XML INFILE 'x' INTO TABLE t"};
     std::vector<reply> replies(12, reply{.rows_ = std::vector<std::string>({std::string("v")})});
-    replies[9] = {.rows_ = {"*"}};
+    replies[7] = {.rows_ = {"*"}};
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
@@ -530,6 +634,9 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
                 co_await pipeline_test::query(handle, sql, *result++);
             }
         }
+        for (int use = 0; use < 2; ++use) {
+            co_await pipeline_test::query(handle, "INSERT INTO t (v) VALUES (1) RETURNING v", *result++);
+        }
         for (int use = 0; use < 3; ++use) {
             co_await pipeline_test::query(handle, "(SELECT v FROM t)", *result++);
         }
@@ -541,21 +648,28 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
     for (const auto sql : text_only) {
         expected.insert(expected.end(), 2, "query:" + std::string(sql));
     }
-    expected.insert(expected.end(), {"query:(SELECT v FROM t)", "query:SELECT @@session_track_system_variables", "prepare:(SELECT v FROM t)", "execute:1:", "execute:1:"});
+    expected.insert(expected.end(), {
+                                        "query:INSERT INTO t (v) VALUES (1) RETURNING v",
+                                        "query:SELECT @@session_track_system_variables",
+                                        "prepare:INSERT INTO t (v) VALUES (1) RETURNING v",
+                                        "execute:1:",
+                                        "query:(SELECT v FROM t)",
+                                        "prepare:(SELECT v FROM t)",
+                                        "execute:2:",
+                                        "execute:2:",
+                                    });
     EXPECT_TRUE((peer.maria_commands() == expected));
 }
 
-// Values of a column without a fixed scale read as the text protocol sends
-// them: a DATETIME or TIME of AUTO_SEC_PART_DIGITS shows six fractional
-// digits when the value has a fraction and none otherwise; a non-finite
-// DOUBLE, also of a fixed scale, is written as 0.
-TEST(Ruvia, db_mariadb_prepared_values_without_a_fixed_scale_read_as_the_text_protocol_sends_them) {
+// DATETIME and TIME of AUTO_SEC_PART_DIGITS show six fractional digits when
+// the value has a fraction and none otherwise; non-finite binary DOUBLEs are
+// rejected by as<double>().
+TEST(Ruvia, db_mariadb_prepared_auto_fractional_temporals_format_cleanly) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     constexpr std::uint8_t auto_digits = 39;
     const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("dt"), .type_ = type_datetime, .decimals_ = auto_digits, .length_ = 26}, {.name_ = std::string("t"), .type_ = type_time, .decimals_ = auto_digits, .length_ = 17}});
     const std::vector<binary_row> rows({binary_row({std::string(real(std::numeric_limits<double>::infinity())), std::string(datetime(1970, 1, 1, 0, 0, 1, 500000)), std::string(time(false, 0, 0, 0, 1, 500000))}), binary_row({std::string(real(std::numeric_limits<double>::quiet_NaN())), std::string(datetime(1970, 1, 1, 0, 0, 1)), std::string(time(false, 0, 1, 2, 3))}), binary_row({std::string(real(-std::numeric_limits<double>::infinity())), std::string(datetime(2020, 1, 1, 10, 0, 0, 10)), std::string(time(true, 1, 10, 0, 0, 250000))})});
-    const std::vector<std::optional<std::string>> expected({std::string("0"), std::string("1970-01-01 00:00:01.500000"), std::string("00:00:01.500000"), std::string("0"), std::string("1970-01-01 00:00:01"), std::string("01:02:03"), std::string("0"), std::string("2020-01-01 10:00:00.000010"), std::string("-34:00:00.250000")});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
@@ -565,75 +679,60 @@ TEST(Ruvia, db_mariadb_prepared_values_without_a_fixed_scale_read_as_the_text_pr
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM auto", text_rows, prepared_rows);
     });
-    EXPECT_TRUE(prepared_rows.has_value());
-    EXPECT_TRUE((values(*prepared_rows) == expected));
+    ASSERT_TRUE(prepared_rows.has_value());
+    ASSERT_EQ(prepared_rows->size(), std::size_t{3});
+    EXPECT_THROW((void)(*prepared_rows)[0]["dd"].as<double>(), conversion_error);
+    EXPECT_EQ((*prepared_rows)[0]["dt"].value(), std::optional<std::string_view>("1970-01-01 00:00:01.500000"));
+    EXPECT_EQ((*prepared_rows)[0]["t"].value(), std::optional<std::string_view>("00:00:01.500000"));
+    EXPECT_EQ((*prepared_rows)[1]["dt"].value(), std::optional<std::string_view>("1970-01-01 00:00:01"));
+    EXPECT_EQ((*prepared_rows)[1]["t"].value(), std::optional<std::string_view>("01:02:03"));
+    EXPECT_EQ((*prepared_rows)[2]["dt"].value(), std::optional<std::string_view>("2020-01-01 10:00:00.000010"));
+    EXPECT_EQ((*prepared_rows)[2]["t"].value(), std::optional<std::string_view>("-34:00:00.250000"));
 }
 
-// The text protocol pads a YEAR column's value to four digits when it comes
-// from a table column and not when it comes from an expression, under the
-// same metadata without ZEROFILL, and the metadata of the prepare is not that
-// of the execution: a UNION of YEAR columns is prepared with ZEROFILL and
-// runs without it. A statement whose prepared result holds a YEAR runs as
-// text.
-TEST(Ruvia, db_mariadb_statement_with_a_year_column_runs_as_text) {
+// YEAR columns execute natively in MYSQL_STMT without falling back to text:
+// ZEROFILL YEAR columns preserve 4-digit padding while plain YEAR columns
+// decode directly as unsigned scalar integers.
+TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     const std::vector<column> padded({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag | zerofill_flag, .length_ = 4}});
     const std::vector<column> plain({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag, .length_ = 4}});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("0000")})}, {.rows_ = std::vector<std::string>({std::string("0000")}), .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(plain), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(little(0, 2))})}), .prepare_columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(padded)}, {.rows_ = std::vector<std::string>({std::string("0000")})}, {.rows_ = std::vector<std::string>({std::string("0")})}, {.rows_ = std::vector<std::string>({std::string("0")}), .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(plain)}, {.rows_ = std::vector<std::string>({std::string("0")})}}), peer_type::after_startup::idle);
+    peer_type peer(
+        std::vector<ruvia::test::backend_startup_peer::maria_reply>({
+            {.rows_ = std::vector<std::string>({std::string("0000")})},
+            {.columns_ = padded, .binary_rows_ = {binary_row({little(0, 2)}), binary_row({little(2155, 2)})}},
+            {.rows_ = std::vector<std::string>({std::string("0")})},
+            {.columns_ = plain, .binary_rows_ = {binary_row({little(0, 2)}), binary_row({little(2026, 2)})}},
+        }),
+        peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
-    std::array<pipeline_test::outcome, 6> outcomes;
+    std::optional<db_rows> text_padded;
+    std::optional<db_rows> prep_padded;
+    std::optional<db_rows> text_plain;
+    std::optional<db_rows> prep_plain;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        for (std::size_t index = 0; index < 3; ++index) {
-            co_await query_with(handle, "SELECT y FROM t UNION ALL SELECT y FROM u", outcomes[index]);
-        }
-        for (std::size_t index = 3; index < 6; ++index) {
-            co_await query_with(handle, "SELECT MIN(y) AS y FROM t", outcomes[index]);
-        }
+        co_await twice(handle, "SELECT y FROM t", text_padded, prep_padded);
+        co_await twice(handle, "SELECT MIN(y) AS y FROM t", text_plain, prep_plain);
     });
-    for (const std::size_t index : {0, 1, 2}) {
-        EXPECT_TRUE(outcomes[index].value_ == "0000");
-    }
-    for (const std::size_t index : {3, 4, 5}) {
-        EXPECT_TRUE(outcomes[index].value_ == "0");
-    }
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT y FROM t UNION ALL SELECT y FROM u"), std::string("prepare:SELECT y FROM t UNION ALL SELECT y FROM u"), std::string("query:SELECT y FROM t UNION ALL SELECT y FROM u"), std::string("query:SELECT y FROM t UNION ALL SELECT y FROM u"), std::string("query:SELECT MIN(y) AS y FROM t"), std::string("close:1"), std::string("prepare:SELECT MIN(y) AS y FROM t"), std::string("query:SELECT MIN(y) AS y FROM t"), std::string("query:SELECT MIN(y) AS y FROM t")})));
-}
-
-// A YEAR the prepare did not describe (the column was altered to YEAR since,
-// and the server prepared the statement anew inside the execution): one
-// with ZEROFILL reads padded, as the text protocol sends it; one without it
-// cannot be told from its binary value, and the server has run the statement
-// already, so it fails once and runs as text from its next use.
-TEST(Ruvia, db_mariadb_year_column_appearing_at_execution_reads_padded_or_fails_once) {
-    using namespace ruvia;
-    using namespace mariadb_statement_test;
-    const std::vector<column> number({{.name_ = std::string("y"), .type_ = type_long, .length_ = 11}});
-    const std::vector<column> padded({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag | zerofill_flag, .length_ = 4}});
-    const std::vector<column> plain({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag, .length_ = 4}});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(padded), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(little(0, 2))}), std::vector<std::optional<std::string>>({std::string(little(2155, 2))})}), .prepare_columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(number)}, {.rows_ = std::vector<std::string>({std::string("y")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(plain), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(little(0, 2))})}), .prepare_columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(number)}, {.rows_ = std::vector<std::string>({std::string("0")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::optional<db_rows> padded_rows;
-    std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        std::optional<db_rows> text_rows;
-        co_await twice(handle, "SELECT y FROM t", text_rows, padded_rows);
-        co_await query_with(handle, "SELECT y FROM u", outcomes[0]);
-        co_await query_with(handle, "SELECT y FROM u", outcomes[1]);
-        co_await query_with(handle, "SELECT y FROM u", outcomes[2]);
-    });
-    EXPECT_TRUE(padded_rows.has_value());
-    EXPECT_TRUE((values(*padded_rows) == std::vector<std::optional<std::string>>({std::string("0000"), std::string("2155")})));
-    EXPECT_TRUE(outcomes[0].value_ == "y");
-    EXPECT_TRUE(outcomes[1].error_ == backend_error_code::command_failed);
-    EXPECT_TRUE(outcomes[2].value_ == "0");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT y FROM t"), std::string("prepare:SELECT y FROM t"), std::string("execute:1:"), std::string("query:SELECT y FROM u"), std::string("prepare:SELECT y FROM u"), std::string("execute:2:"), std::string("query:SELECT y FROM u")})));
+    ASSERT_TRUE(prep_padded.has_value());
+    EXPECT_TRUE((values(*prep_padded) == std::vector<std::optional<std::string>>({std::string("0000"), std::string("2155")})));
+    ASSERT_TRUE(prep_plain.has_value());
+    ASSERT_EQ(prep_plain->size(), std::size_t{2});
+    EXPECT_EQ((*prep_plain)[0]["y"].type(), db_value_type::unsigned_value);
+    EXPECT_EQ((*prep_plain)[0]["y"].as<std::uint16_t>(), std::optional<std::uint16_t>(0));
+    EXPECT_EQ((*prep_plain)[1]["y"].as<std::uint16_t>(), std::optional<std::uint16_t>(2026));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("query:SELECT y FROM t"),
+                                              std::string("prepare:SELECT y FROM t"),
+                                              std::string("execute:1:"),
+                                              std::string("query:SELECT MIN(y) AS y FROM t"),
+                                              std::string("prepare:SELECT MIN(y) AS y FROM t"),
+                                              std::string("execute:2:"),
+                                          })));
 }
 
 // A table that gained a column since the statement was prepared: the server
@@ -907,10 +1006,11 @@ TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_dif
     EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SET NAMES gbk"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t"), std::string("query:SET NAMES utf8mb4"), std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:")})));
 }
 
-// SET and USE change the session every cached statement was prepared in, so
-// they run as text however often they are used; the change a SET reports
-// drops the cached statements as any other does.
-TEST(Ruvia, db_mariadb_set_and_use_run_as_text) {
+// SET and USE are never retained in the statement cache: parameterless USE
+// runs via COM_QUERY, and parameterized SET executes as a transient one-shot
+// MYSQL_STMT closed right after execution, while its tracked session change
+// retires previously cached handles.
+TEST(Ruvia, db_mariadb_set_and_use_are_not_cached) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}), peer_type::after_startup::idle);
@@ -934,13 +1034,30 @@ TEST(Ruvia, db_mariadb_set_and_use_run_as_text) {
     }
     EXPECT_TRUE(outcomes[6].value_ == "c");
     EXPECT_TRUE(outcomes[7].value_ == "d");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("query:USE other"), std::string("query:USE other"), std::string("query:SET SESSION sql_mode = 'STRICT_TRANS_TABLES'"), std::string("query:SET SESSION sql_mode = 'PIPES_AS_CONCAT'"), std::string("query:SELECT v FROM t"), std::string("close:1"), std::string("prepare:SELECT v FROM t"), std::string("execute:2:")})));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("query:SELECT v FROM t"),
+                                              std::string("prepare:SELECT v FROM t"),
+                                              std::string("execute:1:"),
+                                              std::string("query:USE other"),
+                                              std::string("query:USE other"),
+                                              std::string("prepare:SET SESSION sql_mode = ?"),
+                                              std::string("execute:2:s:STRICT_TRANS_TABLES"),
+                                              std::string("close:2"),
+                                              std::string("prepare:SET SESSION sql_mode = ?"),
+                                              std::string("execute:3:s:PIPES_AS_CONCAT"),
+                                              std::string("close:3"),
+                                              std::string("query:SELECT v FROM t"),
+                                              std::string("close:1"),
+                                              std::string("prepare:SELECT v FROM t"),
+                                              std::string("execute:4:"),
+                                          })));
 }
 
-// Either of character_set_client and character_set_connection alone off
-// utf8mb4 keeps every statement on text: the binary protocol converts a
-// parameter's invalid bytes otherwise than the text protocol does a literal's.
-TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_runs_statements_as_text) {
+// While character_set_client or character_set_connection differs from utf8mb4,
+// parameterized statements run as transient one-shot MYSQL_STMTs rather than
+// retaining cached handles across character set changes; back on utf8mb4,
+// statements cache and reuse handles again.
+TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_uses_transient_prepared_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     const std::string invalid(
@@ -948,41 +1065,50 @@ TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_runs_statements_as
         "b");
     for (const auto* variable : {"character_set_client", "character_set_connection"}) {
         std::vector<reply> replies({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string(variable), std::string("gbk")}})}});
-        replies.insert(replies.end(), 3, reply{.rows_ = std::vector<std::string>({std::string("x")})});
+        replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("x")})});
         replies.push_back({.column_ = "", .tracked_ = {{variable, "utf8mb4"}}});
         replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("y")})});
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
         auto& context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config(peer));
-        std::array<pipeline_test::outcome, 5> outcomes;
+        std::array<pipeline_test::outcome, 4> outcomes;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
             const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
             pipeline_test::outcome ignored;
             co_await pipeline_test::query(handle, "SELECT v FROM t", ignored);
             co_await pipeline_test::query(handle, "SELECT v FROM t", ignored);
             co_await pipeline_test::execute(handle, std::string("SET SESSION ") + variable + " = gbk", ignored);
-            for (std::size_t index = 0; index < 3; ++index) {
+            for (std::size_t index = 0; index < 2; ++index) {
                 co_await query_with(handle, "SELECT ? AS v", outcomes[index], std::string_view(invalid));
             }
             co_await pipeline_test::execute(handle, std::string("SET SESSION ") + variable + " = utf8mb4", ignored);
-            for (std::size_t index = 3; index < 5; ++index) {
+            for (std::size_t index = 2; index < 4; ++index) {
                 co_await query_with(handle, "SELECT ? AS v", outcomes[index], std::string_view(invalid));
             }
         });
-        for (std::size_t index = 0; index < 3; ++index) {
-            EXPECT_TRUE(outcomes[index].value_ == "x");
-        }
+        EXPECT_TRUE(outcomes[0].value_ == "x");
+        EXPECT_TRUE(outcomes[1].value_ == "x");
+        EXPECT_TRUE(outcomes[2].value_ == "y");
         EXPECT_TRUE(outcomes[3].value_ == "y");
-        EXPECT_TRUE(outcomes[4].value_ == "y");
-        const auto text =
-            "query:SELECT 'a\xff"
-            "b' AS v";
         EXPECT_TRUE((peer.maria_commands() ==
-            std::vector<std::string>(
-                {std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("query:SET SESSION ") + variable + " = gbk", std::string(text), std::string(text), std::string(text), std::string("query:SET SESSION ") + variable + " = utf8mb4", std::string(text), std::string("close:1"), std::string("prepare:SELECT ? AS v"),
-                    std::string("execute:2:s:a\xff"
-                                "b")})));
+            std::vector<std::string>({
+                std::string("query:SELECT v FROM t"),
+                std::string("prepare:SELECT v FROM t"),
+                std::string("execute:1:"),
+                std::string("query:SET SESSION ") + variable + " = gbk",
+                std::string("close:1"),
+                std::string("prepare:SELECT ? AS v"),
+                std::string("execute:2:s:") + invalid,
+                std::string("close:2"),
+                std::string("prepare:SELECT ? AS v"),
+                std::string("execute:3:s:") + invalid,
+                std::string("close:3"),
+                std::string("query:SET SESSION ") + variable + " = utf8mb4",
+                std::string("prepare:SELECT ? AS v"),
+                std::string("execute:4:s:") + invalid,
+                std::string("execute:4:s:") + invalid,
+            })));
     }
 }
 

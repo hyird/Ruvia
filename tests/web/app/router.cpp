@@ -861,3 +861,53 @@ TEST(Ruvia, public_router_binds_http_clients_by_its_own_unique_aliases) {
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, public_router_runs_on_error_and_retains_state_during_post_dispatch_406_recovery) {
+    struct router_error_tag final {
+        std::string label_{"router-owned"};
+    };
+
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+    router_error_tag tag;
+
+    const auto run = [&]() -> ruvia::task<void> {
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        const auto loop = attachment.loop();
+        ruvia::http_client client(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
+        ruvia::router routes(loop.worker());
+        routes.bind_worker_state(tag).on_error([](ruvia::context& c, ruvia::http_error_info info) -> ruvia::task<ruvia::http_response> {
+            const auto& owned = c.worker_state<router_error_tag>();
+            co_return c.text("custom-406:" + owned.label_, {.status_ = info.status()});
+        });
+        routes.get("/plain", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("hello");
+        });
+        routes.freeze();
+
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            auto response = co_await client.ref().get("/plain").header("Accept-Encoding", "gzip;q=1, identity;q=0").send();
+            EXPECT_EQ(response.status(), ruvia::http_status::not_acceptable);
+            const auto content = co_await response.collect_body();
+            EXPECT_EQ(content.text(), "custom-406:router-owned");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

@@ -166,7 +166,16 @@ event_loop_pool::~event_loop_pool() {
         std::terminate();
     }
     impl_->request_stop();
-    if (const auto failure = impl_->join()) {
+    const auto failure = impl_->join();
+    if (impl_->owned_blocking_pool_) {
+        impl_->owned_blocking_pool_->request_stop();
+        try {
+            impl_->owned_blocking_pool_->join();
+        } catch (...) {
+            report_unhandled_failure("event loop pool blocking pool", std::current_exception());
+        }
+    }
+    if (failure) {
         // Destroying a pool that was never joined explicitly makes this the
         // only place its first failure is ever observed, and a destructor
         // cannot rethrow it further. Report rather than end here.
@@ -452,14 +461,14 @@ private:
 event_loop_state::event_loop_state(std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = blocking_pool_.get()}),
-    io_context_(&owned_runtime().io_context()),
+    io_context_(&asio_context(owned_runtime())),
     executor_(io_context_->get_executor()),
     dispatcher_(owned_runtime().dispatcher()),
     worker_(owned_runtime().worker()) {}
 
 event_loop_state::event_loop_state(worker_runtime& runtime) :
     context_ownership_(std::in_place_type<borrowed_runtime>, &runtime),
-    io_context_(&runtime.io_context()),
+    io_context_(&asio_context(runtime)),
     executor_(io_context_->get_executor()),
     dispatcher_(runtime.dispatcher()),
     worker_(runtime.worker()) {}

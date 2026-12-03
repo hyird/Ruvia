@@ -19,12 +19,11 @@
 #include <vector>
 
 #include "client_support.h"
-#include "connection_lifecycle.h"
+#include "config_validation.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
-#include "startup_config.h"
 
 namespace ruvia::detail {
 namespace {
@@ -119,7 +118,7 @@ struct db_transaction_start_plan final {
 
 }  // namespace
 
-db_resolved_addresses_type collect_db_resolved_addresses(const client_resolve_result& results, db_driver driver) {
+db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_result& results, db_driver driver) {
     db_resolved_addresses_type addresses;
     if (results.literal_) {
         addresses.reserve(1);
@@ -394,24 +393,36 @@ std::optional<std::uint64_t> db_pool<driver_type>::oldest_exclusive_arrival() co
     return std::nullopt;
 }
 
-// Stamped and listed before its acquire is queued: the lease scheduler serves
-// its waiters in the same order.
+// Stamped before its acquire is queued: the lease scheduler serves its waiters
+// in the same order, and leave() unlinks immediately upon resolution.
 template <typename driver_type>
 db_pool<driver_type>::exclusive_wait::exclusive_wait(db_pool& pool, const stop_token& stop) noexcept :
     pool_(pool),
     stop_(stop),
-    arrival_(pool.next_arrival()),
-    previous_(pool.newest_exclusive_) {
+    arrival_(pool.next_arrival()) {}
+
+template <typename driver_type>
+void db_pool<driver_type>::exclusive_wait::enter() noexcept {
+    if (linked_) {
+        return;
+    }
+    previous_ = pool_.newest_exclusive_;
+    next_ = nullptr;
     if (previous_ != nullptr) {
         previous_->next_ = this;
     } else {
         pool_.oldest_exclusive_ = this;
     }
     pool_.newest_exclusive_ = this;
+    linked_ = true;
 }
 
 template <typename driver_type>
-db_pool<driver_type>::exclusive_wait::~exclusive_wait() {
+void db_pool<driver_type>::exclusive_wait::leave() noexcept {
+    if (!linked_) {
+        return;
+    }
+    linked_ = false;
     if (previous_ != nullptr) {
         previous_->next_ = next_;
     } else {
@@ -422,7 +433,14 @@ db_pool<driver_type>::exclusive_wait::~exclusive_wait() {
     } else {
         pool_.newest_exclusive_ = previous_;
     }
+    previous_ = nullptr;
+    next_ = nullptr;
     pool_.state_.exclusive_waiter_left();
+}
+
+template <typename driver_type>
+db_pool<driver_type>::exclusive_wait::~exclusive_wait() {
+    leave();
 }
 
 template <typename driver_type>
@@ -512,13 +530,13 @@ task<db_resolved_addresses_type> db_pool<driver_type>::resolve_host(std::size_t 
     auto& slot = *slots_[index];
     try {
         db_slot_active_wait_guard active_resolve(slot);
-        client_resolve_result completion;
+        dns_resolve_result completion;
         {
             auto pending = slot.resolver_.resolve(config_.host_, config_.port_, deadline_value);
-            if (auto* immediate = std::get_if<client_resolve_result>(&pending)) {
+            if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
                 completion = std::move(*immediate);
             } else {
-                completion = co_await std::move(std::get<task<client_resolve_result>>(pending));
+                completion = co_await std::move(std::get<task<dns_resolve_result>>(pending));
             }
         }
         const auto resolve_error = completion.error_;

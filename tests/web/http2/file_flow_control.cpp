@@ -252,7 +252,7 @@ void check_file_end(bool exhaust_connection) {
                         }
                         return true;
                     });
-                    if (decoded.has_value()) {
+                    if (decoded != ruvia::hpack_decode_status::accepted) {
                         throw std::runtime_error("invalid HTTP/2 file response headers");
                     }
                     EXPECT_TRUE((frame.header_.flags_ & 0x1) == 0);
@@ -442,7 +442,7 @@ TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
                             }
                             return true;
                         });
-                        if (decoded.has_value()) {
+                        if (decoded != ruvia::hpack_decode_status::accepted) {
                             throw std::runtime_error("invalid HTTP/2 buffered response headers");
                         }
                         ended = (frame.header_.flags_ & 0x1) != 0;
@@ -1017,7 +1017,7 @@ private:
                     }
                     return true;
                 });
-                if (decoded.has_value() || (header->flags_ & 4U) == 0) {
+                if (decoded != ruvia::hpack_decode_status::accepted || (header->flags_ & 4U) == 0) {
                     throw std::runtime_error("invalid client request fields");
                 }
                 ++requests_;

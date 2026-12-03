@@ -149,8 +149,8 @@ public:
     /// termination() tells which. A stop request or timeout in `operation`
     /// ends only this read with std::system_error (operation_canceled or
     /// timed_out); buffered input, the read lane and the session stay usable.
-    [[nodiscard]] scoped_task<std::optional<websocket_message>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<websocket_message>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options operation = {}) &;
+    task<std::optional<websocket_message>> read(operation_options = {}) && = delete;
 
     /// Payloads are owned before returning: borrowed bytes are copied, an
     /// exact std::string rvalue transfers its existing allocation.
@@ -159,14 +159,14 @@ public:
     /// timeout in `operation` aborts the session (a partly written frame
     /// cannot be withdrawn) and throws std::system_error (operation_canceled
     /// or timed_out); an already-stopped token fails before any output.
-    [[nodiscard]] scoped_task<void> text(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
-    scoped_task<void> text(outbound_bytes, websocket_send_options = {}, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> binary(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
-    scoped_task<void> binary(outbound_bytes, websocket_send_options = {}, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> pong(outbound_bytes payload = {}, operation_options operation = {}) &;
-    scoped_task<void> pong(outbound_bytes = {}, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> ping(outbound_bytes payload = {}, operation_options operation = {}) &;
-    scoped_task<void> ping(outbound_bytes = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> text(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
+    task<void> text(outbound_bytes, websocket_send_options = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> binary(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
+    task<void> binary(outbound_bytes, websocket_send_options = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> pong(outbound_bytes payload = {}, operation_options operation = {}) &;
+    task<void> pong(outbound_bytes = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> ping(outbound_bytes payload = {}, operation_options operation = {}) &;
+    task<void> ping(outbound_bytes = {}, operation_options = {}) && = delete;
 
     /// Zero-copy send of a message returned by this connection's read(), with
     /// the message's own opcode (for example an echo). The frame borrows the
@@ -176,8 +176,8 @@ public:
     /// call throws std::logic_error while a read is pending. A message built
     /// with websocket_message::borrow over caller storage must keep that
     /// storage alive and unchanged until the operation completes.
-    [[nodiscard]] scoped_task<void> send(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &;
-    scoped_task<void> send(websocket_message&&, websocket_send_options = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> send(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &;
+    task<void> send(websocket_message&&, websocket_send_options = {}, operation_options = {}) && = delete;
 
     /// Claims the write lane only, so it may start while a read is pending:
     /// that read returns nullopt once the peer answers (termination()
@@ -186,8 +186,8 @@ public:
     /// Close and a read started meanwhile throws std::logic_error. A handshake
     /// timeout throws std::system_error (timed_out); `operation` bounds the
     /// whole close like an output operation.
-    [[nodiscard]] scoped_task<void> close(websocket_close_options options = {}, operation_options operation = {}) &;
-    scoped_task<void> close(websocket_close_options = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> close(websocket_close_options options = {}, operation_options operation = {}) &;
+    task<void> close(websocket_close_options = {}, operation_options = {}) && = delete;
     void abort() & noexcept;
     void abort() && = delete;
 
@@ -246,17 +246,17 @@ public:
     websocket_message_writer& operator=(const websocket_message_writer&) = delete;
     ~websocket_message_writer();
 
-    [[nodiscard]] scoped_task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
-    scoped_task<void> write(outbound_bytes, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> finish(outbound_bytes last_chunk = {}, operation_options operation = {}) &;
-    scoped_task<void> finish(outbound_bytes = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
+    task<void> write(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(outbound_bytes last_chunk = {}, operation_options operation = {}) &;
+    task<void> finish(outbound_bytes = {}, operation_options = {}) && = delete;
     void abort() & noexcept;
     void abort() && = delete;
 
 private:
     friend class detail::websocket_state;
     websocket_message_writer(detail::websocket_state& owner, websocket_opcode opcode, bool compress) noexcept;
-    [[nodiscard]] scoped_task<void> submit(outbound_bytes chunk, bool final, operation_options operation);
+    [[nodiscard]] task<void> submit(outbound_bytes chunk, bool final, operation_options operation);
     [[nodiscard]] bool message_open() const noexcept;
     void expire_capability() noexcept;
 

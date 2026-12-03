@@ -606,3 +606,80 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
         (void)value;
     }
 }
+
+TEST(Ruvia, access_log_records_generalized_outbound_io_metrics_by_category) {
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    pool.start();
+    auto loop = pool.loop(0);
+
+    std::unique_ptr<ruvia::router> standalone_router;
+    loop.submit([&]() -> ruvia::task<void> {
+        standalone_router = std::make_unique<ruvia::router>(loop.worker());
+        standalone_router->get("/metrics", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            auto* const metrics = c.worker_services().io_metrics();
+            {
+                const ruvia::scoped_request_io_timer first(metrics, "search");
+            }
+            {
+                const ruvia::scoped_request_io_timer second(metrics, "search");
+            }
+            {
+                const ruvia::scoped_request_io_timer third(metrics, "db");
+            }
+            co_return c.text("ok");
+        });
+        standalone_router->freeze();
+        co_return;
+    }())
+        .take_value()
+        .take_value();
+
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    const auto endpoint = port.endpoint();
+
+    std::mutex mutex;
+    std::size_t entry_count = 0;
+    std::size_t search_count = 0;
+    std::size_t db_count = 0;
+    std::size_t missing_count = 99;
+
+    std::unique_ptr<ruvia::http_server> server;
+    loop.submit([&]() -> ruvia::task<void> {
+        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                                .request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await standalone_router->dispatch(stream);
+        },
+                                                                .access_ = [&](const ruvia::access_log_record& record) noexcept {
+            std::lock_guard lock(mutex);
+            entry_count = record.outbound_io().size();
+            search_count = record.outbound_io("search").count_;
+            db_count = record.outbound_io("db").count_;
+            missing_count = record.outbound_io("missing").count_;
+        },
+                                                            });
+        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        co_await server->start();
+    }())
+        .take_value()
+        .take_value();
+
+    const auto response = ruvia::test::exchange(io, endpoint, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
+
+    loop.submit([&]() -> ruvia::task<void> {
+        co_await server->shutdown();
+        server.reset();
+        standalone_router.reset();
+    }())
+        .take_value()
+        .take_value();
+    pool.request_stop();
+    pool.join();
+
+    std::lock_guard lock(mutex);
+    EXPECT_EQ(entry_count, 2U);
+    EXPECT_EQ(search_count, 2U);
+    EXPECT_EQ(db_count, 1U);
+    EXPECT_EQ(missing_count, 0U);
+}

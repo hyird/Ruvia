@@ -191,14 +191,14 @@ public:
     [[nodiscard]] bool has_native_transport() const noexcept {
         return tunnel_->read_datagram_ != nullptr && tunnel_->write_datagram_ != nullptr;
     }
-    [[nodiscard]] scoped_task<bool> send_datagram(std::string_view bytes, const operation_steps& steps) {
+    [[nodiscard]] task<bool> send_datagram(std::string_view bytes, const operation_steps& steps) {
         return tunnel_->write_datagram_(tunnel_->target_, bytes, next_step(steps, "capsule write"));
     }
     [[nodiscard]] std::size_t write_limit(std::size_t bytes) const noexcept {
         // A client tunnel bounds each write; the server can send the whole frame.
         return memory_pin_ ? memory_pin_->state_->tunnel_->config_.max_chunk_bytes_ : bytes;
     }
-    [[nodiscard]] scoped_task<void> finish_output(operation_options operation) {
+    [[nodiscard]] task<void> finish_output(operation_options operation) {
         return tunnel_->finish_(tunnel_->target_, std::move(operation));
     }
     const worker_ref& worker_;
@@ -278,7 +278,7 @@ private:
 
 namespace ruvia {
 namespace {
-task<std::optional<std::string_view>> read_text_chunk(scoped_task<std::optional<std::span<const std::byte>>> read) {
+task<std::optional<std::string_view>> read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
     const auto chunk = co_await std::move(read);
     if (!chunk) {
         co_return std::nullopt;
@@ -292,18 +292,18 @@ void http_tunnel::require_unadapted() const {
         throw std::logic_error("HTTP tunnel is already adapted to a capsule stream");
     }
 }
-scoped_task<std::optional<std::span<const std::byte>>> http_tunnel::read(operation_options operation) & {
+task<std::optional<std::span<const std::byte>>> http_tunnel::read(operation_options operation) & {
     require_unadapted();
     return read_(target_, std::move(operation));
 }
 task<std::optional<std::string_view>> http_tunnel::read_text(operation_options operation) & {
     return read_text_chunk(read(std::move(operation)));
 }
-scoped_task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
+task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
     require_unadapted();
     return write_(target_, std::move(bytes_value).take_string(), std::move(operation));
 }
-scoped_task<void> http_tunnel::finish(operation_options operation) & {
+task<void> http_tunnel::finish(operation_options operation) & {
     return finish_(target_, std::move(operation));
 }
 void http_tunnel::abort() & noexcept {
@@ -392,7 +392,7 @@ http_capsule_stream http_tunnel::capsules(http_capsule_options config) & {
     require_unadapted();
     return http_capsule_stream(*this, config);
 }
-scoped_task<std::optional<http_capsule>> http_capsule_stream::read(operation_options operation) & {
+task<std::optional<http_capsule>> http_capsule_stream::read(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
@@ -430,7 +430,7 @@ task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsul
         throw;
     }
 }
-scoped_task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload_value, operation_options operation) & {
+task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload_value, operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
@@ -445,7 +445,7 @@ scoped_task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes 
     }
     return write_frame(as_chars(byte_view(header.data(), std::get<0>(encoded))), std::move(payload_value), false, std::move(operation));
 }
-scoped_task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
+task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
     const auto write = +[](detail::capsule_write_input input) -> task<void> {
         auto& state_value = input.pin_.state();
         state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
@@ -488,7 +488,7 @@ scoped_task<void> http_capsule_stream::write_frame(std::string_view prefix, outb
     }
     return state_->output_scope_.attach(write(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
 }
-scoped_task<void> http_capsule_stream::finish(operation_options operation) & {
+task<void> http_capsule_stream::finish(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
@@ -520,7 +520,7 @@ http_datagram_stream http_tunnel::datagrams(http_capsule_options config) & {
 http_datagram_stream http_tunnel::udp(http_capsule_options config) & {
     return datagram_stream(config, http_datagram_mode::connect_udp);
 }
-scoped_task<std::optional<http_datagram>> http_datagram_stream::read(operation_options operation) & {
+task<std::optional<http_datagram>> http_datagram_stream::read(operation_options operation) & {
     if (!stream_.state_) {
         throw std::logic_error("HTTP Datagram stream is empty");
     }
@@ -586,7 +586,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
         throw;
     }
 }
-scoped_task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_options operation) & {
+task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_options operation) & {
     if (!stream_.state_) {
         throw std::logic_error("HTTP Datagram stream is empty");
     }

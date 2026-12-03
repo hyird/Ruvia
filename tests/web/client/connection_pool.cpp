@@ -496,7 +496,7 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
                             request_body.append(chunk->bytes());
                         }
                         const auto* const complete = decoded.get_if<ruvia::http1_chunk_decode_complete>();
-                        if (complete != nullptr && request_trailers.append_received(complete->trailers())) {
+                        if (complete != nullptr && request_trailers.append_received(complete->trailers()) != ruvia::http_request_trailer_status::accepted) {
                             throw std::runtime_error("invalid upload trailers");
                         }
                         buffered.erase(0, decoded.consumed_bytes());

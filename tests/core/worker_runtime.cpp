@@ -23,6 +23,7 @@
 
 #include <asio/steady_timer.hpp>
 
+#include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task_scope.h"
@@ -146,9 +147,9 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_before_start) {
 TEST(Ruvia, worker_runtime_cold_stop_cancels_io_and_reclaims_inputs_before_shutdown) {
     ruvia::worker_runtime runtime;
     const auto worker = runtime.worker();
-    asio::steady_timer timer(runtime.io_context());
+    asio::steady_timer timer(ruvia::asio_context(runtime));
     // 上下文分配的控制块在 worker 释放强引用，在调用线程释放最后的弱引用。
-    auto payload = std::allocate_shared<int>(asio::execution_context::allocator<int>(runtime.io_context()), 42);
+    auto payload = std::allocate_shared<int>(asio::execution_context::allocator<int>(ruvia::asio_context(runtime)), 42);
     std::weak_ptr<int> lifetime = payload;
     bool completion_on_owner = false;
     bool shutdown_after_completion = false;
@@ -228,7 +229,7 @@ TEST(Ruvia, worker_runtime_keeps_owner_until_external_producers_quiesce) {
 TEST(Ruvia, worker_runtime_failure_cancels_then_drains_io_before_shutdown) {
     ruvia::worker_runtime runtime;
     const auto worker_value = runtime.worker();
-    asio::steady_timer timer(runtime.io_context());
+    asio::steady_timer timer(ruvia::asio_context(runtime));
     bool failure_on_owner{};
     bool completion_on_owner{};
     bool shutdown_after_completion{};
@@ -1017,7 +1018,7 @@ TEST(Ruvia, worker_group_member_exit_wakes_an_earlier_asynchronous_startup) {
     for (const bool with_failure : {false, true}) {
         ruvia::worker_runtime pending;
         ruvia::worker_runtime failing;
-        asio::steady_timer startup_timer(pending.io_context());
+        asio::steady_timer startup_timer(ruvia::asio_context(pending));
         std::promise<void> startup_waiting;
         auto startup_waiting_future = startup_waiting.get_future();
         std::atomic<bool> startup_cancelled{};

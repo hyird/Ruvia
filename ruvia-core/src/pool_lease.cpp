@@ -241,6 +241,8 @@ pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler:
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept :
     owner_(other.awaited_ ? nullptr : std::exchange(other.owner_, nullptr)),
+    on_leave_(std::exchange(other.on_leave_, nullptr)),
+    on_leave_context_(std::exchange(other.on_leave_context_, nullptr)),
     bounds_(std::move(other.bounds_)) {
     if (other.awaited_) {
         std::terminate();
@@ -256,6 +258,8 @@ pool_lease_acquire_operation::~pool_lease_acquire_operation() {
         if (queued_) {
             cancel_registrations();
         }
+        on_leave_ = nullptr;
+        on_leave_context_ = nullptr;
         --owner_->reserved_acquires_;
     }
 }
@@ -268,8 +272,16 @@ void pool_lease_acquire_operation::cancel_registrations() noexcept {
     stop_registration_.reset();
 }
 
+void pool_lease_acquire_operation::notify_leave() noexcept {
+    auto* const context = std::exchange(on_leave_context_, nullptr);
+    if (auto* const callback = std::exchange(on_leave_, nullptr)) {
+        callback(context);
+    }
+}
+
 std::coroutine_handle<> pool_lease_acquire_operation::resolve(wait_result<std::size_t> result_value) noexcept {
     cancel_registrations();
+    notify_leave();
     if (completion_.complete(std::move(result_value))) {
         return completion_.continuation();
     }
@@ -307,6 +319,8 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
         armed = bounds_.arm_deadline<pool_lease_acquire_operation, &pool_lease_acquire_operation::on_end>(*this);
     } catch (...) {
         cancel_registrations();
+        on_leave_ = nullptr;
+        on_leave_context_ = nullptr;
         throw;
     }
     if (!armed) {

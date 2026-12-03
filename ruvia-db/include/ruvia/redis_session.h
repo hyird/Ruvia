@@ -38,7 +38,9 @@ public:
     task<void> invoke(context& c, next& next);
 
 private:
-    session_middleware inner_;
+    std::string redis_alias_;
+    std::string key_prefix_;
+    session_cookie_policy cookie_policy_;
 };
 
 }  // namespace ruvia

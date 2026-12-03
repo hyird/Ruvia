@@ -14,11 +14,11 @@
 #include <utility>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "db_config_storage.h"
 #include "db_slot_socket.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -1153,7 +1153,7 @@ template <typename io_type, typename result_type>
 task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& pool, std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics) {
     using member_type = db_pipeline_member<io_type>;
     constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
-    scoped_request_io_timer timer(io_metrics, request_io_kind::db);
+    scoped_request_io_timer timer(io_metrics, "db");
     auto statement = io_type::prepare(sql, std::span<const db_value>(params));
     const operation_deadline timeout(options.timeout_);
     auto& pipeline = pool.state();

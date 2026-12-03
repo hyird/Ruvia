@@ -271,11 +271,11 @@ struct streaming_access final {
 
     // The preparation callback borrows its caller until this commit completes.
     // It runs inside the writer's output lane, before native head submission.
-    [[nodiscard]] static scoped_task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
+    [[nodiscard]] static task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
 
     // The internal consumer pins immutable bytes until the awaited write finishes.
     // Public write() still takes an owning snapshot before returning its cold task.
-    [[nodiscard]] static scoped_task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
+    [[nodiscard]] static task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
 
     static void bind_context(response_stream_writer& writer, context& context_value, stop_token stop_token_value) {
         writer.bind_context(context_value, std::move(stop_token_value));
@@ -335,7 +335,7 @@ public:
         write_sync_(write_sync) {}
 
     // An interrupted inform() resets the request of `context_value`.
-    [[nodiscard]] scoped_task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
+    [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
     // Answers a 100-continue expectation before the body is read, on the same
     // lane as inform() so the two heads never interleave. A final response
     // that has started already answered the expectation, and RFC 9110 §15.2
@@ -421,6 +421,21 @@ struct request_stream_control final {
     bool reset_requested_{false};
 };
 
+// Retains a standalone router's route table and bound capabilities across the
+// request's post-dispatch response tail (such as 406 coding recovery or late
+// file-open error recovery after context retirement).
+struct dispatched_router_scope final {
+    std::shared_ptr<const void> owner_{};
+    const route_table* routes_{nullptr};
+    rate_limiter* rate_limiter_{nullptr};
+    const borrowed_clients* clients_{nullptr};
+    const worker_state_registry* states_{nullptr};
+
+    [[nodiscard]] bool active() const noexcept {
+        return routes_ != nullptr;
+    }
+};
+
 // Borrowed protocol channels outlive every context for this request.
 struct context_request_channels final {
     http_interim_response_output* interim_output_{};
@@ -444,6 +459,7 @@ struct context_request_services final {
     // The matched route's declared body_limit; 0 when it declares none.
     std::size_t route_body_limit_{};
     request_io_metrics* io_metrics_{nullptr};
+    dispatched_router_scope* router_scope_{nullptr};
     // Admission's Accept-Encoding selection for this request; empty for a
     // context created outside admission.
     std::optional<http_response_coding_selection> response_coding_{};
@@ -459,8 +475,8 @@ class context_services final {
 public:
     context_services() = delete;
 
-    context_services(const context_worker_services& worker_services, const stop_token& stop_token_value) :
-        worker_services_(&worker_services),
+    context_services(const context_worker_services& services_value, const stop_token& stop_token_value) :
+        worker_services_(&services_value),
         worker_stop_token_(stop_token_value),
         request_services_{.stop_token_ = stop_token_value} {
         if (!worker_services_->worker_.get().valid()) {
@@ -525,6 +541,14 @@ public:
 
     void bind_io_metrics(request_io_metrics* metrics) noexcept {
         request_services_.io_metrics_ = metrics;
+    }
+
+    [[nodiscard]] dispatched_router_scope* router_scope() const noexcept {
+        return request_services_.router_scope_;
+    }
+
+    void bind_router_scope(dispatched_router_scope* scope) noexcept {
+        request_services_.router_scope_ = scope;
     }
 
     [[nodiscard]] const worker_ref& worker() const noexcept {

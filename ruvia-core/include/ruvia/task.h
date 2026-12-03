@@ -14,32 +14,16 @@
 
 namespace ruvia {
 
+class operation_scope;
 template <typename t_type>
 class task;
 template <typename t_type>
 class task_awaiter;
-template <typename t_type>
-class scoped_task;
-template <typename t_type>
-class scoped_task_awaiter;
 class task_scope;
 
 namespace detail {
 template <typename t_type>
 class root_task_state;
-
-[[nodiscard]] void* task_frame_allocate(std::size_t bytes_value);
-void task_frame_deallocate(void* pointer) noexcept;
-[[nodiscard]] void* task_frame_allocate_aligned(std::size_t bytes_value, std::size_t alignment);
-
-template <std::size_t t_alignment>
-[[nodiscard]] void* task_frame_allocate(std::size_t bytes_value) {
-    if constexpr (t_alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
-        return task_frame_allocate_aligned(bytes_value, t_alignment);
-    } else {
-        return task_frame_allocate(bytes_value);
-    }
-}
 
 template <typename t_type>
 class task_promise;
@@ -49,27 +33,137 @@ class task_completion_state;
 template <typename t_type>
 concept asio_task_result = std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>;
 
+// Fixed-address prefix block allocated in the same mimalloc block right before
+// the compiler coroutine frame. Keeping both lifetime refcounting and optional
+// operation_scope linkage here keeps ruvia::task<T> pointer-sized (8 bytes),
+// eliminates O(1) list relinking on every move, and lets operation_scope::close()
+// destroy cold coroutine locals without leaving a surviving task handle dangling.
+class alignas(alignof(std::max_align_t)) task_frame_header final {
+public:
+    enum class scope_phase : std::uint8_t {
+        unscoped,
+        cold,
+        running,
+        completing,
+        retiring,
+        complete,
+        expired,
+    };
+
+    explicit task_frame_header(std::uint32_t prefix_offset) noexcept :
+        prefix_offset_(prefix_offset) {}
+
+    ~task_frame_header() {
+        if (scope_ != nullptr || phase_ == scope_phase::running || phase_ == scope_phase::retiring) [[unlikely]] {
+            std::terminate();
+        }
+    }
+
+    task_frame_header(const task_frame_header&) = delete;
+    task_frame_header& operator=(const task_frame_header&) = delete;
+    task_frame_header(task_frame_header&&) = delete;
+    task_frame_header& operator=(task_frame_header&&) = delete;
+
+    [[nodiscard]] void* coroutine_address() const noexcept {
+        return coroutine_address_;
+    }
+
+    [[nodiscard]] bool scoped() const noexcept {
+        return phase_ != scope_phase::unscoped;
+    }
+
+    [[nodiscard]] bool started() const noexcept {
+        return started_;
+    }
+
+    [[nodiscard]] bool forbids_owner_move() const noexcept {
+        return phase_ == scope_phase::running || phase_ == scope_phase::retiring;
+    }
+
+    [[nodiscard]] bool can_start_unscoped_fast() const noexcept {
+        return phase_ == scope_phase::unscoped && coroutine_address_ != nullptr && !started_;
+    }
+
+    void attach_coroutine(void* address) noexcept {
+        coroutine_address_ = address;
+        ++refs_;
+    }
+
+    void mark_started() noexcept {
+        if (started_) [[unlikely]] {
+            std::terminate();
+        }
+        if (phase_ != scope_phase::unscoped) [[unlikely]] {
+            if (phase_ != scope_phase::cold) {
+                std::terminate();
+            }
+            phase_ = scope_phase::running;
+        }
+        started_ = true;
+    }
+
+    void bind_scope(operation_scope& scope);
+    void prepare_start_slow() const;
+    void prepare_completion() noexcept;
+    void finish_completion() noexcept;
+    void retire_owner() noexcept;
+    void retire_from_scope() noexcept;
+    void on_frame_deallocate() noexcept;
+
+private:
+    friend class ::ruvia::operation_scope;
+    friend task_frame_header* claim_pending_task_frame_header() noexcept;
+    friend void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment);
+    friend void task_frame_deallocate_with_header(void* pointer) noexcept;
+
+    void inc_ref() noexcept {
+        ++refs_;
+    }
+    void dec_ref() noexcept;
+    void destroy_coroutine_frame() noexcept;
+
+    void* coroutine_address_{nullptr};
+    operation_scope* scope_{nullptr};
+    task_frame_header* previous_{nullptr};
+    task_frame_header* next_{nullptr};
+    task_frame_header* next_pending_{nullptr};
+    std::uint32_t prefix_offset_{0};
+    scope_phase phase_{scope_phase::unscoped};
+    bool started_{false};
+    std::uint8_t refs_{1};
+    std::uint8_t reserved_{0};
+};
+
+[[nodiscard]] void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment);
+void task_frame_deallocate_with_header(void* pointer) noexcept;
+[[nodiscard]] task_frame_header* claim_pending_task_frame_header() noexcept;
+
+template <std::size_t t_alignment>
+[[nodiscard]] void* task_frame_allocate(std::size_t bytes_value) {
+    return task_frame_allocate_with_header(bytes_value, t_alignment);
+}
+
+inline void task_frame_deallocate(void* pointer) noexcept {
+    task_frame_deallocate_with_header(pointer);
+}
+
 // The frame is linear: cold frames may be discarded, started frames must finish.
 // Both promise signatures compose this exact control state; it never moves.
 class task_frame_control final {
 public:
-    task_frame_control() noexcept = default;
+    task_frame_control() noexcept :
+        header_(claim_pending_task_frame_header()) {}
     task_frame_control(const task_frame_control&) = delete;
     task_frame_control& operator=(const task_frame_control&) = delete;
     task_frame_control(task_frame_control&&) = delete;
     task_frame_control& operator=(task_frame_control&&) = delete;
 
+    [[nodiscard]] task_frame_header* header() const noexcept {
+        return header_;
+    }
+
     void set_continuation(std::coroutine_handle<> continuation) noexcept {
         continuation_ = continuation;
-    }
-
-    void mark_started() noexcept {
-        assert(phase_ == phase::cold);
-        phase_ = phase::started;
-    }
-
-    [[nodiscard]] bool started() const noexcept {
-        return phase_ == phase::started;
     }
 
     void set_completion(void* state_value, void (*completion)(void*) noexcept) noexcept {
@@ -90,9 +184,7 @@ public:
     }
 
 private:
-    enum class phase : std::uint8_t { cold,
-        started };
-    phase phase_{phase::cold};
+    task_frame_header* header_{nullptr};
     std::coroutine_handle<> continuation_{std::noop_coroutine()};
     void* completion_state_{nullptr};
     void (*completion_)(void*) noexcept {nullptr};
@@ -228,10 +320,6 @@ private:
     friend class ruvia::task;
     template <typename>
     friend class ruvia::task_awaiter;
-    template <typename>
-    friend class ruvia::scoped_task;
-    template <typename>
-    friend class ruvia::scoped_task_awaiter;
     template <typename, typename>
     friend class task_completion_state;
     template <typename>
@@ -243,12 +331,14 @@ private:
 };
 
 }  // namespace detail
+
 template <typename t_type, typename completion_token_type>
     requires detail::asio_task_result<t_type>
 auto async_start(task<t_type> task_value, completion_token_type&& token);
 
-// task is a structured, lazy coroutine owner. A cold task may be discarded and
-// a completed task may be destroyed, but a started task must run to completion.
+// task is a pointer-sized, structured, lazy coroutine owner. A cold task may be
+// discarded (and optionally attached to an operation_scope) and a completed
+// task may be destroyed, but a started task must run to completion.
 // Frame allocation happens when the coroutine is called; allocation failure
 // throws std::bad_alloc before a task is returned.
 // Over-aligned result types are supported. GCC 13/14 can misalign over-aligned
@@ -258,12 +348,6 @@ auto async_start(task<t_type> task_value, completion_token_type&& token);
 // and then await or join the task. Destroying a suspended frame would invalidate
 // every external await registration that borrows it, so that contract violation
 // terminates instead of manufacturing use-after-free cancellation semantics.
-//
-// T = void is served by this same template rather than by a specialization:
-// task_promise<void> offers an identical promise interface, so nothing below
-// depends on T. Stating the contract once is the point -- a duplicated copy of
-// the terminate below and of the co_await deletions can drift out of step with
-// this one, and the compiler would not say a word.
 template <typename t_type>
 class [[nodiscard]] task final {
 public:
@@ -277,7 +361,7 @@ public:
     task& operator=(const task&) = delete;
 
     task(task&& other) noexcept :
-        coroutine_(std::exchange(other.coroutine_, {})) {}
+        header_(take_header(other)) {}
     task& operator=(task&&) = delete;
 
     ~task() {
@@ -285,7 +369,7 @@ public:
     }
 
     [[nodiscard]] bool valid() const noexcept {
-        return coroutine_ != nullptr;
+        return header_ != nullptr && header_->coroutine_address() != nullptr;
     }
 
     [[nodiscard]] task_awaiter<t_type> operator co_await() &&;
@@ -294,14 +378,11 @@ public:
     [[nodiscard]] task_awaiter<t_type> operator co_await() const&& = delete;
 
 private:
+    friend class operation_scope;
     template <typename>
     friend class detail::task_promise;
     template <typename>
     friend class task_awaiter;
-    template <typename>
-    friend class scoped_task;
-    template <typename>
-    friend class scoped_task_awaiter;
     template <typename, typename>
     friend class detail::task_completion_state;
     template <typename>
@@ -311,31 +392,60 @@ private:
     friend auto async_start(task<u_type>, completion_token_type&&);
     friend class task_scope;
 
-    explicit task(coroutine_type coroutine) noexcept :
-        coroutine_(coroutine) {}
+    explicit task(detail::task_frame_header* header) noexcept :
+        header_(header) {}
+
+    [[nodiscard]] static detail::task_frame_header* take_header(task& other) noexcept {
+        if (other.header_ != nullptr && other.header_->forbids_owner_move()) [[unlikely]] {
+            std::terminate();
+        }
+        return std::exchange(other.header_, nullptr);
+    }
+
+    [[nodiscard]] coroutine_type coroutine() const noexcept {
+        return coroutine_type::from_address(header_->coroutine_address());
+    }
 
     void prepare_direct_start() const {
-        if (coroutine_ == nullptr) {
+        if (header_ == nullptr) [[unlikely]] {
             throw std::logic_error("cannot start an empty ruvia::task");
         }
+        if (!header_->can_start_unscoped_fast()) [[unlikely]] {
+            header_->prepare_start_slow();
+        }
+    }
+
+    void set_completion(void* state_value, void (*completion)(void*) noexcept) noexcept {
+        coroutine().promise().control_.set_completion(state_value, completion);
     }
 
     void start() noexcept {
-        coroutine_.promise().control_.mark_started();
-        coroutine_.resume();
+        const auto handle = coroutine();
+        header_->mark_started();
+        handle.resume();
     }
 
-    void reset() noexcept {
-        if (coroutine_ != nullptr) {
-            auto coroutine = std::exchange(coroutine_, {});
-            if (!coroutine.done() && coroutine.promise().control_.started()) {
-                std::terminate();
-            }
-            coroutine.destroy();
+    void prepare_direct_completion() noexcept {
+        if (header_ != nullptr && header_->scoped()) [[unlikely]] {
+            header_->prepare_completion();
         }
     }
 
-    coroutine_type coroutine_{};
+    void finish_direct_completion() noexcept {
+        if (header_ != nullptr) {
+            auto* header = std::exchange(header_, nullptr);
+            header->finish_completion();
+        }
+    }
+
+    void reset() noexcept {
+        if (header_ != nullptr) {
+            auto* header = std::exchange(header_, nullptr);
+            header->retire_owner();
+        }
+    }
+
+    detail::task_frame_header* header_{nullptr};
 };
 
 }  // namespace ruvia
@@ -344,7 +454,9 @@ namespace ruvia::detail {
 
 template <typename t_type>
 [[nodiscard]] task<t_type> task_promise<t_type>::get_return_object() noexcept {
-    return task<t_type>{std::coroutine_handle<task_promise<t_type>>::from_promise(*this)};
+    auto* header = control_.header();
+    header->attach_coroutine(std::coroutine_handle<task_promise<t_type>>::from_promise(*this).address());
+    return task<t_type>{header};
 }
 
 }  // namespace ruvia::detail
@@ -353,15 +465,7 @@ namespace ruvia {
 
 // The awaiter of `co_await std::move(task_value)`: it owns the started task
 // for the duration of one await-expression and is neither movable nor
-// addressable. Serves value-returning tasks and task<void> alike:
-// task_promise<void>::result() returns void, so `return promise.result();`
-// below is well-formed for it too. Keeping one
-// awaiter keeps the empty-task check and the suspend sequence stated once.
-//
-// await_resume carries no [[nodiscard]]: the compiler calls it as part of the
-// co_await expansion rather than callers, and the attribute is not portable on
-// a void return type. task itself is [[nodiscard]], which is the check that
-// catches a dropped task.
+// addressable. Serves value-returning tasks and task<void> alike.
 template <typename t_type>
 class task_awaiter final {
 public:
@@ -372,17 +476,31 @@ public:
     void operator&() const = delete;
 
     [[nodiscard]] bool await_ready() const noexcept {
-        return task_.coroutine_.done();
+        return task_.coroutine().done();
     }
 
     [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
-        task_.coroutine_.promise().control_.set_continuation(continuation);
-        task_.coroutine_.promise().control_.mark_started();
-        return task_.coroutine_;
+        const auto handle = task_.coroutine();
+        handle.promise().control_.set_continuation(continuation);
+        task_.header_->mark_started();
+        return handle;
     }
 
     t_type await_resume() {
-        return task_.coroutine_.promise().result();
+        if (!task_.header_->started()) [[unlikely]] {
+            task_.header_->mark_started();
+        }
+        if (task_.header_->scoped()) [[unlikely]] {
+            task_.prepare_direct_completion();
+            struct complete_guard final {
+                task_awaiter& awaiter_;
+                ~complete_guard() {
+                    awaiter_.task_.finish_direct_completion();
+                }
+            } complete_value{*this};
+            return task_.coroutine().promise().result();
+        }
+        return task_.coroutine().promise().result();
     }
 
 private:

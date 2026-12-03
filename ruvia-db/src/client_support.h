@@ -4,8 +4,8 @@
 #include <string>
 #include <string_view>
 
-#include "client_host_resolver.h"
-#include "client_tls.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
 

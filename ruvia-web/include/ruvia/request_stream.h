@@ -141,8 +141,8 @@ public:
     // config.datagrams_ explicitly enables Capsule/HTTP Datagram semantics
     // for an upgrade protocol; plain CONNECT rejects it. CONNECT-UDP enables
     // them automatically and uses the protocol's existing handshake checks.
-    [[nodiscard]] scoped_task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
-    scoped_task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code = http_status::ok, http_tunnel_route_config = {}) && = delete;
+    [[nodiscard]] task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
+    task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code = http_status::ok, http_tunnel_route_config = {}) && = delete;
 
     // Negotiates a WebSocket on an offered HTTP/1.1 Upgrade or extended
     // CONNECT through the server's normal handshake and session driver.
@@ -150,8 +150,8 @@ public:
     // returns a rejection and selects the error response the server sends after
     // the callback returns. Any response/acceptance already selected throws
     // logic_error. The returned session is borrowed until the callback ends.
-    [[nodiscard]] scoped_task<websocket_accept_result> accept_websocket(websocket_route_config config = {}) &;
-    scoped_task<websocket_accept_result> accept_websocket(websocket_route_config = {}) && = delete;
+    [[nodiscard]] task<websocket_accept_result> accept_websocket(websocket_route_config config = {}) &;
+    task<websocket_accept_result> accept_websocket(websocket_route_config = {}) && = delete;
 
 private:
     friend struct detail::request_stream_access;
@@ -170,7 +170,7 @@ private:
         operation_scope_.bind_worker(context_value.worker());
     }
 
-    [[nodiscard]] detail::worker_services services() const noexcept {
+    [[nodiscard]] ruvia::worker_services services() const noexcept {
         return context_.services();
     }
 

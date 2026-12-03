@@ -776,7 +776,7 @@ void http3_session::on_data(http_stream_data_event& event) {
 void http3_session::on_message_end(http_stream_message_end_event& event) {
     const auto stream_id = event.stream_id();
     auto* stream = find_stream(stream_id);
-    if (stream != nullptr && !stream->aborted() && !stream->handler_done() && !event.trailers().empty() && stream->trailers().append_received(std::move(event).take_trailers()).has_value()) {
+    if (stream != nullptr && !stream->aborted() && !stream->handler_done() && !event.trailers().empty() && stream->trailers().append_received(std::move(event).take_trailers()) != http_request_trailer_status::accepted) {
         // RFC 9114 §4.1.2: a malformed trailer section makes the request
         // malformed.
         reset_stream(stream_id, http3_error_code::message_error);
@@ -896,7 +896,12 @@ void http3_session::set_inactivity_phase() noexcept {
     if (lifecycle_ != lifecycle_type::open) {
         return;
     }
-    scanner_entry_.set_phase(multiplexed_inactivity_phase(base_services_.has_value() && codec().peer_settings().has_value(), base_services_.has_value() && codec().header_block_in_progress(), !streams_.empty() || active_handler_tasks_ != 0, tunnel_streams_ != 0));
+    const auto next_phase = multiplexed_inactivity_phase(base_services_.has_value() && codec().peer_settings().has_value(), base_services_.has_value() && codec().header_block_in_progress(), !streams_.empty() || active_handler_tasks_ != 0, tunnel_streams_ != 0);
+    if (inactivity_phase_ == next_phase) {
+        return;
+    }
+    inactivity_phase_ = next_phase;
+    scanner_entry_.set_phase(next_phase);
 }
 
 void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {

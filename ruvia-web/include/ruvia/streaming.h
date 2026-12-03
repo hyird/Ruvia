@@ -68,19 +68,19 @@ public:
     /// operation_canceled），不返回 EOF；已缓冲正文保留，可继续读取。
     /// 不取消响应方向，不放宽服务器已有正文超时；非正超时抛 invalid_argument。
     /// 启动的任务仍须等待完成后再释放宿主。
-    [[nodiscard]] scoped_task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
+    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
 
     /// Reads the next chunk as characters without charset conversion or UTF-8
     /// validation. Chunk boundaries may split encoded characters. Shares read()'s
     /// lifetime, linear operation and `operation` contract.
-    [[nodiscard]] scoped_task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
-    scoped_task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
+    task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
 
     // Relays the same bytes as read(), without copying into the upload queue.
     // Both lanes are reserved for the entire operation. Does not finish the upload.
-    [[nodiscard]] scoped_task<void> pipe_to(http_client_request_body_writer& output, operation_options operation = {}) &;
-    scoped_task<void> pipe_to(http_client_request_body_writer&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> pipe_to(http_client_request_body_writer& output, operation_options operation = {}) &;
+    task<void> pipe_to(http_client_request_body_writer&, operation_options = {}) && = delete;
 
 private:
     void bind_worker(const worker_ref& worker_value) {
@@ -112,25 +112,25 @@ public:
     /// HTTP/1 关闭连接；已写出部分无法撤回）并抛 system_error（timed_out /
     /// operation_canceled）；启动前已停止则不发出任何字节。非正超时抛
     /// invalid_argument；服务器写超时继续生效。
-    [[nodiscard]] scoped_task<stream_commit_result> commit(operation_options operation = {}) &;
-    scoped_task<stream_commit_result> commit(operation_options = {}) && = delete;
+    [[nodiscard]] task<stream_commit_result> commit(operation_options operation = {}) &;
+    task<stream_commit_result> commit(operation_options = {}) && = delete;
 
     /// 只在 commit 返回 body 后写正文；提交前、完成后调用均抛 logic_error。
     /// 调用返回前取得所有权：借用字节复制，std::string 右值直接移入输出通道，
     /// 临时正文可安全跨挂起。
     /// 输出缓冲及写超时作用域保留至传输操作完成。
-    [[nodiscard]] scoped_task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
-    scoped_task<void> write(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
+    task<void> write(outbound_bytes, operation_options = {}) && = delete;
 
-    [[nodiscard]] scoped_task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
-    scoped_task<void> writeln(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
+    task<void> writeln(outbound_bytes, operation_options = {}) && = delete;
 
     /// 仅在正文阶段挂起生产者；正常超时返回 elapsed，context::stop_token()
     /// 或 `stop` 取消（含客户端断开）返回 stop_requested，与 sleep_for 相同：
     /// duration 是睡眠目标而非操作时限，故不接受 operation_options。
     /// 提交前或响应完成后调用抛 logic_error；HTTP/2 对端终止仍作为传输错误报告。
-    [[nodiscard]] scoped_task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
-    scoped_task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete;
+    [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
+    task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete;
 
     /// 仅报告已观察到的真实失败或取消；正常完成不等于 aborted。
     /// 观察写失败与读侧终止（HTTP/1 请求体完整消费后的 FIN/RST，HTTP/2 流终止）。
@@ -148,8 +148,8 @@ public:
     /// 禁止 Trailer 的状态在未发送头之前拒绝非空部分。
     /// 已正常完成后空 finish() 幂等，预算内的非空 Trailer 抛 logic_error。
     /// 生产正文仍必须先显式 commit() 并检查结果。
-    [[nodiscard]] scoped_task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
-    scoped_task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
+    task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
 
 private:
     friend struct detail::streaming_access;
@@ -232,13 +232,13 @@ public:
     sse_writer& operator=(sse_writer&&) = delete;
 
     /// 与 response_stream_writer 相同；completed 时停止事件生产，不伪造取消。
-    [[nodiscard]] scoped_task<stream_commit_result> commit(operation_options operation = {}) &;
-    scoped_task<stream_commit_result> commit(operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> write(const sse_message& message, operation_options operation = {}) &;
-    scoped_task<void> write(const sse_message&, operation_options = {}) && = delete;
+    [[nodiscard]] task<stream_commit_result> commit(operation_options operation = {}) &;
+    task<stream_commit_result> commit(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(const sse_message& message, operation_options operation = {}) &;
+    task<void> write(const sse_message&, operation_options = {}) && = delete;
 
-    [[nodiscard]] scoped_task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
-    scoped_task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete;
+    [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
+    task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete;
 
     [[nodiscard]] bool aborted() const noexcept {
         return writer_ == nullptr || writer_->aborted();
@@ -247,8 +247,8 @@ public:
         return writer().committed();
     }
 
-    [[nodiscard]] scoped_task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
-    scoped_task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
+    task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
 
 private:
     // request_exchange::stream_sse() is the only constructor of a first handle.
@@ -288,8 +288,8 @@ public:
     /// expiry, or this reader's destruction. Unstarted read operations may coexist.
     /// `operation` bounds every body read this call makes, as body_reader::read()
     /// does one: a timeout or stop ends only this call and parsing resumes on the next.
-    [[nodiscard]] scoped_task<std::optional<multipart_stream_part>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<multipart_stream_part>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<multipart_stream_part>> read(operation_options operation = {}) &;
+    task<std::optional<multipart_stream_part>> read(operation_options = {}) && = delete;
 
 private:
     struct receiving_state_type final {

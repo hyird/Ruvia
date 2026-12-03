@@ -17,14 +17,14 @@
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "client_host_resolver.h"
-#include "client_tcp_transport.h"
-#include "client_tls.h"
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
+#include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_authority.h"
@@ -265,7 +265,7 @@ public:
     [[nodiscard]] static task<void> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
-    [[nodiscard]] task<client_resolve_result> resolve_addresses(std::string_view host, std::uint16_t port, client_host_resolver& resolver, const operation_deadline& timeout);
+    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, std::uint16_t port, dns_resolver& resolver, const operation_deadline& timeout);
     [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisements_.next();
@@ -376,14 +376,14 @@ private:
     void require_accepting() const;
     void require_open() const;
     void require_fixed_dial() const;
-    void validate_addresses(const client_resolve_result& result) const;
-    void install_addresses(client_resolve_result result);
+    void validate_addresses(const dns_resolve_result& result) const;
+    void install_addresses(dns_resolve_result result);
     void schedule_dns_refresh();
     // One refresh period: looks up each DNS dial target with a live connection
     // within the worker's concurrency bound, and retires connections to
     // addresses the answer no longer contains.
     [[nodiscard]] task<void> refresh_live_routes();
-    void retire_unresolved(std::string_view host, std::uint16_t port, const client_resolve_result& result) noexcept;
+    void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
     [[nodiscard]] task<void> background_refresh_dns();
 #ifdef RUVIA_ENABLE_HTTP2
     struct http2_push_driver;
@@ -509,7 +509,7 @@ private:
     std::size_t idle_connections_with_pending_input_{0};
     bool prefers_http11_{false};
     bool background_joined_{false};
-    client_resolve_result dns_addresses_;
+    dns_resolve_result dns_addresses_;
     std::uint64_t dns_revision_{};
     std::size_t dns_active_{};
     worker_signal dns_changed_;

@@ -190,14 +190,14 @@ public:
             throw std::logic_error("websocket lifetime has expired");
         }
     }
-    [[nodiscard]] scoped_task<std::optional<websocket_message>> read(operation_options) &;
-    scoped_task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
-    scoped_task<void> close(websocket_close_options, operation_options) &;
+    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options) &;
+    task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
+    task<void> close(websocket_close_options, operation_options) &;
     void abort() & noexcept;
     websocket_message_writer begin_text(websocket_send_options) &;
     websocket_message_writer begin_binary(websocket_send_options) &;
     websocket_message_writer begin_message(websocket_opcode, bool);
-    scoped_task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
+    task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
 
     [[nodiscard]] std::string_view subprotocol() const noexcept {
         if (!worker_->is_current()) {

@@ -666,9 +666,9 @@ TEST(Ruvia, db_mariadb_connection_left_inside_a_transaction_is_closed) {
     EXPECT_EQ(peer.startups(), std::size_t{2});
 }
 
-// Parameters are interpolated with the escaping of the connection the
-// statement is sent on.
-TEST(Ruvia, db_mariadb_pipelined_parameters_are_interpolated) {
+// Parameterized statements on the shared pipeline execute in the binary
+// protocol without client-side text interpolation.
+TEST(Ruvia, db_mariadb_pipelined_parameters_execute_prepared) {
     using namespace ruvia;
     using mariadb_pipeline_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}}), peer_type::after_startup::idle);
@@ -681,7 +681,10 @@ TEST(Ruvia, db_mariadb_pipelined_parameters_are_interpolated) {
         co_await pipeline_test::query_id(handle, "SELECT v FROM t WHERE id = ?", 42, result);
     });
     EXPECT_TRUE(result.value_ == "x");
-    EXPECT_TRUE((peer.maria_queries() == std::vector<std::string>({std::string("SELECT v FROM t WHERE id = 42")})));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("prepare:SELECT v FROM t WHERE id = ?"),
+                                              std::string("execute:1:i:42"),
+                                          })));
 }
 
 // MariaDB numbers server errors above the client library's range as well
@@ -737,16 +740,14 @@ TEST(Ruvia, db_mariadb_server_error_ending_the_session_closes_the_connection) {
     EXPECT_EQ(peer.startups(), std::size_t{2});
 }
 
-// A statement pipelined behind a change of sql_mode is read in the new mode.
-// A string without a backslash is quoted alike in every mode and goes out
-// with the SET -- the peer answers nothing before it has read both -- while
-// one with a backslash waits for the SET's response and is escaped for
-// NO_BACKSLASH_ESCAPES, which that response reports.
-TEST(Ruvia, db_mariadb_statement_behind_an_sql_mode_change_is_escaped_for_the_new_mode) {
+// Parameterized statements queued behind an unread COM_QUERY (such as a SET
+// changing sql_mode) wait for its response to settle on the wire, then prepare
+// under the new session state and reuse the cached handle.
+TEST(Ruvia, db_mariadb_statement_behind_an_sql_mode_change_waits_and_executes_prepared) {
     using namespace ruvia;
     using mariadb_pipeline_test::peer_type;
     constexpr std::uint16_t no_backslash_escapes = 512;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 2 | no_backslash_escapes, .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("x")}), .status_ = 2 | no_backslash_escapes}, {.rows_ = std::vector<std::string>({std::string("y")}), .status_ = 2 | no_backslash_escapes}}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 2 | no_backslash_escapes, .tracked_ = {{std::string("sql_mode"), std::string("NO_BACKSLASH_ESCAPES")}}}, {.rows_ = std::vector<std::string>({std::string("x")}), .status_ = 2 | no_backslash_escapes}, {.rows_ = std::vector<std::string>({std::string("y")}), .status_ = 2 | no_backslash_escapes}}), peer_type::after_startup::idle);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
@@ -762,7 +763,12 @@ TEST(Ruvia, db_mariadb_statement_behind_an_sql_mode_change_is_escaped_for_the_ne
     EXPECT_TRUE(!outcomes[0].error_.has_value());
     EXPECT_TRUE(outcomes[1].value_ == "x");
     EXPECT_TRUE(outcomes[2].value_ == "y");
-    EXPECT_TRUE((peer.maria_queries() == std::vector<std::string>({std::string("SET sql_mode = 'NO_BACKSLASH_ESCAPES'"), std::string("SELECT 'x'' , 1 AS w -- ' AS v"), std::string("SELECT 'y\\'' , 2 AS w -- ' AS v")})));
+    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
+                                              std::string("query:SET sql_mode = 'NO_BACKSLASH_ESCAPES'"),
+                                              std::string("prepare:SELECT ? AS v"),
+                                              std::string("execute:1:s:x' , 1 AS w -- "),
+                                              std::string("execute:1:s:y\\' , 2 AS w -- "),
+                                          })));
 }
 
 // MariaDB connections disable LOCAL INFILE (MYSQL_OPT_LOCAL_INFILE = 0), so
@@ -830,63 +836,46 @@ TEST(Ruvia, db_mariadb_refused_load_data_local_infile_fails_alone) {
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
-// A backslash escape that follows a byte above 0x7F depends on the session's
-// client character set: in GBK, 0xBF 0x5C is one character, and a backslash
-// put before its 0x5C would leave the one after it to escape the closing
-// quote. Such a statement reads the character set from the server first,
-// even with session tracking off, and is escaped by it; a backslash after an
-// ASCII byte needs no character set.
-TEST(Ruvia, db_mariadb_backslash_escape_reads_the_sessions_character_set) {
+// Multibyte, backslash, and embedded-NUL parameters behind SET NAMES gbk or
+// untracked sessions travel length-prefixed in the binary protocol without any
+// extra SELECT @@character_set_client round-trip.
+TEST(Ruvia, db_mariadb_multibyte_and_nul_parameters_execute_in_binary_protocol_without_charset_queries) {
     using namespace ruvia;
     using mariadb_pipeline_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("gbk")})}, {.rows_ = std::vector<std::string>({std::string("x")})}, {.rows_ = std::vector<std::string>({std::string("y")})}}), peer_type::after_startup::idle, 1, false);
+    peer_type peer(
+        std::vector<ruvia::test::backend_startup_peer::maria_reply>({
+            {.column_ = std::string("")},
+            {.rows_ = std::vector<std::string>({std::string("x")})},
+            {.rows_ = std::vector<std::string>({std::string("y")})},
+            {.rows_ = std::vector<std::string>({std::string("z")})},
+        }),
+        peer_type::after_startup::idle, 1, false);
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
-    std::array<pipeline_test::outcome, 3> outcomes;
+    std::array<pipeline_test::outcome, 4> outcomes;
+    const std::string nul_param("a\0\\b", 4);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::execute(handle, "SET NAMES gbk", outcomes[0]));
         statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS v", "\xbf\\' , 1 -- ", outcomes[1]));
-        statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS v", "a\\b", outcomes[2]));
+        statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS v", nul_param, outcomes[2]));
         co_await statements.join();
+        co_await pipeline_test::query(handle, "SELECT v FROM done", outcomes[3]);
     });
     EXPECT_TRUE(!outcomes[0].error_.has_value());
     EXPECT_TRUE(outcomes[1].value_ == "x");
     EXPECT_TRUE(outcomes[2].value_ == "y");
-    EXPECT_TRUE((peer.maria_queries() == std::vector<std::string>({std::string("SET NAMES gbk"), std::string("SELECT @@character_set_client"), std::string("SELECT '\xbf\\'' , 1 -- ' AS v"), std::string("SELECT 'a\\\\b' AS v")})));
-}
-
-// In UTF-8 no byte of a multibyte character is 0x5C, so a backslash after
-// one escapes as after an ASCII byte. While session tracking says the client
-// character set is still utf8mb4, such a parameter is escaped without asking
-// the server; once a report names another one, or a CALL may have turned
-// tracking off unreported, the character set is read first again.
-TEST(Ruvia, db_mariadb_tracked_utf8mb4_session_escapes_without_reading_its_character_set) {
-    using namespace ruvia;
-    using mariadb_pipeline_test::peer_type;
-    const std::vector<std::pair<std::string, std::string>> gbk({{std::string("character_set_client"), std::string("gbk")}, {std::string("character_set_connection"), std::string("gbk")}});
-    const std::vector<std::pair<std::string, std::string>> utf8mb4({{std::string("character_set_client"), std::string("utf8mb4")}, {std::string("character_set_connection"), std::string("utf8mb4")}});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>(gbk)}, {.rows_ = std::vector<std::string>({std::string("gbk")})}, {.rows_ = std::vector<std::string>({std::string("y")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>(utf8mb4)}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("utf8mb4")})}, {.rows_ = std::vector<std::string>({std::string("z")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
-    std::array<pipeline_test::outcome, 6> outcomes;
-    const std::string jose("Jos\xc3\xa9\\x");
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
-        statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS v", jose, outcomes[0]));
-        statements.spawn(pipeline_test::execute(handle, "SET NAMES gbk", outcomes[1]));
-        statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS v", "\xbf\\' , 1 -- ", outcomes[2]));
-        statements.spawn(pipeline_test::execute(handle, "SET NAMES utf8mb4", outcomes[3]));
-        statements.spawn(pipeline_test::execute(handle, "CALL p()", outcomes[4]));
-        statements.spawn(mariadb_pipeline_test::query_with(handle, "SELECT ? AS w", jose, outcomes[5]));
-        co_await statements.join();
-    });
-    EXPECT_TRUE(outcomes[0].value_ == "x");
-    EXPECT_TRUE(outcomes[2].value_ == "y");
-    EXPECT_TRUE(outcomes[5].value_ == "z");
-    EXPECT_TRUE((peer.maria_queries() == std::vector<std::string>({std::string("SELECT 'Jos\xc3\xa9\\\\x' AS v"), std::string("SET NAMES gbk"), std::string("SELECT @@character_set_client"), std::string("SELECT '\xbf\\'' , 1 -- ' AS v"), std::string("SET NAMES utf8mb4"), std::string("CALL p()"), std::string("SELECT @@character_set_client"), std::string("SELECT 'Jos\xc3\xa9\\\\x' AS w")})));
+    EXPECT_TRUE(outcomes[3].value_ == "z");
+    EXPECT_EQ(peer.maria_commands(), (std::vector<std::string>{
+                                         std::string("query:SET NAMES gbk"),
+                                         std::string("prepare:SELECT ? AS v"),
+                                         std::string("execute:1:s:\xbf\\' , 1 -- "),
+                                         std::string("close:1"),
+                                         std::string("prepare:SELECT ? AS v"),
+                                         std::string("execute:2:s:") + nul_param,
+                                         std::string("close:2"),
+                                         std::string("query:SELECT v FROM done"),
+                                     }));
 }

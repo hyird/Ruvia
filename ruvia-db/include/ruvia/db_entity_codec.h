@@ -20,181 +20,27 @@
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/entity_storage.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/model_value.h"
 
 namespace ruvia::detail {
 
-[[noreturn]] inline void throw_invalid_postgresql_array() {
-    throw conversion_error(conversion_error::code_type::invalid_format, "malformed one-dimensional PostgreSQL array");
-}
+[[noreturn]] void throw_invalid_postgresql_array();
 
-struct postgresql_array_text final {
-    std::string_view contents_;
-    std::optional<std::size_t> elements_;
-};
-
-// PostgreSQL emits a dimension prefix only when the lower bound differs from
-// one. A vector keeps the element sequence rather than the database subscripts.
-[[nodiscard]] inline postgresql_array_text parse_postgresql_array_text(std::string_view source) {
-    std::optional<std::size_t> elements;
-    if (source.starts_with('[')) {
-        std::int32_t lower{};
-        std::int32_t upper{};
-        const auto* const last = source.data() + source.size();
-        const auto [lower_end, lower_error] = std::from_chars(source.data() + 1, last, lower);
-        if (lower_error != std::errc{} || lower_end == last || *lower_end != ':') {
-            throw_invalid_postgresql_array();
-        }
-        const auto [upper_end, upper_error] = std::from_chars(lower_end + 1, last, upper);
-        if (upper_error != std::errc{} || upper_end == last || *upper_end != ']') {
-            throw_invalid_postgresql_array();
-        }
-        // The server requires upper + 1 and the dimension length to fit int32.
-        const auto length = std::int64_t{upper} - lower + 1;
-        if (length <= 0 || length > (std::numeric_limits<std::int32_t>::max)() || upper == (std::numeric_limits<std::int32_t>::max)() || upper_end + 1 == last || upper_end[1] != '=') {
-            throw_invalid_postgresql_array();
-        }
-        elements = static_cast<std::size_t>(length);
-        source.remove_prefix(static_cast<std::size_t>(upper_end + 2 - source.data()));
-    }
-    if (source.size() < 2 || source.front() != '{' || source.back() != '}') {
-        throw_invalid_postgresql_array();
-    }
-    return {source, elements};
-}
+void for_each_postgresql_array_element_raw(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve);
 
 template <typename visitor_type, typename reserve_type = void (*)(std::size_t)>
 void for_each_postgresql_array_element(std::string_view source, visitor_type&& visit, reserve_type&& reserve = +[](std::size_t) noexcept {}) {
-    const auto array = parse_postgresql_array_text(source);
-    const auto contents = array.contents_;
-    if (array.elements_) {
-        // Every element occupies at least one byte plus a separator inside the
-        // braces, so the arrived text bounds the declared length before reserve.
-        if (*array.elements_ > (contents.size() - 1) / 2) {
-            throw_invalid_postgresql_array();
-        }
-        reserve(*array.elements_);
-    }
-    std::string escaped_token;
-    std::size_t element_count = 0;
-    std::size_t token_start = 1;
-    std::size_t chunk_start = 1;
-    std::size_t token_end = 1;
-    bool quoted = false;
-    bool quoted_token = false;
-    bool quote_closed = false;
-    bool escaped = false;
-    bool has_escapes = false;
-    auto append = [&](std::size_t default_end) {
-        const std::size_t end = quote_closed ? token_end : default_end;
-        if (quoted || escaped || (end == token_start && !quoted_token) || (array.elements_ && element_count >= *array.elements_)) {
-            throw_invalid_postgresql_array();
-        }
-        std::string_view token;
-        if (has_escapes) {
-            if (end > chunk_start) {
-                escaped_token.append(contents.data() + chunk_start, end - chunk_start);
-            }
-            token = escaped_token;
-        } else {
-            token = contents.substr(token_start, end - token_start);
-        }
-        ++element_count;
-        if (token == "NULL" && !quoted_token) {
-            visit(std::optional<std::string_view>{});
-        } else {
-            visit(std::optional<std::string_view>{token});
-        }
-        token_start = default_end + 1;
-        chunk_start = token_start;
-        token_end = token_start;
-        quoted = false;
-        quoted_token = false;
-        quote_closed = false;
-        has_escapes = false;
+    auto visit_fn = [&](std::optional<std::string_view> element) {
+        visit(element);
     };
-    for (std::size_t i = 1; i + 1 < contents.size(); ++i) {
-        const char ch = contents[i];
-        if (escaped) {
-            chunk_start = i;
-            escaped = false;
-        } else if (ch == '\\') {
-            if (quote_closed) {
-                throw_invalid_postgresql_array();
-            }
-            if (!has_escapes) {
-                has_escapes = true;
-                escaped_token.clear();
-            }
-            if (i > chunk_start) {
-                escaped_token.append(contents.data() + chunk_start, i - chunk_start);
-            }
-            escaped = true;
-            quoted_token = true;
-        } else if (ch == '"') {
-            if (quoted) {
-                quoted = false;
-                quote_closed = true;
-                token_end = i;
-            } else {
-                if (i != token_start || quoted_token || quote_closed) {
-                    throw_invalid_postgresql_array();
-                }
-                quoted = true;
-                quoted_token = true;
-                token_start = i + 1;
-                chunk_start = i + 1;
-            }
-        } else if (ch == ',' && !quoted) {
-            append(i);
-        } else {
-            if (quote_closed || (!quoted && (ch == '{' || ch == '}'))) {
-                throw_invalid_postgresql_array();
-            }
-        }
-    }
-    if (contents.size() > 2) {
-        append(contents.size() - 1);
-    }
-    if (array.elements_ && element_count != *array.elements_) {
-        throw_invalid_postgresql_array();
-    }
+    auto reserve_fn = [&](std::size_t count) {
+        reserve(count);
+    };
+    for_each_postgresql_array_element_raw(source, visit_fn, reserve_fn);
 }
 
-[[nodiscard]] inline bytes unescape_postgresql_bytea(std::string_view text) {
-    if (text.starts_with("\\x")) {
-        const auto hex = text.substr(2);
-        if (hex.size() % 2 != 0) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
-        }
-        std::vector<std::byte> decoded(hex.size() / 2);
-        if (!decode_hex(hex, decoded)) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
-        }
-        return bytes(std::move(decoded));
-    }
-    std::vector<std::byte> decoded;
-    decoded.reserve(text.size());
-    for (std::size_t i = 0; i < text.size();) {
-        if (text[i] != '\\') {
-            decoded.push_back(static_cast<std::byte>(static_cast<unsigned char>(text[i++])));
-            continue;
-        }
-        if (i + 1 < text.size() && text[i + 1] == '\\') {
-            decoded.push_back(static_cast<std::byte>('\\'));
-            i += 2;
-            continue;
-        }
-        if (i + 3 < text.size() && text[i + 1] >= '0' && text[i + 1] <= '3' && text[i + 2] >= '0' && text[i + 2] <= '7' && text[i + 3] >= '0' && text[i + 3] <= '7') {
-            const auto octet = static_cast<unsigned int>(((text[i + 1] - '0') << 6) | ((text[i + 2] - '0') << 3) | (text[i + 3] - '0'));
-            decoded.push_back(static_cast<std::byte>(octet));
-            i += 4;
-            continue;
-        }
-        throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea escape literal");
-    }
-    return bytes(std::move(decoded));
-}
+[[nodiscard]] bytes unescape_postgresql_bytea(std::string_view text);
 
 template <db_mapped_value t_type>
 [[nodiscard]] t_type decode_array_element(std::string_view text) {
@@ -214,7 +60,7 @@ void decode_db_field(field_type& field, t_type& out) {
     using u_type = std::remove_cv_t<t_type>;
     if constexpr (is_optional<u_type>::value) {
         using v_type = typename is_optional<u_type>::value_type;
-        if (!field.value()) {
+        if (field.is_null()) {
             out.reset();
             return;
         }
@@ -265,6 +111,12 @@ void decode_db_field(field_type& field, t_type& out) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
     } else if constexpr (std::is_same_v<u_type, bytes>) {
+        if constexpr (!std::is_const_v<field_type>) {
+            if (db_result_access::has_owned_bytes(field)) {
+                out = db_result_access::take_bytes(field);
+                return;
+            }
+        }
         if (const auto raw = field.bytes()) {
             out = bytes(*raw);
         } else {
@@ -281,8 +133,7 @@ void decode_db_field(field_type& field, t_type& out) {
 
 template <typename e_type, typename c_type, typename field_type>
 void decode_entity_field(e_type& entity, field_type& field) {
-    const auto raw = field.value();
-    if (!raw) {
+    if (field.is_null()) {
         if constexpr (c_type::options.nullable_) {
             entity.template set_null<c_type::name>();
             return;
@@ -298,9 +149,15 @@ void decode_entity_field(e_type& entity, field_type& field) {
                 return;
             }
         }
-        entity.template set<c_type::name>(*raw);
+        entity.template set<c_type::name>(*field.value());
     } else if constexpr (std::is_same_v<value_type, bytes>) {
-        entity.template set<c_type::name>(bytes(as_bytes(*raw)));
+        if constexpr (!std::is_const_v<field_type>) {
+            if (db_result_access::has_owned_bytes(field)) {
+                entity.template set<c_type::name>(db_result_access::take_bytes(field));
+                return;
+            }
+        }
+        entity.template set<c_type::name>(bytes(*field.bytes()));
     } else {
         auto value = entity_value_slot<value_type>::make_value();
         decode_db_field(field, value);

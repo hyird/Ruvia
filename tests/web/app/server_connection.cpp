@@ -166,9 +166,9 @@ void record_failure(const ruvia::connection_failure_record& record) noexcept {
 }
 
 struct unstarted_connection_operations final {
-    std::optional<ruvia::scoped_task<std::optional<std::span<const std::byte>>>> read_;
-    std::optional<ruvia::scoped_task<void>> write_;
-    std::optional<ruvia::scoped_task<void>> finish_;
+    std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> read_;
+    std::optional<ruvia::task<void>> write_;
+    std::optional<ruvia::task<void>> finish_;
 };
 
 // Echoes every chunk until the peer ends its direction. A cleartext peer then

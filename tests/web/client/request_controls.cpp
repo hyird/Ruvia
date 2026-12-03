@@ -155,11 +155,12 @@ private:
             if (header->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::headers)) {
                 stream = header->stream_id_;
                 ruvia::hpack_decoder decoder;
-                EXPECT_FALSE(decoder
-                        .decode(payload, [this](std::string_view name, std::string_view value) {
+                EXPECT_EQ(decoder
+                              .decode(payload, [this](std::string_view name, std::string_view value) {
                     received_.append(name).append(": ").append(value).append("\n");
                     return true;
-                }).has_value());
+                }),
+                    ruvia::hpack_decode_status::accepted);
             }
         }
         if (silent_) {

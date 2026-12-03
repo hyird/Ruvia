@@ -1742,4 +1742,54 @@ TEST(Ruvia, db_migrator_mariadb_run_ends_on_cancellation_and_timeout) {
         peer.wait_for_disconnects();
     }
 }
+
+// When an exclusive waiter (begin_transaction) times out while waiting behind
+// an in-flight shared statement, unlinking happens immediately on timer
+// resolution so queued shared statements join the active connection without
+// waiting for the timed-out coroutine's deferred resumption.
+TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_statements) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(
+        std::vector<peer_type::maria_reply>({
+            {.rows_ = {"first"}, .hold_ = 1},
+            {.rows_ = {"second"}, .batch_ = 2},
+            {.rows_ = {"third"}},
+        }),
+        peer_type::after_startup::idle);
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 16});
+    auto cfg = peer.config();
+    cfg.driver_ = db_driver::mariadb;
+    cfg.pool_size_per_worker_ = 1;
+    db_client client(attachment.loop(), cfg);
+    pipeline_test::outcome q1;
+    pipeline_test::outcome tx_outcome;
+    pipeline_test::outcome q2;
+    pipeline_test::outcome q3;
+    const auto run_timed_out_tx = [](db_client& connected, pipeline_test::outcome& out) -> task<void> {
+        try {
+            auto tx = co_await connected.db().with_options({.timeout_ = std::chrono::milliseconds(80)}).begin_transaction();
+            co_await tx.rollback();
+        } catch (const db_error& error) {
+            pipeline_test::record_failure(error, out);
+        }
+    };
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        task_scope scope(connected.worker());
+        scope.spawn(pipeline_test::query(handle, "SELECT v FROM first_q", q1));
+        scope.spawn(run_timed_out_tx(connected, tx_outcome));
+        scope.spawn(pipeline_test::query(handle, "SELECT v FROM second_q", q2));
+        scope.spawn(pipeline_test::query(handle, "SELECT v FROM third_q", q3));
+        (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(160));
+        peer.release_hold(1);
+        co_await scope.join();
+    });
+    EXPECT_EQ(tx_outcome.error_, backend_error_code::timeout);
+    EXPECT_EQ(q1.value_, "first");
+    EXPECT_EQ(q2.value_, "second");
+    EXPECT_EQ(q3.value_, "third");
+    EXPECT_EQ(peer.startups(), std::size_t{1});
+}
 #endif

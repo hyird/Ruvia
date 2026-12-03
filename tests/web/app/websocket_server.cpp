@@ -68,9 +68,9 @@ struct observation final {
     unsigned exclusive_{};
     unsigned cancelled_{};
     std::string_view scenario_{"startup"};
-    std::optional<ruvia::scoped_task<std::optional<ruvia::websocket_message>>> expired_read_;
+    std::optional<ruvia::task<std::optional<ruvia::websocket_message>>> expired_read_;
     std::optional<ruvia::websocket> expired_session_;
-    std::optional<ruvia::scoped_task<ruvia::websocket_accept_result>> expired_accept_;
+    std::optional<ruvia::task<ruvia::websocket_accept_result>> expired_accept_;
     std::map<std::string, ruvia::websocket_rejection, std::less<>> rejections_;
     std::map<std::string, session_record, std::less<>> sessions_;
 
@@ -97,7 +97,7 @@ struct request_retirement final {
     }
 };
 
-ruvia::task<void> expect_read_interrupted(ruvia::scoped_task<std::optional<ruvia::websocket_message>> read, std::errc expected, bool& interrupted) {
+ruvia::task<void> expect_read_interrupted(ruvia::task<std::optional<ruvia::websocket_message>> read, std::errc expected, bool& interrupted) {
     try {
         (void)co_await std::move(read);
     } catch (const std::system_error& error) {
@@ -109,7 +109,7 @@ ruvia::task<void> read_to_end(ruvia::websocket& websocket, bool& ended) {
     ended = !(co_await websocket.read()).has_value();
 }
 
-ruvia::task<void> read_operation_to_end(ruvia::scoped_task<std::optional<ruvia::websocket_message>> operation, bool& ended) {
+ruvia::task<void> read_operation_to_end(ruvia::task<std::optional<ruvia::websocket_message>> operation, bool& ended) {
     ended = !(co_await std::move(operation)).has_value();
 }
 
@@ -674,7 +674,7 @@ void reject_invalid_extended_connect(const target& destination, const std::files
                 }
                 return true;
             });
-            EXPECT_FALSE(error.has_value());
+            EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
             EXPECT_TRUE(status);
             EXPECT_TRUE(version);
             while (!ended) {

@@ -1398,7 +1398,7 @@ template <typename writer_type, typename reset_type>
         // response instead of a reset.
         options.connection_failure_.invoke(remote_address, written.file_failure_->fault());
         tail.disable_response_coding();
-        response = co_await routes.respond_exception(request, written.file_failure_->response_error(), request_services);
+        response = co_await tail.effective_routes(routes).respond_exception(request, written.file_failure_->response_error(), tail.effective_services(request_services));
         const auto after_file_failure = tail.prepare(response, options, request_services.worker());
         const auto* ready = after_file_failure.ready();
         preparation = ready != nullptr ? *ready : co_await tail.finish_prepare(after_file_failure, response, options, routes, request_services);

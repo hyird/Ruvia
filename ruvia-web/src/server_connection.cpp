@@ -174,7 +174,7 @@ void server_connection::require_active() const {
     }
 }
 
-scoped_task<std::optional<std::span<const std::byte>>> server_connection::read(operation_options operation) & {
+task<std::optional<std::span<const std::byte>>> server_connection::read(operation_options operation) & {
     require_active();
     return operations_.attach(read_(target_, read_active_, std::move(operation)));
 }
@@ -187,7 +187,7 @@ task<std::optional<std::string_view>> server_connection::read_text(operation_opt
     co_return as_chars(*chunk);
 }
 
-scoped_task<void> server_connection::write(outbound_bytes bytes, operation_options operation) & {
+task<void> server_connection::write(outbound_bytes bytes, operation_options operation) & {
     require_active();
     if (send_ended_) {
         throw std::logic_error("server connection send direction has ended");
@@ -195,7 +195,7 @@ scoped_task<void> server_connection::write(outbound_bytes bytes, operation_optio
     return operations_.attach(write_(target_, std::move(bytes).take_string(), write_active_, send_ended_, std::move(operation)));
 }
 
-scoped_task<void> server_connection::finish(operation_options operation) & {
+task<void> server_connection::finish(operation_options operation) & {
     require_active();
     return operations_.attach(finish_(target_, write_active_, send_ended_, std::move(operation)));
 }

@@ -1,3 +1,5 @@
+#include "ruvia/model_json.h"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -21,8 +23,8 @@
 #include "ruvia/http_request.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_form.h"
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 

@@ -66,10 +66,7 @@ enum class pg_function_volatility : std::uint8_t { volatile_,
     stable,
     immutable };
 
-struct pg_named_argument final {
-    borrowed_text name_{};
-    db_expr value_{};
-};
+using pg_named_argument = db_named_argument;
 
 // PostgreSQL INSERT ... ON CONFLICT options. MariaDB's any_unique_key_ mode is
 // excluded at compile time; portable upserts use db_conflict_options.
@@ -212,6 +209,62 @@ struct pg_compression_options final {
     std::vector<pg_compression_order> order_by_{};
 };
 
+namespace detail {
+
+struct db_dialect_access final {
+    [[nodiscard]] static db_expr make_expr(db_owned_expression owned) noexcept {
+        return db_expr(std::move(owned));
+    }
+    [[nodiscard]] static const db_owned_expression& owned(const db_expr& value) noexcept {
+        return value.owned_;
+    }
+    [[nodiscard]] static db_expr binary(const db_expr& lhs, db_binary_operator op, const db_expr& rhs) {
+        return lhs.binary(op, rhs);
+    }
+    [[nodiscard]] static db_expr apply_json_path(const db_expr& target, db_binary_operator op, std::span<const std::string_view> path) {
+        return target.apply_json_path(op, path);
+    }
+    [[nodiscard]] static db_predicate compare_expr(const db_expr& lhs, db_binary_operator op, const db_expr& rhs) {
+        return lhs.compare_expr(op, rhs);
+    }
+    template <typename query_type>
+    [[nodiscard]] static const db_query& query_of(const db_query_clauses<query_type>& query) noexcept {
+        return query.target_query();
+    }
+    static void from_function(db_query& query, const db_expr& function, std::string_view alias, const db_source_options& options) {
+        query.do_from_function(function, alias, options);
+    }
+    static void join_function(db_query& query, db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options) {
+        query.do_join_function(type, function, on, alias, options);
+    }
+    static void distinct_on(db_query& query, std::span<const db_expr> expressions) {
+        query.do_distinct_on(expressions);
+    }
+    static void update_from(db_query& query, std::string_view table, std::string_view alias) {
+        query.do_update_from(table, alias);
+    }
+    static void update_from(db_query& query, const db_query& source, std::string_view alias) {
+        query.do_update_from(source, alias);
+    }
+    static void delete_using(db_query& query, std::string_view table, std::string_view alias) {
+        query.do_delete_using(table, alias);
+    }
+    static void delete_using(db_query& query, const db_query& source, std::string_view alias) {
+        query.do_delete_using(source, alias);
+    }
+    static void require_select_query(const db_query& query) {
+        query.require_select_query();
+    }
+    static void append_schema_statement(db_schema& schema, std::string sql, db_migration_atomicity atomicity = db_migration_atomicity::transactional, bool procedural = false) {
+        schema.append(std::move(sql), atomicity, procedural);
+    }
+    [[nodiscard]] static const auto& schema_statements(const db_schema& schema) noexcept {
+        return schema.statements_;
+    }
+};
+
+}  // namespace detail
+
 // PostgreSQL-exclusive expression primitives. Returned db_expr and db_predicate
 // values compose freely with portable operators and pg_query clauses.
 class pg_expr final {
@@ -225,40 +278,40 @@ public:
         return db_expr::value(spec).cast(db_data_type::interval);
     }
     [[nodiscard]] static db_expr call(std::string_view function, std::span<const db_expr> args, std::span<const pg_named_argument> named) {
-        return db_expr(detail::db_owned_expression::make_pg_call(function, args, named));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_named_call(function, args, named));
     }
     [[nodiscard]] static db_expr array(argument_list<db_expr> elements) {
-        return db_expr(detail::db_owned_expression::make_array(elements.span()));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_array(elements.span()));
     }
     [[nodiscard]] static db_expr any(const db_expr& array_value) {
-        return db_expr(detail::db_owned_expression::make_any(array_value.owned_));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_any(detail::db_dialect_access::owned(array_value)));
     }
     [[nodiscard]] static db_expr all(const db_expr& array_value) {
-        return db_expr(detail::db_owned_expression::make_all(array_value.owned_));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_all(detail::db_dialect_access::owned(array_value)));
     }
     [[nodiscard]] static db_expr subscript(const db_expr& array_value, const db_expr& index) {
-        return db_expr(detail::db_owned_expression::make_subscript(array_value.owned_, index.owned_));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_subscript(detail::db_dialect_access::owned(array_value), detail::db_dialect_access::owned(index)));
     }
     [[nodiscard]] static db_expr subscript(const db_expr& array_value, std::int64_t index) {
         return subscript(array_value, db_expr::value(index));
     }
     [[nodiscard]] static db_expr at_time_zone(const db_expr& operand, const db_expr& zone) {
-        return db_expr(detail::db_owned_expression::make_at_time_zone(operand.owned_, zone.owned_));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_at_time_zone(detail::db_dialect_access::owned(operand), detail::db_dialect_access::owned(zone)));
     }
     [[nodiscard]] static db_expr at_time_zone(const db_expr& operand, std::string_view zone) {
         return at_time_zone(operand, db_expr::value(zone));
     }
     [[nodiscard]] static db_expr ordered_aggregate(std::string_view function, argument_list<db_expr> args, argument_list<db_order_term> order, bool distinct = false) {
-        return db_expr(detail::db_owned_expression::make_aggregate(function, args.span(), distinct, order.span()));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_aggregate(function, args.span(), distinct, order.span()));
     }
     [[nodiscard]] static db_expr filter(const db_expr& aggregate, const db_predicate& predicate) {
         if (predicate.empty()) {
             throw std::invalid_argument("aggregate FILTER requires a nonempty condition");
         }
-        return db_expr(detail::db_owned_expression::make_filter(aggregate.owned_, predicate.owned_));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_filter(detail::db_dialect_access::owned(aggregate), detail::db_dialect_access::owned(predicate)));
     }
     [[nodiscard]] static db_expr within_group(const db_expr& function, argument_list<db_order_term> order) {
-        return db_expr(detail::db_owned_expression::make_within_group(function.owned_, order.span()));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_within_group(detail::db_dialect_access::owned(function), order.span()));
     }
     [[nodiscard]] static db_expr bool_and(const db_expr& arg) {
         return db_expr::aggregate("bool_and", std::span<const db_expr>(&arg, 1));
@@ -273,7 +326,7 @@ public:
         return db_expr::call("jsonb_build_array", args.span());
     }
     [[nodiscard]] static db_expr jsonb_set(const db_expr& target, argument_list<std::string_view> path, const db_expr& new_value, bool create_if_missing = true) {
-        return db_expr(detail::db_owned_expression::make_jsonb_set(target.owned_, path.span(), new_value.owned_, create_if_missing));
+        return detail::db_dialect_access::make_expr(detail::db_owned_expression::make_jsonb_set(detail::db_dialect_access::owned(target), path.span(), detail::db_dialect_access::owned(new_value), create_if_missing));
     }
     [[nodiscard]] static db_expr jsonb_strip_nulls(const db_expr& target) {
         return db_expr::call("jsonb_strip_nulls", std::span<const db_expr>(&target, 1));
@@ -282,46 +335,46 @@ public:
         return ordered_aggregate("jsonb_agg", std::span<const db_expr>(&arg, 1), order.span());
     }
     [[nodiscard]] static db_expr json_get(const db_expr& target, std::string_view key) {
-        return target.binary(db_binary_operator::json_get, db_expr::value(key));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_get, db_expr::value(key));
     }
     [[nodiscard]] static db_expr json_get(const db_expr& target, std::int64_t index) {
-        return target.binary(db_binary_operator::json_get, db_expr::value(index));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_get, db_expr::value(index));
     }
     [[nodiscard]] static db_expr json_get_text(const db_expr& target, std::string_view key) {
-        return target.binary(db_binary_operator::json_get_text, db_expr::value(key));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_get_text, db_expr::value(key));
     }
     [[nodiscard]] static db_expr json_get_text(const db_expr& target, std::int64_t index) {
-        return target.binary(db_binary_operator::json_get_text, db_expr::value(index));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_get_text, db_expr::value(index));
     }
     [[nodiscard]] static db_expr json_path(const db_expr& target, argument_list<std::string_view> path) {
-        return target.apply_json_path(db_binary_operator::json_path, path.span());
+        return detail::db_dialect_access::apply_json_path(target, db_binary_operator::json_path, path.span());
     }
     [[nodiscard]] static db_expr json_path_text(const db_expr& target, argument_list<std::string_view> path) {
-        return target.apply_json_path(db_binary_operator::json_path_text, path.span());
+        return detail::db_dialect_access::apply_json_path(target, db_binary_operator::json_path_text, path.span());
     }
     [[nodiscard]] static db_expr json_delete(const db_expr& target, std::string_view key) {
-        return target.binary(db_binary_operator::json_delete, db_expr::value(key));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_delete, db_expr::value(key));
     }
     [[nodiscard]] static db_expr json_delete(const db_expr& target, std::int64_t index) {
-        return target.binary(db_binary_operator::json_delete, db_expr::value(index));
+        return detail::db_dialect_access::binary(target, db_binary_operator::json_delete, db_expr::value(index));
     }
     [[nodiscard]] static db_expr json_delete_path(const db_expr& target, argument_list<std::string_view> path) {
-        return target.apply_json_path(db_binary_operator::json_delete_path, path.span());
+        return detail::db_dialect_access::apply_json_path(target, db_binary_operator::json_delete_path, path.span());
     }
     [[nodiscard]] static db_expr json_concat(const db_expr& lhs, const db_expr& rhs) {
-        return lhs.binary(db_binary_operator::json_concat, rhs);
+        return detail::db_dialect_access::binary(lhs, db_binary_operator::json_concat, rhs);
     }
     [[nodiscard]] static db_predicate ilike(const db_expr& target, std::string_view pattern) {
-        return target.compare_expr(db_binary_operator::i_like, db_expr::value(pattern));
+        return detail::db_dialect_access::compare_expr(target, db_binary_operator::i_like, db_expr::value(pattern));
     }
     [[nodiscard]] static db_predicate not_ilike(const db_expr& target, std::string_view pattern) {
-        return target.compare_expr(db_binary_operator::not_i_like, db_expr::value(pattern));
+        return detail::db_dialect_access::compare_expr(target, db_binary_operator::not_i_like, db_expr::value(pattern));
     }
     [[nodiscard]] static db_predicate regex(const db_expr& target, std::string_view pattern) {
-        return target.compare_expr(db_binary_operator::regex, db_expr::value(pattern));
+        return detail::db_dialect_access::compare_expr(target, db_binary_operator::regex, db_expr::value(pattern));
     }
     [[nodiscard]] static db_predicate iregex(const db_expr& target, std::string_view pattern) {
-        return target.compare_expr(db_binary_operator::regex_insensitive, db_expr::value(pattern));
+        return detail::db_dialect_access::compare_expr(target, db_binary_operator::regex_insensitive, db_expr::value(pattern));
     }
     [[nodiscard]] static std::string render(const db_expr& expression) {
         return db_query::render_expression(expression, db_driver::postgresql);
@@ -331,7 +384,7 @@ public:
 // PostgreSQL query builder exposing PostgreSQL-exclusive clauses (DISTINCT ON,
 // table functions, UPDATE FROM, DELETE USING, targeted ON CONFLICT) and
 // compiling unconditionally to PostgreSQL.
-class pg_query final {
+class pg_query final : public db_query_clauses<pg_query> {
 public:
     pg_query() = default;
     explicit pg_query(db_query base) noexcept :
@@ -352,290 +405,35 @@ public:
         return std::move(query_);
     }
 
-    [[nodiscard]] bool returns_rows() const {
-        return query_.returns_rows();
-    }
-    [[nodiscard]] bool has_where() const {
-        return query_.has_where();
-    }
-    [[nodiscard]] bool has_writes() const {
-        return query_.has_writes();
-    }
-    [[nodiscard]] bool has_grouping() const {
-        return query_.has_grouping();
-    }
-    pg_query& cache(const db_cache_options& options = {}) {
-        query_.cache(options);
-        return *this;
-    }
-
-    pg_query& select(std::span<const db_selection> projections) {
-        query_.select(projections);
-        return *this;
-    }
-    pg_query& select(std::initializer_list<db_selection> projections) {
-        query_.select(projections);
-        return *this;
-    }
-    pg_query& select(const db_selection& projection) {
-        query_.select(projection);
-        return *this;
-    }
-    pg_query& add_select(const db_selection& projection) {
-        query_.add_select(projection);
-        return *this;
-    }
-    pg_query& from(std::string_view table, std::string_view alias = {}) {
-        query_.from(table, alias);
-        return *this;
-    }
-    pg_query& from(const db_query& query, std::string_view alias, const db_source_options& options = {}) {
-        query_.from(query, alias, options);
-        return *this;
-    }
-    pg_query& from(db_query&& query, std::string_view alias, const db_source_options& options = {}) {
-        query_.from(std::move(query), alias, options);
-        return *this;
-    }
-    pg_query& from(const pg_query& query, std::string_view alias, const db_source_options& options = {}) {
-        query_.from(query.query_, alias, options);
-        return *this;
-    }
-    pg_query& from(pg_query&& query, std::string_view alias, const db_source_options& options = {}) {
-        query_.from(std::move(query.query_), alias, options);
-        return *this;
-    }
     pg_query& from_function(const db_expr& function, std::string_view alias, const db_source_options& options = {}) {
-        query_.from_function(function, alias, options);
-        return *this;
-    }
-    pg_query& clear_source() {
-        query_.clear_source();
-        return *this;
-    }
-    pg_query& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {}) {
-        query_.join(type, table, on, alias, using_columns.span());
-        return *this;
-    }
-    pg_query& join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
-        query_.join(type, query, on, alias, options);
-        return *this;
-    }
-    pg_query& join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
-        query_.join(type, std::move(query), on, alias, options);
-        return *this;
-    }
-    pg_query& join(db_join_type type, const pg_query& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
-        query_.join(type, query.query_, on, alias, options);
-        return *this;
-    }
-    pg_query& join(db_join_type type, pg_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
-        query_.join(type, std::move(query.query_), on, alias, options);
+        detail::db_dialect_access::from_function(query_, function, alias, options);
         return *this;
     }
     pg_query& join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
-        query_.join_function(type, function, on, alias, options);
-        return *this;
-    }
-    pg_query& where(const db_expr& predicate) {
-        query_.where(predicate);
-        return *this;
-    }
-    pg_query& and_where(const db_expr& predicate) {
-        query_.and_where(predicate);
-        return *this;
-    }
-    pg_query& or_where(const db_expr& predicate) {
-        query_.or_where(predicate);
-        return *this;
-    }
-    pg_query& clear_where() {
-        query_.clear_where();
-        return *this;
-    }
-    pg_query& group_by(argument_list<db_expr> expressions) {
-        query_.group_by(expressions.span());
-        return *this;
-    }
-    pg_query& add_group_by(const db_expr& expression) {
-        query_.add_group_by(expression);
-        return *this;
-    }
-    pg_query& having(const db_expr& predicate) {
-        query_.having(predicate);
-        return *this;
-    }
-    pg_query& and_having(const db_expr& predicate) {
-        query_.and_having(predicate);
-        return *this;
-    }
-    pg_query& or_having(const db_expr& predicate) {
-        query_.or_having(predicate);
-        return *this;
-    }
-    pg_query& clear_having() {
-        query_.clear_having();
-        return *this;
-    }
-    pg_query& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) {
-        query_.order_by(expression, direction, nulls);
-        return *this;
-    }
-    pg_query& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) {
-        query_.add_order_by(expression, direction, nulls);
-        return *this;
-    }
-    pg_query& clear_order() {
-        query_.clear_order();
-        return *this;
-    }
-    pg_query& limit(std::optional<query_row_count> count) {
-        query_.limit(count);
-        return *this;
-    }
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    pg_query& limit(integer_type count) {
-        query_.limit(count);
-        return *this;
-    }
-    pg_query& offset(std::optional<query_row_count> count) {
-        query_.offset(count);
-        return *this;
-    }
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    pg_query& offset(integer_type count) {
-        query_.offset(count);
-        return *this;
-    }
-    pg_query& distinct(bool enabled = true) {
-        query_.distinct(enabled);
+        detail::db_dialect_access::join_function(query_, type, function, on, alias, options);
         return *this;
     }
     pg_query& distinct_on(argument_list<db_expr> expressions) {
-        query_.distinct_on(expressions.span());
-        return *this;
-    }
-    pg_query& returning(argument_list<db_selection> expressions) {
-        query_.returning(expressions.span());
-        return *this;
-    }
-    pg_query& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}) {
-        query_.insert_into(table, columns.span(), alias);
-        return *this;
-    }
-    pg_query& values(argument_list<db_expr> row) {
-        query_.values(row.span());
-        return *this;
-    }
-    pg_query& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) {
-        query_.insert_rows(columns, values, row_count);
-        return *this;
-    }
-    pg_query& insert_from(const db_query& query) {
-        query_.insert_from(query);
-        return *this;
-    }
-    pg_query& insert_from(db_query&& query) {
-        query_.insert_from(std::move(query));
-        return *this;
-    }
-    pg_query& insert_from(const pg_query& query) {
-        query_.insert_from(query.query_);
-        return *this;
-    }
-    pg_query& insert_from(pg_query&& query) {
-        query_.insert_from(std::move(query.query_));
+        detail::db_dialect_access::distinct_on(query_, expressions.span());
         return *this;
     }
     pg_query& on_conflict(const pg_conflict_options& conflict);
-    pg_query& update(std::string_view table, std::string_view alias = {}) {
-        query_.update(table, alias);
-        return *this;
-    }
-    pg_query& set(std::string_view column, const db_expr& value) {
-        query_.set(column, value);
-        return *this;
-    }
-    pg_query& set(const db_assignment& assignment) {
-        query_.set(assignment);
-        return *this;
-    }
-    pg_query& set(std::span<const db_assignment> assignments) {
-        query_.set(assignments);
-        return *this;
-    }
-    pg_query& set(std::initializer_list<db_assignment> assignments) {
-        query_.set(assignments);
-        return *this;
-    }
     pg_query& update_from(std::string_view table, std::string_view alias = {}) {
-        query_.update_from(table, alias);
+        detail::db_dialect_access::update_from(query_, table, alias);
         return *this;
     }
-    pg_query& update_from(const db_query& query, std::string_view alias) {
-        query_.update_from(query, alias);
-        return *this;
-    }
-    pg_query& update_from(const pg_query& query, std::string_view alias) {
-        query_.update_from(query.query_, alias);
-        return *this;
-    }
-    pg_query& delete_from(std::string_view table, std::string_view alias = {}) {
-        query_.delete_from(table, alias);
+    template <typename source_type>
+    pg_query& update_from(const db_query_clauses<source_type>& query, std::string_view alias) {
+        detail::db_dialect_access::update_from(query_, detail::db_dialect_access::query_of(query), alias);
         return *this;
     }
     pg_query& delete_using(std::string_view table, std::string_view alias = {}) {
-        query_.delete_using(table, alias);
+        detail::db_dialect_access::delete_using(query_, table, alias);
         return *this;
     }
-    pg_query& delete_using(const db_query& query, std::string_view alias) {
-        query_.delete_using(query, alias);
-        return *this;
-    }
-    pg_query& delete_using(const pg_query& query, std::string_view alias) {
-        query_.delete_using(query.query_, alias);
-        return *this;
-    }
-    pg_query& lock(const db_lock_options& options) {
-        query_.lock(options);
-        return *this;
-    }
-    pg_query& clear_lock() {
-        query_.clear_lock();
-        return *this;
-    }
-    pg_query& with(std::string_view name, const db_query& query, const db_cte_options& options = {}) {
-        query_.with(name, query, options);
-        return *this;
-    }
-    pg_query& with(std::string_view name, db_query&& query, const db_cte_options& options = {}) {
-        query_.with(name, std::move(query), options);
-        return *this;
-    }
-    pg_query& with(std::string_view name, const pg_query& query, const db_cte_options& options = {}) {
-        query_.with(name, query.query_, options);
-        return *this;
-    }
-    pg_query& with(std::string_view name, pg_query&& query, const db_cte_options& options = {}) {
-        query_.with(name, std::move(query.query_), options);
-        return *this;
-    }
-    pg_query& combine(db_set_operation operation, const db_query& query) {
-        query_.combine(operation, query);
-        return *this;
-    }
-    pg_query& combine(db_set_operation operation, db_query&& query) {
-        query_.combine(operation, std::move(query));
-        return *this;
-    }
-    pg_query& combine(db_set_operation operation, const pg_query& query) {
-        query_.combine(operation, query.query_);
-        return *this;
-    }
-    pg_query& combine(db_set_operation operation, pg_query&& query) {
-        query_.combine(operation, std::move(query.query_));
+    template <typename source_type>
+    pg_query& delete_using(const db_query_clauses<source_type>& query, std::string_view alias) {
+        detail::db_dialect_access::delete_using(query_, detail::db_dialect_access::query_of(query), alias);
         return *this;
     }
 
@@ -644,6 +442,16 @@ public:
     }
 
 private:
+    template <typename>
+    friend class db_query_clauses;
+
+    [[nodiscard]] db_query& target_query() noexcept {
+        return query_;
+    }
+    [[nodiscard]] const db_query& target_query() const noexcept {
+        return query_;
+    }
+
     db_query query_;
 };
 
@@ -729,7 +537,9 @@ private:
 // PostgreSQL-exclusive DDL (enums, extensions, materialized views, PL/pgSQL
 // functions/triggers, CONCURRENTLY indexes, DEFERRABLE/NOT VALID constraints,
 // CASCADE drops, table/database options, and explicit table locks).
-class pg_schema final {
+class pg_schema final : public db_schema_clauses<pg_schema> {
+    using base_type = db_schema_clauses<pg_schema>;
+
 public:
     pg_schema();
     pg_schema(const pg_schema&) = delete;
@@ -747,73 +557,35 @@ public:
     }
     pg_timescale timescale() && = delete;
 
-    void create_schema(std::string_view name, bool if_not_exists = false) {
-        schema_.create_schema(name, if_not_exists);
-    }
+    using base_type::add_column;
+    using base_type::add_constraint;
+    using base_type::create_index;
+    using base_type::create_table;
+
     void drop_schema(std::string_view name, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
     void create_table(const pg_table_definition& table);
-    void create_table(const db_table_definition& table) {
-        schema_.create_table(table);
-    }
     template <typename entity_type>
     void create_table(const pg_entity_table_options& options = {});
-    template <typename entity_type>
-    void create_relation_tables() {
-        schema_.create_relation_tables<entity_type>();
-    }
     void drop_table(std::string_view table, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
-    void rename_table(std::string_view table, std::string_view name) {
-        schema_.rename_table(table, name);
-    }
     void add_column(std::string_view table, const pg_schema_column& column, bool if_not_exists = false);
-    void add_column(std::string_view table, const db_schema_column& column, bool if_not_exists = false) {
-        schema_.add_column(table, column, if_not_exists);
-    }
     void drop_column(std::string_view table, std::string_view column, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
-    void rename_column(std::string_view table, std::string_view column, std::string_view name) {
-        schema_.rename_column(table, column, name);
-    }
     void alter_column_type(std::string_view table, std::string_view column, const db_type_definition& type, const db_expr& using_value = {});
     void set_column_nullable(std::string_view table, std::string_view column, bool nullable);
-    void set_column_default(std::string_view table, std::string_view column, const db_expr& expression) {
-        schema_.set_column_default(table, column, expression);
-    }
-    void drop_column_default(std::string_view table, std::string_view column) {
-        schema_.drop_column_default(table, column);
-    }
     void add_constraint(std::string_view table, const pg_schema_constraint& constraint);
-    void add_constraint(std::string_view table, const db_schema_constraint& constraint) {
-        schema_.add_constraint(table, constraint);
-    }
     void drop_constraint(std::string_view table, std::string_view name, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
     void validate_constraint(std::string_view table, std::string_view name);
     void create_index(const pg_index_definition& index);
-    void create_index(const db_index_definition& index) {
-        schema_.create_index(index);
-    }
     void drop_index(std::string_view name, bool concurrently = false, bool if_exists = false);
     void create_enum(std::string_view name, std::span<const std::string_view> values);
     void add_enum_value(std::string_view name, std::string_view value, bool if_not_exists = false);
     void drop_enum(std::string_view name, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
     void create_extension(std::string_view name, bool if_not_exists = true);
-    void create_view(std::string_view name, const db_query& query, bool replace = false) {
-        schema_.create_view(name, query, replace);
-    }
-    void create_view(std::string_view name, const pg_query& query, bool replace = false) {
-        schema_.create_view(name, query.query(), replace);
-    }
     void drop_view(std::string_view name, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
     void create_materialized_view(std::string_view name, const db_query& query);
     void create_materialized_view(std::string_view name, const pg_query& query) {
         create_materialized_view(name, query.query());
     }
     void drop_materialized_view(std::string_view name, pg_drop_behavior behavior = pg_drop_behavior::restrict, bool if_exists = false);
-    void execute(const db_query& query) {
-        schema_.execute(query);
-    }
-    void execute(const pg_query& query) {
-        schema_.execute(query.query());
-    }
     void perform(const db_expr& expression);
     void run(const pg_procedure& procedure);
     void create_trigger_function(std::string_view name, const pg_procedure& procedure, bool replace = false);
@@ -831,13 +603,18 @@ public:
     void set_table_options(std::string_view table, std::span<const pg_table_option> options);
     void set_database_option(std::string_view database, std::string_view name, std::string_view value);
 
-    [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const {
-        return schema_.compile(id);
-    }
-
 private:
+    template <typename>
+    friend class db_schema_clauses;
     friend class pg_procedure;
     friend class pg_timescale;
+
+    [[nodiscard]] db_schema& target_schema() noexcept {
+        return schema_;
+    }
+    [[nodiscard]] const db_schema& target_schema() const noexcept {
+        return schema_;
+    }
 
     void append_pg_column(std::string& sql, const pg_schema_column& column) const;
     void append_pg_constraint(std::string& sql, const pg_schema_constraint& constraint) const;

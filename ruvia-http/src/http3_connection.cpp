@@ -228,6 +228,11 @@ http3_transport_status http3_connection::bind_control_streams(http_stream_id con
     }
     impl_->control_stream_id_ = *native_control;
     impl_->control_streams_bound_ = true;
+    if (impl_->role_ == http_connection_role::server && impl_->peer_draining_ && !impl_->final_goaway_submitted_) {
+        if (nghttp3_conn_shutdown(impl_->connection_) == 0) {
+            impl_->final_goaway_submitted_ = true;
+        }
+    }
     return http3_transport_status::accepted;
 }
 
@@ -250,6 +255,15 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     impl_->throw_if_no_memory(static_cast<int>(result));
     if (result < 0) {
         return impl_->fail(static_cast<int>(result));
+    }
+    // A peer that sent GOAWAY opens no further streams (RFC 9114 §5.2), so a
+    // server queues its directional final GOAWAY immediately without a round trip.
+    if (impl_->role_ == http_connection_role::server && impl_->peer_draining_ && !impl_->final_goaway_submitted_ && impl_->control_streams_bound_) {
+        const int shutdown_result = nghttp3_conn_shutdown(impl_->connection_);
+        impl_->throw_if_no_memory(shutdown_result);
+        if (shutdown_result == 0) {
+            impl_->final_goaway_submitted_ = true;
+        }
     }
     return {.credit_bytes_ = static_cast<std::size_t>(result)};
 }
@@ -476,12 +490,17 @@ http_submit_status http3_connection::finish_drain() noexcept {
     if (impl_->connection_error_) {
         return http_submit_status::closed;
     }
-    if (impl_->local_drain_final_) {
+    if (impl_->local_drain_final_ || impl_->final_goaway_submitted_) {
+        impl_->local_drain_final_ = true;
+        impl_->local_draining_ = true;
         return http_submit_status::accepted;
     }
     const auto status = impl_->submit_status_from(nghttp3_conn_shutdown(impl_->connection_));
-    impl_->local_drain_final_ = status == http_submit_status::accepted;
-    impl_->local_draining_ = impl_->local_draining_ || impl_->local_drain_final_;
+    if (status == http_submit_status::accepted) {
+        impl_->final_goaway_submitted_ = true;
+        impl_->local_drain_final_ = true;
+        impl_->local_draining_ = true;
+    }
     return status;
 }
 
@@ -505,8 +524,8 @@ bool http3_connection::drained() const noexcept {
     if (!drain_final() || !impl_->streams_.empty()) {
         return false;
     }
-    if (impl_->role_ == http_connection_role::server && impl_->local_drain_final_) {
-        return nghttp3_conn_is_drained2(impl_->connection_) != 0;
+    if (impl_->role_ == http_connection_role::server) {
+        return impl_->final_goaway_submitted_ && nghttp3_conn_is_drained2(impl_->connection_) != 0;
     }
     return true;
 }

@@ -880,7 +880,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                     co_return http_connection_close::abort;
                 }
                 tail.disable_response_coding();
-                request_completion.emplace(co_await complete_failed_http_route(scanner_entry, head_failure, parsed_value, routes_value, services, response));
+                request_completion.emplace(co_await complete_failed_http_route(scanner_entry, head_failure, parsed_value, tail.effective_routes(routes_value), tail.effective_services(services), response));
                 connection_plan = request_completion->connection_plan();
                 head_failure_recovered = true;
             }

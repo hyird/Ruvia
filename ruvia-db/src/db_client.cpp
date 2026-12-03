@@ -7,16 +7,16 @@
 #include <utility>
 #include <variant>
 
-#include "client_lifecycle.h"
 #include "client_support.h"
 #include "db_config_storage.h"
 #include "db_pool.h"
 #include "db_query_cache.h"
 #include "db_registry.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/client_lifecycle.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/event_loop.h"
-#include "startup_config.h"
+#include "ruvia/worker_capability.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_pool.h"
 #include "ruvia/redis_executor.h"
@@ -163,6 +163,9 @@ namespace {
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& default_config) :
     entries_(),
     alias_index_() {
+#ifdef RUVIA_ENABLE_REDIS
+    cache_scope_.bind_worker(worker_value);
+#endif
     alias_index_.build({default_capability_alias});
     entries_.reserve(1);
     add(io_context, worker_value, db_config_storage(default_config));
@@ -171,7 +174,10 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const detail::db_definition> databases, redis_registry* redis) :
     entries_(),
     alias_index_() {
-    detail::validate_capability_aliases(databases, "database alias must not be empty", "duplicate database alias");
+#ifdef RUVIA_ENABLE_REDIS
+    cache_scope_.bind_worker(worker_value);
+#endif
+    validate_capability_aliases(databases, "database alias must not be empty", "duplicate database alias");
     alias_index_.build(databases);
     entries_.reserve(databases.size());
     for (const auto& definition : databases) {
@@ -271,6 +277,17 @@ void detail::db_registry::close_now() noexcept {
             pool.close_now();
         });
     }
+#ifdef RUVIA_ENABLE_REDIS
+    cache_scope_.close();
+#endif
+}
+
+task<void> detail::db_registry::join() {
+#ifdef RUVIA_ENABLE_REDIS
+    co_await cache_scope_.close_and_join();
+#else
+    co_return;
+#endif
 }
 
 db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {

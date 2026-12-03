@@ -409,6 +409,7 @@ private:
     std::uint64_t completed_responses_{0};
     std::size_t tunnel_streams_{0};
     lifecycle_type lifecycle_{lifecycle_type::open};
+    std::optional<connection_scanner::phase> inactivity_phase_{};
     bool drain_begun_{false};
     // A writer pass completed after the final GOAWAY was queued, so the
     // drain's CONNECTION_CLOSE no longer overtakes it.

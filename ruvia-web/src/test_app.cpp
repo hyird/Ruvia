@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "context_access.h"
+#include "http_client_config_storage.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
 #include "response_coding_policy.h"
@@ -28,6 +29,7 @@
 #include "ruvia/ip_address.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "worker_capabilities.h"
@@ -63,6 +65,8 @@ struct test_app::impl_type final {
     worker_ref worker_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
+    std::vector<worker_capability_extension> capability_extensions_{};
+    std::vector<detail::http_client_definition_type> http_clients_{};
     detail::borrowed_clients clients_;
     std::optional<detail::worker_capabilities> capabilities_;
     lifecycle_type lifecycle_{lifecycle_type::configuring};
@@ -111,9 +115,9 @@ struct test_app::impl_type final {
         }
     }
 
-    void require_configurable() const {
+    void require_configurable(const char* message = "test_app must be configured before its first dispatch()") const {
         if (lifecycle_ != lifecycle_type::configuring) {
-            throw std::logic_error("test_app must be configured before its first dispatch()");
+            throw std::logic_error(message);
         }
     }
 
@@ -135,7 +139,12 @@ struct test_app::impl_type final {
             routes_.emplace(*route_plan_, controllers_);
 
             const auto& host_rate_limit = configuration_.rate_limit();
-            capabilities_.emplace(asio_context(event_loop_), worker_, detail::worker_capability_definitions{.worker_states_ = configuration_.worker_states()},
+            capabilities_.emplace(asio_context(event_loop_), worker_,
+                detail::worker_capability_definitions{
+                    .extensions_ = std::span<const worker_capability_extension>(capability_extensions_),
+                    .worker_states_ = configuration_.worker_states(),
+                    .http_clients_ = std::span<const detail::http_client_definition_type>(http_clients_),
+                },
                 detail::worker_capability_options{
                     .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
                     .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
@@ -294,12 +303,38 @@ const worker_ref& test_app::worker() const& noexcept {
     return impl_->worker_;
 }
 
-void test_app::bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
-    impl_->require_configurable();
-    impl_->clients_.bind_extension(kind_key, impl_->worker_, client_worker, alias, client);
+test_app& test_app::http_client(http_client_config config) & {
+    impl_->require_configurable("cannot configure HTTP client after test_app first dispatch()");
+    validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
+    detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
+    std::optional<detail::http_client_definition_type> retired;
+    upsert_named_capability_definition(impl_->http_clients_, std::move(replacement), retired);
+    return *this;
 }
 
-test_app& test_app::bind_http_client(std::string_view alias, const http_client& client) & {
+test_app& test_app::http_client(std::nullptr_t) & {
+    impl_->require_configurable("cannot configure HTTP client after test_app first dispatch()");
+    impl_->http_clients_.clear();
+    return *this;
+}
+
+void test_app::require_stopped(const char* running_message) const {
+    impl_->require_configurable(running_message);
+}
+
+test_app& test_app::edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) & {
+    impl_->require_configurable(running_message);
+    edit(impl_->capability_extensions_);
+    return *this;
+}
+
+test_app& test_app::bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
+    impl_->require_configurable();
+    impl_->clients_.bind_extension(kind_key, impl_->worker_, client_worker, alias, client);
+    return *this;
+}
+
+test_app& test_app::bind_http_client(std::string_view alias, const ruvia::http_client& client) & {
     impl_->require_configurable();
     impl_->clients_.bind_http_client(impl_->worker_, alias, client);
     return *this;

@@ -360,7 +360,7 @@ http_client_websocket_request& http_client_websocket_request::configure(http_cli
     request_options_ = std::move(options);
     return *this;
 }
-scoped_task<websocket> http_client_websocket_request::connect() && {
+task<websocket> http_client_websocket_request::connect() && {
     require_worker();
     return client_.registration_.attach(connect_owned(std::move(*this)));
 }

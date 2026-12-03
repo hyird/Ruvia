@@ -139,15 +139,15 @@ template <typename field_type>
 }
 
 template <typename field_type>
-[[nodiscard]] std::optional<http_request_trailer_error> append_trailer_fields(std::vector<http_header>& retained, http_field_section_budget& retained_budget, std::span<const field_type> fields) {
+[[nodiscard]] http_request_trailer_status append_trailer_fields(std::vector<http_header>& retained, http_field_section_budget& retained_budget, std::span<const field_type> fields) {
     auto budget = retained_budget;
     for (const auto& field : fields) {
-        if (const auto error = detail::charge_http_request_trailer_field(budget, field.name(), field.value())) {
-            return error;
+        if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
+            return status;
         }
     }
     if (fields.empty()) {
-        return std::nullopt;
+        return http_request_trailer_status::accepted;
     }
     const auto alias_offset = trailer_alias_offset(fields, retained);
     const auto count = fields.size();
@@ -175,51 +175,51 @@ template <typename field_type>
     }
     rollback.active_ = false;
     retained_budget = budget;
-    return std::nullopt;
+    return http_request_trailer_status::accepted;
 }
 
-[[nodiscard]] std::optional<http_request_trailer_error> validate_received_trailers(http_field_section_budget& budget, std::span<const http_header> fields, std::size_t& retained_count) noexcept {
+[[nodiscard]] http_request_trailer_status validate_received_trailers(http_field_section_budget& budget, std::span<const http_header> fields, std::size_t& retained_count) noexcept {
     retained_count = 0;
     for (const auto& field : fields) {
         const auto name = field.name();
         const auto value = field.value();
         if (name.empty() || name.front() == ':' || !detail::is_valid_binary_field_name(name) || !is_valid_http_header_value(value)) {
-            return http_request_trailer_error::invalid_field;
+            return http_request_trailer_status::invalid_field;
         }
         if (!budget.add_field(name, value)) {
-            return http_request_trailer_error::section_too_large;
+            return http_request_trailer_status::section_too_large;
         }
         if (!detail::is_forbidden_http_request_trailer_name(name)) {
             ++retained_count;
         }
     }
-    return std::nullopt;
+    return http_request_trailer_status::accepted;
 }
 
 }  // namespace
 
-std::optional<http_request_trailer_error> http_request_trailers::append(std::string_view name, std::string_view value) {
+http_request_trailer_status http_request_trailers::append(std::string_view name, std::string_view value) {
     const http_header_view field{name, value};
     return append(std::span<const http_header_view>(&field, 1));
 }
 
-std::optional<http_request_trailer_error> http_request_trailers::append(std::span<const http_header_view> fields) {
+http_request_trailer_status http_request_trailers::append(std::span<const http_header_view> fields) {
     return append_trailer_fields(fields_, budget_, fields);
 }
 
-std::optional<http_request_trailer_error> http_request_trailers::append(std::span<const http_header> fields) {
+http_request_trailer_status http_request_trailers::append(std::span<const http_header> fields) {
     return append_trailer_fields(fields_, budget_, fields);
 }
 
-std::optional<http_request_trailer_error> http_request_trailers::append_received(std::span<const http_header> fields) {
+http_request_trailer_status http_request_trailers::append_received(std::span<const http_header> fields) {
     auto budget = budget_;
     std::size_t retained_count = 0;
-    if (const auto error = validate_received_trailers(budget, fields, retained_count)) {
-        return error;
+    if (const auto status = validate_received_trailers(budget, fields, retained_count); status != http_request_trailer_status::accepted) {
+        return status;
     }
     if (retained_count == 0) {
         budget_ = budget;
-        return std::nullopt;
+        return http_request_trailer_status::accepted;
     }
     const auto alias_offset = trailer_alias_offset(fields, fields_);
     const auto count = fields.size();
@@ -251,18 +251,18 @@ std::optional<http_request_trailer_error> http_request_trailers::append_received
     }
     rollback.active_ = false;
     budget_ = budget;
-    return std::nullopt;
+    return http_request_trailer_status::accepted;
 }
 
-std::optional<http_request_trailer_error> http_request_trailers::append_received_owned(std::vector<http_header>&& fields) {
+http_request_trailer_status http_request_trailers::append_received_owned(std::vector<http_header>&& fields) {
     auto budget = budget_;
     std::size_t retained_count = 0;
-    if (const auto error = validate_received_trailers(budget, fields, retained_count)) {
-        return error;
+    if (const auto status = validate_received_trailers(budget, fields, retained_count); status != http_request_trailer_status::accepted) {
+        return status;
     }
     if (retained_count == 0) {
         budget_ = budget;
-        return std::nullopt;
+        return http_request_trailer_status::accepted;
     }
     std::erase_if(fields, [](const http_header& field) noexcept {
         return detail::is_forbidden_http_request_trailer_name(field.name());
@@ -276,7 +276,7 @@ std::optional<http_request_trailer_error> http_request_trailers::append_received
         }
     }
     budget_ = budget;
-    return std::nullopt;
+    return http_request_trailer_status::accepted;
 }
 
 std::optional<std::string_view> http_request_trailers::field(std::string_view name) const& noexcept {

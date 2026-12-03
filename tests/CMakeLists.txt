@@ -94,6 +94,7 @@ if(RUVIA_BUILD_HTTP)
         http/http_cache.cpp
         http/io_buffer.cpp
         http/ip_address.cpp
+        http/json_value.cpp
         http/model.cpp
         http/multipart.cpp
         http/port_number.cpp
@@ -103,7 +104,6 @@ if(RUVIA_BUILD_HTTP)
         http/request.cpp
         http/response.cpp
         http/response_head.cpp
-        http/tls_client_hello.cpp
         http/transfer_coding.cpp
         http/websocket_handshake.cpp
     )
@@ -276,6 +276,7 @@ if(RUVIA_BUILD_WEB)
         web/http/response_stream.cpp
         web/http/security_headers.cpp
         web/http/static_file_serving.cpp
+        web/http/tls_client_hello.cpp
         web/http1/pipelining.cpp
     )
     if(RUVIA_ENABLE_HTTP2)
@@ -284,11 +285,9 @@ if(RUVIA_BUILD_WEB)
             web/http2/websocket_client.cpp
         )
     endif()
-    if(RUVIA_ENABLE_JWT)
-        list(APPEND _ruvia_web_unit_sources
-            web/http/jwt.cpp
-        )
-    endif()
+    list(APPEND _ruvia_web_unit_sources
+        web/http/jwt.cpp
+    )
 
     ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
 endif()

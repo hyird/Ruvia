@@ -21,6 +21,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "worker_state.h"
 
@@ -34,82 +35,6 @@ class env;
 namespace ruvia::detail {
 
 struct connection_failure_sink;
-
-// Type-erased lifecycle operations for an optional worker-local capability
-// registry (such as SQL databases or Redis from ruvia-db). Capabilities are
-// started in ascending start_order_ and closed/destroyed in reverse order.
-struct erased_capability_ops final {
-    void (*destroy_)(void*) noexcept {nullptr};
-    bool (*empty_)(const void*) noexcept {nullptr};
-    task<void> (*connect_)(void*){nullptr};
-    void (*close_now_)(void*) noexcept {nullptr};
-};
-
-class erased_capability_registry final {
-public:
-    constexpr erased_capability_registry() noexcept = default;
-    erased_capability_registry(void* instance, const erased_capability_ops* ops) noexcept :
-        instance_(instance),
-        ops_(ops) {}
-    ~erased_capability_registry() {
-        reset();
-    }
-
-    erased_capability_registry(const erased_capability_registry&) = delete;
-    erased_capability_registry& operator=(const erased_capability_registry&) = delete;
-    erased_capability_registry(erased_capability_registry&& other) noexcept :
-        instance_(std::exchange(other.instance_, nullptr)),
-        ops_(std::exchange(other.ops_, nullptr)) {}
-    erased_capability_registry& operator=(erased_capability_registry&& other) noexcept {
-        if (this != &other) {
-            reset();
-            instance_ = std::exchange(other.instance_, nullptr);
-            ops_ = std::exchange(other.ops_, nullptr);
-        }
-        return *this;
-    }
-
-    void reset() noexcept {
-        auto* const instance = std::exchange(instance_, nullptr);
-        const auto* const ops = std::exchange(ops_, nullptr);
-        if (instance != nullptr && ops != nullptr && ops->destroy_ != nullptr) {
-            ops->destroy_(instance);
-        }
-    }
-
-    [[nodiscard]] void* raw() const noexcept {
-        return instance_;
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return instance_ == nullptr || ops_ == nullptr || ops_->empty_ == nullptr || ops_->empty_(instance_);
-    }
-
-    [[nodiscard]] task<void> connect() {
-        return ops_->connect_(instance_);
-    }
-
-    void close_now() noexcept {
-        if (instance_ != nullptr && ops_ != nullptr && ops_->close_now_ != nullptr) {
-            ops_->close_now_(instance_);
-        }
-    }
-
-private:
-    void* instance_{nullptr};
-    const erased_capability_ops* ops_{nullptr};
-};
-
-struct worker_capability_extension final {
-    using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
-    using create_type = void* (*)(asio::io_context&, const worker_ref&, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
-
-    const void* key_{nullptr};
-    int start_order_{0};
-    std::shared_ptr<void> app_config_{};
-    create_type create_{nullptr};
-    erased_capability_ops ops_{};
-};
 
 struct worker_capability_slot final {
     const void* key_{nullptr};

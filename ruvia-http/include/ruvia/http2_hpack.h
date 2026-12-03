@@ -50,7 +50,8 @@ static_assert(sizeof(hpack_table_size) == sizeof(std::uint32_t));
 // nghttp2's inflater reports every malformed or truncated block as one
 // decompression failure (RFC 7541 section 3.2 makes any of them a connection
 // error), so the cause is not subdivided.
-enum class hpack_decode_error : std::uint8_t {
+enum class hpack_decode_status : std::uint8_t {
+    accepted,
     compression_error,
     callback_rejected,
 };
@@ -80,7 +81,7 @@ public:
 
     template <typename callback>
         requires std::predicate<callback&, std::string_view, std::string_view>
-    [[nodiscard]] std::optional<hpack_decode_error> decode(byte_view fragment, bool end_headers, callback&& callback_value) {
+    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, callback&& callback_value) {
         std::exception_ptr callback_failure;
         auto invocation = [&callback_value, &callback_failure](std::string_view name, std::string_view value) {
             if (callback_failure) {
@@ -112,25 +113,25 @@ public:
 
     template <typename callback>
         requires std::predicate<callback&, std::string_view, std::string_view>
-    [[nodiscard]] std::optional<hpack_decode_error> decode(std::string_view fragment, bool end_headers, callback&& callback_value) {
+    [[nodiscard]] hpack_decode_status decode(std::string_view fragment, bool end_headers, callback&& callback_value) {
         return decode(as_bytes(fragment), end_headers, std::forward<callback>(callback_value));
     }
 
     template <typename bytes_type, typename callback>
         requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view> && std::predicate<callback&, std::string_view, std::string_view>)
-    [[nodiscard]] std::optional<hpack_decode_error> decode(bytes_type&& block, callback&& callback_value) {
+    [[nodiscard]] hpack_decode_status decode(bytes_type&& block, callback&& callback_value) {
         return decode(byte_view(std::forward<bytes_type>(block)), true, std::forward<callback>(callback_value));
     }
 
     template <typename callback>
         requires std::predicate<callback&, std::string_view, std::string_view>
-    [[nodiscard]] std::optional<hpack_decode_error> decode(std::string_view block, callback&& callback_value) {
+    [[nodiscard]] hpack_decode_status decode(std::string_view block, callback&& callback_value) {
         return decode(as_bytes(block), true, std::forward<callback>(callback_value));
     }
 
 private:
     using header_callback_type = bool (*)(void*, std::string_view, std::string_view);
-    [[nodiscard]] std::optional<hpack_decode_error> decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback);
+    [[nodiscard]] hpack_decode_status decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback);
 
     std::unique_ptr<detail::hpack_decoder> impl_;
 };

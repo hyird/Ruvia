@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
 #include "ruvia/decimal_text.h"
@@ -1030,4 +1029,206 @@ redis_encoded_script_call redis_orm_write_builder::finish() && {
     return std::move(call_);
 }
 
+redis_literal::redis_literal(std::nullptr_t) noexcept {}
+
+redis_literal::redis_literal(std::string_view value) :
+    storage_(std::in_place_type<std::string>, value) {}
+
+redis_literal::redis_literal(const char* value) :
+    redis_literal(value ? std::string_view(value) : throw std::invalid_argument("Redis predicate text must not be null")) {}
+
+redis_literal::redis_literal(const string& value) :
+    redis_literal(value.view()) {}
+
+redis_literal::redis_literal(const bytes& value) :
+    redis_literal(as_chars(value.view())) {}
+
+redis_literal::redis_literal(byte_view value) :
+    redis_literal(as_chars(value)) {}
+
+redis_literal::redis_literal(const uuid& value) :
+    storage_(std::in_place_type<std::string>, value.to_string()) {}
+
+redis_literal::redis_literal(const decimal& value) :
+    storage_(std::in_place_type<std::string>, value.to_string()) {}
+
+redis_literal::redis_literal(civil_date value) {
+    std::string rendered;
+    rendered.reserve(10);
+    append_civil_date(rendered, value);
+    storage_.emplace<std::string>(std::move(rendered));
+}
+
+redis_literal_kind redis_literal::kind() const noexcept {
+    return static_cast<redis_literal_kind>(storage_.index());
+}
+
+std::string_view redis_literal::text() const& noexcept {
+    return std::get<std::string>(storage_);
+}
+
+std::int64_t redis_literal::signed_value() const noexcept {
+    return std::get<std::int64_t>(storage_);
+}
+
+std::uint64_t redis_literal::unsigned_value() const noexcept {
+    return std::get<std::uint64_t>(storage_);
+}
+
+float redis_literal::float32_value() const noexcept {
+    return std::get<float>(storage_);
+}
+
+double redis_literal::real_value() const noexcept {
+    return std::get<double>(storage_);
+}
+
+bool redis_literal::boolean_value() const noexcept {
+    return std::get<bool>(storage_);
+}
+
+redis_predicate_node::redis_predicate_node(kind_type kind) noexcept :
+    kind_(kind) {}
+
+redis_predicate_node::redis_predicate_node(redis_literal&& value) noexcept :
+    kind_(kind_type::literal),
+    literal_(std::move(value)) {}
+
+redis_predicate_node::redis_predicate_node(const redis_predicate_node& other, std::size_t offset) :
+    kind_(other.kind_),
+    binary_(other.binary_),
+    field_(other.field_),
+    entity_prefix_(other.entity_prefix_),
+    literal_(other.literal_),
+    operands_(other.operands_) {
+    for (auto& operand : operands_) {
+        operand += offset;
+    }
+}
+
+redis_predicate_storage::redis_predicate_storage(std::size_t initial_capacity) {
+    if (initial_capacity != 0) {
+        nodes_.reserve(initial_capacity);
+    }
+}
+
+std::size_t redis_predicate_storage::add(redis_predicate_node::kind_type kind) {
+    nodes_.emplace_back(kind);
+    return nodes_.size() - 1;
+}
+
+redis_index_kind redis_mapping::index_kind(std::string_view column) const noexcept {
+    for (const auto& index : indexes_) {
+        if (index.column_ == column) {
+            return index.kind_;
+        }
+    }
+    return redis_index_kind{};
+}
+
+bool redis_mapping::sortable(std::string_view column) const noexcept {
+    for (const auto& index : indexes_) {
+        if (index.column_ == column) {
+            return index.sortable_;
+        }
+    }
+    return false;
+}
+
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+redis_predicate::redis_predicate(const redis_predicate& other) {
+    if (other.storage_) {
+        storage_ = std::make_unique<detail::redis_predicate_storage>(*other.storage_);
+    }
+}
+
+redis_predicate& redis_predicate::operator=(const redis_predicate& other) {
+    if (this != &other) {
+        *this = redis_predicate(other);
+    }
+    return *this;
+}
+
+bool redis_predicate::empty() const noexcept {
+    return storage_ == nullptr;
+}
+
+redis_predicate& redis_predicate::and_where(const redis_predicate& other) {
+    return combine(detail::redis_binary_operator::logical_and, other);
+}
+
+redis_predicate& redis_predicate::or_where(const redis_predicate& other) {
+    return combine(detail::redis_binary_operator::logical_or, other);
+}
+
+redis_predicate operator&&(redis_predicate left, const redis_predicate& right) {
+    left.append(detail::redis_binary_operator::logical_and, right);
+    return left;
+}
+
+redis_predicate operator||(redis_predicate left, const redis_predicate& right) {
+    left.append(detail::redis_binary_operator::logical_or, right);
+    return left;
+}
+
+redis_predicate redis_predicate::operator!() const {
+    if (empty()) {
+        throw std::invalid_argument("cannot negate an empty Redis predicate");
+    }
+    redis_predicate result(*this);
+    auto& storage = *result.storage_;
+    const auto operand = storage.root_;
+    storage.root_ = storage.add(detail::redis_predicate_node::kind_type::logical_not);
+    storage.nodes_[storage.root_].operands_ = {operand};
+    return result;
+}
+
+redis_predicate redis_predicate::create(std::size_t initial_capacity) {
+    redis_predicate result;
+    result.storage_ = std::make_unique<detail::redis_predicate_storage>(initial_capacity);
+    return result;
+}
+
+redis_predicate& redis_predicate::combine(detail::redis_binary_operator operation, const redis_predicate& other) {
+    if (other.empty()) {
+        throw std::invalid_argument("cannot combine empty Redis predicates");
+    }
+    if (empty()) {
+        *this = other;
+    } else {
+        append(operation, other);
+    }
+    return *this;
+}
+
+void redis_predicate::append(detail::redis_binary_operator operation, const redis_predicate& right) {
+    if (empty() || right.empty()) {
+        throw std::invalid_argument("cannot combine empty Redis predicates");
+    }
+    auto& storage = *storage_;
+    const auto left_root = storage.root_;
+    const auto offset = storage.nodes_.size();
+    const auto right_root = right.storage_->root_ + offset;
+    const auto count = right.storage_->nodes_.size();
+    detail::redis_predicate_node root_node(detail::redis_predicate_node::kind_type::binary);
+    root_node.binary_ = operation;
+    root_node.operands_ = {left_root, right_root};
+    storage.nodes_.reserve(offset + count + 1);
+    try {
+        for (std::size_t index = 0; index < count; ++index) {
+            storage.nodes_.emplace_back(right.storage_->nodes_[index], offset);
+        }
+        storage.nodes_.push_back(std::move(root_node));
+    } catch (...) {
+        while (storage.nodes_.size() > offset) {
+            storage.nodes_.pop_back();
+        }
+        throw;
+    }
+    storage.root_ = storage.nodes_.size() - 1;
+}
+
+}  // namespace ruvia

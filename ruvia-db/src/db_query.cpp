@@ -1046,10 +1046,10 @@ db_owned_expression db_owned_expression::make_raw_sql(std::span<const std::strin
 }
 
 db_owned_expression db_owned_expression::make_call(std::string_view function, std::span<const db_expr> args) {
-    return make_pg_call(function, args, {});
+    return make_named_call(function, args, {});
 }
 
-db_owned_expression db_owned_expression::make_pg_call(std::string_view function, std::span<const db_expr> args, std::span<const pg_named_argument> named) {
+db_owned_expression db_owned_expression::make_named_call(std::string_view function, std::span<const db_expr> args, std::span<const db_named_argument> named) {
     auto tree = allocate_tree();
     tree->nodes_.reserve(args.size() + named.size() + 1U);
     auto node = expression_nodes(*tree).call(db_node_kind::function, function, args, [&](const auto& arg) {
@@ -1415,7 +1415,7 @@ const detail::db_query_storage& db_query::storage() const {
     }
     return *storage_;
 }
-bool db_query::returns_rows() const {
+bool db_query::do_returns_rows() const {
     return storage().returns_rows();
 }
 void db_query::require_select_query() const {
@@ -1423,7 +1423,7 @@ void db_query::require_select_query() const {
         throw std::invalid_argument("subqueries require SELECT or VALUES; use a CTE for DML RETURNING");
     }
 }
-bool db_query::has_writes() const {
+bool db_query::do_has_writes() const {
     const auto& s = storage();
     // Every source/expression subquery passes require_select_query(). Only
     // active CTEs and set operands can carry writes; queries_ also owns retired
@@ -1437,10 +1437,10 @@ bool db_query::has_writes() const {
         return s.queries_.at(operand.query_).has_writes();
     });
 }
-bool db_query::has_where() const {
+bool db_query::do_has_where() const {
     return storage().predicate_ != no_db_node;
 }
-bool db_query::has_grouping() const {
+bool db_query::do_has_grouping() const {
     return !storage().groups_.empty() || storage().having_ != no_db_node;
 }
 std::size_t db_query::require_expression(db_expression expression) const {
@@ -1524,7 +1524,7 @@ void db_query::copy_cache(const db_query& source_value, detail::db_cache_shape s
     s.cache_id_ = source_value.cache_id();
     s.cache_shape_ = shape;
 }
-db_query& db_query::cache(const db_cache_options& options) {
+void db_query::do_cache(const db_cache_options& options) {
     if (options.duration_ && options.duration_->count() <= 0) {
         throw std::invalid_argument("cache duration must be positive");
     }
@@ -1537,7 +1537,6 @@ db_query& db_query::cache(const db_cache_options& options) {
         s.cache_id_.clear();
         s.cache_duration_.reset();
     }
-    return *this;
 }
 
 detail::db_query_node db_query::make_node(db_node_kind kind, std::span<const db_expression> args) const {
@@ -1680,17 +1679,15 @@ db_query& db_query::combine_clause_predicate(std::size_t& clause, db_binary_oper
     clause = clause == no_db_node ? term : binary(db_expression(storage_.get(), clause), op, db_expression(storage_.get(), term)).node_;
     return *this;
 }
-db_query& db_query::select(std::span<const db_selection> projections) {
+void db_query::do_select(std::span<const db_selection> projections) {
     auto nodes = bind_projections(projections);
     storage().projections_ = std::move(nodes);
-    return *this;
 }
-db_query& db_query::add_select(const db_selection& projection) {
+void db_query::do_add_select(const db_selection& projection) {
     const auto index = bind_projection(projection);
     storage().projections_.push_back(index);
-    return *this;
 }
-db_query& db_query::from(std::string_view table_value, std::string_view alias) {
+void db_query::do_from(std::string_view table_value, std::string_view alias) {
     detail::require_name(table_value, true);
     if (!alias.empty()) {
         detail::require_unqualified_name(alias);
@@ -1700,12 +1697,11 @@ db_query& db_query::from(std::string_view table_value, std::string_view alias) {
     source_value.name_ = table_value;
     source_value.alias_ = alias;
     s.source_ = std::move(source_value);
-    return *this;
 }
-db_query& db_query::from(const db_query& query, std::string_view alias, const db_source_options& options) {
-    return from(query.clone(), alias, options);
+void db_query::do_from(const db_query& query, std::string_view alias, const db_source_options& options) {
+    do_from(query.clone(), alias, options);
 }
-db_query& db_query::from(db_query&& query, std::string_view alias, const db_source_options& options) {
+void db_query::do_from(db_query&& query, std::string_view alias, const db_source_options& options) {
     detail::require_unqualified_name(alias);
     query.require_select_query();
     auto& s = storage();
@@ -1717,9 +1713,8 @@ db_query& db_query::from(db_query&& query, std::string_view alias, const db_sour
     detail::reserve_append(s.queries_, 1);
     s.queries_.push_back(adopt(std::move(query)));
     s.source_.emplace(std::move(source_value));
-    return *this;
 }
-db_query& db_query::from_function(const db_expr& function, std::string_view alias, const db_source_options& options) {
+void db_query::do_from_function(const db_expr& function, std::string_view alias, const db_source_options& options) {
     detail::require_unqualified_name(alias);
     const auto index = bind(function);
     auto& s = storage();
@@ -1729,14 +1724,11 @@ db_query& db_query::from_function(const db_expr& function, std::string_view alia
     source_value.alias_ = alias;
     detail::set_source_options(source_value, options);
     s.source_ = std::move(source_value);
-    return *this;
 }
-db_query& db_query::clear_source() {
+void db_query::do_clear_source() {
     storage().source_.reset();
-    return *this;
 }
-db_query& db_query::join(db_join_type type, std::string_view table_value, const db_expr& on, std::string_view alias, argument_list<std::string_view> using_column_list) {
-    const auto using_columns = using_column_list.span();
+void db_query::do_join(db_join_type type, std::string_view table_value, const db_expr& on, std::string_view alias, std::span<const std::string_view> using_columns) {
     detail::require_name(table_value, true);
     if (!alias.empty()) {
         detail::require_unqualified_name(alias);
@@ -1753,12 +1745,11 @@ db_query& db_query::join(db_join_type type, std::string_view table_value, const 
         join.using_columns_.emplace_back(name);
     }
     s.joins_.push_back(std::move(join));
-    return *this;
 }
-db_query& db_query::join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
-    return join(type, query.clone(), on, alias, options);
+void db_query::do_join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
+    do_join(type, query.clone(), on, alias, options);
 }
-db_query& db_query::join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
+void db_query::do_join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
     detail::require_unqualified_name(alias);
     const auto predicate = on.empty() ? no_db_node : bind(on);
     query.require_select_query();
@@ -1773,9 +1764,8 @@ db_query& db_query::join(db_join_type type, db_query&& query, const db_expr& on,
     detail::reserve_append(s.joins_, 1);
     s.queries_.push_back(adopt(std::move(query)));
     s.joins_.push_back(std::move(join_value));
-    return *this;
 }
-db_query& db_query::join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options) {
+void db_query::do_join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options) {
     detail::require_unqualified_name(alias);
     const auto function_id = bind(function);
     const auto predicate = on.empty() ? no_db_node : bind(on);
@@ -1786,104 +1776,88 @@ db_query& db_query::join_function(db_join_type type, const db_expr& function, co
     source_value.alias_ = alias;
     detail::set_source_options(source_value, options);
     s.joins_.emplace_back(type, std::move(source_value), predicate);
-    return *this;
 }
-db_query& db_query::where(const db_expr& predicate) {
+void db_query::do_where(const db_expr& predicate) {
     const auto index = bind(predicate);
     storage().predicate_ = index;
-    return *this;
 }
-db_query& db_query::and_where(const db_expr& predicate) {
-    return combine_clause_predicate(storage().predicate_, db_binary_operator::and_, predicate);
+void db_query::do_and_where(const db_expr& predicate) {
+    (void)combine_clause_predicate(storage().predicate_, db_binary_operator::and_, predicate);
 }
-db_query& db_query::or_where(const db_expr& predicate) {
-    return combine_clause_predicate(storage().predicate_, db_binary_operator::or_, predicate);
+void db_query::do_or_where(const db_expr& predicate) {
+    (void)combine_clause_predicate(storage().predicate_, db_binary_operator::or_, predicate);
 }
-db_query& db_query::clear_where() {
+void db_query::do_clear_where() {
     storage().predicate_ = no_db_node;
-    return *this;
 }
-db_query& db_query::group_by(argument_list<db_expr> expressions) {
-    auto nodes = bind_all(expressions.span());
+void db_query::do_group_by(std::span<const db_expr> expressions) {
+    auto nodes = bind_all(expressions);
     storage().groups_ = std::move(nodes);
-    return *this;
 }
-db_query& db_query::add_group_by(const db_expr& expression) {
+void db_query::do_add_group_by(const db_expr& expression) {
     const auto index = bind(expression);
     storage().groups_.push_back(index);
-    return *this;
 }
-db_query& db_query::having(const db_expr& predicate) {
+void db_query::do_having(const db_expr& predicate) {
     const auto index = bind(predicate);
     storage().having_ = index;
-    return *this;
 }
-db_query& db_query::and_having(const db_expr& predicate) {
-    return combine_clause_predicate(storage().having_, db_binary_operator::and_, predicate);
+void db_query::do_and_having(const db_expr& predicate) {
+    (void)combine_clause_predicate(storage().having_, db_binary_operator::and_, predicate);
 }
-db_query& db_query::or_having(const db_expr& predicate) {
-    return combine_clause_predicate(storage().having_, db_binary_operator::or_, predicate);
+void db_query::do_or_having(const db_expr& predicate) {
+    (void)combine_clause_predicate(storage().having_, db_binary_operator::or_, predicate);
 }
-db_query& db_query::clear_having() {
+void db_query::do_clear_having() {
     storage().having_ = no_db_node;
-    return *this;
 }
-db_query& db_query::order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+void db_query::do_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
     const auto index = bind(expression);
     auto& s = storage();
     s.orders_.reserve(1);
     s.orders_.clear();
     s.orders_.push_back({index, direction, nulls});
-    return *this;
 }
-db_query& db_query::add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+void db_query::do_add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
     const auto index = bind(expression);
     storage().orders_.push_back({index, direction, nulls});
-    return *this;
 }
-db_query& db_query::clear_order() {
+void db_query::do_clear_order() {
     storage().orders_.clear();
-    return *this;
 }
-db_query& db_query::limit(std::optional<query_row_count> count) {
+void db_query::do_limit(std::optional<query_row_count> count) {
     storage().limit_ = count ? std::optional<std::uint64_t>(count->value()) : std::nullopt;
-    return *this;
 }
 db_query& db_query::set_limit_value(std::uint64_t count) {
     storage().limit_ = count;
     return *this;
 }
-db_query& db_query::offset(std::optional<query_row_count> count) {
+void db_query::do_offset(std::optional<query_row_count> count) {
     storage().offset_ = count ? std::optional<std::uint64_t>(count->value()) : std::nullopt;
-    return *this;
 }
 db_query& db_query::set_offset_value(std::uint64_t count) {
     storage().offset_ = count;
     return *this;
 }
-db_query& db_query::distinct(bool enabled) {
+void db_query::do_distinct(bool enabled) {
     auto& s = storage();
     s.distinct_ = enabled;
     s.distinct_on_.clear();
-    return *this;
 }
-db_query& db_query::distinct_on(argument_list<db_expr> expressions) {
-    if (expressions.span().empty()) {
+void db_query::do_distinct_on(std::span<const db_expr> expressions) {
+    if (expressions.empty()) {
         throw std::invalid_argument("DISTINCT ON requires an expression");
     }
-    auto nodes = bind_all(expressions.span());
+    auto nodes = bind_all(expressions);
     auto& s = storage();
     s.distinct_on_ = std::move(nodes);
     s.distinct_ = false;
-    return *this;
 }
-db_query& db_query::returning(argument_list<db_selection> expressions) {
-    auto nodes = bind_projections(expressions.span());
+void db_query::do_returning(std::span<const db_selection> expressions) {
+    auto nodes = bind_projections(expressions);
     storage().returning_ = std::move(nodes);
-    return *this;
 }
-db_query& db_query::insert_into(std::string_view table_value, argument_list<std::string_view> column_list, std::string_view alias) {
-    const auto columns = column_list.span();
+void db_query::do_insert_into(std::string_view table_value, std::span<const std::string_view> columns, std::string_view alias) {
     detail::require_name(table_value, true);
     if (!alias.empty()) {
         detail::require_unqualified_name(alias);
@@ -1912,21 +1886,19 @@ db_query& db_query::insert_into(std::string_view table_value, argument_list<std:
     s.target_alias_.swap(target_alias);
     s.columns_.swap(staged_columns);
     s.kind_ = db_query_kind::insert;
-    return *this;
 }
-db_query& db_query::values(argument_list<db_expr> row) {
+void db_query::do_values(std::span<const db_expr> row) {
     auto& s = storage();
     if (s.kind_ != db_query_kind::select && s.kind_ != db_query_kind::values && s.kind_ != db_query_kind::insert) {
         throw std::invalid_argument("VALUES requires an INSERT or a values query");
     }
-    auto values = bind_all(row.span());
+    auto values = bind_all(row);
     s.rows_.push_back(std::move(values));
     if (s.kind_ != db_query_kind::insert) {
         s.kind_ = db_query_kind::values;
     }
-    return *this;
 }
-db_query& db_query::insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) {
+void db_query::do_insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) {
     auto& s = storage();
     if (s.kind_ != db_query_kind::insert || s.insert_query_ != no_db_node) {
         throw std::invalid_argument("named INSERT rows require an INSERT without SELECT");
@@ -1993,12 +1965,11 @@ db_query& db_query::insert_rows(std::span<const std::string_view> columns, std::
     for (auto& row : rows) {
         s.rows_.push_back(std::move(row));
     }
-    return *this;
 }
-db_query& db_query::insert_from(const db_query& query) {
-    return insert_from(query.clone());
+void db_query::do_insert_from(const db_query& query) {
+    do_insert_from(query.clone());
 }
-db_query& db_query::insert_from(db_query&& query) {
+void db_query::do_insert_from(db_query&& query) {
     if (storage().kind_ != db_query_kind::insert || !storage().rows_.empty()) {
         throw std::invalid_argument("INSERT SELECT requires an INSERT target without VALUES");
     }
@@ -2008,7 +1979,6 @@ db_query& db_query::insert_from(db_query&& query) {
     detail::reserve_append(s.queries_, 1);
     s.queries_.push_back(adopt(std::move(query)));
     s.insert_query_ = index;
-    return *this;
 }
 db_query& db_query::on_conflict(const db_conflict_options& conflict) {
     auto& s = storage();
@@ -2065,7 +2035,7 @@ db_query& db_query::on_conflict(const db_conflict_options& conflict) {
     s.conflict_ = std::move(owned);
     return *this;
 }
-db_query& db_query::update(std::string_view table_value, std::string_view alias) {
+void db_query::do_update(std::string_view table_value, std::string_view alias) {
     detail::require_name(table_value, true);
     if (!alias.empty()) {
         detail::require_unqualified_name(alias);
@@ -2075,9 +2045,8 @@ db_query& db_query::update(std::string_view table_value, std::string_view alias)
     s.kind_ = db_query_kind::update;
     s.target_ = table_value;
     s.target_alias_ = alias;
-    return *this;
 }
-db_query& db_query::set(std::string_view column, const db_expr& value) {
+void db_query::do_set(std::string_view column, const db_expr& value) {
     detail::require_name(column);
     const auto expression = bind(value);
     auto& s = storage();
@@ -2087,18 +2056,18 @@ db_query& db_query::set(std::string_view column, const db_expr& value) {
     for (auto& existing : s.assignments_) {
         if (existing.column_ == column) {
             existing.expression_ = expression;
-            return *this;
+            return;
         }
     }
     s.assignments_.emplace_back(column, expression);
-    return *this;
 }
-db_query& db_query::set(const db_assignment& assignment) {
-    return set(assignment.column_, assignment.value_);
+void db_query::do_set(const db_assignment& assignment) {
+    do_set(assignment.column_, assignment.value_);
 }
-db_query& db_query::set(std::span<const db_assignment> assignments) {
+void db_query::do_set(std::span<const db_assignment> assignments) {
     if (assignments.size() == 1) {
-        return set(assignments.front());
+        do_set(assignments.front());
+        return;
     }
     auto& s = storage();
     if (s.kind_ != db_query_kind::update) {
@@ -2137,21 +2106,20 @@ db_query& db_query::set(std::span<const db_assignment> assignments) {
             s.assignments_.push_back(std::move(prepared[index]));
         }
     }
-    return *this;
 }
-db_query& db_query::update_from(std::string_view table_value, std::string_view alias) {
+void db_query::do_update_from(std::string_view table_value, std::string_view alias) {
     if (storage().kind_ != db_query_kind::update) {
         throw std::invalid_argument("UPDATE FROM requires an UPDATE");
     }
-    return from(table_value, alias);
+    do_from(table_value, alias);
 }
-db_query& db_query::update_from(const db_query& query, std::string_view alias) {
+void db_query::do_update_from(const db_query& query, std::string_view alias) {
     if (storage().kind_ != db_query_kind::update) {
         throw std::invalid_argument("UPDATE FROM requires an UPDATE");
     }
-    return from(query, alias);
+    do_from(query, alias, {});
 }
-db_query& db_query::delete_from(std::string_view table_value, std::string_view alias) {
+void db_query::do_delete_from(std::string_view table_value, std::string_view alias) {
     detail::require_name(table_value, true);
     if (!alias.empty()) {
         detail::require_unqualified_name(alias);
@@ -2161,21 +2129,20 @@ db_query& db_query::delete_from(std::string_view table_value, std::string_view a
     s.kind_ = db_query_kind::delete_;
     s.target_ = table_value;
     s.target_alias_ = alias;
-    return *this;
 }
-db_query& db_query::delete_using(std::string_view table_value, std::string_view alias) {
+void db_query::do_delete_using(std::string_view table_value, std::string_view alias) {
     if (storage().kind_ != db_query_kind::delete_) {
         throw std::invalid_argument("DELETE USING requires a DELETE");
     }
-    return from(table_value, alias);
+    do_from(table_value, alias);
 }
-db_query& db_query::delete_using(const db_query& query, std::string_view alias) {
+void db_query::do_delete_using(const db_query& query, std::string_view alias) {
     if (storage().kind_ != db_query_kind::delete_) {
         throw std::invalid_argument("DELETE USING requires a DELETE");
     }
-    return from(query, alias);
+    do_from(query, alias, {});
 }
-db_query& db_query::lock(const db_lock_options& options) {
+void db_query::do_lock(const db_lock_options& options) {
     if (options.nowait_ && options.skip_locked_) {
         throw std::invalid_argument("NOWAIT and SKIP LOCKED are mutually exclusive");
     }
@@ -2184,22 +2151,19 @@ db_query& db_query::lock(const db_lock_options& options) {
     }
     detail::db_stored_lock lock_value(options);
     storage().lock_.emplace(std::move(lock_value));
-    return *this;
 }
-db_query& db_query::clear_lock() {
+void db_query::do_clear_lock() {
     storage().lock_.reset();
-    return *this;
 }
-db_query& db_query::with(std::string_view name, const db_query& query, const db_cte_options& options) {
-    return with(name, query.clone(), options);
+void db_query::do_with(std::string_view name, const db_query& query, const db_cte_options& options) {
+    do_with(name, query.clone(), options);
 }
-db_query& db_query::with(std::string_view name, db_query&& query, const db_cte_options& options) {
+void db_query::do_with(std::string_view name, db_query&& query, const db_cte_options& options) {
     auto& s = storage();
     detail::validate_cte(s, name, options.columns_.view());
     auto cte = detail::prepare_cte(s, name, options.recursive_, options.materialization_, options.columns_.view());
     s.queries_.push_back(adopt(std::move(query)));
     s.ctes_.push_back(std::move(cte));
-    return *this;
 }
 void db_query::with_columns(std::string_view name, const db_query& query, db_materialization materialization, std::span<const std::string> columns) {
     auto& s = storage();
@@ -2208,10 +2172,10 @@ void db_query::with_columns(std::string_view name, const db_query& query, db_mat
     s.queries_.push_back(query.clone());
     s.ctes_.push_back(std::move(cte));
 }
-db_query& db_query::combine(db_set_operation operation, const db_query& query) {
-    return combine(operation, query.clone());
+void db_query::do_combine(db_set_operation operation, const db_query& query) {
+    do_combine(operation, query.clone());
 }
-db_query& db_query::combine(db_set_operation operation, db_query&& query) {
+void db_query::do_combine(db_set_operation operation, db_query&& query) {
     auto& s = storage();
     if ((s.kind_ != db_query_kind::select && s.kind_ != db_query_kind::values) || (query.storage().kind_ != db_query_kind::select && query.storage().kind_ != db_query_kind::values)) {
         throw std::invalid_argument("set operations require SELECT or VALUES queries");
@@ -2221,7 +2185,6 @@ db_query& db_query::combine(db_set_operation operation, db_query&& query) {
     detail::reserve_append(s.set_operations_, 1);
     s.queries_.push_back(adopt(std::move(query)));
     s.set_operations_.push_back({operation, index});
-    return *this;
 }
 db_statement& db_statement::operator=(db_statement&& other) noexcept {
     if (this != &other) {

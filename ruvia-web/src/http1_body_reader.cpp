@@ -564,7 +564,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read_chunked
             co_return ::ruvia::as_bytes(output->bytes());
         }
         if (const auto* trailers = result_value.get_if<http1_body_trailers>()) {
-            if (trailers_.append_received(trailers->fields()).has_value()) {
+            if (trailers_.append_received(trailers->fields()) != http_request_trailer_status::accepted) {
                 throw std::logic_error("HTTP/1 decoder published invalid request trailers");
             }
             continue;

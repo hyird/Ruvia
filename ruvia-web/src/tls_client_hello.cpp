@@ -5,11 +5,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <openssl/evp.h>
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
@@ -18,258 +23,81 @@
 namespace ruvia {
 namespace {
 
-[[nodiscard]] constexpr std::uint32_t rotl32(std::uint32_t value, unsigned int shift) noexcept {
-    return (value << shift) | (value >> (32U - shift));
-}
-
-[[nodiscard]] constexpr std::uint32_t rotr32(std::uint32_t value, unsigned int shift) noexcept {
-    return (value >> shift) | (value << (32U - shift));
-}
-
-class md5_hasher final {
+template <std::size_t digest_bytes>
+class evp_digest_hasher final {
 public:
-    void update(std::string_view input) noexcept {
+    evp_digest_hasher() :
+        ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
+        if (!ctx_ || EVP_DigestInit_ex(ctx_.get(), algorithm(), nullptr) != 1) {
+            throw std::bad_alloc();
+        }
+    }
+
+    void update(std::string_view input) {
         if (input.empty()) {
             return;
         }
-        total_bytes_ += input.size();
-        const auto* data = reinterpret_cast<const std::uint8_t*>(input.data());
-        std::size_t rem = input.size();
-        if (buffered_ != 0U) {
-            const std::size_t take = (std::min)(rem, 64U - buffered_);
-            std::memcpy(block_.data() + buffered_, data, take);
-            buffered_ += take;
-            data += take;
-            rem -= take;
-            if (buffered_ == 64U) {
-                process_block(block_.data());
-                buffered_ = 0;
+        if (buffered_ != 0U && buffered_ + input.size() >= buffer_.size()) {
+            flush_buffer();
+        }
+        if (input.size() >= buffer_.size()) {
+            if (EVP_DigestUpdate(ctx_.get(), input.data(), input.size()) != 1) {
+                throw std::runtime_error("OpenSSL EVP_DigestUpdate failed");
             }
+            return;
         }
-        while (rem >= 64U) {
-            process_block(data);
-            data += 64U;
-            rem -= 64U;
-        }
-        if (rem != 0U) {
-            std::memcpy(block_.data(), data, rem);
-            buffered_ = rem;
+        std::memcpy(buffer_.data() + buffered_, input.data(), input.size());
+        buffered_ += input.size();
+    }
+
+    void update_char(char ch) {
+        buffer_[buffered_++] = ch;
+        if (buffered_ == buffer_.size()) {
+            flush_buffer();
         }
     }
 
-    void update_char(char ch) noexcept {
-        ++total_bytes_;
-        block_[buffered_++] = static_cast<std::uint8_t>(ch);
-        if (buffered_ == 64U) {
-            process_block(block_.data());
-            buffered_ = 0;
+    [[nodiscard]] std::array<char, digest_bytes * 2U> finish_hex() {
+        flush_buffer();
+        std::array<std::uint8_t, digest_bytes> digest{};
+        unsigned int written = 0;
+        if (EVP_DigestFinal_ex(ctx_.get(), digest.data(), &written) != 1 || written != digest_bytes) {
+            throw std::runtime_error("OpenSSL EVP_DigestFinal_ex failed");
         }
-    }
-
-    [[nodiscard]] std::array<char, 32> finish_hex() noexcept {
-        block_[buffered_++] = 0x80U;
-        if (buffered_ > 56U) {
-            if (buffered_ < 64U) {
-                std::memset(block_.data() + buffered_, 0, 64U - buffered_);
-            }
-            process_block(block_.data());
-            buffered_ = 0;
-        }
-        if (buffered_ < 56U) {
-            std::memset(block_.data() + buffered_, 0, 56U - buffered_);
-        }
-        const std::uint64_t bit_len = total_bytes_ * 8U;
-        for (std::size_t i = 0; i < 8U; ++i) {
-            block_[56U + i] = static_cast<std::uint8_t>((bit_len >> (i * 8U)) & 0xffU);
-        }
-        process_block(block_.data());
-
-        std::array<std::uint8_t, 16> digest{};
-        const std::array<std::uint32_t, 4> words = {a0_, b0_, c0_, d0_};
-        for (std::size_t i = 0; i < 4U; ++i) {
-            digest[i * 4U] = static_cast<std::uint8_t>(words[i] & 0xffU);
-            digest[i * 4U + 1U] = static_cast<std::uint8_t>((words[i] >> 8U) & 0xffU);
-            digest[i * 4U + 2U] = static_cast<std::uint8_t>((words[i] >> 16U) & 0xffU);
-            digest[i * 4U + 3U] = static_cast<std::uint8_t>((words[i] >> 24U) & 0xffU);
-        }
-        std::array<char, 32> out{};
+        std::array<char, digest_bytes * 2U> out{};
         (void)encode_lower_hex(out, as_bytes(std::span<const std::uint8_t>(digest)));
         return out;
     }
 
 private:
-    void process_block(const std::uint8_t* block) noexcept {
-        static constexpr std::array<std::uint32_t, 64> k_table = {0xd76aa478U, 0xe8c7b756U, 0x242070dbU, 0xc1bdceeeU, 0xf57c0fafU, 0x4787c62aU, 0xa8304613U, 0xfd469501U, 0x698098d8U, 0x8b44f7afU, 0xffff5bb1U, 0x895cd7beU, 0x6b901122U, 0xfd987193U, 0xa679438eU, 0x49b40821U, 0xf61e2562U, 0xc040b340U, 0x265e5a51U, 0xe9b6c7aaU, 0xd62f105dU, 0x02441453U, 0xd8a1e681U, 0xe7d3fbc8U, 0x21e1cde6U, 0xc33707d6U, 0xf4d50d87U, 0x455a14edU, 0xa9e3e905U, 0xfcefa3f8U, 0x676f02d9U, 0x8d2a4c8aU, 0xfffa3942U, 0x8771f681U, 0x6d9d6122U, 0xfde5380cU, 0xa4beea44U, 0x4bdecfa9U, 0xf6bb4b60U, 0xbebfbc70U, 0x289b7ec6U, 0xeaa127faU, 0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U, 0xf4292244U, 0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U, 0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U};
-        static constexpr std::array<unsigned int, 64> s_table = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
-
-        std::array<std::uint32_t, 16> m{};
-        for (std::size_t i = 0; i < 16U; ++i) {
-            m[i] = static_cast<std::uint32_t>(block[i * 4U]) | (static_cast<std::uint32_t>(block[i * 4U + 1U]) << 8U) | (static_cast<std::uint32_t>(block[i * 4U + 2U]) << 16U) | (static_cast<std::uint32_t>(block[i * 4U + 3U]) << 24U);
+    [[nodiscard]] static const EVP_MD* algorithm() noexcept {
+        if constexpr (digest_bytes == 16U) {
+            return EVP_md5();
+        } else {
+            static_assert(digest_bytes == 32U);
+            return EVP_sha256();
         }
-        std::uint32_t a = a0_;
-        std::uint32_t b = b0_;
-        std::uint32_t c = c0_;
-        std::uint32_t d = d0_;
-        for (std::size_t i = 0; i < 64U; ++i) {
-            std::uint32_t f = 0;
-            std::size_t g = 0;
-            if (i < 16U) {
-                f = (b & c) | ((~b) & d);
-                g = i;
-            } else if (i < 32U) {
-                f = (d & b) | ((~d) & c);
-                g = (5U * i + 1U) % 16U;
-            } else if (i < 48U) {
-                f = b ^ c ^ d;
-                g = (3U * i + 5U) % 16U;
-            } else {
-                f = c ^ (b | (~d));
-                g = (7U * i) % 16U;
-            }
-            const std::uint32_t temp = d;
-            d = c;
-            c = b;
-            b = b + rotl32(a + f + k_table[i] + m[g], s_table[i]);
-            a = temp;
-        }
-        a0_ += a;
-        b0_ += b;
-        c0_ += c;
-        d0_ += d;
     }
 
-    std::uint32_t a0_{0x67452301U};
-    std::uint32_t b0_{0xefcdab89U};
-    std::uint32_t c0_{0x98badcfeU};
-    std::uint32_t d0_{0x10325476U};
-    std::array<std::uint8_t, 64> block_{};
-    std::size_t buffered_{0};
-    std::uint64_t total_bytes_{0};
-};
-
-class sha256_hasher final {
-public:
-    void update(std::string_view input) noexcept {
-        if (input.empty()) {
+    void flush_buffer() {
+        if (buffered_ == 0U) {
             return;
         }
-        total_bytes_ += input.size();
-        const auto* data = reinterpret_cast<const std::uint8_t*>(input.data());
-        std::size_t rem = input.size();
-        if (buffered_ != 0U) {
-            const std::size_t take = (std::min)(rem, 64U - buffered_);
-            std::memcpy(block_.data() + buffered_, data, take);
-            buffered_ += take;
-            data += take;
-            rem -= take;
-            if (buffered_ == 64U) {
-                process_block(block_.data());
-                buffered_ = 0;
-            }
+        if (EVP_DigestUpdate(ctx_.get(), buffer_.data(), buffered_) != 1) {
+            throw std::runtime_error("OpenSSL EVP_DigestUpdate failed");
         }
-        while (rem >= 64U) {
-            process_block(data);
-            data += 64U;
-            rem -= 64U;
-        }
-        if (rem != 0U) {
-            std::memcpy(block_.data(), data, rem);
-            buffered_ = rem;
-        }
+        buffered_ = 0U;
     }
 
-    void update_char(char ch) noexcept {
-        ++total_bytes_;
-        block_[buffered_++] = static_cast<std::uint8_t>(ch);
-        if (buffered_ == 64U) {
-            process_block(block_.data());
-            buffered_ = 0;
-        }
-    }
-
-    [[nodiscard]] std::array<char, 64> finish_hex() noexcept {
-        block_[buffered_++] = 0x80U;
-        if (buffered_ > 56U) {
-            if (buffered_ < 64U) {
-                std::memset(block_.data() + buffered_, 0, 64U - buffered_);
-            }
-            process_block(block_.data());
-            buffered_ = 0;
-        }
-        if (buffered_ < 56U) {
-            std::memset(block_.data() + buffered_, 0, 56U - buffered_);
-        }
-        const std::uint64_t bit_len = total_bytes_ * 8U;
-        for (std::size_t i = 0; i < 8U; ++i) {
-            block_[63U - i] = static_cast<std::uint8_t>((bit_len >> (i * 8U)) & 0xffU);
-        }
-        process_block(block_.data());
-
-        std::array<std::uint8_t, 32> digest{};
-        for (std::size_t i = 0; i < 8U; ++i) {
-            for (std::size_t b = 0; b < 4U; ++b) {
-                digest[i * 4U + b] = static_cast<std::uint8_t>((state_[i] >> ((3U - b) * 8U)) & 0xffU);
-            }
-        }
-        std::array<char, 64> out{};
-        (void)encode_lower_hex(out, as_bytes(std::span<const std::uint8_t>(digest)));
-        return out;
-    }
-
-private:
-    void process_block(const std::uint8_t* block) noexcept {
-        static constexpr std::array<std::uint32_t, 64> k_table = {0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U, 0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U};
-
-        std::array<std::uint32_t, 64> w{};
-        for (std::size_t i = 0; i < 16U; ++i) {
-            w[i] = (static_cast<std::uint32_t>(block[i * 4U]) << 24U) | (static_cast<std::uint32_t>(block[i * 4U + 1U]) << 16U) | (static_cast<std::uint32_t>(block[i * 4U + 2U]) << 8U) | static_cast<std::uint32_t>(block[i * 4U + 3U]);
-        }
-        for (std::size_t i = 16U; i < 64U; ++i) {
-            const std::uint32_t s0 = rotr32(w[i - 15U], 7) ^ rotr32(w[i - 15U], 18) ^ (w[i - 15U] >> 3U);
-            const std::uint32_t s1 = rotr32(w[i - 2U], 17) ^ rotr32(w[i - 2U], 19) ^ (w[i - 2U] >> 10U);
-            w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
-        }
-        std::uint32_t a = state_[0];
-        std::uint32_t b = state_[1];
-        std::uint32_t c = state_[2];
-        std::uint32_t d = state_[3];
-        std::uint32_t e = state_[4];
-        std::uint32_t f = state_[5];
-        std::uint32_t g = state_[6];
-        std::uint32_t h = state_[7];
-        for (std::size_t i = 0; i < 64U; ++i) {
-            const std::uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-            const std::uint32_t ch = (e & f) ^ ((~e) & g);
-            const std::uint32_t temp1 = h + s1 + ch + k_table[i] + w[i];
-            const std::uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-            const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const std::uint32_t temp2 = s0 + maj;
-            h = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-        }
-        state_[0] += a;
-        state_[1] += b;
-        state_[2] += c;
-        state_[3] += d;
-        state_[4] += e;
-        state_[5] += f;
-        state_[6] += g;
-        state_[7] += h;
-    }
-
-    std::array<std::uint32_t, 8> state_{0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
-    std::array<std::uint8_t, 64> block_{};
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_;
+    std::array<char, 64> buffer_{};
     std::size_t buffered_{0};
-    std::uint64_t total_bytes_{0};
 };
 
-[[nodiscard]] std::array<char, 32> md5_hex_lower(std::string_view input) noexcept {
+using md5_hasher = evp_digest_hasher<16>;
+using sha256_hasher = evp_digest_hasher<32>;
+
+[[nodiscard]] std::array<char, 32> md5_hex_lower(std::string_view input) {
     md5_hasher hasher;
     hasher.update(input);
     return hasher.finish_hex();
@@ -279,7 +107,7 @@ void sink_push(std::string& out, char ch) {
     out.push_back(ch);
 }
 
-void sink_push(md5_hasher& out, char ch) noexcept {
+void sink_push(md5_hasher& out, char ch) {
     out.update_char(ch);
 }
 
@@ -287,7 +115,7 @@ void sink_append(std::string& out, std::string_view sv) {
     out.append(sv);
 }
 
-void sink_append(md5_hasher& out, std::string_view sv) noexcept {
+void sink_append(md5_hasher& out, std::string_view sv) {
     out.update(sv);
 }
 
@@ -351,7 +179,7 @@ void emit_peetprint_bytes(sink_type& out, std::uint16_t legacy_version, std::spa
     emit_decimal_list(out, signature_algorithms);
 }
 
-void hash_hex_u16(sha256_hasher& hasher, std::uint16_t value) noexcept {
+void hash_hex_u16(sha256_hasher& hasher, std::uint16_t value) {
     const std::array<char, 4> digits = {
         lower_hex_digit(value >> 12U),
         lower_hex_digit(value >> 8U),

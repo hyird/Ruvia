@@ -286,11 +286,9 @@ class redis_literal final {
 
 public:
     redis_literal() noexcept = default;
-    explicit redis_literal(std::nullptr_t) noexcept {}
-    explicit redis_literal(std::string_view value) :
-        storage_(std::in_place_type<std::string>, value) {}
-    explicit redis_literal(const char* value) :
-        redis_literal(value ? std::string_view(value) : throw std::invalid_argument("Redis predicate text must not be null")) {}
+    explicit redis_literal(std::nullptr_t) noexcept;
+    explicit redis_literal(std::string_view value);
+    explicit redis_literal(const char* value);
     template <typename value_type>
         requires std::is_same_v<value_type, bool>
     explicit redis_literal(value_type value) :
@@ -313,22 +311,12 @@ public:
             storage_.emplace<double>(checked_model_float<double>(value));
         }
     }
-    explicit redis_literal(const string& value) :
-        redis_literal(value.view()) {}
-    explicit redis_literal(const bytes& value) :
-        redis_literal(as_chars(value.view())) {}
-    explicit redis_literal(byte_view value) :
-        redis_literal(as_chars(value)) {}
-    explicit redis_literal(const uuid& value) :
-        storage_(std::in_place_type<std::string>, value.to_string()) {}
-    explicit redis_literal(const decimal& value) :
-        storage_(std::in_place_type<std::string>, value.to_string()) {}
-    explicit redis_literal(civil_date value) {
-        std::string rendered;
-        rendered.reserve(10);
-        append_civil_date(rendered, value);
-        storage_.emplace<std::string>(std::move(rendered));
-    }
+    explicit redis_literal(const string& value);
+    explicit redis_literal(const bytes& value);
+    explicit redis_literal(byte_view value);
+    explicit redis_literal(const uuid& value);
+    explicit redis_literal(const decimal& value);
+    explicit redis_literal(civil_date value);
     template <typename timestamp_type>
         requires is_chrono_timestamp<timestamp_type>
     explicit redis_literal(timestamp_type value) {
@@ -346,28 +334,14 @@ public:
     redis_literal(const redis_literal&) = default;
     redis_literal& operator=(const redis_literal&) = delete;
 
-    redis_literal_kind kind() const noexcept {
-        return static_cast<redis_literal_kind>(storage_.index());
-    }
-    std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get<std::string>(storage_);
-    }
+    [[nodiscard]] redis_literal_kind kind() const noexcept;
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view text() const&& = delete;
-    std::int64_t signed_value() const noexcept {
-        return std::get<std::int64_t>(storage_);
-    }
-    std::uint64_t unsigned_value() const noexcept {
-        return std::get<std::uint64_t>(storage_);
-    }
-    float float32_value() const noexcept {
-        return std::get<float>(storage_);
-    }
-    double real_value() const noexcept {
-        return std::get<double>(storage_);
-    }
-    bool boolean_value() const noexcept {
-        return std::get<bool>(storage_);
-    }
+    [[nodiscard]] std::int64_t signed_value() const noexcept;
+    [[nodiscard]] std::uint64_t unsigned_value() const noexcept;
+    [[nodiscard]] float float32_value() const noexcept;
+    [[nodiscard]] double real_value() const noexcept;
+    [[nodiscard]] bool boolean_value() const noexcept;
 
 private:
     storage_type storage_;
@@ -376,10 +350,6 @@ private:
 template <typename value_type>
 concept redis_predicate_argument = requires(value_type&& value) { redis_literal(std::forward<value_type>(value)); };
 
-// Only redis_field_reference creates leaves, and only redis_predicate combines
-// them, so the tree has exactly these shapes: a comparison or IN is a binary
-// node {field, literal} or {field, list}, BETWEEN is {field, lower, upper}, a
-// list holds literals, and logical AND/OR is a binary node of two predicates.
 struct redis_predicate_node final {
     enum class kind_type : std::uint8_t { field,
         literal,
@@ -388,22 +358,9 @@ struct redis_predicate_node final {
         list,
         logical_not };
 
-    explicit redis_predicate_node(kind_type kind) noexcept :
-        kind_(kind) {}
-    explicit redis_predicate_node(redis_literal&& value) noexcept :
-        kind_(kind_type::literal),
-        literal_(std::move(value)) {}
-    redis_predicate_node(const redis_predicate_node& other, std::size_t offset = 0) :
-        kind_(other.kind_),
-        binary_(other.binary_),
-        field_(other.field_),
-        entity_prefix_(other.entity_prefix_),
-        literal_(other.literal_),
-        operands_(other.operands_) {
-        for (auto& operand : operands_) {
-            operand += offset;
-        }
-    }
+    explicit redis_predicate_node(kind_type kind) noexcept;
+    explicit redis_predicate_node(redis_literal&& value) noexcept;
+    redis_predicate_node(const redis_predicate_node& other, std::size_t offset = 0);
     redis_predicate_node(redis_predicate_node&&) noexcept = default;
     redis_predicate_node& operator=(redis_predicate_node&&) = delete;
     redis_predicate_node& operator=(const redis_predicate_node&) = delete;
@@ -416,18 +373,11 @@ struct redis_predicate_node final {
 };
 
 struct redis_predicate_storage final {
-    explicit redis_predicate_storage(std::size_t initial_capacity = 0) {
-        if (initial_capacity != 0) {
-            nodes_.reserve(initial_capacity);
-        }
-    }
+    explicit redis_predicate_storage(std::size_t initial_capacity = 0);
     redis_predicate_storage(const redis_predicate_storage&) = default;
     std::vector<redis_predicate_node> nodes_;
     std::size_t root_{};
-    std::size_t add(redis_predicate_node::kind_type kind) {
-        nodes_.emplace_back(kind);
-        return nodes_.size() - 1;
-    }
+    std::size_t add(redis_predicate_node::kind_type kind);
     template <redis_predicate_argument value_type>
     std::size_t add_value(value_type&& value) {
         redis_literal literal(std::forward<value_type>(value));
@@ -498,22 +448,8 @@ struct redis_mapping final {
     std::vector<redis_index_definition> indexes_;
     std::vector<redis_index_kind> column_index_kinds_;
 
-    [[nodiscard]] redis_index_kind index_kind(std::string_view column) const noexcept {
-        for (const auto& index : indexes_) {
-            if (index.column_ == column) {
-                return index.kind_;
-            }
-        }
-        return redis_index_kind{};
-    }
-    [[nodiscard]] bool sortable(std::string_view column) const noexcept {
-        for (const auto& index : indexes_) {
-            if (index.column_ == column) {
-                return index.sortable_;
-            }
-        }
-        return false;
-    }
+    [[nodiscard]] redis_index_kind index_kind(std::string_view column) const noexcept;
+    [[nodiscard]] bool sortable(std::string_view column) const noexcept;
 };
 
 // `columns` must be the entity's static descriptor table.
@@ -673,94 +609,25 @@ struct redis_predicate_access;
 class redis_predicate final {
 public:
     redis_predicate() noexcept = default;
-    redis_predicate(const redis_predicate& other) {
-        if (other.storage_) {
-            storage_ = std::make_unique<detail::redis_predicate_storage>(*other.storage_);
-        }
-    }
-    redis_predicate& operator=(const redis_predicate& other) {
-        if (this != &other) {
-            *this = redis_predicate(other);
-        }
-        return *this;
-    }
+    redis_predicate(const redis_predicate& other);
+    redis_predicate& operator=(const redis_predicate& other);
     redis_predicate(redis_predicate&&) noexcept = default;
     redis_predicate& operator=(redis_predicate&&) noexcept = default;
-    [[nodiscard]] bool empty() const noexcept {
-        return storage_ == nullptr;
-    }
-    redis_predicate& and_where(const redis_predicate& other) {
-        return combine(detail::redis_binary_operator::logical_and, other);
-    }
-    redis_predicate& or_where(const redis_predicate& other) {
-        return combine(detail::redis_binary_operator::logical_or, other);
-    }
-    friend redis_predicate operator&&(redis_predicate left, const redis_predicate& right) {
-        left.append(detail::redis_binary_operator::logical_and, right);
-        return left;
-    }
-    friend redis_predicate operator||(redis_predicate left, const redis_predicate& right) {
-        left.append(detail::redis_binary_operator::logical_or, right);
-        return left;
-    }
-    [[nodiscard]] redis_predicate operator!() const {
-        if (empty()) {
-            throw std::invalid_argument("cannot negate an empty Redis predicate");
-        }
-        redis_predicate result(*this);
-        auto& storage = *result.storage_;
-        const auto operand = storage.root_;
-        storage.root_ = storage.add(detail::redis_predicate_node::kind_type::logical_not);
-        storage.nodes_[storage.root_].operands_ = {operand};
-        return result;
-    }
+    ~redis_predicate() = default;
+    [[nodiscard]] bool empty() const noexcept;
+    redis_predicate& and_where(const redis_predicate& other);
+    redis_predicate& or_where(const redis_predicate& other);
+    friend redis_predicate operator&&(redis_predicate left, const redis_predicate& right);
+    friend redis_predicate operator||(redis_predicate left, const redis_predicate& right);
+    [[nodiscard]] redis_predicate operator!() const;
 
 private:
     template <typename, fixed_string>
     friend class redis_field_reference;
     friend struct detail::redis_predicate_access;
-    static redis_predicate create(std::size_t initial_capacity = 0) {
-        redis_predicate result;
-        result.storage_ = std::make_unique<detail::redis_predicate_storage>(initial_capacity);
-        return result;
-    }
-    redis_predicate& combine(detail::redis_binary_operator operation, const redis_predicate& other) {
-        if (other.empty()) {
-            throw std::invalid_argument("cannot combine empty Redis predicates");
-        }
-        if (empty()) {
-            *this = other;
-        } else {
-            append(operation, other);
-        }
-        return *this;
-    }
-    void append(detail::redis_binary_operator operation, const redis_predicate& right) {
-        if (empty() || right.empty()) {
-            throw std::invalid_argument("cannot combine empty Redis predicates");
-        }
-        auto& storage = *storage_;
-        const auto left_root = storage.root_;
-        const auto offset = storage.nodes_.size();
-        const auto right_root = right.storage_->root_ + offset;
-        const auto count = right.storage_->nodes_.size();
-        detail::redis_predicate_node root_node(detail::redis_predicate_node::kind_type::binary);
-        root_node.binary_ = operation;
-        root_node.operands_ = {left_root, right_root};
-        storage.nodes_.reserve(offset + count + 1);
-        try {
-            for (std::size_t index = 0; index < count; ++index) {
-                storage.nodes_.emplace_back(right.storage_->nodes_[index], offset);
-            }
-            storage.nodes_.push_back(std::move(root_node));
-        } catch (...) {
-            while (storage.nodes_.size() > offset) {
-                storage.nodes_.pop_back();
-            }
-            throw;
-        }
-        storage.root_ = storage.nodes_.size() - 1;
-    }
+    static redis_predicate create(std::size_t initial_capacity = 0);
+    redis_predicate& combine(detail::redis_binary_operator operation, const redis_predicate& other);
+    void append(detail::redis_binary_operator operation, const redis_predicate& right);
     std::unique_ptr<detail::redis_predicate_storage> storage_;
 };
 
@@ -1130,30 +997,30 @@ public:
         registration_(std::move(other.registration_), *this) {}
     redis_repository& operator=(redis_repository&&) = delete;
 
-    [[nodiscard]] scoped_task<redis_write_result> insert(const entity_type& entity, redis_write_options options = {}) const {
+    [[nodiscard]] task<redis_write_result> insert(const entity_type& entity, redis_write_options options = {}) const {
         detail::redis_scalar_scratch_type id_scratch;
         return write(write_mode::insert, detail::redis_entity_id(entity, id_scratch), entity, options);
     }
 
-    [[nodiscard]] scoped_task<redis_write_result> upsert(const entity_type& entity, redis_write_options options = {}) const {
+    [[nodiscard]] task<redis_write_result> upsert(const entity_type& entity, redis_write_options options = {}) const {
         detail::redis_scalar_scratch_type id_scratch;
         return write(write_mode::upsert, detail::redis_entity_id(entity, id_scratch), entity, options);
     }
 
     template <typename id_type>
         requires detail::redis_primary_key_id<id_type, pk_value_type>
-    [[nodiscard]] scoped_task<redis_write_result> update_by_id(const id_type& id, const entity_type& changes, redis_write_options options = {}) const {
+    [[nodiscard]] task<redis_write_result> update_by_id(const id_type& id, const entity_type& changes, redis_write_options options = {}) const {
         detail::redis_scalar_scratch_type id_scratch;
         return write(write_mode::update, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch), changes, options);
     }
 
-    [[nodiscard]] scoped_task<entity_rows<entity_type>> find(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<entity_rows<entity_type>> find(const redis_find_options& options = {}) const {
         auto args = search_mapping().compile_find(options).take_arguments();
         detail::redis_map_many<entity_type> mapper{{mapping().storage_prefix_}};
         return executor_.template command_mapped<entity_rows<entity_type>>(std::move(args), std::move(mapper));
     }
 
-    [[nodiscard]] scoped_task<std::optional<entity_type>> find_first(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<std::optional<entity_type>> find_first(const redis_find_options& options = {}) const {
         const bool plain = !options.order_.has_value() && !options.offset_ && !options.limit_;
         if (plain) {
             detail::redis_scalar_scratch_type id_scratch;
@@ -1169,17 +1036,17 @@ public:
         detail::redis_map_first<entity_type> mapper{{mapping().storage_prefix_}};
         return executor_.template command_mapped<std::optional<entity_type>>(std::move(args), std::move(mapper));
     }
-    [[nodiscard]] scoped_task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const {
         auto args = search_mapping().compile_find(options).take_arguments();
         detail::redis_map_search<entity_type> mapper{mapping().storage_prefix_};
         return executor_.template command_mapped<std::pair<entity_rows<entity_type>, std::uint64_t>>(std::move(args), std::move(mapper));
     }
 
-    [[nodiscard]] scoped_task<std::uint64_t> count(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<std::uint64_t> count(const redis_find_options& options = {}) const {
         return executor_.template command_mapped<std::uint64_t>(search_mapping().compile_find(options, redis_search_mode::count).take_arguments(), detail::redis_orm_count_result);
     }
 
-    [[nodiscard]] scoped_task<bool> exists(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<bool> exists(const redis_find_options& options = {}) const {
         if (!options.order_.has_value() && !options.offset_ && !options.limit_) {
             detail::redis_scalar_scratch_type id_scratch;
             if (const auto id = detail::redis_primary_key(mapping(), options.where_, id_scratch)) {
@@ -1192,19 +1059,19 @@ public:
 
     template <typename id_type>
         requires detail::redis_primary_key_id<id_type, pk_value_type>
-    [[nodiscard]] scoped_task<redis_write_result> delete_by_id(const id_type& id) const {
+    [[nodiscard]] task<redis_write_result> delete_by_id(const id_type& id) const {
         detail::redis_scalar_scratch_type id_scratch;
         return delete_encoded_id(detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
     }
 
-    [[nodiscard]] scoped_task<redis_write_result> remove(const entity_type& entity) const {
+    [[nodiscard]] task<redis_write_result> remove(const entity_type& entity) const {
         detail::redis_scalar_scratch_type id_scratch;
         return delete_encoded_id(detail::redis_entity_id(entity, id_scratch));
     }
 
     template <typename id_type>
         requires detail::redis_primary_key_id<id_type, pk_value_type>
-    [[nodiscard]] scoped_task<bool> expire_by_id(const id_type& id, std::chrono::seconds ttl) const {
+    [[nodiscard]] task<bool> expire_by_id(const id_type& id, std::chrono::seconds ttl) const {
         detail::redis_scalar_scratch_type id_scratch;
         const auto key = detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
         return executor_.expire(key, ttl);
@@ -1212,7 +1079,7 @@ public:
 
     template <typename id_type>
         requires detail::redis_primary_key_id<id_type, pk_value_type>
-    [[nodiscard]] scoped_task<redis_ttl> ttl_by_id(const id_type& id) const {
+    [[nodiscard]] task<redis_ttl> ttl_by_id(const id_type& id) const {
         detail::redis_scalar_scratch_type id_scratch;
         const auto key = detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
         return executor_.pttl(key);
@@ -1220,11 +1087,11 @@ public:
 
     // Explicit schema management. Repository acquisition never creates an
     // index, and an existing index is reported by Redis.
-    [[nodiscard]] scoped_task<void> create_index() const {
+    [[nodiscard]] task<void> create_index() const {
         return executor_.template command_mapped<void>(search_mapping().compile_create_index().take_arguments(), detail::redis_orm_status_result);
     }
 
-    [[nodiscard]] scoped_task<void> drop_index() const {
+    [[nodiscard]] task<void> drop_index() const {
         return executor_.template command_mapped<void>(search_mapping().compile_drop_index().take_arguments(), detail::redis_orm_status_result);
     }
 
@@ -1256,7 +1123,7 @@ private:
         mapping_ = nullptr;
     }
 
-    [[nodiscard]] scoped_task<redis_write_result> delete_encoded_id(std::string_view id) const {
+    [[nodiscard]] task<redis_write_result> delete_encoded_id(std::string_view id) const {
         return executor_.template script_mapped<redis_write_result>(detail::redis_orm_delete_script(), detail::make_redis_orm_delete_call(mapping().storage_prefix_, id), detail::redis_orm_delete_result);
     }
 
@@ -1279,7 +1146,7 @@ private:
         throw std::logic_error("invalid Redis write mode");
     }
 
-    [[nodiscard]] scoped_task<redis_write_result> write(write_mode mode, std::string_view id, const entity_type& entity, redis_write_options options) const {
+    [[nodiscard]] task<redis_write_result> write(write_mode mode, std::string_view id, const entity_type& entity, redis_write_options options) const {
         static constexpr std::size_t required = [] {
             std::size_t count = 0;
             detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t> {

@@ -63,7 +63,7 @@ public:
     // failed allocation leaves every entry intact. Otherwise the use is
     // remembered and nothing returned.
     template <typename factory_type>
-    [[nodiscard]] lookup find(std::string_view sql, std::span<const unsigned int> types, bool may_insert, factory_type&& make) {
+    [[nodiscard]] lookup find(std::string_view sql, std::span<const unsigned int> types, bool may_insert, factory_type&& make, bool prepare_immediately = false) {
         const auto hash = key_hash(sql, types);
         ++clock_;
         const auto cached = entry_index_.find(hash, [&](std::size_t index) noexcept {
@@ -76,7 +76,7 @@ public:
             return {entry_ref{*cached, existing.generation_}, false, std::nullopt, hash};
         }
         const auto first_use_index = find_first_use(hash);
-        if (!first_use_index.has_value()) {
+        if (!first_use_index.has_value() && !prepare_immediately) {
             remember(hash);
             return {std::nullopt, false, std::nullopt, hash};
         }
@@ -129,7 +129,9 @@ public:
             entries_.push_back(entry{std::move(key_sql), std::move(key_types), hash, clock_, next_generation, std::move(*created_payload)});
         }
         entry_index_.insert(index, hash);
-        clear_first_use(*first_use_index, hash);
+        if (first_use_index.has_value()) {
+            clear_first_use(*first_use_index, hash);
+        }
         ++generation_;
         return {entry_ref{index, next_generation}, true, std::move(evicted), hash};
     }

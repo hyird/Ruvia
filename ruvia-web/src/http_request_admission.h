@@ -166,6 +166,28 @@ public:
     }
     request_io_metrics& io_metrics() const&& = delete;
 
+    [[nodiscard]] dispatched_router_scope& router_scope() const& noexcept RUVIA_LIFETIMEBOUND {
+        return router_scope_;
+    }
+    dispatched_router_scope& router_scope() const&& = delete;
+
+    [[nodiscard]] const route_table& effective_routes(const route_table& host_routes) const noexcept {
+        return router_scope_.active() ? *router_scope_.routes_ : host_routes;
+    }
+
+    [[nodiscard]] context_services effective_services(const context_services& host_services) const noexcept {
+        if (!router_scope_.active()) {
+            return host_services;
+        }
+        auto bound = host_services.with_request_stream({});
+        bound.bind_routes(*router_scope_.routes_);
+        if (router_scope_.rate_limiter_ != nullptr) {
+            bound.bind_route_rate_limiter(*router_scope_.rate_limiter_);
+        }
+        bound.bind_router_capabilities(router_scope_.clients_, router_scope_.states_);
+        return bound;
+    }
+
     // A generated terminal response must not inherit the negotiated coding
     // promise (and must not be transformed again).
     void disable_response_coding() noexcept {
@@ -212,6 +234,7 @@ private:
     std::chrono::steady_clock::time_point start_;
     std::string_view alternative_service_;
     mutable request_io_metrics io_metrics_{};
+    mutable dispatched_router_scope router_scope_{};
 };
 
 enum class http_request_endpoint : std::uint8_t {
@@ -277,6 +300,9 @@ public:
         if (services_.io_metrics() == &other.tail_.io_metrics()) {
             services_.bind_io_metrics(&tail_.io_metrics());
         }
+        if (services_.router_scope() == &other.tail_.router_scope()) {
+            services_.bind_router_scope(&tail_.router_scope());
+        }
     }
 
     http_request_admission& operator=(const http_request_admission& other) noexcept {
@@ -285,6 +311,9 @@ public:
             services_ = other.services_;
             if (services_.io_metrics() == &other.tail_.io_metrics()) {
                 services_.bind_io_metrics(&tail_.io_metrics());
+            }
+            if (services_.router_scope() == &other.tail_.router_scope()) {
+                services_.bind_router_scope(&tail_.router_scope());
             }
             rejection_ = other.rejection_;
             resolved_ = other.resolved_;
@@ -306,6 +335,9 @@ public:
         if (services_.io_metrics() == &other.tail_.io_metrics()) {
             services_.bind_io_metrics(&tail_.io_metrics());
         }
+        if (services_.router_scope() == &other.tail_.router_scope()) {
+            services_.bind_router_scope(&tail_.router_scope());
+        }
     }
 
     http_request_admission& operator=(http_request_admission&& other) noexcept {
@@ -314,6 +346,9 @@ public:
             services_ = other.services_;
             if (services_.io_metrics() == &other.tail_.io_metrics()) {
                 services_.bind_io_metrics(&tail_.io_metrics());
+            }
+            if (services_.router_scope() == &other.tail_.router_scope()) {
+                services_.bind_router_scope(&tail_.router_scope());
             }
             rejection_ = std::move(other.rejection_);
             resolved_ = other.resolved_;
@@ -328,10 +363,13 @@ private:
     friend http_request_admission admit_http_request(const http_request_admission_input& input, const http_request_admission_policy& policy, const context_services& services);
 
     http_request_admission(http_response_tail tail, const context_services& services) noexcept :
-        tail_(tail),
+        tail_(std::move(tail)),
         services_(services) {
         if (services_.io_metrics() == nullptr) {
             services_.bind_io_metrics(&tail_.io_metrics());
+        }
+        if (services_.router_scope() == nullptr) {
+            services_.bind_router_scope(&tail_.router_scope());
         }
     }
     http_response_tail tail_;

@@ -17,10 +17,10 @@
 #include <utility>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_timer.h"
@@ -35,6 +35,13 @@ namespace ruvia::detail {
 namespace {
 void number(std::string& out, std::uint64_t value) {
     std::array<char, 8> encoded;
+    for (unsigned index = 0; index < encoded.size(); ++index) {
+        encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
+    }
+    out.append(encoded.data(), encoded.size());
+}
+void number32(std::string& out, std::uint32_t value) {
+    std::array<char, 4> encoded;
     for (unsigned index = 0; index < encoded.size(); ++index) {
         encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
     }
@@ -58,6 +65,17 @@ struct reader {
             value |= std::uint64_t(static_cast<unsigned char>(bytes_[index])) << (index * 8);
         }
         bytes_.remove_prefix(8);
+        return value;
+    }
+    std::uint32_t number32() {
+        if (bytes_.size() < 4) {
+            invalid_cache();
+        }
+        std::uint32_t value = 0;
+        for (unsigned index = 0; index < 4; ++index) {
+            value |= std::uint32_t(static_cast<unsigned char>(bytes_[index])) << (index * 8);
+        }
+        bytes_.remove_prefix(4);
         return value;
     }
     std::string_view text() {
@@ -135,8 +153,26 @@ constexpr char db_cache_row_marker = '\2';
         }
         total_bytes += 1U + row.size();
         for (std::size_t index = 0; index < row.size(); ++index) {
-            if (const auto value = row[index].value()) {
-                total_bytes += 8U + value->size();
+            const auto& field = row[index];
+            switch (field.type()) {
+                case db_value_type::null:
+                    break;
+                case db_value_type::string:
+                    total_bytes += 8U + field.value()->size();
+                    break;
+                case db_value_type::signed_value:
+                case db_value_type::unsigned_value:
+                    total_bytes += 8U;
+                    break;
+                case db_value_type::double_:
+                    total_bytes += db_result_access::is_single_precision_double(field) ? 4U : 8U;
+                    break;
+                case db_value_type::bool_:
+                    total_bytes += 1U;
+                    break;
+                case db_value_type::bytes:
+                    total_bytes += 8U + field.bytes()->size();
+                    break;
             }
         }
     }
@@ -155,10 +191,41 @@ void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, s
     for (const auto& row : rows) {
         out.push_back(db_cache_row_marker);
         for (std::size_t index = 0; index < row.size(); ++index) {
-            const auto value = row[index].value();
-            out.push_back(value ? '\1' : '\0');
-            if (value) {
-                text(out, *value);
+            const auto& field = row[index];
+            switch (field.type()) {
+                case db_value_type::null:
+                    out.push_back('\0');
+                    break;
+                case db_value_type::string:
+                    out.push_back('\1');
+                    text(out, *field.value());
+                    break;
+                case db_value_type::signed_value:
+                    out.push_back('\2');
+                    number(out, static_cast<std::uint64_t>(db_result_access::signed_value(field)));
+                    break;
+                case db_value_type::unsigned_value:
+                    out.push_back('\3');
+                    number(out, db_result_access::unsigned_value(field));
+                    break;
+                case db_value_type::double_:
+                    if (db_result_access::is_single_precision_double(field)) {
+                        out.push_back('\5');
+                        const auto single = static_cast<float>(db_result_access::double_value(field));
+                        number32(out, std::bit_cast<std::uint32_t>(single));
+                    } else {
+                        out.push_back('\4');
+                        number(out, std::bit_cast<std::uint64_t>(db_result_access::double_value(field)));
+                    }
+                    break;
+                case db_value_type::bool_:
+                    out.push_back('\6');
+                    out.push_back(db_result_access::bool_value(field) ? '\1' : '\0');
+                    break;
+                case db_value_type::bytes:
+                    out.push_back('\7');
+                    text(out, as_chars(*field.bytes()));
+                    break;
             }
         }
     }
@@ -214,12 +281,42 @@ db_rows decode_db_cache_rows_impl(std::string_view raw_bytes, attach_storage_typ
             }
             const char present = reader_value.bytes_.front();
             reader_value.bytes_.remove_prefix(1);
-            if (present == '\0') {
-                fields_value.push_back(db_result_access::null_field());
-            } else if (present == '\1') {
-                fields_value.push_back(db_result_access::borrowed_field(reader_value.text()));
-            } else {
-                invalid_cache();
+            switch (present) {
+                case '\0':
+                    fields_value.push_back(db_result_access::null_field());
+                    break;
+                case '\1':
+                    fields_value.push_back(db_result_access::borrowed_field(reader_value.text()));
+                    break;
+                case '\2':
+                    fields_value.push_back(db_result_access::signed_field(static_cast<std::int64_t>(reader_value.number())));
+                    break;
+                case '\3':
+                    fields_value.push_back(db_result_access::unsigned_field(reader_value.number()));
+                    break;
+                case '\4':
+                    fields_value.push_back(db_result_access::double_field(std::bit_cast<double>(reader_value.number())));
+                    break;
+                case '\5':
+                    fields_value.push_back(db_result_access::float_field(std::bit_cast<float>(reader_value.number32())));
+                    break;
+                case '\6': {
+                    if (reader_value.bytes_.empty()) {
+                        invalid_cache();
+                    }
+                    const char flag = reader_value.bytes_.front();
+                    reader_value.bytes_.remove_prefix(1);
+                    if (flag != '\0' && flag != '\1') {
+                        invalid_cache();
+                    }
+                    fields_value.push_back(db_result_access::bool_field(flag == '\1'));
+                    break;
+                }
+                case '\7':
+                    fields_value.push_back(db_result_access::bytes_field(as_bytes(reader_value.text())));
+                    break;
+                default:
+                    invalid_cache();
             }
         }
         // The field storage was reserved up front, so borrowed rows stay valid.
@@ -411,7 +508,7 @@ template <typename source_type>
 task<void> remove_keys(std::shared_ptr<db_query_cache_store> store, std::vector<std::string> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
     const linked_operation_options linked(caller_options, shutdown, request_stop);
     const operation_options& options = linked.options();
-    scoped_request_io_timer timer(io_metrics, request_io_kind::redis);
+    scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline_value(options.timeout_);
     if (keys.empty()) {
         co_return;
@@ -439,7 +536,7 @@ task<void> remove_keys(std::shared_ptr<db_query_cache_store> store, std::vector<
 task<void> clear_keys(std::shared_ptr<db_query_cache_store> store, std::string prefix, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
     const linked_operation_options linked(caller_options, shutdown, request_stop);
     const operation_options& options = linked.options();
-    scoped_request_io_timer timer(io_metrics, request_io_kind::redis);
+    scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline_value(options.timeout_);
     std::optional<task<void>> clear_task;
     try {
@@ -465,19 +562,15 @@ task<void> completed_void_task() {
     co_return;
 }
 
-task<std::optional<std::string>> forward_redis_get_result(scoped_task<std::optional<std::string>> op) {
-    co_return co_await std::move(op);
-}
-
-task<void> discard_redis_set_result(scoped_task<redis_set_result> op) {
+task<void> discard_redis_set_result(task<redis_set_result> op) {
     (void)co_await std::move(op);
 }
 
-task<void> discard_redis_del_result(scoped_task<std::int64_t> op) {
+task<void> discard_redis_del_result(task<std::int64_t> op) {
     (void)co_await std::move(op);
 }
 
-[[nodiscard]] std::optional<scoped_task<std::int64_t>> start_redis_delete_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
+[[nodiscard]] std::optional<task<std::int64_t>> start_redis_delete_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
     if (keys.empty()) {
         return std::nullopt;
     }
@@ -527,8 +620,7 @@ public:
         redis_(redis.with_options({})) {}
 
     task<std::optional<std::string>> get(std::string key, operation_options options) override {
-        auto op = redis_.with_options(std::move(options)).get(key);
-        return forward_redis_get_result(std::move(op));
+        return redis_.with_options(std::move(options)).get(key);
     }
 
     task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
@@ -804,7 +896,7 @@ std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_e
 }
 #endif
 
-db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
+db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
     state_(&state_value),
     io_metrics_(io_metrics),
     options_(std::move(options)),
@@ -824,11 +916,11 @@ void db_query_result_cache::expire_capability() noexcept {
     options_ = {};
     request_stop_ = {};
 }
-scoped_task<void> db_query_result_cache::remove(std::span<const std::string_view> ids) const {
+task<void> db_query_result_cache::remove(std::span<const std::string_view> ids) const {
     registration_.require_active();
     return registration_.attach(state_->remove(ids, io_metrics_, options_, request_stop_));
 }
-scoped_task<void> db_query_result_cache::clear() const {
+task<void> db_query_result_cache::clear() const {
     registration_.require_active();
     return registration_.attach(state_->clear(io_metrics_, options_, request_stop_));
 }

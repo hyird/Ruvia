@@ -1381,7 +1381,9 @@ ruvia::task<void> exercise_blocked_migration(ruvia::event_loop_attachment& attac
     try {
         auto client = owner.ref();
         {
-            auto warm = co_await client.get("/resumption/safe").send();
+            ruvia::http_client_request_options warm_options;
+            warm_options.dial_host_.emplace("127.0.0.1");
+            auto warm = co_await client.get("/resumption/safe").configure(std::move(warm_options)).send();
             EXPECT_TRUE(warm.ok());
             (void)co_await warm.collect_body();
         }

@@ -28,7 +28,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
@@ -308,7 +308,7 @@ std::string read_first_status(asio::ip::tcp::socket& client, ruvia::hpack_decode
             }
             return true;
         });
-        if (decoded.has_value()) {
+        if (decoded != ruvia::hpack_decode_status::accepted) {
             throw std::logic_error("invalid HPACK block");
         }
         return status;
@@ -416,7 +416,7 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
             const auto decoded = decoder.decode(frame.payload_, [](std::string_view, std::string_view) {
                 return true;
             });
-            EXPECT_TRUE(!decoded.has_value());
+            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
         }
         if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data) && frame.header_.stream_id_ == 1) {
             event.append(frame.payload_);
@@ -467,7 +467,7 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
                 }
                 return true;
             });
-            EXPECT_TRUE(!decoded.has_value());
+            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
         }
         if (frame.header_.stream_id_ == 3) {
             if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data)) {
@@ -774,7 +774,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
                     }
                     return true;
                 });
-                EXPECT_TRUE(!decoded.has_value());
+                EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
                 EXPECT_EQ(status, std::string("413"));
                 ended = (frame.header_.flags_ & 0x1) != 0;
             } else if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data)) {
@@ -1173,7 +1173,7 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
             EXPECT_TRUE(push.has_value());
             if (push) {
                 EXPECT_THROW((void)push->response({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-                const auto failure_of = [](ruvia::scoped_task<ruvia::http_client_response> wait) -> ruvia::task<std::optional<std::error_code>> {
+                const auto failure_of = [](ruvia::task<ruvia::http_client_response> wait) -> ruvia::task<std::optional<std::error_code>> {
                     try {
                         (void)co_await std::move(wait);
                     } catch (const ruvia::http_client_error& error) {

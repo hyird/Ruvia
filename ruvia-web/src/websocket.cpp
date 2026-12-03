@@ -97,25 +97,25 @@ websocket& websocket::operator=(websocket&& other) noexcept {
 websocket::~websocket() {
     retire_websocket(std::move(state_));
 }
-scoped_task<std::optional<websocket_message>> websocket::read(operation_options operation) & {
+task<std::optional<websocket_message>> websocket::read(operation_options operation) & {
     return require_websocket(state_).read(std::move(operation));
 }
-scoped_task<void> websocket::text(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
+task<void> websocket::text(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_).write(websocket_opcode::text, std::move(payload), options.compress_, std::move(operation));
 }
-scoped_task<void> websocket::binary(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
+task<void> websocket::binary(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_).write(websocket_opcode::binary, std::move(payload), options.compress_, std::move(operation));
 }
-scoped_task<void> websocket::ping(outbound_bytes payload, operation_options operation) & {
+task<void> websocket::ping(outbound_bytes payload, operation_options operation) & {
     return require_websocket(state_).write(websocket_opcode::ping, std::move(payload), true, std::move(operation));
 }
-scoped_task<void> websocket::pong(outbound_bytes payload, operation_options operation) & {
+task<void> websocket::pong(outbound_bytes payload, operation_options operation) & {
     return require_websocket(state_).write(websocket_opcode::pong, std::move(payload), true, std::move(operation));
 }
-scoped_task<void> websocket::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
+task<void> websocket::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_).send(std::move(message), options, std::move(operation));
 }
-scoped_task<void> websocket::close(websocket_close_options options, operation_options operation) & {
+task<void> websocket::close(websocket_close_options options, operation_options operation) & {
     return require_websocket(state_).close(options, std::move(operation));
 }
 void websocket::abort() & noexcept {
@@ -160,7 +160,7 @@ std::uint64_t websocket::bytes_received() const noexcept {
 std::uint64_t websocket::bytes_sent() const noexcept {
     return state_ ? state_->bytes_sent() : 0;
 }
-scoped_task<std::optional<websocket_message>> detail::websocket_state::read(operation_options operation) & {
+task<std::optional<websocket_message>> detail::websocket_state::read(operation_options operation) & {
     require_active();
     operation = override_operation_options(defaults_, std::move(operation));
     if (read_timeout_) {
@@ -168,7 +168,7 @@ scoped_task<std::optional<websocket_message>> detail::websocket_state::read(oper
     }
     return operation_scope_.attach(read_websocket(target_, read_, read_active_, std::move(operation)));
 }
-scoped_task<void> detail::websocket_state::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
+task<void> detail::websocket_state::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
     require_active();
     operation = override_operation_options(defaults_, std::move(operation));
     if (fragmented_message_active_) {
@@ -179,7 +179,7 @@ scoped_task<void> detail::websocket_state::send(websocket_message&& message, web
     return operation_scope_.attach(write_websocket_message(target_, write_, message, std::move(read_lease), std::move(message_lease), write_active_, options.compress_, std::move(operation)));
 }
 
-scoped_task<void> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
+task<void> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
     require_active();
     operation = override_operation_options(defaults_, std::move(operation));
     std::string owned(options.reason_.view());
@@ -246,7 +246,7 @@ std::uint64_t detail::websocket_state::bytes_sent() const noexcept {
     return protocol_(target_).bytes_sent();
 }
 
-scoped_task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_bytes payload_value, bool compress, operation_options operation, detail::websocket_write_extent extent) {
+task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_bytes payload_value, bool compress, operation_options operation, detail::websocket_write_extent extent) {
     require_active();
     if (extent == detail::websocket_write_extent::message && fragmented_message_active_ && (opcode == websocket_opcode::text || opcode == websocket_opcode::binary)) {
         throw std::logic_error("a fragmented websocket message is in progress");
@@ -310,15 +310,15 @@ void websocket_message_writer::abort() & noexcept {
     owner->abort();
 }
 
-scoped_task<void> websocket_message_writer::write(outbound_bytes chunk, operation_options operation) & {
+task<void> websocket_message_writer::write(outbound_bytes chunk, operation_options operation) & {
     return submit(std::move(chunk), false, std::move(operation));
 }
 
-scoped_task<void> websocket_message_writer::finish(outbound_bytes last_chunk, operation_options operation) & {
+task<void> websocket_message_writer::finish(outbound_bytes last_chunk, operation_options operation) & {
     return submit(std::move(last_chunk), true, std::move(operation));
 }
 
-scoped_task<void> websocket_message_writer::submit(outbound_bytes chunk, bool final, operation_options operation) {
+task<void> websocket_message_writer::submit(outbound_bytes chunk, bool final, operation_options operation) {
     registration_.require_active();
     if (!message_open()) {
         throw std::logic_error("websocket message writer is finished");

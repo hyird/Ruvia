@@ -116,10 +116,7 @@ void http_response_tail::record_access(const access_log_sink& access_log, http_s
         .client_address_ = client_address_,
         .status_ = status,
         .duration_micros_ = access_log_record_access::duration_since(start_),
-        .db_count_ = io_metrics_.db_count_,
-        .db_duration_micros_ = io_metrics_.db_duration_micros_,
-        .redis_count_ = io_metrics_.redis_count_,
-        .redis_duration_micros_ = io_metrics_.redis_duration_micros_,
+        .outbound_io_ = io_metrics_.entries(),
     }));
 }
 
@@ -202,7 +199,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     }
     if (const auto* tunnel = endpoint->tunnel()) {
         admission.udp_tunnel_ = tunnel->protocol() == "connect-udp" || (request_stream && (request.protocol() == "connect-udp" || is_http_connect_udp_upgrade_request(request)));
-        if (admission.udp_tunnel_ && validate_http_connect_udp_request(request).has_value()) {
+        if (admission.udp_tunnel_ && validate_http_connect_udp_request(request) != http_connect_udp_status::valid) {
             return reject(http_request_rejection::error(http_status::bad_request, {}, "invalid CONNECT-UDP request head"));
         }
         admission.endpoint_ = http_request_endpoint::tunnel;
@@ -272,7 +269,7 @@ task<prepared_application_response> http_response_tail::finish_prepare(const htt
             co_return prepared_application_response{plan_buffered_http_response_write(request.known_method(), response), recovery.recovered()};
         }
         if (step.action_ == buffered_response_recovery_action::respond_error) {
-            response = co_await routes.respond_error(request, *step.error_, services);
+            response = co_await effective_routes(routes).respond_error(request, *step.error_, effective_services(services));
         }
         pass = prepare_representation(request, policy, alternative_service_, cors(options), response, options, services.worker());
     }

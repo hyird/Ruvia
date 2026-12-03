@@ -135,11 +135,11 @@ task<sleep_status> sleep_stopped_by_either(void* target, task<sleep_status> (*sl
 
 }  // namespace
 
-scoped_task<std::optional<std::span<const std::byte>>> body_reader::read(operation_options operation) & {
+task<std::optional<std::span<const std::byte>>> body_reader::read(operation_options operation) & {
     return operation_scope_.attach(read_body<std::span<const std::byte>>(read_, read_active_, std::move(operation)));
 }
 
-scoped_task<std::optional<std::string_view>> body_reader::read_text(operation_options operation) & {
+task<std::optional<std::string_view>> body_reader::read_text(operation_options operation) & {
     return operation_scope_.attach(read_body<std::string_view>(read_, read_active_, std::move(operation)));
 }
 
@@ -150,14 +150,14 @@ void response_stream_writer::require_output() const {
     }
 }
 
-scoped_task<stream_commit_result> response_stream_writer::commit(operation_options operation) & {
+task<stream_commit_result> response_stream_writer::commit(operation_options operation) & {
     require_output();
     return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream commit", [target = target_, commit = commit_] {
         return commit(target);
     }));
 }
 
-scoped_task<stream_commit_result> detail::streaming_access::commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation) {
+task<stream_commit_result> detail::streaming_access::commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation) {
     writer.require_output();
     return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream commit", [target = writer.target_, commit = writer.commit_, prepare] {
         prepare();
@@ -165,11 +165,11 @@ scoped_task<stream_commit_result> detail::streaming_access::commit_prepared(resp
     }));
 }
 
-scoped_task<stream_commit_result> sse_writer::commit(operation_options operation) & {
+task<stream_commit_result> sse_writer::commit(operation_options operation) & {
     return writer().commit(std::move(operation));
 }
 
-scoped_task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
+task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
     require_active();
     require_output();
     return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [target = target_, write = write_, chunk = std::move(chunk).take_string()] {
@@ -177,21 +177,21 @@ scoped_task<void> response_stream_writer::write(outbound_bytes chunk, operation_
     }));
 }
 
-scoped_task<void> detail::streaming_access::write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation) {
+task<void> detail::streaming_access::write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation) {
     writer.require_output();
     return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream write", [target = writer.target_, write = writer.write_, chunk] {
         return write(target, chunk.view());
     }));
 }
 
-scoped_task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
+task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
     require_active();
     auto owned = std::move(chunk).take_string();
     owned.push_back('\n');
     return write(std::move(owned), std::move(operation));
 }
 
-scoped_task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
+task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
     require_active();
     if (!stop.stoppable() || stop == stop_token_) {
         return operation_scope_.attach(sleep_(target_, duration, stop_token_));
@@ -199,7 +199,7 @@ scoped_task<sleep_status> response_stream_writer::sleep(timeout_duration duratio
     return operation_scope_.attach(sleep_stopped_by_either(target_, sleep_, duration, stop_token_, std::move(stop)));
 }
 
-scoped_task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
+task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
     require_output();
     const auto trailer_span = trailers.span();
     auto budget = http_trailer_section_budget();
@@ -216,21 +216,21 @@ scoped_task<void> response_stream_writer::finish(argument_list<http_header_view>
     return operation_scope_.attach(end_owned({target_, output_active_, *interrupts_, *worker_, context_}, end_, std::move(owned_trailers_value), std::move(operation)));
 }
 
-scoped_task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {
+task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {
     return writer().sleep(duration, std::move(stop));
 }
 
-scoped_task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
+task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
     return writer().finish(trailers.span(), std::move(operation));
 }
 
-scoped_task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
+task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
     auto& stream_writer = writer();
     auto frame = format_sse_message(message);
     return stream_writer.write(std::move(frame), std::move(operation));
 }
 
-scoped_task<std::optional<multipart_stream_part>> multipart_reader::read(operation_options operation) & {
+task<std::optional<multipart_stream_part>> multipart_reader::read(operation_options operation) & {
     registration_.require_active();
     return operation_scope_.attach(read_task(std::move(operation)));
 }

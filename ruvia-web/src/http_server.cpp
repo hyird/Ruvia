@@ -202,11 +202,9 @@ public:
         callbacks_(std::move(callbacks)),
         options_(standalone_options(config, *callbacks_, count)),
         inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
-        controllers_(std::span<const controller_registrar>{}),
-        routes_(plan_, controllers_),
         tasks_(worker_),
         capabilities_(asio_context(loop_), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
-        connections_(asio_context(loop_), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
+        connections_(asio_context(loop_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
             ,
             {.directory_ = directory.get(), .worker_index_ = index}
@@ -561,9 +559,6 @@ private:
     http_server_options options_;
     inbound_buffer_budget inbound_budget_;
     worker_codecs codecs_;
-    compiled_route_plan plan_;
-    controller_store controllers_;
-    route_table routes_;
     stop_source stop_;
     stop_token token_{stop_.token()};
     http_server_worker_state phase_{http_server_worker_state::fresh};

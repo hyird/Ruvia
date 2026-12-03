@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "db_pool.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
@@ -21,6 +20,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 
 // An open transaction: it owns a pooled connection until commit, rollback, or
 // destruction, and a transaction abandoned by an unwinding scope must roll back
@@ -89,7 +89,7 @@ bool db_transaction::active() const noexcept {
     return state_ != nullptr && state_->active();
 }
 
-void db_transaction::bind_operation_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
+void db_transaction::bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
     request_link_ = std::move(request_link);
     io_metrics_ = io_metrics;
     request_stop_ = std::move(request_stop);
@@ -175,14 +175,14 @@ void apply_savepoint_transition(std::vector<std::string>& savepoints, std::strin
 }  // namespace
 
 template <typename result_type, bool exec_statement>
-scoped_task<result_type> db_transaction::run_statement(std::string sql, std::vector<db_value> params, operation_options options, savepoint_op sp_op, std::string savepoint_name) {
+task<result_type> db_transaction::run_statement(std::string sql, std::vector<db_value> params, operation_options options, savepoint_op sp_op, std::string savepoint_name) {
     operation_guard_type operation(*state_);
     return registration_.attach(statement_task<result_type, exec_statement>(std::move(sql), std::move(params), io_metrics_, std::move(operation), std::move(options), request_stop_, sp_op, std::move(savepoint_name)));
 }
 
 template <typename result_type, bool exec_statement>
-task<result_type> db_transaction::statement_task(std::string sql, std::vector<db_value> params, detail::request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name) {
-    detail::scoped_request_io_timer timer(io_metrics, detail::request_io_kind::db);
+task<result_type> db_transaction::statement_task(std::string sql, std::vector<db_value> params, request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name) {
+    scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
@@ -237,8 +237,8 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
 }
 
 template <bool commit_lease>
-task<void> db_transaction::finish_task(detail::request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop) {
-    detail::scoped_request_io_timer timer(io_metrics, detail::request_io_kind::db);
+task<void> db_transaction::finish_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop) {
+    scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
@@ -249,37 +249,37 @@ task<void> db_transaction::finish_task(detail::request_io_metrics* io_metrics, o
     operation.finish_closed();
 }
 
-scoped_task<db_rows> db_transaction::start_query(std::string sql, std::vector<db_value> params, operation_options options) {
+task<db_rows> db_transaction::start_query(std::string sql, std::vector<db_value> params, operation_options options) {
     return run_statement<db_rows, false>(std::move(sql), std::move(params), std::move(options));
 }
 
-scoped_task<db_exec_result> db_transaction::start_execute(std::string sql, std::vector<db_value> params, operation_options options) {
+task<db_exec_result> db_transaction::start_execute(std::string sql, std::vector<db_value> params, operation_options options) {
     return run_statement<db_exec_result, true>(std::move(sql), std::move(params), std::move(options));
 }
 
-scoped_task<void> db_transaction::commit(operation_options options) & {
+task<void> db_transaction::commit(operation_options options) & {
     registration_.require_active();
     return registration_.attach(finish_task<true>(io_metrics_, operation_guard_type(*state_), std::move(options), request_stop_));
 }
 
-scoped_task<void> db_transaction::rollback(operation_options options) & {
+task<void> db_transaction::rollback(operation_options options) & {
     registration_.require_active();
     return registration_.attach(finish_task<false>(io_metrics_, operation_guard_type(*state_), std::move(options), request_stop_));
 }
 
-scoped_task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
+task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
     return run_identifier_command("SAVEPOINT ", name, std::move(options), savepoint_op::create);
 }
 
-scoped_task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) & {
+task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) & {
     return run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), savepoint_op::rollback_to);
 }
 
-scoped_task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) & {
+task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) & {
     return run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), savepoint_op::release);
 }
 
-scoped_task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op) {
+task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op) {
     registration_.require_active();
     const auto& lease_value = state_->preparation_payload();
     const auto driver = detail::db_pool_driver(lease_value.client_);
@@ -298,61 +298,61 @@ void db_transaction::require_postgresql_transaction(std::string_view feature) co
     }
 }
 
-scoped_task<void> db_transaction::query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
+task<void> db_transaction::query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
     registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
 }
 
-scoped_task<bool> db_transaction::query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
+task<bool> db_transaction::query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
     registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return run_statement<bool, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
 }
 
-scoped_task<void> db_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) & {
+task<void> db_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) & {
     require_postgresql_transaction("database notify");
     auto statement = prepare_db_notify(channel, payload);
     return run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
 }
 
-scoped_task<void> db_transaction::advisory_lock(std::int64_t key, operation_options options) & {
+task<void> db_transaction::advisory_lock(std::int64_t key, operation_options options) & {
     require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
     return query_void_prepared("SELECT \"pg_advisory_xact_lock\"($1::bigint)", params, std::move(options));
 }
 
-scoped_task<void> db_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
+task<void> db_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
     require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
     return query_void_prepared("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
 }
 
-scoped_task<void> db_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
+task<void> db_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
     require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
     return query_void_prepared("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
 }
 
-scoped_task<bool> db_transaction::try_advisory_lock(std::int64_t key, operation_options options) & {
+task<bool> db_transaction::try_advisory_lock(std::int64_t key, operation_options options) & {
     require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
     return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", params, std::move(options));
 }
 
-scoped_task<bool> db_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
+task<bool> db_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
     require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
     return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
 }
 
-scoped_task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
+task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
     require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
     return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
 }
 
-scoped_task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {
+task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {
     require_postgresql_transaction("declare_cursor");
     validate_db_sql_text(sql);
     detail::validate_db_identifier(name, db_driver::postgresql);
@@ -367,7 +367,7 @@ scoped_task<void> db_transaction::declare_cursor(std::string_view name, std::str
     return run_statement<void, true>(std::move(command), std::move(owned_params), std::move(options));
 }
 
-scoped_task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::uint64_t count, operation_options options) & {
+task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::uint64_t count, operation_options options) & {
     require_postgresql_transaction("fetch_cursor");
     if (count > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
         throw std::invalid_argument("cursor fetch count exceeds signed 64-bit range");
@@ -382,7 +382,7 @@ scoped_task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::ui
     return run_statement<db_rows, false>(std::move(sql), std::vector<db_value>{}, std::move(options));
 }
 
-scoped_task<void> db_transaction::close_cursor(std::string_view name, operation_options options) & {
+task<void> db_transaction::close_cursor(std::string_view name, operation_options options) & {
     require_postgresql_transaction("close_cursor");
     return run_identifier_command("CLOSE ", name, std::move(options));
 }
@@ -433,7 +433,7 @@ std::span<const std::string> db_stream_result::column_names() const& {
     return state_ != nullptr ? std::span<const std::string>(state_->column_names_) : std::span<const std::string>{};
 }
 
-void db_stream_result::bind_operation_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link) {
+void db_stream_result::bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link) {
     request_link_ = std::move(request_link);
     io_metrics_ = io_metrics;
     registration_.bind(scope, *this);
@@ -443,13 +443,13 @@ void db_stream_result::expire_capability() noexcept {
     reset();
 }
 
-scoped_task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
+task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
     return registration_.attach(read_task(io_metrics_, operation_guard_type(state_->operation_), state_->column_names_, std::move(operation)));
 }
 
-task<std::optional<db_row>> db_stream_result::read_task(detail::request_io_metrics* io_metrics, operation_guard_type pending, std::vector<std::string>& column_names, operation_options operation_value) {
-    detail::scoped_request_io_timer timer(io_metrics, detail::request_io_kind::db);
+task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_metrics, operation_guard_type pending, std::vector<std::string>& column_names, operation_options operation_value) {
+    scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto effective = admit_db_operation(operation, std::move(operation_value));
@@ -465,13 +465,13 @@ task<std::optional<db_row>> db_stream_result::read_task(detail::request_io_metri
     co_return row;
 }
 
-scoped_task<void> db_stream_result::close(operation_options operation) & {
+task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
     return registration_.attach(close_task(io_metrics_, operation_guard_type(state_->operation_), std::move(operation)));
 }
 
-task<void> db_stream_result::close_task(detail::request_io_metrics* io_metrics, operation_guard_type pending, operation_options operation_value) {
-    detail::scoped_request_io_timer timer(io_metrics, detail::request_io_kind::db);
+task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options operation_value) {
+    scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     if (operation.finished()) {
         co_return;

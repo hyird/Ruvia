@@ -17,7 +17,7 @@
 #include "ruvia/context.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
@@ -290,13 +290,22 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     summaries.push_back(std::move(sum));
     EXPECT_EQ(ruvia::to_json(summaries), R"([{"handle":"bob","balance":"12345.67"}])");
 
+    std::string long_unpatched_handle(128, 'h');
+    cloned.set<"handle">(long_unpatched_handle);
+    const char* const handle_ptr_before = cloned.get<"handle">().data();
+    const auto* const dept_ptr_before = &cloned.get<"department">();
+
     auto failing_patch = ruvia::parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})").take_value();
     EXPECT_THROW(ruvia::apply_model_patch(cloned, failing_patch), std::invalid_argument);
     EXPECT_EQ(cloned.get<"balance">(), bal);
-    EXPECT_EQ(cloned.get<"handle">(), "bob");
+    EXPECT_EQ(cloned.get<"handle">(), long_unpatched_handle);
+    EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
+    EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
 
     auto valid_patch = ruvia::parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})").take_value();
     ruvia::apply_model_patch(cloned, valid_patch);
+    EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
+    EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
     EXPECT_EQ(cloned.get<"tier">(), account_tier::enterprise);
     EXPECT_TRUE(cloned.is_null<"avatar">());
     EXPECT_EQ(cloned.get<"metadata">(), R"({"theme":"light"})");

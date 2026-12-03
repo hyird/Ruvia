@@ -6,13 +6,12 @@
 
 #include <asio/ssl/context.hpp>
 
-#include "client_lifecycle.h"
 #include "client_support.h"
-#include "connection_lifecycle.h"
 #include "redis_pool.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/client_lifecycle.h"
 #include "ruvia/event_loop.h"
-#include "startup_config.h"
+#include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 
@@ -53,6 +52,12 @@ void redis_registry::close_now() noexcept {
     }
 }
 
+task<void> redis_registry::join() {
+    for (auto& entry : runtimes_) {
+        co_await entry->join();
+    }
+}
+
 bool redis_registry::empty() const noexcept {
     return runtimes_.empty();
 }
@@ -77,10 +82,10 @@ redis_client_runtime::redis_client_runtime(asio::io_context& io_context, const w
     config_(std::move(config)),
     worker_(worker_value),
     tls_context_(asio::ssl::context::tls_client),
-    general_(io_context, config_, tls_context_, config_.command_timeout_, config_.pool_size_per_worker_, worker_),
+    general_(io_context, config_, tls_context_, config_.command_timeout_, config_.pool_size_per_worker_, worker_, true),
     // Blocking waits have their own deadlines; ordinary command timeouts
     // must not interrupt a finite long wait or an explicitly cancelled wait.
-    blocking_(io_context, config_, tls_context_, std::nullopt, config_.blocking_pool_size_per_worker_, worker_),
+    blocking_(io_context, config_, tls_context_, std::nullopt, config_.blocking_pool_size_per_worker_, worker_, false),
     subscriptions_(io_context, tls_context_, config_, worker_) {}
 
 redis_client_runtime::~redis_client_runtime() = default;
@@ -120,6 +125,11 @@ void redis_client_runtime::close_now() noexcept {
     general_.close_now();
     blocking_.close_now();
     subscriptions_.close_now();
+}
+
+task<void> redis_client_runtime::join() {
+    co_await general_.join();
+    co_await blocking_.join();
 }
 
 redis_executor redis_client_runtime::executor(operation_scope& scope, request_io_metrics* io_metrics) {

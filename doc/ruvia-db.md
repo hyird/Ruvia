@@ -17,7 +17,7 @@
 - [2. 宿主集成与最短接入](#db-host-integration)
   - [2.1 应用托管模式：`use_db` / `use_redis` / `db(host)` / `redis(host)`](#db-app-integration)
   - [2.2 独立客户端与借用挂载：`db_client` / `redis_client` / `bind_db` / `bind_redis`](#db-standalone-integration)
-  - [2.3 `scoped_task<T>` 与能力生命周期契约](#db-scoped-task-contract)
+  - [2.3 `task<T>` 与能力生命周期契约](#db-scoped-task-contract)
 - [3. 后端共享存储与实体序列化](#db-entity-storage)
   - [3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体集合、JSON 序列化与模型映射](#api-entity-storage-h)
 - [4. SQL 数据库、迁移、SQL 构建与 PostgreSQL 方言](#db-database)
@@ -55,7 +55,7 @@ flowchart TB
         d_sql["SQL 连接池 / 事务 / 迁移 / 跨方言 AST & DDL / 关系型 ORM / 查询缓存"]
         d_pg["ruvia/db_pg.h — 编译期隔离的 PostgreSQL / PL/pgSQL / TimescaleDB 方言"]
         d_redis["Redis 连接池 / 批处理 / Pub/Sub / RediSearch ORM / redis_session_middleware"]
-        d_host["一等宿主集成自由函数: use_db / use_redis / bind_db / bind_redis / db(host) / redis(host)"]
+        d_host["宿主集成: .install(use_db / use_redis / bind_db / bind_redis) / db(host) / redis(host)"]
     end
     web["ruvia-web (ruvia::web) — 零 DB/Redis 依赖的纯 Web 框架与 I/O 驱动"]
     drivers["原生驱动: PostgreSQL (libpq) / MariaDB (libmariadb) / Redis (hiredis) + OpenSSL 3.0+"]
@@ -66,7 +66,7 @@ flowchart TB
 
 - **单向可选依赖**：`ruvia::db` `PUBLIC` 链接 `ruvia::web`，`PRIVATE` 链接启用的原生驱动（`PostgreSQL::PostgreSQL`、`unofficial::libmariadb`、`hiredis::hiredis`）与 OpenSSL；下游纯 Web 项目只需 `find_package(ruvia REQUIRED COMPONENTS core http web)`，完全不引入任何数据库或 Redis 依赖。
 - **Worker-Local Share-Nothing 连接池**：每个 Worker 独占本地数据库与 Redis 连接池，无跨线程共享连接锁竞争；数据库与 Redis 句柄均为 Worker 亲和能力对象，通过 `operation_scope` 绑定宿主生命周期。
-- **一等自由函数集成**：宿主类型（`application`、`router`、`test_app`、`context`、`request_stream`、`web_worker_context`）不持有任何 DB/Redis 成员函数或条件宏，统一经由 `ruvia::use_db` / `ruvia::use_redis` / `ruvia::bind_db` / `ruvia::bind_redis` / `ruvia::db(host)` / `ruvia::redis(host)` 接入。
+- **零侵入宿主集成**：宿主类型（`application`、`router`、`test_app`、`context`、`request_stream`、`web_worker_context`）不持有任何 DB/Redis 成员函数或条件宏，统一经由链式安装器 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` / `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))`（或对应自由函数）及 `ruvia::db(host)` / `ruvia::redis(host)` 接入。
 - **编译期方言隔离**：[`"ruvia/db_query.h"`](#api-db-query-h) 与 [`"ruvia/db_schema.h"`](#api-db-schema-h) 仅暴露 PostgreSQL 与 MariaDB 共同支持的可移植子集；PostgreSQL 专有表达式、查询子句、DDL、PL/pgSQL 与 TimescaleDB 扩展全部收口于 [`"ruvia/db_pg.h"`](#api-db-pg-h)（`pg_expr` / `pg_query` / `pg_schema` / `pg_procedure` / `pg_timescale`）。
 
 <a id="db-cmake-options"></a>
@@ -142,28 +142,29 @@ private:
 };
 
 int main() {
-    auto& app = ruvia::app();
-    ruvia::use_redis(app, ruvia::redis_registration_config{
-        .alias_ = "cache",
-        .config_ = {.host_ = "127.0.0.1", .port_ = ruvia::port_number{6379}},
-    });
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "default",
-        .config_ = {.driver_ = ruvia::db_driver::postgresql, .host_ = "127.0.0.1", .database_ = "app"},
-        .query_cache_ = ruvia::db_query_cache_registration{.redis_alias_ = "cache"},
-    });
-    app.listen({.port_ = ruvia::port_number{8080}}).run();
+    ruvia::app()
+        .install(ruvia::use_redis(ruvia::redis_registration_config{
+            .alias_ = "cache",
+            .config_ = {.host_ = "127.0.0.1", .port_ = ruvia::port_number{6379}},
+        }))
+        .install(ruvia::use_db(ruvia::db_registration_config{
+            .alias_ = "default",
+            .config_ = {.driver_ = ruvia::db_driver::postgresql, .host_ = "127.0.0.1", .database_ = "app"},
+            .query_cache_ = ruvia::db_query_cache_registration{.redis_alias_ = "cache"},
+        }))
+        .listen({.port_ = ruvia::port_number{8080}})
+        .run();
 }
 ```
 
-- **一等自由函数表**：
+- **宿主集成安装器与自由函数表**：
 
-| 自由函数 | 头文件 | 作用 |
+| 自由函数 / 安装器 | 头文件 | 作用 |
 | :--- | :--- | :--- |
-| `use_db(application&, db_registration_config / db_config / std::nullptr_t)` | `"ruvia/db_executor.h"` | 在停机态 `application` 上注册数据库池别名；传 `nullptr` 清空已注册别名（右值 `application&&` 已 `= delete`） |
-| `use_redis(application&, redis_registration_config / redis_config / std::nullptr_t)` | `"ruvia/redis_executor.h"` | 在停机态 `application` 上注册 Redis 池别名；传 `nullptr` 清空已注册别名（右值 `application&&` 已 `= delete`） |
-| `bind_db(router& / test_app&, std::string_view alias, const db_client&)` | `"ruvia/db_executor.h"` | 将调用方持有的独立 `db_client` 按别名借用绑定到独立 `router` 或 `test_app`（右值目标或右值客户端已 `= delete`） |
-| `bind_redis(router& / test_app&, std::string_view alias, const redis_client&)` | `"ruvia/redis_executor.h"` | 将调用方持有的独立 `redis_client` 按别名借用绑定到独立 `router` 或 `test_app`（右值目标或右值客户端已 `= delete`） |
+| `use_db(db_registration_config / db_config / std::nullptr_t)`<br>`use_db(application& / test_app&, ...)` | `"ruvia/db_executor.h"` | 生成链式安装器（供 `app.install(...)` / `test_app.install(...)` 调用）或直接在停机态 `application` / `test_app` 上注册数据库池别名；传 `nullptr` 清空已注册别名（右值宿主 `= delete`） |
+| `use_redis(redis_registration_config / redis_config / std::nullptr_t)`<br>`use_redis(application& / test_app&, ...)` | `"ruvia/redis_executor.h"` | 生成链式安装器或直接在停机态 `application` / `test_app` 上注册 Redis 池别名；传 `nullptr` 清空已注册别名（右值宿主 `= delete`） |
+| `bind_db(std::string_view alias, const db_client&)`<br>`bind_db(router& / test_app&, std::string_view alias, const db_client&)` | `"ruvia/db_executor.h"` | 生成链式安装器（供 `target.install(...)` 调用）或直接将独立 `db_client` 按别名借用绑定到 `router` 或 `test_app`（右值目标或右值客户端 `= delete`） |
+| `bind_redis(std::string_view alias, const redis_client&)`<br>`bind_redis(router& / test_app&, std::string_view alias, const redis_client&)` | `"ruvia/redis_executor.h"` | 生成链式安装器或直接将独立 `redis_client` 按别名借用绑定到 `router` 或 `test_app`（右值目标或右值客户端 `= delete`） |
 | `db(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/db_executor.h"` | 从 `context`、`request_stream` 或 `web_worker_context` 解析 Worker 本地 `db_executor`（默认 `"default"`；右值宿主 `= delete`） |
 | `redis(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/redis_executor.h"` | 从 `context`、`request_stream` 或 `web_worker_context` 解析 Worker 本地 `redis_executor`（默认 `"default"`；右值宿主 `= delete`） |
 
@@ -178,10 +179,10 @@ int main() {
 
 <a id="db-scoped-task-contract"></a>
 
-### 2.3 `scoped_task<T>` 与能力生命周期契约
+### 2.3 `task<T>` 与能力生命周期契约
 
-- **全部异步执行入口返回 `scoped_task<T>`**：`db_executor`、`db_transaction`、`db_transaction_operations`、`db_stream_result`、`db_query_result_cache`、`db_statement_runner`、`db_repository<T>`、`db_query_builder<T>`、`db_write_query_builder<T>`、`redis_executor`、`redis_batch<mode>`、`redis_subscription`、`redis_repository<T>` 的全部异步数据操作均返回 [`ruvia::scoped_task<T>`](ruvia-core.md#api-operation-scope-h)（独立客户端生命周期方法 `db_client::connect()` / `shutdown()` 与 `redis_client::connect()` / `shutdown()` 返回普通 `task<void>`）。
-- **作用域自动汇合**：每个 `scoped_task<T>` 已自动挂接至宿主（Worker 或独立客户端）的 `operation_scope`，在宿主 `shutdown()` 或停机清理阶段自动取消并等待在途协程完成，防止悬空访问。
+- **全部异步执行入口统一返回 8 字节 `task<T>`**：`db_executor`、`db_transaction`、`db_transaction_operations`、`db_stream_result`、`db_query_result_cache`、`db_statement_runner`、`db_repository<T>`、`db_query_builder<T>`、`db_write_query_builder<T>`、`redis_executor`、`redis_batch<mode>`、`redis_subscription`、`redis_repository<T>` 的全部异步数据操作均通过 [`operation_scope::attach`](ruvia-core.md#api-operation-scope-h) 在协程帧前缀挂接操作域并返回统一的 [`ruvia::task<T>`](ruvia-core.md#api-task-h)。
+- **作用域自动汇合**：挂接宿主 `operation_scope` 的冷任务或运行中协程在宿主 `shutdown()` 或停机清理阶段自动取消并等待完成，防止悬空访问。
 - **句柄不跨请求、不跨线程**：`db_executor` / `redis_executor` 轻量可拷贝，但仅在所属 Worker 与宿主存活期内有效；`db_transaction` / `db_stream_result` / `redis_subscription` 独占底层连接租约，析构或异常退出前必须确保连接被归还或淘汰。
 
 ---
@@ -206,7 +207,7 @@ SQL ORM（[第 5 章](#db-orm)）与 Redis ORM（[第 6 章](#db-redis)）共用
 - **文本标量语法**：数据库结果与 Redis 回复共用同一文本→标量规则：布尔接受 `1`/`t`/`true`/`TRUE` 与 `0`/`f`/`false`/`FALSE`；整数为严格十进制（`std::from_chars`，不允许空白或前导 `+`）；浮点须为有限值；另统一支持 RFC 9562 [`uuid`](ruvia-http.md#api-model-value-h)、精确十进制 [`decimal`](ruvia-http.md#api-model-value-h)、ISO 8601 / SQL 日期与时间戳（`civil_date`、`utc_seconds` / `utc_milliseconds` / `utc_microseconds`）、[`RUVIA_ENUM`](ruvia-http.md#api-model-value-h) 线面名称与 [`ruvia::bytes`](ruvia-http.md#api-model-value-h)。语法完整但不可表示的数为 `out_of_range`，其余拒绝（含非有限浮点）为 `invalid_format`。
 - **行数与偏移**：SQL `limit`/`offset`、窗口边界偏移、SQL 与 Redis Repository 的 `offset_`/`limit_` 统一使用 `query_row_count`，构造前检查 `0..INT64_MAX`，负整数不会回绕成巨大计数。
 - **只移不拷与显式克隆**：实体、投影与 `entity_rows<E>` 均禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`；元素访问只允许左值集合，临时集合上的访问在编译期被拒绝。
-- **统一 JSON 与模型互转**：`to_json` / `append_json` 直接序列化任意 SQL 实体、SQL 投影、Redis 实体及其 `entity_rows<E>`（含已预加载的关系树与原样校验输出的 JSON/JSONB 列），因此可直接传入 `c.json(entity)` / `c.json(rows)`；`apply_model_patch` 与 `from_entity` 提供与 [`RUVIA_MODEL`](ruvia-http.md#api-model-h) 的两阶段事务补丁和结构化映射。
+- **统一 JSON 与模型互转**：`to_json` / `append_json` 直接序列化任意 SQL 实体、SQL 投影、Redis 实体及其 `entity_rows<E>`（含已预加载的关系树与原样校验输出的 JSON/JSONB 列），因此可直接传入 `c.json(entity)` / `c.json(rows)`；`apply_model_patch`（仅暂存补丁实际出现的列，不克隆未触碰列与已预加载关系）与 `from_entity` 提供与 [`RUVIA_MODEL`](ruvia-http.md#api-model-schema-h) 的两阶段事务补丁和结构化映射。
 - **实体值存储**：实体宏（`RUVIA_DB_ENTITY`、`RUVIA_DB_PROJECTION`、`RUVIA_REDIS_ENTITY`）生成的 `clone`/`get`/`take`/`set`/`set_null`/`reset`/`is_set`/`is_null`/`has_value` 与 `column_index`/`column_name` 共用本头的内部存储；生成成员的完整契约见 [#api-db-entity-h](#api-db-entity-h)、[#api-redis-orm-h](#api-redis-orm-h)。
 
 #### 3.1.2 使用指引
@@ -404,8 +405,8 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 - **执行器来源**：请求内或 Worker 回调中用自由函数 `ruvia::db(host)` / `ruvia::db(host, "alias")`（`host` 为 [`context`](ruvia-web.md#api-context-h)、[`request_stream`](ruvia-web.md#api-request-stream-h) 或 [`web_worker_context`](ruvia-web.md#api-web-worker-h)），独立事件循环用 `db_client::db()`；应用侧通过 `ruvia::use_db(app, db_registration_config / db_config)` 注册，独立 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h) 通过 `ruvia::bind_db(target, alias, client)` 借用独立客户端。
 - **池模型**：每个 Worker 每个别名持有固定池，总连接数 = `worker_count * pool_size_per_worker_`；事务与流式结果在完成或释放前独占一条连接。
-- **共享连接**：事务外的 `query()` / `execute()` 在同一 Worker 上共享连接（PostgreSQL 管线模式，多条语句同时在途，各自隐式事务）；改变会话状态的语句（`SET`、单独 `BEGIN`）会被其他调用看到，应放入事务。
-- **预处理语句**：PostgreSQL `query()` / `execute()` 每连接维持有界的具名服务端预处理语句集合（服务端可复用通用计划，见其 `plan_cache_mode`）；客户端与服务端之间的连接池代理必须支持协议级预处理语句。流式查询使用匿名语句。
+- **共享连接**：事务外的 `query()` / `execute()` 在同一 Worker 上共享连接（PostgreSQL 管线模式与 MariaDB 多在途语句队列，各自隐式事务；遇独占事务/流等待者立即停止并入以防饥饿，等待者取消后立刻解锁并入）；改变会话状态的语句（`SET`、单独 `BEGIN`）会被其他调用看到，应放入事务。
+- **二进制协议与预处理缓存**：MariaDB 含参语句（含 `query_stream` 非缓冲参数化流）一律经原生 `MYSQL_STMT` 二进制协议绑定与取回（可缓存语句首次命中即缓存，不可缓存语句执行完毕立即 `COM_STMT_CLOSE`），彻底消除客户端 SQL 文本拼接；PostgreSQL 与 MariaDB 无参语句采用“二次命中才 prepare”与每连接代际 LRU 淘汰。流式查询在 PostgreSQL 上使用匿名语句，在 MariaDB 上支持无参 `mysql_use_result` 与含参非缓冲 `MYSQL_STMT`（>256B 宽列按需拉取，>64 KiB 缓冲用后收缩）。
 - **句柄不带选项**：取得的 `db_executor` 不带操作选项；超时与取消只经 `with_options(operation_options)` 派生，只能收紧，规则见 [`operation_options.h`](ruvia-core.md#api-operation-options-h)。请求绑定句柄始终链接请求取消，`with_options()` 不能替换。
 - **唯一命令面**：`query` / `execute` 的 span、参数包、编译期 `fixed_string` 三种形式只声明于 `db_command_set<surface_type>`，由 `db_executor`、`db_transaction`、`db_transaction_operations` 继承。执行器与选项视图经 `const&`（含临时量）调用；`db_transaction` 本体只接受可变左值。
 - **参数寿命**：每个入口在返回冷任务前校验 SQL 并把参数克隆进语句，实参临时量只需活过调用表达式，不必活到 `co_await`。
@@ -528,10 +529,11 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | 声明 | 说明 |
 | --- | --- |
 | `db_field(db_field&& other) noexcept` / `operator=(db_field&& other) noexcept` | 移动构造与移动赋值（拷贝构造与拷贝赋值 `= delete`） |
-| `std::optional<std::string_view> value() const& noexcept RUVIA_LIFETIMEBOUND` | 原始文本；`NULL` 为 `std::nullopt`；只在行存储存活期间有效（`const&& = delete`） |
+| `db_value_type type() const noexcept` | 当前字段存储形态（`null`、`string`、`signed_value`、`unsigned_value`、`double_`、`bool_`、`bytes`）；MariaDB 二进制结果与 `RUVIAQC` 查询缓存直接保留内联标量形态 |
+| `std::optional<std::string_view> value() const& noexcept RUVIA_LIFETIMEBOUND` | 原始文本视图（标量形态按需延迟格式化缓存）；`NULL` 为 `std::nullopt`；只在行存储存活期间有效（`const&& = delete`） |
 | `std::optional<byte_view> bytes() const& noexcept RUVIA_LIFETIMEBOUND` | 原始二进制字节视图；`NULL` 为 `std::nullopt`；只在行存储存活期间有效（`const&& = delete`） |
 | `bool is_null() const noexcept` | 是否 `NULL` |
-| `template <typename t_type> std::optional<t_type> as() const&` | 转换为 `bool`、整数、浮点、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_*`、`RUVIA_ENUM` 或原始借用 `std::string_view` / `byte_view`（`RUVIA_LIFETIMEBOUND`）；`NULL` 为 `std::nullopt`，转换失败抛 [`conversion_error`](#api-entity-storage-h)（`const&& = delete`） |
+| `template <typename t_type> std::optional<t_type> as() const&` | 转换为 `bool`、整数、浮点、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_*`、`RUVIA_ENUM` 或原始借用 `std::string_view` / `byte_view`（`RUVIA_LIFETIMEBOUND`）；内联标量形态直接做受检数值转换而不经文本往返；`NULL` 为 `std::nullopt`，转换失败抛 [`conversion_error`](#api-entity-storage-h)（`const&& = delete`） |
 
 **`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`http_header.h`](ruvia-http.md#api-http-header-h)。
 
@@ -601,37 +603,37 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `bool active() const noexcept` | 流是否仍持有连接 |
 | `std::span<const std::string> column_names() const&` | `query_stream()` 完成即可用（含零行）；读取、EOF、关闭后仍有效，直到流对象销毁 |
 | `std::span<const std::string> column_names() const&& = delete` | 禁止临时流 |
-| `scoped_task<std::optional<db_row>> read(operation_options operation = {}) &` | 读一行；`std::nullopt` 表示结束；单次期限包含 EOF / 尾部结果排空；行字段借用至下一次 `read()` / `close()` |
-| `scoped_task<std::optional<db_row>> read(operation_options = {}) && = delete` | 禁止在临时流上读 |
-| `scoped_task<void> close(operation_options operation = {}) &` | 关闭；可重复调用，使用独立期限 |
-| `scoped_task<void> close(operation_options = {}) && = delete` | 禁止在临时流上关闭 |
+| `task<std::optional<db_row>> read(operation_options operation = {}) &` | 读一行；`std::nullopt` 表示结束；单次期限包含 EOF / 尾部结果排空；行字段借用至下一次 `read()` / `close()` |
+| `task<std::optional<db_row>> read(operation_options = {}) && = delete` | 禁止在临时流上读 |
+| `task<void> close(operation_options operation = {}) &` | 关闭；可重复调用，使用独立期限 |
+| `task<void> close(operation_options = {}) && = delete` | 禁止在临时流上关闭 |
 
 #### 4.2.7 命令面 `db_command_set<surface_type>`
 
-`template <typename surface_type> class db_command_set`：`db_executor`、`db_transaction`、`db_transaction_operations` 的公共基类（构造函数为 `protected`，不可独立构造）。下表“可复制面”指 `db_executor` 与 `db_transaction_operations`（仅 `const&` 重载可用），“事务本体”指 `db_transaction`（仅 `&` 重载可用）。全部异步入口返回 [`scoped_task<T>`](ruvia-core.md#api-operation-scope-h)。
+`template <typename surface_type> class db_command_set`：`db_executor`、`db_transaction`、`db_transaction_operations` 的公共基类（构造函数为 `protected`，不可独立构造）。下表“可复制面”指 `db_executor` 与 `db_transaction_operations`（仅 `const&` 重载可用），“事务本体”指 `db_transaction`（仅 `&` 重载可用）。全部异步入口返回 [`task<T>`](ruvia-core.md#api-operation-scope-h)。
 
 | 声明 | 可用于 | 说明 |
 | --- | --- | --- |
-| `scoped_task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) const&` | 可复制面 | 参数化查询 |
-| `scoped_task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) &` | 事务本体 | 同上 |
-| `scoped_task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete` | — | 拒绝花括号临时参数表（`db_value` 借用其中临时文本）；改用参数包或具名数组 |
-| `scoped_task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) const&` | 可复制面 | 执行无结果集语句 |
-| `scoped_task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) &` | 事务本体 | 同上 |
-| `scoped_task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete` | — | 同 `query` |
-| `template <typename... params_type> requires db_parameter_pack<params_type...> scoped_task<db_rows> query(std::string_view sql, params_type&&... params) const&` | 可复制面 | 参数包形式：`query(sql, id, name)` |
-| `template <typename... params_type> requires db_parameter_pack<params_type...> scoped_task<db_rows> query(std::string_view sql, params_type&&... params) &` | 事务本体 | 同上 |
-| `template <typename... params_type> requires db_parameter_pack<params_type...> scoped_task<db_exec_result> execute(std::string_view sql, params_type&&... params) const&` | 可复制面 | 参数包形式 |
-| `template <typename... params_type> requires db_parameter_pack<params_type...> scoped_task<db_exec_result> execute(std::string_view sql, params_type&&... params) &` | 事务本体 | 同上 |
-| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) scoped_task<db_rows> query(params_type&&... params) const&` | 可复制面 | 编译期校验 SQL 字面量（`fixed_string` 见 [`fixed_string.h`](ruvia-http.md#api-fixed-string-h)） |
-| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) scoped_task<db_rows> query(params_type&&... params) &` | 事务本体 | 同上 |
-| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) scoped_task<db_exec_result> execute(params_type&&... params) const&` | 可复制面 | 同上 |
-| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) scoped_task<db_exec_result> execute(params_type&&... params) &` | 事务本体 | 同上 |
-| `scoped_task<db_rows> query(const db_query& query) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 返回冷任务前按连接方言编译 `db_query` 并拥有 SQL 与参数，不把已编译 SQL 送回占位符扫描；语句不返回行时抛 `std::invalid_argument` |
-| `scoped_task<db_rows> query(const db_query& query) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上 |
-| `scoped_task<db_exec_result> execute(const db_query& query) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 同上，返回执行进度；语句返回行时抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> execute(const db_query& query) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上 |
-| `scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 返回前编译并拥有两条语句（任一不返回行抛 `std::invalid_argument`）；执行时依次运行 `query` 与 `count` 两条独立语句（不是单次往返，也不合并为一条 SQL），共用同一截止期；池路径每条语句独立取池连接、各自适用查询缓存策略（命中即不访问数据库），两者不保证同一快照。`count` 结果须恰好一行（否则 `conversion_error(unexpected_row_count)`），且 `count` 列非 NULL（否则 `conversion_error(unexpected_null)`）并可转 `std::uint64_t` |
-| `scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上，但两条语句在同一事务连接上执行且绕过共享缓存 |
+| `task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) const&` | 可复制面 | 参数化查询 |
+| `task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) &` | 事务本体 | 同上 |
+| `task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete` | — | 拒绝花括号临时参数表（`db_value` 借用其中临时文本）；改用参数包或具名数组 |
+| `task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) const&` | 可复制面 | 执行无结果集语句 |
+| `task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) &` | 事务本体 | 同上 |
+| `task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete` | — | 同 `query` |
+| `template <typename... params_type> requires db_parameter_pack<params_type...> task<db_rows> query(std::string_view sql, params_type&&... params) const&` | 可复制面 | 参数包形式：`query(sql, id, name)` |
+| `template <typename... params_type> requires db_parameter_pack<params_type...> task<db_rows> query(std::string_view sql, params_type&&... params) &` | 事务本体 | 同上 |
+| `template <typename... params_type> requires db_parameter_pack<params_type...> task<db_exec_result> execute(std::string_view sql, params_type&&... params) const&` | 可复制面 | 参数包形式 |
+| `template <typename... params_type> requires db_parameter_pack<params_type...> task<db_exec_result> execute(std::string_view sql, params_type&&... params) &` | 事务本体 | 同上 |
+| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_rows> query(params_type&&... params) const&` | 可复制面 | 编译期校验 SQL 字面量（`fixed_string` 见 [`fixed_string.h`](ruvia-http.md#api-fixed-string-h)） |
+| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_rows> query(params_type&&... params) &` | 事务本体 | 同上 |
+| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_exec_result> execute(params_type&&... params) const&` | 可复制面 | 同上 |
+| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_exec_result> execute(params_type&&... params) &` | 事务本体 | 同上 |
+| `task<db_rows> query(const db_query& query) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 返回冷任务前按连接方言编译 `db_query` 并拥有 SQL 与参数，不把已编译 SQL 送回占位符扫描；语句不返回行时抛 `std::invalid_argument` |
+| `task<db_rows> query(const db_query& query) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上 |
+| `task<db_exec_result> execute(const db_query& query) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 同上，返回执行进度；语句返回行时抛 `std::invalid_argument` |
+| `task<db_exec_result> execute(const db_query& query) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上 |
+| `task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const& requires detail::db_copyable_surface<surface_type>` | 可复制面 | 返回前编译并拥有两条语句（任一不返回行抛 `std::invalid_argument`）；执行时依次运行 `query` 与 `count` 两条独立语句（不是单次往返，也不合并为一条 SQL），共用同一截止期；池路径每条语句独立取池连接、各自适用查询缓存策略（命中即不访问数据库），两者不保证同一快照。`count` 结果须恰好一行（否则 `conversion_error(unexpected_row_count)`），且 `count` 列非 NULL（否则 `conversion_error(unexpected_null)`）并可转 `std::uint64_t` |
+| `task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) & requires (!detail::db_copyable_surface<surface_type>)` | 事务本体 | 同上，但两条语句在同一事务连接上执行且绕过共享缓存 |
 
 编译期校验的诊断：SQL 含 NUL、`?` 与 `$n` 混用而 `driver` 为 `unspecified`、`$0` / 溢出等非法编号、占位符数与实参数不符，均为 `static_assert` 失败；方言与连接驱动不符在运行期抛 `std::invalid_argument`。校验只检查绑定契约，不检查语法或 schema。
 
@@ -650,13 +652,13 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `const worker_ref& worker() const&& = delete` | 禁止临时句柄 |
 | `db_query_result_cache query_result_cache() const` | 本别名的结果缓存控制器（支持自定义 `db_query_cache_store` 或 Redis 后端） |
 | `template <typename entity_type> db_repository<entity_type> repository() const` | 实体仓储，见 [`db_repository.h`](#api-db-repository-h) |
-| `scoped_task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const` | 流式查询 |
-| `scoped_task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete` | 拒绝花括号临时参数表 |
-| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) scoped_task<db_stream_result> query_stream(params_type&&... params) const` | 编译期校验的流式查询 |
-| `template <typename... params_type> requires db_parameter_pack<params_type...> scoped_task<db_stream_result> query_stream(std::string_view sql, params_type&&... params) const` | 参数包流式查询 |
-| `scoped_task<db_transaction> begin_transaction(db_transaction_options options = {}) const` | 开启事务 |
-| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&, db_transaction&>::value_type> scoped_task<result_type> in_transaction(fn_type fn, db_transaction_options options = {}) const` | 开启事务并运行 `fn(tx)`（`fn` 可返回 `task<result_type>` 或 `scoped_task<result_type>`）：正常返回且 `tx.active()` 时自动 `commit()`；抛出异常且 `tx.active()` 时自动尽力 `rollback()` 后重抛原异常 |
-| `scoped_task<void> notify(std::string_view channel, std::string_view payload = {}) const` | 仅 PostgreSQL；发送 `NOTIFY` |
+| `task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const` | 流式查询 |
+| `task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete` | 拒绝花括号临时参数表 |
+| `template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type> requires (db_parameter<params_type> && ...) task<db_stream_result> query_stream(params_type&&... params) const` | 编译期校验的流式查询 |
+| `template <typename... params_type> requires db_parameter_pack<params_type...> task<db_stream_result> query_stream(std::string_view sql, params_type&&... params) const` | 参数包流式查询 |
+| `task<db_transaction> begin_transaction(db_transaction_options options = {}) const` | 开启事务 |
+| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&, db_transaction&>::value_type> task<result_type> in_transaction(fn_type fn, db_transaction_options options = {}) const` | 开启事务并运行 `fn(tx)`（`fn` 返回 `task<result_type>`）：正常返回且 `tx.active()` 时自动 `commit()`；抛出异常且 `tx.active()` 时自动尽力 `rollback()` 后重抛原异常 |
+| `task<void> notify(std::string_view channel, std::string_view payload = {}) const` | 仅 PostgreSQL；发送 `NOTIFY` |
 
 另继承 [4.2.7](#api-db-executor-h) 的全部 `const&` 形式 `query` / `execute`。
 
@@ -676,39 +678,39 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `db_transaction_operations with_options(operation_options) && = delete` | 禁止临时事务 |
 | `template <typename entity_type> db_repository<entity_type> repository() &` | 事务内实体仓储 |
 | `template <typename entity_type> db_repository<entity_type> repository() && = delete` | 禁止临时事务 |
-| `scoped_task<void> commit(operation_options options = {}) &` | 提交 |
-| `scoped_task<void> commit(operation_options = {}) && = delete` | 禁止在临时事务上提交：操作借用事务的地址稳定状态 |
-| `scoped_task<void> rollback(operation_options options = {}) &` | 回滚 |
-| `scoped_task<void> rollback(operation_options = {}) && = delete` | 禁止在临时事务上回滚 |
-| `scoped_task<void> savepoint(std::string_view name, operation_options options = {}) &` | `SAVEPOINT name` |
-| `scoped_task<void> savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
-| `scoped_task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) &` | 回滚到保存点 |
-| `scoped_task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
-| `scoped_task<void> release_savepoint(std::string_view name, operation_options options = {}) &` | 释放保存点 |
-| `scoped_task<void> release_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
-| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type> scoped_task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) &` | 在具名保存点 `name` 内运行 `fn()`（`fn` 可返回 `task<result_type>` 或 `scoped_task<result_type>`）：正常完成且事务仍活跃时自动 `release_savepoint`；抛出异常且事务仍活跃时自动 `rollback_to_savepoint` 并释放保存点后重抛（`&& = delete`） |
-| `scoped_task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) &` | 仅 PostgreSQL；事务内 `NOTIFY` |
-| `scoped_task<void> notify(std::string_view, std::string_view = {}, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
-| `scoped_task<void> advisory_lock(std::int64_t key, operation_options options = {}) &` | 仅 PostgreSQL；事务级咨询锁（阻塞） |
-| `scoped_task<void> advisory_lock(std::int64_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &` | 仅 PostgreSQL；双键形式 |
-| `scoped_task<void> advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &` | 仅 PostgreSQL；字符串键经 `hashtextextended(key, seed)` |
-| `scoped_task<void> advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) &` | 仅 PostgreSQL；非阻塞尝试，返回是否获得 |
-| `scoped_task<bool> try_advisory_lock(std::int64_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &` | 同上，双键 |
-| `scoped_task<bool> try_advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &` | 同上，字符串键 |
-| `scoped_task<bool> try_advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
-| `scoped_task<void> declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params = {}, bool scroll = false, operation_options options = {}) &` | 仅 PostgreSQL；声明服务端游标 |
-| `scoped_task<void> declare_cursor(std::string_view, std::string_view, std::span<const db_value> = {}, bool = false, operation_options = {}) && = delete` | 禁止在临时事务上声明游标 |
-| `scoped_task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) & = delete` | 拒绝花括号临时参数表：`db_value` 会借用其中的临时文本 |
-| `scoped_task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) && = delete` | 同时拒绝临时事务与临时参数表 |
-| `scoped_task<db_rows> fetch_cursor(std::string_view name, std::uint64_t count = 1, operation_options options = {}) &` | 仅 PostgreSQL；取 `count` 行 |
-| `scoped_task<db_rows> fetch_cursor(std::string_view, std::uint64_t = 1, operation_options = {}) && = delete` | 禁止在临时事务上取行 |
-| `scoped_task<void> close_cursor(std::string_view name, operation_options options = {}) &` | 仅 PostgreSQL；关闭游标 |
-| `scoped_task<void> close_cursor(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
+| `task<void> commit(operation_options options = {}) &` | 提交 |
+| `task<void> commit(operation_options = {}) && = delete` | 禁止在临时事务上提交：操作借用事务的地址稳定状态 |
+| `task<void> rollback(operation_options options = {}) &` | 回滚 |
+| `task<void> rollback(operation_options = {}) && = delete` | 禁止在临时事务上回滚 |
+| `task<void> savepoint(std::string_view name, operation_options options = {}) &` | `SAVEPOINT name` |
+| `task<void> savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
+| `task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) &` | 回滚到保存点 |
+| `task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
+| `task<void> release_savepoint(std::string_view name, operation_options options = {}) &` | 释放保存点 |
+| `task<void> release_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
+| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type> task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) &` | 在具名保存点 `name` 内运行 `fn()`（`fn` 返回 `task<result_type>`）：正常完成且事务仍活跃时自动 `release_savepoint`；抛出异常且事务仍活跃时自动 `rollback_to_savepoint` 并释放保存点后重抛（`&& = delete`） |
+| `task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) &` | 仅 PostgreSQL；事务内 `NOTIFY` |
+| `task<void> notify(std::string_view, std::string_view = {}, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
+| `task<void> advisory_lock(std::int64_t key, operation_options options = {}) &` | 仅 PostgreSQL；事务级咨询锁（阻塞） |
+| `task<void> advisory_lock(std::int64_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &` | 仅 PostgreSQL；双键形式 |
+| `task<void> advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &` | 仅 PostgreSQL；字符串键经 `hashtextextended(key, seed)` |
+| `task<void> advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) &` | 仅 PostgreSQL；非阻塞尝试，返回是否获得 |
+| `task<bool> try_advisory_lock(std::int64_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &` | 同上，双键 |
+| `task<bool> try_advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &` | 同上，字符串键 |
+| `task<bool> try_advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete` | 禁止在临时事务上加锁 |
+| `task<void> declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params = {}, bool scroll = false, operation_options options = {}) &` | 仅 PostgreSQL；声明服务端游标 |
+| `task<void> declare_cursor(std::string_view, std::string_view, std::span<const db_value> = {}, bool = false, operation_options = {}) && = delete` | 禁止在临时事务上声明游标 |
+| `task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) & = delete` | 拒绝花括号临时参数表：`db_value` 会借用其中的临时文本 |
+| `task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) && = delete` | 同时拒绝临时事务与临时参数表 |
+| `task<db_rows> fetch_cursor(std::string_view name, std::uint64_t count = 1, operation_options options = {}) &` | 仅 PostgreSQL；取 `count` 行 |
+| `task<db_rows> fetch_cursor(std::string_view, std::uint64_t = 1, operation_options = {}) && = delete` | 禁止在临时事务上取行 |
+| `task<void> close_cursor(std::string_view name, operation_options options = {}) &` | 仅 PostgreSQL；关闭游标 |
+| `task<void> close_cursor(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
 
 另继承 [4.2.7](#api-db-executor-h) 的全部 `&` 形式 `query` / `execute`。
 
@@ -732,9 +734,9 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | --- | --- |
 | `db_query_result_cache(const db_query_result_cache& other) noexcept` | 复制 |
 | `db_query_result_cache& operator=(const db_query_result_cache&) = delete` | 不可赋值 |
-| `scoped_task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果 |
-| `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) scoped_task<void> remove(ids_type&&... ids) const` | 变参形式；键视图在删除命令取得自有参数后即可释放（`std::initializer_list<std::string_view>` 重载已删除） |
-| `scoped_task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
+| `task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果 |
+| `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；键视图在删除命令取得自有参数后即可释放（`std::initializer_list<std::string_view>` 重载已删除） |
+| `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
 #### 4.2.11 `db_statement_runner`
 
@@ -747,9 +749,9 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `explicit db_statement_runner(const db_transaction_operations& transaction) noexcept` | 绑定带选项的事务视图（按值复制视图） |
 | `db_statement_runner(const db_statement_runner&) noexcept = default` / `db_statement_runner(db_statement_runner&&) noexcept = default` | 可拷贝/移动构造；拷贝赋值与移动赋值均 `= delete` |
 | `db_driver query_driver() const` | 返回底层连接池/事务的驱动方言 |
-| `scoped_task<db_rows> query(const db_query& query) const` / `scoped_task<db_exec_result> execute(const db_query& query) const` / `scoped_task<db_exec_result> execute_prepared(std::string sql) const` / `scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const` | 执行 AST 查询、写入、已编译 SQL 或查询+计数 |
-| `void require_streamable() const` / `scoped_task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const` | 校验并执行池化流式查询；非池化 `db_executor` 目标抛 `std::logic_error` |
-| `template <typename result_type, typename mapper_type> scoped_task<result_type> query_mapped(const db_query& query, mapper_type mapper) const`<br>`template <typename result_type, typename mapper_type> scoped_task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const` | 执行查询并在宿主操作域内直接运行结果映射器 |
+| `task<db_rows> query(const db_query& query) const` / `task<db_exec_result> execute(const db_query& query) const` / `task<db_exec_result> execute_prepared(std::string sql) const` / `task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const` | 执行 AST 查询、写入、已编译 SQL 或查询+计数 |
+| `void require_streamable() const` / `task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const` | 校验并执行池化流式查询；非池化 `db_executor` 目标抛 `std::logic_error` |
+| `template <typename result_type, typename mapper_type> task<result_type> query_mapped(const db_query& query, mapper_type mapper) const`<br>`template <typename result_type, typename mapper_type> task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const` | 执行查询并在宿主操作域内直接运行结果映射器 |
 
 #### 4.2.12 `db_client`（`RUVIA_ENABLE_DATABASE`）
 
@@ -790,8 +792,8 @@ co_await client.shutdown();
 
 | 声明 | 说明 |
 | --- | --- |
-| `application& use_db(application& app, db_registration_config config)`<br>`application& use_db(application& app, db_config config)`<br>`application& use_db(application& app, std::nullptr_t)` | 在停机态 [`application`](ruvia-web.md#api-app-h) 上注册 Worker 本地 SQL 连接池（`db_config` 重载使用默认别名 `"default"`），或传 `nullptr` 清空已注册别名；所有右值 `application&&` 重载 `= delete` |
-| `router& bind_db(router& target, std::string_view alias, const db_client& client)`<br>`test_app& bind_db(test_app& target, std::string_view alias, const db_client& client)` | 将调用方持有的独立 `db_client` 按别名借用给独立 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h)；客户端须同 Worker 且晚于宿主关闭；右值目标与右值客户端均 `= delete` |
+| `application& use_db(application& app, db_registration_config / db_config / std::nullptr_t)`<br>`test_app& use_db(test_app& app, db_registration_config / db_config / std::nullptr_t)`<br>`auto use_db(db_registration_config / db_config / std::nullptr_t) noexcept` | 在停机态 [`application`](ruvia-web.md#api-app-h) 或 [`test_app`](ruvia-web.md#api-test-app-h) 上注册/清空 Worker 本地 SQL 连接池（单参重载返回供 `.install(...)` 消费的临时安装器）；右值宿主 `= delete` |
+| `router& bind_db(router& target, std::string_view alias, const db_client& client)`<br>`test_app& bind_db(test_app& target, std::string_view alias, const db_client& client)`<br>`auto bind_db(std::string_view alias, const db_client& client) noexcept` | 将独立 `db_client` 按别名借用给 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h)（双参重载返回供 `.install(...)` 消费的临时安装器）；客户端须同 Worker 且晚于宿主关闭；右值目标与右值客户端均 `= delete` |
 | `template <typename host_type> db_executor db(const worker_services_access<host_type>& host)`<br>`template <typename host_type> db_executor db(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`context`](ruvia-web.md#api-context-h)、[`request_stream`](ruvia-web.md#api-request-stream-h) 或 [`web_worker_context`](ruvia-web.md#api-web-worker-h) 获取当前 Worker 本地 `db_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-db-migration-h"></a>
@@ -1220,7 +1222,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 
 #### 4.4.10 `db_query`
 
-`class db_query final`：同步关系查询 AST。
+`class db_query final : public db_query_clauses<db_query>`：同步关系查询 AST（可移植子句定义于零开销 CRTP 混入基类 `db_query_clauses<derived_type>`，与 [`pg_query`](#api-db-pg-h) 唯一共享，本头不含任何 `pg_*` 前置声明或友元）。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1358,7 +1360,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 
 #### 4.5.4 `db_schema`
 
-`class db_schema final`：跨方言可移植 DDL 批次。
+`class db_schema final : public db_schema_clauses<db_schema>`：跨方言可移植 DDL 批次（可移植 DDL 子句定义于零开销 CRTP 混入基类 `db_schema_clauses<derived_type>`，与 [`pg_schema`](#api-db-pg-h) 唯一共享，本头不含任何 `pg_*` 前置声明或友元）。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1476,9 +1478,9 @@ auto migrations = schema.compile("0002_metrics");
 
 #### 4.6.4 `pg_query`
 
-`class pg_query final`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。
+`class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。
 
-- **复用可移植子句**：支持 `db_query` 的全部 `select` / `from` / `join` / `where` / `group_by` / `having` / `order_by` / `limit` / `offset` / `distinct` / `returning` / `insert_*` / `update` / `set` / `delete_from` / `lock` / `with` / `combine` / `cache`（`from` / `join` / `insert_from` / `with` / `combine` 均同时接受 `db_query` 与 `pg_query`）。
+- **CRTP 复用可移植子句**：直接公有继承 `db_query_clauses<pg_query>`，零包装暴露全部 `select` / `from` / `join` / `where` / `group_by` / `having` / `order_by` / `limit` / `offset` / `distinct` / `returning` / `insert_*` / `update` / `set` / `delete_from` / `lock` / `with` / `combine` / `cache`（另补充接受 `pg_query` 的 `from` / `join` / `insert_from` / `with` / `combine` 重载）。
 - **PostgreSQL 专有子句**：
   - `from_function(const db_expr& function, std::string_view alias, const db_source_options& options = {})` / `join_function(...)`：表函数来源与连接；
   - `distinct_on(argument_list<db_expr> expressions)`：`DISTINCT ON (...)`；
@@ -1491,7 +1493,7 @@ auto migrations = schema.compile("0002_metrics");
 
 - **`class pg_procedure final`**：结构化 PL/pgSQL 构建器（不可拷贝、可移动构造）。提供 `declare_variable` / `declare_row` / `declare_record`、`assign`、`select_into`（接受 `db_query` 或 `pg_query`）、`execute`、`perform`、`apply(const pg_schema&)`、`begin_if` / `else_if` / `otherwise` / `end_if`、`begin_block` / `catch_sql_state` / `end_block`、`begin_for_query` / `begin_foreach` / `end_loop`、`execute_dynamic`、`lock_table`、`return_value`、`raise_exception` 与 `body()`。
 - **`class pg_timescale final`**：由 `pg_schema::timescale() &` 构造的 TimescaleDB 视图（右值 `pg_schema&&` 均 `= delete`）。提供 `create_hypertable`、`set_chunk_time_interval`、`set_compression`、`add_compression_policy` / `remove_compression_policy`、`add_retention_policy` / `remove_retention_policy`。
-- **`class pg_schema final`**：PostgreSQL DDL 批次构建器（默认构造即绑定 `db_driver::postgresql`，`schema() const&` 访问底层 `db_schema`，`compile(id)` 生成 `std::vector<db_migration>`）。在可移植 DDL（均接受 `db_*` 与 `pg_*` 定义）之外，提供：
+- **`class pg_schema final : public db_schema_clauses<pg_schema>`**：PostgreSQL DDL 批次构建器（默认构造即绑定 `db_driver::postgresql`，继承 `db_schema_clauses<pg_schema>` 共享全部可移植 DDL，`schema() const&` 访问底层 `db_schema`，`compile(id)` 生成 `std::vector<db_migration>`）。在可移植 DDL 与 `pg_*` 重载之外，提供：
   - `drop_schema` / `drop_table` / `drop_column` / `drop_constraint` / `drop_view` 的 `pg_drop_behavior`（`restrict` / `cascade`）；
   - `alter_column_type`（`USING`）、`set_column_nullable`、`validate_constraint`、`drop_index(name, concurrently, if_exists)`；
   - `create_enum` / `add_enum_value` / `drop_enum`、`create_extension`；
@@ -1600,7 +1602,7 @@ auto migrations = schema.compile("0002_metrics");
 
 ## 5. 关系型 ORM
 
-以宏声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::web` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"ruvia/db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"ruvia/db_query.h"`](#api-db-query-h)，DDL 生成见 [`"ruvia/db_schema.h"`](#api-db-schema-h)。
+以宏声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::db` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"ruvia/db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"ruvia/db_query.h"`](#api-db-query-h)，DDL 生成见 [`"ruvia/db_schema.h"`](#api-db-schema-h)。
 
 示例：[../examples/orm.cpp](../examples/orm.cpp)、[../examples/orm_columns.cpp](../examples/orm_columns.cpp)、[../examples/orm_relations.cpp](../examples/orm_relations.cpp)。
 
@@ -1975,7 +1977,7 @@ while (auto row = co_await stream.read()) {
 
 - **单参模板与非模板执行句柄**：`db_repository<entity_type>`、`db_query_builder<entity_type>` 与 `db_write_query_builder<entity_type>` 仅以实体类型为模板参数，内部统一持有非模板的 [`db_statement_runner`](#api-db-executor-h)。既可通过 `db_executor::repository<E>() const`、`db_transaction::repository<E>() &`（`&&` 删除）、`db_transaction_operations::repository<E>() const` 取得，也可直接由 `db_statement_runner` 构造。`E` 须由 `RUVIA_DB_ENTITY` 声明（`static_assert(db_entity<E>)`）。
 - **执行目标持有方式**：经 `db_statement_runner` 包装后，`db_executor` 与 `db_transaction_operations` 按值复制进 Repository 与 Builder；`db_transaction` 按指针借用，Repository / Builder 存活期间事务不得移动或销毁。
-- **冷任务**：所有执行入口返回 [`scoped_task<T>`](ruvia-core.md#api-operation-scope-h)，入口在返回前完成 SQL 构建与参数复制。
+- **冷任务**：所有执行入口返回 [`task<T>`](ruvia-core.md#api-operation-scope-h)，入口在返回前完成 SQL 构建与参数复制。
 - **软删除**：实体有 `delete_date_` 列时，`find*` / `count` / `exists` 与读 Builder 的执行入口自动追加 `delete_date IS NULL`；`with_deleted_` / `with_deleted()` 关闭该过滤。读 Builder 作为子查询、`exists`、`join`、`combine` 来源，或写 Builder 的 `update_from` / `delete_using` / `insert_from` 来源时同样带过滤；经 `query()` 借出的 AST 不带过滤。
 - **生命周期盖章**：`update_builder()` 创建即写入 `update_date_ = now()` 与 `version_ = version_ + 1`；之后对同列 `set` 覆盖盖章。`update(...)`、`soft_delete`、`restore` 沿用此规则；`save()` 冲突分支、`upsert()` 与 `on_conflict()` 的 `DO UPDATE` 仅在至少更新一个其他列时盖章，`do_nothing_` 不盖章；直接 `db_query` 不盖章。
 - **写安全**：`UPDATE` / `DELETE` 必须有非空条件，否则执行或借出视图时抛 `std::invalid_argument`。
@@ -2075,30 +2077,30 @@ auto changed = co_await w.get_first<employee_summary>();
 
 | 声明 | 说明 |
 | --- | --- |
-| `scoped_task<entity_rows<entity_type>> find(const db_find_options& options = {}) const` | 多行 |
-| `scoped_task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const` | 读取首个根匹配，使用 `LIMIT 1`，无匹配返回 `std::nullopt` |
-| `scoped_task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const` | 当前页与忽略分页/排序/锁的总数；有关系预加载时按根主键去重计数 |
-| `scoped_task<std::uint64_t> count(const db_find_options& options = {}) const` | 计数 |
-| `scoped_task<bool> exists(const db_find_options& options = {}) const` | `SELECT EXISTS(...)` |
+| `task<entity_rows<entity_type>> find(const db_find_options& options = {}) const` | 多行 |
+| `task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const` | 读取首个根匹配，使用 `LIMIT 1`，无匹配返回 `std::nullopt` |
+| `task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const` | 当前页与忽略分页/排序/锁的总数；有关系预加载时按根主键去重计数 |
+| `task<std::uint64_t> count(const db_find_options& options = {}) const` | 计数 |
+| `task<bool> exists(const db_find_options& options = {}) const` | `SELECT EXISTS(...)` |
 
 **写入**
 
 | 声明 | 说明 |
 | --- | --- |
-| `scoped_task<entity_type> save(const entity_type& entity) const` | `INSERT ... RETURNING` 全部列并回填；实体全部主键已设且非 null 时追加冲突更新（PostgreSQL 冲突目标为主键，MariaDB 为 `ON DUPLICATE KEY`）；返回行数不为 1 抛 `conversion_error(unexpected_row_count)` |
-| `scoped_task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const` | 批量 `save`；冲突更新分支要求每个自动更新列在所有实体中同时设置或同时未设置，否则 `std::invalid_argument` |
-| `scoped_task<db_exec_result> insert(const entity_type& entity) const` | `INSERT`：可写且已设置的列；unset 写 `DEFAULT`，null 写 `NULL` |
-| `scoped_task<db_exec_result> insert(std::span<const entity_type> entities) const` | 多行 `INSERT`；列为任一实体设置过的可写列并集，缺失字段补 `DEFAULT` |
-| `scoped_task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const` | `INSERT ... ON CONFLICT`；PostgreSQL 有更新动作且未给冲突目标时默认主键；默认 `SET` 为已插入的非主键、非自增可写列 |
-| `scoped_task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options = {}) const` | 批量；未给 `update_columns_` 且非 `do_nothing_` 时同 `save` 的一致设置要求 |
-| `scoped_task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const` | 按条件写入 `changes` 中已设置的可写列；无可写列且实体无盖章列抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> update(const db_predicate& predicate, std::span<const db_assignment> changes) const` | 按条件执行赋值列表；空列表抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> update(const db_predicate& predicate, std::initializer_list<db_assignment> changes) const` | 花括号赋值列表 |
-| `scoped_task<db_exec_result> delete_by(const db_predicate& predicate) const` | 硬删除；空条件抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> remove(const entity_type& entity) const` | 按全部主键硬删除；主键未设置或为 null，或实体无主键时抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> soft_delete(const db_predicate& predicate) const requires(/*有 delete_date_ 列*/)` | `SET delete_date = now()`；空条件抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> restore(const db_predicate& predicate) const requires(/*有 delete_date_ 列*/)` | `SET delete_date = NULL`；空条件抛 `std::invalid_argument` |
-| `scoped_task<db_exec_result> clear() const` | 按驱动生成的清空表语句（`TRUNCATE`） |
+| `task<entity_type> save(const entity_type& entity) const` | `INSERT ... RETURNING` 全部列并回填；实体全部主键已设且非 null 时追加冲突更新（PostgreSQL 冲突目标为主键，MariaDB 为 `ON DUPLICATE KEY`）；返回行数不为 1 抛 `conversion_error(unexpected_row_count)` |
+| `task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const` | 批量 `save`；冲突更新分支要求每个自动更新列在所有实体中同时设置或同时未设置，否则 `std::invalid_argument` |
+| `task<db_exec_result> insert(const entity_type& entity) const` | `INSERT`：可写且已设置的列；unset 写 `DEFAULT`，null 写 `NULL` |
+| `task<db_exec_result> insert(std::span<const entity_type> entities) const` | 多行 `INSERT`；列为任一实体设置过的可写列并集，缺失字段补 `DEFAULT` |
+| `task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const` | `INSERT ... ON CONFLICT`；PostgreSQL 有更新动作且未给冲突目标时默认主键；默认 `SET` 为已插入的非主键、非自增可写列 |
+| `task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options = {}) const` | 批量；未给 `update_columns_` 且非 `do_nothing_` 时同 `save` 的一致设置要求 |
+| `task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const` | 按条件写入 `changes` 中已设置的可写列；无可写列且实体无盖章列抛 `std::invalid_argument` |
+| `task<db_exec_result> update(const db_predicate& predicate, std::span<const db_assignment> changes) const` | 按条件执行赋值列表；空列表抛 `std::invalid_argument` |
+| `task<db_exec_result> update(const db_predicate& predicate, std::initializer_list<db_assignment> changes) const` | 花括号赋值列表 |
+| `task<db_exec_result> delete_by(const db_predicate& predicate) const` | 硬删除；空条件抛 `std::invalid_argument` |
+| `task<db_exec_result> remove(const entity_type& entity) const` | 按全部主键硬删除；主键未设置或为 null，或实体无主键时抛 `std::invalid_argument` |
+| `task<db_exec_result> soft_delete(const db_predicate& predicate) const requires(/*有 delete_date_ 列*/)` | `SET delete_date = now()`；空条件抛 `std::invalid_argument` |
+| `task<db_exec_result> restore(const db_predicate& predicate) const requires(/*有 delete_date_ 列*/)` | `SET delete_date = NULL`；空条件抛 `std::invalid_argument` |
+| `task<db_exec_result> clear() const` | 按驱动生成的清空表语句（`TRUNCATE`） |
 
 `db_conflict_options`、`db_assignment` 见 [#api-db-query-h](#api-db-query-h)；`db_exec_result` 见 [#api-db-executor-h](#api-db-executor-h)。
 
@@ -2198,16 +2200,16 @@ auto changed = co_await w.get_first<employee_summary>();
 
 | 声明 | 说明 |
 | --- | --- |
-| `template <typename output_type = entity_type> scoped_task<entity_rows<output_type>> get_many() const` | 多行；`output_type` 为投影时要求显式投影且无预加载 |
-| `template <typename output_type = entity_type> scoped_task<std::optional<output_type>> get_first() const` | 读取首个根匹配，使用 `LIMIT 1`，无匹配返回 `std::nullopt` |
-| `scoped_task<db_rows> get_raw_many() const` | 原始结果集 |
-| `template <typename output_type = entity_type> scoped_task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const` | 同一结果集的实体与原始行；允许额外具名列 |
-| `template <db_mapped_value scalar_type> scoped_task<std::optional<scalar_type>> get_scalar() const` | 首行首列；无行或 `NULL` 为 `std::nullopt` |
-| `template <db_mapped_value scalar_type> scoped_task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)` |
-| `scoped_task<db_stream_result> stream() const` | 流式读取（运行时经 `db_statement_runner::require_streamable()` 校验仅池化 `db_executor` 可用，事务路径抛 `std::logic_error`） |
-| `scoped_task<std::uint64_t> get_count() const` | 忽略排序、锁与分页的计数；预加载时按根主键去重 |
-| `scoped_task<bool> get_exists() const` | 存在性 |
-| `template <typename output_type = entity_type> scoped_task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const` | 当前页与总数；含写入 CTE 时抛 `std::invalid_argument` |
+| `template <typename output_type = entity_type> task<entity_rows<output_type>> get_many() const` | 多行；`output_type` 为投影时要求显式投影且无预加载 |
+| `template <typename output_type = entity_type> task<std::optional<output_type>> get_first() const` | 读取首个根匹配，使用 `LIMIT 1`，无匹配返回 `std::nullopt` |
+| `task<db_rows> get_raw_many() const` | 原始结果集 |
+| `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const` | 同一结果集的实体与原始行；允许额外具名列 |
+| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列；无行或 `NULL` 为 `std::nullopt` |
+| `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)` |
+| `task<db_stream_result> stream() const` | 流式读取（运行时经 `db_statement_runner::require_streamable()` 校验仅池化 `db_executor` 可用，事务路径抛 `std::logic_error`） |
+| `task<std::uint64_t> get_count() const` | 忽略排序、锁与分页的计数；预加载时按根主键去重 |
+| `task<bool> get_exists() const` | 存在性 |
+| `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const` | 当前页与总数；含写入 CTE 时抛 `std::invalid_argument` |
 | `db_statement compile() const` | 按执行器驱动编译最终语句（含软删过滤与预加载改写） |
 
 #### 5.3.7 `template <typename entity_type> class db_write_query_builder final`
@@ -2268,12 +2270,12 @@ auto changed = co_await w.get_first<employee_summary>();
 | `db_write_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {})` | 以 `db_query` 定义 CTE |
 | `db_write_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_)` | `VALUES` CTE |
 | `db_write_query_builder& returning(argument_list<db_selection> field_list = {})` | 空列表返回全部实体列；否则显式投影（裸列名须为实体列）。MariaDB 需 ≥ 10.5 且 `UPDATE ... RETURNING` 仅 PostgreSQL |
-| `scoped_task<db_exec_result> execute() const` | 执行；`UPDATE` / `DELETE` 无条件时抛 `std::invalid_argument` |
-| `template <typename output_type = entity_type> scoped_task<entity_rows<output_type>> get_many() const` | 映射 `RETURNING`；未调用 `returning` 抛 `std::invalid_argument`；投影类型要求显式投影 |
-| `template <typename output_type = entity_type> scoped_task<std::optional<output_type>> get_first() const` | 映射首行 |
-| `scoped_task<db_rows> get_raw_many() const` | 原始 `RETURNING` 行 |
-| `template <db_mapped_value scalar_type> scoped_task<std::optional<scalar_type>> get_scalar() const` | 首行首列，语义同读 Builder |
-| `template <db_mapped_value scalar_type> scoped_task<std::vector<scalar_type>> get_scalars() const` | 每行首列，`NULL` 抛 `conversion_error` |
+| `task<db_exec_result> execute() const` | 执行；`UPDATE` / `DELETE` 无条件时抛 `std::invalid_argument` |
+| `template <typename output_type = entity_type> task<entity_rows<output_type>> get_many() const` | 映射 `RETURNING`；未调用 `returning` 抛 `std::invalid_argument`；投影类型要求显式投影 |
+| `template <typename output_type = entity_type> task<std::optional<output_type>> get_first() const` | 映射首行 |
+| `task<db_rows> get_raw_many() const` | 原始 `RETURNING` 行 |
+| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列，语义同读 Builder |
+| `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列，`NULL` 抛 `conversion_error` |
 | `db_statement compile() const` | 校验后按驱动编译 |
 | `const db_query& query() const&` | 校验后借出完整 DML AST（含 `RETURNING` 与参数） |
 | `const db_query& query() const&& = delete` | 删除：临时 Builder 借出的 AST 会悬垂，先保存为具名 Builder |
@@ -2297,7 +2299,7 @@ auto changed = co_await w.get_first<employee_summary>();
 
 #### 6.1.1 定位要点
 
-- **两层连接池**：每个 worker 每个别名维护 `pool_size_per_worker_` 条常规连接（每条普通命令或显式 `pipeline()` / `transaction()` 批次在其持续期间独占一条池化连接租约）与 `blocking_pool_size_per_worker_` 条按需建连的阻塞连接；阻塞命令只走阻塞池，不占用常规连接。
+- **两层连接池与共享自动流水线**：每个 worker 每个别名维护 `pool_size_per_worker_` 条常规连接（同 Worker 并发普通命令与 `pipeline()` 在共享连接上自动聚合并发写、FIFO 派发回复并静默吸收中间取消成员的孤儿回复；`transaction()` `MULTI/EXEC` 批次独占连接）与 `blocking_pool_size_per_worker_` 条按需建连的阻塞连接；阻塞命令只走阻塞池，不占用常规连接。
 - **唯一命令表**：类型化命令只声明于 `redis_command_set<surface_type>`；`redis_executor` 继承后逐条 `co_await` 并解码，`redis_pipeline` / `redis_transaction` 继承后入队并返回自身。
 - **执行器专有**：`command`（原始命令）、`blpop`、`brpop`、`xread_group`、`pipeline`、`transaction`、`subscription`、`repository`、`with_options`、`worker` 只在 `redis_executor` 上；阻塞读与订阅不进入批处理。
 - **参数所有权**：每个命令入口在返回前把全部参数编码进操作或批处理自有存储；`std::string_view` / span 只需活过调用本身。
@@ -2761,9 +2763,9 @@ for (;;) {
 
 | 生成的重载形式 | `surface_type = redis_executor` | `surface_type = redis_batch<mode>` |
 | --- | --- | --- |
-| `reply<R> name(params) &` | 返回 `scoped_task<R>`，`co_await` 得解码结果 | 入队并返回 `redis_batch<mode>&` |
-| `decltype(auto) name(params) &&` | 返回 `scoped_task<R>` | 入队并返回 `redis_batch<mode>&&`（可在临时 batch 上继续链式调用） |
-| `reply<R> name(params) const& requires std::same_as<surface_type, redis_executor>` | 返回 `scoped_task<R>`（`const` 句柄可调用） | 约束不满足，不存在 |
+| `reply<R> name(params) &` | 返回 `task<R>`，`co_await` 得解码结果 | 入队并返回 `redis_batch<mode>&` |
+| `decltype(auto) name(params) &&` | 返回 `task<R>` | 入队并返回 `redis_batch<mode>&&`（可在临时 batch 上继续链式调用） |
+| `reply<R> name(params) const& requires std::same_as<surface_type, redis_executor>` | 返回 `task<R>`（`const` 句柄可调用） | 约束不满足，不存在 |
 
 - **batch 回复**：batch 上不解码；`exec()` 结果中对应元素是该命令的原始 `redis_value`。
 - **结果为 `void`**：执行器返回 `task<void>`，`OK` / `PONG` 以外的状态回复抛 `redis_error(command_failed)`。
@@ -2954,9 +2956,11 @@ for (;;) {
 | `redis_batch&& command(std::initializer_list<std::string_view> args) && = delete` | 同上（右值 batch） |
 | `template <typename... args_type> requires detail::redis_argument_pack<args_type...> redis_batch& command(args_type&&... args) &` | 至少 1 个、每个可转 `std::string_view`；返回前复制参数 |
 | `template <typename... args_type> requires detail::redis_argument_pack<args_type...> redis_batch&& command(args_type&&... args) &&` | 同上，返回右值以继续链式调用 |
-| `scoped_task<std::vector<redis_value>> exec() &&` | 同步消费 batch 后返回 lazy 任务；按入队顺序返回原始回复；错误语义见 6.1.2 |
+| `task<std::vector<redis_value>> exec() &&` | 同步消费 batch 后返回 lazy 任务；按入队顺序返回原始回复；错误语义见 6.1.2 |
+| `template <typename... results_type> task<std::tuple<...>> exec_as() &&` | 同步校验命令条数与各槽位静态类型键（`void` 命令映射为 `std::monostate`，`redis_value` 保留任意槽位未解码），执行后按入队顺序以零闭包分配函数指针逐槽解码返回 `std::tuple`；条数或类型不匹配立即抛 `std::invalid_argument` 且保留原 batch |
+| `template <typename result_type> task<std::vector<...>> exec_each() &&` | 同构批次类型化执行与解码（`void` 命令产出 `std::vector<std::monostate>`）；槽位类型不匹配抛 `std::invalid_argument` 且保留原 batch |
 
-- **消费后不可用**：`exec()` 之后（或能力过期后）再追加命令或再次 `exec()` 抛 `std::logic_error`。
+- **消费后不可用**：`exec()` / `exec_as()` / `exec_each()` 成功消费之后（或能力过期后）再追加命令或再次执行抛 `std::logic_error`。
 
 #### 6.1.8 执行器 `redis_executor`
 
@@ -2969,18 +2973,18 @@ for (;;) {
 | `redis_executor with_options(operation_options options) const` | 派生句柄：其策略作用于每条类型化命令并被 `pipeline()` / `transaction()` / `subscription()` 继承；空令牌继承，提供的令牌替换用户取消；超时只能收紧；不能替换请求取消 |
 | `const worker_ref& worker() const&` | 借用所属 worker（[`worker_ref`](ruvia-core.md#api-worker-ref-h)）；能力过期后抛 `std::logic_error` |
 | `const worker_ref& worker() const&& = delete` | 禁止从临时句柄借用 |
-| `scoped_task<redis_value> command(std::span<const std::string_view> args) const` | 原始池化命令；拒绝规则见 6.1.2；阻塞命令自动走阻塞池 |
-| `scoped_task<redis_value> command(std::initializer_list<std::string_view> args) const = delete` | 拒绝花括号列表 |
-| `scoped_task<redis_value> command(redis_compiled_command command) const` | 同步接管已编译命令后返回冷任务；已被取空的命令抛 `std::invalid_argument` |
-| `template <typename... args_type> requires detail::redis_argument_pack<args_type...> scoped_task<redis_value> command(args_type&&... args) const` | 至少 1 个、每个可转 `std::string_view`；返回前复制参数 |
-| `scoped_task<redis_value> eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) const` | 返回冷任务前共享脚本所有权并复制全部键 / 参数（实参只需活过本调用）；先发 `EVALSHA <sha1> <numkeys> keys… args…`，回复错误恰为 `NOSCRIPT` 或以 `NOSCRIPT ` 开头时改发 `EVAL <body>` 同参数重试一次，两次尝试共用本句柄选项决定的同一截止期。摘要与源码直接编码到发送缓冲，不复制到参数列表；Redis ORM 写入 / 删除复用同一主链。其他回复（含其他错误回复）原样返回；能力过期抛 `std::logic_error`，键与参数总数不可表示时抛 `std::length_error` |
-| `scoped_task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::span<const std::string_view> = {}) const = delete` | 拒绝花括号键列表（与 `command` 一致），改用具名数组或 `std::span` |
-| `scoped_task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete` | 拒绝花括号参数列表，理由同上 |
-| `scoped_task<std::optional<redis_key_value>> blpop(std::string_view key, redis_block_wait wait) const` | 单键 `BLPOP`；阻塞池；超时返回 `std::nullopt`；结果 `key()` 为弹出所在键、`value()` 为元素 |
-| `scoped_task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BLPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
-| `scoped_task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const` | 单键 `BRPOP` |
-| `scoped_task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BRPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
-| `scoped_task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const` | `XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS …`；`group` / `consumer` 为空、`streams` 为空或任一流键/ID 为空抛 `std::invalid_argument`；`std::nullopt` 为服务端 nil（`std::initializer_list<redis_stream_read_view>` 重载已删除） |
+| `task<redis_value> command(std::span<const std::string_view> args) const` | 原始池化命令；拒绝规则见 6.1.2；阻塞命令自动走阻塞池 |
+| `task<redis_value> command(std::initializer_list<std::string_view> args) const = delete` | 拒绝花括号列表 |
+| `task<redis_value> command(redis_compiled_command command) const` | 同步接管已编译命令后返回冷任务；已被取空的命令抛 `std::invalid_argument` |
+| `template <typename... args_type> requires detail::redis_argument_pack<args_type...> task<redis_value> command(args_type&&... args) const` | 至少 1 个、每个可转 `std::string_view`；返回前复制参数 |
+| `task<redis_value> eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) const` | 返回冷任务前共享脚本所有权并复制全部键 / 参数（实参只需活过本调用）；先发 `EVALSHA <sha1> <numkeys> keys… args…`，回复错误恰为 `NOSCRIPT` 或以 `NOSCRIPT ` 开头时改发 `EVAL <body>` 同参数重试一次，两次尝试共用本句柄选项决定的同一截止期。摘要与源码直接编码到发送缓冲，不复制到参数列表；Redis ORM 写入 / 删除复用同一主链。其他回复（含其他错误回复）原样返回；能力过期抛 `std::logic_error`，键与参数总数不可表示时抛 `std::length_error` |
+| `task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::span<const std::string_view> = {}) const = delete` | 拒绝花括号键列表（与 `command` 一致），改用具名数组或 `std::span` |
+| `task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete` | 拒绝花括号参数列表，理由同上 |
+| `task<std::optional<redis_key_value>> blpop(std::string_view key, redis_block_wait wait) const` | 单键 `BLPOP`；阻塞池；超时返回 `std::nullopt`；结果 `key()` 为弹出所在键、`value()` 为元素 |
+| `task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BLPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
+| `task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const` | 单键 `BRPOP` |
+| `task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BRPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
+| `task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const` | `XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS …`；`group` / `consumer` 为空、`streams` 为空或任一流键/ID 为空抛 `std::invalid_argument`；`std::nullopt` 为服务端 nil（`std::initializer_list<redis_stream_read_view>` 重载已删除） |
 | `redis_pipeline pipeline() const` | 新建 pipeline，继承本句柄选项 |
 | `redis_transaction transaction() const` | 新建事务 batch |
 | `redis_subscription subscription() const` | 新建独占 Pub/Sub 连接（首次订阅时打开），绑定本句柄作用域、令牌与超时；无可停止令牌且无有限超时抛 `std::invalid_argument` |
@@ -3035,24 +3039,24 @@ for (;;) {
 | `redis_subscription(redis_subscription&&) = delete` | 不可移动：在途任务与能力登记借用其固定地址 |
 | `redis_subscription& operator=(redis_subscription&&) = delete` | 不可移动赋值 |
 | `~redis_subscription()` | 关闭连接；带在途操作销毁会终止进程 |
-| `scoped_task<void> subscribe(std::span<const std::string_view> channels) &` | `SUBSCRIBE`；名称列表须非空、二进制安全；只写出命令，确认经 `read()` 到达 |
-| `scoped_task<void> subscribe(std::span<const std::string_view>) && = delete` | 禁止在临时订阅上发起（任务会借用已销毁的订阅） |
-| `scoped_task<void> psubscribe(std::span<const std::string_view> patterns) &` | `PSUBSCRIBE`；列表须非空 |
-| `scoped_task<void> psubscribe(std::span<const std::string_view>) && = delete` | 同上限制 |
-| `scoped_task<void> unsubscribe(std::span<const std::string_view> channels = {}) &` | `UNSUBSCRIBE`；空列表退订该连接的全部频道 |
-| `scoped_task<void> unsubscribe(std::span<const std::string_view> = {}) && = delete` | 同上限制 |
-| `scoped_task<void> punsubscribe(std::span<const std::string_view> patterns = {}) &` | `PUNSUBSCRIBE`；空列表退订全部模式 |
-| `scoped_task<void> punsubscribe(std::span<const std::string_view> = {}) && = delete` | 同上限制 |
-| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> scoped_task<void> subscribe(channels_type&&... channels) &` | 至少 1 个、每个可转 `std::string_view`；转调 span 重载 |
-| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> scoped_task<void> subscribe(channels_type&&...) && = delete` | 禁止在临时订阅上发起 |
-| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> scoped_task<void> psubscribe(patterns_type&&... patterns) &` | 同上约束 |
-| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> scoped_task<void> psubscribe(patterns_type&&...) && = delete` | 禁止在临时订阅上发起 |
-| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> scoped_task<void> unsubscribe(channels_type&&... channels) &` | 同上约束 |
-| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> scoped_task<void> unsubscribe(channels_type&&...) && = delete` | 禁止在临时订阅上发起 |
-| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> scoped_task<void> punsubscribe(patterns_type&&... patterns) &` | 同上约束 |
-| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> scoped_task<void> punsubscribe(patterns_type&&...) && = delete` | 禁止在临时订阅上发起 |
-| `scoped_task<std::optional<redis_pubsub_event>> read(operation_options operation = {}) &` | 读取下一个确认或消息；语义见下 |
-| `scoped_task<std::optional<redis_pubsub_event>> read(operation_options = {}) && = delete` | 禁止在临时订阅上读取（事件借用订阅的当前回复） |
+| `task<void> subscribe(std::span<const std::string_view> channels) &` | `SUBSCRIBE`；名称列表须非空、二进制安全；只写出命令，确认经 `read()` 到达 |
+| `task<void> subscribe(std::span<const std::string_view>) && = delete` | 禁止在临时订阅上发起（任务会借用已销毁的订阅） |
+| `task<void> psubscribe(std::span<const std::string_view> patterns) &` | `PSUBSCRIBE`；列表须非空 |
+| `task<void> psubscribe(std::span<const std::string_view>) && = delete` | 同上限制 |
+| `task<void> unsubscribe(std::span<const std::string_view> channels = {}) &` | `UNSUBSCRIBE`；空列表退订该连接的全部频道 |
+| `task<void> unsubscribe(std::span<const std::string_view> = {}) && = delete` | 同上限制 |
+| `task<void> punsubscribe(std::span<const std::string_view> patterns = {}) &` | `PUNSUBSCRIBE`；空列表退订全部模式 |
+| `task<void> punsubscribe(std::span<const std::string_view> = {}) && = delete` | 同上限制 |
+| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> task<void> subscribe(channels_type&&... channels) &` | 至少 1 个、每个可转 `std::string_view`；转调 span 重载 |
+| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> task<void> subscribe(channels_type&&...) && = delete` | 禁止在临时订阅上发起 |
+| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> task<void> psubscribe(patterns_type&&... patterns) &` | 同上约束 |
+| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> task<void> psubscribe(patterns_type&&...) && = delete` | 禁止在临时订阅上发起 |
+| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> task<void> unsubscribe(channels_type&&... channels) &` | 同上约束 |
+| `template <typename... channels_type> requires detail::redis_argument_pack<channels_type...> task<void> unsubscribe(channels_type&&...) && = delete` | 禁止在临时订阅上发起 |
+| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> task<void> punsubscribe(patterns_type&&... patterns) &` | 同上约束 |
+| `template <typename... patterns_type> requires detail::redis_argument_pack<patterns_type...> task<void> punsubscribe(patterns_type&&...) && = delete` | 禁止在临时订阅上发起 |
+| `task<std::optional<redis_pubsub_event>> read(operation_options operation = {}) &` | 读取下一个确认或消息；语义见下 |
+| `task<std::optional<redis_pubsub_event>> read(operation_options = {}) && = delete` | 禁止在临时订阅上读取（事件借用订阅的当前回复） |
 | `void abort() noexcept` | 立即关闭连接；等待中的 `read()` 以 `std::nullopt` 完成 |
 
 `read()` 结果与失败：
@@ -3099,8 +3103,8 @@ for (;;) {
 
 | 声明 | 说明 |
 | --- | --- |
-| `application& use_redis(application& app, redis_registration_config config)`<br>`application& use_redis(application& app, redis_config config)`<br>`application& use_redis(application& app, std::nullptr_t)` | 在停机态 [`application`](ruvia-web.md#api-app-h) 上注册 Worker 本地 Redis 连接池（`redis_config` 重载使用默认别名 `"default"`），或传 `nullptr` 清空已注册别名；所有右值 `application&&` 重载 `= delete` |
-| `router& bind_redis(router& target, std::string_view alias, const redis_client& client)`<br>`test_app& bind_redis(test_app& target, std::string_view alias, const redis_client& client)` | 将调用方持有的独立 `redis_client` 按别名借用给独立 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h)；客户端须同 Worker 且晚于宿主关闭；右值目标与右值客户端均 `= delete` |
+| `application& use_redis(application& app, redis_registration_config / redis_config / std::nullptr_t)`<br>`test_app& use_redis(test_app& app, redis_registration_config / redis_config / std::nullptr_t)`<br>`auto use_redis(redis_registration_config / redis_config / std::nullptr_t) noexcept` | 在停机态 [`application`](ruvia-web.md#api-app-h) 或 [`test_app`](ruvia-web.md#api-test-app-h) 上注册/清空 Worker 本地 Redis 连接池（单参重载返回供 `.install(...)` 消费的临时安装器）；右值宿主 `= delete` |
+| `router& bind_redis(router& target, std::string_view alias, const redis_client& client)`<br>`test_app& bind_redis(test_app& target, std::string_view alias, const redis_client& client)`<br>`auto bind_redis(std::string_view alias, const redis_client& client) noexcept` | 将独立 `redis_client` 按别名借用给 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h)（双参重载返回供 `.install(...)` 消费的临时安装器）；客户端须同 Worker 且晚于宿主关闭；右值目标与右值客户端均 `= delete` |
 | `template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host)`<br>`template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`context`](ruvia-web.md#api-context-h)、[`request_stream`](ruvia-web.md#api-request-stream-h) 或 [`web_worker_context`](ruvia-web.md#api-web-worker-h) 获取当前 Worker 本地 `redis_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-redis-orm-h"></a>
@@ -3387,7 +3391,7 @@ auto reply = co_await redis.command(std::move(command));
 
 #### 6.2.8 `redis_repository<entity_type>`
 
-由 `redis_executor::repository<Entity>(mapping)` / `repository<Entity>()` 创建（见 [6.1.8](#api-redis-executor-h)）；`entity_type` 须为 `RUVIA_REDIS_ENTITY` 实体（`static_assert`）。repository 绑定所属 worker 的操作作用域并借用 mapping；作用域结束后调用抛 `std::logic_error`。全部操作方法为 `const`，返回 lazy `scoped_task`，失败语义同 [6.1.2 错误模型](#api-redis-executor-h)。
+由 `redis_executor::repository<Entity>(mapping)` / `repository<Entity>()` 创建（见 [6.1.8](#api-redis-executor-h)）；`entity_type` 须为 `RUVIA_REDIS_ENTITY` 实体（`static_assert`）。repository 绑定所属 worker 的操作作用域并借用 mapping；作用域结束后调用抛 `std::logic_error`。全部操作方法为 `const`，返回 lazy `task`，失败语义同 [6.1.2 错误模型](#api-redis-executor-h)。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -3395,20 +3399,20 @@ auto reply = co_await redis.command(std::move(command));
 | `redis_repository& operator=(const redis_repository&) = delete` | 不可拷贝赋值 |
 | `redis_repository(redis_repository&& other) noexcept` | 移动：转移能力登记与借用的 mapping |
 | `redis_repository& operator=(redis_repository&&) = delete` | 不可移动赋值 |
-| `scoped_task<redis_write_result> insert(const entity_type& entity, redis_write_options options = {}) const` | 仅在不存在时创建；实体须有非空主键（否则抛 `std::invalid_argument`） |
-| `scoped_task<redis_write_result> upsert(const entity_type& entity, redis_write_options options = {}) const` | 创建或更新已设置的列 |
-| `template <typename id_type> scoped_task<redis_write_result> update_by_id(const id_type& id, const entity_type& changes, redis_write_options options = {}) const` | 按主键值更新已存在实体（`id_type` 须匹配主键文本或整型） |
-| `scoped_task<entity_rows<entity_type>> find(const redis_find_options& options = {}) const` | 一页实体（`rows` 模式） |
-| `scoped_task<std::optional<entity_type>> find_first(const redis_find_options& options = {}) const` | 首个匹配；主键直达时 `HGETALL`，否则 `first` 模式 |
-| `scoped_task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const` | 一页实体与匹配总数（总数不受分页影响） |
-| `scoped_task<std::uint64_t> count(const redis_find_options& options = {}) const` | 匹配总数（`count` 模式） |
-| `scoped_task<bool> exists(const redis_find_options& options = {}) const` | 是否存在匹配；主键直达时 `EXISTS` |
-| `template <typename id_type> scoped_task<redis_write_result> delete_by_id(const id_type& id) const` | 按主键值删除 |
-| `scoped_task<redis_write_result> remove(const entity_type& entity) const` | 按实体主键删除 |
-| `template <typename id_type> scoped_task<bool> expire_by_id(const id_type& id, std::chrono::seconds ttl) const` | 按主键值 `EXPIRE`；非正 `ttl` 抛 `std::invalid_argument`；键不存在为 `false` |
-| `template <typename id_type> scoped_task<redis_ttl> ttl_by_id(const id_type& id) const` | 按主键值 `PTTL`，返回 [`redis_ttl`](#api-redis-executor-h) |
-| `scoped_task<void> create_index() const` | 执行 `compile_create_index()`；服务端错误回复（包括索引已存在）抛 `redis_error(command_failed)` |
-| `scoped_task<void> drop_index() const` | 执行 `compile_drop_index()`，保留文档 |
+| `task<redis_write_result> insert(const entity_type& entity, redis_write_options options = {}) const` | 仅在不存在时创建；实体须有非空主键（否则抛 `std::invalid_argument`） |
+| `task<redis_write_result> upsert(const entity_type& entity, redis_write_options options = {}) const` | 创建或更新已设置的列 |
+| `template <typename id_type> task<redis_write_result> update_by_id(const id_type& id, const entity_type& changes, redis_write_options options = {}) const` | 按主键值更新已存在实体（`id_type` 须匹配主键文本或整型） |
+| `task<entity_rows<entity_type>> find(const redis_find_options& options = {}) const` | 一页实体（`rows` 模式） |
+| `task<std::optional<entity_type>> find_first(const redis_find_options& options = {}) const` | 首个匹配；主键直达时 `HGETALL`，否则 `first` 模式 |
+| `task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const` | 一页实体与匹配总数（总数不受分页影响） |
+| `task<std::uint64_t> count(const redis_find_options& options = {}) const` | 匹配总数（`count` 模式） |
+| `task<bool> exists(const redis_find_options& options = {}) const` | 是否存在匹配；主键直达时 `EXISTS` |
+| `template <typename id_type> task<redis_write_result> delete_by_id(const id_type& id) const` | 按主键值删除 |
+| `task<redis_write_result> remove(const entity_type& entity) const` | 按实体主键删除 |
+| `template <typename id_type> task<bool> expire_by_id(const id_type& id, std::chrono::seconds ttl) const` | 按主键值 `EXPIRE`；非正 `ttl` 抛 `std::invalid_argument`；键不存在为 `false` |
+| `template <typename id_type> task<redis_ttl> ttl_by_id(const id_type& id) const` | 按主键值 `PTTL`，返回 [`redis_ttl`](#api-redis-executor-h) |
+| `task<void> create_index() const` | 执行 `compile_create_index()`；服务端错误回复（包括索引已存在）抛 `redis_error(command_failed)` |
+| `task<void> drop_index() const` | 执行 `compile_drop_index()`，保留文档 |
 
 <a id="api-redis-config-h"></a>
 

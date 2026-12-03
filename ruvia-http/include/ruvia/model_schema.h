@@ -24,7 +24,6 @@
 #include <vector>
 
 #include "ruvia/fixed_string.h"
-#include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
 #include "ruvia/model_value.h"
@@ -605,44 +604,6 @@ template <typename t_type>
         return value.empty();
     } else {
         return false;
-    }
-}
-
-template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64>
-[[nodiscard]] constexpr std::string_view expected_type_name() noexcept {
-    using value_type = std::remove_cvref_t<t_type>;
-    if constexpr (detail::is_ruvia_bytes<value_type>) {
-        if constexpr (bin_encoding == bytes_encoding::base64url) {
-            return "must be a base64url string";
-        } else if constexpr (bin_encoding == bytes_encoding::hex) {
-            return "must be a hex string";
-        } else {
-            return "must be a padded base64 string";
-        }
-    } else if constexpr (detail::is_ruvia_string<value_type>) {
-        return "must be a string";
-    } else if constexpr (detail::is_ruvia_uuid<value_type>) {
-        return "must be a UUID string";
-    } else if constexpr (detail::is_ruvia_decimal<value_type>) {
-        return "must be a decimal";
-    } else if constexpr (detail::is_chrono_timestamp<value_type>) {
-        return "must be an RFC 3339 timestamp";
-    } else if constexpr (detail::is_civil_date<value_type>) {
-        return "must be an ISO 8601 date";
-    } else if constexpr (detail::is_ruvia_enum<value_type>) {
-        return "must be a valid enum value";
-    } else if constexpr (detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type>) {
-        return "must be an array";
-    } else if constexpr (detail::is_ruvia_map<value_type> || detail::is_ruvia_json_object<value_type> || detail::is_model<value_type> || detail::is_tagged_variant<value_type>) {
-        return "must be an object";
-    } else if constexpr (detail::is_ruvia_json_value<value_type>) {
-        return "must be a JSON value";
-    } else if constexpr (std::is_same_v<value_type, bool>) {
-        return "must be a boolean";
-    } else if constexpr (detail::is_model_scalar<value_type>) {
-        return "must be a number";
-    } else {
-        return "has invalid type";
     }
 }
 
@@ -2379,6 +2340,28 @@ template <typename model_type>
 void validate_model(const model_type& model, validator& out) {
     detail::model_validation_access::validate_model(model, out);
 }
+
+namespace detail {
+
+[[nodiscard]] model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues);
+
+template <typename t_type>
+[[nodiscard]] model_parse_result<t_type> finish_model_parse(t_type&& value, std::vector<validation_issue>&& parse_issues = {}, bool force_invalid_format = false) {
+    validator checks;
+    bool structure_valid = !force_invalid_format && parse_issues.empty();
+    if constexpr (model_validation_access::contains_model<t_type>()) {
+        if (!model_validation_access::validate_value(value, checks)) {
+            structure_valid = false;
+        }
+    }
+    checks.prepend_issues(std::move(parse_issues));
+    if (!checks.ok()) {
+        return model_parse_result<t_type>(make_model_validation_error(structure_valid, std::move(checks).take_issues()));
+    }
+    return model_parse_result<t_type>(std::move(value));
+}
+
+}  // namespace detail
 
 }  // namespace ruvia
 

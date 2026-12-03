@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cmath>
 #include <coroutine>
-#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,14 +28,13 @@
 #include <utility>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "db_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_header.h"
-#include "tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -76,8 +74,6 @@ void ensure_mysql_thread_initialized() {
     (void)thread_env;
 }
 
-// libmariadb's own timeouts are whole seconds; a positive millisecond limit
-// rounds up so it never expires early.
 [[nodiscard]] bool set_mysql_timeout(MYSQL& connection, mysql_option option, std::optional<timeout_duration> timeout) noexcept {
     if (!timeout.has_value()) {
         return true;
@@ -90,8 +86,6 @@ void ensure_mysql_thread_initialized() {
     return mysql_optionsv(&connection, option, &seconds) == 0;
 }
 
-// Which deadline ends a MariaDB wait: the operation's, or the timeout
-// libmariadb asked for itself.
 enum class mysql_wait_deadline_source : std::uint8_t {
     none,
     operation,
@@ -131,13 +125,6 @@ struct mysql_wait_deadline final {
     return static_cast<db_slot_socket::native_socket_type>(native);
 }
 
-// Builds the error for a failed statement call. A statement the server
-// rejected ends with its error packet, so the connection is idle again and
-// the pool keeps it. A failure that leaves the connection unusable
-// (mariadb_connection_failure()), or a result the server still has to send,
-// leaves its state unknown: the slot is closed here, before the pool sees a
-// command_failed it would otherwise keep -- unless the caller knows the
-// exchange ended (`statement_only`).
 [[nodiscard]] db_error mysql_statement_error(mariadb_pool& pool, std::size_t index, std::string_view operation, bool statement_only = false) {
     auto& connection = *pool.slot(index).connection_;
     auto error = mysql_error(connection, operation, backend_error_code::command_failed);
@@ -147,19 +134,10 @@ struct mysql_wait_deadline final {
     return error;
 }
 
-// A LOAD ... LOCAL INFILE whose file libmariadb would not send (it answers
-// the server's request only for a command that starts with LOAD, so not one
-// behind whitespace or a comment): it sent the server an empty file and read
-// its response, which a lost connection would have replaced with its own
-// error. Only the statement failed.
 [[nodiscard]] bool mysql_local_infile_refused(MYSQL& connection, bool exclusive) noexcept {
     return exclusive && mysql_errno(&connection) == CR_UNKNOWN_ERROR;
 }
 
-// An unbuffered result borrows its connection, and mysql_free_result() would
-// drain the unread rows through it synchronously, or through a connection
-// that close_slot() already freed. Detach it first; the caller closes the
-// connection, which discards those rows.
 void discard_unbuffered_result(void* result_value) noexcept {
     if (auto* raw_result = static_cast<MYSQL_RES*>(result_value); raw_result != nullptr) {
         raw_result->handle = nullptr;
@@ -167,16 +145,6 @@ void discard_unbuffered_result(void* result_value) noexcept {
     }
 }
 
-// One MariaDB wait: the mask libmariadb asked for, mapped onto a pool slot
-// wait, and the outcome mapped back to the mask libmariadb continues with.
-//
-// A db_config deadline is this pool's to enforce, not the driver's. Reporting
-// its expiry to MariaDB as MYSQL_WAIT_TIMEOUT only works where libmariadb has
-// a matching timeout option of its own -- it has one for connect, none for a
-// statement -- so a query deadline would be handed over and dropped. Failing
-// here instead ends the operation, and the pool closes the connection: the
-// statement may still be running server-side, which is exactly what a
-// client-side timeout means.
 struct mysql_wait final {
     db_driver_socket_wait<mariadb_driver> wait_;
 
@@ -246,8 +214,6 @@ struct mysql_wait final {
     if (native == db_slot_socket::invalid_socket) {
         throw mysql_socket_error("MariaDB returned an invalid socket for an active wait", std::make_error_code(std::errc::bad_file_descriptor));
     }
-    // Native MariaDB options round to seconds; enforce the public millisecond
-    // limit here, like the shared pipeline and PostgreSQL socket paths.
     const auto selected_deadline = select_mysql_wait_deadline(deadline_value.constrained_by(db_io_timeout(pool.config(), wanted)).deadline(), driver_deadline);
     return mysql_wait{db_driver_socket_wait<mariadb_driver>{pool, pool.wait_socket(index, native, wanted, selected_deadline.deadline_, deadline_value), selected_deadline.source_ == mysql_wait_deadline_source::operation}};
 }
@@ -261,27 +227,12 @@ task<int> exec_mysql_query(mariadb_pool& pool, std::size_t index, std::string_vi
     }
     co_return query_result;
 }
-// The session's client character set, read for a string parameter whose
-// escape depends on it (mariadb_escape_needs_charset()).
-task<const MARIADB_CHARSET_INFO*> query_mysql_charset(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value);
 
-// Nothing else runs on the connection, so the session is current for an
-// interpolation that depends on it.
-task<void> run_mysql_statement(mariadb_pool& pool, std::size_t index, std::string_view sql, const mariadb_statement_classification& classification, std::span<const db_value> params, const operation_deadline& deadline_value) {
+task<void> run_mysql_text_statement(mariadb_pool& pool, std::size_t index, std::string_view sql, const mariadb_statement_classification& classification, const operation_deadline& deadline_value) {
     auto& connection = *pool.slot(index).connection_;
     auto& statements = pool.slot(index).session_.statements_;
     if (classification.names_session_tracking_) {
         statements.untrack();
-    }
-    std::string interpolated_sql;
-    if (!params.empty()) {
-        const auto param_traits = inspect_mariadb_parameters(params);
-        const MARIADB_CHARSET_INFO* charset = nullptr;
-        if (mariadb_escape_needs_charset(connection, param_traits.has_ambiguous_backslash_)) {
-            charset = statements.client_utf8mb4() ? &mariadb_utf8mb4_charset() : co_await query_mysql_charset(pool, index, deadline_value);
-        }
-        interpolate_sql(connection, sql, params, interpolated_sql, charset);
-        sql = interpolated_sql;
     }
     validate_mariadb_sql_length(sql.size());
     if (classification.calls_routine_) {
@@ -307,23 +258,6 @@ task<MYSQL_RES*> store_mysql_result(mariadb_pool& pool, std::size_t index, const
     co_return result_value;
 }
 
-task<const MARIADB_CHARSET_INFO*> query_mysql_charset(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
-    if (co_await exec_mysql_query(pool, index, mariadb_charset_query, deadline_value) != 0) {
-        throw mysql_statement_error(pool, index, "reading the MariaDB session character set");
-    }
-    auto* result = co_await store_mysql_result(pool, index, deadline_value);
-    if (result == nullptr) {
-        throw mysql_statement_error(pool, index, "reading the MariaDB session character set");
-    }
-    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> owned(result, &mysql_free_result);
-    co_return &mariadb_queried_charset(*result);
-}
-
-// A CALL that returns rows ends with a separate status result, and the
-// connection refuses every later command until that result has been read.
-// Only status results may follow; a further row set is read and dropped so
-// the connection is idle when the statement is refused. Returns whether there
-// was one.
 task<bool> finish_mysql_results(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
     auto& connection = *pool.slot(index).connection_;
     bool extra_row_set = false;
@@ -348,7 +282,55 @@ task<bool> finish_mysql_results(mariadb_pool& pool, std::size_t index, const ope
     co_return extra_row_set;
 }
 
-// Points the rows of a result `output` already owns at its fields.
+task<void> close_mysql_stmt_async(mariadb_pool& pool, std::size_t index, MYSQL_STMT* stmt, const operation_deadline& deadline_value) {
+    my_bool failed = 0;
+    int status = mysql_stmt_close_start(&failed, stmt);
+    while (status != 0) {
+        status = mysql_stmt_close_cont(&failed, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+    }
+    if (failed != 0) {
+        throw mysql_error(*pool.slot(index).connection_, "mysql_stmt_close", backend_error_code::io_error);
+    }
+}
+
+task<void> close_retired_mysql_statements(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
+    auto& statements = pool.slot(index).session_.statements_;
+    while (!statements.retired_.empty()) {
+        auto* stmt = statements.retired_.back();
+        statements.retired_.pop_back();
+        co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
+    }
+}
+
+task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQL_STMT& stmt, const operation_deadline& deadline_value) {
+    bool extra_row_set = false;
+    while (mysql_stmt_more_results(&stmt) != 0) {
+        int next_result = 0;
+        int status = mysql_stmt_next_result_start(&next_result, &stmt);
+        while (status != 0) {
+            status = mysql_stmt_next_result_cont(&next_result, &stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+        }
+        if (next_result > 0) {
+            throw mariadb_stmt_error(stmt, "mysql_stmt_next_result");
+        }
+        if (next_result < 0) {
+            break;
+        }
+        if (mysql_stmt_field_count(&stmt) != 0) {
+            extra_row_set = true;
+            my_bool failed = 0;
+            status = mysql_stmt_free_result_start(&failed, &stmt);
+            while (status != 0) {
+                status = mysql_stmt_free_result_cont(&failed, &stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+            }
+            if (failed != 0) {
+                throw mariadb_stmt_error(stmt, "mysql_stmt_free_result", backend_error_code::io_error);
+            }
+        }
+    }
+    co_return extra_row_set;
+}
+
 void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
     const auto field_count = static_cast<std::size_t>(mysql_num_fields(&raw_result));
     const auto row_count = static_cast<std::size_t>(mysql_num_rows(&raw_result));
@@ -373,11 +355,6 @@ void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
     }
 }
 
-// A failed response of a pipelined statement. The server rejected the
-// statement alone, so the next response follows; a failure that leaves the
-// connection unusable, or results the server still has to send, leave the
-// connection out of step and fail it for every statement on it -- unless the
-// caller knows the exchange ended (`statement_only`).
 [[nodiscard]] std::exception_ptr mysql_pipelined_failure(MYSQL& connection, std::string_view operation, bool statement_only = false) {
     auto error = mysql_error(connection, operation, backend_error_code::command_failed);
     if (error.code() != backend_error_code::command_failed || (!statement_only && (mariadb_connection_failure(mysql_errno(&connection)) || mysql_more_results(&connection) != 0))) {
@@ -388,8 +365,6 @@ void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
 
 using mariadb_group = db_pipeline_group<mariadb_pipeline_io>;
 
-// Records an operation just started: finished at once, or suspended with the
-// wait mask exchange() continues it with.
 void start_mysql_operation(mariadb_pipeline_io::group_state& state_value, mariadb_operation operation, int status) noexcept {
     state_value.operation_ = operation;
     state_value.status_ = status;
@@ -403,8 +378,6 @@ void start_mysql_store(mariadb_pipeline_io::group_state& state_value, MYSQL& con
     start_mysql_operation(state_value, mariadb_operation::store, status);
 }
 
-// After a response of the head statement: its row set, its next result, or
-// its end.
 void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection);
 
 [[nodiscard]] constexpr db_exec_result make_mysql_exec_result(std::uint64_t affected_rows, std::uint64_t insert_id) noexcept {
@@ -420,8 +393,7 @@ void populate_mysql_outcome(db_pipeline_outcome& outcome, const std::exception_p
         }
     }
 }
-// Hands the head statement's outcome on. Only its first result counts for
-// affected rows.
+
 void complete_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader) {
     auto& group = state.group(index);
     auto& data = group.io_;
@@ -441,9 +413,6 @@ void complete_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t ind
     state.complete_head(index, reader, std::move(outcome));
 }
 
-// Hands the outcome of the head statement's prepared run on. A statement the
-// cache had to drop as stale runs once more outside a transaction; inside
-// one it fails, and the transaction's owner decides what follows.
 void complete_mysql_prepared_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
     auto& group = state.group(index);
     auto& data = group.io_;
@@ -478,9 +447,6 @@ void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t ind
     complete_mysql_head(state, index, reader);
 }
 
-// Keeps the head statement's first row set for its caller, if it still wants
-// it; a failure to keep it (an allocation in the caller's resource) fails only
-// that statement, whose responses are still read to their end.
 void take_mysql_row_set(mariadb_group& group, MYSQL_RES* stored) {
     auto& data = group.io_;
     auto& head = group.records_[group.head_];
@@ -504,7 +470,6 @@ void take_mysql_row_set(mariadb_group& group, MYSQL_RES* stored) {
     }
 }
 
-// Settles the operation exchange() or its start finished.
 void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
     auto& group = state.group(index);
     auto& data = group.io_;
@@ -535,39 +500,10 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
             data.head_insert_id_ = static_cast<std::uint64_t>(mysql_insert_id(&connection));
             continue_mysql_head(state, index, reader, connection);
             return;
-        case mariadb_operation::charset_query: {
-            if (data.result_ != 0) {
-                throw mysql_error(connection, "reading the MariaDB session character set", backend_error_code::io_error);
-            }
-            MYSQL_RES* stored = nullptr;
-            const int status = mysql_store_result_start(&stored, &connection);
-            data.stored_ = stored;
-            start_mysql_operation(data, mariadb_operation::charset_store, status);
-            return;
-        }
-        case mariadb_operation::charset_store: {
-            auto* stored = std::exchange(data.stored_, nullptr);
-            if (stored == nullptr) {
-                throw mysql_error(connection, "reading the MariaDB session character set", backend_error_code::io_error);
-            }
-            std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> owned(stored, &mysql_free_result);
-            try {
-                group.record(0).flight_.charset_ = &mariadb_queried_charset(*stored);
-            } catch (const std::invalid_argument&) {
-                // A character set libmariadb cannot escape for: the head fails
-                // on its own, unsent.
-                db_pipeline_outcome outcome;
-                outcome.failure_ = std::current_exception();
-                state.complete_head(index, reader, std::move(outcome));
-            }
-            return;
-        }
         case mariadb_operation::store:
             if (auto* stored = std::exchange(data.stored_, nullptr); stored != nullptr) {
                 take_mysql_row_set(group, stored);
             } else {
-                // A lost connection also yields no result, and libmariadb
-                // resets the field count when it drops the connection.
                 data.head_failure_ = mysql_pipelined_failure(connection, "mysql_store_result");
                 complete_mysql_head(state, index, reader);
                 return;
@@ -605,13 +541,12 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
                 }
             } else if (run.step_ == mariadb_prepared_run::step::rows) {
                 take_mariadb_prepared_rows(run, member == nullptr ? nullptr : member->rows_);
-                start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, run, 0));
-                return;
+                if (run.step_ != mariadb_prepared_run::step::done) {
+                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, run, 0));
+                    return;
+                }
             }
             if (run.text_) {
-                // The server refused to prepare it, its result is not
-                // readable as text, or the session stopped tracking what
-                // the cache relies on: it goes out as text.
                 head.flight_.sent_ = false;
                 --data.sent_;
                 data.prepared_ = {};
@@ -648,10 +583,9 @@ void mariadb_pipeline_io::group_state::reset() noexcept {
 }
 
 mariadb_pipeline_io::statement_type mariadb_pipeline_io::prepare(std::string_view sql, std::span<const db_value> params) {
-    const auto classification = classify_mariadb_statement(sql);
-    const auto param_traits = params.empty() ? mariadb_parameter_traits{} : inspect_mariadb_parameters(params);
-    const bool deferred = !params.empty() && (classification.has_backslash_ || param_traits.has_backslash_);
-    return {sql, params, std::string(), classification, deferred, param_traits.has_ambiguous_backslash_};
+    validate_mariadb_sql_length(sql.size());
+    validate_mariadb_parameters(params);
+    return {sql, params, classify_mariadb_statement(sql)};
 }
 
 db_slot_socket::native_socket_type mariadb_pipeline_io::socket(pool_type& pool, std::size_t slot) {
@@ -662,38 +596,25 @@ db_slot_socket::native_socket_type mariadb_pipeline_io::socket(pool_type& pool, 
     return native;
 }
 
-// A connection between commands needs nothing to carry a group.
 void mariadb_pipeline_io::open(state_type&, std::size_t) {}
 
-// A refused parameter fails the statement, whichever protocol would run it.
-// Interpolation happens here unless it depends on the session, which only the
-// responses before the statement settle; the command is sent by the reader
-// once the connection stands between two responses.
 bool mariadb_pipeline_io::queue(state_type& state, std::size_t index, member_type&, statement_type& statement, flight_type& flight) {
     if (statement.classification_.names_session_tracking_) {
         state.pool().slot(index).session_.statements_.untrack();
     }
-    const bool deferred = statement.deferred_;
-    std::string_view sql = statement.sql_;
-    if (!statement.params_.empty() && !deferred) {
-        if (statement.interpolated_.empty()) {
-            interpolate_sql(*state.pool().slot(index).connection_, statement.sql_, statement.params_, statement.interpolated_);
-        }
-        sql = statement.interpolated_;
-    }
-    validate_mariadb_sql_length(sql.size());
-    flight = {deferred ? std::string_view{} : sql, statement.sql_, statement.params_, (!statement.params_.empty() && !deferred) ? &statement.interpolated_ : nullptr, 0, false, deferred, statement.classification_.exclusive_, statement.classification_.calls_routine_, false, statement.ambiguous_backslash_};
+    flight = {
+        statement.sql_,
+        statement.params_,
+        0,
+        false,
+        statement.classification_.exclusive_,
+        statement.classification_.calls_routine_,
+        statement.classification_.preparable_,
+        false,
+    };
     return false;
 }
 
-// Between two responses the reader first sends what is queued, within the
-// budget, then reads the next response; an operation in progress continues
-// once exchange() finished it. After sending it pauses for one worker turn
-// before reading, since a read that has to wait for its response blocks every
-// send until the response is in: statements arriving in the same turn go out
-// with the ones just sent. A cached statement that is the only one its worker
-// runs goes prepared at once; statements arriving meanwhile wait for its
-// response, as they would behind a text response being read.
 bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_type& reader) {
     auto& slot = state.pool().slot(index);
     auto& group = slot.session_.pipeline_;
@@ -709,88 +630,56 @@ bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_t
     if (data.sent_ < group.pending_) {
         auto& record = group.record(data.sent_);
         if (record.member_ == nullptr) {
-            // Abandoned before it was sent: it is dropped when it is the head.
             ++data.sent_;
             return true;
         }
-        // Behind unread responses only what they cannot change goes out:
-        // a deferred or exclusive statement waits until it is the head, and
-        // nothing follows an exclusive one on the wire.
         const auto& head = group.record(0);
         const bool behind_responses = data.sent_ != 0;
-        const bool may_send = !behind_responses || (!record.flight_.deferred_ && !record.flight_.exclusive_ && !(head.flight_.exclusive_ && head.flight_.sent_));
-        if (may_send) {
-            auto& statements = slot.session_.statements_;
-            // A prepared execution cannot share the connection, and it waits
-            // for its own response where a text command's wait overlaps
-            // others': measured, it only pays when the statement has the
-            // worker to itself.
-            const bool alone = !behind_responses && group.pending_ == 1 && state.statements() == 1;
-            // Each statement counts as one use, however often the reader
-            // comes back to it (a character set read first, the send budget
-            // full, a prepared run that fell back to text).
-            std::optional<mariadb_statement_cache::entry_ref> found;
-            if (!record.flight_.exclusive_ && !record.flight_.counted_) {
-                record.flight_.counted_ = true;
-                found = statements.find(record.flight_.statement_sql_, record.flight_.params_, alone);
-            }
-            if (found.has_value()) {
+        auto& statements = slot.session_.statements_;
+        if (!record.flight_.params_.empty()) {
+            if (!behind_responses) {
+                std::optional<mariadb_statement_cache::entry_ref> found;
+                if (record.flight_.preparable_) {
+                    found = statements.find(record.flight_.sql_, record.flight_.params_, true);
+                }
                 record.flight_.sent_ = true;
                 ++data.sent_;
-                data.prepared_ = start_mariadb_prepared(statements, *found, record.flight_.params_);
-                start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0));
-                return true;
-            }
-            if (data.bytes_in_flight_ == 0 || data.bytes_in_flight_ + record.flight_.sql_.size() <= mariadb_pipeline_send_budget) {
-                if (record.flight_.deferred_) {
-                    if (record.flight_.charset_ == nullptr && mariadb_escape_needs_charset(connection, record.flight_.ambiguous_backslash_)) {
-                        // Its escape depends on the session's client
-                        // character set. Every response before it has been
-                        // read, so a tracked session's report of it is
-                        // current; otherwise a statement before may have
-                        // changed it unreported, and it is read first.
-                        if (statements.client_utf8mb4()) {
-                            record.flight_.charset_ = &mariadb_utf8mb4_charset();
-                        } else {
-                            int result = 0;
-                            const int status = mysql_real_query_start(&result, &connection, mariadb_charset_query.data(), static_cast<unsigned long>(mariadb_charset_query.size()));
-                            data.result_ = result;
-                            start_mysql_operation(data, mariadb_operation::charset_query, status);
-                            return true;
-                        }
-                    }
-                    // Every response before it has been read: the session
-                    // libmariadb saw last is the one the server runs it in.
-                    try {
-                        interpolate_sql(connection, record.flight_.statement_sql_, record.flight_.params_, data.send_buffer_, record.flight_.charset_);
-                    } catch (...) {
-                        // Its own failure; nothing was sent.
-                        db_pipeline_outcome outcome;
-                        outcome.failure_ = std::current_exception();
-                        state.complete_head(index, reader, std::move(outcome));
-                        return true;
-                    }
-                } else if (record.flight_.interpolated_ != nullptr && !record.flight_.interpolated_->empty()) {
-                    if (record.flight_.interpolated_->capacity() > data.send_buffer_.capacity()) {
-                        data.send_buffer_.swap(*record.flight_.interpolated_);
-                    } else {
-                        data.send_buffer_.assign(*record.flight_.interpolated_);
-                    }
-                    std::string().swap(*record.flight_.interpolated_);
-                    record.flight_.sql_ = data.send_buffer_;
-                } else {
-                    data.send_buffer_.assign(record.flight_.sql_);
-                }
-                record.flight_.size_ = data.send_buffer_.size();
                 if (record.flight_.routine_) {
                     statements.routine_called();
                 }
-                int sent = 0;
-                const int status = mysql_send_query_start(&sent, &connection, data.send_buffer_.data(), static_cast<unsigned long>(data.send_buffer_.size()));
-                data.result_ = sent;
-                start_mysql_operation(data, mariadb_operation::send, status);
-                data.batched_ = true;
+                data.prepared_ = found.has_value() ? start_mariadb_prepared(statements, *found, record.flight_.params_) : start_mariadb_transient_prepared(statements, record.flight_.sql_, record.flight_.params_);
+                start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0));
                 return true;
+            }
+        } else {
+            const bool may_send = !behind_responses || (!record.flight_.exclusive_ && !(head.flight_.exclusive_ && head.flight_.sent_));
+            if (may_send) {
+                const bool alone_on_slot = !behind_responses && group.pending_ == 1;
+                std::optional<mariadb_statement_cache::entry_ref> found;
+                if (record.flight_.preparable_ && !record.flight_.counted_) {
+                    record.flight_.counted_ = true;
+                    found = statements.find(record.flight_.sql_, {}, alone_on_slot);
+                }
+                if (found.has_value()) {
+                    record.flight_.sent_ = true;
+                    ++data.sent_;
+                    data.prepared_ = start_mariadb_prepared(statements, *found, {});
+                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0));
+                    return true;
+                }
+                if (data.bytes_in_flight_ == 0 || data.bytes_in_flight_ + record.flight_.sql_.size() <= mariadb_pipeline_send_budget) {
+                    data.send_buffer_.assign(record.flight_.sql_);
+                    record.flight_.size_ = data.send_buffer_.size();
+                    if (record.flight_.routine_) {
+                        statements.routine_called();
+                    }
+                    int sent = 0;
+                    const int status = mysql_send_query_start(&sent, &connection, data.send_buffer_.data(), static_cast<unsigned long>(data.send_buffer_.size()));
+                    data.result_ = sent;
+                    start_mysql_operation(data, mariadb_operation::send, status);
+                    data.batched_ = true;
+                    return true;
+                }
             }
         }
     }
@@ -810,20 +699,15 @@ bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_t
     return true;
 }
 
-// No operation in progress asks for the reader's pause of one turn.
 db_socket_readiness mariadb_pipeline_io::wanted(pool_type& pool, std::size_t slot) noexcept {
     const auto& data = pool.slot(slot).session_.pipeline_.io_;
     if (data.operation_ == mariadb_operation::none) {
         return db_socket_readiness::none;
     }
     const auto wanted = mysql_status_readiness(data.status_);
-    // A wait for libmariadb's own timeout alone is bounded by the pool's I/O
-    // timeout instead, which needs a socket to wait on.
     return wanted == db_socket_readiness::none ? db_socket_readiness::read : wanted;
 }
 
-// libmariadb's own read and write timeouts are not passed on: the pool bounds
-// each stretch without progress itself.
 void mariadb_pipeline_io::exchange(state_type& state, std::size_t index, db_socket_readiness ready) {
     auto& slot = state.pool().slot(index);
     auto& data = slot.session_.pipeline_.io_;
@@ -855,12 +739,6 @@ void mariadb_pipeline_io::exchange(state_type& state, std::size_t index, db_sock
         case mariadb_operation::next_result:
             status = mysql_next_result_cont(&data.result_, &connection, mask);
             break;
-        case mariadb_operation::charset_query:
-            status = mysql_real_query_cont(&data.result_, &connection, mask);
-            break;
-        case mariadb_operation::charset_store:
-            status = mysql_store_result_cont(&data.stored_, &connection, mask);
-            break;
         case mariadb_operation::prepared:
             status = resume_mariadb_prepared(connection, data.prepared_, mask);
             break;
@@ -871,9 +749,6 @@ void mariadb_pipeline_io::exchange(state_type& state, std::size_t index, db_sock
     data.done_ = status == 0;
 }
 
-// Responses nobody reads are still on their way while an operation runs or a
-// sent statement is unread. release_slot() checks the native session state
-// after the group reaches this protocol boundary.
 bool mariadb_pipeline_io::reusable(state_type& state, std::size_t index) noexcept {
     auto& slot = state.pool().slot(index);
     auto& group = slot.session_.pipeline_;
@@ -894,6 +769,7 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     const auto& config = pool.config();
     auto& slot = pool.slot(index);
     slot.session_.statements_.clear();
+    slot.session_.stream_ = {};
     auto resolved_hosts = make_mariadb_resolved_host_list(co_await pool.resolve_host(index, deadline_value));
 
     ensure_mysql_thread_initialized();
@@ -905,22 +781,12 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     if (mysql_optionsv(&initialized, MYSQL_OPT_NONBLOCK, nullptr) != 0) {
         throw mysql_error(initialized, "enabling MariaDB non-blocking I/O", backend_error_code::connect_failed);
     }
-    // Pin the connection charset before connecting: utf8mb4 carries full
-    // Unicode whatever the server or client library default, and keeps 0x5C
-    // meaning only backslash, so escaping a string parameter needs no more
-    // than the server status until a statement changes the character set
-    // (interpolate_sql()). Set here (not via SET NAMES) so it also governs
-    // the handshake.
     if (mysql_optionsv(&initialized, MYSQL_SET_CHARSET_NAME, "utf8mb4") != 0) {
         throw mysql_error(initialized, "configuring MariaDB utf8mb4", backend_error_code::connect_failed);
     }
     if (!set_mysql_timeout(initialized, MYSQL_OPT_CONNECT_TIMEOUT, config.connect_timeout_) || !set_mysql_timeout(initialized, MYSQL_OPT_READ_TIMEOUT, config.read_timeout_) || !set_mysql_timeout(initialized, MYSQL_OPT_WRITE_TIMEOUT, config.write_timeout_)) {
         throw mysql_error(initialized, "configuring MariaDB timeouts", backend_error_code::connect_failed);
     }
-    // The pool keeps one registered duplicate of the connection socket and
-    // tells sockets apart by handle value, so the driver must never silently
-    // replace its socket. A lost connection fails the operation and the pool
-    // reconnects through a fresh connection instead.
     const my_bool reconnect = 0;
     if (mysql_optionsv(&initialized, MYSQL_OPT_RECONNECT, &reconnect) != 0) {
         throw mysql_error(initialized, "disabling MariaDB automatic reconnect", backend_error_code::connect_failed);
@@ -997,8 +863,6 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         }
         pool.require_connecting(index, deadline_value);
     }
-    // Startup owns no worker-affine session callback. Observe only after the
-    // native connection returns to its worker, before tracking is enabled.
     if (!slot.session_.statements_.observe(initialized)) {
         throw mysql_error(initialized, "observing the MariaDB session", backend_error_code::connect_failed);
     }
@@ -1011,14 +875,6 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         throw db_error(backend_error_code::connect_failed, db_driver::mariadb, "MariaDB refused required TLS");
     }
 
-    // MariaDB's non-blocking API suspends by yielding out of a fibre when
-    // the socket reports EAGAIN. Connect leaves that socket in blocking
-    // mode, so every later mysql_*_start() ran the entire statement inside
-    // the call instead of returning a wait mask: the worker's event loop
-    // stopped for as long as the query took -- no other connection on it
-    // progressed, no timer fired, and no deadline could be enforced,
-    // because nothing was running to enforce it. Switching the descriptor
-    // restores the suspend the API is built around.
     const auto native = mysql_native_socket(initialized);
     if (native == db_slot_socket::invalid_socket) {
         throw mysql_socket_error("MariaDB connection has no waitable socket", {});
@@ -1027,11 +883,6 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         throw mysql_socket_error("making MariaDB connection socket non-blocking", error);
     }
 
-    // Prepared statements keep the session state they were parsed in, so the
-    // statement cache has to hear of every change of it: tracking of the
-    // variables a statement depends on (mariadb_tracked_variables) and of the
-    // schema is turned on. A server without session tracking, or one that
-    // refuses this, runs nothing prepared.
     bool tracked = false;
     if ((initialized.server_capabilities & CLIENT_SESSION_TRACKING) != 0) {
         if (co_await exec_mysql_query(pool, index, mariadb_session_tracking_setup, deadline_value) == 0) {
@@ -1055,9 +906,6 @@ bool mariadb_driver::reusable_connection(connection_type& connection) noexcept {
     return (status & SERVER_STATUS_IN_TRANS) == 0 && (status & SERVER_STATUS_AUTOCOMMIT) != 0;
 }
 
-// The server sends nothing between commands except the error packet that
-// precedes its own close (wait_timeout, KILL, shutdown), so any byte, the end
-// of the stream or a socket error retires the connection.
 bool mariadb_driver::idle_connection_alive(connection_type& connection) noexcept {
     const auto native = mysql_native_socket(connection);
     return native != db_slot_socket::invalid_socket && peek_db_idle_socket(native) == db_idle_socket_status::quiet;
@@ -1065,14 +913,11 @@ bool mariadb_driver::idle_connection_alive(connection_type& connection) noexcept
 
 namespace {
 
-// A statement on a connection its caller holds exclusively (a transaction's
-// statements and control commands): prepared once the connection's cache has
-// it, as text otherwise. A statement the server no longer held runs once more
-// outside a transaction; inside one it fails, and the transaction's owner
-// decides what follows.
 template <typename result_type>
 task<result_type> run_mysql_cached(mariadb_pool& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value) {
     constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
+    validate_mariadb_sql_length(sql.size());
+    validate_mariadb_parameters(params);
     auto& slot = pool.slot(index);
     auto& statements = slot.session_.statements_;
     const auto classification = classify_mariadb_statement(sql);
@@ -1080,13 +925,19 @@ task<result_type> run_mysql_cached(mariadb_pool& pool, std::size_t index, std::s
         statements.untrack();
     }
     for (bool may_retry = true;; may_retry = false) {
-        const auto found = statements.find(sql, params, true);
-        if (!found.has_value()) {
+        std::optional<mariadb_statement_cache::entry_ref> found;
+        if (classification.preparable_) {
+            found = statements.find(sql, params, true);
+        }
+        if (!found.has_value() && params.empty()) {
             break;
+        }
+        if (classification.calls_routine_) {
+            statements.routine_called();
         }
         auto& connection = *slot.connection_;
         auto output = db_result_access::make_result();
-        auto run = start_mariadb_prepared(statements, *found, params);
+        auto run = found.has_value() ? start_mariadb_prepared(statements, *found, params) : start_mariadb_transient_prepared(statements, sql, params);
         while (run.step_ != mariadb_prepared_run::step::done) {
             if (run.step_ == mariadb_prepared_run::step::rows) {
                 take_mariadb_prepared_rows(run, returns_rows ? &output : nullptr);
@@ -1112,15 +963,12 @@ task<result_type> run_mysql_cached(mariadb_pool& pool, std::size_t index, std::s
             co_return make_mysql_exec_result(run.affected_rows_, run.insert_id_);
         }
     }
-    co_await run_mysql_statement(pool, index, sql, classification, params, deadline_value);
+    co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value);
     auto& connection = *slot.connection_;
     const auto affected_rows = static_cast<std::uint64_t>(mysql_affected_rows(&connection));
     const auto insert_id = static_cast<std::uint64_t>(mysql_insert_id(&connection));
     auto output = db_result_access::make_result();
     auto* raw_result = co_await store_mysql_result(pool, index, deadline_value);
-    // A lost connection also yields no result, and libmariadb resets the
-    // field count when it drops the connection, so only mysql_errno() tells a
-    // failed transfer from a statement without a row set.
     if (raw_result == nullptr && (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0)) {
         throw mysql_statement_error(pool, index, "mysql_store_result");
     }
@@ -1154,40 +1002,149 @@ task<db_exec_result> mariadb_driver::execute(pool_type& pool, std::size_t index,
 }
 
 task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value) {
-    co_await run_mysql_statement(pool, index, sql, classify_mariadb_statement(sql), params, deadline_value);
-    auto& connection = *pool.slot(index).connection_;
-    std::unique_ptr<MYSQL_RES, decltype(&discard_unbuffered_result)> result(mysql_use_result(&connection), &discard_unbuffered_result);
-    if (result == nullptr) {
-        if (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0) {
-            throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+    validate_mariadb_sql_length(sql.size());
+    validate_mariadb_parameters(params);
+    const auto classification = classify_mariadb_statement(sql);
+    auto& slot = pool.slot(index);
+    auto& statements = slot.session_.statements_;
+    if (params.empty()) {
+        co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value);
+        auto& connection = *slot.connection_;
+        std::unique_ptr<MYSQL_RES, decltype(&discard_unbuffered_result)> result(mysql_use_result(&connection), &discard_unbuffered_result);
+        if (result == nullptr) {
+            if (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0) {
+                throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+            }
+            db_stream_start empty;
+            empty.returns_rows_ = false;
+            co_return empty;
+        }
+        db_stream_start start;
+        const auto field_count = static_cast<std::size_t>(mysql_num_fields(result.get()));
+        const auto* fields_value = mysql_fetch_fields(result.get());
+        start.column_names_.reserve(field_count);
+        for (std::size_t i = 0; i < field_count; ++i) {
+            start.column_names_.emplace_back(fields_value[i].name, static_cast<std::size_t>(fields_value[i].name_length));
+        }
+        slot.session_.stream_ = {result.release(), nullptr, &statements};
+        start.result_ = &slot.session_.stream_;
+        co_return start;
+    }
+
+    if (classification.names_session_tracking_) {
+        statements.untrack();
+    }
+    if (statements.changed_) {
+        statements.invalidate();
+    }
+    co_await close_retired_mysql_statements(pool, index, deadline_value);
+    statements.reserve_retired();
+    auto* raw_stmt = mysql_stmt_init(slot.connection_);
+    if (raw_stmt == nullptr) {
+        throw std::bad_alloc();
+    }
+    struct stmt_guard final {
+        mariadb_statement_cache& cache_;
+        MYSQL_STMT* stmt_;
+        bool prepared_on_server_{false};
+
+        ~stmt_guard() {
+            if (stmt_ != nullptr) {
+                if (prepared_on_server_) {
+                    cache_.retire(stmt_);
+                } else {
+                    (void)mysql_stmt_close(stmt_);
+                }
+            }
+        }
+    } guard{statements, raw_stmt};
+
+    int failed = 0;
+    int status = mysql_stmt_prepare_start(&failed, raw_stmt, sql.data(), static_cast<unsigned long>(sql.size()));
+    while (status != 0) {
+        // Retire on unwind if socket wait cancels/times out mid-prepare.
+        guard.prepared_on_server_ = true;
+        status = mysql_stmt_prepare_cont(&failed, raw_stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+    }
+    if (failed != 0) {
+        guard.prepared_on_server_ = false;
+        throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_prepare");
+    }
+    guard.prepared_on_server_ = true;
+    if (auto bind_failure = bind_mariadb_stmt_params(statements, *raw_stmt, params); bind_failure != nullptr) {
+        guard.stmt_ = nullptr;
+        co_await close_mysql_stmt_async(pool, index, raw_stmt, deadline_value);
+        std::rethrow_exception(bind_failure);
+    }
+    if (classification.calls_routine_) {
+        statements.routine_called();
+    }
+    status = mysql_stmt_execute_start(&failed, raw_stmt);
+    while (status != 0) {
+        status = mysql_stmt_execute_cont(&failed, raw_stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+    }
+    if (failed != 0) {
+        throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_execute");
+    }
+    const auto field_count = static_cast<std::size_t>(mysql_stmt_field_count(raw_stmt));
+    if (field_count == 0) {
+        const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *raw_stmt, deadline_value);
+        guard.stmt_ = nullptr;
+        co_await close_mysql_stmt_async(pool, index, raw_stmt, deadline_value);
+        if (extra_row_set) {
+            std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, false));
         }
         db_stream_start empty;
         empty.returns_rows_ = false;
         co_return empty;
     }
+    auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count, true);
+    if (mysql_stmt_bind_result(raw_stmt, binds) != 0) {
+        throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_bind_result");
+    }
     db_stream_start start;
-    const auto field_count = static_cast<std::size_t>(mysql_num_fields(result.get()));
-    const auto* fields_value = mysql_fetch_fields(result.get());
     start.column_names_.reserve(field_count);
     for (std::size_t i = 0; i < field_count; ++i) {
-        start.column_names_.emplace_back(fields_value[i].name, static_cast<std::size_t>(fields_value[i].name_length));
+        start.column_names_.emplace_back(raw_stmt->fields[i].name, static_cast<std::size_t>(raw_stmt->fields[i].name_length));
     }
-    start.result_ = result.release();
+    slot.session_.stream_ = {nullptr, std::exchange(guard.stmt_, nullptr), &statements};
+    start.result_ = &slot.session_.stream_;
     co_return start;
 }
 
 namespace {
 
-// Reads an unbuffered result through its end and frees it, then the results
-// that may follow it; a further row set fails the stream as for any statement.
-// `result_value` is null once freed.
 task<void> finish_mysql_stream(mariadb_pool& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
-    auto* raw_result = static_cast<MYSQL_RES*>(result_value);
-    // The result-set terminator carries the final server status:
-    // https://mariadb.com/docs/server/reference/clientserver-protocol/4-server-response-packets/eof_packet
-    // libmariadb's free_result drains unread rows without decoding that
-    // status, so fetch through EOF before asking whether more results
-    // follow. No rows are materialized for an explicitly closed stream.
+    auto* stream = static_cast<mariadb_stream_state*>(result_value);
+    if (stream->stmt_ != nullptr) {
+        auto* stmt = stream->stmt_;
+        auto& statements = *stream->cache_;
+        for (;;) {
+            int fetched = 0;
+            int status = mysql_stmt_fetch_start(&fetched, stmt);
+            while (status != 0) {
+                status = mysql_stmt_fetch_cont(&fetched, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+            }
+            if (fetched == MYSQL_NO_DATA) {
+                break;
+            }
+            if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
+                statements.release_wide_column_buffers();
+                throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
+            }
+        }
+        statements.release_wide_column_buffers();
+        const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
+        stream->stmt_ = nullptr;
+        result_value = nullptr;
+        co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
+        if (extra_row_set) {
+            std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
+        }
+        co_return;
+    }
+
+    auto* raw_result = stream->text_result_;
     while (!raw_result->eof) {
         MYSQL_ROW row = nullptr;
         int status = mysql_fetch_row_start(&row, raw_result);
@@ -1202,9 +1159,8 @@ task<void> finish_mysql_stream(mariadb_pool& pool, std::size_t index, void*& res
     if (mysql_errno(&connection) != 0) {
         throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
     }
-    // EOF detached the native result from its connection; freeing it
-    // cannot perform I/O or discard another result's status.
     mysql_free_result(raw_result);
+    stream->text_result_ = nullptr;
     result_value = nullptr;
     if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
         std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
@@ -1214,20 +1170,53 @@ task<void> finish_mysql_stream(mariadb_pool& pool, std::size_t index, void*& res
 }  // namespace
 
 task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_t index, void*& result_value, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_deadline& deadline_value) {
-    auto* raw_result = static_cast<MYSQL_RES*>(result_value);
+    auto* stream = static_cast<mariadb_stream_state*>(result_value);
+    if (stream->stmt_ != nullptr) {
+        auto* stmt = stream->stmt_;
+        auto& statements = *stream->cache_;
+        int fetched = 0;
+        int status = mysql_stmt_fetch_start(&fetched, stmt);
+        while (status != 0) {
+            status = mysql_stmt_fetch_cont(&fetched, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+        }
+        if (fetched == MYSQL_NO_DATA) {
+            statements.release_wide_column_buffers();
+            const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
+            stream->stmt_ = nullptr;
+            result_value = nullptr;
+            co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
+            if (extra_row_set) {
+                std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
+            }
+            co_return db_stream_end::exhausted;
+        }
+        if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
+            statements.release_wide_column_buffers();
+            throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
+        }
+        const auto field_count = static_cast<std::size_t>(stmt->field_count);
+        const auto* binds = reinterpret_cast<const MYSQL_BIND*>(statements.binds_.data());
+        fields.clear();
+        fields.reserve(field_count);
+        for (std::size_t i = 0; i < field_count; ++i) {
+            fields.push_back(decode_mariadb_stmt_field(*stmt, i, stmt->fields[i], binds[i], statements.columns_[i]));
+        }
+        co_return db_result_access::borrowed_row(fields.data(), fields.size(), column_names.data(), column_names.size());
+    }
+
+    auto* raw_result = stream->text_result_;
     MYSQL_ROW row = nullptr;
     int status = mysql_fetch_row_start(&row, raw_result);
     while (status != 0) {
         status = mysql_fetch_row_cont(&row, raw_result, co_await wait_for_mysql(pool, index, status, deadline_value));
     }
     if (row == nullptr) {
-        // With mysql_use_result(), a NULL row means either the end of the
-        // rows or a failed read; only mysql_errno() tells them apart.
         auto& connection = *pool.slot(index).connection_;
         if (mysql_errno(&connection) != 0) {
             throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
         }
         mysql_free_result(raw_result);
+        stream->text_result_ = nullptr;
         result_value = nullptr;
         if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
             std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
@@ -1246,13 +1235,20 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
 }
 
 void mariadb_driver::discard_stream(void* result) noexcept {
-    discard_unbuffered_result(result);
+    if (result == nullptr) {
+        return;
+    }
+    auto* stream = static_cast<mariadb_stream_state*>(result);
+    if (stream->text_result_ != nullptr) {
+        discard_unbuffered_result(std::exchange(stream->text_result_, nullptr));
+    }
+    if (stream->stmt_ != nullptr) {
+        stream->cache_->retire(std::exchange(stream->stmt_, nullptr));
+    }
 }
 
 namespace {
 
-// A server error after which the server ends the session, or which shows
-// that it read a packet it did not expect.
 [[nodiscard]] bool session_ended(unsigned int native_code) noexcept {
     switch (native_code) {
         case ER_SERVER_SHUTDOWN:
@@ -1284,13 +1280,7 @@ void validate_mariadb_sql_length(std::size_t length) {
 }
 
 db_error mariadb_error(std::string_view operation, unsigned int native_code, const char* sql_state, const char* message, backend_error_code error_code) {
-    // A server error's text can quote row and parameter values (`Duplicate
-    // entry '...'`), so only errno and SQLSTATE name it. libmariadb's own
-    // errors, and a connection no statement ran on, carry no row data and
-    // keep their text.
     const bool library_text = error_code == backend_error_code::connect_failed || native_code == 0 || (native_code >= CR_MIN_ERROR && native_code <= CR_MAX_ERROR) || (native_code >= CER_MIN_ERROR && native_code <= CER_MAX_ERROR);
-    // A statement that failed because the connection did is an I/O failure,
-    // not a statement the server rejected.
     if (error_code == backend_error_code::command_failed && (native_code == CR_SERVER_GONE_ERROR || native_code == CR_SERVER_LOST || native_code == CR_ERR_NET_READ || native_code == CR_ERR_NET_WRITE || session_ended(native_code))) {
         error_code = backend_error_code::io_error;
     }
@@ -1325,8 +1315,6 @@ db_error mysql_error(const st_mysql& connection, std::string_view operation, bac
 }
 
 bool mariadb_connection_failure(unsigned int native_code) noexcept {
-    // libmariadb's own errors (the CR_ range and its extended CER_ range), and
-    // a failure without a code, which has no known cause.
     return native_code == 0 || (native_code >= CR_MIN_ERROR && native_code <= CR_MAX_ERROR) || (native_code >= CER_MIN_ERROR && native_code <= CER_MAX_ERROR) || session_ended(native_code);
 }
 

@@ -33,29 +33,34 @@ class context;
 class env;
 class http_client;
 class http_client_ref;
+class request_io_metrics;
 class web_worker_context;
 
 namespace detail {
 
 class borrowed_clients;
+class context_services;
+struct context_worker_services;
 class http_client_registry;
+class worker_capabilities;
 class worker_state_registry;
-struct borrowed_client_host_access;
-struct request_io_metrics;
 struct worker_capability_slot;
-struct worker_services_extractor;
 
 template <typename t_type>
 struct type_key_tag final {
     inline static constexpr std::byte value{};
 };
 
-// One stable address per type, used as the binding's identity. Cheaper and more
-// robust than typeid: no RTTI requirement and no cross-boundary name equality.
+}  // namespace detail
+
+// One stable address per type, used as a capability or state binding identity.
+// Requires neither RTTI nor cross-boundary type-name comparisons.
 template <typename t_type>
 [[nodiscard]] const void* type_key() noexcept {
-    return &type_key_tag<std::remove_cvref_t<t_type>>::value;
+    return &detail::type_key_tag<std::remove_cvref_t<t_type>>::value;
 }
+
+namespace detail {
 
 // Startup-registered recipe for one per-worker state type: the erased user
 // factory plus the instance create/destroy pair. The factory runs once inside
@@ -88,7 +93,7 @@ public:
         static_assert(std::is_invocable_v<stored_type&>, "worker state factory must be invocable with no arguments");
         static_assert(std::is_constructible_v<t_type, std::invoke_result_t<stored_type&>>, "worker state factory must return a value that constructs T");
         worker_state_definition definition;
-        definition.type_key_ = detail::type_key<t_type>();
+        definition.type_key_ = ruvia::type_key<t_type>();
         definition.factory_ = new stored_type(std::forward<factory_type>(factory));
         definition.destroy_factory_ = [](void* stored_factory) noexcept {
             delete static_cast<stored_type*>(stored_factory);
@@ -106,7 +111,7 @@ public:
     [[nodiscard]] static worker_state_definition borrow(t_type& instance) noexcept {
         static_assert(!std::is_const_v<t_type>, "a borrowed worker state must be mutable");
         worker_state_definition definition;
-        definition.type_key_ = detail::type_key<t_type>();
+        definition.type_key_ = ruvia::type_key<t_type>();
         definition.factory_ = std::addressof(instance);
         definition.destroy_factory_ = [](void*) noexcept {};
         definition.create_instance_ = [](void* borrowed) -> void* {
@@ -140,6 +145,8 @@ private:
     destroy_instance_type destroy_instance_{nullptr};
 };
 
+}  // namespace detail
+
 // A copyable view of the complete client registry set owned by one worker, or
 // of the clients a router borrows for its dispatches. The only other state is
 // detached: partial registry graphs are not representable. Detached views are
@@ -151,14 +158,6 @@ public:
     [[nodiscard]] static constexpr worker_client_registry_view detached() noexcept {
         return worker_client_registry_view(nullptr);
     }
-
-    constexpr worker_client_registry_view(http_client_registry& http_clients, const worker_capability_slot* extensions = nullptr, std::size_t extension_count = 0) noexcept :
-        http_clients_(&http_clients),
-        extensions_(extensions),
-        extension_count_(extension_count) {}
-
-    explicit constexpr worker_client_registry_view(const borrowed_clients& borrowed) noexcept :
-        borrowed_(&borrowed) {}
 
     [[nodiscard]] constexpr bool attached() const noexcept {
         return http_clients_ != nullptr || borrowed_ != nullptr;
@@ -175,13 +174,25 @@ public:
     [[nodiscard]] http_client_ref http_client(std::string_view alias, operation_scope& operation_scope, const stop_token& stop_token) const;
 
 private:
+    friend class detail::context_services;
+    friend struct detail::context_worker_services;
+    friend class detail::worker_capabilities;
+
+    constexpr worker_client_registry_view(detail::http_client_registry& http_clients, const detail::worker_capability_slot* extensions = nullptr, std::size_t extension_count = 0) noexcept :
+        http_clients_(&http_clients),
+        extensions_(extensions),
+        extension_count_(extension_count) {}
+
+    explicit constexpr worker_client_registry_view(const detail::borrowed_clients& borrowed) noexcept :
+        borrowed_(&borrowed) {}
+
     explicit constexpr worker_client_registry_view(std::nullptr_t) noexcept {}
 
     [[nodiscard]] const ::ruvia::http_client& borrowed_http_clients(std::string_view alias) const;
 
-    const borrowed_clients* borrowed_{nullptr};
-    http_client_registry* http_clients_{nullptr};
-    const worker_capability_slot* extensions_{nullptr};
+    const detail::borrowed_clients* borrowed_{nullptr};
+    detail::http_client_registry* http_clients_{nullptr};
+    const detail::worker_capability_slot* extensions_{nullptr};
     std::size_t extension_count_{0};
 };
 
@@ -192,7 +203,7 @@ class worker_services final {
 public:
     template <typename state_type>
     [[nodiscard]] state_type& worker_state() const {
-        return *static_cast<std::remove_const_t<state_type>*>(worker_state_instance(detail::type_key<std::remove_const_t<state_type>>()));
+        return *static_cast<std::remove_const_t<state_type>*>(worker_state_instance(ruvia::type_key<std::remove_const_t<state_type>>()));
     }
 
     template <blocking_callable callable_type>
@@ -226,7 +237,7 @@ public:
     [[nodiscard]] ::ruvia::operation_scope& get_operation_scope() const noexcept {
         return *operation_scope_;
     }
-    [[nodiscard]] detail::request_io_metrics* io_metrics() const noexcept {
+    [[nodiscard]] ::ruvia::request_io_metrics* io_metrics() const noexcept {
         return io_metrics_;
     }
     [[nodiscard]] const ::ruvia::stop_token& get_stop_token() const noexcept {
@@ -238,7 +249,7 @@ private:
     friend class ::ruvia::web_worker_context;
 
     // `io_metrics` is the request's counter block, null for a posted job.
-    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, detail::worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
+    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
         worker_(&worker),
         stop_token_(&stop_token),
         worker_stop_token_(&worker_stop_token),
@@ -282,13 +293,11 @@ private:
     const ::ruvia::stop_token* stop_token_;
     const ::ruvia::stop_token* worker_stop_token_;
     const detail::worker_state_registry* worker_states_;
-    detail::worker_client_registry_view clients_;
+    worker_client_registry_view clients_;
     ::ruvia::operation_scope* operation_scope_;
-    detail::request_io_metrics* io_metrics_;
+    ::ruvia::request_io_metrics* io_metrics_;
     const ruvia::env* env_;
 };
-
-}  // namespace detail
 
 // The worker-level resources shared by context, request_stream and
 // web_worker_context: worker state, the blocking pool, env and the client
@@ -365,33 +374,22 @@ public:
     http_client_ref http_client() const&& = delete;
     http_client_ref http_client(std::string_view) const&& = delete;
 
+    // Exposes the host's worker_services view so capability extensions (such as
+    // ruvia::db, ruvia::redis, or downstream worker clients) bind to this
+    // host's operation lifetime, cancellation token, and request I/O metrics.
+    [[nodiscard]] ruvia::worker_services worker_services() const& noexcept {
+        return services();
+    }
+    ruvia::worker_services worker_services() const&& = delete;
+
 private:
     friend host_type;
-    friend struct detail::worker_services_extractor;
 
     worker_services_access() = default;
 
-    [[nodiscard]] detail::worker_services services() const noexcept {
+    [[nodiscard]] ruvia::worker_services services() const noexcept {
         return static_cast<const host_type&>(*this).services();
     }
 };
-
-namespace detail {
-
-struct worker_services_extractor final {
-    template <typename host_type>
-    [[nodiscard]] static worker_services get(const worker_services_access<host_type>& host) noexcept {
-        return host.services();
-    }
-};
-
-struct borrowed_client_host_access final {
-    template <typename host_type>
-    static void bind(host_type& host, const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
-        host.bind_borrowed_client(kind_key, client_worker, alias, client);
-    }
-};
-
-}  // namespace detail
 
 }  // namespace ruvia

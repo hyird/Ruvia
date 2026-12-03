@@ -15,6 +15,7 @@
 
 #include "context_access.h"
 #include "route_table.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_client.h"
 #include "ruvia/move_only_function.h"
@@ -30,7 +31,7 @@
 
 namespace ruvia {
 
-web_worker_context::web_worker_context(const worker_ref& worker_value, const detail::worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) noexcept :
+web_worker_context::web_worker_context(const worker_ref& worker_value, const worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) noexcept :
     worker_(worker_value),
     stop_token_(stop_token_value),
     worker_states_(worker_states),
@@ -50,8 +51,8 @@ const worker_ref& web_worker_context::worker() const& noexcept {
     return stop_token_;
 }
 
-detail::worker_services web_worker_context::services() const noexcept {
-    return detail::worker_services(worker_, stop_token_, stop_token_, worker_states_, client_registries_, operation_scope_, nullptr, env_);
+worker_services web_worker_context::services() const noexcept {
+    return ::ruvia::worker_services(worker_, stop_token_, stop_token_, worker_states_, client_registries_, operation_scope_, nullptr, env_);
 }
 
 web_worker_ref::web_worker_ref(std::shared_ptr<detail::web_worker_dispatch> dispatch) noexcept :
@@ -291,7 +292,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
 #endif
     ) :
     runtime_({.queue_capacity_ = validated_options.worker_queue_capacity_, .io_policy_ = ruvia::worker_io_policy::single_owner, .blocking_pool_ = pool}),
-    io_context_(runtime_.io_context()),
+    io_context_(asio_context(runtime_)),
     finalize_signal_(runtime_.worker()),
     routes_(routes_value),
     inbound_budget_(validated_options.server_.max_inbound_buffer_bytes_per_worker_),

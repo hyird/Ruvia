@@ -43,7 +43,6 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
@@ -304,12 +303,23 @@ public:
         const auto* resolved = resolution.resolved();
         context_access::route_binding binding(context_value, resolved ? resolved->route().path() : std::string_view{}, resolved ? resolved->route().param_names() : std::span<const std::string_view>{}, resolved ? resolved->match().values() : std::span<const std::string_view>{}, resolved ? reinterpret_cast<std::uintptr_t>(&resolved->route()) : 0);
         auto& services = context_access::services(context_value);
+        const auto* const clients = self->clients_.empty() ? nullptr : &self->clients_;
+        const auto* const states = self->worker_states_ ? &*self->worker_states_ : nullptr;
+        if (auto* const router_scope = services.router_scope()) {
+            *router_scope = dispatched_router_scope{
+                .owner_ = self,
+                .routes_ = &table,
+                .rate_limiter_ = self->limiter_.get(),
+                .clients_ = clients,
+                .states_ = states,
+            };
+        }
         services = services.with_request_stream({});
         services.bind_routes(table);
         if (self->limiter_) {
             services.bind_route_rate_limiter(*self->limiter_);
         }
-        services.bind_router_capabilities(self->clients_.empty() ? nullptr : &self->clients_, self->worker_states_ ? &*self->worker_states_ : nullptr);
+        services.bind_router_capabilities(clients, states);
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
@@ -535,9 +545,10 @@ namespace ruvia {
     return *this;
 }
 
-void ::ruvia::router::bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
+::ruvia::router& ::ruvia::router::bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
     state_->require_editable();
     state_->clients_.bind_extension(kind_key, state_->worker_, client_worker, alias, client);
+    return *this;
 }
 
 ::ruvia::router& ::ruvia::router::bind_http_client(std::string_view alias, const http_client& clients) & {
@@ -571,7 +582,7 @@ void ::ruvia::router::freeze() & {
     state_->freeze();
 }
 
-scoped_task<void> ruvia::router::dispatch(request_stream& stream) & {
+task<void> ruvia::router::dispatch(request_stream& stream) & {
     return stream.operation_scope_.attach(detail::router_state::dispatch(state_, stream));
 }
 

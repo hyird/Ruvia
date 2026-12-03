@@ -362,11 +362,17 @@ private:
     std::optional<request_query_values> values_;
 };
 
-struct aligned_storage_deleter final {
-    std::size_t alignment_{alignof(std::max_align_t)};
-    void operator()(std::byte* storage) const noexcept {
-        ::operator delete[](storage, std::align_val_t{alignment_});
-    }
+struct next_access final {
+    struct hop_slot final {
+        next_state::control_type control_{};
+        next next_;
+
+        hop_slot(const middleware_chain& chain, context& context_value, std::size_t index, next_invoke_type invoke) noexcept :
+            control_{},
+            next_(next_state{.chain_ = &chain, .context_ = &context_value, .control_ = &control_, .index_ = index}, invoke) {}
+        hop_slot(const hop_slot&) = delete;
+        hop_slot& operator=(const hop_slot&) = delete;
+    };
 };
 
 // Owns every request-local context value that is not a borrowed pointer: lazy
@@ -382,26 +388,17 @@ public:
     context_request_storage(const context_request_storage&) = delete;
     context_request_storage& operator=(const context_request_storage&) = delete;
 
-    [[nodiscard]] std::byte* allocate_raw(std::size_t size, std::size_t alignment) {
-        if (alignment <= alignof(std::max_align_t) && inline_raw_used_ <= inline_raw_bytes) {
-            const std::size_t mask = alignment - 1;
-            const std::size_t aligned_offset = (inline_raw_used_ + mask) & ~mask;
-            if (aligned_offset <= inline_raw_bytes && size <= inline_raw_bytes - aligned_offset) {
-                inline_raw_used_ = aligned_offset + size;
-                return inline_raw_.data() + aligned_offset;
-            }
+    [[nodiscard]] next_access::hop_slot& emplace_next_hop(const middleware_chain& chain, context& context_value, std::size_t index, next_invoke_type invoke) {
+        if (inline_next_hops_used_ < inline_next_hops_.size()) {
+            return inline_next_hops_[inline_next_hops_used_++].emplace(chain, context_value, index, invoke);
         }
-        auto* storage = static_cast<std::byte*>(::operator new[](size, std::align_val_t{alignment}));
-        try {
-            owned_blocks_.emplace_back(storage, aligned_storage_deleter{alignment});
-        } catch (...) {
-            ::operator delete[](storage, std::align_val_t{alignment});
-            throw;
-        }
-        return storage;
+        auto slot = std::make_unique<next_access::hop_slot>(chain, context_value, index, invoke);
+        auto& ref = *slot;
+        overflow_next_hops_.push_back(std::move(slot));
+        return ref;
     }
 
-    static constexpr std::size_t inline_raw_bytes = 256;
+    static constexpr std::size_t inline_next_hop_capacity = 4;
     context_services services_;
     context_response_state response_state_;
     context_session_state* session_state_{nullptr};
@@ -416,9 +413,9 @@ public:
     std::string decoded_route_params_;
     // Views borrow route storage, the request path, or decoded_route_params_.
     std::optional<request_name_value_list> route_params_;
-    alignas(std::max_align_t) std::array<std::byte, inline_raw_bytes> inline_raw_;
-    std::size_t inline_raw_used_{0};
-    std::vector<std::unique_ptr<std::byte[], aligned_storage_deleter>> owned_blocks_;
+    std::array<std::optional<next_access::hop_slot>, inline_next_hop_capacity> inline_next_hops_{};
+    std::size_t inline_next_hops_used_{0};
+    std::vector<std::unique_ptr<next_access::hop_slot>> overflow_next_hops_{};
     bool route_params_invalid_{false};
     bool route_params_unencoded_{false};
 };
@@ -492,8 +489,8 @@ struct context_access final {
         return context(request, route_path, param_names, param_values, param_count, route_rate_limit_scope, borrowed_storage);
     }
 
-    [[nodiscard]] static std::byte* allocate_request_storage(context& context_value, std::size_t size, std::size_t alignment) {
-        return context_value.request_storage().allocate_raw(size, alignment);
+    [[nodiscard]] static next_access::hop_slot& emplace_next_hop(context& context_value, const middleware_chain& chain, std::size_t index, next_invoke_type invoke) {
+        return context_value.request_storage().emplace_next_hop(chain, context_value, index, invoke);
     }
 
     // request_exchange::file() and static_file() once the host's request

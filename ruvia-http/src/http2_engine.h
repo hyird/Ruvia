@@ -1041,8 +1041,7 @@ public:
         return local_draining_ || peer_goaway_.has_value();
     }
     [[nodiscard]] bool drain_final() const noexcept {
-        const auto* drain = local_connection_state_.graceful_drain();
-        return drain != nullptr && !drain->awaiting_round_trip();
+        return local_drain_final_ || peer_goaway_.has_value();
     }
     [[nodiscard]] bool drained() const noexcept {
         return drain_final() && streams_.size() == 0;
@@ -1312,6 +1311,7 @@ private:
     bool header_block_in_progress_{false};
     bool liveness_ping_outstanding_{false};
     bool local_draining_{false};
+    bool local_drain_final_{false};
     std::uint32_t last_peer_stream_id_{0};
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};

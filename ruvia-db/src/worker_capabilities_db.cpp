@@ -1,9 +1,6 @@
-#include "worker_capabilities.h"
-
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -14,7 +11,6 @@
 
 #include <asio/io_context.hpp>
 
-#include "app_state.h"
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "ruvia/app.h"
@@ -23,9 +19,9 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
-#include "startup_config.h"
 
 namespace ruvia::detail {
 
@@ -68,11 +64,16 @@ void db_registry_close_now(void* instance) noexcept {
     static_cast<db_registry*>(instance)->close_now();
 }
 
+task<void> db_registry_join(void* instance) {
+    return static_cast<db_registry*>(instance)->join();
+}
+
 constexpr erased_capability_ops db_capability_ops{
     .destroy_ = &destroy_db_registry,
     .empty_ = &db_registry_empty,
     .connect_ = &db_registry_connect,
     .close_now_ = &db_registry_close_now,
+    .join_ = &db_registry_join,
 };
 
 [[nodiscard]] worker_capability_extension* find_db_extension(std::vector<worker_capability_extension>& extensions) noexcept {
@@ -85,9 +86,61 @@ constexpr erased_capability_ops db_capability_ops{
     return nullptr;
 }
 
+template <typename host_type>
+host_type& register_db_capability(host_type& host, db_registration_config config, const char* running_message) {
+    host.require_stopped(running_message);
+    validate_capability_alias(config.alias_.view(), "database alias must not be empty");
+    db_definition replacement{std::string(config.alias_.view()), db_config_storage(config.config_)};
+    if (config.query_cache_) {
+#ifndef RUVIA_ENABLE_REDIS
+        if (!config.query_cache_->store_) {
+            throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
+        }
+#endif
+        replacement.query_cache_.emplace(*config.query_cache_);
+    }
+    std::optional<db_definition> retired;
+    return host.edit_capability_extension(
+        [&replacement, &retired](std::vector<worker_capability_extension>& extensions) {
+        auto* const ext = find_db_extension(extensions);
+        if (ext == nullptr) {
+            auto definitions = std::make_shared<std::vector<db_definition>>();
+            definitions->push_back(std::move(replacement));
+            extensions.push_back(worker_capability_extension{
+                .key_ = db_capability_key(),
+                .start_order_ = db_capability_start_order,
+                .app_config_ = std::move(definitions),
+                .create_ = &create_db_registry,
+                .ops_ = db_capability_ops,
+            });
+            return;
+        }
+        auto& definitions = *static_cast<std::vector<db_definition>*>(ext->app_config_.get());
+        upsert_named_capability_definition(definitions, std::move(replacement), retired);
+    },
+        running_message);
+}
+
+template <typename host_type>
+host_type& clear_db_capability(host_type& host, const char* running_message) {
+    std::shared_ptr<void> retired;
+    return host.edit_capability_extension(
+        [&retired](std::vector<worker_capability_extension>& extensions) {
+        const void* const key = db_capability_key();
+        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
+            if (it->key_ == key) {
+                retired = std::move(it->app_config_);
+                extensions.erase(it);
+                break;
+            }
+        }
+    },
+        running_message);
+}
+
 }  // namespace
 
-db_executor db_from_services(worker_services services) {
+db_executor db_from_services(ruvia::worker_services services) {
     const auto clients = services.client_registries();
     auto& scope = services.get_operation_scope();
     auto* const io_metrics = services.io_metrics();
@@ -102,7 +155,7 @@ db_executor db_from_services(worker_services services) {
     return databases->get(scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
 }
 
-db_executor db_from_services(worker_services services, std::string_view alias) {
+db_executor db_from_services(ruvia::worker_services services, std::string_view alias) {
     const auto clients = services.client_registries();
     auto& scope = services.get_operation_scope();
     auto* const io_metrics = services.io_metrics();
@@ -126,39 +179,7 @@ db_executor db_from_services(worker_services services, std::string_view alias) {
 namespace ruvia {
 
 application& use_db(application& app, db_registration_config config) {
-    auto& state_value = detail::application_access::state(app);
-    {
-        std::lock_guard lock(state_value.mutex_);
-        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot configure database while app is running");
-    }
-    detail::validate_capability_alias(config.alias_.view(), "database alias must not be empty");
-    detail::db_definition replacement{std::string(config.alias_.view()), detail::db_config_storage(config.config_)};
-    if (config.query_cache_) {
-#ifndef RUVIA_ENABLE_REDIS
-        if (!config.query_cache_->store_) {
-            throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
-        }
-#endif
-        replacement.query_cache_.emplace(*config.query_cache_);
-    }
-    std::optional<detail::db_definition> retired;
-    return detail::mutate_stopped_app(app, state_value, "cannot configure database while app is running", [&replacement, &retired](detail::app_state& app_state_value) {
-        auto* const ext = detail::find_db_extension(app_state_value.capability_extensions_);
-        if (ext == nullptr) {
-            auto definitions = std::make_shared<std::vector<detail::db_definition>>();
-            definitions->push_back(std::move(replacement));
-            app_state_value.capability_extensions_.push_back(detail::worker_capability_extension{
-                .key_ = detail::db_capability_key(),
-                .start_order_ = detail::db_capability_start_order,
-                .app_config_ = std::move(definitions),
-                .create_ = &detail::create_db_registry,
-                .ops_ = detail::db_capability_ops,
-            });
-            return;
-        }
-        auto& definitions = *static_cast<std::vector<detail::db_definition>*>(ext->app_config_.get());
-        detail::upsert_named_capability_definition(definitions, std::move(replacement), retired);
-    });
+    return detail::register_db_capability(app, std::move(config), "cannot configure database while app is running");
 }
 
 application& use_db(application& app, db_config config) {
@@ -166,29 +187,27 @@ application& use_db(application& app, db_config config) {
 }
 
 application& use_db(application& app, std::nullptr_t) {
-    auto& state_value = detail::application_access::state(app);
-    std::shared_ptr<void> retired;
-    return detail::mutate_stopped_app(app, state_value, "cannot configure database while app is running", [&retired](detail::app_state& app_state_value) {
-        auto& extensions = app_state_value.capability_extensions_;
-        const void* const key = detail::db_capability_key();
-        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
-            if (it->key_ == key) {
-                retired = std::move(it->app_config_);
-                extensions.erase(it);
-                break;
-            }
-        }
-    });
+    return detail::clear_db_capability(app, "cannot configure database while app is running");
+}
+
+test_app& use_db(test_app& app, db_registration_config config) {
+    return detail::register_db_capability(app, std::move(config), "cannot configure database after test_app first dispatch()");
+}
+
+test_app& use_db(test_app& app, db_config config) {
+    return use_db(app, db_registration_config{.config_ = std::move(config)});
+}
+
+test_app& use_db(test_app& app, std::nullptr_t) {
+    return detail::clear_db_capability(app, "cannot configure database after test_app first dispatch()");
 }
 
 router& bind_db(router& target, std::string_view alias, const db_client& client) {
-    detail::borrowed_client_host_access::bind(target, detail::borrowed_db_kind_key(), client.worker(), alias, &client);
-    return target;
+    return target.bind_client_extension(detail::borrowed_db_kind_key(), client.worker(), alias, &client);
 }
 
 test_app& bind_db(test_app& target, std::string_view alias, const db_client& client) {
-    detail::borrowed_client_host_access::bind(target, detail::borrowed_db_kind_key(), client.worker(), alias, &client);
-    return target;
+    return target.bind_client_extension(detail::borrowed_db_kind_key(), client.worker(), alias, &client);
 }
 
 }  // namespace ruvia

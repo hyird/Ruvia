@@ -20,8 +20,8 @@
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 
 RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
 

@@ -10,11 +10,13 @@
 #include <thread>
 #include <vector>
 
-#include <asio/io_context.hpp>
-
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
+
+namespace asio {
+class io_context;
+}  // namespace asio
 
 namespace ruvia {
 
@@ -156,8 +158,6 @@ public:
     // longer reports a failure observed here. Later calls return the same failure.
     [[nodiscard]] std::exception_ptr observe_failure() noexcept;
     [[nodiscard]] worker_runtime_state state() const noexcept;
-    [[nodiscard]] asio::io_context& io_context() & noexcept RUVIA_LIFETIMEBOUND;
-    asio::io_context& io_context() && = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
     // The event loop over this runtime's worker, created on first use, for
@@ -172,6 +172,7 @@ public:
 private:
     friend class worker_group;
     friend struct detail::event_loop_state;
+    friend asio::io_context& asio_context(worker_runtime& runtime) noexcept;
     [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     // The first failure without taking ownership of it, for comparisons.
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;

@@ -730,8 +730,8 @@ worker_runtime_state worker_runtime::state() const noexcept {
     return impl_->lifecycle_.state();
 }
 
-asio::io_context& worker_runtime::io_context() & noexcept {
-    return impl_->io_context_;
+asio::io_context& asio_context(worker_runtime& runtime) noexcept {
+    return runtime.impl_->io_context_;
 }
 
 const worker_ref& worker_runtime::worker() const& noexcept {

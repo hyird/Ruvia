@@ -44,7 +44,7 @@
 namespace websocket_client_test {
 
 template <typename value_type>
-ruvia::task<bool> rejects_running_operation(ruvia::scoped_task<value_type>&& operation) {
+ruvia::task<bool> rejects_running_operation(ruvia::task<value_type>&& operation) {
     try {
         static_cast<void>(co_await std::move(operation));
     } catch (const std::logic_error&) {
@@ -53,11 +53,11 @@ ruvia::task<bool> rejects_running_operation(ruvia::scoped_task<value_type>&& ope
     co_return false;
 }
 
-ruvia::task<void> await_output(ruvia::scoped_task<void>&& operation) {
+ruvia::task<void> await_output(ruvia::task<void>&& operation) {
     co_await std::move(operation);
 }
 
-ruvia::task<void> receive_payload(ruvia::scoped_task<std::optional<ruvia::websocket_message>>&& operation, std::string& payload) {
+ruvia::task<void> receive_payload(ruvia::task<std::optional<ruvia::websocket_message>>&& operation, std::string& payload) {
     const auto message = co_await std::move(operation);
     if (!message) {
         throw std::runtime_error("WebSocket client message expected");

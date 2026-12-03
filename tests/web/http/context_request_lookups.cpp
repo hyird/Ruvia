@@ -34,7 +34,7 @@ using ruvia::http_header_view;
 #include "ruvia/http_representation.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 #include "ruvia/session.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"

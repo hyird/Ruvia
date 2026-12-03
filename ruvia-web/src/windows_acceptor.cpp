@@ -289,7 +289,7 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
 #endif
     worker_failure_sink failure) :
     runtime_({.queue_capacity_ = acceptor_queue_capacity(worker_count), .io_policy_ = worker_io_policy::single_owner}),
-    io_(runtime_.io_context()),
+    io_(asio_context(runtime_)),
     failure_sink_(failure),
     finalize_signal_(runtime_.worker()),
     tasks_(runtime_.worker()),

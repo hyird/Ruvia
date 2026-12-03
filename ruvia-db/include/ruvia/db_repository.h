@@ -1019,7 +1019,7 @@ public:
         return join_cte(type, name, alias, std::span<const std::string_view>(using_columns.begin(), using_columns.size()));
     }
     db_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
-        query_.join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
+        query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
     db_query_builder& left_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) {
@@ -1077,7 +1077,7 @@ public:
     }
     db_query_builder& from_function(const db_expr& function, std::string_view alias = {}, const db_source_options& options = {}) {
         require_plain_projection();
-        query_.from_function(function, alias.empty() ? std::string_view(alias_) : alias, options);
+        query_.do_from_function(function, alias.empty() ? std::string_view(alias_) : alias, options);
         return *this;
     }
     // Borrows the flat AST, without applying execution-time soft-delete filtering.
@@ -1185,7 +1185,7 @@ public:
         detail::import_db_expressions(expressions.span(), [this](const db_expr& expression) {
             return db_expr(import_entity_expression(expression));
         }, [this](std::span<const db_expr> imported) {
-            query_.distinct_on(imported);
+            query_.do_distinct_on(imported);
         });
         return *this;
     }
@@ -1241,7 +1241,7 @@ public:
     }
 
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<entity_rows<output_type>> get_many() const {
+    [[nodiscard]] task<entity_rows<output_type>> get_many() const {
         auto mapper = projection_mapper<output_type>();
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
@@ -1254,7 +1254,7 @@ public:
         return runner_.template query_mapped<entity_rows<output_type>>(target_query, std::move(mapper));
     }
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<std::optional<output_type>> get_first() const {
+    [[nodiscard]] task<std::optional<output_type>> get_first() const {
         auto mapper = projection_mapper<output_type>();
         auto query = single_row_query();
         if constexpr (std::same_as<output_type, entity_type>) {
@@ -1265,13 +1265,13 @@ public:
         }
         return runner_.template query_mapped<std::optional<output_type>>(query, detail::db_map_first_projection<output_type>{std::move(mapper)});
     }
-    [[nodiscard]] scoped_task<db_rows> get_raw_many() const {
+    [[nodiscard]] task<db_rows> get_raw_many() const {
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
         return runner_.query(target_query);
     }
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const {
+    [[nodiscard]] task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const {
         auto mapper = projection_mapper<output_type>(true);
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
@@ -1280,26 +1280,26 @@ public:
     // Scalars own all decoded data; get_scalar returns nullopt for no row or
     // SQL NULL, while get_scalars rejects NULL rows. Arrays remain one-dimensional.
     template <db_mapped_value scalar_type>
-    [[nodiscard]] scoped_task<std::optional<scalar_type>> get_scalar() const {
+    [[nodiscard]] task<std::optional<scalar_type>> get_scalar() const {
         auto query = single_row_query();
         return runner_.template query_mapped<std::optional<scalar_type>>(query, detail::db_map_scalar<scalar_type>{});
     }
     template <db_mapped_value scalar_type>
-    [[nodiscard]] scoped_task<std::vector<scalar_type>> get_scalars() const {
+    [[nodiscard]] task<std::vector<scalar_type>> get_scalars() const {
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
         return runner_.template query_mapped<std::vector<scalar_type>>(target_query, detail::db_map_scalars<scalar_type>{});
     }
-    [[nodiscard]] scoped_task<db_stream_result> stream() const {
+    [[nodiscard]] task<db_stream_result> stream() const {
         runner_.require_streamable();
         auto statement = compile();
         return runner_.query_stream_prepared(std::move(statement).take_sql(), std::move(statement).take_params());
     }
-    [[nodiscard]] scoped_task<std::uint64_t> get_count() const {
+    [[nodiscard]] task<std::uint64_t> get_count() const {
         const auto count = count_query();
         return runner_.template query_mapped<std::uint64_t>(count, detail::db_map_count{});
     }
-    [[nodiscard]] scoped_task<bool> get_exists() const {
+    [[nodiscard]] task<bool> get_exists() const {
         auto source_value = unpaged_source();
         db_query query;
         query.select(db_expr(query.alias(query.exists(std::move(source_value)), "exists")));
@@ -1307,7 +1307,7 @@ public:
         return runner_.template query_mapped<bool>(query, detail::db_map_exists{});
     }
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const {
+    [[nodiscard]] task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const {
         if (query_.has_writes()) {
             throw std::invalid_argument("get_many_and_count cannot execute a write CTE twice");
         }
@@ -1508,35 +1508,35 @@ public:
     template <typename source>
     db_write_query_builder& update_from(std::string_view alias = {}) {
         static_assert(db_entity<source>, "SQL update sources require a DB entity");
-        query_.update_from(source::table_name(), alias);
+        query_.do_update_from(source::table_name(), alias);
         return *this;
     }
     template <typename source>
     db_write_query_builder& update_from(const db_query_builder<source>& source_value, std::string_view alias) {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
-        query_.update_from(source_value.target(scratch), alias);
+        query_.do_update_from(source_value.target(scratch), alias);
         return *this;
     }
     db_write_query_builder& update_from_cte(std::string_view name, std::string_view alias = {}) {
-        query_.update_from(name, alias);
+        query_.do_update_from(name, alias);
         return *this;
     }
     template <typename source>
     db_write_query_builder& delete_using(std::string_view alias = {}) {
         static_assert(db_entity<source>, "SQL delete sources require a DB entity");
-        query_.delete_using(source::table_name(), alias);
+        query_.do_delete_using(source::table_name(), alias);
         return *this;
     }
     template <typename source>
     db_write_query_builder& delete_using(const db_query_builder<source>& source_value, std::string_view alias) {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
-        query_.delete_using(source_value.target(scratch), alias);
+        query_.do_delete_using(source_value.target(scratch), alias);
         return *this;
     }
     db_write_query_builder& delete_using_cte(std::string_view name, std::string_view alias = {}) {
-        query_.delete_using(name, alias);
+        query_.do_delete_using(name, alias);
         return *this;
     }
     template <typename joined_type>
@@ -1561,7 +1561,7 @@ public:
         return *this;
     }
     db_write_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
-        query_.join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
+        query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
     db_write_query_builder& values(const entity_type& entity) {
@@ -1653,32 +1653,32 @@ public:
         }
         return *this;
     }
-    [[nodiscard]] scoped_task<db_exec_result> execute() const {
+    [[nodiscard]] task<db_exec_result> execute() const {
         validate();
         return runner_.execute(query_);
     }
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<entity_rows<output_type>> get_many() const {
+    [[nodiscard]] task<entity_rows<output_type>> get_many() const {
         require_returning<output_type>("get_many requires RETURNING");
         return runner_.template query_mapped<entity_rows<output_type>>(query_, detail::db_map_projection<output_type>(selected_.columns_, false, selected_.wildcard_));
     }
     template <typename output_type = entity_type>
-    [[nodiscard]] scoped_task<std::optional<output_type>> get_first() const {
+    [[nodiscard]] task<std::optional<output_type>> get_first() const {
         require_returning<output_type>("get_first requires RETURNING");
         return runner_.template query_mapped<std::optional<output_type>>(query_, detail::db_map_first_projection<output_type>{detail::db_map_projection<output_type>(selected_.columns_, false, selected_.wildcard_)});
     }
-    [[nodiscard]] scoped_task<db_rows> get_raw_many() const {
+    [[nodiscard]] task<db_rows> get_raw_many() const {
         require_returning("get_raw_many requires RETURNING");
         return runner_.query(query_);
     }
     // RETURNING uses the same owning value and NULL contract as read scalars.
     template <db_mapped_value scalar_type>
-    [[nodiscard]] scoped_task<std::optional<scalar_type>> get_scalar() const {
+    [[nodiscard]] task<std::optional<scalar_type>> get_scalar() const {
         require_returning("get_scalar requires RETURNING");
         return runner_.template query_mapped<std::optional<scalar_type>>(query_, detail::db_map_scalar<scalar_type>{});
     }
     template <db_mapped_value scalar_type>
-    [[nodiscard]] scoped_task<std::vector<scalar_type>> get_scalars() const {
+    [[nodiscard]] task<std::vector<scalar_type>> get_scalars() const {
         require_returning("get_scalars requires RETURNING");
         return runner_.template query_mapped<std::vector<scalar_type>>(query_, detail::db_map_scalars<scalar_type>{});
     }
@@ -1795,30 +1795,30 @@ public:
         auto inserted = insert_query(entities, alias);
         return db_write_query_builder<entity_type>(runner_, std::move(inserted.query_), true, alias, inserted.columns());
     }
-    [[nodiscard]] scoped_task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
+    [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
         return find_builder(options).get_many();
     }
-    [[nodiscard]] scoped_task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
+    [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
         return find_builder(options).get_first();
     }
-    [[nodiscard]] scoped_task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
+    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
         return find_builder(options).get_many_and_count();
     }
-    [[nodiscard]] scoped_task<std::uint64_t> count(const db_find_options& options = {}) const {
+    [[nodiscard]] task<std::uint64_t> count(const db_find_options& options = {}) const {
         return find_builder(options).get_count();
     }
-    [[nodiscard]] scoped_task<bool> exists(const db_find_options& options = {}) const {
+    [[nodiscard]] task<bool> exists(const db_find_options& options = {}) const {
         return find_builder(options).get_exists();
     }
-    [[nodiscard]] scoped_task<entity_type> save(const entity_type& entity) const {
+    [[nodiscard]] task<entity_type> save(const entity_type& entity) const {
         auto builder = save_builder(std::span<const entity_type>(&entity, 1));
         builder.returning();
         return runner_.template query_mapped<entity_type>(builder.query(), detail::db_map_required_one<entity_type>{detail::db_map_projection<entity_type>({})});
     }
-    [[nodiscard]] scoped_task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const {
+    [[nodiscard]] task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const {
         return save_builder(entities).returning().get_many();
     }
-    [[nodiscard]] scoped_task<db_exec_result> soft_delete(const db_predicate& predicate) const
+    [[nodiscard]] task<db_exec_result> soft_delete(const db_predicate& predicate) const
         requires(!detail::delete_date_column<entity_type>().empty())
     {
         if (predicate.empty()) {
@@ -1829,7 +1829,7 @@ public:
         builder.where(predicate);
         return builder.execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> restore(const db_predicate& predicate) const
+    [[nodiscard]] task<db_exec_result> restore(const db_predicate& predicate) const
         requires(!detail::delete_date_column<entity_type>().empty())
     {
         if (predicate.empty()) {
@@ -1840,23 +1840,23 @@ public:
         builder.where(predicate);
         return builder.execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> clear() const {
+    [[nodiscard]] task<db_exec_result> clear() const {
         auto sql = detail::format_truncate_table(entity_type::table_name(), runner_.query_driver());
         return runner_.execute_prepared(std::move(sql));
     }
-    [[nodiscard]] scoped_task<db_exec_result> insert(const entity_type& entity) const {
+    [[nodiscard]] task<db_exec_result> insert(const entity_type& entity) const {
         return insert(std::span<const entity_type>(&entity, 1));
     }
-    [[nodiscard]] scoped_task<db_exec_result> insert(std::span<const entity_type> entities) const {
+    [[nodiscard]] task<db_exec_result> insert(std::span<const entity_type> entities) const {
         return insert_builder(entities).execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const {
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const {
         return update_builder().set(changes).where(predicate).execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> delete_by(const db_predicate& predicate) const {
+    [[nodiscard]] task<db_exec_result> delete_by(const db_predicate& predicate) const {
         return delete_builder().where(predicate).execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> remove(const entity_type& entity) const {
+    [[nodiscard]] task<db_exec_result> remove(const entity_type& entity) const {
         db_query query;
         query.delete_from(entity_type::table_name());
         detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
@@ -1874,18 +1874,18 @@ public:
     }
     // An empty PostgreSQL conflict target with an update action defaults to the
     // primary key, the target save() uses.
-    [[nodiscard]] scoped_task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const {
         return upsert(std::span<const entity_type>(&entity, 1), options);
     }
-    [[nodiscard]] scoped_task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options = {}) const {
         auto query = upsert_query(entities, options);
         return runner_.execute(query);
     }
 
-    [[nodiscard]] scoped_task<db_exec_result> update(const db_predicate& predicate, std::span<const db_assignment> changes) const {
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, std::span<const db_assignment> changes) const {
         return update_builder().set(changes).where(predicate).execute();
     }
-    [[nodiscard]] scoped_task<db_exec_result> update(const db_predicate& predicate, std::initializer_list<db_assignment> changes) const {
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, std::initializer_list<db_assignment> changes) const {
         return update(predicate, std::span<const db_assignment>(changes.begin(), changes.size()));
     }
 

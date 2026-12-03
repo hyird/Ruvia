@@ -20,6 +20,12 @@ public:
 
     t_type value_;
 };
+
+template <>
+class wait_value<void> final {
+public:
+    constexpr wait_value() noexcept = default;
+};
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -35,12 +41,8 @@ enum class wait_status : std::uint8_t {
 };
 
 // Worker-bound waits have five mutually exclusive outcomes. A status is always
-// available for exhaustive handling; only value owns a payload.
-// The outcome category is fixed at construction. Construction and extraction
-// follow the payload's copy/move semantics; a failed payload move never leaves
-// an existing outcome without a category. Rebuild an owning optional to replace
-// an outcome instead of assigning it. from_value() and from_status() let a
-// composed worker-bound wait produce the same outcomes as the built-in ones.
+// available for exhaustive handling; only value owns a payload (or marks unit
+// completion when T = void).
 template <typename t_type>
 class wait_result final {
 public:
@@ -61,27 +63,48 @@ public:
         return has_value();
     }
 
-    [[nodiscard]] const t_type& value() const& RUVIA_LIFETIMEBOUND {
+    std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
+        requires(!std::is_void_v<t_type>)
+    {
         const auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
         if (result_value == nullptr) {
             throw std::logic_error("worker wait result has no value");
         }
         return result_value->value_;
     }
-    const t_type& value() const&& = delete;
 
-    [[nodiscard]] t_type take_value() && {
+    void value() const&
+        requires std::is_void_v<t_type>
+    {
+        if (!has_value()) {
+            throw std::logic_error("worker wait result has no value");
+        }
+    }
+
+    std::add_lvalue_reference_t<const t_type> value() const&&
+        requires(!std::is_void_v<t_type>)
+    = delete;
+
+    t_type take_value() && {
         auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
         if (result_value == nullptr) {
             throw std::logic_error("worker wait result has no value");
         }
-        return std::move(result_value->value_);
+        if constexpr (!std::is_void_v<t_type>) {
+            return std::move(result_value->value_);
+        }
     }
 
     template <typename u_type>
-        requires std::constructible_from<t_type, u_type&&>
+        requires(!std::is_void_v<t_type> && std::constructible_from<t_type, u_type&&>)
     [[nodiscard]] static wait_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) {
         return wait_result(std::in_place_type<detail::wait_value<t_type>>, std::forward<u_type>(value));
+    }
+
+    [[nodiscard]] static wait_result from_value() noexcept
+        requires std::is_void_v<t_type>
+    {
+        return wait_result(std::in_place_type<detail::wait_value<void>>);
     }
 
     // Every status except value; value outcomes come only from from_value().
@@ -95,9 +118,9 @@ public:
 private:
     using result_type = std::variant<detail::wait_value<t_type>, wait_status>;
 
-    template <typename u_type>
-    explicit wait_result(std::in_place_type_t<detail::wait_value<t_type>>, u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) :
-        result_(std::in_place_type<detail::wait_value<t_type>>, std::forward<u_type>(value)) {}
+    template <typename... args_type>
+    explicit wait_result(std::in_place_type_t<detail::wait_value<t_type>>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::wait_value<t_type>, args_type&&...>) :
+        result_(std::in_place_type<detail::wait_value<t_type>>, std::forward<args_type>(args)...) {}
 
     explicit wait_result(wait_status status) noexcept :
         result_(status) {}

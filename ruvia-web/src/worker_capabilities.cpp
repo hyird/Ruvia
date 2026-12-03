@@ -22,8 +22,8 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/web_worker.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
-#include "startup_config.h"
 #include "worker_state.h"
 
 namespace ruvia::detail {
@@ -152,6 +152,17 @@ task<void> worker_capabilities::stop() {
     } catch (...) {
         failure = std::current_exception();
     }
+    for (auto it = extensions_.rbegin(); it != extensions_.rend(); ++it) {
+        if (it->registry_.has_join()) {
+            try {
+                co_await it->registry_.join();
+            } catch (...) {
+                if (failure == nullptr) {
+                    failure = std::current_exception();
+                }
+            }
+        }
+    }
     worker_states_.shutdown();
     if (failure != nullptr) {
         std::rethrow_exception(failure);
@@ -235,6 +246,10 @@ const void* borrowed_clients::find_extension(const void* kind_key, std::string_v
     return nullptr;
 }
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
 const void* worker_client_registry_view::borrowed_extension(const void* kind_key, std::string_view alias) const noexcept {
     return borrowed_ == nullptr ? nullptr : borrowed_->find_extension(kind_key, alias);
 }
@@ -299,10 +314,6 @@ http_client_ref worker_services::http_client() const {
 http_client_ref worker_services::http_client(std::string_view alias) const {
     return clients_.http_client(alias, *operation_scope_, *stop_token_);
 }
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
 
 template <typename host_type>
 http_client_ref worker_services_access<host_type>::http_client() const& {

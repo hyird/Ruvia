@@ -27,7 +27,7 @@
 #include "ruvia/http_response_stream.h"
 namespace {
 
-void submit_buffered_response(ruvia::http2_connection& server, std::uint32_t stream_id, const ruvia::http_response& response) {
+void submit_buffered_response(ruvia::http2_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response) {
     const auto head = server.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response));
     EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(head));
     if (const auto* plan = std::get_if<ruvia::http_buffered_response_write_plan>(&head)) {
@@ -150,9 +150,9 @@ TEST(Ruvia, http2_parent_reset_cancels_fragmented_push_and_keeps_hpack_state) {
         const auto parent_id = std::get<ruvia::http_stream_id>(parent);
         const auto other_id = std::get<ruvia::http_stream_id>(other);
         (void)ruvia::test::drain_output(client);
-        const auto make_frame = [&](ruvia::http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
+        const auto make_frame = [&](ruvia::http2_frame_type type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload) {
             std::string frame(ruvia::http2_frame_header_bytes, '\0');
-            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(frame.data(), frame.size())), static_cast<std::uint32_t>(payload.size()), type, flags, stream_id));
+            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(frame.data(), frame.size())), static_cast<std::uint32_t>(payload.size()), type, flags, static_cast<std::uint32_t>(stream_id)));
             frame.append(payload);
             return frame;
         };
@@ -887,7 +887,7 @@ TEST(Ruvia, http2_push_remote_promise_flood_does_not_starve_client_request_submi
         payload[3] = static_cast<char>(pid & 0xff);
         payload.append(pblock);
         std::string wire(ruvia::http2_frame_header_bytes, '\0');
-        EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(wire.data(), wire.size())), static_cast<std::uint32_t>(payload.size()), ruvia::http2_frame_type::push_promise, 0x4, parent_id));
+        EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(wire.data(), wire.size())), static_cast<std::uint32_t>(payload.size()), ruvia::http2_frame_type::push_promise, 0x4, static_cast<std::uint32_t>(parent_id)));
         wire.append(payload);
         EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
         while (client.next_event()) {
@@ -1019,7 +1019,7 @@ TEST(Ruvia, http2_connection_advertisement_validates_stream_state_and_ignores_tu
     // Pushed stream in reserved (local) state cannot send ALTSVC before response headers open it.
     // An interim response is a response HEADERS frame too (RFC 9113 §8.4.2): the
     // stream is half-closed (remote) afterwards and the server may advertise on it.
-    std::uint32_t pushed_id = 0;
+    ruvia::http_stream_id pushed_id = 0;
     if (pushed.index() == 0) {
         pushed_id = std::get<0>(pushed).stream_id();
         EXPECT_TRUE(server.submit_alternative_service_advertisement(pushed_id, "", "h3=\":443\"") == ruvia::http_submit_status::invalid_state);
@@ -1070,7 +1070,7 @@ TEST(Ruvia, http2_connection_advertisement_validates_stream_state_and_ignores_tu
     }
 
     std::string altsvc_on_tunnel(ruvia::http2_frame_header_bytes + 8, '\0');
-    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(altsvc_on_tunnel).first(9)), 8, ruvia::http2_frame_type::alternative_service, 0, connect_id));
+    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(altsvc_on_tunnel).first(9)), 8, ruvia::http2_frame_type::alternative_service, 0, static_cast<std::uint32_t>(connect_id)));
     EXPECT_TRUE(client.feed(altsvc_on_tunnel) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!client.connection_error());
     while (auto event = client.next_event()) {
@@ -1090,7 +1090,7 @@ TEST(Ruvia, http2_connection_advertisement_validates_stream_state_and_ignores_tu
         while (client.next_event()) {
         }
         std::string altsvc_on_reserved(ruvia::http2_frame_header_bytes + 8, '\0');
-        EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(altsvc_on_reserved).first(9)), 8, ruvia::http2_frame_type::alternative_service, 0, pushed2_id));
+        EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(altsvc_on_reserved).first(9)), 8, ruvia::http2_frame_type::alternative_service, 0, static_cast<std::uint32_t>(pushed2_id)));
         EXPECT_TRUE(client.feed(altsvc_on_reserved) == ruvia::http2_feed_status::accepted);
         EXPECT_TRUE(!client.connection_error());
         EXPECT_TRUE(!client.next_event().has_value());
@@ -1123,7 +1123,7 @@ TEST(Ruvia, http2_connection_ignores_valid_altsvc_on_tunnel_idle_and_closed_stre
     while (client.next_event()) {
     }
 
-    const auto altsvc_tunnel = std::get<0>(ruvia::encode_http2_alternative_service_frame(connect_id, "", "h3=\":443\"", 16384));
+    const auto altsvc_tunnel = std::get<0>(ruvia::encode_http2_alternative_service_frame(static_cast<std::uint32_t>(connect_id), "", "h3=\":443\"", 16384));
     const auto altsvc_idle = std::get<0>(ruvia::encode_http2_alternative_service_frame(99, "", "h3=\":443\"", 16384));
     EXPECT_TRUE(client.feed(altsvc_tunnel) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!client.next_event().has_value());
@@ -1151,7 +1151,7 @@ TEST(Ruvia, http2_connection_ignores_valid_altsvc_on_tunnel_idle_and_closed_stre
     // Server ignores client-sent ALTSVC on reserved(local) push stream (RFC 7838 section 4).
     std::string client_altsvc;
     std::array<char, 9> hdr{};
-    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(hdr)), 11, ruvia::http2_frame_type::alternative_service, 0, push_id));
+    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(hdr)), 11, ruvia::http2_frame_type::alternative_service, 0, static_cast<std::uint32_t>(push_id)));
     client_altsvc.append(hdr.data(), hdr.size());
     client_altsvc.append("\0\0h3=\":443\"", 11);
     EXPECT_TRUE(server.feed(client_altsvc) == ruvia::http2_feed_status::accepted);
@@ -1159,7 +1159,7 @@ TEST(Ruvia, http2_connection_ignores_valid_altsvc_on_tunnel_idle_and_closed_stre
 
     // Client ignores server-sent ORIGIN on reserved(remote) push stream (RFC 8336 section 2.2).
     std::string server_origin;
-    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(hdr)), 0, ruvia::http2_frame_type::origin, 0, push_id));
+    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(hdr)), 0, ruvia::http2_frame_type::origin, 0, static_cast<std::uint32_t>(push_id)));
     server_origin.append(hdr.data(), hdr.size());
     EXPECT_TRUE(client.feed(server_origin) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!client.connection_error().has_value());
@@ -1460,9 +1460,9 @@ TEST(Ruvia, websocket_h2_client_negotiation_ignores_rfc6455_key_exchange_fields)
              {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
          }}) {
         auto connection = ruvia::http2_connection::client({});
-        const auto append_frame = [&](std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
+        const auto append_frame = [&](std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload) {
             std::array<char, ruvia::http2_frame_header_bytes> header{};
-            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header)), static_cast<std::uint32_t>(payload.size()), type, flags, stream_id));
+            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header)), static_cast<std::uint32_t>(payload.size()), type, flags, static_cast<std::uint32_t>(stream_id)));
             wire.append(header.data(), header.size());
             wire.append(payload);
         };
@@ -1533,9 +1533,9 @@ TEST(Ruvia, websocket_h2_client_negotiation_ignores_rfc6455_key_exchange_fields)
 TEST(Ruvia, websocket_h2_client_response_head_reports_end_stream_only_from_headers) {
     for (const bool end_on_headers : {false, true}) {
         auto connection = ruvia::http2_connection::client({});
-        const auto append_frame = [&](std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
+        const auto append_frame = [&](std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload) {
             std::array<char, ruvia::http2_frame_header_bytes> header{};
-            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header)), static_cast<std::uint32_t>(payload.size()), type, flags, stream_id));
+            EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header)), static_cast<std::uint32_t>(payload.size()), type, flags, static_cast<std::uint32_t>(stream_id)));
             wire.append(header.data(), header.size());
             wire.append(payload);
         };

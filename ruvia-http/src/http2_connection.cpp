@@ -1052,6 +1052,7 @@ void http2_engine::begin_final_drain() {
     }
     submit_goaway(last_peer_stream_id_);
     (void)local_connection_state_.begin_graceful_drain(last_peer_stream_id_);
+    local_drain_final_ = true;
 }
 
 void http2_engine::finish_drain_round_trip() {
@@ -1061,6 +1062,7 @@ void http2_engine::finish_drain_round_trip() {
     }
     submit_goaway(last_peer_stream_id_);
     (void)local_connection_state_.finish_round_trip_drain(last_peer_stream_id_);
+    local_drain_final_ = true;
 }
 
 void http2_engine::terminate(http2_error_code error) {

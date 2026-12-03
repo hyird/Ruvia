@@ -278,12 +278,12 @@ private:
     static void wake_read(void* raw) noexcept;
     static void abort_thunk_default(void* raw) noexcept;
 
-    [[nodiscard]] static scoped_task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static scoped_task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
-    [[nodiscard]] static scoped_task<void> finish_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
+    [[nodiscard]] static task<void> finish_thunk(void* raw, operation_options operation);
     static void abort_thunk(void* raw, bool malformed) noexcept;
-    [[nodiscard]] static scoped_task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static scoped_task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
+    [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
 
     void require_active() const;
     [[nodiscard]] task<bool> read_some();

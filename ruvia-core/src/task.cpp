@@ -1,9 +1,17 @@
 #include "ruvia/task.h"
 
 #include <algorithm>
+#include <cassert>
+#include <coroutine>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <limits>
 #include <new>
+#include <stdexcept>
+#include <utility>
 
+#include "ruvia/operation_scope.h"
 #include "ruvia/worker_runtime.h"
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -31,9 +39,10 @@ namespace ruvia {
 
 namespace {
 
+thread_local detail::task_frame_header* g_pending_frame_header = nullptr;
+
 [[nodiscard]] void* allocate_mimalloc(std::size_t bytes_value, std::size_t alignment) {
 #if RUVIA_SANITIZER_ALLOCATOR
-    // The system allocators may answer a zero-byte request with null.
     const std::size_t size = bytes_value == 0 ? 1 : bytes_value;
 #if defined(_WIN32)
     if (void* block = _aligned_malloc(size, (std::max)(alignment, alignof(void*)))) {
@@ -46,12 +55,23 @@ namespace {
     }
 #endif
 #else
-    // mimalloc returns a unique, aligned block for zero bytes.
     if (void* block = mi_malloc_aligned(bytes_value, alignment)) {
         return block;
     }
 #endif
     throw std::bad_alloc();
+}
+
+[[nodiscard]] void* allocate_default_mimalloc(std::size_t bytes_value) {
+#if RUVIA_SANITIZER_ALLOCATOR
+    return allocate_mimalloc(bytes_value, alignof(std::max_align_t));
+#else
+    static_assert(alignof(std::max_align_t) <= 16);
+    if (void* block = mi_malloc(bytes_value)) {
+        return block;
+    }
+    throw std::bad_alloc();
+#endif
 }
 
 void free_mimalloc(void* block) noexcept {
@@ -69,31 +89,101 @@ void free_mimalloc(void* block) noexcept {
 }  // namespace
 
 namespace detail {
-void* task_frame_allocate(std::size_t bytes_value) {
-#if RUVIA_SANITIZER_ALLOCATOR
-    // One deallocator serves both entries; Windows requires _aligned_free for
-    // every _aligned_malloc block, so sanitizer builds keep the aligned path.
-    return allocate_mimalloc(bytes_value, alignof(std::max_align_t));
-#else
-    // mimalloc aligns every block of at least MI_MAX_ALIGN_SIZE (16) bytes to
-    // 16, and a frame always holds its two 8-byte resume/destroy pointers, so
-    // the plain size-class path already meets the default new alignment.
-    // mi_malloc_aligned would re-check the free block's address and, above
-    // MI_SMALL_SIZE_MAX, leave the small-page fast path for every frame.
-    static_assert(alignof(std::max_align_t) <= 16);
-    if (void* block = mi_malloc(bytes_value)) {
-        return block;
+
+static_assert(sizeof(task_frame_header) == 48);
+static_assert(sizeof(task_frame_header) % alignof(std::max_align_t) == 0);
+
+void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment) {
+    const std::size_t effective_align = (std::max)(alignment, alignof(std::max_align_t));
+    const std::size_t prefix_offset = (sizeof(task_frame_header) + effective_align - 1) & ~(effective_align - 1);
+    if (prefix_offset > (std::numeric_limits<std::uint32_t>::max)() || bytes_value > (std::numeric_limits<std::size_t>::max)() - prefix_offset) [[unlikely]] {
+        throw std::bad_alloc();
     }
-    throw std::bad_alloc();
-#endif
+    const std::size_t total_bytes = prefix_offset + bytes_value;
+    void* raw_block = effective_align > alignof(std::max_align_t) ? allocate_mimalloc(total_bytes, effective_align) : allocate_default_mimalloc(total_bytes);
+    auto* frame_bytes = static_cast<std::byte*>(raw_block) + prefix_offset;
+    auto* header_bytes = frame_bytes - sizeof(task_frame_header);
+    auto* header = ::new (static_cast<void*>(header_bytes)) task_frame_header(static_cast<std::uint32_t>(prefix_offset));
+    header->next_pending_ = g_pending_frame_header;
+    g_pending_frame_header = header;
+    return frame_bytes;
 }
 
-void task_frame_deallocate(void* pointer) noexcept {
-    free_mimalloc(pointer);
+task_frame_header* claim_pending_task_frame_header() noexcept {
+    auto* header = g_pending_frame_header;
+    assert(header != nullptr);
+    g_pending_frame_header = header->next_pending_;
+    header->next_pending_ = nullptr;
+    return header;
 }
 
-void* task_frame_allocate_aligned(std::size_t bytes_value, std::size_t alignment) {
-    return allocate_mimalloc(bytes_value, alignment);
+void task_frame_deallocate_with_header(void* pointer) noexcept {
+    if (pointer == nullptr) {
+        return;
+    }
+    auto* header = std::launder(reinterpret_cast<task_frame_header*>(static_cast<std::byte*>(pointer) - sizeof(task_frame_header)));
+    if (g_pending_frame_header == header) [[unlikely]] {
+        g_pending_frame_header = header->next_pending_;
+        header->next_pending_ = nullptr;
+    }
+    header->on_frame_deallocate();
+}
+
+void task_frame_header::dec_ref() noexcept {
+    assert(refs_ > 0);
+    if (--refs_ == 0) {
+        auto* header_bytes = reinterpret_cast<std::byte*>(this);
+        auto* raw_block = header_bytes + sizeof(task_frame_header) - prefix_offset_;
+        this->~task_frame_header();
+        free_mimalloc(raw_block);
+    }
+}
+
+void task_frame_header::on_frame_deallocate() noexcept {
+    dec_ref();
+}
+
+void task_frame_header::destroy_coroutine_frame() noexcept {
+    if (void* address = std::exchange(coroutine_address_, nullptr)) {
+        const auto handle = std::coroutine_handle<>::from_address(address);
+        if (!handle.done() && started_) [[unlikely]] {
+            std::terminate();
+        }
+        handle.destroy();
+    }
+}
+
+void task_frame_header::retire_owner() noexcept {
+    if (phase_ == scope_phase::unscoped) {
+        destroy_coroutine_frame();
+        dec_ref();
+        return;
+    }
+    if (phase_ == scope_phase::running || phase_ == scope_phase::completing || phase_ == scope_phase::retiring) [[unlikely]] {
+        std::terminate();
+    }
+    if (phase_ == scope_phase::cold) {
+        if (!scope_->on_bound_worker()) [[unlikely]] {
+            std::terminate();
+        }
+        phase_ = scope_phase::retiring;
+        destroy_coroutine_frame();
+        phase_ = scope_phase::expired;
+        if (scope_ != nullptr) {
+            auto* scope = scope_;
+            scope->unlink(*this);
+            // Resuming the joiner may retire the scope owner; keep dec_ref independent.
+            scope->resume_joiner();
+        }
+        dec_ref();
+        return;
+    }
+    if (scope_ != nullptr) {
+        auto* scope = scope_;
+        scope->unlink(*this);
+        scope->resume_joiner();
+    }
+    dec_ref();
 }
 
 }  // namespace detail

@@ -258,6 +258,8 @@ public:
     router& bind_http_client(std::string_view alias, const http_client& client) &;
     router& bind_http_client(std::string_view, const http_client&) && = delete;
     router& bind_http_client(std::string_view, const http_client&&) = delete;
+    router& bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & RUVIA_LIFETIMEBOUND;
+    router& bind_client_extension(const void*, const worker_ref&, std::string_view, const void*) && = delete;
     // One caller-owned instance per type; the router never destroys it. The
     // lending counterpart of use_worker_state(), whose instance it owns.
     template <typename state_type>
@@ -289,14 +291,12 @@ public:
     // normal route engine.
     // Cold operations retain router state and belong to the request's scope;
     // neither a saved operation nor a handler may outlive its request.
-    [[nodiscard]] scoped_task<void> dispatch(request_stream& stream) &;
-    scoped_task<void> dispatch(request_stream&) && = delete;
+    [[nodiscard]] task<void> dispatch(request_stream& stream) &;
+    task<void> dispatch(request_stream&) && = delete;
 
 private:
     friend class dispatch_configuration<router>;
-    friend struct detail::borrowed_client_host_access;
 
-    void bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client);
     router& add_controllers(std::span<const detail::controller_registrar> registrars);
     router& add_buffered(std::string_view method, std::string_view path, router_handler handler, std::span<const detail::controller_middleware_descriptor> modifiers);
     router& add_stream(std::string_view method, std::string_view path, router_stream_handler handler, std::span<const detail::controller_middleware_descriptor> modifiers);

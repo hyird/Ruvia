@@ -19,8 +19,8 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 static bool has_ruvia_code_prefix(const ruvia::string& code) {
     return code.view().starts_with("CY-");
 }

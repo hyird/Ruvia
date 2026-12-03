@@ -20,7 +20,8 @@
 
 #include "ruvia/decimal_text.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
+#include "ruvia/model_form.h"
+#include "ruvia/model_json.h"
 #include "worker_task_fixture.h"
 
 namespace {

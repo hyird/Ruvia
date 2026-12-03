@@ -26,28 +26,8 @@ namespace ruvia {
 class http_response;
 class http_response_headers;
 
-[[nodiscard]] constexpr unsigned char http_ascii_to_lower(unsigned char c) noexcept {
-    return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
-}
-
 namespace detail {
 struct http_received_header_access;
-[[nodiscard]] inline bool ascii_word_equals_ignore_case(std::uint64_t a, std::uint64_t b) noexcept {
-    const std::uint64_t diff = a ^ b;
-    if (diff == 0) {
-        return true;
-    }
-    if ((diff & ~0x2020202020202020ULL) != 0) {
-        return false;
-    }
-    const std::uint64_t mask = diff << 2;
-    if ((a & mask) != 0) {
-        return false;
-    }
-    const std::uint64_t clean = (a | 0x2020202020202020ULL) & 0x7f7f7f7f7f7f7f7fULL;
-    const std::uint64_t is_alpha = (clean + 0x1f1f1f1f1f1f1f1fULL) & ~(clean + 0x0505050505050505ULL);
-    return (is_alpha & mask) == mask;
-}
 
 [[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
     constexpr std::uint64_t ones = 0x0101010101010101ULL;
@@ -64,54 +44,6 @@ struct http_received_header_access;
     return (special & ~tab_bits) != 0;
 }
 }  // namespace detail
-
-[[nodiscard]] constexpr bool http_ascii_equals_ignore_case(std::string_view left, std::string_view right) noexcept {
-    if (left.size() != right.size()) {
-        return false;
-    }
-    if (!std::is_constant_evaluated()) {
-        const std::size_t size = left.size();
-        if (size >= 8) {
-            std::size_t i = 0;
-            for (; i + 8 <= size; i += 8) {
-                std::uint64_t a = 0;
-                std::uint64_t b = 0;
-                std::memcpy(&a, left.data() + i, 8);
-                std::memcpy(&b, right.data() + i, 8);
-                if (!detail::ascii_word_equals_ignore_case(a, b)) {
-                    return false;
-                }
-            }
-            if (i < size) {
-                std::uint64_t a = 0;
-                std::uint64_t b = 0;
-                std::memcpy(&a, left.data() + size - 8, 8);
-                std::memcpy(&b, right.data() + size - 8, 8);
-                return detail::ascii_word_equals_ignore_case(a, b);
-            }
-            return true;
-        }
-        if (size >= 4) {
-            std::uint32_t a0 = 0;
-            std::uint32_t b0 = 0;
-            std::uint32_t a1 = 0;
-            std::uint32_t b1 = 0;
-            std::memcpy(&a0, left.data(), 4);
-            std::memcpy(&b0, right.data(), 4);
-            std::memcpy(&a1, left.data() + size - 4, 4);
-            std::memcpy(&b1, right.data() + size - 4, 4);
-            const std::uint64_t a = (static_cast<std::uint64_t>(a1) << 32) | a0;
-            const std::uint64_t b = (static_cast<std::uint64_t>(b1) << 32) | b0;
-            return detail::ascii_word_equals_ignore_case(a, b);
-        }
-    }
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (http_ascii_to_lower(static_cast<unsigned char>(left[i])) != http_ascii_to_lower(static_cast<unsigned char>(right[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 [[nodiscard]] constexpr bool http_ascii_starts_with_ignore_case(std::string_view text, std::string_view prefix) noexcept {
     return text.size() >= prefix.size() && http_ascii_equals_ignore_case(text.substr(0, prefix.size()), prefix);
@@ -825,33 +757,6 @@ concept http_header_field_range = std::ranges::forward_range<const std::remove_c
         { (*cursor).name() } -> std::convertible_to<std::string_view>;
         { (*cursor).value() } -> std::convertible_to<std::string_view>;
     };
-};
-
-// Outcome of looking up one name in a collection that permits repeated names
-// (received fields, JSON object members, SQL result columns). A repeated name
-// never resolves to one of its occurrences.
-enum class unique_lookup_status : unsigned char { absent,
-    found,
-    repeated };
-
-// Result of looking up a name that must not resolve to one of several
-// occurrences. value_ is meaningful only when found; a view or pointer value
-// borrows the searched storage.
-template <typename value_type>
-struct unique_lookup final {
-    unique_lookup_status status_{unique_lookup_status::absent};
-    value_type value_{};
-
-    // absent -> found(value) -> repeated (value cleared); repeated is terminal.
-    constexpr void add_occurrence(value_type value) noexcept {
-        if (status_ == unique_lookup_status::absent) {
-            status_ = unique_lookup_status::found;
-            value_ = value;
-        } else {
-            status_ = unique_lookup_status::repeated;
-            value_ = {};
-        }
-    }
 };
 
 using http_unique_field_lookup = unique_lookup<std::string_view>;

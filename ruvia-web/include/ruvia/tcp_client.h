@@ -78,22 +78,22 @@ public:
     // At most 4 KiB. nullopt is EOF (TCP FIN, TLS close_notify or truncation).
     // Borrowed bytes remain valid until the next read starts or shutdown joins;
     // retain this owner while using the view. EOF does not end the write lane.
-    [[nodiscard]] scoped_task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
+    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
     [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
     task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
     // Owns the bytes before returning the cold task (exact std::string rvalues
     // move without copying); completes after all bytes are written. Failure may
     // have sent a prefix and always retires the stream.
-    [[nodiscard]] scoped_task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
-    scoped_task<void> write(outbound_bytes, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> write(std::span<const byte_view> chunks, operation_options operation = {}) &;
-    scoped_task<void> write(std::span<const byte_view>, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    task<void> write(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(std::span<const byte_view> chunks, operation_options operation = {}) &;
+    task<void> write(std::span<const byte_view>, operation_options = {}) && = delete;
     // Ends the send direction (TCP FIN or TLS outbound close_notify) while
     // keeping read() available until peer EOF. Idempotent once completed;
     // subsequent write() calls throw std::logic_error.
-    [[nodiscard]] scoped_task<void> finish(operation_options operation = {}) &;
-    scoped_task<void> finish(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(operation_options operation = {}) &;
+    task<void> finish(operation_options = {}) && = delete;
 
     // Immediate whole-connection teardown, not a send half-close. TLS uses
     // the shared transport's bounded best-effort close_notify before closing.

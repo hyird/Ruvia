@@ -16,12 +16,12 @@
 
 #include <asio/io_context.hpp>
 
-#include "client_lifecycle.h"
-#include "client_tls.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/client_lifecycle.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
@@ -30,8 +30,8 @@
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
-#include "startup_config.h"
 #include "tls.h"
 
 namespace ruvia::detail {
@@ -108,7 +108,7 @@ void http_client_registry::require_mutable() const {
     }
 }
 
-scoped_task<void> http_client_registry::upsert(const http_client_config& config, operation_options options) {
+task<void> http_client_registry::upsert(const http_client_config& config, operation_options options) {
     require_mutable();
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     auto input = std::make_unique<origin_preparation>(config, preparation_stop_.token(), options.stop_token_);
@@ -290,7 +290,7 @@ public:
 
     [[nodiscard]] http_client_ref ref();
     [[nodiscard]] http_client_ref ref(std::string_view alias);
-    [[nodiscard]] scoped_task<void> upsert(const http_client_config& config, operation_options options) {
+    [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options) {
         lifecycle_.require_ready();
         return registry_.upsert(config, std::move(options));
     }
@@ -362,7 +362,7 @@ http_client_ref http_client::ref(std::string_view alias) const& {
     return state_->ref(alias);
 }
 
-scoped_task<void> http_client::upsert(const http_client_config& config, operation_options options) & {
+task<void> http_client::upsert(const http_client_config& config, operation_options options) & {
     return state_->upsert(config, std::move(options));
 }
 

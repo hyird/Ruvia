@@ -25,11 +25,12 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_capability.h"
 #include "worker_task_fixture.h"
 RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::string));
 
@@ -1854,4 +1855,89 @@ TEST(Ruvia, testing_facade_reuses_external_event_loop_and_pool) {
 
     pool.request_stop();
     pool.join();
+}
+
+namespace {
+
+struct custom_extension_events final {
+    std::vector<std::string> log_{};
+    std::string prefix_{"ext"};
+};
+
+struct custom_worker_registry final {
+    custom_extension_events* events_{nullptr};
+};
+
+class testing_facade_extension_controller final {
+public:
+    RUVIA_ROUTES_BEGIN(testing_facade_extension_controller)
+    RUVIA_GET("/t-ext/ping", ping);
+    RUVIA_ROUTES_END
+
+    ruvia::task<ruvia::http_response> ping(ruvia::context& c) {
+        const auto clients = c.worker_services().client_registries();
+        auto* const registry = static_cast<custom_worker_registry*>(clients.capability_registry(ruvia::type_key<custom_worker_registry>()));
+        if (registry == nullptr) {
+            co_return c.text("missing", {.status_ = ruvia::http_status::service_unavailable});
+        }
+        registry->events_->log_.emplace_back("request");
+        co_return c.text(registry->events_->prefix_ + ":ok");
+    }
+};
+
+constexpr ruvia::erased_capability_ops custom_extension_ops{
+    .destroy_ = [](void* raw) noexcept {
+    auto* const reg = static_cast<custom_worker_registry*>(raw);
+    reg->events_->log_.emplace_back("destroy");
+    delete reg;
+},
+    .empty_ = [](const void*) noexcept {
+    return false;
+},
+    .connect_ = [](void* raw) -> ruvia::task<void> {
+    static_cast<custom_worker_registry*>(raw)->events_->log_.emplace_back("connect");
+    co_return;
+},
+    .close_now_ = [](void* raw) noexcept {
+    static_cast<custom_worker_registry*>(raw)->events_->log_.emplace_back("close_now");
+},
+    .join_ = [](void* raw) -> ruvia::task<void> {
+    static_cast<custom_worker_registry*>(raw)->events_->log_.emplace_back("join");
+    co_return;
+},
+};
+
+}  // namespace
+
+TEST(Ruvia, testing_facade_supports_install_and_custom_worker_capability_extension) {
+    auto shared_events = std::make_shared<custom_extension_events>();
+    shared_events->prefix_ = "plugin";
+
+    {
+        ruvia::test_app app;
+        app.controllers<testing_facade_extension_controller>().install([&shared_events](ruvia::test_app& host) {
+            host.require_stopped();
+            host.edit_capability_extension([&shared_events](std::vector<ruvia::worker_capability_extension>& extensions) {
+                extensions.push_back(ruvia::worker_capability_extension{
+                    .key_ = ruvia::type_key<custom_worker_registry>(),
+                    .start_order_ = 5,
+                    .app_config_ = shared_events,
+                    .create_ = [](asio::io_context&, const ruvia::worker_ref&, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
+                    auto* const events = const_cast<custom_extension_events*>(static_cast<const custom_extension_events*>(config));
+                    events->log_.emplace_back("create");
+                    return new custom_worker_registry{events};
+                },
+                    .ops_ = custom_extension_ops,
+                });
+            });
+        });
+
+        const auto response = app.dispatch(ruvia::test_request::get("/t-ext/ping"));
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.body(), "plugin:ok");
+        EXPECT_THROW(app.require_stopped(), std::logic_error);
+    }
+
+    const std::vector<std::string> expected{"create", "connect", "request", "close_now", "join", "destroy"};
+    EXPECT_EQ(shared_events->log_, expected);
 }

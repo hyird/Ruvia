@@ -175,7 +175,7 @@ bool request_stream::tunnel_requested() const noexcept {
     return accept_tunnel_ != nullptr;
 }
 
-scoped_task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
+task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
     return operation_scope_.attach(accept_tunnel_impl(status, config));
 }
 
@@ -196,7 +196,7 @@ task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel_impl(htt
     co_return co_await (*accept_tunnel_)(status, config);
 }
 
-scoped_task<websocket_accept_result> request_stream::accept_websocket(websocket_route_config config) & {
+task<websocket_accept_result> request_stream::accept_websocket(websocket_route_config config) & {
     return operation_scope_.attach(accept_websocket_impl(std::move(config)));
 }
 

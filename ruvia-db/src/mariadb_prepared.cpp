@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -24,211 +25,81 @@
 
 #include "mariadb_driver.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_sql_scan.h"
 #include "ruvia/http_header.h"
 
 namespace ruvia::detail {
 
 namespace {
 
-// The text MariaDB's text protocol sends for values its binary protocol
-// carries, so a statement returns the same db_field text whichever protocol
-// ran it. The server formats a double with my_gcvt() into a buffer of
-// FLOATING_POINT_BUFFER - 1 characters, a float the same way with at most
-// FLT_DIG significant digits, and a value of fixed scale with my_fcvt(); both
-// round with dtoa, which std::to_chars reproduces: the shortest digits that
-// read back as the value, or the value correctly rounded when those are too
-// many.
+constexpr unsigned int mariadb_unsigned_type_flag = 0x8000U;
+constexpr std::size_t mariadb_column_bytes_kept = 64 * 1024;
+constexpr std::size_t mariadb_unbuffered_initial_bytes = 256;
 
-// The decimals a field reports when its value has no fixed scale.
-constexpr unsigned int mariadb_not_fixed_decimals = 31;
-// Room for any formatted value: a double in plain notation reaches about 330
-// characters.
-constexpr std::size_t mariadb_text_capacity = 400;
+static_assert(std::is_same_v<my_bool, char>);
+static_assert(alignof(std::max_align_t) >= alignof(MYSQL_BIND));
+static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
 
-using mariadb_text_buffer = std::array<char, mariadb_text_capacity>;
+struct sql_token final {
+    enum class kind : std::uint8_t {
+        end,
+        word,
+        open,
+        hidden,
+        other,
+    };
 
-namespace mariadb_text_detail {
-
-// The significant digits of a nonzero finite magnitude and where its decimal
-// point falls, as dtoa returns them: 1234 at point 2 is 12.34.
-struct digits final {
-    std::array<char, 32> text_{};
-    int length_{0};
-    int point_{0};
+    kind kind_{kind::end};
+    std::string_view text_{};
 };
 
-// Reads std::to_chars' scientific form "d.ddde+XX".
-[[nodiscard]] digits parse_scientific(const char* first, const char* last) noexcept {
-    digits result;
-    const char* cursor = first;
-    for (; cursor != last && *cursor != 'e'; ++cursor) {
-        if (*cursor != '.') {
-            result.text_[static_cast<std::size_t>(result.length_++)] = *cursor;
-        }
-    }
-    int exponent = 0;
-    if (cursor != last) {
-        (void)std::from_chars(cursor + (cursor[1] == '+' ? 2 : 1), last, exponent);
-    }
-    while (result.length_ > 1 && result.text_[static_cast<std::size_t>(result.length_ - 1)] == '0') {
-        --result.length_;
-    }
-    result.point_ = exponent + 1;
-    return result;
+[[nodiscard]] constexpr bool sql_word_byte(char character) noexcept {
+    const auto byte = static_cast<unsigned char>(character);
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '$' || byte >= 0x80;
 }
 
-// dtoa's mode 4: the shortest digits that read back as `magnitude`, or, when
-// those are more than `limit`, `magnitude` correctly rounded to `limit`
-// significant digits.
-[[nodiscard]] digits significant(double magnitude, int limit) noexcept {
-    std::array<char, 64> scratch{};
-    auto converted = std::to_chars(scratch.data(), scratch.data() + scratch.size(), magnitude, std::chars_format::scientific);
-    auto result = parse_scientific(scratch.data(), converted.ptr);
-    if (result.length_ > limit) {
-        converted = std::to_chars(scratch.data(), scratch.data() + scratch.size(), magnitude, std::chars_format::scientific, limit - 1);
-        result = parse_scientific(scratch.data(), converted.ptr);
-    }
-    return result;
+[[nodiscard]] bool sql_keyword(std::string_view word, std::string_view keyword) noexcept {
+    return http_ascii_equals_ignore_case(word, keyword);
 }
 
-// Digits in plain notation: "0.00ddd", "dd.ddd" or "ddd00".
-[[nodiscard]] char* put_plain(char* out, const digits& found) noexcept {
-    if (found.point_ <= 0) {
-        *out++ = '0';
-        *out++ = '.';
-        for (int index = found.point_; index < 0; ++index) {
-            *out++ = '0';
+[[nodiscard]] sql_token leading_sql_token(std::string_view sql) noexcept {
+    using kind = sql_token::kind;
+    std::size_t index = 0;
+    while (index < sql.size()) {
+        const auto start = index;
+        const char character = sql[index];
+        if (is_sql_whitespace(character) || character == '(') {
+            ++index;
+            continue;
         }
-    }
-    int index = 1;
-    for (; index <= found.length_; ++index) {
-        *out++ = found.text_[static_cast<std::size_t>(index - 1)];
-        if (index == found.point_ && index < found.length_) {
-            *out++ = '.';
-        }
-    }
-    for (; index <= found.point_; ++index) {
-        *out++ = '0';
-    }
-    return out;
-}
-
-}  // namespace mariadb_text_detail
-
-// my_gcvt() with the server's width: plain notation while it shows every
-// significant digit and the point stays within DBL_DIG places of the digits,
-// else scientific ("1e20", "1.5e-20").
-[[nodiscard]] std::size_t format_mariadb_real(mariadb_text_buffer& buffer, double value, bool single) noexcept {
-    namespace text = mariadb_text_detail;
-    constexpr int dbl_dig = 15;
-    constexpr int flt_dig = 6;
-    if (!std::isfinite(value)) {
-        // dtoa reports an overflow for infinity and NaN, which my_gcvt()
-        // writes as "0".
-        buffer[0] = '0';
-        return 1;
-    }
-    int width = 310;
-    char* out = buffer.data();
-    if (std::signbit(value)) {
-        *out++ = '-';
-        --width;
-    }
-    const double magnitude = std::fabs(value);
-    if (magnitude == 0) {
-        *out++ = '0';
-        return static_cast<std::size_t>(out - buffer.data());
-    }
-    const auto found = text::significant(magnitude, single ? flt_dig : width);
-    const int length = found.length_;
-    const int point = found.point_;
-    // The plain notation's length: "0.00ddd", "dd.ddd" or "ddd00".
-    int plain_length = point;
-    if (point <= 0) {
-        plain_length = length - point + 2;
-    } else if (point < length) {
-        plain_length = length + 1;
-    }
-    const bool have_space = plain_length <= width;
-    if (have_space && point >= -dbl_dig + 1 && (point <= dbl_dig || length > point)) {
-        out = text::put_plain(out, found);
-        return static_cast<std::size_t>(out - buffer.data());
-    }
-    *out++ = found.text_[0];
-    if (length > 1) {
-        *out++ = '.';
-        for (int index = 1; index < length; ++index) {
-            *out++ = found.text_[static_cast<std::size_t>(index)];
-        }
-    }
-    *out++ = 'e';
-    int exponent = point - 1;
-    if (exponent < 0) {
-        *out++ = '-';
-        exponent = -exponent;
-    }
-    out = std::to_chars(out, buffer.data() + buffer.size(), exponent).ptr;
-    return static_cast<std::size_t>(out - buffer.data());
-}
-
-// my_fcvt(): exactly `decimals` digits after the point. dtoa keeps the
-// shortest digits that read back as the value when they fit, and pads them
-// with zeros; otherwise the value is correctly rounded.
-[[nodiscard]] std::size_t format_mariadb_fixed(mariadb_text_buffer& buffer, double value, unsigned int decimals) noexcept {
-    namespace text = mariadb_text_detail;
-    if (!std::isfinite(value)) {
-        // As my_gcvt(), my_fcvt() writes dtoa's overflow as "0".
-        buffer[0] = '0';
-        return 1;
-    }
-    const double magnitude = std::fabs(value);
-    if (magnitude != 0) {
-        const auto found = text::significant(magnitude, 17);
-        const int fraction = found.length_ > found.point_ ? found.length_ - found.point_ : 0;
-        if (fraction <= static_cast<int>(decimals)) {
-            char* out = buffer.data();
-            if (std::signbit(value)) {
-                *out++ = '-';
+        const bool block_comment = character == '/' && sql.substr(index, 2) == "/*";
+        if (block_comment || character == '#' || is_mariadb_double_dash_comment(sql, index)) {
+            index = skip_mariadb_sql_atom(sql, index, true);
+            if (block_comment && (sql.substr(start, 3) == "/*!" || sql.substr(start, 4) == "/*M!")) {
+                return {kind::hidden, sql.substr(start, index - start)};
             }
-            out = text::put_plain(out, found);
-            if (decimals > 0) {
-                if (fraction == 0) {
-                    *out++ = '.';
-                }
-                for (int pad = static_cast<int>(decimals) - fraction; pad > 0; --pad) {
-                    *out++ = '0';
-                }
-            }
-            return static_cast<std::size_t>(out - buffer.data());
+            continue;
         }
+        if (character == '\'' || character == '"' || character == '`') {
+            index = skip_mariadb_sql_atom(sql, index, true);
+            return {kind::other, sql.substr(start, index - start)};
+        }
+        if (sql_word_byte(character)) {
+            while (index < sql.size() && sql_word_byte(sql[index])) {
+                ++index;
+            }
+            const bool number = character >= '0' && character <= '9';
+            return {number ? kind::other : kind::word, sql.substr(start, index - start)};
+        }
+        return {kind::other, sql.substr(start, 1)};
     }
-    const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, std::chars_format::fixed, static_cast<int>(decimals));
-    return static_cast<std::size_t>(converted.ptr - buffer.data());
+    return {};
 }
 
-// An integer as the text protocol sends it: a ZEROFILL column pads it with
-// zeros to the column's display width.
-template <typename integer_type>
-[[nodiscard]] std::size_t format_mariadb_integer(mariadb_text_buffer& buffer, integer_type value, std::size_t zerofill_width) noexcept {
-    std::array<char, 24> digits{};
-    const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), value);
-    const auto length = static_cast<std::size_t>(converted.ptr - digits.data());
-    char* out = buffer.data();
-    for (std::size_t pad = length; pad < zerofill_width && pad < buffer.size() - digits.size(); ++pad) {
-        *out++ = '0';
-    }
-    for (std::size_t index = 0; index < length; ++index) {
-        *out++ = digits[index];
-    }
-    return static_cast<std::size_t>(out - buffer.data());
-}
-
-// The parts of a DATE, DATETIME, TIMESTAMP or TIME value.
 struct mariadb_temporal final {
     unsigned int year_{0};
     unsigned int month_{0};
     unsigned int day_{0};
-    // A TIME's hours include its days.
     unsigned int hour_{0};
     unsigned int minute_{0};
     unsigned int second_{0};
@@ -236,14 +107,13 @@ struct mariadb_temporal final {
     bool negative_{false};
 };
 
-enum class mariadb_temporal_kind : std::uint8_t { date,
+enum class mariadb_temporal_kind : std::uint8_t {
+    date,
     datetime,
-    time };
+    time,
+};
 
-// "YYYY-MM-DD", "YYYY-MM-DD HH:MM:SS" or "[-]HH:MM:SS", with the column's
-// fractional digits. A column without a fixed number of them
-// (AUTO_SEC_PART_DIGITS) shows six when the value has a fraction, else none.
-[[nodiscard]] std::size_t format_mariadb_temporal(mariadb_text_buffer& buffer, const mariadb_temporal& value, mariadb_temporal_kind kind, unsigned int decimals) noexcept {
+[[nodiscard]] std::size_t format_mariadb_temporal(std::span<char, 32> buffer, const mariadb_temporal& value, mariadb_temporal_kind kind, unsigned int decimals) noexcept {
     if (decimals > 6) {
         decimals = value.microsecond_ != 0 ? 6 : 0;
     }
@@ -287,13 +157,39 @@ enum class mariadb_temporal_kind : std::uint8_t { date,
     return static_cast<std::size_t>(out - buffer.data());
 }
 
-// Column buffers above this many bytes are given back once their rows have
-// been read, so a connection does not keep the size of its widest result.
-constexpr std::size_t mariadb_column_bytes_kept = 64 * 1024;
+template <typename integer_type>
+[[nodiscard]] db_field make_zerofill_integer_field(integer_type value, std::size_t zerofill_width) {
+    std::array<char, 24> digits{};
+    const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+    const auto length = static_cast<std::size_t>(converted.ptr - digits.data());
+    if (zerofill_width <= length) {
+        return db_result_access::owned_field(std::string_view(digits.data(), length));
+    }
+    const auto pad = std::min<std::size_t>(zerofill_width - length, 255U);
+    std::string formatted;
+    formatted.reserve(pad + length);
+    formatted.append(pad, '0');
+    formatted.append(digits.data(), length);
+    return db_result_access::owned_field(std::move(formatted));
+}
 
-static_assert(std::is_same_v<my_bool, char>);
-static_assert(alignof(std::max_align_t) >= alignof(MYSQL_BIND));
-static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
+[[nodiscard]] bool is_binary_column(const MYSQL_FIELD& field) noexcept {
+    if ((field.flags & BINARY_FLAG) == 0 || field.charsetnr != 63) {
+        return false;
+    }
+    switch (field.type) {
+        case MYSQL_TYPE_TINY_BLOB:
+        case MYSQL_TYPE_MEDIUM_BLOB:
+        case MYSQL_TYPE_LONG_BLOB:
+        case MYSQL_TYPE_BLOB:
+        case MYSQL_TYPE_STRING:
+        case MYSQL_TYPE_VAR_STRING:
+        case MYSQL_TYPE_VARCHAR:
+            return true;
+        default:
+            return false;
+    }
+}
 
 [[nodiscard]] MYSQL_BIND* reserve_binds(std::vector<std::max_align_t>& storage, std::size_t count) {
     const std::size_t units = (count * sizeof(MYSQL_BIND) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
@@ -301,85 +197,41 @@ static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
     return reinterpret_cast<MYSQL_BIND*>(storage.data());
 }
 
-[[nodiscard]] db_error statement_error(MYSQL_STMT& statement, std::string_view operation, backend_error_code code = backend_error_code::command_failed) {
-    return mariadb_error(operation, mysql_stmt_errno(&statement), mysql_stmt_sqlstate(&statement), mysql_stmt_error(&statement), code);
-}
-
-// A failure that leaves the connection out of step, as io_error: the
-// connection's own report when it has one, else the statement's.
 [[noreturn]] void throw_connection_failure(MYSQL& connection, MYSQL_STMT& statement, std::string_view operation) {
     if (mysql_errno(&connection) != 0) {
         throw mysql_error(connection, operation, backend_error_code::io_error);
     }
-    throw statement_error(statement, operation, backend_error_code::io_error);
+    throw mariadb_stmt_error(statement, operation, backend_error_code::io_error);
 }
 
 [[nodiscard]] bool connection_failure(MYSQL_STMT& statement) noexcept {
     return mariadb_connection_failure(mysql_stmt_errno(&statement));
 }
 
-// The type a parameter binds as, when the server reads it as it reads the
-// parameter's literal (see mariadb_statement_cache).
-[[nodiscard]] std::optional<unsigned int> bound_type(const db_value& param) noexcept {
+[[nodiscard]] unsigned int parameter_key_type(const db_value& param) noexcept {
     switch (param.type()) {
         case db_value_type::null:
             return MYSQL_TYPE_NULL;
         case db_value_type::string:
-            if (param.text().find('\0') != std::string_view::npos) {
-                return std::nullopt;
-            }
             return MYSQL_TYPE_STRING;
         case db_value_type::signed_value:
-            if (param.signed_value() < 0) {
-                return std::nullopt;
-            }
             return MYSQL_TYPE_LONGLONG;
         case db_value_type::unsigned_value:
-            if (param.unsigned_value() > static_cast<std::uint64_t>((std::numeric_limits<long long>::max)())) {
-                return std::nullopt;
-            }
-            return MYSQL_TYPE_LONGLONG;
-        case db_value_type::double_: {
-            const auto value = param.double_value();
-            if (!std::isfinite(value) || std::signbit(value)) {
-                return std::nullopt;
-            }
+            return static_cast<unsigned int>(MYSQL_TYPE_LONGLONG) | mariadb_unsigned_type_flag;
+        case db_value_type::double_:
             return MYSQL_TYPE_DOUBLE;
-        }
         case db_value_type::bool_:
             return MYSQL_TYPE_TINY;
         case db_value_type::bytes:
-            if (param.bytes().size() > static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
-                return std::nullopt;
-            }
             return MYSQL_TYPE_BLOB;
     }
-    return std::nullopt;
+    return MYSQL_TYPE_NULL;
 }
 
-// Whether every column's binary value tells the text the text protocol sends
-// for it. A YEAR without ZEROFILL does not: the text protocol pads a table
-// column's value to four digits and an expression's not, under the same
-// metadata. Metadata from the prepare is not final either: a UNION of YEAR
-// columns is described with ZEROFILL when prepared and without it when
-// executed. So a statement whose prepared metadata holds any YEAR never runs
-// prepared, and an executed one is readable unless a YEAR lacks ZEROFILL.
-[[nodiscard]] bool readable_as_text(const MYSQL_FIELD* fields, std::size_t count, bool executed) noexcept {
-    for (std::size_t index = 0; index < count; ++index) {
-        if (fields[index].type == MYSQL_TYPE_YEAR && (!executed || (fields[index].flags & ZEROFILL_FLAG) == 0)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// The name and value of a session variable as libmariadb hands them over.
 [[nodiscard]] std::string_view session_text(const MARIADB_CONST_STRING* text) noexcept {
     return text == nullptr || text->str == nullptr ? std::string_view{} : std::string_view(text->str, text->length);
 }
 
-// Takes the next item off a comma-separated list, without the spaces around
-// it.
 [[nodiscard]] std::string_view next_item(std::string_view& list) noexcept {
     const auto comma = list.find(',');
     auto item = list.substr(0, comma);
@@ -393,8 +245,6 @@ static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
     return item;
 }
 
-// Whether the comma-separated `list` names `name`, as the server compares
-// variable names: regardless of case.
 [[nodiscard]] bool lists(std::string_view list, std::string_view name) noexcept {
     while (!list.empty()) {
         if (http_ascii_equals_ignore_case(next_item(list), name)) {
@@ -404,8 +254,6 @@ static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
     return false;
 }
 
-// Whether a value of session_track_system_variables tracks every variable
-// the cache relies on.
 [[nodiscard]] bool tracks_all(std::string_view value) noexcept {
     if (lists(value, "*")) {
         return true;
@@ -418,19 +266,8 @@ static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
     return true;
 }
 
-// Reads the tracked list back after a stored procedure may have changed it.
 constexpr std::string_view tracking_query = "SELECT @@session_track_system_variables";
 
-// libmariadb's status callback (MARIADB_OPT_STATUS_CALLBACK): each change
-// of the session the server reports in an OK packet, while libmariadb
-// reads it. It only records; the cache acts on the next find(), which no
-// prepared execution is in progress for. Only the schema and the
-// variables a statement depends on count: the server also reports others
-// it tracks regardless of the list, such as last_gtid after every commit
-// when binary logging is on. libmariadb declares the second parameter as
-// its C enum; C makes that enum compatible with its underlying integer
-// type, which is what this declares, since va_start() after a parameter
-// of enum type is undefined in C++.
 using status_type = std::underlying_type_t<enum_mariadb_status_info>;
 void hear_session_status(void* data, status_type type, ...) {
     if (type != static_cast<status_type>(SESSION_TRACK_TYPE)) {
@@ -463,8 +300,57 @@ void hear_session_status(void* data, status_type type, ...) {
 
 }  // namespace
 
+void validate_mariadb_parameters(std::span<const db_value> params) {
+    for (const auto& param : params) {
+        switch (param.type()) {
+            case db_value_type::string:
+                if (param.text().size() > static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
+                    throw std::length_error("MariaDB string parameter is too large");
+                }
+                break;
+            case db_value_type::bytes:
+                if (param.bytes().size() > static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
+                    throw std::length_error("MariaDB binary parameter is too large");
+                }
+                break;
+            case db_value_type::double_:
+                if (!std::isfinite(param.double_value())) {
+                    throw std::invalid_argument("database floating-point value must be finite");
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+mariadb_statement_classification classify_mariadb_statement(std::string_view sql) noexcept {
+    mariadb_statement_classification result{};
+    const auto leading = leading_sql_token(sql);
+    if (leading.kind_ == sql_token::kind::hidden) {
+        result.exclusive_ = true;
+        result.calls_routine_ = true;
+        result.preparable_ = false;
+    } else if (leading.kind_ == sql_token::kind::word) {
+        result.exclusive_ = sql_keyword(leading.text_, "load");
+        result.calls_routine_ = sql_keyword(leading.text_, "call");
+        if (result.exclusive_ || result.calls_routine_ || sql_keyword(leading.text_, "set") || sql_keyword(leading.text_, "use")) {
+            result.preparable_ = false;
+        }
+    }
+    constexpr std::string_view tracking_name = "session_track";
+    for (std::size_t i = 0; i < sql.size(); ++i) {
+        if (sql[i] == '_' && i >= 7 && sql.size() - (i - 7) >= tracking_name.size() && http_ascii_equals_ignore_case(sql.substr(i - 7, tracking_name.size()), tracking_name)) {
+            result.names_session_tracking_ = true;
+            break;
+        }
+    }
+    return result;
+}
+
 mariadb_statement_cache::mariadb_statement_cache() :
     retired_(),
+    transient_sql_(),
     types_(),
     binds_(),
     values_(),
@@ -529,11 +415,13 @@ void mariadb_statement_cache::lose_tracking() noexcept {
     changed_ = true;
 }
 
-// Runs only once the connection is closed (connect() after close_slot(),
-// or the slot's end after the pool closed it). A handle whose close was
-// suspended has already left the connection's list, so mysql_close() did
-// not detach it: detaching each one here keeps mysql_stmt_close() from
-// reaching the freed connection.
+void mariadb_statement_cache::release_wide_column_buffers() noexcept {
+    if (column_bytes_ > mariadb_column_bytes_kept) {
+        columns_.clear();
+        column_bytes_ = 0;
+    }
+}
+
 void mariadb_statement_cache::clear() noexcept {
     const auto release = [](MYSQL_STMT* statement) {
         statement->mysql = nullptr;
@@ -544,14 +432,16 @@ void mariadb_statement_cache::clear() noexcept {
             release(std::exchange(statement.statement_, nullptr));
         }
     });
+    if (transient_stmt_ != nullptr) {
+        release(std::exchange(transient_stmt_, nullptr));
+    }
     for (auto* retired : retired_) {
         release(retired);
     }
     retired_.clear();
+    transient_sql_.clear();
     statements_.clear();
     refused_.fill(0);
-    // A new connection opens with the utf8mb4 it asks for, and is
-    // untracked until it says otherwise.
     tracked_ = false;
     all_variables_ = false;
     schema_tracked_ = false;
@@ -563,7 +453,6 @@ void mariadb_statement_cache::clear() noexcept {
 }
 
 bool mariadb_statement_cache::observe(MYSQL& connection) {
-    // libmariadb reads both arguments as void*.
     return mysql_optionsv(&connection, MARIADB_OPT_STATUS_CALLBACK, reinterpret_cast<void*>(&hear_session_status), static_cast<void*>(this)) == 0;
 }
 
@@ -582,10 +471,6 @@ void mariadb_statement_cache::routine_called() noexcept {
     verify_ = true;
 }
 
-bool mariadb_statement_cache::client_utf8mb4() const noexcept {
-    return tracked_ && all_variables_ && !untracked_ && !verify_ && client_utf8mb4_;
-}
-
 std::optional<mariadb_statement_cache::entry_ref> mariadb_statement_cache::find(std::string_view sql, std::span<const db_value> params, bool may_prepare) {
     auto& cache = *this;
     if (cache.changed_) {
@@ -598,38 +483,26 @@ std::optional<mariadb_statement_cache::entry_ref> mariadb_statement_cache::find(
     types.clear();
     types.reserve(params.size());
     for (const auto& param : params) {
-        const auto type = bound_type(param);
-        if (!type.has_value()) {
-            return std::nullopt;
-        }
-        types.push_back(*type);
+        types.push_back(parameter_key_type(param));
     }
-    // A statement that may not run prepared is refused inside make() before it
-    // could take the place of one that may.
     const auto make = [&cache](std::string_view candidate_sql, std::span<const unsigned int>, std::size_t hash) -> std::optional<mariadb_statement> {
         if (cache.refused(hash)) {
             return std::nullopt;
         }
-        const auto traits = mariadb_statement_traits_of(candidate_sql);
-        if (!traits.preparable_) {
+        if (!classify_mariadb_statement(candidate_sql).preparable_) {
             cache.refuse(hash);
             return std::nullopt;
         }
         cache.reserve_retired();
-        return mariadb_statement{nullptr, traits.integer_params_, hash};
+        return mariadb_statement{nullptr, hash};
     };
-    auto found = cache.statements_.find(sql, types, may_prepare, make);
+    const bool prepare_immediately = !params.empty();
+    auto found = cache.statements_.find(sql, types, may_prepare, make, prepare_immediately);
     if (found.evicted_.has_value()) {
         cache.retire(found.evicted_->statement_);
     }
     if (!may_prepare || !found.statement_.has_value()) {
         return std::nullopt;
-    }
-    const auto& statement = *cache.statements_.payload(*found.statement_);
-    for (std::size_t index = 0; index < types.size() && index < 64; ++index) {
-        if (((statement.integer_params_ >> index) & 1U) != 0 && types[index] != static_cast<unsigned int>(MYSQL_TYPE_LONGLONG)) {
-            return std::nullopt;
-        }
     }
     return found.statement_;
 }
@@ -662,17 +535,35 @@ mariadb_prepared_run start_mariadb_prepared(mariadb_statement_cache& cache, mari
     return run;
 }
 
+mariadb_prepared_run start_mariadb_transient_prepared(mariadb_statement_cache& cache, std::string_view sql, std::span<const db_value> params) {
+    if (cache.changed_) {
+        cache.invalidate();
+    }
+    cache.reserve_retired();
+    cache.transient_sql_.assign(sql);
+    mariadb_prepared_run run;
+    run.cache_ = &cache;
+    run.cached_entry_ = std::nullopt;
+    run.params_ = params;
+    run.step_ = mariadb_prepared_run::step::close;
+    return run;
+}
+
 void abandon_mariadb_prepared(mariadb_prepared_run& run) noexcept {
+    if (run.cache_ != nullptr) {
+        if (run.cache_->transient_stmt_ != nullptr) {
+            run.cache_->retire(std::exchange(run.cache_->transient_stmt_, nullptr));
+        }
+        http_clear_string_retaining_small(run.cache_->transient_sql_, mariadb_pipeline_send_budget);
+    }
     run.step_ = mariadb_prepared_run::step::done;
 }
 
-namespace {
+db_error mariadb_stmt_error(MYSQL_STMT& statement, std::string_view operation, backend_error_code code) {
+    return mariadb_error(operation, mysql_stmt_errno(&statement), mysql_stmt_sqlstate(&statement), mysql_stmt_error(&statement), code);
+}
 
-using run_step = mariadb_prepared_run::step;
-using cache_state = mariadb_statement_cache;
-
-// Binds the parameters find() accepted with the types it keyed them by.
-[[nodiscard]] std::exception_ptr bind_params(cache_state& cache, MYSQL_STMT& statement, std::span<const db_value> params) {
+std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQL_STMT& statement, std::span<const db_value> params) {
     if (mysql_stmt_param_count(&statement) != params.size()) {
         return std::make_exception_ptr(std::invalid_argument("SQL parameter count does not match placeholders"));
     }
@@ -690,20 +581,21 @@ using cache_state = mariadb_statement_cache;
             case db_value_type::string: {
                 const auto text = param.text();
                 bind.buffer_type = MYSQL_TYPE_STRING;
-                bind.buffer = const_cast<char*>(text.data());
+                bind.buffer = text.empty() ? const_cast<char*>("") : const_cast<char*>(text.data());
                 bind.buffer_length = static_cast<unsigned long>(text.size());
                 break;
             }
             case db_value_type::signed_value:
-                value.integer_ = param.signed_value();
+                value.signed_integer_ = param.signed_value();
                 bind.buffer_type = MYSQL_TYPE_LONGLONG;
-                bind.buffer = &value.integer_;
+                bind.is_unsigned = 0;
+                bind.buffer = &value.signed_integer_;
                 break;
             case db_value_type::unsigned_value:
-                // At most INT64_MAX: signed, as its literal reads.
-                value.integer_ = static_cast<long long>(param.unsigned_value());
+                value.unsigned_integer_ = param.unsigned_value();
                 bind.buffer_type = MYSQL_TYPE_LONGLONG;
-                bind.buffer = &value.integer_;
+                bind.is_unsigned = 1;
+                bind.buffer = &value.unsigned_integer_;
                 break;
             case db_value_type::double_:
                 value.real_ = param.double_value();
@@ -725,14 +617,12 @@ using cache_state = mariadb_statement_cache;
         }
     }
     if (!params.empty() && mysql_stmt_bind_param(&statement, binds) != 0) {
-        return std::make_exception_ptr(statement_error(statement, "mysql_stmt_bind_param"));
+        return std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_bind_param"));
     }
     return nullptr;
 }
 
-// Binds each column to the C type its binary value arrives in; text-like
-// values go to a buffer as long as the longest one stored.
-MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::size_t count) {
+MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQL_FIELD* fields, std::size_t count, bool unbuffered) {
     auto* binds = reserve_binds(cache.binds_, count);
     while (cache.columns_.size() < count) {
         cache.columns_.emplace_back(mariadb_column{std::vector<char>()});
@@ -770,15 +660,17 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
                 size = sizeof(MYSQL_TIME);
                 break;
             default:
-                bind.buffer_type = MYSQL_TYPE_STRING;
-                if (field.max_length >= (std::numeric_limits<unsigned long>::max)() || static_cast<std::size_t>(field.max_length) > (std::numeric_limits<std::size_t>::max)() - 1 - alignof(MYSQL_TIME)) {
-                    throw std::length_error("MariaDB column buffer size overflow");
+                bind.buffer_type = MYSQL_TYPE_BLOB;
+                if (unbuffered) {
+                    size = mariadb_unbuffered_initial_bytes;
+                } else {
+                    if (field.max_length >= (std::numeric_limits<unsigned long>::max)() || static_cast<std::size_t>(field.max_length) > (std::numeric_limits<std::size_t>::max)() - 1 - alignof(MYSQL_TIME)) {
+                        throw std::length_error("MariaDB column buffer size overflow");
+                    }
+                    size = std::max<std::size_t>(static_cast<std::size_t>(field.max_length), 1U);
                 }
-                size = static_cast<std::size_t>(field.max_length) + 1;
                 break;
         }
-        // Aligned for every bound C type. Track capacity incrementally so a
-        // partial allocation failure still triggers wide-buffer reclamation.
         const auto previous_capacity = column.buffer_.capacity();
         column.buffer_.resize(std::max(size, sizeof(MYSQL_TIME)) + alignof(MYSQL_TIME));
         if (column.buffer_.capacity() > previous_capacity) {
@@ -801,34 +693,32 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
     return binds;
 }
 
-// The text the text protocol sends for the column's fetched value.
-[[nodiscard]] std::string_view column_text(const MYSQL_FIELD& field, const MYSQL_BIND& bind, const mariadb_column& column, mariadb_text_buffer& buffer) {
+db_field decode_mariadb_stmt_field(MYSQL_STMT& statement, std::size_t index, const MYSQL_FIELD& field, const MYSQL_BIND& bind, const mariadb_column& column) {
+    if (column.null_ != 0) {
+        return db_result_access::null_field();
+    }
     const auto zerofill = (field.flags & ZEROFILL_FLAG) != 0 ? static_cast<std::size_t>(field.length) : 0;
-    std::size_t length = 0;
     switch (bind.buffer_type) {
         case MYSQL_TYPE_LONGLONG: {
-            long long value = 0;
-            std::memcpy(&value, bind.buffer, sizeof(value));
-            length = bind.is_unsigned != 0 ? format_mariadb_integer(buffer, static_cast<unsigned long long>(value), zerofill) : format_mariadb_integer(buffer, value, zerofill);
-            break;
+            long long raw = 0;
+            std::memcpy(&raw, bind.buffer, sizeof(raw));
+            if (zerofill != 0) {
+                return bind.is_unsigned != 0 ? make_zerofill_integer_field(static_cast<unsigned long long>(raw), zerofill) : make_zerofill_integer_field(raw, zerofill);
+            }
+            if (bind.is_unsigned != 0) {
+                return db_result_access::unsigned_field(static_cast<std::uint64_t>(static_cast<unsigned long long>(raw)));
+            }
+            return db_result_access::signed_field(static_cast<std::int64_t>(raw));
         }
-        case MYSQL_TYPE_FLOAT:
+        case MYSQL_TYPE_FLOAT: {
+            float single = 0;
+            std::memcpy(&single, bind.buffer, sizeof(single));
+            return db_result_access::float_field(single);
+        }
         case MYSQL_TYPE_DOUBLE: {
             double value = 0;
-            if (bind.buffer_type == MYSQL_TYPE_FLOAT) {
-                float single = 0;
-                std::memcpy(&single, bind.buffer, sizeof(single));
-                value = single;
-            } else {
-                std::memcpy(&value, bind.buffer, sizeof(value));
-            }
-            length = field.decimals >= mariadb_not_fixed_decimals ? format_mariadb_real(buffer, value, bind.buffer_type == MYSQL_TYPE_FLOAT) : format_mariadb_fixed(buffer, value, field.decimals);
-            if (zerofill > length) {
-                std::memmove(buffer.data() + (zerofill - length), buffer.data(), length);
-                std::memset(buffer.data(), '0', zerofill - length);
-                length = zerofill;
-            }
-            break;
+            std::memcpy(&value, bind.buffer, sizeof(value));
+            return db_result_access::double_field(value);
         }
         case MYSQL_TYPE_DATE:
         case MYSQL_TYPE_DATETIME:
@@ -838,24 +728,68 @@ MYSQL_BIND* bind_results(cache_state& cache, const MYSQL_FIELD* fields, std::siz
             std::memcpy(&value, bind.buffer, sizeof(value));
             const mariadb_temporal parts{value.year, value.month, value.day, value.hour, value.minute, value.second, value.second_part, value.neg != 0};
             const auto kind = bind.buffer_type == MYSQL_TYPE_DATE ? mariadb_temporal_kind::date : (bind.buffer_type == MYSQL_TYPE_TIME ? mariadb_temporal_kind::time : mariadb_temporal_kind::datetime);
-            length = format_mariadb_temporal(buffer, parts, kind, field.decimals);
-            break;
+            std::array<char, 32> buffer{};
+            const auto length = format_mariadb_temporal(buffer, parts, kind, field.decimals);
+            return db_result_access::owned_field(std::string_view(buffer.data(), length));
         }
-        default:
-            return std::string_view(static_cast<const char*>(bind.buffer), column.length_);
+        default: {
+            if (column.length_ <= bind.buffer_length) {
+                const auto* ptr = static_cast<const char*>(bind.buffer);
+                if (is_binary_column(field)) {
+                    return db_result_access::bytes_field(byte_view(reinterpret_cast<const std::byte*>(ptr), column.length_));
+                }
+                return db_result_access::owned_field(std::string_view(ptr, column.length_));
+            }
+            if (is_binary_column(field)) {
+                std::vector<std::byte> raw(column.length_);
+                MYSQL_BIND fetch_bind{};
+                fetch_bind.buffer_type = MYSQL_TYPE_BLOB;
+                fetch_bind.buffer = raw.data();
+                fetch_bind.buffer_length = column.length_;
+                if (mysql_stmt_fetch_column(&statement, &fetch_bind, static_cast<unsigned int>(index), 0) != 0) {
+                    throw mariadb_stmt_error(statement, "mysql_stmt_fetch_column");
+                }
+                return db_result_access::bytes_field(ruvia::bytes(std::move(raw)));
+            }
+            std::string text(column.length_, '\0');
+            MYSQL_BIND fetch_bind{};
+            fetch_bind.buffer_type = MYSQL_TYPE_BLOB;
+            fetch_bind.buffer = text.data();
+            fetch_bind.buffer_length = column.length_;
+            if (mysql_stmt_fetch_column(&statement, &fetch_bind, static_cast<unsigned int>(index), 0) != 0) {
+                throw mariadb_stmt_error(statement, "mysql_stmt_fetch_column");
+            }
+            return db_result_access::owned_field(std::move(text));
+        }
     }
-    return std::string_view(buffer.data(), length);
 }
 
-// Fetches every stored row and keeps it, as text, in `output`. The fields
-// are those of the statement's current result, which libmariadb updates on
-// each execution.
+namespace {
+
+using run_step = mariadb_prepared_run::step;
+using cache_state = mariadb_statement_cache;
+
+[[nodiscard]] MYSQL_STMT*& current_statement(cache_state& cache, const mariadb_prepared_run& run) {
+    if (run.cached_entry_.has_value()) {
+        return cache.entry(*run.cached_entry_).statement_;
+    }
+    return cache.transient_stmt_;
+}
+
+[[nodiscard]] run_step finish_run_step(cache_state& cache) noexcept {
+    if (cache.transient_stmt_ != nullptr) {
+        cache.retire(std::exchange(cache.transient_stmt_, nullptr));
+        return run_step::close_transient;
+    }
+    return run_step::done;
+}
+
 void materialize_rows(cache_state& cache, MYSQL_STMT& statement, db_rows& output) {
     const auto field_count = static_cast<std::size_t>(statement.field_count);
     const auto* fields = statement.fields;
-    auto* binds = bind_results(cache, fields, field_count);
+    auto* binds = bind_mariadb_stmt_results(cache, fields, field_count, false);
     if (mysql_stmt_bind_result(&statement, binds) != 0) {
-        throw statement_error(statement, "mysql_stmt_bind_result");
+        throw mariadb_stmt_error(statement, "mysql_stmt_bind_result");
     }
     const auto row_count = static_cast<std::size_t>(mysql_stmt_num_rows(&statement));
     auto& values = db_result_access::fields(output);
@@ -864,51 +798,52 @@ void materialize_rows(cache_state& cache, MYSQL_STMT& statement, db_rows& output
     for (std::size_t index = 0; index < field_count; ++index) {
         names.emplace_back(fields[index].name, static_cast<std::size_t>(fields[index].name_length));
     }
-    mariadb_text_buffer buffer;
     for (;;) {
         const int fetched = mysql_stmt_fetch(&statement);
         if (fetched == MYSQL_NO_DATA) {
             break;
         }
-        if (fetched != 0) {
-            throw statement_error(statement, "mysql_stmt_fetch");
+        if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
+            throw mariadb_stmt_error(statement, "mysql_stmt_fetch");
         }
         const auto row_start = values.size();
         for (std::size_t index = 0; index < field_count; ++index) {
-            const auto& column = cache.columns_[index];
-            if (column.null_ != 0) {
-                values.push_back(db_result_access::null_field());
-                continue;
-            }
-            values.push_back(db_result_access::owned_field(column_text(fields[index], binds[index], column, buffer)));
+            values.push_back(decode_mariadb_stmt_field(statement, index, fields[index], binds[index], cache.columns_[index]));
         }
         db_result_access::append_row(output, row_start, field_count);
     }
 }
 
-// Drops a statement whose result the run cannot use, and leaves that
-// result's rows to the draining step: forgotten, so that its next use
-// prepares it anew, or refused, so that it runs as text. The statement has
-// run, so it is not run again.
-void start_draining(cache_state& cache, mariadb_prepared_run& run, mariadb_statement& entry, bool refuse) {
+void start_draining(cache_state& cache, mariadb_prepared_run& run) {
     cache.reserve_retired();
-    auto* statement = std::exchange(entry.statement_, nullptr);
-    if (refuse) {
-        cache.refuse(run.cached_entry_, entry.key_hash_);
-    } else {
-        (void)cache.statements_.forget(run.cached_entry_, true);
+    auto* statement = std::exchange(current_statement(cache, run), nullptr);
+    if (run.cached_entry_.has_value()) {
+        (void)cache.statements_.forget(*run.cached_entry_, true);
     }
     cache.retire(statement);
     run.closing_ = statement;
     run.step_ = run_step::draining;
 }
 
+void downgrade_to_transient_or_text(cache_state& cache, mariadb_prepared_run& run) {
+    cache.lose_tracking();
+    if (run.params_.empty() || !run.cached_entry_.has_value()) {
+        run.text_ = true;
+        run.step_ = run_step::done;
+        return;
+    }
+    cache.transient_sql_.assign(cache.statements_.sql(*run.cached_entry_));
+    cache.invalidate();
+    cache.reserve_retired();
+    run.cached_entry_.reset();
+    run.step_ = run_step::close;
+}
+
 }  // namespace
 
 void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output) {
     auto& cache = *run.cache_;
-    auto& entry = cache.entry(run.cached_entry_);
-    auto& statement = *entry.statement_;
+    auto& statement = *current_statement(cache, run);
     if (run.returned_rows_) {
         run.extra_row_set_ = true;
     } else if (output != nullptr) {
@@ -919,13 +854,10 @@ void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output) {
             run.output_failure_ = std::current_exception();
         }
     }
-    if (cache.column_bytes_ > mariadb_column_bytes_kept) {
-        cache.columns_.clear();
-        cache.column_bytes_ = 0;
-    }
+    cache.release_wide_column_buffers();
     run.returned_rows_ = true;
     (void)mysql_stmt_free_result(&statement);
-    run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : run_step::done;
+    run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache);
 }
 
 int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int ready) {
@@ -945,10 +877,11 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (mariadb_connection_failure(mysql_errno(&connection))) {
                         throw mysql_error(connection, "reading MariaDB session tracking", backend_error_code::io_error);
                     }
-                    cache.lose_tracking();
-                    run.text_ = true;
-                    run.step_ = run_step::done;
-                    return 0;
+                    downgrade_to_transient_or_text(cache, run);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
+                    continue;
                 }
                 run.step_ = run_step::verified;
                 continue;
@@ -969,12 +902,11 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 auto* row = result == nullptr || mysql_num_fields(result) != 1 ? nullptr : mysql_fetch_row(result);
                 const auto* lengths = row == nullptr ? nullptr : mysql_fetch_lengths(result);
                 if (lengths == nullptr || row[0] == nullptr || !tracks_all(std::string_view(row[0], lengths[0]))) {
-                    // A procedure changed the list without a report: the
-                    // session's later changes may go unheard.
-                    cache.lose_tracking();
-                    run.text_ = true;
-                    run.step_ = run_step::done;
-                    return 0;
+                    downgrade_to_transient_or_text(cache, run);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
+                    continue;
                 }
                 cache.verify_ = false;
                 run.step_ = run_step::close;
@@ -982,12 +914,12 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
             }
             case run_step::close: {
                 if (!run.started_) {
-                    if (cache.verify_) {
+                    if (cache.verify_ && run.cached_entry_.has_value()) {
                         run.step_ = run_step::verifying;
                         continue;
                     }
                     if (cache.retired_.empty()) {
-                        run.step_ = cache.entry(run.cached_entry_).statement_ == nullptr ? run_step::prepare : run_step::execute;
+                        run.step_ = current_statement(cache, run) == nullptr ? run_step::prepare : run_step::execute;
                         if (run.step_ == run_step::execute) {
                             return 0;
                         }
@@ -1003,7 +935,29 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 }
                 run.started_ = false;
                 ready = 0;
-                // Freed whether or not the server heard of it.
+                cache.retired_.pop_back();
+                run.closing_ = nullptr;
+                if (failed != 0) {
+                    throw mysql_error(connection, "mysql_stmt_close", backend_error_code::io_error);
+                }
+                continue;
+            }
+            case run_step::close_transient: {
+                if (!run.started_) {
+                    if (cache.retired_.empty()) {
+                        run.step_ = run_step::done;
+                        return 0;
+                    }
+                    run.closing_ = cache.retired_.back();
+                }
+                my_bool failed = 0;
+                const int status = run.started_ ? mysql_stmt_close_cont(&failed, run.closing_, ready) : mysql_stmt_close_start(&failed, run.closing_);
+                run.started_ = true;
+                if (status != 0) {
+                    return status;
+                }
+                run.started_ = false;
+                ready = 0;
                 cache.retired_.pop_back();
                 run.closing_ = nullptr;
                 if (failed != 0) {
@@ -1012,45 +966,47 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 continue;
             }
             case run_step::prepare: {
-                auto& entry = cache.entry(run.cached_entry_);
+                auto& stmt_slot = current_statement(cache, run);
                 if (!run.started_) {
                     cache.reserve_retired();
                     auto* created = mysql_stmt_init(&connection);
                     if (created == nullptr) {
                         throw std::bad_alloc();
                     }
-                    entry.statement_ = created;
+                    stmt_slot = created;
                     const my_bool update_max_length = 1;
                     (void)mysql_stmt_attr_set(created, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length);
                 }
-                // The cache owns the text libmariadb sends, also while the
-                // prepare is suspended and the statement's caller has left.
-                const auto sql = cache.statements_.sql(run.cached_entry_);
+                const auto sql = run.cached_entry_.has_value() ? cache.statements_.sql(*run.cached_entry_) : std::string_view(cache.transient_sql_);
                 int failed = 0;
-                const int status = run.started_ ? mysql_stmt_prepare_cont(&failed, entry.statement_, ready) : mysql_stmt_prepare_start(&failed, entry.statement_, sql.data(), static_cast<unsigned long>(sql.size()));
+                const int status = run.started_ ? mysql_stmt_prepare_cont(&failed, stmt_slot, ready) : mysql_stmt_prepare_start(&failed, stmt_slot, sql.data(), static_cast<unsigned long>(sql.size()));
                 run.started_ = true;
                 if (status != 0) {
                     return status;
                 }
                 run.started_ = false;
                 ready = 0;
-                auto& statement = *entry.statement_;
+                if (!run.cached_entry_.has_value()) {
+                    http_clear_string_retaining_small(cache.transient_sql_, mariadb_pipeline_send_budget);
+                }
+                auto& statement = *stmt_slot;
                 if (failed != 0) {
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_prepare");
                     }
-                    // Never prepared, so closing it sends nothing.
-                    (void)mysql_stmt_close(std::exchange(entry.statement_, nullptr));
-                    cache.refuse(run.cached_entry_, entry.key_hash_);
-                    run.text_ = true;
-                    run.step_ = run_step::done;
-                    return 0;
-                }
-                if (!readable_as_text(statement.fields, statement.field_count, false)) {
-                    // Prepared on the server: closed by the next run.
-                    cache.retire(std::exchange(entry.statement_, nullptr));
-                    cache.refuse(run.cached_entry_, entry.key_hash_);
-                    run.text_ = true;
+                    if (run.params_.empty() && run.cached_entry_.has_value()) {
+                        const auto hash = cache.entry(*run.cached_entry_).key_hash_;
+                        (void)mysql_stmt_close(std::exchange(stmt_slot, nullptr));
+                        cache.refuse(*run.cached_entry_, hash);
+                        run.text_ = true;
+                        run.step_ = run_step::done;
+                        return 0;
+                    }
+                    run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_prepare"));
+                    (void)mysql_stmt_close(std::exchange(stmt_slot, nullptr));
+                    if (run.cached_entry_.has_value()) {
+                        (void)cache.statements_.forget(*run.cached_entry_, false);
+                    }
                     run.step_ = run_step::done;
                     return 0;
                 }
@@ -1059,13 +1015,16 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
             }
             case run_step::execute:
             case run_step::executing: {
-                auto& entry = cache.entry(run.cached_entry_);
-                auto& statement = *entry.statement_;
+                auto& stmt_slot = current_statement(cache, run);
+                auto& statement = *stmt_slot;
                 if (run.step_ == run_step::execute) {
-                    if (auto failure = bind_params(cache, statement, run.params_); failure != nullptr) {
+                    if (auto failure = bind_mariadb_stmt_params(cache, statement, run.params_); failure != nullptr) {
                         run.failure_ = std::move(failure);
-                        run.step_ = run_step::done;
-                        return 0;
+                        run.step_ = finish_run_step(cache);
+                        if (run.step_ == run_step::done) {
+                            return 0;
+                        }
+                        continue;
                     }
                     run.step_ = run_step::executing;
                 }
@@ -1080,51 +1039,42 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 if (failed != 0) {
                     const auto code = mysql_stmt_errno(&statement);
                     if (code == CR_NEW_STMT_METADATA) {
-                        // The server prepared it anew, a table having
-                        // changed, and ran it: its rows, of a shape the
-                        // handle was not prepared for, are on their way.
                         run.failure_ = std::make_exception_ptr(mariadb_error("mysql_stmt_execute", code, mysql_stmt_sqlstate(&statement),
-                            "the statement's result changed shape since it was prepared; it is prepared anew on its "
-                            "next use",
+                            "the statement's result changed shape since it was prepared; it is prepared anew on its next use",
                             backend_error_code::command_failed));
-                        start_draining(cache, run, entry, false);
+                        start_draining(cache, run);
                         continue;
                     }
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_execute");
                     }
-                    run.failure_ = std::make_exception_ptr(statement_error(statement, "mysql_stmt_execute"));
-                    if (code == ER_NEED_REPREPARE || code == ER_UNKNOWN_STMT_HANDLER) {
-                        // The server no longer runs it as prepared.
+                    run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_execute"));
+                    if (run.cached_entry_.has_value() && (code == ER_NEED_REPREPARE || code == ER_UNKNOWN_STMT_HANDLER)) {
                         cache.reserve_retired();
-                        cache.retire(std::exchange(entry.statement_, nullptr));
-                        (void)cache.statements_.forget(run.cached_entry_, true);
+                        cache.retire(std::exchange(stmt_slot, nullptr));
+                        (void)cache.statements_.forget(*run.cached_entry_, true);
                         run.stale_ = true;
                     }
-                    run.step_ = run_step::done;
-                    return 0;
+                    run.step_ = finish_run_step(cache);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
+                    continue;
                 }
                 run.affected_rows_ = mysql_stmt_affected_rows(&statement);
                 run.insert_id_ = mysql_stmt_insert_id(&statement);
                 if (mysql_stmt_field_count(&statement) != 0) {
-                    if (!readable_as_text(statement.fields, statement.field_count, true)) {
-                        run.failure_ = std::make_exception_ptr(db_error(backend_error_code::command_failed, db_driver::mariadb,
-                            "MariaDB prepared statement result has a YEAR column whose text the binary protocol does "
-                            "not tell; the statement runs as text from its next use"));
-                        start_draining(cache, run, entry, true);
-                        continue;
-                    }
                     run.step_ = run_step::storing;
                     continue;
                 }
-                run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : run_step::done;
+                run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache);
                 if (run.step_ == run_step::done) {
                     return 0;
                 }
                 continue;
             }
             case run_step::storing: {
-                auto& statement = *cache.entry(run.cached_entry_).statement_;
+                auto& statement = *current_statement(cache, run);
                 int failed = 0;
                 const int status = run.started_ ? mysql_stmt_store_result_cont(&failed, &statement, ready) : mysql_stmt_store_result_start(&failed, &statement);
                 run.started_ = true;
@@ -1138,13 +1088,8 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                         throw_connection_failure(connection, statement, "mysql_stmt_store_result");
                     }
                     if (run.failure_ == nullptr) {
-                        run.failure_ = std::make_exception_ptr(statement_error(statement, "mysql_stmt_store_result"));
+                        run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_store_result"));
                     }
-                    // The server's error ended the rows, but libmariadb still
-                    // holds the statement as waiting for its result: it would
-                    // refuse to close or reset any other statement of the
-                    // connection, and freeing the result would leave it
-                    // expecting more rows on its next execution.
                     run.step_ = run_step::resetting;
                     continue;
                 }
@@ -1152,7 +1097,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 return 0;
             }
             case run_step::next_result: {
-                auto& statement = *cache.entry(run.cached_entry_).statement_;
+                auto& statement = *current_statement(cache, run);
                 int result = 0;
                 const int status = run.started_ ? mysql_stmt_next_result_cont(&result, &statement, ready) : mysql_stmt_next_result_start(&result, &statement);
                 run.started_ = true;
@@ -1166,28 +1111,36 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                         throw_connection_failure(connection, statement, "mysql_stmt_next_result");
                     }
                     if (run.failure_ == nullptr) {
-                        run.failure_ = std::make_exception_ptr(statement_error(statement, "mysql_stmt_next_result"));
+                        run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_next_result"));
                     }
-                    run.step_ = run_step::done;
-                    return 0;
+                    run.step_ = finish_run_step(cache);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
+                    continue;
                 }
                 if (result < 0) {
-                    run.step_ = run_step::done;
-                    return 0;
+                    run.step_ = finish_run_step(cache);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
+                    continue;
                 }
                 if (mysql_stmt_field_count(&statement) != 0) {
                     run.step_ = run_step::storing;
                     continue;
                 }
                 if (mysql_stmt_more_results(&statement) == 0) {
-                    run.step_ = run_step::done;
-                    return 0;
+                    run.step_ = finish_run_step(cache);
+                    if (run.step_ == run_step::done) {
+                        return 0;
+                    }
                 }
                 continue;
             }
             case run_step::resetting: {
-                auto& entry = cache.entry(run.cached_entry_);
-                auto& statement = *entry.statement_;
+                auto& stmt_slot = current_statement(cache, run);
+                auto& statement = *stmt_slot;
                 my_bool failed = 0;
                 const int status = run.started_ ? mysql_stmt_reset_cont(&failed, &statement, ready) : mysql_stmt_reset_start(&failed, &statement);
                 run.started_ = true;
@@ -1195,17 +1148,22 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     return status;
                 }
                 run.started_ = false;
+                ready = 0;
                 if (failed != 0) {
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_reset");
                     }
-                    // The server no longer knows it: it is prepared anew.
                     cache.reserve_retired();
-                    cache.retire(std::exchange(entry.statement_, nullptr));
-                    (void)cache.statements_.forget(run.cached_entry_, true);
+                    cache.retire(std::exchange(stmt_slot, nullptr));
+                    if (run.cached_entry_.has_value()) {
+                        (void)cache.statements_.forget(*run.cached_entry_, true);
+                    }
                 }
-                run.step_ = run_step::done;
-                return 0;
+                run.step_ = finish_run_step(cache);
+                if (run.step_ == run_step::done) {
+                    return 0;
+                }
+                continue;
             }
             case run_step::draining: {
                 auto& statement = *run.closing_;
@@ -1216,12 +1174,16 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     return status;
                 }
                 run.started_ = false;
+                ready = 0;
                 run.closing_ = nullptr;
                 if (failed != 0) {
                     throw_connection_failure(connection, statement, "mysql_stmt_free_result");
                 }
-                run.step_ = run_step::done;
-                return 0;
+                run.step_ = !run.cached_entry_.has_value() && !cache.retired_.empty() ? run_step::close_transient : run_step::done;
+                if (run.step_ == run_step::done) {
+                    return 0;
+                }
+                continue;
             }
             case run_step::rows:
             case run_step::done:

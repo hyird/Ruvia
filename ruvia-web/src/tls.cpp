@@ -29,7 +29,7 @@
 #include <openssl/x509err.h>
 #include <openssl/x509v3.h>
 
-#include "client_host_resolver.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 
@@ -175,8 +175,11 @@ void block_messages(int writing, int, int, const void*, std::size_t, SSL* ssl, v
 }
 
 }  // namespace
+}  // namespace ruvia::detail
 
+namespace ruvia {
 void count_tls_records(int writing, int, int content_type, const void*, std::size_t, SSL* ssl, void*) noexcept {
+    using namespace detail;
     if (!writing || content_type != SSL3_RT_HEADER) {
         return;
     }
@@ -212,6 +215,7 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
     }
 }
 
+namespace detail {
 namespace {
 
 int accept_verified_chain(int valid, X509_STORE_CTX*) noexcept {
@@ -256,10 +260,6 @@ void install_context_callbacks(SSL_CTX& context, tls_context_policy* policy) noe
 
 }  // namespace
 
-thread_local native_tls_context_scope* native_tls_context_scope::current_ = nullptr;
-
-// Registers, once per process, the ex_data slots that carry the policy on
-// every context, connection and BIO.
 void register_tls_policy_indexes() {
     static const bool registered = [] {
         context_index = SSL_CTX_get_ex_new_index(0, nullptr, native_tls_context_scope::new_context, nullptr, free_context_policy);
@@ -272,12 +272,16 @@ void register_tls_policy_indexes() {
     (void)registered;
 }
 
+}  // namespace detail
+
+thread_local native_tls_context_scope* native_tls_context_scope::current_ = nullptr;
+
 native_tls_context_scope::native_tls_context_scope(std::string_view host, std::uint64_t record_limit) :
     host_(host),
     record_limit_(record_limit),
     previous_(current_) {
     // 构造通知只安装回调和 ex_data；不查询未初始化的 context 参数或 SSL 状态。
-    register_tls_policy_indexes();
+    detail::register_tls_policy_indexes();
     current_ = host_.empty() ? nullptr : this;
 }
 
@@ -292,6 +296,7 @@ void native_tls_context_scope::rethrow_failure() const {
 }
 
 void native_tls_context_scope::new_context(void* parent, void*, CRYPTO_EX_DATA* storage, int index, long, void*) noexcept {
+    using namespace detail;
     if (!current_) {
         return;
     }
@@ -317,6 +322,7 @@ void validate_tls_record_limit(std::uint64_t limit) {
 }
 
 void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
+    using namespace detail;
     validate_tls_record_limit(record_limit);
     register_tls_policy_indexes();
     auto owner = std::make_unique<tls_context_policy>(context, std::string_view{}, record_limit);
@@ -336,6 +342,7 @@ void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
     }
 }
 
+namespace detail {
 namespace {
 
 [[nodiscard]] std::string_view origin_key(const http_target_origin& origin) noexcept {
@@ -545,7 +552,10 @@ void throw_tls_credential_error(const char* operation) {
     throw asio::system_error(error, operation);
 }
 
+}  // namespace detail
+
 tls_certificate tls_certificate::load(const char* certificate_chain_file, const char* private_key_file, std::string_view private_key_password) {
+    using namespace detail;
     const auto scratch = make_scratch_context();
     {
         const tls_password_scope password_scope(*scratch, private_key_password);
@@ -562,6 +572,7 @@ tls_certificate tls_certificate::load(const char* certificate_chain_file, const 
 }
 
 tls_certificate tls_certificate::load_pem(std::string_view certificate_chain, std::string_view private_key, std::string_view private_key_password) {
+    using namespace detail;
     const auto scratch = make_scratch_context();
     {
         const tls_password_scope password_scope(*scratch, private_key_password);
@@ -572,6 +583,7 @@ tls_certificate tls_certificate::load_pem(std::string_view certificate_chain, st
 }
 
 tls_certificate tls_certificate::adopt_loaded(SSL_CTX& scratch) {
+    using namespace detail;
     ::ERR_clear_error();
     if (::SSL_CTX_check_private_key(&scratch) != 1) {
         throw_tls_credential_error("check_private_key");
@@ -641,6 +653,7 @@ void tls_certificate::release() noexcept {
 }
 
 void tls_certificate::install(SSL_CTX& context) const {
+    using namespace detail;
     ::ERR_clear_error();
     if (::SSL_CTX_use_certificate(&context, certificate_) != 1) {
         throw_tls_credential_error("use_certificate");
@@ -665,6 +678,7 @@ bool tls_certificate::present(SSL& connection) const noexcept {
 }
 
 tls_trust_store tls_trust_store::load_file(const char* file) {
+    using namespace detail;
     ::ERR_clear_error();
     std::unique_ptr<X509_STORE, x509_store_deleter> store(X509_STORE_new());
     if (store == nullptr) {
@@ -677,6 +691,7 @@ tls_trust_store tls_trust_store::load_file(const char* file) {
 }
 
 tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
+    using namespace detail;
     struct x509_info_stack_deleter final {
         void operator()(STACK_OF(X509_INFO) * infos) const noexcept {
             sk_X509_INFO_pop_free(infos, X509_INFO_free);
@@ -725,6 +740,7 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
 }
 
 tls_trust_store tls_trust_store::load_default() {
+    using namespace detail;
     ::ERR_clear_error();
     std::unique_ptr<X509_STORE, x509_store_deleter> store(X509_STORE_new());
     if (store == nullptr) {
@@ -873,4 +889,4 @@ void tls_trust_store::install(SSL_CTX& context) const noexcept {
     SSL_CTX_set1_cert_store(&context, store_);
 }
 
-}  // namespace ruvia::detail
+}  // namespace ruvia

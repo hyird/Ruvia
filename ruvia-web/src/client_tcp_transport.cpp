@@ -1,4 +1,4 @@
-#include "client_tcp_transport.h"
+#include "ruvia/client_tcp_transport.h"
 
 #include <chrono>
 #include <cstddef>
@@ -22,19 +22,18 @@
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 
-#include "client_happy_eyeballs.h"
-#include "client_host_resolver.h"
-#include "client_tls.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "tcp_socket_policy.h"
 #include "tls.h"
 #include "transport_stream_end.h"
 
-namespace ruvia::detail {
+namespace ruvia {
 
 bool is_tls_error(const std::error_code& error) noexcept {
     return error.category() == asio::error::get_ssl_category() || error == asio::ssl::error::stream_truncated;
@@ -207,7 +206,7 @@ client_transport_result client_tcp_transport::finish(lane_deadline& lane, const 
         return aborted();
     }
     if (error) {
-        if (failure == client_transport_status::io_failed && is_stream_read_end(error)) {
+        if (failure == client_transport_status::io_failed && detail::is_stream_read_end(error)) {
             return {.status_ = client_transport_status::eof, .error_ = error};
         }
         const auto status = secure() && tls_started_ && is_tls_error(error) ? client_transport_status::tls_failed : failure;
@@ -244,17 +243,17 @@ task<client_transport_result> client_tcp_transport::connect(const operation_dead
     if (abort_reason_ != client_abort_reason::none || read_.deadline_.expired() || timeout.expired()) {
         co_return finish(read_, timeout, {}, 0, client_transport_status::resolve_failed);
     }
-    client_resolve_result resolved;
+    dns_resolve_result resolved;
     if (endpoint_.resolve_) {
         resolved = co_await endpoint_.resolve_(endpoint_.resolve_context_, resolver_, timeout, endpoint_.host_, endpoint_.port_);
     } else if (literal_endpoint_) {
         resolved.literal_ = literal_endpoint_;
     } else {
         auto pending = resolver_.resolve(endpoint_.host_, endpoint_.port_, timeout);
-        if (auto* immediate = std::get_if<client_resolve_result>(&pending)) {
+        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
             resolved = std::move(*immediate);
         } else {
-            resolved = co_await std::move(std::get<task<client_resolve_result>>(pending));
+            resolved = co_await std::move(std::get<task<dns_resolve_result>>(pending));
         }
     }
     if (abort_reason_ != client_abort_reason::none || read_.deadline_.expired() || timeout.expired()) {
@@ -275,11 +274,11 @@ task<client_transport_result> client_tcp_transport::connect(const operation_dead
             co_return finish(read_, timeout, connected.code(), 0, client_transport_status::connect_failed);
         }
     } else {
-        client_happy_eyeballs connector(worker_, stream_->get_executor(), resolved.addresses_);
+        happy_eyeballs_dialer connector(worker_, stream_->get_executor(), resolved.addresses_);
         resolved = {};
         connecting_ = &connector;
         struct clear_connector final {
-            client_happy_eyeballs*& value_;
+            happy_eyeballs_dialer*& value_;
             ~clear_connector() {
                 value_ = nullptr;
             }
@@ -330,7 +329,7 @@ task<client_transport_result> client_tcp_transport::connect(const operation_dead
 }
 
 std::string_view client_tcp_transport::alpn() noexcept {
-    return tls_started_ ? tls_selected_alpn(*stream_->native_handle()) : std::string_view{};
+    return tls_started_ ? detail::tls_selected_alpn(*stream_->native_handle()) : std::string_view{};
 }
 
 task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, const operation_deadline& timeout) {
@@ -611,4 +610,4 @@ task<client_transport_result> client_tcp_transport::shutdown_send(const operatio
     co_return result_value;
 }
 
-}  // namespace ruvia::detail
+}  // namespace ruvia

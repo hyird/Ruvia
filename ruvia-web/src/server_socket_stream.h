@@ -26,6 +26,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"

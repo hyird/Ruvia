@@ -1,7 +1,5 @@
 #pragma once
 
-#ifdef RUVIA_ENABLE_JWT
-
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -260,5 +258,3 @@ template <typename authorization_type>
 std::optional<std::string_view> extract_bearer_token(authorization_type&&) = delete;
 
 }  // namespace ruvia
-
-#endif  // RUVIA_ENABLE_JWT

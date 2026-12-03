@@ -111,6 +111,9 @@ public:
             }
             policy_type::throw_acquire_failure(owner_, result_value.status());
         }
+        void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
+            acquire_.set_on_leave(callback, context);
+        }
 
     private:
         owner_type& owner_;

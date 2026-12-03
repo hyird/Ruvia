@@ -47,12 +47,12 @@ private:
     friend class detail::web_worker_dispatch;
     friend class worker_services_access<web_worker_context>;
 
-    [[nodiscard]] detail::worker_services services() const noexcept;
+    [[nodiscard]] ruvia::worker_services services() const noexcept;
 
-    web_worker_context(const worker_ref& worker_value, const detail::worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) noexcept;
-    web_worker_context(worker_ref&&, const detail::worker_client_registry_view&, const detail::worker_state_registry*, const ::ruvia::stop_token&, const ruvia::env*) = delete;
-    web_worker_context(const worker_ref&, const detail::worker_client_registry_view&, const detail::worker_state_registry*, ::ruvia::stop_token&&, const ruvia::env*) = delete;
-    web_worker_context(worker_ref&&, const detail::worker_client_registry_view&, const detail::worker_state_registry*, ::ruvia::stop_token&&, const ruvia::env*) = delete;
+    web_worker_context(const worker_ref& worker_value, const worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) noexcept;
+    web_worker_context(worker_ref&&, const worker_client_registry_view&, const detail::worker_state_registry*, const ::ruvia::stop_token&, const ruvia::env*) = delete;
+    web_worker_context(const worker_ref&, const worker_client_registry_view&, const detail::worker_state_registry*, ::ruvia::stop_token&&, const ruvia::env*) = delete;
+    web_worker_context(worker_ref&&, const worker_client_registry_view&, const detail::worker_state_registry*, ::ruvia::stop_token&&, const ruvia::env*) = delete;
 
     // The server worker owns these values and joins every posted job before
     // retiring them. Contexts borrow them so starting a job does not copy
@@ -60,7 +60,7 @@ private:
     const worker_ref& worker_;
     const ::ruvia::stop_token& stop_token_;
     const detail::worker_state_registry* worker_states_;
-    const detail::worker_client_registry_view& client_registries_;
+    const worker_client_registry_view& client_registries_;
     const ruvia::env* env_;
     // Each posted callback gets an independent operation lifetime. Declared
     // last so cold frames are destroyed before the callback context disappears.

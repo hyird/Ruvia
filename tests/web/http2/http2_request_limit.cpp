@@ -97,7 +97,7 @@ stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::hpack_decoder
                 }
                 return true;
             });
-            if (decoded.has_value()) {
+            if (decoded != ruvia::hpack_decode_status::accepted) {
                 throw std::runtime_error("invalid HPACK response block");
             }
             return outcome;

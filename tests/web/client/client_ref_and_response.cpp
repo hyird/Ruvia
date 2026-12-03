@@ -34,7 +34,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_header.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"

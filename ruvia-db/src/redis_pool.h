@@ -20,21 +20,23 @@ struct redisReader;
 #include <asio/ssl/context.hpp>
 
 #include "client_support.h"
-#include "client_tcp_transport.h"
-#include "io_operation.h"
+#include "config_validation.h"
+#include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_transport_config.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_orm.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
-#include "startup_config.h"
-#include "tcp_socket_policy.h"
 
 namespace ruvia::detail {
 
@@ -237,13 +239,15 @@ private:
 
 class redis_pool final {
 public:
+    static constexpr std::size_t pipeline_depth = 32;
+
     // `tls_context` is borrowed from the owning runtime and shared by every
     // pool of the alias; it is configured only when TLS is enabled.
-    redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, const worker_ref& worker_value);
-    redis_pool(asio::io_context&, redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, worker_ref&&) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&&) = delete;
+    redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, const worker_ref& worker_value, bool allow_sharing = false);
+    redis_pool(asio::io_context&, redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&, bool = false) = delete;
+    redis_pool(asio::io_context&, const redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&, bool = false) = delete;
+    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, worker_ref&&, bool = false) = delete;
+    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&&, bool = false) = delete;
     ~redis_pool();
 
     redis_pool(const redis_pool&) = delete;
@@ -251,6 +255,7 @@ public:
 
     task<void> connect(operation_options options = {});
     void close_now() noexcept;
+    task<void> join();
     // `reply_timeout` starts when the command is written, so a server-side
     // block window is not consumed by slot acquisition or a lazy connect.
     // `io_metrics` is the request's counter block, or null outside a request.
@@ -264,9 +269,61 @@ public:
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction = false);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
+    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
+
 private:
+    enum class shared_phase : std::uint8_t {
+        admitting,
+        parked,
+        in_flight,
+        settled,
+    };
+    enum class shared_event : std::uint8_t {
+        none,
+        admitted,
+        completed,
+        failed,
+        acquire_timed_out,
+        command_timed_out,
+        cancelled,
+        closing,
+    };
+
+    struct shared_member;
+    struct shared_slot_group;
+    class exclusive_wait;
+    class exclusive_acquire;
+
     static void prepare_write_buffer(std::string& write_buffer, std::vector<std::string>& source);
     static void prepare_write_buffer(std::string& write_buffer, std::string_view wire);
+    [[nodiscard]] static std::string take_command_wire(redis_owned_command& source);
+    [[nodiscard]] static std::string take_command_wire(std::vector<std::string>& source);
+    [[nodiscard]] static std::string take_command_wire(std::string_view wire);
+
+    task<redis_value> execute_exclusive_wire(std::string wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
+    task<redis_value> execute_shared_wire(std::string wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
+
+    [[nodiscard]] std::uint64_t next_arrival() noexcept {
+        return ++arrivals_;
+    }
+    [[nodiscard]] std::optional<std::uint64_t> oldest_exclusive_arrival() const noexcept;
+    [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept;
+    [[nodiscard]] std::optional<std::size_t> roomiest_shared_slot() const noexcept;
+    [[nodiscard]] bool admit_shared_member(shared_member& member);
+    void join_shared_slot(shared_member& member, std::size_t slot, bool founder);
+    void park_shared_member(shared_member& member, const operation_deadline& admission_deadline);
+    void unpark_shared_member(shared_member& member) noexcept;
+    void dispatch_shareable() noexcept;
+    void release_slot(std::size_t slot) noexcept;
+    void settle_shared_member(shared_member& member, shared_event event) noexcept;
+    void unlink_shared_member(shared_member& member) noexcept;
+    void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
+    void retire_shared_member(shared_member& member) noexcept;
+    void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;
+    task<void> write_shared_batches(std::size_t slot);
+    task<void> flush_shared_writes(std::size_t slot, bool coalesce_turn);
+    task<void> run_shared_slot(std::size_t slot);
+
     // Every deadline belongs to a connection's transport; the slot pool only
     // leases slots and routes cancellation.
     struct slot_policy final {
@@ -280,53 +337,35 @@ private:
     };
     using slot_pool_type = slot_pool<slot_policy>;
     using connection_owner_type = std::unique_ptr<redis_connection>;
+    using shared_cancellation_target_type = worker_cancellation_target<redis_pool>;
 
     const redis_config_storage& config_;
     std::optional<timeout_duration> command_timeout_;
+    bool allow_sharing_{false};
+    bool joined_{false};
     client_wire_counters wire_counters_;
     slot_pool_type slots_;
     // Declared after the slot pool, whose worker every transport borrows.
     std::vector<connection_owner_type> connections_;
+    std::vector<std::unique_ptr<shared_slot_group>> shared_groups_;
+    std::uint64_t arrivals_{0};
+    exclusive_wait* oldest_exclusive_{nullptr};
+    exclusive_wait* newest_exclusive_{nullptr};
+    shared_member* parked_head_{nullptr};
+    shared_member* parked_tail_{nullptr};
+    shared_member* shared_members_{nullptr};
+    std::shared_ptr<shared_cancellation_target_type> shared_cancellation_target_;
+    task_scope io_tasks_;
 };
 
 template <typename result_type, typename source_type, typename decoder_type>
 task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics, std::optional<operation_deadline> deadline) {
-    scoped_request_io_timer timer(io_metrics, request_io_kind::redis);
+    scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline operation_timeout_value = deadline ? *deadline : operation_deadline(options.timeout_);
-    redis_value reply;
-    {
-        const auto slot = co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
-        const slot_pool_type::lease_guard lease(slots_, slot);
-        slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
-        auto& connection = *connections_[slot];
-        try {
-            if (!connection.reusable_idle()) {
-                co_await connection.connect(&operation_timeout_value, command_timeout_);
-            }
-            slots_.throw_if_aborted(slot);
-
-            auto& write_buffer = connection.write_buffer();
-            write_buffer.clear();
-            prepare_write_buffer(write_buffer, source);
-
-            const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_).constrained_by(reply_timeout);
-            {
-                const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
-                const auto written = co_await connection.start_transport_write(deadline_value);
-                connection.finish_transport_write(written);
-            }
-            if (auto buffered = connection.try_read_buffered_reply()) {
-                reply = std::move(*buffered);
-            } else {
-                reply = co_await connection.read_reply(deadline_value);
-            }
-            slots_.throw_if_aborted(slot);
-        } catch (...) {
-            cancellation.finish();
-            connection.close();
-            throw;
-        }
-    }
+    auto wire = take_command_wire(source);
+    redis_value reply = allow_sharing_ && !reply_timeout.has_value()
+        ? co_await execute_shared_wire(std::move(wire), operation_timeout_value, std::move(options.stop_token_))
+        : co_await execute_exclusive_wire(std::move(wire), operation_timeout_value, reply_timeout, std::move(options.stop_token_));
     if constexpr (std::is_void_v<result_type>) {
         decoder(std::move(reply));
     } else {
@@ -495,6 +534,7 @@ public:
 
     [[nodiscard]] task<void> connect(operation_options options = {});
     void close_now() noexcept;
+    [[nodiscard]] task<void> join();
     // An application-registry handle; `io_metrics` is the request's counter
     // block, or null outside a request.
     [[nodiscard]] redis_executor executor(operation_scope& scope, request_io_metrics* io_metrics);
@@ -554,6 +594,7 @@ public:
 
     task<void> connect(operation_options options = {});
     void close_now() noexcept;
+    task<void> join();
 
     [[nodiscard]] bool empty() const noexcept;
     // `io_metrics` is the request's counter block, or null outside a request.

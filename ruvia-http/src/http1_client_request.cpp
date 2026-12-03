@@ -287,7 +287,7 @@ struct request_head_write_plan final {
     if (!head_budget.add(method.size()) || !head_budget.add(1) || !head_budget.add(target_bytes) || !head_budget.add(http11_request_line_suffix.size()) || !head_budget.add(host_prefix.size()) || !head_budget.add(authority_bytes) || !head_budget.add(crlf.size()) || (chunked && !head_budget.add(chunked_header.size())) || (explicit_content && !chunked && (!head_budget.add(content_length_prefix.size()) || !head_budget.add(content_length_value.size()) || !head_budget.add(crlf.size()))) || (expect_continue && (!head_budget.add(expect_prefix.size()) || !head_budget.add(detail::http_continue_expectation_token.size()) || !head_budget.add(crlf.size()))) || (generate_connection_close && !head_budget.add(connection_close.size())) || !head_budget.add(crlf.size())) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
     }
-    if (!connect_udp_headers.empty() && validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}).has_value()) {
+    if (!connect_udp_headers.empty() && validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}) != http_connect_udp_status::valid) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
     const auto head_bytes = head_budget.bytes();
@@ -631,8 +631,8 @@ std::variant<std::string_view, error_type> http1_request_content_writer::plan_fi
     auto section = http_trailer_section_budget();
     (void)section.add(http1_last_chunk_prefix.size());
     for (const auto& field : trailers) {
-        if (const auto error = detail::charge_http_request_trailer_field(section, field.name(), field.value())) {
-            return *error == http_request_trailer_error::section_too_large ? error_type::header_too_large : error_type::invalid_trailer;
+        if (const auto status = detail::charge_http_request_trailer_field(section, field.name(), field.value()); status != http_request_trailer_status::accepted) {
+            return status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer;
         }
     }
     const auto required = length_ ? std::size_t{0} : section.bytes();

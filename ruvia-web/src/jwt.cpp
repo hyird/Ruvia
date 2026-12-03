@@ -1,5 +1,4 @@
 #include "ruvia/jwt.h"
-#ifdef RUVIA_ENABLE_JWT
 
 #include <algorithm>
 #include <array>
@@ -1160,5 +1159,3 @@ std::optional<std::chrono::system_clock::time_point> jwt_numeric_date::to_time_p
 }
 
 }  // namespace ruvia
-
-#endif  // RUVIA_ENABLE_JWT

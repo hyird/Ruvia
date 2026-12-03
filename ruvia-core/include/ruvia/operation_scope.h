@@ -26,215 +26,7 @@ struct capability_owner<void (owner_type::*)() noexcept> {
     using type = owner_type;
 };
 
-// Internal registration composed by ruvia::scoped_task and operation_scope::drain_guard.
-// Scoped tasks relink in O(1) on move while cold.
-class scoped_operation_registration final {
-public:
-    scoped_operation_registration() noexcept = default;
-    scoped_operation_registration(scoped_operation_registration&& other, void* new_frame_target) noexcept {
-        if (other.phase_ != phase::unscoped) [[unlikely]] {
-            move_scoped_from(std::move(other), new_frame_target);
-        }
-    }
-    ~scoped_operation_registration() {
-        if (scope_ != nullptr || phase_ == phase::running || phase_ == phase::retiring) [[unlikely]] {
-            std::terminate();
-        }
-    }
-
-    scoped_operation_registration(const scoped_operation_registration&) = delete;
-    scoped_operation_registration& operator=(const scoped_operation_registration&) = delete;
-    scoped_operation_registration(scoped_operation_registration&&) = delete;
-    scoped_operation_registration& operator=(scoped_operation_registration&&) = delete;
-
-    [[nodiscard]] bool scoped() const noexcept {
-        return phase_ != phase::unscoped;
-    }
-
-    void bind(operation_scope& scope, void* target, void (*retire_cold)(void*) noexcept);
-    void prepare_start() const;
-    void start() noexcept;
-    void prepare_completion() noexcept;
-    void complete() noexcept;
-    void retire_frame() noexcept;
-
-private:
-    friend class ::ruvia::operation_scope;
-    enum class phase : std::uint8_t {
-        unscoped,
-        cold,
-        running,
-        completing,
-        retiring,
-        complete,
-        expired,
-    };
-    void move_scoped_from(scoped_operation_registration&& other, void* new_frame_target) noexcept;
-    void clear_frame_binding() noexcept;
-
-    operation_scope* scope_{nullptr};
-    scoped_operation_registration* previous_{nullptr};
-    scoped_operation_registration* next_{nullptr};
-    phase phase_{phase::unscoped};
-    void* frame_target_{nullptr};
-    void (*retire_cold_)(void*) noexcept {nullptr};
-};
-
 }  // namespace detail
-
-template <typename t_type, typename completion_token_type>
-    requires detail::asio_task_result<t_type>
-auto async_start(scoped_task<t_type> task_value, completion_token_type&& token);
-
-// A lazy task bound to an operation_scope: cold moves transfer scope
-// registration in O(1); closing or sealing the scope retires unstarted cold
-// frames before expiring capabilities; starting enters the running phase and
-// requires awaiting to completion.
-template <typename t_type>
-class [[nodiscard]] scoped_task final {
-public:
-    using value_type = t_type;
-    using task_type = task<t_type>;
-    using promise_type = typename task<t_type>::promise_type;
-    using coroutine_type = typename task<t_type>::coroutine_type;
-
-    scoped_task() = delete;
-    scoped_task(const scoped_task&) = delete;
-    scoped_task& operator=(const scoped_task&) = delete;
-
-    scoped_task(scoped_task&& other) noexcept :
-        task_(std::move(other.task_)),
-        registration_(std::move(other.registration_), std::addressof(task_)) {}
-    scoped_task& operator=(scoped_task&&) = delete;
-
-    ~scoped_task() {
-        if (registration_.scoped()) {
-            registration_.retire_frame();
-        } else {
-            task_.reset();
-        }
-    }
-
-    [[nodiscard]] bool valid() const noexcept {
-        return task_.valid();
-    }
-
-    [[nodiscard]] scoped_task_awaiter<t_type> operator co_await() &&;
-    [[nodiscard]] scoped_task_awaiter<t_type> operator co_await() & = delete;
-    [[nodiscard]] scoped_task_awaiter<t_type> operator co_await() const& = delete;
-    [[nodiscard]] scoped_task_awaiter<t_type> operator co_await() const&& = delete;
-
-private:
-    friend class operation_scope;
-    template <typename>
-    friend class scoped_task_awaiter;
-    template <typename, typename>
-    friend class detail::task_completion_state;
-    template <typename u_type, typename completion_token_type>
-        requires detail::asio_task_result<u_type>
-    friend auto async_start(scoped_task<u_type>, completion_token_type&&);
-    friend class task_scope;
-
-    scoped_task(operation_scope& scope, task<t_type>&& task_value) :
-        task_(std::move(task_value)) {
-        registration_.bind(scope, std::addressof(task_), &scoped_task::retire_cold_task);
-    }
-
-    void prepare_direct_start() const {
-        if (registration_.scoped()) {
-            registration_.prepare_start();
-        }
-        task_.prepare_direct_start();
-    }
-
-    void start() noexcept {
-        if (registration_.scoped()) {
-            registration_.start();
-        }
-        task_.start();
-    }
-
-    void prepare_direct_completion() noexcept {
-        if (registration_.scoped()) {
-            registration_.prepare_completion();
-        }
-    }
-
-    void finish_direct_completion() noexcept {
-        if (registration_.scoped()) {
-            task_.reset();
-            registration_.complete();
-        } else {
-            task_.reset();
-        }
-    }
-
-    void reset() noexcept {
-        task_.reset();
-    }
-
-    static void retire_cold_task(void* target) noexcept {
-        static_cast<task<t_type>*>(target)->reset();
-    }
-
-    task<t_type> task_;
-    detail::scoped_operation_registration registration_{};
-};
-
-template <typename t_type>
-class scoped_task_awaiter final {
-public:
-    scoped_task_awaiter(const scoped_task_awaiter&) = delete;
-    scoped_task_awaiter& operator=(const scoped_task_awaiter&) = delete;
-    scoped_task_awaiter(scoped_task_awaiter&&) = delete;
-    scoped_task_awaiter& operator=(scoped_task_awaiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return task_.task_.coroutine_.done();
-    }
-
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
-        task_.task_.coroutine_.promise().control_.set_continuation(continuation);
-        task_.task_.coroutine_.promise().control_.mark_started();
-        return task_.task_.coroutine_;
-    }
-
-    t_type await_resume() {
-        task_.prepare_direct_completion();
-        struct complete_guard final {
-            scoped_task_awaiter& awaiter_;
-            ~complete_guard() {
-                awaiter_.task_.finish_direct_completion();
-            }
-        } complete_value{*this};
-        return task_.task_.coroutine_.promise().result();
-    }
-
-private:
-    friend class scoped_task<t_type>;
-
-    explicit scoped_task_awaiter(scoped_task<t_type>&& task_value) :
-        task_(take_ready_to_start(std::move(task_value))) {
-        // Enter running only after the final owner has received the cold task;
-        // optional return-value elision must not decide whether a move is legal.
-        if (task_.registration_.scoped()) {
-            task_.registration_.start();
-        }
-    }
-
-    [[nodiscard]] static scoped_task<t_type>&& take_ready_to_start(scoped_task<t_type>&& task_value) {
-        task_value.prepare_direct_start();
-        return std::move(task_value);
-    }
-
-    scoped_task<t_type> task_;
-};
-
-template <typename t_type>
-[[nodiscard]] scoped_task_awaiter<t_type> scoped_task<t_type>::operator co_await() && {
-    return scoped_task_awaiter<t_type>{std::move(*this)};
-}
 
 // Worker-affine lifetime arena for the cold task frames and borrowed
 // capabilities of one owner (a request, a client, a session). Not a
@@ -302,16 +94,21 @@ public:
     void bind_worker(worker_ref&&) = delete;
     void bind_worker(const worker_ref&&) = delete;
 
-    // Ties a cold task to this scope: close()/seal() discard it while cold.
+    // Ties a cold 8-byte task to this scope: close()/seal() discard its cold
+    // frame before capability teardown while keeping the handle pointer-sized.
     template <typename t_type>
-    [[nodiscard]] scoped_task<t_type> attach(task<t_type> task_value) & {
-        return scoped_task<t_type>(*this, std::move(task_value));
+    [[nodiscard]] task<t_type> attach(task<t_type> task_value) & {
+        if (task_value.header_ == nullptr) [[unlikely]] {
+            throw std::logic_error("cannot attach an empty ruvia::task");
+        }
+        task_value.header_->bind_scope(*this);
+        return task_value;
     }
     template <typename t_type>
-    scoped_task<t_type> attach(task<t_type>) && = delete;
+    task<t_type> attach(task<t_type>) && = delete;
 
 private:
-    friend class detail::scoped_operation_registration;
+    friend class detail::task_frame_header;
     friend class capability_link;
     struct drain_guard;
     void check_worker() const;
@@ -320,10 +117,10 @@ private:
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
     void resume_joiner() noexcept;
-    void link(detail::scoped_operation_registration& operation) noexcept;
-    void unlink(detail::scoped_operation_registration& operation) noexcept;
+    void link(detail::task_frame_header& operation) noexcept;
+    void unlink(detail::task_frame_header& operation) noexcept;
 
-    detail::scoped_operation_registration* head_{nullptr};
+    detail::task_frame_header* head_{nullptr};
     capability_link* capability_head_{nullptr};
     const worker_ref* worker_{nullptr};
     std::coroutine_handle<> join_continuation_{};
@@ -397,11 +194,11 @@ public:
     operation_scope& scope() const&& = delete;
     // require_active(), then attaches the cold task to the scope.
     template <typename t_type>
-    [[nodiscard]] scoped_task<t_type> attach(task<t_type> task_value) const& {
+    [[nodiscard]] task<t_type> attach(task<t_type> task_value) const& {
         return link_.scope().attach(std::move(task_value));
     }
     template <typename t_type>
-    scoped_task<t_type> attach(task<t_type>) const&& = delete;
+    task<t_type> attach(task<t_type>) const&& = delete;
 
 private:
     static void expire_owner(void* owner) noexcept {

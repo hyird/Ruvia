@@ -19,13 +19,15 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 
-namespace ruvia::detail {
+namespace ruvia {
 
-enum class client_phase : unsigned char { fresh,
+enum class client_phase : unsigned char {
+    fresh,
     connecting,
     connected,
     closing,
-    closed };
+    closed,
+};
 
 // Composed by an address-stable protocol owner, after its backend and memory.
 // Owns the sole standalone-client startup/cancel/retirement chain. Backend
@@ -126,8 +128,10 @@ public:
     }
 
 private:
-    enum class shutdown_mode : unsigned char { caller,
-        retirement };
+    enum class shutdown_mode : unsigned char {
+        caller,
+        retirement,
+    };
 
     [[nodiscard]] static std::string message(std::string_view suffix) {
         std::string result(owner_type::client_name);
@@ -279,4 +283,4 @@ private:
     ::ruvia::operation_scope operations_;
 };
 
-}  // namespace ruvia::detail
+}  // namespace ruvia

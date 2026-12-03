@@ -22,7 +22,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 class request_id_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {

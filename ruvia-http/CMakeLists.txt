@@ -49,7 +49,6 @@ set(ruvia_http_sources
     src/model.cpp
     src/model_value.cpp
     src/proxy_protocol.cpp
-    src/tls_client_hello.cpp
     src/url_encoding.cpp
     src/websocket_client_handshake.cpp
     src/websocket_connection.cpp
@@ -161,14 +160,13 @@ set(ruvia_http_headers
     include/ruvia/ip_address.h
     include/ruvia/json_codec.h
     include/ruvia/json_value.h
-    include/ruvia/model.h
+    include/ruvia/model_form.h
     include/ruvia/model_json.h
     include/ruvia/model_schema.h
     include/ruvia/model_value.h
     include/ruvia/outbound_bytes.h
     include/ruvia/proxy_protocol.h
     include/ruvia/quic_varint.h
-    include/ruvia/tls_client_hello.h
     include/ruvia/url_encoding.h
     include/ruvia/utf8.h
     include/ruvia/validation_issue.h

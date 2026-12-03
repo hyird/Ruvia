@@ -1,9 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -13,14 +11,12 @@
 #include <utility>
 #include <vector>
 
-#include "ruvia/borrowed_text.h"
-#include "ruvia/ip_address.h"
-#include "ruvia/stop_token.h"
+#include <asio/io_context.hpp>
 
-// Startup-only configuration checks and the named worker capability
-// registry (HTTP client, database and Redis aliases). Nothing here runs on the
-// request path except named_capability_index::find.
-namespace ruvia::detail {
+#include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
+
+namespace ruvia {
 
 inline constexpr std::string_view default_capability_alias = "default";
 
@@ -137,65 +133,90 @@ private:
     std::optional<std::size_t> default_index_;
 };
 
-// A configured host whose port is a separate field: brackets and a lone colon
-// (host:port) are rejected; an unbracketed IPv6 literal has several colons.
-inline void ensure_config_host(std::string_view host, const char* empty_message, const char* invalid_message) {
-    if (host.empty()) {
-        throw std::invalid_argument(empty_message);
+// Type-erased lifecycle operations for an optional worker-local capability
+// registry (such as SQL databases or Redis from ruvia-db, or custom downstream
+// worker services). Capabilities are started in ascending start_order_ and
+// closed/joined/destroyed in reverse order.
+struct erased_capability_ops final {
+    void (*destroy_)(void*) noexcept {nullptr};
+    bool (*empty_)(const void*) noexcept {nullptr};
+    task<void> (*connect_)(void*){nullptr};
+    void (*close_now_)(void*) noexcept {nullptr};
+    task<void> (*join_)(void*){nullptr};
+};
+
+class erased_capability_registry final {
+public:
+    constexpr erased_capability_registry() noexcept = default;
+    erased_capability_registry(void* instance, const erased_capability_ops* ops) noexcept :
+        instance_(instance),
+        ops_(ops) {}
+    ~erased_capability_registry() {
+        reset();
     }
-    std::size_t colon_count = 0;
-    for (const auto ch : host) {
-        const auto byte = static_cast<unsigned char>(ch);
-        if (byte <= 0x20 || byte == 0x7F || byte == '/' || byte == '\\' || byte == '[' || byte == ']') {
-            throw std::invalid_argument(invalid_message);
+
+    erased_capability_registry(const erased_capability_registry&) = delete;
+    erased_capability_registry& operator=(const erased_capability_registry&) = delete;
+    erased_capability_registry(erased_capability_registry&& other) noexcept :
+        instance_(std::exchange(other.instance_, nullptr)),
+        ops_(std::exchange(other.ops_, nullptr)) {}
+    erased_capability_registry& operator=(erased_capability_registry&& other) noexcept {
+        if (this != &other) {
+            reset();
+            instance_ = std::exchange(other.instance_, nullptr);
+            ops_ = std::exchange(other.ops_, nullptr);
         }
-        colon_count += byte == ':' ? 1 : 0;
+        return *this;
     }
-    if (colon_count == 1) {
-        throw std::invalid_argument(invalid_message);
+
+    void reset() noexcept {
+        auto* const instance = std::exchange(instance_, nullptr);
+        const auto* const ops = std::exchange(ops_, nullptr);
+        if (instance != nullptr && ops != nullptr && ops->destroy_ != nullptr) {
+            ops->destroy_(instance);
+        }
     }
-}
 
-inline void ensure_positive_size(std::size_t value, const char* message) {
-    if (value == 0) {
-        throw std::invalid_argument(message);
+    [[nodiscard]] void* raw() const noexcept {
+        return instance_;
     }
-}
 
-inline void ensure_positive_optional_size(const std::optional<std::size_t>& value, const char* message) {
-    if (value.has_value() && *value == 0) {
-        throw std::invalid_argument(message);
+    [[nodiscard]] bool empty() const noexcept {
+        return instance_ == nullptr || ops_ == nullptr || ops_->empty_ == nullptr || ops_->empty_(instance_);
     }
-}
 
-inline void ensure_non_zero_port(std::uint16_t port, const char* message) {
-    if (port == 0) {
-        throw std::invalid_argument(message);
+    [[nodiscard]] task<void> connect() {
+        return ops_->connect_(instance_);
     }
-}
 
-inline void ensure_non_zero_optional_port(const std::optional<port_number>& port, const char* message) {
-    if (port.has_value()) {
-        ensure_non_zero_port(port->value(), message);
+    void close_now() noexcept {
+        if (instance_ != nullptr && ops_ != nullptr && ops_->close_now_ != nullptr) {
+            ops_->close_now_(instance_);
+        }
     }
-}
 
-inline void ensure_positive_duration(timeout_duration value, const char* message) {
-    if (value.value().count() <= 0) {
-        throw std::invalid_argument(message);
+    [[nodiscard]] bool has_join() const noexcept {
+        return instance_ != nullptr && ops_ != nullptr && ops_->join_ != nullptr;
     }
-}
 
-inline void ensure_positive_optional_duration(const std::optional<timeout_duration>& value, const char* message) {
-    if (value.has_value()) {
-        ensure_positive_duration(*value, message);
+    [[nodiscard]] task<void> join() {
+        return ops_->join_(instance_);
     }
-}
 
-template <typename first_duration_type, typename... rest_durations_type>
-void ensure_positive_optional_durations(const char* message, const first_duration_type& first, const rest_durations_type&... rest) {
-    ensure_positive_optional_duration(first, message);
-    (ensure_positive_optional_duration(rest, message), ...);
-}
+private:
+    void* instance_{nullptr};
+    const erased_capability_ops* ops_{nullptr};
+};
 
-}  // namespace ruvia::detail
+struct worker_capability_extension final {
+    using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
+    using create_type = void* (*)(asio::io_context&, const worker_ref&, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
+
+    const void* key_{nullptr};
+    int start_order_{0};
+    std::shared_ptr<void> app_config_{};
+    create_type create_{nullptr};
+    erased_capability_ops ops_{};
+};
+
+}  // namespace ruvia

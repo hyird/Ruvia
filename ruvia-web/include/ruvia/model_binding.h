@@ -15,7 +15,8 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_status.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
+#include "ruvia/model_form.h"
+#include "ruvia/model_json.h"
 #include "ruvia/task.h"
 
 namespace ruvia {
@@ -196,7 +197,7 @@ template <validation_target target, typename body_type>
     } else if constexpr (target == validation_target::form) {
         static_assert(is_model<body_type>, "form request binding requires a RUVIA_MODEL");
         std::vector<validation_issue> issues;
-        auto parsed = model_parse_access::parse_form<body_type>(form_body_input{.body_ = body, .string_storage_ = storage_mode}, &issues);
+        auto parsed = model_form_access::parse<body_type>(form_body_input{.body_ = body, .string_storage_ = storage_mode}, &issues);
         validate_or_throw_request_model(parsed, std::move(issues), options.validation_error_status_);
         return parsed;
     } else {
@@ -210,7 +211,7 @@ template <validation_target target, typename body_type>
     static_assert(target == validation_target::query || target == validation_target::param || target == validation_target::header || target == validation_target::cookie, "unsupported field validation target");
     std::vector<validation_issue> issues;
     constexpr bool ignore_case = target == validation_target::header;
-    auto parsed = model_parse_access::parse_form<body_type>(request_fields_input{.fields_ = fields, .case_insensitive_names_ = ignore_case}, &issues);
+    auto parsed = model_form_access::parse<body_type>(request_fields_input{.fields_ = fields, .case_insensitive_names_ = ignore_case}, &issues);
     validate_or_throw_request_model(parsed, std::move(issues), options.validation_error_status_);
     return parsed;
 }
@@ -300,13 +301,13 @@ task<void> model_validation_middleware<target, body_type, reject_unknown_fields,
 }  // namespace detail
 
 template <typename t_type>
-scoped_task<std::optional<t_type>> context_request::json_if(operation_options operation) const {
+task<std::optional<t_type>> context_request::json_if(operation_options operation) const {
     static_assert(detail::is_model_json_value<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
     return context_->operation_scope_.attach(detail::parse_optional_request_model<validation_target::json, t_type>(*context_, std::move(operation)));
 }
 
 template <typename t_type>
-scoped_task<std::optional<t_type>> context_request::form_if(operation_options operation) const {
+task<std::optional<t_type>> context_request::form_if(operation_options operation) const {
     static_assert(detail::is_model<t_type>, "form body type must use RUVIA_MODEL");
     return context_->operation_scope_.attach(detail::parse_optional_request_model<validation_target::form, t_type>(*context_, std::move(operation)));
 }

@@ -19,8 +19,6 @@
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
 
-#include "client_tcp_transport.h"
-#include "client_tls.h"
 #include "http2_client_session.h"
 #include "http_client_connection.h"
 #include "http_client_pool.h"
@@ -28,6 +26,8 @@
 #include "http_client_response_state.h"
 #include "inline_storage.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_push.h"

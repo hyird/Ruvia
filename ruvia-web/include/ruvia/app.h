@@ -38,10 +38,11 @@
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
+struct worker_capability_extension;
+
 namespace detail {
 
 struct app_state;
-struct application_access;
 
 }  // namespace detail
 
@@ -191,6 +192,20 @@ public:
     application& http_client(http_client_config config) && = delete;
     application& http_client(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     application& http_client(std::nullptr_t) && = delete;
+    // Throws std::logic_error with `running_message` when the application is
+    // running, so capability extensions can validate and construct configuration
+    // outside the application lock before committing through edit_capability_extension().
+    void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
+    template <typename edit_type>
+        requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
+    application& edit_capability_extension(edit_type&& edit, const char* running_message = "cannot configure capability while app is running") & RUVIA_LIFETIMEBOUND {
+        auto fn = [&edit](std::vector<worker_capability_extension>& extensions) {
+            edit(extensions);
+        };
+        return edit_capability_extensions(fn, running_message);
+    }
+    template <typename edit_type>
+    application& edit_capability_extension(edit_type&&, const char* = "cannot configure capability while app is running") && = delete;
     // The app's start + wait: binds and serves until request_stop(), then returns
     // after every worker retired (a host's start() then shutdown()). May run again
     // after it returns. The first preparation, startup, or worker failure is
@@ -224,10 +239,10 @@ public:
 private:
     friend application& app();
     friend class dispatch_configuration<application>;
-    friend struct detail::application_access;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    application& edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) &;
 
     application();
     explicit application(std::shared_ptr<detail::app_state> state);

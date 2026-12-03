@@ -41,6 +41,12 @@ namespace ruvia {
 
 using namespace detail;
 
+const detail::route_table& detail::route_table::empty() noexcept {
+    static const compiled_route_plan empty_plan;
+    static const route_table instance(empty_plan);
+    return instance;
+}
+
 detail::route_table::route_table(const compiled_route_plan& plan, const controller_store& controllers) :
     route_table(plan) {
     handler_targets_.reserve(plan.routes_.size());

@@ -177,12 +177,6 @@ struct app_state final {
     std::size_t runtime_controls_{};
 };
 
-struct application_access final {
-    [[nodiscard]] static app_state& state(application& app) noexcept {
-        return *app.state_;
-    }
-};
-
 inline void ensure_app_not_running(bool running, const char* message) {
     if (running) {
         throw std::logic_error(message);

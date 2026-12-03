@@ -1,8 +1,8 @@
 #include <cstdint>
 
 #include "ruvia/controller.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 
 namespace controller_model_signature_test {
 

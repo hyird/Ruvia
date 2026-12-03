@@ -19,9 +19,8 @@
 namespace ruvia {
 
 class db_schema;
-class pg_schema;
-class pg_procedure;
-class pg_timescale;
+template <typename derived_type>
+class db_schema_clauses;
 
 enum class db_referential_action : std::uint8_t { no_action,
     restrict,
@@ -258,11 +257,52 @@ void populate_entity_table(table_type& table_value, const options_type& options,
 
 }  // namespace detail
 
+// Shared portable DDL operations mixed into db_schema and dialect-specific
+// schema builders via zero-overhead CRTP.
+template <typename derived_type>
+class db_schema_clauses {
+public:
+    void create_schema(std::string_view name, bool if_not_exists = false);
+    void create_table(const db_table_definition& table);
+    template <typename entity_type>
+    void create_relation_tables();
+    void rename_table(std::string_view table, std::string_view name);
+    void add_column(std::string_view table, const db_schema_column& column, bool if_not_exists = false);
+    void rename_column(std::string_view table, std::string_view column, std::string_view name);
+    void set_column_default(std::string_view table, std::string_view column, const db_expr& expression);
+    void drop_column_default(std::string_view table, std::string_view column);
+    void add_constraint(std::string_view table, const db_schema_constraint& constraint);
+    void create_index(const db_index_definition& index);
+    template <typename query_type>
+    void create_view(std::string_view name, const db_query_clauses<query_type>& query, bool replace = false);
+    template <typename query_type>
+    void execute(const db_query_clauses<query_type>& query);
+    [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const;
+
+protected:
+    db_schema_clauses() noexcept = default;
+    db_schema_clauses(const db_schema_clauses&) = default;
+    db_schema_clauses& operator=(const db_schema_clauses&) = default;
+    db_schema_clauses(db_schema_clauses&&) noexcept = default;
+    db_schema_clauses& operator=(db_schema_clauses&&) noexcept = default;
+    ~db_schema_clauses() = default;
+
+private:
+    [[nodiscard]] db_schema& target_schema() noexcept {
+        return static_cast<derived_type&>(*this).target_schema();
+    }
+    [[nodiscard]] const db_schema& target_schema() const noexcept {
+        return static_cast<const derived_type&>(*this).target_schema();
+    }
+};
+
 // Portable, versioned schema changes shared by PostgreSQL and MariaDB.
 // PostgreSQL-exclusive DDL, PL/pgSQL procedures, and TimescaleDB extensions
 // live in db_pg.h. Each operation consumes its expressions synchronously and
 // stores only generated, owning SQL.
-class db_schema final {
+class db_schema final : public db_schema_clauses<db_schema> {
+    using base_type = db_schema_clauses<db_schema>;
+
 public:
     explicit db_schema(db_schema_options options);
     db_schema(const db_schema&) = delete;
@@ -270,39 +310,43 @@ public:
     db_schema(db_schema&&) noexcept = default;
     db_schema& operator=(db_schema&&) = delete;
 
-    void create_schema(std::string_view name, bool if_not_exists = false);
-    void drop_schema(std::string_view name, bool if_exists = false);
-    void create_table(const db_table_definition& table);
+    using base_type::create_table;
     template <typename entity_type>
     void create_table(const db_entity_table_options& options = {});
-    template <typename entity_type>
-    void create_relation_tables();
+    void drop_schema(std::string_view name, bool if_exists = false);
     void drop_table(std::string_view table, bool if_exists = false);
-    void rename_table(std::string_view table, std::string_view name);
-    void add_column(std::string_view table, const db_schema_column& column, bool if_not_exists = false);
     void drop_column(std::string_view table, std::string_view column, bool if_exists = false);
-    void rename_column(std::string_view table, std::string_view column, std::string_view name);
-    void set_column_default(std::string_view table, std::string_view column, const db_expr& expression);
-    void drop_column_default(std::string_view table, std::string_view column);
-    void add_constraint(std::string_view table, const db_schema_constraint& constraint);
     void drop_constraint(std::string_view table, std::string_view name, bool if_exists = false);
-    void create_index(const db_index_definition& index);
-    void create_view(std::string_view name, const db_query& query, bool replace = false);
     void drop_view(std::string_view name, bool if_exists = false);
-    void execute(const db_query& query);
 
-    // PostgreSQL batches are one atomic DO statement. A nontransactional
-    // operation must be the batch's only operation. MariaDB DDL has implicit
-    // commits, so each generated statement receives a stable numbered id.
-    [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const;
     [[nodiscard]] db_driver driver() const noexcept {
         return driver_;
     }
 
 private:
-    friend class pg_schema;
-    friend class pg_procedure;
-    friend class pg_timescale;
+    template <typename>
+    friend class db_schema_clauses;
+    friend struct detail::db_dialect_access;
+
+    [[nodiscard]] db_schema& target_schema() noexcept {
+        return *this;
+    }
+    [[nodiscard]] const db_schema& target_schema() const noexcept {
+        return *this;
+    }
+
+    void do_create_schema(std::string_view name, bool if_not_exists);
+    void do_create_table(const db_table_definition& table);
+    void do_rename_table(std::string_view table, std::string_view name);
+    void do_add_column(std::string_view table, const db_schema_column& column, bool if_not_exists);
+    void do_rename_column(std::string_view table, std::string_view column, std::string_view name);
+    void do_set_column_default(std::string_view table, std::string_view column, const db_expr& expression);
+    void do_drop_column_default(std::string_view table, std::string_view column);
+    void do_add_constraint(std::string_view table, const db_schema_constraint& constraint);
+    void do_create_index(const db_index_definition& index);
+    void do_create_view(std::string_view name, const db_query& query, bool replace);
+    void do_execute(const db_query& query);
+    [[nodiscard]] std::vector<db_migration> do_compile(std::string_view id) const;
 
     struct statement_type final {
         std::string sql_;
@@ -319,6 +363,57 @@ private:
     std::vector<statement_type> statements_;
 };
 
+template <typename derived_type>
+void db_schema_clauses<derived_type>::create_schema(std::string_view name, bool if_not_exists) {
+    target_schema().do_create_schema(name, if_not_exists);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::create_table(const db_table_definition& table) {
+    target_schema().do_create_table(table);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::rename_table(std::string_view table, std::string_view name) {
+    target_schema().do_rename_table(table, name);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::add_column(std::string_view table, const db_schema_column& column, bool if_not_exists) {
+    target_schema().do_add_column(table, column, if_not_exists);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::rename_column(std::string_view table, std::string_view column, std::string_view name) {
+    target_schema().do_rename_column(table, column, name);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::set_column_default(std::string_view table, std::string_view column, const db_expr& expression) {
+    target_schema().do_set_column_default(table, column, expression);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::drop_column_default(std::string_view table, std::string_view column) {
+    target_schema().do_drop_column_default(table, column);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::add_constraint(std::string_view table, const db_schema_constraint& constraint) {
+    target_schema().do_add_constraint(table, constraint);
+}
+template <typename derived_type>
+void db_schema_clauses<derived_type>::create_index(const db_index_definition& index) {
+    target_schema().do_create_index(index);
+}
+template <typename derived_type>
+template <typename query_type>
+void db_schema_clauses<derived_type>::create_view(std::string_view name, const db_query_clauses<query_type>& query, bool replace) {
+    target_schema().do_create_view(name, query.target_query(), replace);
+}
+template <typename derived_type>
+template <typename query_type>
+void db_schema_clauses<derived_type>::execute(const db_query_clauses<query_type>& query) {
+    target_schema().do_execute(query.target_query());
+}
+template <typename derived_type>
+std::vector<db_migration> db_schema_clauses<derived_type>::compile(std::string_view id) const {
+    return target_schema().do_compile(id);
+}
+
 template <typename entity_type>
 void db_schema::create_table(const db_entity_table_options& options) {
     db_table_definition table_value{.name_ = entity_type::table_name(), .if_not_exists_ = options.if_not_exists_, .temporary_ = options.temporary_};
@@ -327,8 +422,9 @@ void db_schema::create_table(const db_entity_table_options& options) {
     create_table(table_value);
 }
 
+template <typename derived_type>
 template <typename entity_type>
-void db_schema::create_relation_tables() {
+void db_schema_clauses<derived_type>::create_relation_tables() {
     detail::for_each_descriptor<typename entity_type::relations_type>([&]<typename r_type, std::size_t> {
         if constexpr (r_type::kind == db_relation_kind::many_to_many && r_type::is_owning) {
             detail::validate_db_relation<entity_type, r_type>();

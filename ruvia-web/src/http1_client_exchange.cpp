@@ -18,7 +18,6 @@
 #include <asio/ssl/error.hpp>
 #include <asio/ssl/stream.hpp>
 
-#include "client_tcp_transport.h"
 #include "connection_lifecycle.h"
 #include "http_client_connection.h"
 #include "http_client_pool.h"
@@ -27,6 +26,7 @@
 #include "http_tunnel_session.h"
 #include "inline_storage.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/client_tcp_transport.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_client_request.h"

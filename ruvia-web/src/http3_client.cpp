@@ -24,8 +24,6 @@
 #include <openssl/ssl.h>
 
 #include "client_happy_eyeballs.h"
-#include "client_host_resolver.h"
-#include "client_tls.h"
 #include "http3_client_connection.h"
 #include "http3_quic_driver.h"
 #include "http_client_pool.h"
@@ -36,7 +34,9 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_types.h"
@@ -1385,7 +1385,7 @@ public:
     http3_client_tls& shared_tls_;
     const http3_client_route& route_;
     std::size_t index_;
-    client_host_resolver resolver_;
+    dns_resolver resolver_;
     pool_lease_scheduler selection_;
     // Only two QUIC/TLS sessions are live, independently of DNS answer count.
     std::array<candidate, 2> candidates_;

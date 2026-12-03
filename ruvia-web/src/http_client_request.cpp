@@ -19,7 +19,6 @@
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "client_host_resolver.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
@@ -27,6 +26,7 @@
 #include "http_client_response_state.h"
 #include "inline_storage.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"
@@ -488,7 +488,7 @@ http_client_request& http_client_request::redirects(std::size_t maximum) & {
     return *this;
 }
 
-scoped_task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_config config) && {
+task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes) {
         throw std::invalid_argument("invalid HTTP Upgrade tunnel policy");
@@ -505,7 +505,7 @@ scoped_task<http_client_tunnel_result> http_client_request::connect(http_client_
     return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), config, client_.options_));
 }
 
-scoped_task<http_client_response> http_client_request::send() && {
+task<http_client_response> http_client_request::send() && {
     client_.registration_.require_active();
     if (max_redirects_ == 0) {
         detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
@@ -707,7 +707,7 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
     }
 }
 
-scoped_task<http_client_exchange> http_client_request::upload(http_client_upload_config config) && {
+task<http_client_exchange> http_client_request::upload(http_client_upload_config config) && {
     if (has_body_) {
         throw std::invalid_argument("streamed upload cannot also have a buffered body");
     }
@@ -782,7 +782,7 @@ http_client_connect_request& http_client_connect_request::target(std::string_vie
     target_.assign(value);
     return *this;
 }
-scoped_task<http_client_tunnel_result> http_client_connect_request::open(http_client_tunnel_config config) && {
+task<http_client_tunnel_result> http_client_connect_request::open(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     {
         const auto target_policy = client_.pool_->config().request_target_policy_;
@@ -807,7 +807,7 @@ scoped_task<http_client_tunnel_result> http_client_connect_request::open(http_cl
         if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_, target_policy) || !parse_http_authority(authority)))) {
             throw std::invalid_argument("invalid CONNECT request or tunnel policy");
         }
-        if (protocol == "connect-udp" && validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}, target_policy).has_value()) {
+        if (protocol == "connect-udp" && validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}, target_policy) != http_connect_udp_status::valid) {
             throw std::invalid_argument("invalid CONNECT-UDP request head");
         }
     }
@@ -826,12 +826,12 @@ scoped_task<http_client_tunnel_result> http_client_connect_request::open(http_cl
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
-scoped_task<void> http_client_ref::migrate(std::string_view local_address, std::uint16_t port) const {
+task<void> http_client_ref::migrate(std::string_view local_address, std::uint16_t port) const {
     registration_.require_active();
     return registration_.attach(detail::http_client_pool::migrate_http3(pool_owner_, std::string(local_address), port, options_, host_stop_token_));
 }
 #else
-scoped_task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
+task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
     registration_.require_active();
     throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 support is disabled");
 }
@@ -857,15 +857,15 @@ namespace {
     if (timeout.expired()) {
         throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
     }
-    detail::client_host_resolver resolver(worker);
+    dns_resolver resolver(worker);
     const auto validator = pool ? pool->config().address_validator_ : nullptr;
     const auto validator_port = pool ? pool->config().dial_port_ : static_cast<std::uint16_t>(80);
     auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
-    detail::client_resolve_result result;
-    if (auto* immediate = std::get_if<detail::client_resolve_result>(&pending)) {
+    dns_resolve_result result;
+    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
         result = std::move(*immediate);
     } else {
-        result = co_await std::move(std::get<task<detail::client_resolve_result>>(pending));
+        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
     }
     if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
@@ -952,10 +952,10 @@ void http_client_ref::update_dns(argument_list<http_client_endpoint_address> add
     registration_.require_active();
     pool_->update_dns(addresses.span());
 }
-scoped_task<void> http_client_ref::refresh_dns() const {
+task<void> http_client_ref::refresh_dns() const {
     return registration_.attach(detail::http_client_pool::refresh_dns(pool_owner_, options_, host_stop_token_));
 }
-scoped_task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options options) const {
+task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options options) const {
     registration_.require_active();
     if (pool_->config().dial_host_.empty()) {
         throw std::logic_error("HTTP client alias without a fixed origin or dial host has no default DNS target");
@@ -963,12 +963,12 @@ scoped_task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_opti
     return resolve_dns(pool_->config().dial_host_, std::move(options));
 }
 
-scoped_task<std::vector<ip_address>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
+task<std::vector<ip_address>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
     registration_.require_active();
     if (host.empty() || host.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("DNS host must not be empty or contain NUL");
     }
-    detail::require_client_host_lookup(host, pool_->worker());
+    require_client_host_lookup(host, pool_->worker());
     auto merged = override_operation_options(options_, {.timeout_ = options.timeout_});
     if (!merged.timeout_) {
         merged.timeout_ = operation_timeout(pool_->config().connect_timeout_);
@@ -1016,7 +1016,7 @@ task<std::vector<ip_address>> resolve_dns(const worker_ref& worker, std::string_
     if (host.empty() || host.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("DNS host must not be empty or contain NUL");
     }
-    detail::require_client_host_lookup(host, worker);
+    require_client_host_lookup(host, worker);
     return resolve_dns_owned(worker, std::string(host), std::move(options));
 }
 

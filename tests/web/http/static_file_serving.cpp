@@ -687,9 +687,9 @@ TEST(Ruvia, file_and_static_file_own_their_options_before_returning) {
     static_file_test_request request;
     request.set_method("GET");
     with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        std::optional<ruvia::scoped_task<ruvia::http_response>> from_path;
-        std::optional<ruvia::scoped_task<ruvia::http_response>> from_text;
-        std::optional<ruvia::scoped_task<ruvia::http_response>> from_root;
+        std::optional<ruvia::task<ruvia::http_response>> from_path;
+        std::optional<ruvia::task<ruvia::http_response>> from_text;
+        std::optional<ruvia::task<ruvia::http_response>> from_root;
         {
             auto path = dir / "data.txt";
             const auto utf8 = path.u8string();

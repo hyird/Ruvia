@@ -18,6 +18,7 @@
 #include <asio/write.hpp>
 
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/inbound_buffer.h"

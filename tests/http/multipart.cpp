@@ -976,22 +976,22 @@ TEST(Ruvia, http_connect_udp_default_template_requires_target_segments) {
 }
 TEST(Ruvia, http_connect_udp_upgrade_handshake_requires_capsule_negotiation) {
     const std::array fields{ruvia::http_header_view{"Host", "example.test"}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}, ruvia::http_header_view{"Capsule-Protocol", "?1;version=1"}};
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, fields).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::ok, fields).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}), ruvia::http_connect_udp_status::valid);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, fields), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::ok, fields), ruvia::http_connect_udp_status::valid);
     EXPECT_TRUE(!ruvia::parse_http_capsule_protocol("?1, ?0").has_value());
     EXPECT_TRUE(!ruvia::parse_http_capsule_protocol("true").has_value());
     const auto disabled = ruvia::parse_http_capsule_protocol("?0");
     EXPECT_TRUE(disabled.has_value() && !*disabled);
     const std::array bad_resp{ruvia::http_header_view{"Upgrade", "websocket"}};
     const auto resp_err = ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, bad_resp);
-    EXPECT_TRUE(resp_err == ruvia::http_connect_udp_error::invalid_response);
+    EXPECT_EQ(resp_err, ruvia::http_connect_udp_status::invalid_response);
     const auto abs_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/", fields, {});
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(abs_req).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(abs_req), ruvia::http_connect_udp_status::valid);
     const auto abs_query_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1", fields, {});
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(abs_query_req).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(abs_query_req), ruvia::http_connect_udp_status::valid);
 }
 TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
     ruvia::http_datagram_session session;
@@ -1105,23 +1105,23 @@ TEST(Ruvia, http_connect_udp_http1_request_preparation_generates_upgrade_without
 TEST(Ruvia, http_connect_udp_http2_uses_extended_connect_without_upgrade_fields) {
     const std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
     const ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields};
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request), ruvia::http_connect_udp_status::valid);
     auto invalid = request;
     invalid.method_ = "GET";
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid), ruvia::http_connect_udp_status::valid);
     invalid = request;
     invalid.protocol_ = "websocket";
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid), ruvia::http_connect_udp_status::valid);
     invalid = request;
     invalid.scheme_ = "";
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid), ruvia::http_connect_udp_status::valid);
     const std::array upgrade_fields{fields[0], ruvia::http_header_view{"connection", "upgrade"}, ruvia::http_header_view{"upgrade", "connect-udp"}};
     invalid = request;
     invalid.headers_ = upgrade_fields;
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, fields).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::switching_protocols, fields).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, upgrade_fields).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid), ruvia::http_connect_udp_status::valid);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, fields), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::switching_protocols, fields), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, upgrade_fields), ruvia::http_connect_udp_status::valid);
 
     ruvia::http_response response;
     response.status(ruvia::http_status::created);
@@ -1137,23 +1137,23 @@ TEST(Ruvia, http_connect_udp_http2_uses_extended_connect_without_upgrade_fields)
 
 TEST(Ruvia, http_connect_udp_recipient_treats_capsule_protocol_as_optional) {
     const std::array upgrade{ruvia::http_header_view{"Host", "example.test"}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}};
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = upgrade}).has_value());
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, std::span<const ruvia::http_header_view>(upgrade).subspan(1)).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = upgrade}), ruvia::http_connect_udp_status::valid);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, std::span<const ruvia::http_header_view>(upgrade).subspan(1)), ruvia::http_connect_udp_status::valid);
     for (const auto value : {"1", "?0", "\"yes\""}) {
         const std::array ignored{ruvia::http_header_view{"Capsule-Protocol", value}};
         const ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .target_ = "/proxy", .headers_ = ignored};
-        EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request).has_value());
-        EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, ignored).has_value());
+        EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request), ruvia::http_connect_udp_status::valid);
+        EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, ignored), ruvia::http_connect_udp_status::valid);
     }
     const std::array duplicate{ruvia::http_header_view{"Capsule-Protocol", "?1"}, ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, duplicate).has_value());
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, std::span<const ruvia::http_header_view>{}).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, duplicate), ruvia::http_connect_udp_status::valid);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, std::span<const ruvia::http_header_view>{}), ruvia::http_connect_udp_status::valid);
 }
 
 TEST(Ruvia, http_connect_udp_rejects_statuses_that_cannot_start_capsule_protocol) {
     const std::array capsule{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
     for (const std::uint16_t status : {std::uint16_t{204}, std::uint16_t{205}, std::uint16_t{206}}) {
-        EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status_code(status), capsule) == ruvia::http_connect_udp_error::invalid_response);
+        EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status_code(status), capsule), ruvia::http_connect_udp_status::invalid_response);
         ruvia::http_response response;
         response.status(ruvia::http_status_code(status));
         EXPECT_TRUE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2).index() != 0);
@@ -1164,11 +1164,11 @@ TEST(Ruvia, http_connect_udp_sender_requires_exactly_one_capsule_protocol_true) 
     const auto check = [](std::span<const ruvia::http_header_view> fields) {
         return ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields});
     };
-    EXPECT_TRUE(check({}).has_value());
+    EXPECT_NE(check({}), ruvia::http_connect_udp_status::valid);
     const std::array false_value{ruvia::http_header_view{"Capsule-Protocol", "?0"}};
-    EXPECT_TRUE(check(false_value).has_value());
+    EXPECT_NE(check(false_value), ruvia::http_connect_udp_status::valid);
     const std::array true_value{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_TRUE(!check(true_value).has_value());
+    EXPECT_EQ(check(true_value), ruvia::http_connect_udp_status::valid);
 }
 
 TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
@@ -1179,7 +1179,7 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         ruvia::http_header_view{"Upgrade", "connect-udp"},
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/.well-known/masque/udp/192.0.2.1/443/", .headers_ = sender_bad_connection}).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/.well-known/masque/udp/192.0.2.1/443/", .headers_ = sender_bad_connection}), ruvia::http_connect_udp_status::valid);
 
     // Sender validates Host syntax and authority match.
     const std::array bad_host_h1{
@@ -1188,7 +1188,7 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         ruvia::http_header_view{"Upgrade", "connect-udp"},
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = bad_host_h1}).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = bad_host_h1}), ruvia::http_connect_udp_status::valid);
 
     const std::array mismatched_host_h1{
         ruvia::http_header_view{"Host", "other.test"},
@@ -1196,17 +1196,17 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         ruvia::http_header_view{"Upgrade", "connect-udp"},
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = mismatched_host_h1}).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = mismatched_host_h1}), ruvia::http_connect_udp_status::valid);
 
     // HTTP/2 rejects connection-specific headers (Keep-Alive, Proxy-Connection, TE) and non-http(s) schemes.
     const std::array h2_keep_alive{
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
         ruvia::http_header_view{"Keep-Alive", "timeout=5"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h2_keep_alive}).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h2_keep_alive}), ruvia::http_connect_udp_status::valid);
     const std::array valid_capsule{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "not a valid scheme!", .authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_capsule}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_keep_alive).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "not a valid scheme!", .authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_capsule}), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_keep_alive), ruvia::http_connect_udp_status::valid);
     ruvia::http_response h2_resp;
     h2_resp.status(ruvia::http_status::ok);
     h2_resp.header("Keep-Alive", "timeout=5");
@@ -1221,14 +1221,14 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
     };
     const auto parsed_req = ruvia::make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_fields, {});
     EXPECT_TRUE(ruvia::is_http_connect_udp_upgrade_request(parsed_req));
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(parsed_req).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(parsed_req), ruvia::http_connect_udp_status::valid);
 
     const std::array empty_elem_resp{
         ruvia::http_header_view{"Connection", "Upgrade"},
         ruvia::http_header_view{"Upgrade", ", connect-udp,"},
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
     };
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, empty_elem_resp).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, empty_elem_resp), ruvia::http_connect_udp_status::valid);
 
     // RFC 9297 3.2: a Capsule Protocol message that carries Content-Length is
     // malformed regardless of its value.
@@ -1236,13 +1236,13 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
         ruvia::http_header_view{"Content-Length", "0"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl0_req}).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl0_req}), ruvia::http_connect_udp_status::valid);
     const std::array cl5_req{
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
         ruvia::http_header_view{"Content-Length", "5"},
     };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl5_req}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, cl0_req).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl5_req}), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, cl0_req), ruvia::http_connect_udp_status::valid);
 
     // RFC 9110 7.8: Upgrade is ignored on HTTP/1.0 requests.
     ruvia::http1_server_request_parser h10_parser;
@@ -1268,17 +1268,17 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         .target_ = "/.well-known/masque/udp/192.0.2.1/443/",
         .headers_ = h2_te_trailers,
     };
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_te_req).has_value());
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_te_req).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_te_trailers).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_te_req), ruvia::http_connect_udp_status::valid);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_te_req), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_te_trailers), ruvia::http_connect_udp_status::valid);
     const std::array h2_te_gzip{
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
         ruvia::http_header_view{"te", "gzip"},
     };
     auto h2_bad_te_req = h2_te_req;
     h2_bad_te_req.headers_ = h2_te_gzip;
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_bad_te_req).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_bad_te_req).has_value());
+    EXPECT_NE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_bad_te_req), ruvia::http_connect_udp_status::valid);
+    EXPECT_NE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_bad_te_req), ruvia::http_connect_udp_status::valid);
 }
 
 TEST(Ruvia, http_connect_udp_views_accept_named_owners_and_preserve_addresses) {
@@ -1308,7 +1308,7 @@ TEST(Ruvia, http_connect_udp_views_accept_named_owners_and_preserve_addresses) {
     EXPECT_TRUE(request_view.target_.data() == path.data());
     const auto encoded = ruvia::format_http_connect_udp_path(target_view);
     EXPECT_TRUE(std::holds_alternative<std::string>(encoded));
-    EXPECT_TRUE(!ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, request_view).has_value());
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, request_view), ruvia::http_connect_udp_status::valid);
 }
 
 namespace {

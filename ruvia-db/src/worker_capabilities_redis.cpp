@@ -1,9 +1,6 @@
-#include "worker_capabilities.h"
-
 #ifdef RUVIA_ENABLE_REDIS
 
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -14,7 +11,6 @@
 
 #include <asio/io_context.hpp>
 
-#include "app_state.h"
 #include "redis_pool.h"
 #include "ruvia/app.h"
 #include "ruvia/redis_executor.h"
@@ -22,9 +18,9 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
-#include "startup_config.h"
 
 namespace ruvia::detail {
 
@@ -64,11 +60,16 @@ void redis_registry_close_now(void* instance) noexcept {
     static_cast<redis_registry*>(instance)->close_now();
 }
 
+task<void> redis_registry_join(void* instance) {
+    return static_cast<redis_registry*>(instance)->join();
+}
+
 constexpr erased_capability_ops redis_capability_ops{
     .destroy_ = &destroy_redis_registry,
     .empty_ = &redis_registry_empty,
     .connect_ = &redis_registry_connect,
     .close_now_ = &redis_registry_close_now,
+    .join_ = &redis_registry_join,
 };
 
 [[nodiscard]] worker_capability_extension* find_redis_extension(std::vector<worker_capability_extension>& extensions) noexcept {
@@ -81,9 +82,53 @@ constexpr erased_capability_ops redis_capability_ops{
     return nullptr;
 }
 
+template <typename host_type>
+host_type& register_redis_capability(host_type& host, redis_registration_config config, const char* running_message) {
+    host.require_stopped(running_message);
+    validate_capability_alias(config.alias_.view(), "redis alias must not be empty");
+    redis_definition_type replacement{std::string(config.alias_.view()), redis_config_storage(config.config_)};
+    std::optional<redis_definition_type> retired;
+    return host.edit_capability_extension(
+        [&replacement, &retired](std::vector<worker_capability_extension>& extensions) {
+        auto* const ext = find_redis_extension(extensions);
+        if (ext == nullptr) {
+            auto definitions = std::make_shared<std::vector<redis_definition_type>>();
+            definitions->push_back(std::move(replacement));
+            extensions.push_back(worker_capability_extension{
+                .key_ = redis_capability_key(),
+                .start_order_ = redis_capability_start_order,
+                .app_config_ = std::move(definitions),
+                .create_ = &create_redis_registry,
+                .ops_ = redis_capability_ops,
+            });
+            return;
+        }
+        auto& definitions = *static_cast<std::vector<redis_definition_type>*>(ext->app_config_.get());
+        upsert_named_capability_definition(definitions, std::move(replacement), retired);
+    },
+        running_message);
+}
+
+template <typename host_type>
+host_type& clear_redis_capability(host_type& host, const char* running_message) {
+    std::shared_ptr<void> retired;
+    return host.edit_capability_extension(
+        [&retired](std::vector<worker_capability_extension>& extensions) {
+        const void* const key = redis_capability_key();
+        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
+            if (it->key_ == key) {
+                retired = std::move(it->app_config_);
+                extensions.erase(it);
+                break;
+            }
+        }
+    },
+        running_message);
+}
+
 }  // namespace
 
-redis_executor redis_from_services(worker_services services) {
+redis_executor redis_from_services(ruvia::worker_services services) {
     const auto clients = services.client_registries();
     auto& scope = services.get_operation_scope();
     auto* const io_metrics = services.io_metrics();
@@ -98,7 +143,7 @@ redis_executor redis_from_services(worker_services services) {
     return redis->get(scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
 }
 
-redis_executor redis_from_services(worker_services services, std::string_view alias) {
+redis_executor redis_from_services(ruvia::worker_services services, std::string_view alias) {
     const auto clients = services.client_registries();
     auto& scope = services.get_operation_scope();
     auto* const io_metrics = services.io_metrics();
@@ -122,31 +167,7 @@ redis_executor redis_from_services(worker_services services, std::string_view al
 namespace ruvia {
 
 application& use_redis(application& app, redis_registration_config config) {
-    auto& state_value = detail::application_access::state(app);
-    {
-        std::lock_guard lock(state_value.mutex_);
-        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot configure redis while app is running");
-    }
-    detail::validate_capability_alias(config.alias_.view(), "redis alias must not be empty");
-    detail::redis_definition_type replacement{std::string(config.alias_.view()), detail::redis_config_storage(config.config_)};
-    std::optional<detail::redis_definition_type> retired;
-    return detail::mutate_stopped_app(app, state_value, "cannot configure redis while app is running", [&replacement, &retired](detail::app_state& app_state_value) {
-        auto* const ext = detail::find_redis_extension(app_state_value.capability_extensions_);
-        if (ext == nullptr) {
-            auto definitions = std::make_shared<std::vector<detail::redis_definition_type>>();
-            definitions->push_back(std::move(replacement));
-            app_state_value.capability_extensions_.push_back(detail::worker_capability_extension{
-                .key_ = detail::redis_capability_key(),
-                .start_order_ = detail::redis_capability_start_order,
-                .app_config_ = std::move(definitions),
-                .create_ = &detail::create_redis_registry,
-                .ops_ = detail::redis_capability_ops,
-            });
-            return;
-        }
-        auto& definitions = *static_cast<std::vector<detail::redis_definition_type>*>(ext->app_config_.get());
-        detail::upsert_named_capability_definition(definitions, std::move(replacement), retired);
-    });
+    return detail::register_redis_capability(app, std::move(config), "cannot configure redis while app is running");
 }
 
 application& use_redis(application& app, redis_config config) {
@@ -154,29 +175,27 @@ application& use_redis(application& app, redis_config config) {
 }
 
 application& use_redis(application& app, std::nullptr_t) {
-    auto& state_value = detail::application_access::state(app);
-    std::shared_ptr<void> retired;
-    return detail::mutate_stopped_app(app, state_value, "cannot configure redis while app is running", [&retired](detail::app_state& app_state_value) {
-        auto& extensions = app_state_value.capability_extensions_;
-        const void* const key = detail::redis_capability_key();
-        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
-            if (it->key_ == key) {
-                retired = std::move(it->app_config_);
-                extensions.erase(it);
-                break;
-            }
-        }
-    });
+    return detail::clear_redis_capability(app, "cannot configure redis while app is running");
+}
+
+test_app& use_redis(test_app& app, redis_registration_config config) {
+    return detail::register_redis_capability(app, std::move(config), "cannot configure redis after test_app first dispatch()");
+}
+
+test_app& use_redis(test_app& app, redis_config config) {
+    return use_redis(app, redis_registration_config{.config_ = std::move(config)});
+}
+
+test_app& use_redis(test_app& app, std::nullptr_t) {
+    return detail::clear_redis_capability(app, "cannot configure redis after test_app first dispatch()");
 }
 
 router& bind_redis(router& target, std::string_view alias, const redis_client& client) {
-    detail::borrowed_client_host_access::bind(target, detail::borrowed_redis_kind_key(), client.worker(), alias, &client);
-    return target;
+    return target.bind_client_extension(detail::borrowed_redis_kind_key(), client.worker(), alias, &client);
 }
 
 test_app& bind_redis(test_app& target, std::string_view alias, const redis_client& client) {
-    detail::borrowed_client_host_access::bind(target, detail::borrowed_redis_kind_key(), client.worker(), alias, &client);
-    return target;
+    return target.bind_client_extension(detail::borrowed_redis_kind_key(), client.worker(), alias, &client);
 }
 
 }  // namespace ruvia

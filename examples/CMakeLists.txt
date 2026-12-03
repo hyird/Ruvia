@@ -38,10 +38,7 @@ ruvia_add_example(ruvia_example_request_policies request_policies.cpp)
 ruvia_add_example(ruvia_example_http_features http_features.cpp)
 ruvia_add_example(ruvia_example_tunnels tunnels.cpp)
 ruvia_add_example(ruvia_example_model_values model_values.cpp)
-
-if(RUVIA_ENABLE_JWT)
-    ruvia_add_example(ruvia_example_auth_jwt auth_jwt.cpp)
-endif()
+ruvia_add_example(ruvia_example_auth_jwt auth_jwt.cpp)
 
 if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
     ruvia_add_db_example(ruvia_example_database database.cpp)

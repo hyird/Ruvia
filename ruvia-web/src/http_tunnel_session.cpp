@@ -321,13 +321,13 @@ void http_tunnel_session_core::require_active() const {
     }
 }
 
-scoped_task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
+task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     return owner_value.operations_.attach(owner_value.read_chunk(std::move(operation)));
 }
 
-scoped_task<void> http_tunnel_session_core::write_thunk(void* raw, std::string&& bytes_value, operation_options operation) {
+task<void> http_tunnel_session_core::write_thunk(void* raw, std::string&& bytes_value, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     if (owner_value.ended_) {
@@ -336,7 +336,7 @@ scoped_task<void> http_tunnel_session_core::write_thunk(void* raw, std::string&&
     return owner_value.operations_.attach(owner_value.write_chunk(std::move(bytes_value), std::move(operation)));
 }
 
-scoped_task<void> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
+task<void> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     return owner_value.operations_.attach(owner_value.finish_output(std::move(operation)));
@@ -352,13 +352,13 @@ void http_tunnel_session_core::abort_thunk(void* raw, bool malformed) noexcept {
     }
 }
 
-scoped_task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram_thunk(void* raw, operation_options operation) {
+task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     return owner_value.operations_.attach(owner_value.read_datagram(std::move(operation)));
 }
 
-scoped_task<bool> http_tunnel_session_core::write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
+task<bool> http_tunnel_session_core::write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     return owner_value.operations_.attach(owner_value.write_datagram(bytes, std::move(operation)));

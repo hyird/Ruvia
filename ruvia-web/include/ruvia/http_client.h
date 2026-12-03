@@ -59,10 +59,11 @@ class http_client_result_budget_domain;
 class http_client_result_budget_lease;
 class http_client_state;
 class http_client_websocket_transport;
-class worker_client_registry_view;
 template <typename t_type>
 struct json_model_codec;
 }  // namespace detail
+
+class worker_client_registry_view;
 
 // Immutable metadata retained by its http_client_response. Field views borrow
 // that response and remain valid through subsequent body reads.
@@ -162,20 +163,20 @@ public:
     // The returned view remains valid until the next body operation starts. A null
     // optional is the only end-of-body signal; an empty data chunk is never
     // returned. Reads are linear and concurrent operations are rejected.
-    [[nodiscard]] scoped_task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
+    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
 
     // Reads one chunk as characters, without decoding or charset validation.
     // Encoded characters may straddle chunks. Uses the same linear read lane.
-    [[nodiscard]] scoped_task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
-    scoped_task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
+    task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
 
     // 以自然背压转发当前上游正文；调用者必须先对 output 执行 commit()，
     // 只有 body 结果才启动转发，completed 时不得消费/生产转发正文。
     // operation 约束整个转发；中断抛出 errc::timed_out / operation_canceled，已提交的下游
     // 输出按流式提交契约随该异常中止，上游正文游标停在最后一块成功写出处。
-    [[nodiscard]] scoped_task<void> pipe_to(response_stream_writer& output, operation_options operation = {}) &;
-    scoped_task<void> pipe_to(response_stream_writer&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> pipe_to(response_stream_writer& output, operation_options operation = {}) &;
+    task<void> pipe_to(response_stream_writer&, operation_options = {}) && = delete;
     // 尚有未读正文或接收尚未终止时返回 false；耗尽后仅正常完成返回 true。
     // 失败时与 read() 一样抛出，包括客户端提前关闭；独立上传失败不影响
     // 已完整接收的响应。移动后不再持有状态的响应仍返回 true。
@@ -253,15 +254,15 @@ public:
     // max_bytes is a caller bound in addition to the origin's transport bound.
     // Caller-limit failure and interruption keep the unread bytes for the next
     // operation. A crossed caller limit does not wait for the end of the body.
-    [[nodiscard]] scoped_task<http_client_response_bytes> collect_body(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) &;
-    scoped_task<http_client_response_bytes> collect_body(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<http_client_response_bytes> collect_body(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) &;
+    task<http_client_response_bytes> collect_body(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && = delete;
     // 传输/配额故障仍抛出；已收集正文的格式、结构与字段错误返回领域结果。
-    // Include model.h or json_value.h where json<T>() is called.
+    // Include model_json.h or json_value.h where json<T>() is called.
     template <typename value_type>
         requires requires(std::string_view text) {
             detail::json_model_codec<value_type>::parse(text);
         }
-    [[nodiscard]] auto json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) & -> scoped_task<decltype(detail::json_model_codec<value_type>::parse(std::declval<std::string_view>()))> {
+    [[nodiscard]] auto json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) & -> task<decltype(detail::json_model_codec<value_type>::parse(std::declval<std::string_view>()))> {
         auto& scope = body_scope();
         return scope.attach(decode_json<value_type>(*state_, max_bytes, std::move(operation)));
     }
@@ -269,21 +270,21 @@ public:
         requires requires(std::string_view text) {
             detail::json_model_codec<value_type>::parse(text);
         }
-    auto json(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && -> scoped_task<decltype(detail::json_model_codec<value_type>::parse(std::declval<std::string_view>()))> = delete;
+    auto json(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && -> task<decltype(detail::json_model_codec<value_type>::parse(std::declval<std::string_view>()))> = delete;
     // Forwards status, end-to-end fields, unread body and trailers. The cold
     // operation expires with either this response or the destination. Hop-by-hop
     // and Connection-nominated fields are removed (RFC 9110 §7.6.1). A valid
     // untransformed Content-Length is reduced by bytes already consumed.
     // HTTP/1.1 uses chunked when the length is unknown or trailers may follow.
     // operation bounds commit, body and end. Both destinations use one chain.
-    [[nodiscard]] scoped_task<void> pipe_to(context& output, operation_options operation = {}) &;
-    scoped_task<void> pipe_to(context&, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> pipe_to(request_stream& output, operation_options operation = {}) &;
-    scoped_task<void> pipe_to(request_stream&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> pipe_to(context& output, operation_options operation = {}) &;
+    task<void> pipe_to(context&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> pipe_to(request_stream& output, operation_options operation = {}) &;
+    task<void> pipe_to(request_stream&, operation_options = {}) && = delete;
 
 private:
     // The one forwarding chain of both pipe_to() destinations.
-    [[nodiscard]] scoped_task<void> pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation);
+    [[nodiscard]] task<void> pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation);
     [[nodiscard]] ::ruvia::operation_scope& body_scope() &;
     // Invokes parse synchronously on the read lane; it must not retain its input.
     [[nodiscard]] static bool try_parse_ready_response_body(detail::http_client_response_state& state, std::size_t max_bytes, const operation_options& operation, function_ref<void(std::string_view)> parse);
@@ -485,8 +486,8 @@ public:
     // metadata remains available through this push until it is destroyed.
     // An operation timeout or stop request ends only this wait for the head
     // with http_client_error (errc::timed_out / operation_canceled); a later response() retries.
-    [[nodiscard]] scoped_task<http_client_response> response(operation_options operation = {}) &;
-    scoped_task<http_client_response> response(operation_options = {}) && = delete;
+    [[nodiscard]] task<http_client_response> response(operation_options operation = {}) &;
+    task<http_client_response> response(operation_options = {}) && = delete;
 
 private:
     friend class detail::http_client_pool;
@@ -511,10 +512,10 @@ public:
     http_client_request_body_writer(const http_client_request_body_writer&) = delete;
     http_client_request_body_writer& operator=(const http_client_request_body_writer&) = delete;
     // Owns `bytes` before returning; exact std::string rvalues move without copying.
-    [[nodiscard]] scoped_task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
-    scoped_task<void> write(outbound_bytes, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
-    scoped_task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    task<void> write(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
+    task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete;
     [[nodiscard]] bool complete() const noexcept;
     // Whether write() and finish() may still start: false once the content ended
     // or finish() started, after abandon(), and once the exchange stopped the
@@ -557,8 +558,8 @@ public:
     // Waits for the final head. An operation timeout or stop request ends only
     // this wait with http_client_error (errc::timed_out / operation_canceled); a later
     // response() retries, and the upload lane is unaffected.
-    [[nodiscard]] scoped_task<http_client_response> response(operation_options operation = {}) &;
-    scoped_task<http_client_response> response(operation_options = {}) && = delete;
+    [[nodiscard]] task<http_client_response> response(operation_options operation = {}) &;
+    task<http_client_response> response(operation_options = {}) && = delete;
 
 private:
     friend class detail::http_client_pool;
@@ -591,16 +592,16 @@ public:
     // Migrates existing authenticated HTTP/3 sessions only, without reconnect or
     // replay. Cancellation and the tighter of operation/connect timeout cover
     // handshake confirmation, CID availability and path validation together.
-    [[nodiscard]] scoped_task<void> migrate(std::string_view local_address, std::uint16_t port = 0) const;
+    [[nodiscard]] task<void> migrate(std::string_view local_address, std::uint16_t port = 0) const;
     [[nodiscard]] http_client_stats stats() const;
     [[nodiscard]] std::vector<http_client_endpoint_address> dns_snapshot() const;
     void update_dns(argument_list<http_client_endpoint_address> addresses) const;
-    [[nodiscard]] scoped_task<void> refresh_dns() const;
+    [[nodiscard]] task<void> refresh_dns() const;
     // Non-destructive DNS resolution: resolves the client's dial host (or a
     // specified host) into a sorted, deduplicated IP address list without
     // retiring existing active connections or WebSockets.
-    [[nodiscard]] scoped_task<std::vector<ip_address>> resolve_dns(operation_options options = {}) const;
-    [[nodiscard]] scoped_task<std::vector<ip_address>> resolve_dns(std::string_view host, operation_options options = {}) const;
+    [[nodiscard]] task<std::vector<ip_address>> resolve_dns(operation_options options = {}) const;
+    [[nodiscard]] task<std::vector<ip_address>> resolve_dns(std::string_view host, operation_options options = {}) const;
     [[nodiscard]] bool close_connection(std::uint64_t id) const;
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() const;
     [[nodiscard]] std::optional<http_client_push> next_push() const;
@@ -617,7 +618,7 @@ private:
     friend class http_client_websocket_request;
     friend class detail::http_client_registry;
     friend class detail::http_client_state;
-    friend class detail::worker_client_registry_view;
+    friend class worker_client_registry_view;
     http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope) noexcept;
     http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope, operation_options options) noexcept;
     [[nodiscard]] http_client_ref bind_caller_scope(::ruvia::operation_scope& scope, const stop_token& host_stop) && noexcept;
@@ -710,12 +711,12 @@ public:
     http_client_request&& redirects(std::size_t maximum) && {
         return std::move(redirects(maximum));
     }
-    [[nodiscard]] scoped_task<http_client_response> send() &&;
-    scoped_task<http_client_response> send() & = delete;
-    [[nodiscard]] scoped_task<http_client_exchange> upload(http_client_upload_config config = {}) &&;
-    scoped_task<http_client_exchange> upload(http_client_upload_config = {}) & = delete;
-    [[nodiscard]] scoped_task<http_client_tunnel_result> connect(http_client_tunnel_config config = {}) &&;
-    scoped_task<http_client_tunnel_result> connect(http_client_tunnel_config = {}) & = delete;
+    [[nodiscard]] task<http_client_response> send() &&;
+    task<http_client_response> send() & = delete;
+    [[nodiscard]] task<http_client_exchange> upload(http_client_upload_config config = {}) &&;
+    task<http_client_exchange> upload(http_client_upload_config = {}) & = delete;
+    [[nodiscard]] task<http_client_tunnel_result> connect(http_client_tunnel_config config = {}) &&;
+    task<http_client_tunnel_result> connect(http_client_tunnel_config = {}) & = delete;
 
 private:
     friend class http_client_ref;
@@ -767,8 +768,8 @@ public:
     http_client_connect_request&& target(std::string_view value) && {
         return std::move(target(value));
     }
-    [[nodiscard]] scoped_task<http_client_tunnel_result> open(http_client_tunnel_config config = {}) &&;
-    scoped_task<http_client_tunnel_result> open(http_client_tunnel_config = {}) & = delete;
+    [[nodiscard]] task<http_client_tunnel_result> open(http_client_tunnel_config config = {}) &&;
+    task<http_client_tunnel_result> open(http_client_tunnel_config = {}) & = delete;
 
 private:
     friend class http_client_ref;
@@ -809,8 +810,8 @@ public:
     // Worker-local 发布；调用时拥有配置，await 在 blocking_pool 准备 TLS 后原子替换。
     // 无 TLS 文件准备时无需 blocking_pool；取消或准备失败不改变既有 alias。
     // 旧池取消并 join，最后一个旧句柄/冷操作释放后回收；其他 alias 不变。
-    [[nodiscard]] scoped_task<void> upsert(const http_client_config& config, operation_options options = {}) &;
-    scoped_task<void> upsert(const http_client_config&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options = {}) &;
+    task<void> upsert(const http_client_config&, operation_options = {}) && = delete;
     [[nodiscard]] bool remove(std::string_view alias) &;
     bool remove(std::string_view) && = delete;
 
@@ -878,8 +879,8 @@ public:
         return std::move(max_message_bytes(limit));
     }
     // Connect and request deadlines bound opening only, not the session lifetime.
-    [[nodiscard]] scoped_task<websocket> connect() &&;
-    scoped_task<websocket> connect() & = delete;
+    [[nodiscard]] task<websocket> connect() &&;
+    task<websocket> connect() & = delete;
 
 private:
     friend class http_client_ref;

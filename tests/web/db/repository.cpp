@@ -1669,9 +1669,9 @@ static_assert(incrementable_field<decltype(entity_type::column<"id">())>);
 
 template <typename executor_type>
 concept accepts_direct_query = requires(executor_type&& executor, const db_query& query) {
-    { std::forward<executor_type>(executor).query(query) } -> std::same_as<scoped_task<db_rows>>;
-    { std::forward<executor_type>(executor).execute(query) } -> std::same_as<scoped_task<db_exec_result>>;
-    { std::forward<executor_type>(executor).query_and_count(query, query) } -> std::same_as<scoped_task<std::pair<db_rows, std::uint64_t>>>;
+    { std::forward<executor_type>(executor).query(query) } -> std::same_as<task<db_rows>>;
+    { std::forward<executor_type>(executor).execute(query) } -> std::same_as<task<db_exec_result>>;
+    { std::forward<executor_type>(executor).query_and_count(query, query) } -> std::same_as<task<std::pair<db_rows, std::uint64_t>>>;
 };
 static_assert(accepts_direct_query<const db_executor&>);
 static_assert(accepts_direct_query<db_executor>);

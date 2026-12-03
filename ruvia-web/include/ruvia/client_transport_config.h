@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 #include "ruvia/tls_config.h"
@@ -65,5 +66,22 @@ struct client_tcp_config final {
     tcp_no_delay_policy no_delay_{tcp_no_delay_policy::enable};
     tcp_keep_alive_policy keep_alive_{tcp_keep_alive_policy::enable};
 };
+
+inline void validate_client_tcp_config(const client_tcp_config& config) {
+    switch (config.no_delay_) {
+        case tcp_no_delay_policy::system_default:
+        case tcp_no_delay_policy::enable:
+            break;
+        default:
+            throw std::invalid_argument("TCP no-delay policy is invalid");
+    }
+    switch (config.keep_alive_) {
+        case tcp_keep_alive_policy::system_default:
+        case tcp_keep_alive_policy::enable:
+            break;
+        default:
+            throw std::invalid_argument("TCP keepalive policy is invalid");
+    }
+}
 
 }  // namespace ruvia

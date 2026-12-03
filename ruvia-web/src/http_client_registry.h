@@ -41,7 +41,7 @@ public:
     // Owns inputs immediately; TLS files are prepared off-worker before the
     // atomic publication. Shutdown joins started preparation, and discarded
     // cold operations cannot publish. Removed pools retain only live borrows.
-    [[nodiscard]] scoped_task<void> upsert(const http_client_config& config, operation_options options = {});
+    [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options = {});
     [[nodiscard]] bool remove(std::string_view alias);
 
     void close_now() noexcept;

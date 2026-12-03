@@ -44,28 +44,28 @@
 
 ```mermaid
 flowchart TB
-    subgraph db ["ruvia-db (ruvia::db) — 可选数据访问与存储层"]
+    subgraph db ["ruvia-db (target ruvia::db) — 可选数据访问与存储层"]
         d_sql["SQL 连接池 / 事务 / 迁移 / 跨方言 AST & DDL / pg_* 方言 / 关系型 ORM / 查询缓存"]
-        d_redis["Redis 连接池 / RediSearch ORM / redis_session_middleware / 自由函数宿主集成"]
+        d_redis["Redis 连接池 / RediSearch ORM / redis_session_middleware / .install(...) 宿主接入"]
     end
-    subgraph web ["ruvia-web (ruvia::web) — 纯 Web 应用框架与异步 I/O 驱动（零 DB/Redis 依赖与宏）"]
+    subgraph web ["ruvia-web (target ruvia::web) — 纯 Web 应用框架与异步 I/O 驱动（零 DB/Redis 依赖与宏）"]
         w_app["路由 / 中间件 / 请求绑定 / Session 抽象 / 限流 / 静态文件"]
         w_io["服务端与客户端网络驱动 / TLS & QUIC Crypto (OpenSSL 3.0+) / JWT"]
     end
-    subgraph core ["ruvia-core (ruvia::core) — 独立运行时底座"]
-        c_rt["协程 task / scoped_task / standalone Asio 事件循环 / 单一 steady_timer 最小堆 / stop_token"]
+    subgraph core ["ruvia-core (target ruvia::core) — 独立运行时底座"]
+        c_rt["协程 task / standalone Asio 事件循环 / 单一 steady_timer 最小堆 / stop_token"]
         c_pool["有界通道 / pool_lease_scheduler / blocking_pool / mimalloc 线程堆回收"]
     end
-    subgraph http ["ruvia-http (ruvia::http) — 纯 Sans-I/O 协议引擎"]
+    subgraph http ["ruvia-http (target ruvia::http) — 纯 Sans-I/O 协议引擎"]
         h_proto["HTTP/1.x / HTTP/2 / HTTP/3 / HPACK / QPACK / QUIC / Model & JSON / 内容编码 / Multipart / Range / Cookie / WebSocket / Capsule"]
     end
 
-    db -->|"PUBLIC 链接，零侵入自由函数接入"| web
+    db -->|"PUBLIC 链接，.install(...) 零侵入接入"| web
     web -->|"消费纯值协议计划驱动异步读写与超时"| http
     web -->|"复用事件循环、协程与租约调度"| core
 ```
 
-- **单向无环依赖**：`ruvia-http` 不依赖 `core`、Asio、socket、定时器、OpenSSL 或 mimalloc；`ruvia-core` 不含任何 HTTP/Web、TLS、压缩或数据后端语义；`ruvia-web` 零数据库 / Redis 依赖且不含任何 DB / Redis 条件宏；可选第四层 `ruvia-db` 依赖 `ruvia::web` 与按需启用的 PostgreSQL / MariaDB / hiredis 驱动。
+- **单向无环依赖**：四个 target 公开符号统一位于扁平 `namespace ruvia`；`ruvia-http` 不依赖 `core`、Asio、socket、定时器、OpenSSL 或 mimalloc；`ruvia-core` 不含任何 HTTP/Web、TLS、压缩或数据后端语义；`ruvia-web` 零数据库 / Redis 依赖且不含任何 DB / Redis 条件宏；可选第四层 `ruvia-db` 仅依赖 `ruvia::web` 公开契约与按需启用的 PostgreSQL / MariaDB / hiredis 驱动。
 - **Sans-I/O 协议解耦**：`ruvia-http` 仅在计算期借用输入视图，产出只含纯值状态与区间的协议计划，流控信用以移动唯一、析构自动归还的线性令牌交付。
 - **句柄复用与防 TOCTOU**：静态文件构造期全量内存索引并校验 `device / inode / mtime`，驱动层直接复用构帧阶段已打开并验证身份的原生文件句柄（内联小文件写出前二次校验身份，阻塞池预读复制独立 `fd`）。
 - **链接与安装闭包**：CMake 严禁使用 `file(GLOB)` / `file(GLOB_RECURSE)`，所有源文件、安装公开头、测试与示例路径一律显式写死并按特性开关追加；非 Windows 下 `ruvia-core` 以 `WHOLE_ARCHIVE` 链接静态 `mimalloc-static`，Windows 使用 MSVC 静态运行时与 mimalloc。
@@ -141,7 +141,7 @@ flowchart LR
 
 - **Share-Nothing 与跨线程边界**：`core` 独占线程与事件循环生命周期；跨线程与 `blocking_pool` 仅传独立所有权数据或不可变快照。
 - **锁外执行与防栈递归**：互斥锁内仅交换指针或整链摘取，**用户回调执行、对象移动与析构严格在互斥锁外进行**；同线程移交与唤醒统一延迟至下一轮事件循环防栈递归。
-- **结构化惰性协程**：`ruvia::task<T>` 为 8 字节指针大小（`sizeof(void*)`）且仅允许右值 `co_await`，`operation_scope::attach` 返回 `scoped_task<T>`，冷任务移至最终宿主才标运行态，挂起与完成竞争由 `suspend_race_state` 原子裁决，交付回调前先回收协程帧；已启动任务取消后必须 `co_await / join`（`root_task` 被放弃时将未消费异常路由至 failure sink）；作用域与投递闭包挂载防重入及析构守卫。
+- **结构化惰性协程**：`ruvia::task<T>` 固定为 8 字节指针大小（`sizeof(void*)`）且仅允许右值 `co_await`，`operation_scope::attach` 在协程帧前缀内挂接作用域并返回同一 `task<T>`，冷任务移至最终宿主才标运行态，挂起与完成竞争由 `suspend_race_state` 原子裁决，交付回调前先回收协程帧；已启动任务取消后必须 `co_await / join`（`root_task` 被放弃时将未消费异常路由至 failure sink）；作用域与投递闭包挂载防重入及析构守卫。
 - **多源取消与等待槽唤醒**：`stop_group` 跨线程取消经持有可分离指针与 `operation_id / generation` 的轻量代理投递；等待槽在持锁期间完成结果转移、置零代际解链与唤醒。
 - **连接池流水线与脏连接淘汰**：连接池预分配槽位；共享流水线遇更早独占请求或队首放弃（`stalled`）时停止并入防饥饿，无进展超时跨读者交接连续计量，非读者取消由后续读者静默吸收孤儿结果；**任何超时、取消、I/O 异常、半关闭或未捕获退出必须在释放租约前立即关闭并淘汰底层连接**。
 - **两阶段启动**：`start()`（绑定监听端点，拒绝重复端点）$\rightarrow$ `serve()`（全员 barrier 后发起 accept）。
@@ -189,8 +189,8 @@ sequenceDiagram
 - **控制器与中间件**：`final` 中间件三态 `next` 强制 single-shot，`use_at` 按归一化完整路径段匹配；`controller`、中间件与 `use_worker_state` 保持 per-worker。
 - **响应提交与流式关连**：HSTS 仅限 `https`，`session` 在响应头 commit 时轮换 ID；一旦提交流式或升级输出，下游异常必须重抛并关闭连接。
 - **Model Schema 与 ORM**：字段必填、可选、可空、默认值与清空语义正交独立；ORM 与直接查询路线独立，映射结果递归拥有数据，分页关联加载经根主键子查询复用外层 `WITH`。
-- **数据库驱动与事务**：严禁持有数据库事务或锁等待远程网络 I/O；建连前异步预解析地址（PG 生成平行 `host / hostaddr`），预处理缓存“二次命中才 prepare”与代际 LRU 淘汰；PG `PQflush` 期间同步 `PQconsumeInput` 防死锁，MariaDB 禁 `LOCAL INFILE` 并释放 >64 KiB 宽列缓冲；事务内独占连接且禁读写共享查询缓存，流式结果在四个出口精确归还连接一次，迁移限单语句且只追加。
-- **Redis 与查询缓存（`RUVIAQC`）**：常规池与阻塞池物理隔离，ORM Lua 写前先校验类型与必填字段；`RUVIAQC` 查询缓存对八元组算 SHA-256 并按形状分键失效（取消或停机立即上抛）。
+- **数据库驱动与事务**：严禁持有数据库事务或锁等待远程网络 I/O；建连前异步预解析地址（PG 生成平行 `host / hostaddr`），MariaDB 含参语句全走原生 `MYSQL_STMT` 二进制协议（可缓存语句首次命中即缓存，不可缓存语句执行后立即关闭），PG 与无参语句“二次命中才 prepare”并按代际 LRU 淘汰；PG `PQflush` 期间同步 `PQconsumeInput` 防死锁，MariaDB 禁 `LOCAL INFILE` 并释放 >64 KiB 宽列缓冲；事务内独占连接且禁读写共享查询缓存，流式结果在四个出口精确归还连接一次，迁移限单语句且只追加。
+- **Redis 与查询缓存（`RUVIAQC`）**：常规池支持共享连接自动流水线合并并与阻塞池物理隔离，ORM Lua 写前先校验类型与必填字段；`RUVIAQC` 查询缓存对八元组算 SHA-256、保留标量类型编码并按形状分键失效（取消或停机立即上抛）。
 
 ---
 

@@ -60,18 +60,25 @@ public:
     [[nodiscard]] bool await_ready();
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
     [[nodiscard]] wait_result<std::size_t> await_resume();
+    void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
+        on_leave_ = callback;
+        on_leave_context_ = context;
+    }
 
 private:
     friend class pool_lease_scheduler;
 
     pool_lease_acquire_operation(pool_lease_scheduler::impl_type& owner_value, operation_options options) noexcept;
     void cancel_registrations() noexcept;
+    void notify_leave() noexcept;
     [[nodiscard]] std::coroutine_handle<> resolve(wait_result<std::size_t> result_value) noexcept;
     void on_end(wait_status status) noexcept;
 
     pool_lease_scheduler::impl_type* owner_;
     pool_lease_acquire_operation* previous_{nullptr};
     pool_lease_acquire_operation* next_{nullptr};
+    void (*on_leave_)(void*) noexcept {nullptr};
+    void* on_leave_context_{nullptr};
     wait_bounds bounds_;
     suspend_race_state<wait_result<std::size_t>> completion_;
     std::uint64_t waiter_id_{0};

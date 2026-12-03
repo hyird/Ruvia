@@ -2,14 +2,15 @@ set(ruvia_web_sources
     src/app.cpp
     src/app_run.cpp
     src/app_runtime_control.cpp
+    src/asio_ip_endpoint.cpp
     src/client_happy_eyeballs.cpp
-    src/client_host_resolver.cpp
     src/client_tcp_transport.cpp
     src/client_tls.cpp
     src/connection_scanner.cpp
     src/context.cpp
     src/controller.cpp
     src/crypto.cpp
+    src/dns_resolver.cpp
     src/document_root_publisher.cpp
     src/env.cpp
     src/file_response.cpp
@@ -31,6 +32,7 @@ set(ruvia_web_sources
     src/http_server.cpp
     src/http_tunnel.cpp
     src/http_tunnel_session.cpp
+    src/jwt.cpp
     src/middleware.cpp
     src/rate_limiting.cpp
     src/request_stream.cpp
@@ -50,6 +52,7 @@ set(ruvia_web_sources
     src/tcp_client.cpp
     src/test_app.cpp
     src/tls.cpp
+    src/tls_client_hello.cpp
     src/tls_server.cpp
     src/web_worker_runtime.cpp
     src/websocket.cpp
@@ -71,9 +74,6 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_session.cpp
     )
 endif()
-if(RUVIA_ENABLE_JWT)
-    list(APPEND ruvia_web_sources src/jwt.cpp)
-endif()
 
 add_library(ruvia-web STATIC ${ruvia_web_sources})
 
@@ -92,15 +92,13 @@ target_link_libraries(ruvia-web
 )
 target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 
-if(RUVIA_ENABLE_JWT)
-    target_compile_definitions(ruvia-web PUBLIC RUVIA_ENABLE_JWT)
-endif()
-
 ruvia_install_component(ruvia-web web)
 
 set(ruvia_web_headers
     include/ruvia/app.h
     include/ruvia/asio_ip_endpoint.h
+    include/ruvia/client_tcp_transport.h
+    include/ruvia/client_tls.h
     include/ruvia/client_transport_config.h
     include/ruvia/connection_transport.h
     include/ruvia/context.h
@@ -114,6 +112,8 @@ set(ruvia_web_headers
     include/ruvia/http_server.h
     include/ruvia/http_tunnel.h
     include/ruvia/inbound_buffer.h
+    include/ruvia/jwt.h
+    include/ruvia/jwt_model.h
     include/ruvia/middleware.h
     include/ruvia/model_binding.h
     include/ruvia/rate_limiting.h
@@ -128,16 +128,12 @@ set(ruvia_web_headers
     include/ruvia/tcp_client.h
     include/ruvia/test_app.h
     include/ruvia/tls_certificate_store.h
+    include/ruvia/tls_client_hello.h
     include/ruvia/tls_config.h
     include/ruvia/web_worker.h
     include/ruvia/websocket.h
+    include/ruvia/worker_capability.h
     include/ruvia/worker_services.h
 )
-if(RUVIA_ENABLE_JWT)
-    list(APPEND ruvia_web_headers
-        include/ruvia/jwt.h
-        include/ruvia/jwt_model.h
-    )
-endif()
 ruvia_install_public_headers(web ${ruvia_web_headers})
 

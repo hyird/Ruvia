@@ -43,8 +43,6 @@ void validate_db_sql_text(std::string_view sql);
 
 namespace detail {
 
-struct request_io_metrics;
-
 class db_query_cache_state;
 
 // Where a plan's statements run: a pooled connection, or the slot an open

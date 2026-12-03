@@ -486,7 +486,7 @@ TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
         }
         return true;
     });
-    EXPECT_FALSE(error.has_value());
+    EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
     EXPECT_EQ(status, "400");
     EXPECT_TRUE(version);
     EXPECT_FALSE(encoded);

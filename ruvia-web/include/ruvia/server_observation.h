@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -34,6 +37,92 @@ struct connection_failure_record_access;
 struct access_log_attribute final {
     std::string_view key_{};
     std::string_view value_{};
+};
+
+// Cumulative count and elapsed duration (microseconds) of outbound I/O
+// operations under one static category name (such as "db", "redis", "http")
+// executed within a single downstream HTTP request.
+struct outbound_io_metric final {
+    std::string_view category_{};
+    std::uint64_t count_{0};
+    std::uint64_t duration_micros_{0};
+};
+
+// Fixed-capacity, allocation-free request outbound I/O counter table owned by
+// the request frame and exposed to capability extensions via worker_services.
+class request_io_metrics final {
+public:
+    static constexpr std::size_t max_categories = 8;
+
+    constexpr request_io_metrics() noexcept = default;
+
+    constexpr void record(std::string_view category, std::uint64_t duration_micros) noexcept {
+        if (category.empty()) {
+            return;
+        }
+        for (std::size_t i = 0; i < size_; ++i) {
+            if (entries_[i].category_ == category) {
+                if (entries_[i].count_ < (std::numeric_limits<std::uint64_t>::max)()) {
+                    ++entries_[i].count_;
+                }
+                const auto max_val = (std::numeric_limits<std::uint64_t>::max)();
+                entries_[i].duration_micros_ = max_val - entries_[i].duration_micros_ < duration_micros ? max_val : entries_[i].duration_micros_ + duration_micros;
+                return;
+            }
+        }
+        if (size_ < max_categories) {
+            entries_[size_++] = outbound_io_metric{
+                .category_ = category,
+                .count_ = 1,
+                .duration_micros_ = duration_micros,
+            };
+        }
+    }
+
+    [[nodiscard]] constexpr std::span<const outbound_io_metric> entries() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::span<const outbound_io_metric>(entries_.data(), size_);
+    }
+    std::span<const outbound_io_metric> entries() const&& = delete;
+
+    [[nodiscard]] constexpr outbound_io_metric find(std::string_view category) const noexcept {
+        for (std::size_t i = 0; i < size_; ++i) {
+            if (entries_[i].category_ == category) {
+                return entries_[i];
+            }
+        }
+        return outbound_io_metric{.category_ = category};
+    }
+
+private:
+    std::array<outbound_io_metric, max_categories> entries_{};
+    std::size_t size_{0};
+};
+
+// RAII timer that records one outbound I/O operation into `metrics` under a
+// static `category` name upon scope exit; null `metrics` disables timing.
+class scoped_request_io_timer final {
+public:
+    scoped_request_io_timer(request_io_metrics* metrics, std::string_view category) noexcept :
+        metrics_(metrics),
+        category_(category),
+        started_at_(metrics_ != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+
+    ~scoped_request_io_timer() noexcept {
+        if (metrics_ == nullptr) {
+            return;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started_at_).count();
+        const auto micros = elapsed < 0 ? std::uint64_t{0} : static_cast<std::uint64_t>(elapsed);
+        metrics_->record(category_, micros);
+    }
+
+    scoped_request_io_timer(const scoped_request_io_timer&) = delete;
+    scoped_request_io_timer& operator=(const scoped_request_io_timer&) = delete;
+
+private:
+    request_io_metrics* metrics_{nullptr};
+    std::string_view category_{};
+    std::chrono::steady_clock::time_point started_at_{};
 };
 
 // One terminal response outcome with a committed final status, passed to the
@@ -71,20 +160,17 @@ public:
         return duration_micros_;
     }
 
-    [[nodiscard]] constexpr std::uint64_t db_count() const noexcept {
-        return db_count_;
+    [[nodiscard]] constexpr std::span<const outbound_io_metric> outbound_io() const noexcept {
+        return outbound_io_;
     }
 
-    [[nodiscard]] constexpr std::uint64_t db_duration_micros() const noexcept {
-        return db_duration_micros_;
-    }
-
-    [[nodiscard]] constexpr std::uint64_t redis_count() const noexcept {
-        return redis_count_;
-    }
-
-    [[nodiscard]] constexpr std::uint64_t redis_duration_micros() const noexcept {
-        return redis_duration_micros_;
+    [[nodiscard]] constexpr outbound_io_metric outbound_io(std::string_view category) const noexcept {
+        for (const auto& metric : outbound_io_) {
+            if (metric.category_ == category) {
+                return metric;
+            }
+        }
+        return outbound_io_metric{.category_ = category};
     }
 
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
@@ -117,10 +203,7 @@ private:
         ip_address client_address_{};
         http_status_code status_;
         std::uint64_t duration_micros_;
-        std::uint64_t db_count_{0};
-        std::uint64_t db_duration_micros_{0};
-        std::uint64_t redis_count_{0};
-        std::uint64_t redis_duration_micros_{0};
+        std::span<const outbound_io_metric> outbound_io_{};
         std::uint64_t bytes_sent_{0};
         std::string_view route_pattern_{};
         std::span<const access_log_attribute> attributes_{};
@@ -131,13 +214,10 @@ private:
         path_(fields.path_),
         route_pattern_(fields.route_pattern_),
         attributes_(fields.attributes_),
+        outbound_io_(fields.outbound_io_),
         remote_address_(fields.remote_address_),
         client_address_(fields.client_address_),
         duration_micros_(fields.duration_micros_),
-        db_count_(fields.db_count_),
-        db_duration_micros_(fields.db_duration_micros_),
-        redis_count_(fields.redis_count_),
-        redis_duration_micros_(fields.redis_duration_micros_),
         bytes_sent_(fields.bytes_sent_),
         status_(fields.status_),
         known_method_(fields.known_method_),
@@ -147,13 +227,10 @@ private:
     std::string_view path_;
     std::string_view route_pattern_{};
     std::span<const access_log_attribute> attributes_{};
+    std::span<const outbound_io_metric> outbound_io_{};
     ip_address remote_address_{};
     ip_address client_address_{};
     std::uint64_t duration_micros_;
-    std::uint64_t db_count_{0};
-    std::uint64_t db_duration_micros_{0};
-    std::uint64_t redis_count_{0};
-    std::uint64_t redis_duration_micros_{0};
     std::uint64_t bytes_sent_{0};
     http_status_code status_;
     http_known_method known_method_;

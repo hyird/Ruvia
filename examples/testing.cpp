@@ -12,8 +12,8 @@
 
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 #include "ruvia/test_app.h"
 
 RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::string));

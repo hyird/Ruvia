@@ -23,8 +23,8 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 #include "ruvia/streaming.h"
 
 RUVIA_MODEL(surface_json_message, RUVIA_OPTIONAL_FIELD(message, ruvia::string));

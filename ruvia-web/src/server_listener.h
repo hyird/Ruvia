@@ -28,6 +28,7 @@
 #include "connection_lifecycle.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/event_loop.h"

@@ -22,9 +22,11 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
-#include "ruvia/model.h"
+#include "ruvia/json_value.h"
+#include "ruvia/model_schema.h"
 #include "ruvia/model_value.h"
 
 namespace ruvia {
@@ -907,6 +909,34 @@ void append_entity_json_scalar_or_array(std::string& output, const value_type& v
         append_json_string(output, value);
     } else if constexpr (std::is_same_v<value_type, bytes>) {
         append_model_binary(output, value.view(), binary_encoding);
+    } else if constexpr (std::is_same_v<value_type, bool>) {
+        output.append(value ? "true" : "false");
+    } else if constexpr (is_model_integer<value_type>) {
+        append_decimal(output, value);
+    } else if constexpr (is_model_floating<value_type>) {
+        if (!std::isfinite(value)) {
+            output.append("null");
+            return;
+        }
+        append_number(output, value, "JSON number cannot be formatted");
+    } else if constexpr (is_ruvia_uuid<value_type> || is_ruvia_decimal<value_type>) {
+        output.push_back('"');
+        value.append_to(output);
+        output.push_back('"');
+    } else if constexpr (is_chrono_timestamp<value_type>) {
+        output.push_back('"');
+        append_rfc3339(output, value);
+        output.push_back('"');
+    } else if constexpr (is_civil_date<value_type>) {
+        output.push_back('"');
+        append_civil_date(output, value);
+        output.push_back('"');
+    } else if constexpr (is_ruvia_enum<value_type>) {
+        append_json_string(output, to_enum_string(value));
+    } else if constexpr (is_ruvia_string<value_type>) {
+        append_json_string(output, value.view());
+    } else if constexpr (is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>) {
+        output.append(value.view());
     } else if constexpr (is_optional<value_type>::value) {
         if (!value) {
             output.append("null");
@@ -922,14 +952,14 @@ void append_entity_json_scalar_or_array(std::string& output, const value_type& v
             }
             first = false;
             if constexpr (std::is_same_v<typename is_std_vector<value_type>::value_type, bool>) {
-                append_json_value(output, static_cast<bool>(item));
+                output.append(static_cast<bool>(item) ? "true" : "false");
             } else {
                 append_entity_json_scalar_or_array(output, item, binary_encoding);
             }
         }
         output.push_back(']');
     } else {
-        append_json_value(output, value);
+        static_assert(always_false<value_type>, "unsupported entity JSON column type");
     }
 }
 
@@ -1098,13 +1128,15 @@ template <typename field_type, typename source_type>
 template <writable_entity entity_type, typename model_type>
     requires detail::is_model<model_type>
 void apply_model_patch(entity_type& target, const model_type& patch) {
-    auto staged = target.clone();
+    using columns_type = typename entity_type::columns_type;
+    using staged_storage_type = typename detail::entity_storage_from_tuple<columns_type>::type;
+    staged_storage_type staged{};
     detail::model::visit_model_fields(patch, detail::model::model_access::schema<model_type>(), [&](const auto& descriptor, const auto& slot) {
         using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
         constexpr auto field_name = descriptor_type::source_name;
-        constexpr auto col_index = detail::descriptor_index<typename entity_type::columns_type, field_name>();
-        if constexpr (col_index < std::tuple_size_v<typename entity_type::columns_type>) {
-            using column_type = std::tuple_element_t<col_index, typename entity_type::columns_type>;
+        constexpr auto col_index = detail::descriptor_index<columns_type, field_name>();
+        if constexpr (col_index < std::tuple_size_v<columns_type>) {
+            using column_type = std::tuple_element_t<col_index, columns_type>;
             if constexpr (detail::is_patchable_entity_column<column_type>()) {
                 if (!slot.is_present()) {
                     return;
@@ -1125,7 +1157,20 @@ void apply_model_patch(entity_type& target, const model_type& patch) {
             }
         }
     });
-    target = std::move(staged);
+    detail::for_each_descriptor<columns_type>([&]<typename column_type, std::size_t> {
+        if constexpr (detail::is_patchable_entity_column<column_type>()) {
+            if (!staged.template is_set<column_type::name>()) {
+                return;
+            }
+            if (staged.template is_null<column_type::name>()) {
+                if constexpr (column_type::options.nullable_) {
+                    target.template set_null<column_type::name>();
+                }
+                return;
+            }
+            target.template set<column_type::name>(std::move(staged).template take<column_type::name>());
+        }
+    });
 }
 
 // Maps set columns (and loaded relations on db_entity) of `source` into a RUVIA_MODEL.

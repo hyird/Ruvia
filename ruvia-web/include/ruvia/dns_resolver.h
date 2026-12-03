@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -18,6 +19,7 @@
 #include <asio/ip/tcp.hpp>
 
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -84,6 +86,33 @@ namespace detail {
         label_start = end + 1;
     }
     return !(saw_dot && labels == 4 && all_labels_numeric);
+}
+
+[[nodiscard]] inline bool is_client_ip_address(std::string_view host) noexcept {
+    return is_valid_http_ipv4_literal(host) || is_valid_http_ipv6_literal(host);
+}
+
+[[nodiscard]] bool client_host_needs_lookup(std::string_view host);
+void require_client_host_lookup(std::string_view host, const worker_ref& worker);
+
+inline void validate_client_origin_host(std::string_view host, const char* empty_message, const char* invalid_message) {
+    if (host.empty()) {
+        throw std::invalid_argument(empty_message);
+    }
+    std::size_t colon_count = 0;
+    for (const auto ch : host) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte <= 0x20 || byte == 0x7F || byte == '/' || byte == '\\' || byte == '[' || byte == ']') {
+            throw std::invalid_argument(invalid_message);
+        }
+        colon_count += byte == ':' ? 1 : 0;
+    }
+    if (colon_count == 1) {
+        throw std::invalid_argument(invalid_message);
+    }
+    if (!is_client_ip_address(host) && !is_valid_dns_host(host)) {
+        throw std::invalid_argument(invalid_message);
+    }
 }
 
 struct dns_resolve_result final {

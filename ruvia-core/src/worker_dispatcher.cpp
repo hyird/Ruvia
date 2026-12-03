@@ -77,20 +77,12 @@ void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
     if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
         return nullptr;
     }
-    std::vector<std::shared_ptr<worker_dispatcher>> candidates;
-    {
-        const std::lock_guard lock(external_runner_mutex());
-        const auto& runners = external_runners();
-        candidates.reserve(runners.size());
-        for (const auto& entry : runners) {
-            if (auto locked = entry.lock()) {
-                candidates.push_back(std::move(locked));
+    const std::lock_guard lock(external_runner_mutex());
+    for (const auto& entry : external_runners()) {
+        if (auto locked = entry.lock()) {
+            if (locked->attached() && locked->io_context().get_executor().running_in_this_thread()) {
+                return locked;
             }
-        }
-    }
-    for (auto& candidate : candidates) {
-        if (candidate->is_current()) {
-            return std::move(candidate);
         }
     }
     return nullptr;

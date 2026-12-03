@@ -209,10 +209,7 @@ void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_a
             .client_address_ = entry.client_address_,
             .status_ = entry.status_,
             .duration_micros_ = access_log_record_access::duration_since(entry.start_),
-            .db_count_ = entry.io_metrics_.db_count_,
-            .db_duration_micros_ = entry.io_metrics_.db_duration_micros_,
-            .redis_count_ = entry.io_metrics_.redis_count_,
-            .redis_duration_micros_ = entry.io_metrics_.redis_duration_micros_,
+            .outbound_io_ = entry.io_metrics_.entries(),
         }));
     }
     reset();

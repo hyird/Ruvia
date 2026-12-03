@@ -22,7 +22,6 @@ if(RUVIA_ENABLE_MARIADB)
     list(APPEND ruvia_db_sources
         src/mariadb_driver.cpp
         src/mariadb_prepared.cpp
-        src/mariadb_sql_text.cpp
     )
 endif()
 if(RUVIA_ENABLE_POSTGRESQL)
@@ -44,11 +43,7 @@ endif()
 add_library(ruvia-db STATIC ${ruvia_db_sources})
 
 ruvia_configure_library(ruvia-db db)
-target_include_directories(ruvia-db
-    PRIVATE
-        "${PROJECT_SOURCE_DIR}/internal"
-        "${PROJECT_SOURCE_DIR}/ruvia-web/src"
-)
+target_include_directories(ruvia-db PRIVATE "${PROJECT_SOURCE_DIR}/internal")
 
 target_link_libraries(ruvia-db
     PUBLIC

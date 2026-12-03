@@ -460,25 +460,25 @@ public:
     // throw std::invalid_argument.
     // Server body timeouts still apply. This copyable handle's operations
     // borrow the context, not the handle.
-    [[nodiscard]] scoped_task<std::string_view> body_text(operation_options operation = {}) const;
-    [[nodiscard]] scoped_task<std::span<const std::byte>> body_bytes(operation_options operation = {}) const;
-    [[nodiscard]] scoped_task<std::string> collect_body(operation_options operation = {}) const;
-    [[nodiscard]] scoped_task<void> discard_body(operation_options operation = {}) const;
+    [[nodiscard]] task<std::string_view> body_text(operation_options operation = {}) const;
+    [[nodiscard]] task<std::span<const std::byte>> body_bytes(operation_options operation = {}) const;
+    [[nodiscard]] task<std::string> collect_body(operation_options operation = {}) const;
+    [[nodiscard]] task<void> discard_body(operation_options operation = {}) const;
 
     // Typed optional parsing with schema and field-rule validation. Only a
     // media-type mismatch yields nullopt; selected but malformed input throws
     // HTTP 400, and rule violations throw an http_error carrying the issues.
     // Include model_binding.h where json_if() or form_if() is called.
     template <typename t_type>
-    [[nodiscard]] scoped_task<std::optional<t_type>> json_if(operation_options operation = {}) const;
+    [[nodiscard]] task<std::optional<t_type>> json_if(operation_options operation = {}) const;
     template <typename t_type>
-    [[nodiscard]] scoped_task<std::optional<t_type>> form_if(operation_options operation = {}) const;
+    [[nodiscard]] task<std::optional<t_type>> form_if(operation_options operation = {}) const;
 
     // Multipart remains a flat protocol representation, without dotted paths
     // or implicit array/group interpretation. multipart() buffers the content
     // and decodes a supported Content-Encoding; the streamed forms are
     // context::request_body() and context::request_multipart().
-    [[nodiscard]] scoped_task<std::vector<multipart_part>> multipart(operation_options operation = {}) const;
+    [[nodiscard]] task<std::vector<multipart_part>> multipart(operation_options operation = {}) const;
 
 private:
     friend class context;
@@ -617,8 +617,8 @@ public:
     // the request (HTTP/2, HTTP/3: the stream; HTTP/1: the connection) and
     // throws std::system_error (timed_out or operation_canceled); a stop
     // requested before the operation starts sends nothing.
-    [[nodiscard]] scoped_task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &;
-    scoped_task<void> inform(const http_interim_response_head&, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &;
+    task<void> inform(const http_interim_response_head&, operation_options = {}) && = delete;
 
     // Queues a promised request on this HTTP/2 connection. False means the
     // peer disabled push or its stream capacity cannot admit the promise.
@@ -784,8 +784,8 @@ public:
     // head.status_ is the status of a full-body answer (200 when unset);
     // conditional and range answers keep their own status. head is copied
     // before the task is returned.
-    [[nodiscard]] scoped_task<http_response> file(file_response_options options, response_options head = {}) &;
-    scoped_task<http_response> file(file_response_options, response_options = {}) && = delete;
+    [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) &;
+    task<http_response> file(file_response_options, response_options = {}) && = delete;
 
     // relative_path_ is a decoded file path below the root, such as
     // request().param("*") of a wildcard route; it is never percent-decoded again.
@@ -793,10 +793,10 @@ public:
     // segment, an absolute path, or a NUL is 403 -- rejected, never resolved,
     // whichever parameter it came from -- and an unindexed name 404. A file
     // that is no longer the indexed one is 500 static_file_changed.
-    [[nodiscard]] scoped_task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {}) &;
-    scoped_task<http_response> static_file(const static_root&, static_file_response_options, response_options = {}) && = delete;
+    [[nodiscard]] task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {}) &;
+    task<http_response> static_file(const static_root&, static_file_response_options, response_options = {}) && = delete;
     // A temporary root would be destroyed before the returned task reads it.
-    scoped_task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete;
+    task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete;
 
 private:
     friend host_type;
@@ -899,8 +899,8 @@ public:
 
     // Re-enter the immutable route table on this worker. Authentication,
     // validation and middleware run in a fresh request context.
-    [[nodiscard]] scoped_task<dispatch_response> dispatch(dispatch_options options) &;
-    scoped_task<dispatch_response> dispatch(dispatch_options) && = delete;
+    [[nodiscard]] task<dispatch_response> dispatch(dispatch_options options) &;
+    task<dispatch_response> dispatch(dispatch_options) && = delete;
     [[nodiscard]] bool is_subrequest() const noexcept;
 
     // Builds a request path from a registered route pattern; the pattern is
@@ -940,8 +940,8 @@ public:
     void respond(http_response&& response) &;
     void respond(http_response&&) && = delete;
 
-    [[nodiscard]] scoped_task<http_response> invoke_not_found() &;
-    scoped_task<http_response> invoke_not_found() && = delete;
+    [[nodiscard]] task<http_response> invoke_not_found() &;
+    task<http_response> invoke_not_found() && = delete;
 
 private:
     [[nodiscard]] context& exchange_context() noexcept {
@@ -961,7 +961,7 @@ private:
 
     [[nodiscard]] std::string& decoded_body() const;
     [[nodiscard]] detail::context_request_storage& request_storage() const;
-    [[nodiscard]] detail::worker_services services() const noexcept;
+    [[nodiscard]] ruvia::worker_services services() const noexcept;
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
     [[nodiscard]] const detail::context_services& runtime_services() const noexcept;
     void store_response(http_response&& response);

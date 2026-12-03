@@ -16,20 +16,21 @@
 #include <vector>
 
 #include "client_support.h"
+#include "config_validation.h"
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "db_sql_dialect.h"
-#include "io_operation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_sql_scan.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
-#include "startup_config.h"
 
 namespace ruvia {
 namespace detail {
@@ -360,7 +361,7 @@ public:
         db_migration_report report;
 
         auto lock_name = build_migration_lock_name(config);
-        const detail::db_definition databases[] = {detail::db_definition{std::string(detail::default_capability_alias), std::move(config)}};
+        const detail::db_definition databases[] = {detail::db_definition{std::string(default_capability_alias), std::move(config)}};
         detail::db_registry registry(asio_context(loop), loop.worker(), databases);
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
@@ -575,7 +576,7 @@ db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const
     }
     const auto validated_config = detail::validated_db_config(config);
     validate_db_migrator_options(options, validated_config.get().driver_);
-    detail::require_client_host_lookup(validated_config.get().host_, loop.worker());
+    require_client_host_lookup(validated_config.get().host_, loop.worker());
     return storage_owner_type(new storage_type(std::move(loop), validated_config, options), storage_deleter_type{});
 }
 

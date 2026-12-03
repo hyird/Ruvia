@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -145,7 +148,7 @@ private:
 // Each invocation must own the whole transaction (including commit/rollback)
 // and must not perform side effects that cannot safely be repeated.
 template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type>
-    requires(std::same_as<std::invoke_result_t<fn_type&>, task<result_type>> || std::same_as<std::invoke_result_t<fn_type&>, scoped_task<result_type>>)
+    requires std::same_as<std::invoke_result_t<fn_type&>, task<result_type>>
 [[nodiscard]] task<result_type> retry_deadlock(worker_ref worker, stop_token stop, fn_type fn, int max_attempts = 4) {
     if (max_attempts <= 0) {
         throw std::invalid_argument("database retry max_attempts must be positive");
@@ -439,7 +442,34 @@ inline ruvia::bytes db_value::take_bytes() && {
 
 class db_field final {
 private:
-    using storage_type = std::variant<std::monostate, std::string, borrowed_text>;
+    struct signed_scalar_type final {
+        std::int64_t value_{0};
+        std::array<char, 24> text_{};
+        std::uint8_t length_{0};
+    };
+
+    struct unsigned_scalar_type final {
+        std::uint64_t value_{0};
+        std::array<char, 24> text_{};
+        std::uint8_t length_{0};
+    };
+
+    struct double_scalar_type final {
+        double value_{0.0};
+        std::array<char, 32> text_{};
+        std::uint8_t length_{0};
+        bool single_precision_{false};
+    };
+
+    using storage_type = std::variant<
+        std::monostate,
+        std::string,
+        borrowed_text,
+        signed_scalar_type,
+        unsigned_scalar_type,
+        double_scalar_type,
+        bool,
+        ruvia::bytes>;
 
 public:
     db_field(db_field&& other) noexcept;
@@ -448,6 +478,8 @@ public:
     db_field(const db_field&) = delete;
     db_field& operator=(const db_field&) = delete;
 
+    [[nodiscard]] db_value_type type() const noexcept;
+
     [[nodiscard]] std::optional<std::string_view> value() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> value() const&& = delete;
 
@@ -455,13 +487,72 @@ public:
     [[nodiscard]] std::optional<byte_view> bytes() const&& = delete;
 
     [[nodiscard]] bool is_null() const noexcept {
-        return !value().has_value();
+        return std::holds_alternative<std::monostate>(storage_);
     }
     // string_view and byte_view are raw borrows, valid only while this field's row
     // storage remains alive. Repository mapped results instead require db_mapped_value.
     template <detail::text_scalar t_type>
         requires(!std::same_as<t_type, std::string_view>)
     [[nodiscard]] std::optional<t_type> as() const& {
+        if (is_null()) {
+            return std::nullopt;
+        }
+        if (const auto* signed_val = std::get_if<signed_scalar_type>(&storage_)) {
+            if constexpr (detail::is_model_integer<t_type>) {
+                if (!std::in_range<t_type>(signed_val->value_)) {
+                    throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                }
+                return static_cast<t_type>(signed_val->value_);
+            } else if constexpr (std::is_floating_point_v<t_type>) {
+                return static_cast<t_type>(signed_val->value_);
+            } else if constexpr (std::is_same_v<t_type, bool>) {
+                if (signed_val->value_ == 1) {
+                    return true;
+                }
+                if (signed_val->value_ == 0) {
+                    return false;
+                }
+                throw conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean");
+            }
+        } else if (const auto* unsigned_val = std::get_if<unsigned_scalar_type>(&storage_)) {
+            if constexpr (detail::is_model_integer<t_type>) {
+                if (!std::in_range<t_type>(unsigned_val->value_)) {
+                    throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                }
+                return static_cast<t_type>(unsigned_val->value_);
+            } else if constexpr (std::is_floating_point_v<t_type>) {
+                return static_cast<t_type>(unsigned_val->value_);
+            } else if constexpr (std::is_same_v<t_type, bool>) {
+                if (unsigned_val->value_ == 1) {
+                    return true;
+                }
+                if (unsigned_val->value_ == 0) {
+                    return false;
+                }
+                throw conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean");
+            }
+        } else if (const auto* double_val = std::get_if<double_scalar_type>(&storage_)) {
+            if constexpr (std::is_floating_point_v<t_type>) {
+                if (!std::isfinite(double_val->value_)) {
+                    throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number");
+                }
+                const auto narrowed = static_cast<t_type>(double_val->value_);
+                if (!std::isfinite(narrowed)) {
+                    throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                }
+                return narrowed;
+            }
+        } else if (const auto* bool_val = std::get_if<bool>(&storage_)) {
+            if constexpr (std::is_same_v<t_type, bool>) {
+                return *bool_val;
+            } else if constexpr (detail::is_model_integer<t_type>) {
+                return static_cast<t_type>(*bool_val ? 1 : 0);
+            }
+        } else if (const auto* bytes_val = std::get_if<ruvia::bytes>(&storage_)) {
+            if constexpr (std::is_same_v<t_type, ruvia::bytes>) {
+                return bytes_val->clone();
+            }
+        }
         const auto source_value = value();
         if (!source_value) {
             return std::nullopt;
@@ -489,12 +580,23 @@ private:
     friend class db_rows;
 
     struct borrowed_tag_type final {};
+    struct signed_tag_type final {};
+    struct unsigned_tag_type final {};
+    struct double_tag_type final {};
+    struct float_tag_type final {};
+    struct bool_tag_type final {};
 
     db_field() noexcept;
     explicit db_field(std::nullptr_t) noexcept;
     explicit db_field(std::string_view value);
     explicit db_field(std::string&& value) noexcept;
+    explicit db_field(ruvia::bytes&& value) noexcept;
     db_field(borrowed_tag_type, std::string_view value) noexcept;
+    db_field(signed_tag_type, std::int64_t value) noexcept;
+    db_field(unsigned_tag_type, std::uint64_t value) noexcept;
+    db_field(double_tag_type, double value) noexcept;
+    db_field(float_tag_type, float value) noexcept;
+    db_field(bool_tag_type, bool value) noexcept;
     [[nodiscard]] static db_field borrowed(std::string_view value) noexcept;
 
     storage_type storage_;
@@ -541,8 +643,9 @@ private:
     std::span<const std::string> column_names_{};
 };
 
+class request_io_metrics;
+
 namespace detail {
-struct request_io_metrics;
 
 // A database stream or transaction owns one pool lease. Cold guards only
 // register lifetime obligations that forbid destroying their owner; they do
@@ -841,10 +944,10 @@ public:
     // usable. Once started, a timeout or stop request closes the connection --
     // a pooled connection interrupted mid-result is never reused -- and ends
     // the stream with db_error timeout / cancelled.
-    [[nodiscard]] scoped_task<std::optional<db_row>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<db_row>> read(operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> close(operation_options operation = {}) &;
-    scoped_task<void> close(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<db_row>> read(operation_options operation = {}) &;
+    task<std::optional<db_row>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> close(operation_options operation = {}) &;
+    task<void> close(operation_options = {}) && = delete;
 
 private:
     friend class db_executor;
@@ -879,15 +982,15 @@ private:
     // `io_metrics` is the request's counter block, or null outside a request;
     // `request_link` owns the user/request cancellation link of this stream, or
     // is null when one token alone already cancels it.
-    void bind_operation_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link);
+    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link);
     void expire_capability() noexcept;
-    static task<std::optional<db_row>> read_task(detail::request_io_metrics* io_metrics, operation_guard_type operation, std::vector<std::string>& column_names, operation_options operation_value);
-    static task<void> close_task(detail::request_io_metrics* io_metrics, operation_guard_type operation, operation_options operation_value);
+    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, operation_guard_type operation, std::vector<std::string>& column_names, operation_options operation_value);
+    static task<void> close_task(request_io_metrics* io_metrics, operation_guard_type operation, operation_options operation_value);
 
     // Declared before state_: the lease token links through it until state_ dies.
     std::unique_ptr<const linked_operation_options> request_link_;
     state_owner_type state_;
-    detail::request_io_metrics* io_metrics_{nullptr};
+    request_io_metrics* io_metrics_{nullptr};
     ::ruvia::capability_registration<&db_stream_result::expire_capability> registration_;
 };
 
@@ -955,8 +1058,61 @@ struct db_result_access final {
         return db_field::borrowed(value);
     }
 
+    [[nodiscard]] static db_field signed_field(std::int64_t value) noexcept {
+        return db_field(db_field::signed_tag_type{}, value);
+    }
+
+    [[nodiscard]] static db_field unsigned_field(std::uint64_t value) noexcept {
+        return db_field(db_field::unsigned_tag_type{}, value);
+    }
+
+    [[nodiscard]] static db_field double_field(double value) noexcept {
+        return db_field(db_field::double_tag_type{}, value);
+    }
+
+    [[nodiscard]] static db_field float_field(float value) noexcept {
+        return db_field(db_field::float_tag_type{}, value);
+    }
+
+    [[nodiscard]] static db_field bool_field(bool value) noexcept {
+        return db_field(db_field::bool_tag_type{}, value);
+    }
+
+    [[nodiscard]] static db_field bytes_field(byte_view value) {
+        return db_field(ruvia::bytes(value));
+    }
+
+    [[nodiscard]] static db_field bytes_field(ruvia::bytes&& value) noexcept {
+        return db_field(std::move(value));
+    }
+
+    [[nodiscard]] static std::int64_t signed_value(const db_field& field) {
+        return std::get<db_field::signed_scalar_type>(field.storage_).value_;
+    }
+
+    [[nodiscard]] static std::uint64_t unsigned_value(const db_field& field) {
+        return std::get<db_field::unsigned_scalar_type>(field.storage_).value_;
+    }
+
+    [[nodiscard]] static double double_value(const db_field& field) {
+        return std::get<db_field::double_scalar_type>(field.storage_).value_;
+    }
+
+    [[nodiscard]] static bool is_single_precision_double(const db_field& field) noexcept {
+        const auto* scalar = std::get_if<db_field::double_scalar_type>(&field.storage_);
+        return scalar != nullptr && scalar->single_precision_;
+    }
+
+    [[nodiscard]] static bool bool_value(const db_field& field) {
+        return std::get<bool>(field.storage_);
+    }
+
     [[nodiscard]] static bool has_owned_string(const db_field& field) noexcept {
         return std::holds_alternative<std::string>(field.storage_);
+    }
+
+    [[nodiscard]] static bool has_owned_bytes(const db_field& field) noexcept {
+        return std::holds_alternative<ruvia::bytes>(field.storage_);
     }
 
     [[nodiscard]] static std::string take_string(db_field& field) {
@@ -970,6 +1126,19 @@ struct db_result_access final {
             throw conversion_error(conversion_error::code_type::unexpected_null, "database field is NULL");
         }
         return std::string(*view);
+    }
+
+    [[nodiscard]] static ruvia::bytes take_bytes(db_field& field) {
+        if (auto* owned = std::get_if<ruvia::bytes>(&field.storage_)) {
+            auto result = std::move(*owned);
+            field.storage_.template emplace<std::monostate>();
+            return result;
+        }
+        const auto view = field.bytes();
+        if (!view) {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "database field is NULL");
+        }
+        return ruvia::bytes(*view);
     }
 
     [[nodiscard]] static std::span<db_field> row_fields(db_rows& result_value, std::size_t row_index) noexcept {
@@ -1057,8 +1226,8 @@ class db_client_state;
 class db_query_cache_state;
 struct db_query_backend;
 struct db_query_plan;
-[[nodiscard]] db_executor db_from_services(worker_services services);
-[[nodiscard]] db_executor db_from_services(worker_services services, std::string_view alias);
+[[nodiscard]] db_executor db_from_services(ruvia::worker_services services);
+[[nodiscard]] db_executor db_from_services(ruvia::worker_services services, std::string_view alias);
 
 template <bool with_count>
 using db_query_result = std::conditional_t<with_count, std::pair<db_rows, std::uint64_t>, db_rows>;
@@ -1207,90 +1376,90 @@ class db_command_set {
 public:
     // Compiles and owns SQL and bound values before returning the cold task.
     // Pooled reads honor query cache policy; transactions bypass shared caches.
-    [[nodiscard]] scoped_task<db_rows> query(const db_query& query) const&
+    [[nodiscard]] task<db_rows> query(const db_query& query) const&
         requires detail::db_copyable_surface<surface_type>
     {
         return surface().registration_.attach(surface().query_task(query));
     }
-    [[nodiscard]] scoped_task<db_rows> query(const db_query& query) &
+    [[nodiscard]] task<db_rows> query(const db_query& query) &
         requires(!detail::db_copyable_surface<surface_type>)
     {
         return surface().registration_.attach(surface().query_task(query));
     }
-    [[nodiscard]] scoped_task<db_exec_result> execute(const db_query& query) const&
+    [[nodiscard]] task<db_exec_result> execute(const db_query& query) const&
         requires detail::db_copyable_surface<surface_type>
     {
         return execute_query(surface(), query);
     }
-    [[nodiscard]] scoped_task<db_exec_result> execute(const db_query& query) &
+    [[nodiscard]] task<db_exec_result> execute(const db_query& query) &
         requires(!detail::db_copyable_surface<surface_type>)
     {
         return execute_query(surface(), query);
     }
     // The count statement returns one non-NULL uint64-compatible "count" column.
     // Both statements share the operation deadline and transaction lease.
-    [[nodiscard]] scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const&
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const&
         requires detail::db_copyable_surface<surface_type>
     {
         return surface().registration_.attach(surface().query_and_count_task(query, count));
     }
-    [[nodiscard]] scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) &
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) &
         requires(!detail::db_copyable_surface<surface_type>)
     {
         return surface().registration_.attach(surface().query_and_count_task(query, count));
     }
 
-    [[nodiscard]] scoped_task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) const&
+    [[nodiscard]] task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) const&
         requires detail::db_copyable_surface<surface_type>
     {
         return query_statement(surface(), sql, params);
     }
-    [[nodiscard]] scoped_task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) &
+    [[nodiscard]] task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) &
         requires(!detail::db_copyable_surface<surface_type>)
     {
         return query_statement(surface(), sql, params);
     }
-    scoped_task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
-    scoped_task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) & = delete;
+    task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
+    task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) & = delete;
 
-    [[nodiscard]] scoped_task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) const&
+    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) const&
         requires detail::db_copyable_surface<surface_type>
     {
         return execute_statement(surface(), sql, params);
     }
-    [[nodiscard]] scoped_task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) &
+    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) &
         requires(!detail::db_copyable_surface<surface_type>)
     {
         return execute_statement(surface(), sql, params);
     }
-    scoped_task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
-    scoped_task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) & = delete;
+    task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
+    task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) & = delete;
 
     // Bound parameters as ordinary arguments: query(sql, id, name). A caller
     // that already holds a contiguous parameter sequence passes it as a span
     // instead; a span cannot construct a db_value, so it never reaches here.
     template <typename... params_type>
         requires detail::db_copyable_surface<surface_type> && detail::db_parameter_pack<params_type...>
-    [[nodiscard]] scoped_task<db_rows> query(std::string_view sql, params_type&&... params) const& {
+    [[nodiscard]] task<db_rows> query(std::string_view sql, params_type&&... params) const& {
         db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
         return query_statement(surface(), sql, std::span<db_value>(values));
     }
     template <typename... params_type>
         requires(!detail::db_copyable_surface<surface_type>) && detail::db_parameter_pack<params_type...>
-    [[nodiscard]] scoped_task<db_rows> query(std::string_view sql, params_type&&... params) & {
+    [[nodiscard]] task<db_rows> query(std::string_view sql, params_type&&... params) & {
         db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
         return query_statement(surface(), sql, std::span<db_value>(values));
     }
 
     template <typename... params_type>
         requires detail::db_copyable_surface<surface_type> && detail::db_parameter_pack<params_type...>
-    [[nodiscard]] scoped_task<db_exec_result> execute(std::string_view sql, params_type&&... params) const& {
+    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, params_type&&... params) const& {
         db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
         return execute_statement(surface(), sql, std::span<db_value>(values));
     }
     template <typename... params_type>
         requires(!detail::db_copyable_surface<surface_type>) && detail::db_parameter_pack<params_type...>
-    [[nodiscard]] scoped_task<db_exec_result> execute(std::string_view sql, params_type&&... params) & {
+    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, params_type&&... params) & {
         db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
         return execute_statement(surface(), sql, std::span<db_value>(values));
     }
@@ -1302,26 +1471,26 @@ public:
     // driver. A dialect other than the connection's throws std::invalid_argument.
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
         requires detail::db_copyable_surface<surface_type> && (detail::db_parameter<params_type> && ...)
-    [[nodiscard]] scoped_task<db_rows> query(params_type&&... params) const& {
+    [[nodiscard]] task<db_rows> query(params_type&&... params) const& {
         detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
         return query(sql.view(), std::forward<params_type>(params)...);
     }
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
         requires(!detail::db_copyable_surface<surface_type>) && (detail::db_parameter<params_type> && ...)
-    [[nodiscard]] scoped_task<db_rows> query(params_type&&... params) & {
+    [[nodiscard]] task<db_rows> query(params_type&&... params) & {
         detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
         return query(sql.view(), std::forward<params_type>(params)...);
     }
 
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
         requires detail::db_copyable_surface<surface_type> && (detail::db_parameter<params_type> && ...)
-    [[nodiscard]] scoped_task<db_exec_result> execute(params_type&&... params) const& {
+    [[nodiscard]] task<db_exec_result> execute(params_type&&... params) const& {
         detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
         return execute(sql.view(), std::forward<params_type>(params)...);
     }
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
         requires(!detail::db_copyable_surface<surface_type>) && (detail::db_parameter<params_type> && ...)
-    [[nodiscard]] scoped_task<db_exec_result> execute(params_type&&... params) & {
+    [[nodiscard]] task<db_exec_result> execute(params_type&&... params) & {
         detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
         return execute(sql.view(), std::forward<params_type>(params)...);
     }
@@ -1352,12 +1521,12 @@ private:
     {
         return static_cast<surface_reference>(*this);
     }
-    [[nodiscard]] static scoped_task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
-    [[nodiscard]] static scoped_task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
-    [[nodiscard]] static scoped_task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
-    [[nodiscard]] static scoped_task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
+    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
+    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
+    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
+    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
     // Compiled db_query that returns no rows.
-    [[nodiscard]] static scoped_task<db_exec_result> execute_query(surface_reference receiver, const db_query& query);
+    [[nodiscard]] static task<db_exec_result> execute_query(surface_reference receiver, const db_query& query);
 };
 
 // Statement and completion operations are lazy. Inputs are owned before the
@@ -1394,50 +1563,50 @@ public:
     template <typename entity_type>
     db_repository<entity_type> repository() && = delete;
 
-    [[nodiscard]] scoped_task<void> commit(operation_options options = {}) &;
-    scoped_task<void> commit(operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> rollback(operation_options options = {}) &;
-    scoped_task<void> rollback(operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> savepoint(std::string_view name, operation_options options = {}) &;
-    scoped_task<void> savepoint(std::string_view, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) &;
-    scoped_task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> release_savepoint(std::string_view name, operation_options options = {}) &;
-    scoped_task<void> release_savepoint(std::string_view, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> commit(operation_options options = {}) &;
+    task<void> commit(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> rollback(operation_options options = {}) &;
+    task<void> rollback(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> savepoint(std::string_view name, operation_options options = {}) &;
+    task<void> savepoint(std::string_view, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) &;
+    task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> release_savepoint(std::string_view name, operation_options options = {}) &;
+    task<void> release_savepoint(std::string_view, operation_options = {}) && = delete;
 
     // Runs `fn()` inside a named savepoint: releases the savepoint on normal
     // completion, or rolls back to and releases the savepoint before rethrowing
     // if `fn()` fails while the transaction remains active.
     template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type>
-        requires(std::same_as<std::invoke_result_t<fn_type&>, task<result_type>> || std::same_as<std::invoke_result_t<fn_type&>, scoped_task<result_type>>)
-    [[nodiscard]] scoped_task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & {
+        requires std::same_as<std::invoke_result_t<fn_type&>, task<result_type>>
+    [[nodiscard]] task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & {
         registration_.require_active();
         return registration_.attach(run_in_savepoint<fn_type, result_type>(*this, std::string(name), std::move(fn), std::move(options)));
     }
     template <typename fn_type>
     auto in_savepoint(std::string_view, fn_type, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) &;
-    scoped_task<void> notify(std::string_view, std::string_view = {}, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> advisory_lock(std::int64_t key, operation_options options = {}) &;
-    scoped_task<void> advisory_lock(std::int64_t, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &;
-    scoped_task<void> advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &;
-    scoped_task<void> advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) &;
-    scoped_task<bool> try_advisory_lock(std::int64_t, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &;
-    scoped_task<bool> try_advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &;
-    scoped_task<bool> try_advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params = {}, bool scroll = false, operation_options options = {}) &;
-    scoped_task<void> declare_cursor(std::string_view, std::string_view, std::span<const db_value> = {}, bool = false, operation_options = {}) && = delete;
-    scoped_task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) & = delete;
-    scoped_task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<db_rows> fetch_cursor(std::string_view name, std::uint64_t count = 1, operation_options options = {}) &;
-    scoped_task<db_rows> fetch_cursor(std::string_view, std::uint64_t = 1, operation_options = {}) && = delete;
-    [[nodiscard]] scoped_task<void> close_cursor(std::string_view name, operation_options options = {}) &;
-    scoped_task<void> close_cursor(std::string_view, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) &;
+    task<void> notify(std::string_view, std::string_view = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> advisory_lock(std::int64_t key, operation_options options = {}) &;
+    task<void> advisory_lock(std::int64_t, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &;
+    task<void> advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &;
+    task<void> advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete;
+    [[nodiscard]] task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) &;
+    task<bool> try_advisory_lock(std::int64_t, operation_options = {}) && = delete;
+    [[nodiscard]] task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) &;
+    task<bool> try_advisory_lock(std::int32_t, std::int32_t, operation_options = {}) && = delete;
+    [[nodiscard]] task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) &;
+    task<bool> try_advisory_lock(std::string_view, std::int64_t = 0, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params = {}, bool scroll = false, operation_options options = {}) &;
+    task<void> declare_cursor(std::string_view, std::string_view, std::span<const db_value> = {}, bool = false, operation_options = {}) && = delete;
+    task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) & = delete;
+    task<void> declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, bool = false, operation_options = {}) && = delete;
+    [[nodiscard]] task<db_rows> fetch_cursor(std::string_view name, std::uint64_t count = 1, operation_options options = {}) &;
+    task<db_rows> fetch_cursor(std::string_view, std::uint64_t = 1, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> close_cursor(std::string_view name, operation_options options = {}) &;
+    task<void> close_cursor(std::string_view, operation_options = {}) && = delete;
 
 private:
     friend class db_executor;
@@ -1446,8 +1615,8 @@ private:
     friend class db_statement_runner;
 
     [[nodiscard]] db_driver query_driver() const;
-    [[nodiscard]] scoped_task<db_rows> start_query(std::string sql, std::vector<db_value> params, operation_options options = {});
-    [[nodiscard]] scoped_task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params, operation_options options = {});
+    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params, operation_options options = {});
+    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params, operation_options options = {});
     [[nodiscard]] task<db_rows> query_task(const db_query& query, operation_options options = {});
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, operation_options options = {});
     template <typename driver_type>
@@ -1477,14 +1646,14 @@ private:
 
     db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options);
     template <typename result_type, bool exec_statement>
-    scoped_task<result_type> run_statement(std::string sql, std::vector<db_value> params, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {});
+    task<result_type> run_statement(std::string sql, std::vector<db_value> params, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {});
     // `io_metrics` is the request's counter block, or null outside a request.
     template <typename result_type, bool exec_statement>
-    static task<result_type> statement_task(std::string sql, std::vector<db_value> params, detail::request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name);
+    static task<result_type> statement_task(std::string sql, std::vector<db_value> params, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name);
     template <bool commit_lease>
-    static task<void> finish_task(detail::request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop);
+    static task<void> finish_task(request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop);
     // A command naming one identifier: SAVEPOINT, RELEASE, CLOSE and the like.
-    scoped_task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none);
+    task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none);
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_savepoint(db_transaction& transaction, std::string name, fn_type fn, operation_options options) {
         co_await transaction.savepoint(name, options);
@@ -1518,10 +1687,10 @@ private:
         std::rethrow_exception(failure);
     }
     void require_postgresql_transaction(std::string_view feature) const;
-    scoped_task<void> query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
-    scoped_task<bool> query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
+    task<void> query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
+    task<bool> query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
     void reset() noexcept;
-    void bind_operation_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
 
     [[nodiscard]] detail::db_query_backend query_backend(const lease_type& lease) const;
@@ -1530,7 +1699,7 @@ private:
     // Declared before state_: the lease token links through it until state_ dies.
     std::unique_ptr<const linked_operation_options> request_link_;
     state_owner_type state_;
-    detail::request_io_metrics* io_metrics_{nullptr};
+    request_io_metrics* io_metrics_{nullptr};
     stop_token request_stop_;
     std::size_t option_borrows_{0};
     ::ruvia::capability_registration<&db_transaction::expire_capability> registration_;
@@ -1571,10 +1740,10 @@ private:
     [[nodiscard]] db_driver query_driver() const {
         return transaction_->query_driver();
     }
-    [[nodiscard]] scoped_task<db_rows> start_query(std::string sql, std::vector<db_value> params) const {
+    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params) const {
         return transaction_->start_query(std::move(sql), std::move(params), options_);
     }
-    [[nodiscard]] scoped_task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params) const {
+    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params) const {
         return transaction_->start_execute(std::move(sql), std::move(params), options_);
     }
     [[nodiscard]] task<db_rows> query_task(const db_query& query) const {
@@ -1595,22 +1764,22 @@ public:
     db_query_result_cache& operator=(const db_query_result_cache&) = delete;
     // Removes the entries cached under each id passed to cache(), including the
     // get_first/get_exists/get_count results a repository builder derived from it.
-    [[nodiscard]] scoped_task<void> remove(std::span<const std::string_view> ids) const;
+    [[nodiscard]] task<void> remove(std::span<const std::string_view> ids) const;
     template <typename... ids_type>
         requires(sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...))
-    [[nodiscard]] scoped_task<void> remove(ids_type&&... ids) const {
+    [[nodiscard]] task<void> remove(ids_type&&... ids) const {
         const std::string_view views[]{std::string_view(ids)...};
         return remove(std::span<const std::string_view>(views));
     }
-    scoped_task<void> remove(std::initializer_list<std::string_view>) const = delete;
-    [[nodiscard]] scoped_task<void> clear() const;
+    task<void> remove(std::initializer_list<std::string_view>) const = delete;
+    [[nodiscard]] task<void> clear() const;
 
 private:
     friend class db_executor;
-    db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept;
+    db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept;
     void expire_capability() noexcept;
     detail::db_query_cache_state* state_;
-    detail::request_io_metrics* io_metrics_;
+    request_io_metrics* io_metrics_;
     operation_options options_;
     stop_token request_stop_;
     ::ruvia::capability_registration<&db_query_result_cache::expire_capability> registration_;
@@ -1633,37 +1802,37 @@ public:
     template <typename entity_type>
     [[nodiscard]] db_repository<entity_type> repository() const;
 
-    [[nodiscard]] scoped_task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const;
-    scoped_task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete;
+    [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const;
+    task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete;
     // The variadic and compile-time-checked forms of db_command_set, for a
     // streamed result.
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
         requires(detail::db_parameter<params_type> && ...)
-    [[nodiscard]] scoped_task<db_stream_result> query_stream(params_type&&... params) const {
+    [[nodiscard]] task<db_stream_result> query_stream(params_type&&... params) const {
         detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(query_driver());
         return query_stream(sql.view(), std::forward<params_type>(params)...);
     }
 
     template <typename... params_type>
         requires detail::db_parameter_pack<params_type...>
-    [[nodiscard]] scoped_task<db_stream_result> query_stream(std::string_view sql, params_type&&... params) const {
+    [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, params_type&&... params) const {
         const db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
         return query_stream(sql, std::span<const db_value>(values));
     }
 
-    [[nodiscard]] scoped_task<db_transaction> begin_transaction(db_transaction_options options = {}) const;
+    [[nodiscard]] task<db_transaction> begin_transaction(db_transaction_options options = {}) const;
 
     // Runs `fn(tx)` inside a newly opened transaction, committing automatically
     // if `tx` is still active when `fn` returns, or rolling back if `fn` throws
     // while `tx` remains active.
     template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&, db_transaction&>::value_type>
-        requires(std::same_as<std::invoke_result_t<fn_type&, db_transaction&>, task<result_type>> || std::same_as<std::invoke_result_t<fn_type&, db_transaction&>, scoped_task<result_type>>)
-    [[nodiscard]] scoped_task<result_type> in_transaction(fn_type fn, db_transaction_options options = {}) const {
+        requires std::same_as<std::invoke_result_t<fn_type&, db_transaction&>, task<result_type>>
+    [[nodiscard]] task<result_type> in_transaction(fn_type fn, db_transaction_options options = {}) const {
         registration_.require_active();
         return registration_.attach(run_in_transaction<fn_type, result_type>(*this, std::move(fn), std::move(options)));
     }
 
-    [[nodiscard]] scoped_task<void> notify(std::string_view channel, std::string_view payload = {}) const;
+    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}) const;
 
 private:
     template <typename fn_type, typename result_type>
@@ -1700,29 +1869,29 @@ private:
     friend class db_statement_runner;
 
     [[nodiscard]] db_driver query_driver() const;
-    [[nodiscard]] scoped_task<db_rows> start_query(std::string sql, std::vector<db_value> params) const;
-    [[nodiscard]] scoped_task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params) const;
+    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params) const;
+    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params) const;
     [[nodiscard]] task<db_rows> query_task(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count) const;
 
     // cache is nullptr when the alias has no query cache; without Redis
     // support it is always nullptr. `io_metrics` is the request's counter
     // block, or null outside a request.
-    db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, detail::db_query_cache_state* cache) noexcept;
+    db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
-    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     static task<db_transaction> begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options, stop_token request_stop, db_transaction_options transaction_options);
 
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_pool_ref_type client_;
-    detail::request_io_metrics* io_metrics_{nullptr};
+    request_io_metrics* io_metrics_{nullptr};
     operation_options options_;
     // The caller request's cancellation, linked into every operation; empty
     // outside a request.
     stop_token request_stop_;
-    friend db_executor detail::db_from_services(detail::worker_services);
-    friend db_executor detail::db_from_services(detail::worker_services, std::string_view);
-    [[nodiscard]] db_executor bind_caller_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
+    friend db_executor detail::db_from_services(ruvia::worker_services);
+    friend db_executor detail::db_from_services(ruvia::worker_services, std::string_view);
+    [[nodiscard]] db_executor bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     ::ruvia::capability_registration<&db_executor::expire_capability> registration_;
 };
@@ -1743,21 +1912,21 @@ public:
     ~db_statement_runner() = default;
 
     [[nodiscard]] db_driver query_driver() const;
-    [[nodiscard]] scoped_task<db_rows> query(const db_query& query) const;
-    [[nodiscard]] scoped_task<db_exec_result> execute(const db_query& query) const;
-    [[nodiscard]] scoped_task<db_exec_result> execute_prepared(std::string sql) const;
-    [[nodiscard]] scoped_task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
+    [[nodiscard]] task<db_rows> query(const db_query& query) const;
+    [[nodiscard]] task<db_exec_result> execute(const db_query& query) const;
+    [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
     void require_streamable() const;
-    [[nodiscard]] scoped_task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
+    [[nodiscard]] task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
 
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
+    [[nodiscard]] task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
         auto prepared = start_query_task(query);
         return attach_task(detail::map_db_query<result_type>(std::move(prepared), std::move(mapper)));
     }
 
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
+    [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
         auto prepared = start_query_and_count_task(query, count);
         return attach_task(detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper)));
     }
@@ -1768,7 +1937,7 @@ private:
     [[nodiscard]] ::ruvia::operation_scope& operation_scope() const;
 
     template <typename result_type>
-    [[nodiscard]] scoped_task<result_type> attach_task(task<result_type> task_value) const {
+    [[nodiscard]] task<result_type> attach_task(task<result_type> task_value) const {
         return operation_scope().attach(std::move(task_value));
     }
 
@@ -1829,14 +1998,21 @@ private:
     std::shared_ptr<detail::db_client_state> state_;
 };
 
-// Registers a worker-local SQL database pool on `app`. Pass nullptr to clear
-// all registered database aliases on a stopped application.
+// Registers a worker-local SQL database pool on `app` or `test_app`. Pass
+// nullptr to clear all registered database aliases before the host starts.
 application& use_db(application& app RUVIA_LIFETIMEBOUND, db_registration_config config);
 application& use_db(application&&, db_registration_config) = delete;
 application& use_db(application& app RUVIA_LIFETIMEBOUND, db_config config);
 application& use_db(application&&, db_config) = delete;
 application& use_db(application& app RUVIA_LIFETIMEBOUND, std::nullptr_t);
 application& use_db(application&&, std::nullptr_t) = delete;
+
+test_app& use_db(test_app& app RUVIA_LIFETIMEBOUND, db_registration_config config);
+test_app& use_db(test_app&&, db_registration_config) = delete;
+test_app& use_db(test_app& app RUVIA_LIFETIMEBOUND, db_config config);
+test_app& use_db(test_app&&, db_config) = delete;
+test_app& use_db(test_app& app RUVIA_LIFETIMEBOUND, std::nullptr_t);
+test_app& use_db(test_app&&, std::nullptr_t) = delete;
 
 // Lends a caller-owned standalone db_client to a standalone router or test_app.
 router& bind_db(router& target RUVIA_LIFETIMEBOUND, std::string_view alias, const db_client& client);
@@ -1847,15 +2023,76 @@ test_app& bind_db(test_app& target RUVIA_LIFETIMEBOUND, std::string_view alias, 
 test_app& bind_db(test_app&&, std::string_view, const db_client&) = delete;
 test_app& bind_db(test_app&, std::string_view, const db_client&&) = delete;
 
+namespace detail {
+
+struct db_capability_installer final {
+    db_registration_config config_;
+
+    void operator()(application& app) && {
+        use_db(app, std::move(config_));
+    }
+    void operator()(test_app& app) && {
+        use_db(app, std::move(config_));
+    }
+    void operator()(application&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+struct db_capability_clear_installer final {
+    void operator()(application& app) && {
+        use_db(app, nullptr);
+    }
+    void operator()(test_app& app) && {
+        use_db(app, nullptr);
+    }
+    void operator()(application&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+struct borrowed_db_installer final {
+    std::string_view alias_;
+    const db_client* client_;
+
+    void operator()(::ruvia::router& target) && {
+        bind_db(target, alias_, *client_);
+    }
+    void operator()(test_app& target) && {
+        bind_db(target, alias_, *client_);
+    }
+    void operator()(::ruvia::router&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+}  // namespace detail
+
+// Immediate host installers for fluent `host.install(use_db(...))` and
+// `host.install(bind_db(...))` chaining.
+[[nodiscard]] inline detail::db_capability_installer use_db(db_registration_config config) noexcept {
+    return detail::db_capability_installer{std::move(config)};
+}
+[[nodiscard]] inline detail::db_capability_installer use_db(db_config config) noexcept {
+    return detail::db_capability_installer{db_registration_config{.config_ = std::move(config)}};
+}
+[[nodiscard]] inline detail::db_capability_clear_installer use_db(std::nullptr_t) noexcept {
+    return {};
+}
+[[nodiscard]] inline detail::borrowed_db_installer bind_db(std::string_view alias, const db_client& client RUVIA_LIFETIMEBOUND) noexcept {
+    return detail::borrowed_db_installer{alias, &client};
+}
+detail::borrowed_db_installer bind_db(std::string_view, const db_client&&) = delete;
+
 // Resolves a worker-local database executor from context, request_stream, or
 // web_worker_context.
 template <typename host_type>
 [[nodiscard]] db_executor db(const worker_services_access<host_type>& host) {
-    return detail::db_from_services(detail::worker_services_extractor::get(host));
+    return detail::db_from_services(host.worker_services());
 }
 template <typename host_type>
 [[nodiscard]] db_executor db(const worker_services_access<host_type>& host, std::string_view alias) {
-    return detail::db_from_services(detail::worker_services_extractor::get(host), alias);
+    return detail::db_from_services(host.worker_services(), alias);
 }
 template <typename host_type>
 db_executor db(const worker_services_access<host_type>&&) = delete;

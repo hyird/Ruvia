@@ -1260,16 +1260,16 @@ struct context_body_read_observation final {
     std::optional<ruvia::http_status_code> error_status_;
 };
 
-inline std::unique_ptr<ruvia::scoped_task<std::string_view>> make_expired_context_text_read() {
-    std::unique_ptr<ruvia::scoped_task<std::string_view>> operation;
+inline std::unique_ptr<ruvia::task<std::string_view>> make_expired_context_text_read() {
+    std::unique_ptr<ruvia::task<std::string_view>> operation;
     (void)with_context(ruvia::test_request::post("/").body("body"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-        operation.reset(new ruvia::scoped_task<std::string_view>(context_value.request().body_text()));
+        operation.reset(new ruvia::task<std::string_view>(context_value.request().body_text()));
         co_return;
     });
     return operation;
 }
 
-inline ruvia::task<void> await_expired_context_text_read(ruvia::scoped_task<std::string_view>& operation, bool& rejected) {
+inline ruvia::task<void> await_expired_context_text_read(ruvia::task<std::string_view>& operation, bool& rejected) {
     try {
         (void)co_await std::move(operation);
     } catch (const std::logic_error&) {

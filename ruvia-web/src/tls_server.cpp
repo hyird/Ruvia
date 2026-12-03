@@ -31,12 +31,12 @@
 #include <openssl/params.h>
 #include <openssl/ssl.h>
 
-#include "client_host_resolver.h"
 #include "ip_address_conversion.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/crypto.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -94,7 +94,7 @@ struct tls_certificate_store::state final {
         const auto lease = co_await owner->writer_.acquire(caller);
         require_accepting_caller(caller);
         auto prepared = co_await run_blocking(caller, [current = owner->snapshot_.load(std::memory_order_acquire), id, identity = std::move(identity)]() mutable {
-            auto certificate = std::make_shared<const detail::tls_certificate>(detail::load_server_tls_certificate(identity->value_));
+            auto certificate = std::make_shared<const tls_certificate>(detail::load_server_tls_certificate(identity->value_));
             identity.reset();
             auto next = std::make_shared<detail::tls_certificate_snapshot>(*current);
             next->insert_or_assign(id, std::move(certificate));
@@ -808,7 +808,7 @@ struct tls_identity_source final {
 
 // RFC 6066 §3 HostName: an ASCII DNS name, without the trailing dot.
 [[nodiscard]] bool is_valid_sni_host(std::string_view host) noexcept {
-    return !host.empty() && !host.ends_with('.') && detail::is_valid_dns_host(host);
+    return !host.empty() && !host.ends_with('.') && is_valid_dns_host(host);
 }
 
 // A connection reaching an IPv4 address through a dual-stack socket reports

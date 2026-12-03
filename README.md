@@ -1,12 +1,12 @@
 # Ruvia
 
-Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声明式类型化模型、中间件、流式传输、WebSocket、HTTP 隧道，以及可选的 SQL（MariaDB / PostgreSQL）、ORM、Redis 和 JWT 支持。
+Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声明式类型化模型、中间件、流式传输、WebSocket、HTTP 隧道、JWT，以及可选的 SQL（MariaDB / PostgreSQL）、ORM 和 Redis 支持。
 
 | 库目录 | CMake Target | 职责与公开依赖 |
 | --- | --- | --- |
 | `ruvia-core` | `ruvia::core` | 协程任务、事件循环、有界通道、连接槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
 | `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、声明式类型化 Model/JSON、内容压缩及 WebSocket 协议层；HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
-| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、Model 请求绑定、Session 抽象、TLS 与可选 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
+| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、Model 请求绑定、Session 抽象、TLS 与 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
 | `ruvia-db` | `ruvia::db` | 可选数据访问层：PostgreSQL / MariaDB 连接池、事务、迁移、跨方言 SQL/DDL 与 PostgreSQL 专有方言、关系型 ORM、查询缓存、Redis / RediSearch ORM 与 Redis Session；依赖 `ruvia::web` 及按需启用的 PostgreSQL / MariaDB / hiredis 驱动。 |
 
 ## 构建与接入
@@ -68,11 +68,11 @@ int main() {
 
 ## 示例导航与文档
 
-- 基础与 Web 服务：从 [basic_http.cpp](examples/basic_http.cpp) 开始，进阶用法见 [api_surface.cpp](examples/api_surface.cpp)、[models_validation.cpp](examples/models_validation.cpp)、[middleware_next.cpp](examples/middleware_next.cpp)、[files_static.cpp](examples/files_static.cpp)、[runtime_config.cpp](examples/runtime_config.cpp)、[ops.cpp](examples/ops.cpp)、[workers_blocking.cpp](examples/workers_blocking.cpp)、[request_policies.cpp](examples/request_policies.cpp) 与 [testing.cpp](examples/testing.cpp)。
+- 基础与 Web 服务：从 [basic_http.cpp](examples/basic_http.cpp) 开始，进阶用法见 [api_surface.cpp](examples/api_surface.cpp)、[models_validation.cpp](examples/models_validation.cpp)、[middleware_next.cpp](examples/middleware_next.cpp)、[files_static.cpp](examples/files_static.cpp)、[runtime_config.cpp](examples/runtime_config.cpp)、[ops.cpp](examples/ops.cpp)、[workers_blocking.cpp](examples/workers_blocking.cpp)、[request_policies.cpp](examples/request_policies.cpp)、[auth_jwt.cpp](examples/auth_jwt.cpp) 与 [testing.cpp](examples/testing.cpp)。
 - 流式、HTTP/2、WebSocket 与隧道：见 [streaming.cpp](examples/streaming.cpp)、[http_features.cpp](examples/http_features.cpp)、[websocket.cpp](examples/websocket.cpp) 与 [tunnels.cpp](examples/tunnels.cpp)。
 - 独立入站与外部事件循环接管：使用 [`http_server` / `http_server_group`](doc/ruvia-web.md#api-http-server-h)；原始出站 TCP/TLS 使用 [`tcp_client`](doc/ruvia-web.md#api-tcp-client-h)，均无需 `application`、路由或控制器。
 - 出站 HTTP、WebSocket 与隧道统一使用 `c.http_client(alias)` 的链式 API；独立事件循环使用 `http_client(loop, config)` 或多 origin 配置集合。见 [客户端手册](doc/ruvia-web.md#api-http-client-h)、[http_client.cpp](examples/http_client.cpp)、[http_client_advanced.cpp](examples/http_client_advanced.cpp) 与 [websocket_client.cpp](examples/websocket_client.cpp)。
-- 数据库、ORM、Redis 与 JWT（需启用对应 CMake 选项）：见 [database.cpp](examples/database.cpp)、[sql_queries.cpp](examples/sql_queries.cpp)、[orm.cpp](examples/orm.cpp)、[orm_columns.cpp](examples/orm_columns.cpp)、[orm_relations.cpp](examples/orm_relations.cpp)、[redis.cpp](examples/redis.cpp)、[redis_orm.cpp](examples/redis_orm.cpp)、[redis_streams.cpp](examples/redis_streams.cpp)、[redis_pubsub.cpp](examples/redis_pubsub.cpp)、[sessions.cpp](examples/sessions.cpp)、[event_loop_backends.cpp](examples/event_loop_backends.cpp) 与 [auth_jwt.cpp](examples/auth_jwt.cpp)。
+- 数据库、ORM 与 Redis（需启用对应 CMake 选项）：见 [database.cpp](examples/database.cpp)、[sql_queries.cpp](examples/sql_queries.cpp)、[orm.cpp](examples/orm.cpp)、[orm_columns.cpp](examples/orm_columns.cpp)、[orm_relations.cpp](examples/orm_relations.cpp)、[redis.cpp](examples/redis.cpp)、[redis_orm.cpp](examples/redis_orm.cpp)、[redis_streams.cpp](examples/redis_streams.cpp)、[redis_pubsub.cpp](examples/redis_pubsub.cpp)、[sessions.cpp](examples/sessions.cpp) 与 [event_loop_backends.cpp](examples/event_loop_backends.cpp)。
 - 浏览 [examples](examples) 查看全部示例源码，构建 target 列表见 [examples/CMakeLists.txt](examples/CMakeLists.txt)。
 - 完整公开 API 按 target 查阅：[ruvia-core](doc/ruvia-core.md)、[ruvia-http](doc/ruvia-http.md)、[ruvia-web](doc/ruvia-web.md)、[ruvia-db](doc/ruvia-db.md)；构建接入与示例索引见 [doc/README.md](doc/README.md)。
 

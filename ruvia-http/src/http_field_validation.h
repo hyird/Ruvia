@@ -65,17 +65,17 @@ private:
 // (RFC 9110 section 5), a name a sender may place in request trailers (RFC 9110
 // section 6.5.1), and a charge to the section `budget`, which is unchanged on
 // failure.
-[[nodiscard]] inline std::optional<http_request_trailer_error> charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept {
+[[nodiscard]] inline http_request_trailer_status charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept {
     if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
-        return http_request_trailer_error::invalid_field;
+        return http_request_trailer_status::invalid_field;
     }
     if (is_forbidden_http_request_trailer_name(name)) {
-        return http_request_trailer_error::forbidden_field;
+        return http_request_trailer_status::forbidden_field;
     }
     if (!budget.add_field(name, value)) {
-        return http_request_trailer_error::section_too_large;
+        return http_request_trailer_status::section_too_large;
     }
-    return std::nullopt;
+    return http_request_trailer_status::accepted;
 }
 
 enum class http_interim_response_header_validation_status : std::uint8_t {

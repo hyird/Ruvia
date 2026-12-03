@@ -1,7 +1,5 @@
 #pragma once
 
-#ifdef RUVIA_ENABLE_JWT
-
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9,7 +7,7 @@
 #include <variant>
 
 #include "ruvia/jwt.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 
 namespace ruvia {
 
@@ -122,5 +120,3 @@ template <typename claims_type>
 }
 
 }  // namespace ruvia
-
-#endif  // RUVIA_ENABLE_JWT

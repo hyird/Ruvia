@@ -1,4 +1,4 @@
-#include "client_host_resolver.h"
+#include "ruvia/dns_resolver.h"
 
 #include <array>
 #include <cstdint>
@@ -84,8 +84,6 @@ void dns_resolver::cancel() noexcept {
     }
 }
 
-namespace detail {
-
 bool client_host_needs_lookup(std::string_view host) {
     return !try_parse_asio_ip_address(host).has_value();
 }
@@ -96,5 +94,4 @@ void require_client_host_lookup(std::string_view host, const worker_ref& worker)
     }
 }
 
-}  // namespace detail
 }  // namespace ruvia

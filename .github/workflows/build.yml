@@ -140,8 +140,8 @@ jobs:
       - name: Check outbound_bytes with GCC
         run: |
           g++ -std=c++20 -Werror -fsyntax-only -Iruvia-http/include -Iruvia-core/include -x c++ - <<'CPP'
-          #include "outbound_bytes.h"
-          #include "model_value.h"
+          #include "ruvia/outbound_bytes.h"
+          #include "ruvia/model_value.h"
           static_assert(std::constructible_from<ruvia::outbound_bytes, const ruvia::bytes&>);
           static_assert(std::is_nothrow_constructible_v<ruvia::outbound_bytes, ruvia::bytes&&>);
           static_assert(std::same_as<decltype(std::declval<const ruvia::outbound_bytes&>().bytes()), ruvia::byte_view>);
@@ -167,7 +167,6 @@ jobs:
             -DRUVIA_ENABLE_MARIADB=ON \
             -DRUVIA_ENABLE_POSTGRESQL=ON \
             -DRUVIA_ENABLE_REDIS=ON \
-            -DRUVIA_ENABLE_JWT=ON \
             -DRUVIA_BUILD_EXAMPLES=ON \
             -DRUVIA_BUILD_TESTS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -306,7 +305,7 @@ jobs:
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON `
             '-DCMAKE_EXE_LINKER_FLAGS=/CGTHREADS:4' `
             -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_ENABLE_POSTGRESQL=ON `
-            -DRUVIA_ENABLE_REDIS=ON -DRUVIA_ENABLE_JWT=ON `
+            -DRUVIA_ENABLE_REDIS=ON `
             -DRUVIA_BUILD_EXAMPLES=ON -DRUVIA_BUILD_TESTS=ON `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
             "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET" `

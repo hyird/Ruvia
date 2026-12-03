@@ -9,21 +9,19 @@
 #include <variant>
 
 #include "ruvia/failure_report.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
-template <typename child_task_type>
 struct task_scope::node_type final {
-    node_type(task_scope& owner_value, child_task_type&& child_value) :
+    node_type(task_scope& owner_value, task<void>&& child_value) noexcept :
         scope_(owner_value),
         task_(std::move(child_value)) {}
 
     task_scope& scope_;
-    child_task_type task_;
+    task<void> task_;
 };
 
 struct task_scope::retiring_guard final {
@@ -61,8 +59,7 @@ task_scope::~task_scope() {
     }
 }
 
-template <typename child_task_type>
-void task_scope::spawn_child(child_task_type task_value) {
+void task_scope::spawn(task<void> task_value) & {
     if (!worker_.is_current()) {
         throw std::logic_error("task scope spawn must run on its bound worker");
     }
@@ -76,9 +73,9 @@ void task_scope::spawn_child(child_task_type task_value) {
 
     // Admission must remain visible while the allocator can reenter join.
     ++active_;
-    node_type<child_task_type>* node_value = nullptr;
+    node_type* node_value = nullptr;
     try {
-        auto pending = std::make_unique<node_type<child_task_type>>(*this, std::move(task_value));
+        auto pending = std::make_unique<node_type>(*this, std::move(task_value));
         if (join_started()) {
             throw std::logic_error("cannot spawn a task after task scope join started");
         }
@@ -88,27 +85,15 @@ void task_scope::spawn_child(child_task_type task_value) {
     } catch (...) {
         // If allocation never transferred the child, retire it before releasing admission.
         {
-            child_task_type discarded(std::move(task_value));
+            task<void> discarded(std::move(task_value));
         }
         --active_;
         resume_join_if_idle();
         throw;
     }
 
-    if constexpr (std::is_same_v<child_task_type, scoped_task<void>>) {
-        node_value->task_.task_.coroutine_.promise().control_.set_completion(node_value, &task_scope::child_complete<child_task_type>);
-    } else {
-        node_value->task_.coroutine_.promise().control_.set_completion(node_value, &task_scope::child_complete<child_task_type>);
-    }
+    node_value->task_.set_completion(node_value, &task_scope::child_complete);
     node_value->task_.start();
-}
-
-void task_scope::spawn(task<void> task_value) & {
-    spawn_child(std::move(task_value));
-}
-
-void task_scope::spawn(scoped_task<void> task_value) & {
-    spawn_child(std::move(task_value));
 }
 
 void task_scope::request_stop() & noexcept {
@@ -134,8 +119,6 @@ task_scope::join_operation task_scope::join() & {
     return join_operation(*this);
 }
 
-// Only a cold operation may move; a started one has handed its continuation
-// to the scope.
 task_scope::join_operation::join_operation(join_operation&& other) noexcept :
     scope_(std::exchange(other.scope_, nullptr)) {
     if (other.started_) {
@@ -180,45 +163,33 @@ void task_scope::resume_join_if_idle() noexcept {
     }
     auto* joining = std::get_if<task_scope_joining_type>(&lifecycle_);
     if (joining != nullptr && joining->continuation_) {
-        // Keep the join pending until await_resume(), even after queuing it.
         const auto continuation = std::exchange(joining->continuation_, {});
         const auto resume = [continuation] {
             continuation.resume();
         };
         if (!worker_.defer_completion(resume)) {
-            // An external loop can retire its Worker before running an already
-            // queued child completion. Complete the join on that final turn.
             continuation.resume();
         }
     }
 }
 
-template <typename child_task_type>
 void task_scope::child_complete(void* raw) noexcept {
-    auto* node_value = static_cast<node_type<child_task_type>*>(raw);
+    auto* node_value = static_cast<node_type*>(raw);
     detail::worker_ref_access::defer_or_terminate(node_value->scope_.worker_, [node_value] {
         node_value->scope_.finish(node_value);
     });
 }
 
-template <typename child_task_type>
-void task_scope::finish(node_type<child_task_type>* node_value) noexcept {
+void task_scope::finish(node_type* node_value) noexcept {
     bool notify_stop = false;
-    if constexpr (std::is_same_v<child_task_type, scoped_task<void>>) {
-        node_value->task_.prepare_direct_completion();
-    }
+    node_value->task_.prepare_direct_completion();
     try {
-        if constexpr (std::is_same_v<child_task_type, scoped_task<void>>) {
-            node_value->task_.task_.coroutine_.promise().result();
-        } else {
-            node_value->task_.coroutine_.promise().result();
-        }
+        node_value->task_.coroutine().promise().result();
     } catch (...) {
         if (failure_ == nullptr) {
             failure_ = std::current_exception();
             notify_stop = true;
         } else if (!equivalent_failures(std::current_exception(), failure_)) {
-            // join rethrows only the first failure; later distinct ones have no other owner.
             report_unhandled_failure("additional task scope child", std::current_exception());
         }
     }
@@ -229,12 +200,9 @@ void task_scope::finish(node_type<child_task_type>* node_value) noexcept {
     --active_;
     {
         retiring_guard retiring(*this);
-        child_task_type retired_task(std::move(node_value->task_));
+        task<void> retired_task(std::move(node_value->task_));
         delete node_value;
-        if constexpr (std::is_same_v<child_task_type, scoped_task<void>>) {
-            retired_task.finish_direct_completion();
-        }
-        retired_task.reset();
+        retired_task.finish_direct_completion();
         if (retiring.destroyed_) {
             return;
         }

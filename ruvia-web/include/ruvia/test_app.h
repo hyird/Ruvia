@@ -15,11 +15,11 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/middleware.h"
-#include "ruvia/model.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/worker_ref.h"
@@ -28,6 +28,7 @@
 namespace ruvia {
 
 class http_client;
+struct worker_capability_extension;
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app serves exactly the
 // controllers named through controllers<...>() (none by default),
@@ -36,7 +37,8 @@ class http_client;
 // the real buffered request chain of a server with default options: request
 // admission (body ceilings, rate limits), routing,
 // controller/route/global middleware, validators, prefix and app-wide
-// not_found/on_error fallbacks, url_for, worker state, and the response tail
+// not_found/on_error fallbacks, url_for, worker state, worker capability
+// extensions (http_client, use_db, use_redis), and the response tail
 // (CORS, content-coding and error recovery) all behave as they do in a
 // running server. The private worker is brought up and retired by the same
 // worker capability chain a server worker uses.
@@ -44,8 +46,7 @@ class http_client;
 // synchronously and returns an independently owned response.
 //
 // Scope: buffered-response routes (including 404/405/501/OPTIONS fallbacks).
-// Streaming/SSE/websocket routes and handlers that await worker-bound
-// services (db(), redis(), run_blocking()) need a running server; drive those
+// Streaming/SSE/websocket/tunnel routes need a transport stream; drive those
 // through a real loopback server instead.
 
 class test_app;
@@ -123,17 +124,27 @@ public:
     }
 
     template <typename t_type>
-        requires(!std::convertible_to<const t_type&, outbound_bytes>) && requires(const t_type& v) {
+        requires(!std::convertible_to<const t_type&, outbound_bytes>) && (requires(const t_type& v) {
+            { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
+        } || requires(const t_type& v) {
             { to_json(v) } -> std::same_as<std::string>;
-        }
+        })
     test_request& json(const t_type& value) & {
-        body_ = to_json(value);
+        if constexpr (requires(const t_type& v) {
+                          { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
+                      }) {
+            body_ = detail::json_model_codec<t_type>::serialize(value);
+        } else {
+            body_ = to_json(value);
+        }
         return header("Content-Type", "application/json");
     }
     template <typename t_type>
-        requires(!std::convertible_to<const t_type&, outbound_bytes>) && requires(const t_type& v) {
+        requires(!std::convertible_to<const t_type&, outbound_bytes>) && (requires(const t_type& v) {
+            { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
+        } || requires(const t_type& v) {
             { to_json(v) } -> std::same_as<std::string>;
-        }
+        })
     test_request&& json(const t_type& value) && {
         return std::move(json(value));
     }
@@ -248,6 +259,21 @@ public:
     test_app& trusted_proxies(trusted_proxy_config) && = delete;
     test_app& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     test_app& trusted_proxies(std::nullptr_t) && = delete;
+    test_app& http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& http_client(http_client_config) && = delete;
+    test_app& http_client(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
+    test_app& http_client(std::nullptr_t) && = delete;
+    void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
+    template <typename edit_type>
+        requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
+    test_app& edit_capability_extension(edit_type&& edit, const char* running_message = "test_app must be configured before its first dispatch()") & RUVIA_LIFETIMEBOUND {
+        auto fn = [&edit](std::vector<worker_capability_extension>& extensions) {
+            edit(extensions);
+        };
+        return edit_capability_extensions(fn, running_message);
+    }
+    template <typename edit_type>
+    test_app& edit_capability_extension(edit_type&&, const char* = "test_app must be configured before its first dispatch()") && = delete;
 
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
@@ -259,9 +285,11 @@ public:
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
-    test_app& bind_http_client(std::string_view alias, const http_client& client) & RUVIA_LIFETIMEBOUND;
-    test_app& bind_http_client(std::string_view, const http_client&) && = delete;
-    test_app& bind_http_client(std::string_view, const http_client&&) = delete;
+    test_app& bind_http_client(std::string_view alias, const ruvia::http_client& client) & RUVIA_LIFETIMEBOUND;
+    test_app& bind_http_client(std::string_view, const ruvia::http_client&) && = delete;
+    test_app& bind_http_client(std::string_view, const ruvia::http_client&&) = delete;
+    test_app& bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & RUVIA_LIFETIMEBOUND;
+    test_app& bind_client_extension(const void*, const worker_ref&, std::string_view, const void*) && = delete;
 
     template <typename state_type>
     test_app& bind_worker_state(state_type& state) & RUVIA_LIFETIMEBOUND {
@@ -279,11 +307,10 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
-    friend struct detail::borrowed_client_host_access;
 
-    void bind_borrowed_client(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client);
     test_app& add_controllers(std::span<const detail::controller_registrar> registrars) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    test_app& edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) &;
 
     struct impl_type;
     std::unique_ptr<impl_type> impl_;

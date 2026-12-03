@@ -437,7 +437,7 @@ void exercise_handshake_end(handshake_end mode) {
                         std::string block;
                         ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
                         std::array<std::byte, ruvia::http2_frame_header_bytes> header{};
-                        EXPECT_TRUE(ruvia::encode_http2_frame_header(header, static_cast<std::uint32_t>(block.size()), ruvia::http2_frame_type::headers, 0x5, head->stream_id()));
+                        EXPECT_TRUE(ruvia::encode_http2_frame_header(header, static_cast<std::uint32_t>(block.size()), ruvia::http2_frame_type::headers, 0x5, static_cast<std::uint32_t>(head->stream_id())));
                         output.append(reinterpret_cast<const char*>(header.data()), header.size());
                         output.append(block);
                         co_await asio::async_write(socket, asio::buffer(output), asio::use_awaitable);

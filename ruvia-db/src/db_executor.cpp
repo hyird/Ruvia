@@ -16,15 +16,15 @@
 #include <variant>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "db_pool.h"
 #include "db_query_cache.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
-#include "io_operation.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_sql_scan.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 
 namespace ruvia {
 
@@ -37,8 +37,8 @@ task<void> discard_rows_task(task<db_rows> rows_task) {
 // One statement on the pool with the handle's options and the request's
 // cancellation linked. Owns its inputs: the link may start it later.
 template <bool exec_statement>
-[[nodiscard]] auto start_db_statement(const operation_options& options, const stop_token& request_stop, detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, detail::request_io_metrics* io_metrics) {
-    return detail::start_request_linked(options, request_stop, [client, sql = std::move(sql), params = std::move(params), io_metrics](const operation_options& linked) mutable {
+[[nodiscard]] auto start_db_statement(const operation_options& options, const stop_token& request_stop, detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, request_io_metrics* io_metrics) {
+    return start_linked_operation(options, request_stop, [client, sql = std::move(sql), params = std::move(params), io_metrics](const operation_options& linked) mutable {
         return detail::visit_db_pool(client, [&](auto& pool) {
             if constexpr (exec_statement) {
                 return pool.execute(std::move(sql), std::move(params), linked, io_metrics);
@@ -78,7 +78,7 @@ bool is_retryable_db_error(const db_error& error) noexcept {
     return false;
 }
 
-db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, detail::db_query_cache_state* cache) noexcept :
+db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache) noexcept :
     cache_(cache),
     client_(client),
     io_metrics_(io_metrics),
@@ -139,13 +139,13 @@ task<db_rows> db_executor::query_task(const db_query& query) const {
     const auto backend = query_backend();
     auto plan = detail::db_query_plan::prepare(query, nullptr, backend);
     if (backend.cache_ != nullptr && plan.first_.cache_key_.has_value()) {
-        return detail::start_request_linked(options_, request_stop_, [step = std::move(plan.first_), backend](const operation_options& options) mutable {
+        return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend](const operation_options& options) mutable {
             const operation_deadline deadline_value(options.timeout_);
             auto step_options = detail::db_remaining_options(options, deadline_value);
             return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), detail::db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value);
         });
     }
-    return detail::start_request_linked(options_, request_stop_, [backend, sql = std::move(plan.first_.sql_), params = std::move(plan.first_.params_)](const operation_options& options) mutable {
+    return start_linked_operation(options_, request_stop_, [backend, sql = std::move(plan.first_.sql_), params = std::move(plan.first_.params_)](const operation_options& options) mutable {
         auto options_copy = options;
         return detail::query_db_backend(backend, std::move(sql), std::move(params), options_copy);
     });
@@ -155,31 +155,31 @@ task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const 
     registration_.require_active();
     const auto backend = query_backend();
     auto plan = detail::db_query_plan::prepare(query, &count, backend);
-    return detail::start_request_linked(options_, request_stop_, [plan = std::move(plan), backend](const operation_options& options) mutable {
+    return start_linked_operation(options_, request_stop_, [plan = std::move(plan), backend](const operation_options& options) mutable {
         return detail::execute_db_query_plan<true>(std::move(plan), backend, options);
     });
 }
 
-scoped_task<db_rows> db_executor::start_query(std::string sql, std::vector<db_value> params) const {
+task<db_rows> db_executor::start_query(std::string sql, std::vector<db_value> params) const {
     return registration_.attach(start_db_statement<false>(options_, request_stop_, client_, std::move(sql), std::move(params), io_metrics_));
 }
 
-scoped_task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_value> params) const {
+task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_value> params) const {
     return registration_.attach(start_db_statement<true>(options_, request_stop_, client_, std::move(sql), std::move(params), io_metrics_));
 }
 
-scoped_task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
+task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
     registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     auto& scope = registration_.scope();
     return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), scope, io_metrics_, options_, request_stop_));
 }
 
-task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
-    detail::scoped_request_io_timer timer(io_metrics, detail::request_io_kind::db);
+task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
+    scoped_request_io_timer timer(io_metrics, "db");
     // The stream outlives this call, so it owns the link its reads use.
-    auto request_link = detail::make_request_link(options, request_stop);
-    auto stream_options = request_link ? request_link->options() : detail::request_bound_options(options, request_stop);
+    auto request_link = make_operation_link(options, request_stop);
+    auto stream_options = request_link ? request_link->options() : bound_operation_options(options, request_stop);
     auto result_value = co_await detail::visit_db_pool(client, [&](auto& pool) {
         return pool.stream(std::move(sql), std::move(params), std::move(stream_options));
     });
@@ -187,17 +187,17 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     co_return result_value;
 }
 
-scoped_task<db_transaction> db_executor::begin_transaction(db_transaction_options options) const {
+task<db_transaction> db_executor::begin_transaction(db_transaction_options options) const {
     registration_.require_active();
     auto& scope = registration_.scope();
     return registration_.attach(begin_transaction_prepared(query_backend(), scope, options_, request_stop_, std::move(options)));
 }
 
 task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options) {
-    detail::scoped_request_io_timer timer(backend.io_metrics_, detail::request_io_kind::db);
+    scoped_request_io_timer timer(backend.io_metrics_, "db");
     // The transaction outlives this call, so it owns the link its statements use.
-    auto request_link = detail::make_request_link(operation_options_value, request_stop);
-    auto transaction_operation_options = request_link ? request_link->options() : detail::request_bound_options(operation_options_value, request_stop);
+    auto request_link = make_operation_link(operation_options_value, request_stop);
+    auto transaction_operation_options = request_link ? request_link->options() : bound_operation_options(operation_options_value, request_stop);
     auto transaction = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
         return pool.begin_transaction(std::move(transaction_operation_options), std::move(transaction_options));
     });
@@ -205,7 +205,7 @@ task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_ba
     co_return transaction;
 }
 
-scoped_task<void> db_executor::notify(std::string_view channel, std::string_view payload) const {
+task<void> db_executor::notify(std::string_view channel, std::string_view payload) const {
     registration_.require_active();
     if (query_driver() != db_driver::postgresql) {
         throw std::invalid_argument("database notify requires PostgreSQL");
@@ -214,7 +214,7 @@ scoped_task<void> db_executor::notify(std::string_view channel, std::string_view
     return registration_.attach(discard_rows_task(start_db_statement<false>(options_, request_stop_, client_, std::move(statement.sql_), std::move(statement.params_), io_metrics_)));
 }
 
-db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
+db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();
     db_executor bound(client_, scope, io_metrics, cache_);
     bound.request_stop_ = stop_token_value;
@@ -226,35 +226,35 @@ db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, deta
 // validated and their parameters cloned here, synchronously; the surface then
 // starts the owned statement on its pool or on its leased connection.
 template <typename surface_type>
-scoped_task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
+task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
     receiver.registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
-scoped_task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
+task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
     receiver.registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
-scoped_task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
+task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
     receiver.registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
-scoped_task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
+task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
     receiver.registration_.require_active();
     auto statement = prepare_db_statement(sql, params);
     return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
-scoped_task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query) {
+task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query) {
     auto statement = query.compile(receiver.query_driver());
     if (statement.returns_rows()) {
         throw std::invalid_argument("execute requires a statement without returned rows");
@@ -288,7 +288,7 @@ db_driver db_statement_runner::query_driver() const {
         target_);
 }
 
-scoped_task<db_rows> db_statement_runner::query(const db_query& query) const {
+task<db_rows> db_statement_runner::query(const db_query& query) const {
     return std::visit(
         [&](const auto& target) {
         using target_type = std::remove_cvref_t<decltype(target)>;
@@ -301,7 +301,7 @@ scoped_task<db_rows> db_statement_runner::query(const db_query& query) const {
         target_);
 }
 
-scoped_task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
+task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
     return std::visit(
         [&](const auto& target) {
         using target_type = std::remove_cvref_t<decltype(target)>;
@@ -314,7 +314,7 @@ scoped_task<db_exec_result> db_statement_runner::execute(const db_query& query) 
         target_);
 }
 
-scoped_task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
+task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
     return std::visit(
         [&](const auto& target) {
         using target_type = std::remove_cvref_t<decltype(target)>;
@@ -329,7 +329,7 @@ scoped_task<db_exec_result> db_statement_runner::execute_prepared(std::string sq
         target_);
 }
 
-scoped_task<std::pair<db_rows, std::uint64_t>> db_statement_runner::query_and_count(const db_query& query, const db_query& count) const {
+task<std::pair<db_rows, std::uint64_t>> db_statement_runner::query_and_count(const db_query& query, const db_query& count) const {
     return std::visit(
         [&](const auto& target) {
         using target_type = std::remove_cvref_t<decltype(target)>;
@@ -350,7 +350,7 @@ void db_statement_runner::require_streamable() const {
     executor->registration_.require_active();
 }
 
-scoped_task<db_stream_result> db_statement_runner::query_stream_prepared(std::string sql, std::vector<db_value> params) const {
+task<db_stream_result> db_statement_runner::query_stream_prepared(std::string sql, std::vector<db_value> params) const {
     const auto* executor = std::get_if<db_executor>(&target_);
     if (executor == nullptr) {
         throw std::logic_error("query streaming requires a pooled database executor");
@@ -491,7 +491,7 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
             // carries one.
             results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value));
         } else {
-            scoped_request_io_timer timer(backend.slot_.has_value() ? backend.io_metrics_ : nullptr, request_io_kind::db);
+            scoped_request_io_timer timer(backend.slot_.has_value() ? backend.io_metrics_ : nullptr, "db");
             try {
                 results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options));
             } catch (...) {

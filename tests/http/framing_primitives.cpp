@@ -241,14 +241,16 @@ TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settin
     decoder.set_max_dynamic_table_size(4096);
     std::vector<std::pair<std::string, std::string>> decoded;
     const auto split = block.size() / 2;
-    EXPECT_FALSE(decoder.decode(ruvia::as_bytes(block).first(split), false, [&](std::string_view n, std::string_view v) {
+    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).first(split), false, [&](std::string_view n, std::string_view v) {
         decoded.emplace_back(std::string(n), std::string(v));
         return true;
-    }).has_value());
-    EXPECT_FALSE(decoder.decode(ruvia::as_bytes(block).subspan(split), true, [&](std::string_view n, std::string_view v) {
+    }),
+        ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).subspan(split), true, [&](std::string_view n, std::string_view v) {
         decoded.emplace_back(std::string(n), std::string(v));
         return true;
-    }).has_value());
+    }),
+        ruvia::hpack_decode_status::accepted);
     ASSERT_EQ(decoded.size(), std::size_t{3});
     EXPECT_EQ(decoded[0].first, ":status");
     EXPECT_EQ(decoded[0].second, "200");

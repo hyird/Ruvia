@@ -75,7 +75,7 @@ template <typename batch_type>
 concept redis_batch_value_categories = requires(batch_type& batch, batch_type&& temporary) {
     { batch.set("key", "value").mget("key").command("PING") } -> std::same_as<batch_type&>;
     { std::move(temporary).set("key", "value").mget("key").command("PING") } -> std::same_as<batch_type&&>;
-    { std::move(temporary).set("key", "value").exec() } -> std::same_as<ruvia::scoped_task<std::vector<ruvia::redis_value>>>;
+    { std::move(temporary).set("key", "value").exec() } -> std::same_as<ruvia::task<std::vector<ruvia::redis_value>>>;
 };
 
 static_assert(redis_batch_value_categories<ruvia::redis_pipeline>);
@@ -1545,7 +1545,7 @@ ruvia::task<void> check_read_operation_options(ruvia::redis_client& client, bool
     auto subscription = client.redis().subscription();
     const std::array<std::string_view, 1> channels{"silent"};
     co_await subscription.subscribe(channels);
-    const auto failure_of = [](ruvia::scoped_task<std::optional<ruvia::redis_pubsub_event>> read) -> ruvia::task<std::optional<std::error_code>> {
+    const auto failure_of = [](ruvia::task<std::optional<ruvia::redis_pubsub_event>> read) -> ruvia::task<std::optional<std::error_code>> {
         try {
             (void)co_await std::move(read);
         } catch (const ruvia::redis_error& error) {
@@ -2269,4 +2269,259 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     ASSERT_EQ(blocking_cmds.size(), std::size_t{2});
     EXPECT_EQ(blocking_cmds[0], (std::vector<std::string>{"XREAD", "COUNT", "2", "BLOCK", "250", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
     EXPECT_EQ(blocking_cmds[1], (std::vector<std::string>{"XREAD", "BLOCK", "0", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
+}
+
+TEST(Ruvia, redis_pool_shared_auto_pipelining_coalesces_concurrent_commands_and_absorbs_middle_cancellation) {
+    using namespace std::chrono_literals;
+
+    struct batch_wave_redis_peer final {
+        explicit batch_wave_redis_peer(std::size_t wave_size) :
+            wave_size_(wave_size),
+            acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)),
+            socket_(io_) {
+            accept();
+            thread_ = std::thread([this] {
+                io_.run();
+            });
+        }
+
+        ~batch_wave_redis_peer() {
+            stop();
+        }
+
+        [[nodiscard]] std::uint16_t port() const {
+            return acceptor_.local_endpoint().port();
+        }
+
+        void release_wave() {
+            asio::post(io_, [this] {
+                released_ = true;
+                maybe_reply();
+            });
+        }
+
+        void stop() {
+            if (stopped_.exchange(true)) {
+                return;
+            }
+            asio::post(io_, [this] {
+                std::error_code ec;
+                acceptor_.close(ec);
+                socket_.close(ec);
+            });
+            if (thread_.joinable()) {
+                thread_.join();
+            }
+        }
+
+        static bool take_command(std::string& input, std::vector<std::string>& args) {
+            std::size_t pos = 0;
+            const auto read_line = [&](char prefix, std::size_t& number) {
+                if (pos >= input.size() || input[pos] != prefix) {
+                    return false;
+                }
+                const auto end = input.find("\r\n", pos);
+                if (end == std::string::npos) {
+                    return false;
+                }
+                number = std::stoul(std::string(std::string_view(input).substr(pos + 1, end - pos - 1)));
+                pos = end + 2;
+                return true;
+            };
+            std::size_t count = 0;
+            if (!read_line('*', count)) {
+                return false;
+            }
+            std::vector<std::string> parsed{};
+            for (std::size_t i = 0; i < count; ++i) {
+                std::size_t length = 0;
+                if (!read_line('$', length) || input.size() < pos + length + 2) {
+                    return false;
+                }
+                parsed.emplace_back(input, pos, length);
+                pos += length + 2;
+            }
+            input.erase(0, pos);
+            args = std::move(parsed);
+            return true;
+        }
+
+        void accept() {
+            acceptor_.async_accept(socket_, [this](const std::error_code& ec) {
+                if (!ec) {
+                    ++accepts_;
+                    read_loop();
+                }
+            });
+        }
+
+        void maybe_reply() {
+            if (!released_ || received_.size() < wave_size_ || replied_wave_) {
+                return;
+            }
+            replied_wave_ = true;
+            std::string wire;
+            for (std::size_t i = 0; i < wave_size_; ++i) {
+                const std::string val = "v" + std::to_string(i);
+                wire += "$" + std::to_string(val.size()) + "\r\n" + val + "\r\n";
+            }
+            std::error_code ec;
+            asio::write(socket_, asio::buffer(wire), ec);
+        }
+
+        void read_loop() {
+            socket_.async_read_some(asio::buffer(buffer_), [this](const std::error_code& ec, std::size_t bytes) {
+                if (ec) {
+                    return;
+                }
+                input_.append(buffer_.data(), bytes);
+                std::vector<std::string> args{};
+                while (take_command(input_, args)) {
+                    received_.push_back(args);
+                    if (replied_wave_) {
+                        const std::string follow = "$5\r\nafter\r\n";
+                        std::error_code write_ec;
+                        asio::write(socket_, asio::buffer(follow), write_ec);
+                    }
+                }
+                maybe_reply();
+                read_loop();
+            });
+        }
+
+        static ruvia::task<void> run_live_get(ruvia::redis_executor redis_handle, std::string key, std::optional<std::string>& out) {
+            out = co_await redis_handle.get(key);
+        }
+
+        static ruvia::task<void> run_cancellable_get(ruvia::redis_executor redis_handle, std::string key, std::optional<std::string>& out, std::optional<std::error_code>& err_out) {
+            try {
+                out = co_await redis_handle.get(key);
+            } catch (const ruvia::redis_error& err) {
+                err_out = err.code();
+            }
+        }
+
+        std::size_t wave_size_;
+        asio::io_context io_;
+        asio::ip::tcp::acceptor acceptor_;
+        asio::ip::tcp::socket socket_;
+        std::array<char, 4096> buffer_{};
+        std::string input_{};
+        std::vector<std::vector<std::string>> received_{};
+        std::atomic<std::size_t> accepts_{0};
+        bool released_{false};
+        bool replied_wave_{false};
+        std::atomic<bool> stopped_{false};
+        std::thread thread_;
+    };
+
+    auto& io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    batch_wave_redis_peer peer(4);
+    ruvia::redis_client client(worker.loop(), {
+                                                  .host_ = "127.0.0.1",
+                                                  .port_ = peer.port(),
+                                                  .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                  .pool_size_per_worker_ = 1,
+                                              });
+    std::array<std::optional<std::string>, 4> values{};
+    std::optional<std::error_code> cancelled_code;
+    std::optional<std::string> after_value;
+    ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis().with_options({.timeout_ = 5s});
+        ruvia::stop_source cancel_mid;
+        ruvia::task_scope live_scope(connected.worker());
+        ruvia::task_scope cancel_scope(connected.worker());
+        for (std::size_t i = 0; i < 4; ++i) {
+            std::string key = "k" + std::to_string(i);
+            if (i == 2) {
+                cancel_scope.spawn(batch_wave_redis_peer::run_cancellable_get(redis.with_options({.stop_token_ = cancel_mid.token()}), std::move(key), values[2], cancelled_code));
+            } else {
+                live_scope.spawn(batch_wave_redis_peer::run_live_get(redis, std::move(key), values[i]));
+            }
+        }
+        (void)co_await ruvia::sleep_for(connected.worker(), 40ms);
+        cancel_mid.request_stop();
+        co_await cancel_scope.join();
+        peer.release_wave();
+        co_await live_scope.join();
+        after_value = co_await redis.get("k_after");
+    });
+    peer.stop();
+    EXPECT_EQ(peer.accepts_.load(), std::size_t{1});
+    EXPECT_EQ(cancelled_code, ruvia::backend_error_code::cancelled);
+    EXPECT_EQ(values[0], std::optional<std::string>("v0"));
+    EXPECT_EQ(values[1], std::optional<std::string>("v1"));
+    EXPECT_FALSE(values[2].has_value());
+    EXPECT_EQ(values[3], std::optional<std::string>("v3"));
+    EXPECT_EQ(after_value, std::optional<std::string>("after"));
+}
+
+TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_before_consume) {
+    using namespace std::chrono_literals;
+
+    auto& io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    redis_client_test::scripted_redis_peer peer({
+        "+PONG\r\n",
+        "$5\r\nalpha\r\n",
+        ":42\r\n",
+        "$3\r\nold\r\n",
+        ":1\r\n",
+        "$3\r\none\r\n",
+        "$-1\r\n",
+        "+OK\r\n",
+        "+QUEUED\r\n",
+        "+QUEUED\r\n",
+        "*2\r\n:10\r\n$3\r\ntwo\r\n",
+    });
+    ruvia::redis_client client(worker.loop(), {
+                                                  .host_ = "127.0.0.1",
+                                                  .port_ = peer.port(),
+                                                  .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                  .pool_size_per_worker_ = 1,
+                                              });
+    ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis().with_options({.timeout_ = 5s});
+
+        auto pipe = redis.pipeline();
+        pipe.ping()
+            .get("k1")
+            .incr("counter")
+            .set("k2", "new", {.previous_value_ = ruvia::redis_set_previous_value_policy::return_})
+            .command("WAIT", "1", "100");
+
+        // Arity and type mismatches reject synchronously without consuming `pipe`.
+        EXPECT_TRUE(redis_client_test::throws_invalid_argument([&] {
+            (void)std::move(pipe).exec_as<void, std::optional<std::string>>();
+        }));
+        EXPECT_TRUE(redis_client_test::throws_invalid_argument([&] {
+            (void)std::move(pipe).exec_as<void, std::int64_t, std::int64_t, ruvia::redis_set_result, ruvia::redis_value>();
+        }));
+
+        auto tuple_res = co_await std::move(pipe).exec_as<void, std::optional<std::string>, std::int64_t, ruvia::redis_set_result, ruvia::redis_value>();
+        EXPECT_EQ(std::get<1>(tuple_res), std::optional<std::string>("alpha"));
+        EXPECT_EQ(std::get<2>(tuple_res), std::int64_t{42});
+        EXPECT_TRUE(std::get<3>(tuple_res).applied());
+        EXPECT_EQ(std::get<3>(tuple_res).previous(), std::optional<std::string>("old"));
+        EXPECT_EQ(std::get<4>(tuple_res).integer(), std::int64_t{1});
+
+        auto each_pipe = redis.pipeline();
+        each_pipe.get("a").get("b");
+        EXPECT_TRUE(redis_client_test::throws_invalid_argument([&] {
+            (void)std::move(each_pipe).exec_each<std::int64_t>();
+        }));
+        const auto each_res = co_await std::move(each_pipe).exec_each<std::optional<std::string>>();
+        EXPECT_EQ(each_res.size(), std::size_t{2});
+        if (each_res.size() == 2) {
+            EXPECT_EQ(each_res[0], std::optional<std::string>("one"));
+            EXPECT_FALSE(each_res[1].has_value());
+        }
+
+        auto tx = redis.transaction();
+        tx.incr("c").get("d");
+        const auto tx_res = co_await std::move(tx).exec_as<std::int64_t, std::optional<std::string>>();
+        EXPECT_EQ(std::get<0>(tx_res), std::int64_t{10});
+        EXPECT_EQ(std::get<1>(tx_res), std::optional<std::string>("two"));
+    });
 }

@@ -18,8 +18,6 @@
 #include <asio/bind_allocator.hpp>
 #include <asio/disposition.hpp>
 #include <asio/io_context.hpp>
-#include <asio/ip/address.hpp>
-#include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/use_awaitable.hpp>
 
@@ -172,6 +170,10 @@ template <typename result_type = void, typename initiate_type>
 // stopping workers still expose it so already admitted operations can finish.
 [[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);
 
+class worker_runtime;
+[[nodiscard]] asio::io_context& asio_context(worker_runtime& runtime RUVIA_LIFETIMEBOUND) noexcept;
+asio::io_context& asio_context(worker_runtime&&) = delete;
+
 // The loop's underlying io_context and executor for native Asio interop.
 // Both borrow the loop's physical context storage, so the loop owner must
 // outlive any I/O bound to them. Empty or retired loops throw std::logic_error.
@@ -257,45 +259,21 @@ private:
     std::shared_ptr<detail::event_loop_state> state_;
 };
 
-// Close a TCP socket and cancel any outstanding I/O.
-inline void close_socket(asio::ip::tcp::socket& socket) noexcept {
-    std::error_code ignored;
-    socket.cancel(ignored);
-    socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
-    socket.close(ignored);
-}
-
-// Parse a complete textual IP address, rejecting embedded NUL bytes, bracketed
-// forms, ports, and partial or padded IPv4 octets.
-[[nodiscard]] std::optional<asio::ip::address> try_parse_asio_ip_address(std::string_view text) noexcept;
-
-[[nodiscard]] inline asio::ip::address parse_asio_ip_address(std::string_view text) {
-    if (const auto parsed = try_parse_asio_ip_address(text)) {
-        return *parsed;
-    }
-    throw std::invalid_argument("invalid IP address literal");
-}
-
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
-template <typename task_owner_type>
-inline constexpr bool is_scoped_task_v = false;
-template <typename t_type>
-inline constexpr bool is_scoped_task_v<::ruvia::scoped_task<t_type>> = true;
-
 // Owns the started task and the completion handler, allocated with the
 // handler's associated allocator, until delivery on its associated executor.
-template <typename task_owner_type, typename handler_type>
+template <typename t_type, typename handler_type>
 class task_completion_state final {
 public:
-    using value_type = typename task_owner_type::value_type;
+    using value_type = t_type;
     using handler_allocator_type = asio::associated_allocator_t<handler_type>;
     using state_allocator_type = typename std::allocator_traits<handler_allocator_type>::template rebind_alloc<task_completion_state>;
     using state_allocator_traits_type = std::allocator_traits<state_allocator_type>;
 
-    static task_completion_state* create(task_owner_type&& task_value, handler_type&& handler_value) {
+    static task_completion_state* create(task<t_type>&& task_value, handler_type&& handler_value) {
         handler_allocator_type handler_allocator(asio::get_associated_allocator(handler_value));
         state_allocator_type state_allocator(handler_allocator);
         auto* state_value = state_allocator_traits_type::allocate(state_allocator, 1);
@@ -308,24 +286,20 @@ public:
         return state_value;
     }
 
-    task_completion_state(task_owner_type&& task_value, handler_type&& handler_value, handler_allocator_type allocator_value) :
+    task_completion_state(task<t_type>&& task_value, handler_type&& handler_value, handler_allocator_type allocator_value) :
         task_(std::move(task_value)),
         handler_(std::forward<handler_type>(handler_value)),
         allocator_(std::move(allocator_value)) {}
 
     void start() {
         // Allocator and handler setup may retire a scoped cold frame.
-        if constexpr (is_scoped_task_v<task_owner_type>) {
-            try {
-                task_.prepare_direct_start();
-            } catch (...) {
-                state_deleter_type{state_allocator_type(allocator_)}(this);
-                throw;
-            }
-            task_.task_.coroutine_.promise().control_.set_completion(this, &task_completion_state::complete);
-        } else {
-            task_.coroutine_.promise().control_.set_completion(this, &task_completion_state::complete);
+        try {
+            task_.prepare_direct_start();
+        } catch (...) {
+            state_deleter_type{state_allocator_type(allocator_)}(this);
+            throw;
         }
+        task_.set_completion(this, &task_completion_state::complete);
         task_.start();
     }
 
@@ -356,18 +330,10 @@ private:
         // An owning completion handler can publish external readiness in its
         // destructor only after moved-from result storage has been reclaimed.
         auto handler = std::move(owner_value->handler_);
-        if constexpr (is_scoped_task_v<task_owner_type>) {
-            owner_value->task_.prepare_direct_completion();
-        }
+        owner_value->task_.prepare_direct_completion();
         auto result_value = [&owner_value]() -> task_completion_result<value_type> {
             try {
-                auto& coroutine = [&]() -> auto& {
-                    if constexpr (is_scoped_task_v<task_owner_type>) {
-                        return owner_value->task_.task_.coroutine_;
-                    } else {
-                        return owner_value->task_.coroutine_;
-                    }
-                }();
+                const auto coroutine = owner_value->task_.coroutine();
                 if constexpr (std::is_void_v<value_type>) {
                     coroutine.promise().result();
                     return {};
@@ -382,21 +348,19 @@ private:
                 }
             }
         }();
-        if constexpr (is_scoped_task_v<task_owner_type>) {
-            owner_value->task_.finish_direct_completion();
-        }
+        owner_value->task_.finish_direct_completion();
         owner_value.reset();
         std::move(handler)(std::move(result_value));
     }
 
-    task_owner_type task_;
+    task<t_type> task_;
     handler_type handler_;
     handler_allocator_type allocator_;
 };
 
-template <typename task_owner_type>
-    requires asio_task_result<typename task_owner_type::value_type> && (!std::is_void_v<typename task_owner_type::value_type>)
-[[nodiscard]] asio::awaitable<typename task_owner_type::value_type> await_non_void_task(task_owner_type task_value) {
+template <typename t_type>
+    requires asio_task_result<t_type> && (!std::is_void_v<t_type>)
+[[nodiscard]] asio::awaitable<t_type> await_non_void_task(task<t_type> task_value) {
     auto result_value = co_await async_start(std::move(task_value), asio::use_awaitable);
     if (result_value.index() == 1) {
         std::rethrow_exception(std::get<1>(result_value));
@@ -419,22 +383,10 @@ template <typename t_type, typename completion_token_type>
 auto async_start(task<t_type> task_value, completion_token_type&& token) {
     using completion_signature_type = std::conditional_t<std::is_void_v<t_type>, void(std::exception_ptr), void(task_completion_result<t_type>&&)>;
     return asio::async_initiate<completion_token_type, completion_signature_type>([](auto&& handler, task<t_type> started_task) {
+        // A deferred token may initiate after a scoped cold task's scope closes.
         started_task.prepare_direct_start();
         using handler_type = std::decay_t<decltype(handler)>;
-        auto* state_value = detail::task_completion_state<task<t_type>, handler_type>::create(std::move(started_task), std::forward<decltype(handler)>(handler));
-        state_value->start();
-    }, token, std::move(task_value));
-}
-
-template <typename t_type, typename completion_token_type>
-    requires detail::asio_task_result<t_type>
-auto async_start(scoped_task<t_type> task_value, completion_token_type&& token) {
-    using completion_signature_type = std::conditional_t<std::is_void_v<t_type>, void(std::exception_ptr), void(task_completion_result<t_type>&&)>;
-    return asio::async_initiate<completion_token_type, completion_signature_type>([](auto&& handler, scoped_task<t_type> started_task) {
-        // A deferred token may initiate after the cold task's scope closes.
-        started_task.prepare_direct_start();
-        using handler_type = std::decay_t<decltype(handler)>;
-        auto* state_value = detail::task_completion_state<scoped_task<t_type>, handler_type>::create(std::move(started_task), std::forward<decltype(handler)>(handler));
+        auto* state_value = detail::task_completion_state<t_type, handler_type>::create(std::move(started_task), std::forward<decltype(handler)>(handler));
         state_value->start();
     }, token, std::move(task_value));
 }
@@ -446,16 +398,6 @@ auto async_start(scoped_task<t_type> task_value, completion_token_type&& token) 
 template <typename t_type>
     requires detail::asio_task_result<t_type>
 [[nodiscard]] asio::awaitable<t_type> as_awaitable(task<t_type> task_value) {
-    if constexpr (std::is_void_v<t_type>) {
-        return async_start(std::move(task_value), asio::use_awaitable);
-    } else {
-        return detail::await_non_void_task(std::move(task_value));
-    }
-}
-
-template <typename t_type>
-    requires detail::asio_task_result<t_type>
-[[nodiscard]] asio::awaitable<t_type> as_awaitable(scoped_task<t_type> task_value) {
     if constexpr (std::is_void_v<t_type>) {
         return async_start(std::move(task_value), asio::use_awaitable);
     } else {

@@ -236,20 +236,21 @@ struct db_lock_options final {
 };
 
 class db_query;
+template <typename derived_type>
+class db_query_clauses;
 class db_predicate;
 class db_expr;
 class db_tuple;
-class pg_query;
-class pg_expr;
 struct db_order_term;
 struct db_window_options;
 struct db_case_branch;
 struct db_selection;
 struct db_assignment;
-struct pg_named_argument;
+struct db_named_argument;
 
 namespace detail {
 
+struct db_dialect_access;
 struct db_selected_projection;
 void append_db_expression(std::string& output, const db_expr& expression, db_driver driver);
 db_selected_projection apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning, std::string_view root_table, const db_selected_projection* previous);
@@ -302,7 +303,7 @@ public:
     [[nodiscard]] static db_owned_expression make_value(db_value&& value);
     [[nodiscard]] static db_owned_expression make_raw_sql(std::span<const std::string_view> parts, std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_call(std::string_view function, std::span<const db_expr> args);
-    [[nodiscard]] static db_owned_expression make_pg_call(std::string_view function, std::span<const db_expr> args, std::span<const pg_named_argument> named);
+    [[nodiscard]] static db_owned_expression make_named_call(std::string_view function, std::span<const db_expr> args, std::span<const db_named_argument> named);
     [[nodiscard]] static db_owned_expression make_coalesce(std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_null_if(const db_owned_expression& lhs, const db_owned_expression& rhs);
     [[nodiscard]] static db_owned_expression make_greatest(std::span<const db_expr> args);
@@ -659,8 +660,8 @@ public:
 
 private:
     friend class detail::db_owned_expression;
+    friend struct detail::db_dialect_access;
     friend class db_query;
-    friend class pg_expr;
     friend class db_tuple;
     template <typename, fixed_string>
     friend class db_field_reference;
@@ -907,6 +908,11 @@ struct db_assignment final {
     }
 };
 
+struct db_named_argument final {
+    borrowed_text name_{};
+    db_expr value_{};
+};
+
 // INSERT ... ON CONFLICT, fields named after PostgreSQL's grammar
 // (https://www.postgresql.org/docs/current/sql-insert.html):
 //   ON CONFLICT [ ( conflict_target_ ) [ WHERE index_predicate_ ] | ON CONSTRAINT constraint_ ]
@@ -1020,13 +1026,140 @@ db_expression entity_column_value(db_query& query, const e_type& entity);
 void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
 }  // namespace detail
 
+// Shared portable SQL query clauses mixed into db_query and dialect-specific
+// builders via zero-overhead CRTP.
+template <typename derived_type>
+class db_query_clauses {
+public:
+    [[nodiscard]] bool returns_rows() const;
+    [[nodiscard]] bool has_where() const;
+    // Classifies the current statement and its active CTE/set-operation graph,
+    // never snapshots retained after a source replacement or failed append.
+    [[nodiscard]] bool has_writes() const;
+    [[nodiscard]] bool has_grouping() const;
+    derived_type& cache(const db_cache_options& options = {});
+
+    // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
+    // the previous clause on validation or allocation failure.
+    derived_type& select(std::span<const db_selection> projections);
+    derived_type& select(std::initializer_list<db_selection> projections) {
+        return select(std::span<const db_selection>(projections.begin(), projections.size()));
+    }
+    derived_type& select(const db_selection& projection) {
+        return select(std::span<const db_selection>(&projection, 1));
+    }
+    derived_type& add_select(const db_selection& projection);
+    // FROM, JOIN, UPDATE/DELETE/INSERT target aliases and CTE names are single
+    // unqualified identifiers: a dotted name could never be referenced.
+    derived_type& from(std::string_view table, std::string_view alias = {});
+    template <typename source_type>
+    derived_type& from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {});
+    template <typename source_type>
+    derived_type& from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options = {});
+    derived_type& clear_source();
+    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {});
+    template <typename source_type>
+    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
+    template <typename source_type>
+    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
+    derived_type& where(const db_expr& predicate);
+    derived_type& and_where(const db_expr& predicate);
+    derived_type& or_where(const db_expr& predicate);
+    derived_type& clear_where();
+    derived_type& group_by(argument_list<db_expr> expressions);
+    derived_type& add_group_by(const db_expr& expression);
+    derived_type& having(const db_expr& predicate);
+    derived_type& and_having(const db_expr& predicate);
+    derived_type& or_having(const db_expr& predicate);
+    derived_type& clear_having();
+    derived_type& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
+    derived_type& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
+    derived_type& clear_order();
+    derived_type& limit(std::optional<query_row_count> count);
+    template <std::integral integer_type>
+        requires(!std::same_as<integer_type, bool>)
+    derived_type& limit(integer_type count);
+    derived_type& offset(std::optional<query_row_count> count);
+    template <std::integral integer_type>
+        requires(!std::same_as<integer_type, bool>)
+    derived_type& offset(integer_type count);
+    derived_type& distinct(bool enabled = true);
+    derived_type& returning(argument_list<db_selection> expressions);
+    // Existing positional rows cannot be reinterpreted with a different column
+    // list. Use insert_rows() to append named rows and grow the column union.
+    // insert_into(), update() and delete_from() switch the statement kind only
+    // while the query holds no clause beyond WHERE and WITH: a retained FROM
+    // would otherwise widen the target (use update_from / delete_using).
+    derived_type& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {});
+    derived_type& values(argument_list<db_expr> row);
+    // Appends a row-major batch to an INSERT, matching fields by column name.
+    // Missing fields in old/new rows become DEFAULT. values.size() must equal
+    // columns.size() * row_count. One explicit default-only row is supported;
+    // multiple all-default rows require at least one named column. A rejected
+    // batch preserves SQL semantics.
+    derived_type& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count);
+    template <typename source_type>
+    derived_type& insert_from(const db_query_clauses<source_type>& query);
+    template <typename source_type>
+    derived_type& insert_from(db_query_clauses<source_type>&& query);
+    derived_type& update(std::string_view table, std::string_view alias = {});
+    derived_type& set(std::string_view column, const db_expr& value);
+    derived_type& set(const db_assignment& assignment);
+    // A batch is published only after every assignment is prepared. Failure
+    // preserves the previous assignments; duplicate columns use the last value.
+    derived_type& set(std::span<const db_assignment> assignments);
+    derived_type& set(std::initializer_list<db_assignment> assignments) {
+        return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
+    }
+    derived_type& delete_from(std::string_view table, std::string_view alias = {});
+    // Lock target names are the unqualified FROM names or aliases they lock.
+    derived_type& lock(const db_lock_options& options);
+    derived_type& clear_lock();
+    template <typename source_type>
+    derived_type& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {});
+    template <typename source_type>
+    derived_type& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {});
+    template <typename source_type>
+    derived_type& combine(db_set_operation operation, const db_query_clauses<source_type>& query);
+    template <typename source_type>
+    derived_type& combine(db_set_operation operation, db_query_clauses<source_type>&& query);
+
+protected:
+    db_query_clauses() noexcept = default;
+    db_query_clauses(const db_query_clauses&) = default;
+    db_query_clauses& operator=(const db_query_clauses&) = default;
+    db_query_clauses(db_query_clauses&&) noexcept = default;
+    db_query_clauses& operator=(db_query_clauses&&) noexcept = default;
+    ~db_query_clauses() = default;
+
+private:
+    template <typename>
+    friend class db_query_clauses;
+    template <typename>
+    friend class db_schema_clauses;
+    friend struct detail::db_dialect_access;
+
+    [[nodiscard]] derived_type& derived() noexcept {
+        return static_cast<derived_type&>(*this);
+    }
+    [[nodiscard]] const derived_type& derived() const noexcept {
+        return static_cast<const derived_type&>(*this);
+    }
+    [[nodiscard]] db_query& target_query() noexcept {
+        return derived().target_query();
+    }
+    [[nodiscard]] const db_query& target_query() const noexcept {
+        return derived().target_query();
+    }
+};
+
 // A synchronous relational query AST. Every entry point imports its db_expr
 // arguments and copies values, identifiers and nested queries before
 // returning, so their sources may then be destroyed. A db_expression bound to
 // this query (db_expr::expression) is used in place; one bound to another
 // query is copied. Compilation is the sole place that emits SQL and assigns
 // parameter positions.
-class db_query final {
+class db_query final : public db_query_clauses<db_query> {
 public:
     db_query();
     db_query(const db_query&) = delete;
@@ -1036,102 +1169,11 @@ public:
     ~db_query();
 
     [[nodiscard]] db_query clone() const;
-    [[nodiscard]] bool returns_rows() const;
-    [[nodiscard]] bool has_where() const;
-    // Classifies the current statement and its active CTE/set-operation graph,
-    // never snapshots retained after a source replacement or failed append.
-    [[nodiscard]] bool has_writes() const;
-    [[nodiscard]] bool has_grouping() const;
-    db_query& cache(const db_cache_options& options = {});
 
     // Renders one expression with inline literals, never bound parameters.
     [[nodiscard]] static std::string render_expression(const db_expr& expression, db_driver driver);
 
-    // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
-    // the previous clause on validation or allocation failure.
-    db_query& select(std::span<const db_selection> projections);
-    db_query& select(std::initializer_list<db_selection> projections) {
-        return select(std::span<const db_selection>(projections.begin(), projections.size()));
-    }
-    db_query& select(const db_selection& projection) {
-        return select(std::span<const db_selection>(&projection, 1));
-    }
-    db_query& add_select(const db_selection& projection);
-    // FROM, JOIN, UPDATE/DELETE/INSERT target aliases and CTE names are single
-    // unqualified identifiers: a dotted name could never be referenced.
-    db_query& from(std::string_view table, std::string_view alias = {});
-    db_query& from(const db_query& query, std::string_view alias, const db_source_options& options = {});
-    db_query& from(db_query&& query, std::string_view alias, const db_source_options& options = {});
-    db_query& clear_source();
-    db_query& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {});
-    db_query& join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
-    db_query& join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
-    db_query& where(const db_expr& predicate);
-    db_query& and_where(const db_expr& predicate);
-    db_query& or_where(const db_expr& predicate);
-    db_query& clear_where();
-    db_query& group_by(argument_list<db_expr> expressions);
-    db_query& add_group_by(const db_expr& expression);
-    db_query& having(const db_expr& predicate);
-    db_query& and_having(const db_expr& predicate);
-    db_query& or_having(const db_expr& predicate);
-    db_query& clear_having();
-    db_query& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
-    db_query& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
-    db_query& clear_order();
-    db_query& limit(std::optional<query_row_count> count);
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    db_query& limit(integer_type count) {
-        if (!std::cmp_greater_equal(+count, 0)) {
-            throw std::invalid_argument("database query limit must not be negative");
-        }
-        return set_limit_value(static_cast<std::uint64_t>(count));
-    }
-    db_query& offset(std::optional<query_row_count> count);
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    db_query& offset(integer_type count) {
-        if (!std::cmp_greater_equal(+count, 0)) {
-            throw std::invalid_argument("database query offset must not be negative");
-        }
-        return set_offset_value(static_cast<std::uint64_t>(count));
-    }
-    db_query& distinct(bool enabled = true);
-    db_query& returning(argument_list<db_selection> expressions);
-    // Existing positional rows cannot be reinterpreted with a different column
-    // list. Use insert_rows() to append named rows and grow the column union.
-    // insert_into(), update() and delete_from() switch the statement kind only
-    // while the query holds no clause beyond WHERE and WITH: a retained FROM
-    // would otherwise widen the target (use update_from / delete_using).
-    db_query& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {});
-    db_query& values(argument_list<db_expr> row);
-    // Appends a row-major batch to an INSERT, matching fields by column name.
-    // Missing fields in old/new rows become DEFAULT. values.size() must equal
-    // columns.size() * row_count. One explicit default-only row is supported;
-    // multiple all-default rows require at least one named column. A rejected
-    // batch preserves SQL semantics.
-    db_query& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count);
-    db_query& insert_from(const db_query& query);
-    db_query& insert_from(db_query&& query);
     db_query& on_conflict(const db_conflict_options& conflict);
-    db_query& update(std::string_view table, std::string_view alias = {});
-    db_query& set(std::string_view column, const db_expr& value);
-    db_query& set(const db_assignment& assignment);
-    // A batch is published only after every assignment is prepared. Failure
-    // preserves the previous assignments; duplicate columns use the last value.
-    db_query& set(std::span<const db_assignment> assignments);
-    db_query& set(std::initializer_list<db_assignment> assignments) {
-        return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
-    }
-    db_query& delete_from(std::string_view table, std::string_view alias = {});
-    // Lock target names are the unqualified FROM names or aliases they lock.
-    db_query& lock(const db_lock_options& options);
-    db_query& clear_lock();
-    db_query& with(std::string_view name, const db_query& query, const db_cte_options& options = {});
-    db_query& with(std::string_view name, db_query&& query, const db_cte_options& options = {});
-    db_query& combine(db_set_operation operation, const db_query& query);
-    db_query& combine(db_set_operation operation, db_query&& query);
 
     // PostgreSQL bound mode numbers each parameter node once and rejects a
     // statement needing more than 65535 parameters (the protocol's Int16
@@ -1140,14 +1182,14 @@ public:
     [[nodiscard]] db_statement compile(db_driver driver, db_parameter_mode mode = db_parameter_mode::bound) const;
 
 private:
+    template <typename>
+    friend class db_query_clauses;
     friend class detail::db_owned_expression;
     friend class detail::db_query_compiler;
     friend class detail::db_relation_plan;
     friend struct detail::qualified_expression_importer;
+    friend struct detail::db_dialect_access;
     friend class db_schema;
-    friend class pg_query;
-    friend class pg_schema;
-    friend class pg_procedure;
     // The result cache reads each statement's cache options.
     friend class detail::db_query_cache_state;
     friend struct detail::db_query_plan;
@@ -1161,15 +1203,70 @@ private:
     friend db_expression detail::entity_column_value(db_query& query, const e_type& entity);
     friend void detail::apply_entity_upsert(db_query& query, std::span<const detail::db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
 
-    // PostgreSQL-only clauses exposed publicly via db_pg.h (pg_query) and
+    [[nodiscard]] db_query& target_query() noexcept {
+        return *this;
+    }
+    [[nodiscard]] const db_query& target_query() const noexcept {
+        return *this;
+    }
+
+    [[nodiscard]] bool do_returns_rows() const;
+    [[nodiscard]] bool do_has_where() const;
+    [[nodiscard]] bool do_has_writes() const;
+    [[nodiscard]] bool do_has_grouping() const;
+    void do_cache(const db_cache_options& options);
+    void do_select(std::span<const db_selection> projections);
+    void do_add_select(const db_selection& projection);
+    void do_from(std::string_view table, std::string_view alias);
+    void do_from(const db_query& query, std::string_view alias, const db_source_options& options);
+    void do_from(db_query&& query, std::string_view alias, const db_source_options& options);
+    void do_clear_source();
+    void do_join(db_join_type type, std::string_view table, const db_expr& on, std::string_view alias, std::span<const std::string_view> using_columns);
+    void do_join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options);
+    void do_join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options);
+    void do_where(const db_expr& predicate);
+    void do_and_where(const db_expr& predicate);
+    void do_or_where(const db_expr& predicate);
+    void do_clear_where();
+    void do_group_by(std::span<const db_expr> expressions);
+    void do_add_group_by(const db_expr& expression);
+    void do_having(const db_expr& predicate);
+    void do_and_having(const db_expr& predicate);
+    void do_or_having(const db_expr& predicate);
+    void do_clear_having();
+    void do_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls);
+    void do_add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls);
+    void do_clear_order();
+    void do_limit(std::optional<query_row_count> count);
+    void do_offset(std::optional<query_row_count> count);
+    void do_distinct(bool enabled);
+    void do_returning(std::span<const db_selection> expressions);
+    void do_insert_into(std::string_view table, std::span<const std::string_view> columns, std::string_view alias);
+    void do_values(std::span<const db_expr> row);
+    void do_insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count);
+    void do_insert_from(const db_query& query);
+    void do_insert_from(db_query&& query);
+    void do_update(std::string_view table, std::string_view alias);
+    void do_set(std::string_view column, const db_expr& value);
+    void do_set(const db_assignment& assignment);
+    void do_set(std::span<const db_assignment> assignments);
+    void do_delete_from(std::string_view table, std::string_view alias);
+    void do_lock(const db_lock_options& options);
+    void do_clear_lock();
+    void do_with(std::string_view name, const db_query& query, const db_cte_options& options);
+    void do_with(std::string_view name, db_query&& query, const db_cte_options& options);
+    void do_combine(db_set_operation operation, const db_query& query);
+    void do_combine(db_set_operation operation, db_query&& query);
+
+    // Dialect-specific clauses exposed publicly via dialect builders and
     // accessible to ORM query builders.
-    db_query& from_function(const db_expr& function, std::string_view alias, const db_source_options& options = {});
-    db_query& join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options = {});
-    db_query& distinct_on(argument_list<db_expr> expressions);
-    db_query& update_from(std::string_view table, std::string_view alias = {});
-    db_query& update_from(const db_query& query, std::string_view alias);
-    db_query& delete_using(std::string_view table, std::string_view alias = {});
-    db_query& delete_using(const db_query& query, std::string_view alias);
+    void do_from_function(const db_expr& function, std::string_view alias, const db_source_options& options);
+    void do_join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options);
+    void do_distinct_on(std::span<const db_expr> expressions);
+    void do_update_from(std::string_view table, std::string_view alias);
+    void do_update_from(const db_query& query, std::string_view alias);
+    void do_delete_using(std::string_view table, std::string_view alias);
+    void do_delete_using(const db_query& query, std::string_view alias);
 
     // Query-bound node builders for the ORM, relation plans and expression
     // import. Each appends exactly its own node; arguments must belong here.
@@ -1242,6 +1339,268 @@ private:
     db_query& set_offset_value(std::uint64_t count);
     storage_owner_type storage_;
 };
+
+template <typename derived_type>
+bool db_query_clauses<derived_type>::returns_rows() const {
+    return target_query().do_returns_rows();
+}
+template <typename derived_type>
+bool db_query_clauses<derived_type>::has_where() const {
+    return target_query().do_has_where();
+}
+template <typename derived_type>
+bool db_query_clauses<derived_type>::has_writes() const {
+    return target_query().do_has_writes();
+}
+template <typename derived_type>
+bool db_query_clauses<derived_type>::has_grouping() const {
+    return target_query().do_has_grouping();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::cache(const db_cache_options& options) {
+    target_query().do_cache(options);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::select(std::span<const db_selection> projections) {
+    target_query().do_select(projections);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::add_select(const db_selection& projection) {
+    target_query().do_add_select(projection);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::from(std::string_view table, std::string_view alias) {
+    target_query().do_from(table, alias);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options) {
+    target_query().do_from(query.target_query(), alias, options);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options) {
+    target_query().do_from(std::move(query.target_query()), alias, options);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::clear_source() {
+    target_query().do_clear_source();
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, const db_expr& on, std::string_view alias, argument_list<std::string_view> using_columns) {
+    target_query().do_join(type, table, on, alias, using_columns.span());
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
+    target_query().do_join(type, query.target_query(), on, alias, options);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options) {
+    target_query().do_join(type, std::move(query.target_query()), on, alias, options);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::where(const db_expr& predicate) {
+    target_query().do_where(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::and_where(const db_expr& predicate) {
+    target_query().do_and_where(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::or_where(const db_expr& predicate) {
+    target_query().do_or_where(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::clear_where() {
+    target_query().do_clear_where();
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::group_by(argument_list<db_expr> expressions) {
+    target_query().do_group_by(expressions.span());
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::add_group_by(const db_expr& expression) {
+    target_query().do_add_group_by(expression);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::having(const db_expr& predicate) {
+    target_query().do_having(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::and_having(const db_expr& predicate) {
+    target_query().do_and_having(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::or_having(const db_expr& predicate) {
+    target_query().do_or_having(predicate);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::clear_having() {
+    target_query().do_clear_having();
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+    target_query().do_order_by(expression, direction, nulls);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+    target_query().do_add_order_by(expression, direction, nulls);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::clear_order() {
+    target_query().do_clear_order();
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::limit(std::optional<query_row_count> count) {
+    target_query().do_limit(count);
+    return derived();
+}
+template <typename derived_type>
+template <std::integral integer_type>
+    requires(!std::same_as<integer_type, bool>)
+derived_type& db_query_clauses<derived_type>::limit(integer_type count) {
+    if (!std::cmp_greater_equal(+count, 0)) {
+        throw std::invalid_argument("database query limit must not be negative");
+    }
+    target_query().set_limit_value(static_cast<std::uint64_t>(count));
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::offset(std::optional<query_row_count> count) {
+    target_query().do_offset(count);
+    return derived();
+}
+template <typename derived_type>
+template <std::integral integer_type>
+    requires(!std::same_as<integer_type, bool>)
+derived_type& db_query_clauses<derived_type>::offset(integer_type count) {
+    if (!std::cmp_greater_equal(+count, 0)) {
+        throw std::invalid_argument("database query offset must not be negative");
+    }
+    target_query().set_offset_value(static_cast<std::uint64_t>(count));
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::distinct(bool enabled) {
+    target_query().do_distinct(enabled);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::returning(argument_list<db_selection> expressions) {
+    target_query().do_returning(expressions.span());
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::insert_into(std::string_view table, argument_list<std::string_view> columns, std::string_view alias) {
+    target_query().do_insert_into(table, columns.span(), alias);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::values(argument_list<db_expr> row) {
+    target_query().do_values(row.span());
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) {
+    target_query().do_insert_rows(columns, values, row_count);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::insert_from(const db_query_clauses<source_type>& query) {
+    target_query().do_insert_from(query.target_query());
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::insert_from(db_query_clauses<source_type>&& query) {
+    target_query().do_insert_from(std::move(query.target_query()));
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::update(std::string_view table, std::string_view alias) {
+    target_query().do_update(table, alias);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::set(std::string_view column, const db_expr& value) {
+    target_query().do_set(column, value);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::set(const db_assignment& assignment) {
+    target_query().do_set(assignment);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::set(std::span<const db_assignment> assignments) {
+    target_query().do_set(assignments);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::delete_from(std::string_view table, std::string_view alias) {
+    target_query().do_delete_from(table, alias);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::lock(const db_lock_options& options) {
+    target_query().do_lock(options);
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::clear_lock() {
+    target_query().do_clear_lock();
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options) {
+    target_query().do_with(name, query.target_query(), options);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options) {
+    target_query().do_with(name, std::move(query.target_query()), options);
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, const db_query_clauses<source_type>& query) {
+    target_query().do_combine(operation, query.target_query());
+    return derived();
+}
+template <typename derived_type>
+template <typename source_type>
+derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, db_query_clauses<source_type>&& query) {
+    target_query().do_combine(operation, std::move(query.target_query()));
+    return derived();
+}
 
 class db_tuple final {
 public:

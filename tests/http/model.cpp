@@ -1,5 +1,3 @@
-#include "ruvia/model.h"
-
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -13,6 +11,9 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "ruvia/model_form.h"
+#include "ruvia/model_json.h"
 
 namespace ruvia::test_model_ns {
 

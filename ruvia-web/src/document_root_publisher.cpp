@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "config_validation.h"
 #include "connection_lifecycle.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -21,7 +22,6 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "server_options.h"
-#include "startup_config.h"
 #include "static_root_index.h"
 
 namespace ruvia::detail {

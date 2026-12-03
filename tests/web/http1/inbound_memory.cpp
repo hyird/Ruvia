@@ -423,7 +423,7 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
         }
         return true;
     });
-    EXPECT_FALSE(error.has_value());
+    EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
     EXPECT_EQ(status, "503");
     EXPECT_TRUE(state.intact_.load());
     std::error_code ignored;

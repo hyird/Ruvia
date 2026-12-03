@@ -19,25 +19,38 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
+#include <asio/socket_base.hpp>
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
 
-#include "client_host_resolver.h"
-#include "client_tls.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/http_client_types.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/client_transport_config.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
-namespace ruvia::detail {
+namespace ruvia {
+
+// Returns the error of the first enabled policy that cannot be applied.
+[[nodiscard]] inline std::error_code apply_tcp_socket_policies(asio::ip::tcp::socket& socket, const client_tcp_config& config) noexcept {
+    std::error_code error;
+    if (config.no_delay_ == tcp_no_delay_policy::enable) {
+        socket.set_option(asio::ip::tcp::no_delay(true), error);
+        if (error) {
+            return error;
+        }
+    }
+    if (config.keep_alive_ == tcp_keep_alive_policy::enable) {
+        socket.set_option(asio::socket_base::keep_alive(true), error);
+    }
+    return error;
+}
 
 class client_tls_socket;
 
-// Completion of a socket write in flight: one that waits for the reactor,
-// ended inside a record, or finished synchronously and must still observe a
-// cancel() before the stream continues.
 template <typename handler_type>
 class client_tls_write_handler final {
 public:
@@ -48,7 +61,6 @@ public:
 
     void operator()(const std::error_code& error, std::size_t bytes);
 
-    // Asio's associators and continuation hook forward to the wrapped handler.
     handler_type handler_;
 
 private:
@@ -56,15 +68,6 @@ private:
     bool counted_;
 };
 
-// The TCP layer under the client's TLS stream. Every TLS record reaches the
-// socket through async_write_some() here, whichever stream operation produced
-// it: a write, the handshake, or a read answering a post-handshake message
-// (a TLS 1.2 HelloRequest makes the read send a no_renegotiation alert). So
-// this layer alone knows when each record handed to the socket is whole on
-// the wire and none was lost to a failed or cancelled write: only then can
-// another record follow without corrupting the stream. The socket must be in
-// non-blocking mode; a write the kernel takes whole at once is complete even
-// though its handler runs later.
 class client_tls_socket final {
 public:
     using executor_type = asio::ip::tcp::socket::executor_type;
@@ -85,13 +88,9 @@ public:
     [[nodiscard]] const lowest_layer_type& lowest_layer() const noexcept {
         return *this;
     }
-    // The raw socket, for plaintext connections, socket options and the
-    // CONNECT tunnel, which writes its own TLS records.
     [[nodiscard]] asio::ip::tcp::socket& socket() noexcept {
         return socket_;
     }
-    // Replaces the unopened pre-handshake socket with the winner of the
-    // Happy Eyeballs race. No TLS record operation may be active yet.
     void replace_socket(asio::ip::tcp::socket socket) noexcept {
         if (writes_ != 0) {
             std::terminate();
@@ -99,8 +98,6 @@ public:
         socket_ = std::move(socket);
         reset();
     }
-    // Every record the stream handed to the socket is whole on the wire, in
-    // sequence: no write is pending or partly done, and none failed.
     [[nodiscard]] bool records_whole() const noexcept {
         return writes_ == 0 && !write_failed_;
     }
@@ -185,10 +182,6 @@ public:
             asio::post(socket_.get_executor(), asio::append(std::forward<handler_type>(handler), asio::error::operation_aborted, std::size_t{0}));
             return;
         }
-        // Like Asio's own speculative write, but its outcome stays visible:
-        // only a write that waits for the reactor or ends inside a record is
-        // in flight. Queued writes keep their order, so a direct write runs
-        // only while none waits.
         if (writes_ == 0 && socket_.non_blocking()) {
             std::error_code error;
             const auto written = socket_.write_some(buffers, error);
@@ -230,8 +223,6 @@ private:
 
     asio::ip::tcp::socket socket_;
     std::size_t writes_{0};
-    // A failed or cancelled write may leave a record partly sent, or records
-    // unsent whose sequence numbers a later record would skip.
     bool write_failed_{false};
     bool cancelled_{false};
 };
@@ -257,16 +248,16 @@ template <typename handler_type>
     return asio_handler_cont_helpers::is_continuation(handler->handler_);
 }
 
-}  // namespace ruvia::detail
+}  // namespace ruvia
 
 namespace asio {
 
 template <template <typename, typename> class associator_type, typename handler_type, typename candidate_type>
-struct associator<associator_type, ruvia::detail::client_tls_write_handler<handler_type>, candidate_type> : associator_type<handler_type, candidate_type> {
-    static typename associator_type<handler_type, candidate_type>::type get(const ruvia::detail::client_tls_write_handler<handler_type>& handler) noexcept {
+struct associator<associator_type, ruvia::client_tls_write_handler<handler_type>, candidate_type> : associator_type<handler_type, candidate_type> {
+    static typename associator_type<handler_type, candidate_type>::type get(const ruvia::client_tls_write_handler<handler_type>& handler) noexcept {
         return associator_type<handler_type, candidate_type>::get(handler.handler_);
     }
-    static auto get(const ruvia::detail::client_tls_write_handler<handler_type>& handler, const candidate_type& candidate) noexcept -> decltype(associator_type<handler_type, candidate_type>::get(handler.handler_, candidate)) {
+    static auto get(const ruvia::client_tls_write_handler<handler_type>& handler, const candidate_type& candidate) noexcept -> decltype(associator_type<handler_type, candidate_type>::get(handler.handler_, candidate)) {
         return associator_type<handler_type, candidate_type>::get(handler.handler_, candidate);
     }
 };
@@ -274,25 +265,17 @@ struct associator<associator_type, ruvia::detail::client_tls_write_handler<handl
 }  // namespace asio
 
 namespace ruvia {
-class happy_eyeballs_dialer;
-}  // namespace ruvia
 
-namespace ruvia::detail {
-
-using client_happy_eyeballs = ::ruvia::happy_eyeballs_dialer;
-
-// Why an owner stopped a transport. The latest non-none reason wins until the
-// owner starts a new operation with reset_abort().
-enum class client_abort_reason : std::uint8_t { none,
+enum class client_abort_reason : std::uint8_t {
+    none,
     timeout,
     cancelled,
-    closing };
+    closing,
+};
 
 enum class client_transport_status : std::uint8_t {
     ok,
-    // The peer ended the byte stream (TCP FIN, close_notify or truncation).
     eof,
-    // abort_ names the reason: an owner abort or an expired deadline.
     aborted,
     resolve_failed,
     connect_failed,
@@ -311,8 +294,6 @@ struct client_transport_result final {
     }
 };
 
-// Counts plaintext bytes completed by socket/TLS I/O, including the completed
-// prefix of an operation that also reports an error.
 struct client_wire_counters final {
     std::size_t sent_{};
     std::size_t received_{};
@@ -324,35 +305,22 @@ enum class client_idle_transport_status : std::uint8_t {
     pending_input,
 };
 
-// Borrowed origin of one transport; the owner's startup config outlives it.
 struct client_tcp_endpoint final {
-    // Validated unbracketed host used for DNS.
     std::string_view host_;
     std::uint16_t port_;
-    // nullptr selects plaintext TCP.
     const client_tls_config_storage* tls_;
     client_tcp_config tcp_;
-    // ALPN wire offer borrowed until transport retirement; empty for TCP.
     std::span<const unsigned char> alpn_{};
-    // TLS SNI and verified peer name, used verbatim; empty selects the TLS
-    // configuration's server name, else host_.
     std::string_view identity_host_{};
     void* resolve_context_{};
-    // Resolves host_ and port_ in place of the transport's own resolver.
-    task<client_resolve_result> (*resolve_)(void*, client_host_resolver&, const operation_deadline&, std::string_view, std::uint16_t){};
+    task<dns_resolve_result> (*resolve_)(void*, dns_resolver&, const operation_deadline&, std::string_view, std::uint16_t){};
 };
 
-// True for an OpenSSL failure or a TLS stream truncated without close_notify.
 [[nodiscard]] bool is_tls_error(const std::error_code& error) noexcept;
 
-// The one outbound TCP/TLS byte transport shared by the HTTP/1, WebSocket and
-// Redis clients. Protocol-neutral: callers map results onto their error
-// types. One worker owns the socket; the read lane (resolve, connect, TLS
-// handshake, reads) and the write lane have independent deadlines so a
-// full-duplex exchange can bound its upload separately. A connected socket
-// stays in non-blocking mode: every operation on it is asynchronous or a
-// bounded probe. Address-stable. Construction throws std::invalid_argument
-// for a DNS host on a worker without a blocking pool.
+// Outbound TCP/TLS byte transport shared by HTTP/1, WebSocket, raw TCP and
+// Redis clients. One worker owns the socket; read and write lanes carry
+// independent deadlines.
 class client_tcp_transport final {
 public:
     client_tcp_transport(asio::io_context& io, asio::ssl::context& tls, const worker_ref& worker_value, client_tcp_endpoint endpoint, client_wire_counters& counters);
@@ -367,13 +335,7 @@ public:
     [[nodiscard]] const client_tcp_endpoint& endpoint() const noexcept {
         return endpoint_;
     }
-    // Resolves, connects, applies socket policies and, for TLS, prepares SNI,
-    // peer identity and the ALPN offer before the handshake. h2-only offers
-    // require TLS 1.2; a peer selecting h2 below TLS 1.2 is rejected before
-    // application I/O. Every operation borrowing a previous connection must
-    // have finished.
     [[nodiscard]] task<client_transport_result> connect(const operation_deadline& timeout);
-    // Replaces the endpoint's ALPN offer for every later connect().
     void offer_alpn(client_alpn alpn) noexcept {
         endpoint_.alpn_ = client_alpn_bytes(alpn);
     }
@@ -389,10 +351,7 @@ public:
     [[nodiscard]] std::chrono::steady_clock::duration tls_duration() const noexcept {
         return tls_duration_;
     }
-    // Selected ALPN protocol of the current TLS connection; empty for TCP.
     [[nodiscard]] std::string_view alpn() noexcept;
-    // HTTP/1 clients offer only http/1.1: a TLS peer either skips ALPN or
-    // must select it.
     [[nodiscard]] bool alpn_allows_http11() noexcept {
         if (!secure()) {
             return true;
@@ -401,14 +360,8 @@ public:
         return selected.empty() || selected == "http/1.1";
     }
     [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, const operation_deadline& timeout);
-    // Writes every byte under the write lane's own deadline. The buffer
-    // sequence form sends framed parts (chunk prefix, payload, suffix) as one
-    // transport write, which is one TLS record sequence and one deadline cycle.
     [[nodiscard]] task<client_transport_result> write(std::string_view bytes, const operation_deadline& timeout);
     [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, const operation_deadline& timeout);
-    // Ends the send direction: TCP shuts down its send side; TLS encrypts and
-    // flushes outbound close_notify under the write deadline without consuming
-    // incoming records on the read lane.
     [[nodiscard]] task<client_transport_result> shutdown_send(const operation_deadline& timeout);
 
     [[nodiscard]] client_abort_reason abort_reason() const noexcept {
@@ -417,39 +370,16 @@ public:
     void reset_abort() noexcept {
         abort_reason_ = client_abort_reason::none;
     }
-    // Records the reason (replacing an earlier one) and cancels pending
-    // resolve and socket operations; the established socket stays open until
-    // close(). During an address race, every attempt is closed and joined.
     void abort(client_abort_reason reason) noexcept;
-    // Closes the connection at once. An established TLS connection first
-    // sends close_notify (RFC 9112 §9.8, RFC 9846 §6.1) with one non-blocking
-    // write when the alert can follow every record already sent whole: no
-    // record write, from a write or from a read answering a post-handshake
-    // message, still waits for the socket or ended inside a record, and none
-    // failed or was cancelled. A peer that is not reading does not delay the
-    // close, it only misses the alert. A pending read does not hold the alert
-    // back; the close cancels it.
     void close() noexcept;
-    // Bounded non-blocking check of a connected, idle transport that never
-    // runs the TLS engine. An HTTP/1 or Redis peer sends nothing between
-    // exchanges, so readable or TLS-buffered bytes are distinguished from an
-    // end of stream before either condition retires the connection. Pending TLS
-    // data can be close_notify, a post-handshake record or an unsolicited response.
     [[nodiscard]] client_idle_transport_status idle_status() noexcept;
-    // Completes once the socket of a connected, idle transport is readable,
-    // at its end or failed, without reading and without running the TLS
-    // engine; idle_status() then classifies it. Only while no other operation
-    // is pending: cancel_wait() ends it early.
     [[nodiscard]] auto wait_readable() {
-        // A readiness wait consumes nothing; the next exchange owns the bytes.
         return async_asio([this](auto handler) mutable {
             stream_->next_layer().socket().async_wait(asio::socket_base::wait_read, std::move(handler));
         });
     }
     void cancel_wait() noexcept;
 
-    // Raw stream for the CONNECT tunnel adapter, which owns TLS shutdown: the
-    // transport no longer sends close_notify for this connection.
     [[nodiscard]] asio::ssl::stream<client_tls_socket>& stream() noexcept {
         tls_close_ready_ = false;
         return *stream_;
@@ -479,25 +409,17 @@ private:
     asio::ip::tcp::endpoint peer_endpoint_;
     std::chrono::steady_clock::duration connect_duration_{};
     std::chrono::steady_clock::duration tls_duration_{};
-    client_host_resolver resolver_;
-    // SSL_new snapshots context credentials and policy, so create the engine
-    // only after asynchronous TLS preparation has populated the context.
+    dns_resolver resolver_;
     std::optional<asio::ssl::stream<client_tls_socket>> stream_;
     lane_deadline read_;
     lane_deadline write_;
     client_abort_reason abort_reason_{client_abort_reason::none};
     bool tls_started_{false};
-    // Non-null only while the address race is active; abort() cancels and the
-    // connect coroutine joins every attempted socket before clearing it.
-    client_happy_eyeballs* connecting_{nullptr};
-    // The TLS connection is established and has not failed, so a close may
-    // append close_notify once its socket layer holds whole records only.
+    happy_eyeballs_dialer* connecting_{nullptr};
     bool tls_close_ready_{false};
-    // A composed write_buffers call is in flight: it may span multiple TLS
-    // records across posted speculative completions.
     bool writing_{false};
     static constexpr std::uint8_t max_inline_io = 64;
     std::uint8_t remaining_inline_io_{max_inline_io};
 };
 
-}  // namespace ruvia::detail
+}  // namespace ruvia

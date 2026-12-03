@@ -18,6 +18,7 @@
 #include <openssl/ssl.h>
 
 #include "app_state.h"
+#include "config_validation.h"
 #include "connection_lifecycle.h"
 #include "document_root_publisher.h"
 #include "http_client_pool.h"
@@ -29,9 +30,9 @@
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
-#include "startup_config.h"
 #include "static_root_index.h"
 #include "web_worker_runtime.h"
 #if defined(_WIN32)
@@ -317,15 +318,12 @@ application& application::callbacks(http_server_callbacks callbacks) & {
 }
 
 application& application::http_client(http_client_config config) & {
-    {
-        std::lock_guard lock(state_->mutex_);
-        detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure HTTP client while app is running");
-    }
-    detail::validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
+    require_stopped("cannot configure HTTP client while app is running");
+    validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
     std::optional<detail::http_client_definition_type> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&replacement, &retired](detail::app_state& state_value) {
-        detail::upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
+        upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
     });
 }
 
@@ -333,6 +331,17 @@ application& application::http_client(std::nullptr_t) & {
     std::vector<detail::http_client_definition_type> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&retired](detail::app_state& state_value) {
         retired.swap(state_value.http_clients_);
+    });
+}
+
+void application::require_stopped(const char* running_message) const {
+    std::lock_guard lock(state_->mutex_);
+    detail::ensure_app_not_running(state_->lifecycle_.active(), running_message);
+}
+
+application& application::edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) & {
+    return detail::mutate_stopped_app(*this, *state_, running_message, [&edit](detail::app_state& state_value) {
+        edit(state_value.capability_extensions_);
     });
 }
 

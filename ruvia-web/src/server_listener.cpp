@@ -34,12 +34,12 @@
 #include <asio/ip/udp.hpp>
 
 #include "app_state.h"
+#include "config_validation.h"
 #include "ruvia/app.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
 #include "server_options.h"
-#include "startup_config.h"
 #include "tls.h"
 #include "tls_server.h"
 

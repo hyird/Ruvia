@@ -130,7 +130,7 @@ std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::
 
 // Each frame binds one scope. The destination frame also pins response storage
 // while its source-bound consumer commits headers, writes and finishes.
-task<void> pipe_response_in_destination([[maybe_unused]] http_client_response response, scoped_task<void> source) {
+task<void> pipe_response_in_destination([[maybe_unused]] http_client_response response, task<void> source) {
     co_await std::move(source);
 }
 
@@ -200,20 +200,20 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
 
 }  // namespace detail
 
-scoped_task<void> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
+task<void> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {output}));
 }
 
-scoped_task<void> http_client_response::pipe_to(context& output, operation_options operation) & {
+task<void> http_client_response::pipe_to(context& output, operation_options operation) & {
     return pipe_to_destination(output, output.stream(), output.operation_scope_, std::move(operation));
 }
 
-scoped_task<void> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
+task<void> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
     return pipe_to_destination(output.context_, output.stream(), output.operation_scope_, std::move(operation));
 }
 
-scoped_task<void> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
+task<void> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
     if (state_ == nullptr) {
         throw std::logic_error("response owner has moved");
     }

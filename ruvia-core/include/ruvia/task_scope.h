@@ -9,10 +9,8 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
-namespace ruvia {
 
-template <typename t_type>
-class scoped_task;
+namespace ruvia {
 
 class task_scope final {
 public:
@@ -39,8 +37,6 @@ public:
     // created and keep even state/token access on the same explicit owner.
     void spawn(task<void> task) &;
     void spawn(task<void>) && = delete;
-    void spawn(scoped_task<void> task) &;
-    void spawn(scoped_task<void>) && = delete;
     // Stop control is worker-affine. Construction creates the stop state so
     // token() only observes it and never allocates or requests cancellation.
     void request_stop() & noexcept;
@@ -91,7 +87,6 @@ public:
     join_operation join() && = delete;
 
 private:
-    template <typename child_task_type>
     struct node_type;
     struct retiring_guard;
 
@@ -102,12 +97,8 @@ private:
     };
     struct task_scope_joined_type final {};
 
-    template <typename child_task_type>
-    void spawn_child(child_task_type task_value);
-    template <typename child_task_type>
     static void child_complete(void* raw) noexcept;
-    template <typename child_task_type>
-    void finish(node_type<child_task_type>* node) noexcept;
+    void finish(node_type* node) noexcept;
     void resume_join_if_idle() noexcept;
     void rethrow_failure();
 

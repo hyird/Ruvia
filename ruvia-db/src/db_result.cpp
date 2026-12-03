@@ -1,16 +1,23 @@
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/function_ref.h"
 
 namespace ruvia {
 
@@ -139,8 +146,48 @@ db_field::db_field(std::string_view value) :
 db_field::db_field(std::string&& value) noexcept :
     storage_(std::in_place_type<std::string>, std::move(value)) {}
 
+db_field::db_field(ruvia::bytes&& value) noexcept :
+    storage_(std::in_place_type<ruvia::bytes>, std::move(value)) {}
+
 db_field::db_field(borrowed_tag_type, std::string_view value) noexcept :
     storage_(std::in_place_type<borrowed_text>, value) {}
+
+db_field::db_field(signed_tag_type, std::int64_t value) noexcept :
+    storage_(std::in_place_type<signed_scalar_type>) {
+    auto& scalar = std::get<signed_scalar_type>(storage_);
+    scalar.value_ = value;
+    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
+    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+}
+
+db_field::db_field(unsigned_tag_type, std::uint64_t value) noexcept :
+    storage_(std::in_place_type<unsigned_scalar_type>) {
+    auto& scalar = std::get<unsigned_scalar_type>(storage_);
+    scalar.value_ = value;
+    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
+    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+}
+
+db_field::db_field(double_tag_type, double value) noexcept :
+    storage_(std::in_place_type<double_scalar_type>) {
+    auto& scalar = std::get<double_scalar_type>(storage_);
+    scalar.value_ = value;
+    scalar.single_precision_ = false;
+    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
+    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+}
+
+db_field::db_field(float_tag_type, float value) noexcept :
+    storage_(std::in_place_type<double_scalar_type>) {
+    auto& scalar = std::get<double_scalar_type>(storage_);
+    scalar.value_ = static_cast<double>(value);
+    scalar.single_precision_ = true;
+    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
+    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+}
+
+db_field::db_field(bool_tag_type, bool value) noexcept :
+    storage_(std::in_place_type<bool>, value) {}
 
 db_field db_field::borrowed(std::string_view value) noexcept {
     return db_field(borrowed_tag_type{}, value);
@@ -154,17 +201,56 @@ db_field::db_field(db_field&& other) noexcept :
 // NOLINTNEXTLINE(performance-noexcept-move-constructor)
 db_field& db_field::operator=(db_field&& other) noexcept = default;
 
+db_value_type db_field::type() const noexcept {
+    return std::visit([](const auto& current) noexcept {
+        using current_type = std::remove_cvref_t<decltype(current)>;
+        if constexpr (std::is_same_v<current_type, std::monostate>) {
+            return db_value_type::null;
+        } else if constexpr (std::is_same_v<current_type, std::string> || std::is_same_v<current_type, borrowed_text>) {
+            return db_value_type::string;
+        } else if constexpr (std::is_same_v<current_type, signed_scalar_type>) {
+            return db_value_type::signed_value;
+        } else if constexpr (std::is_same_v<current_type, unsigned_scalar_type>) {
+            return db_value_type::unsigned_value;
+        } else if constexpr (std::is_same_v<current_type, double_scalar_type>) {
+            return db_value_type::double_;
+        } else if constexpr (std::is_same_v<current_type, bool>) {
+            return db_value_type::bool_;
+        } else {
+            return db_value_type::bytes;
+        }
+    }, storage_);
+}
+
 std::optional<std::string_view> db_field::value() const& noexcept {
     if (const auto* owned = std::get_if<std::string>(&storage_)) {
         return *owned;
     }
-    if (const auto* borrowed = std::get_if<borrowed_text>(&storage_)) {
-        return borrowed->view();
+    if (const auto* borrowed_val = std::get_if<borrowed_text>(&storage_)) {
+        return borrowed_val->view();
+    }
+    if (const auto* signed_val = std::get_if<signed_scalar_type>(&storage_)) {
+        return std::string_view(signed_val->text_.data(), signed_val->length_);
+    }
+    if (const auto* unsigned_val = std::get_if<unsigned_scalar_type>(&storage_)) {
+        return std::string_view(unsigned_val->text_.data(), unsigned_val->length_);
+    }
+    if (const auto* double_val = std::get_if<double_scalar_type>(&storage_)) {
+        return std::string_view(double_val->text_.data(), double_val->length_);
+    }
+    if (const auto* bool_val = std::get_if<bool>(&storage_)) {
+        return *bool_val ? std::string_view("1") : std::string_view("0");
+    }
+    if (const auto* bytes_val = std::get_if<ruvia::bytes>(&storage_)) {
+        return as_chars(bytes_val->view());
     }
     return std::nullopt;
 }
 
 std::optional<byte_view> db_field::bytes() const& noexcept {
+    if (const auto* bytes_val = std::get_if<ruvia::bytes>(&storage_)) {
+        return bytes_val->view();
+    }
     if (const auto raw = value()) {
         return as_bytes(*raw);
     }
@@ -303,3 +389,177 @@ std::span<const std::string> db_rows::column_names() const& noexcept {
 }
 
 }  // namespace ruvia
+
+namespace ruvia::detail {
+
+[[noreturn]] void throw_invalid_postgresql_array() {
+    throw conversion_error(conversion_error::code_type::invalid_format, "malformed one-dimensional PostgreSQL array");
+}
+
+struct postgresql_array_text_storage final {
+    std::string_view contents_;
+    std::optional<std::size_t> elements_;
+};
+
+namespace {
+
+[[nodiscard]] postgresql_array_text_storage parse_postgresql_array_text_impl(std::string_view source) {
+    std::optional<std::size_t> elements;
+    if (source.starts_with('[')) {
+        std::int32_t lower{};
+        std::int32_t upper{};
+        const auto* const last = source.data() + source.size();
+        const auto [lower_end, lower_error] = std::from_chars(source.data() + 1, last, lower);
+        if (lower_error != std::errc{} || lower_end == last || *lower_end != ':') {
+            throw_invalid_postgresql_array();
+        }
+        const auto [upper_end, upper_error] = std::from_chars(lower_end + 1, last, upper);
+        if (upper_error != std::errc{} || upper_end == last || *upper_end != ']') {
+            throw_invalid_postgresql_array();
+        }
+        const auto length = std::int64_t{upper} - lower + 1;
+        if (length <= 0 || length > (std::numeric_limits<std::int32_t>::max)() || upper == (std::numeric_limits<std::int32_t>::max)() || upper_end + 1 == last || upper_end[1] != '=') {
+            throw_invalid_postgresql_array();
+        }
+        elements = static_cast<std::size_t>(length);
+        source.remove_prefix(static_cast<std::size_t>(upper_end + 2 - source.data()));
+    }
+    if (source.size() < 2 || source.front() != '{' || source.back() != '}') {
+        throw_invalid_postgresql_array();
+    }
+    return {source, elements};
+}
+
+}  // namespace
+
+void for_each_postgresql_array_element_raw(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve) {
+    const auto array = parse_postgresql_array_text_impl(source);
+    const auto contents = array.contents_;
+    if (array.elements_) {
+        if (*array.elements_ > (contents.size() - 1) / 2) {
+            throw_invalid_postgresql_array();
+        }
+        reserve(*array.elements_);
+    }
+    std::string escaped_token;
+    std::size_t element_count = 0;
+    std::size_t token_start = 1;
+    std::size_t chunk_start = 1;
+    std::size_t token_end = 1;
+    bool quoted = false;
+    bool quoted_token = false;
+    bool quote_closed = false;
+    bool escaped = false;
+    bool has_escapes = false;
+    auto append = [&](std::size_t default_end) {
+        const std::size_t end = quote_closed ? token_end : default_end;
+        if (quoted || escaped || (end == token_start && !quoted_token) || (array.elements_ && element_count >= *array.elements_)) {
+            throw_invalid_postgresql_array();
+        }
+        std::string_view token;
+        if (has_escapes) {
+            if (end > chunk_start) {
+                escaped_token.append(contents.data() + chunk_start, end - chunk_start);
+            }
+            token = escaped_token;
+        } else {
+            token = contents.substr(token_start, end - token_start);
+        }
+        ++element_count;
+        if (token == "NULL" && !quoted_token) {
+            visit(std::optional<std::string_view>{});
+        } else {
+            visit(std::optional<std::string_view>{token});
+        }
+        token_start = default_end + 1;
+        chunk_start = token_start;
+        token_end = token_start;
+        quoted = false;
+        quoted_token = false;
+        quote_closed = false;
+        has_escapes = false;
+    };
+    for (std::size_t i = 1; i + 1 < contents.size(); ++i) {
+        const char ch = contents[i];
+        if (escaped) {
+            chunk_start = i;
+            escaped = false;
+        } else if (ch == '\\') {
+            if (quote_closed) {
+                throw_invalid_postgresql_array();
+            }
+            if (!has_escapes) {
+                has_escapes = true;
+                escaped_token.clear();
+            }
+            if (i > chunk_start) {
+                escaped_token.append(contents.data() + chunk_start, i - chunk_start);
+            }
+            escaped = true;
+            quoted_token = true;
+        } else if (ch == '"') {
+            if (quoted) {
+                quoted = false;
+                quote_closed = true;
+                token_end = i;
+            } else {
+                if (i != token_start || quoted_token || quote_closed) {
+                    throw_invalid_postgresql_array();
+                }
+                quoted = true;
+                quoted_token = true;
+                token_start = i + 1;
+                chunk_start = i + 1;
+            }
+        } else if (ch == ',' && !quoted) {
+            append(i);
+        } else {
+            if (quote_closed || (!quoted && (ch == '{' || ch == '}'))) {
+                throw_invalid_postgresql_array();
+            }
+        }
+    }
+    if (contents.size() > 2) {
+        append(contents.size() - 1);
+    }
+    if (array.elements_ && element_count != *array.elements_) {
+        throw_invalid_postgresql_array();
+    }
+}
+
+bytes unescape_postgresql_bytea(std::string_view text) {
+    if (text.starts_with("\\x")) {
+        const auto hex = text.substr(2);
+        if (hex.size() % 2 != 0) {
+            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
+        }
+        std::vector<std::byte> decoded(hex.size() / 2);
+        if (!decode_hex(hex, decoded)) {
+            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
+        }
+        return bytes(std::move(decoded));
+    }
+    std::vector<std::byte> decoded;
+    decoded.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] != '\\') {
+            decoded.push_back(static_cast<std::byte>(static_cast<unsigned char>(text[i++])));
+            continue;
+        }
+        if (i + 1 < text.size() && text[i + 1] == '\\') {
+            decoded.push_back(static_cast<std::byte>('\\'));
+            i += 2;
+            continue;
+        }
+        if (i + 3 < text.size() && text[i + 1] >= '0' && text[i + 1] <= '3' && text[i + 2] >= '0' && text[i + 2] <= '7' && text[i + 3] >= '0' && text[i + 3] <= '7') {
+            const auto octet = static_cast<unsigned int>(((text[i + 1] - '0') << 6) | ((text[i + 2] - '0') << 3) | (text[i + 3] - '0'));
+            decoded.push_back(static_cast<std::byte>(octet));
+            i += 4;
+            continue;
+        }
+        throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea escape literal");
+    }
+    return bytes(std::move(decoded));
+}
+
+}  // namespace ruvia::detail

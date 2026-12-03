@@ -787,6 +787,8 @@ struct default_exception_response final {
 // endpoint metadata, limits, fallbacks -- is read from the shared plan.
 class route_table final {
 public:
+    // Immutable zero-route table shared by standalone http_server instances.
+    [[nodiscard]] static const route_table& empty() noexcept;
     // The plan and the controllers must outlive the table. Middleware
     // instances are created here and destroyed with the table.
     route_table(const compiled_route_plan& plan, const controller_store& controllers);

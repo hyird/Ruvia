@@ -86,8 +86,8 @@ public:
     // or stop in `operation` ends only this read with std::system_error
     // (timed_out or operation_canceled); no input is lost and reading may
     // continue. A non-positive timeout throws std::invalid_argument.
-    [[nodiscard]] scoped_task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
+    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
     [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
     task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
     // Owns `bytes` before returning (exact std::string rvalues move without
@@ -96,13 +96,13 @@ public:
     // partial write cannot be withdrawn) and throws std::system_error
     // (timed_out or operation_canceled); a stop requested before the operation
     // starts sends nothing. The server's write_timeout_ still applies.
-    [[nodiscard]] scoped_task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
-    scoped_task<void> write(outbound_bytes, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    task<void> write(outbound_bytes, operation_options = {}) && = delete;
     // Ends the send direction: TCP shuts down its send side, TLS sends
     // close_notify. Reading remains available until the peer ends its own.
     // Writing afterwards throws std::logic_error; finishing again does nothing.
-    [[nodiscard]] scoped_task<void> finish(operation_options operation = {}) &;
-    scoped_task<void> finish(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> finish(operation_options operation = {}) &;
+    task<void> finish(operation_options = {}) && = delete;
     // Closes the connection at once, failing operations still running.
     void abort() & noexcept;
     void abort() && = delete;

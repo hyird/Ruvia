@@ -78,6 +78,19 @@ namespace ruvia {
 template <typename host_type>
 class dispatch_configuration {
 public:
+    // Applies a composable configuration installer (such as use_db(cfg),
+    // use_redis(cfg), bind_db(alias, client), or user-defined setup bundles)
+    // to this host and returns `*this` for fluent chaining.
+    template <typename installer_type>
+        requires std::invocable<installer_type&&, host_type&>
+    host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
+        auto& self = static_cast<host_type&>(*this);
+        std::invoke(std::forward<installer_type>(installer), self);
+        return self;
+    }
+    template <typename installer_type>
+    host_type& install(installer_type&&) && = delete;
+
     // Registers per-worker middleware instances in order before the matched
     // route's controller and route middleware. Arguments are retained at
     // registration; route model validators must be declared on their route.

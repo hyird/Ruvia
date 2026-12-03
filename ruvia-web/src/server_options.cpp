@@ -9,13 +9,13 @@
 #include <string_view>
 #include <utility>
 
+#include "config_validation.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/rate_limiting.h"
-#include "startup_config.h"
 #include "transport_stream_end.h"
 
 namespace ruvia::detail {

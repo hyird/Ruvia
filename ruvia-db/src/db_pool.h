@@ -20,7 +20,6 @@
 #include <asio/io_context.hpp>
 
 #include "client_support.h"
-#include "connection_lifecycle.h"
 #include "db_config_storage.h"
 #include "db_pipeline.h"
 #include "db_slot_socket.h"
@@ -45,7 +44,7 @@ namespace ruvia::detail {
 // connection (session_type) and per pool (state_type).
 using db_resolved_addresses_type = std::vector<std::string>;
 
-[[nodiscard]] db_resolved_addresses_type collect_db_resolved_addresses(const client_resolve_result& results, db_driver driver);
+[[nodiscard]] db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_result& results, db_driver driver);
 
 // Connector/C accepts comma-separated hosts and performs failover only while
 // opening the transport. IPv6 literals in a multi-host list must be bracketed
@@ -181,7 +180,7 @@ struct db_slot final {
     db_slot(const db_slot&) = delete;
     db_slot& operator=(const db_slot&) = delete;
 
-    client_host_resolver resolver_;
+    dns_resolver resolver_;
     typename driver_type::connection_type* connection_{nullptr};
     db_slot_socket wait_socket_;
     // Driver state of the current connection.
@@ -421,8 +420,8 @@ private:
     template <typename result_type>
     using statement_hook_type = task<result_type> (*)(db_pool&, std::size_t, std::string_view, std::span<const db_value>, const operation_deadline&);
 
-    // A caller waiting for a lease, listed in arrival order for the duration
-    // of its acquire.
+    // A caller waiting for a lease, listed in arrival order while queued in
+    // the lease scheduler and unlinked immediately upon resolution.
     class exclusive_wait final {
     public:
         exclusive_wait(db_pool& pool, const stop_token& stop) noexcept;
@@ -430,19 +429,26 @@ private:
         exclusive_wait& operator=(const exclusive_wait&) = delete;
         ~exclusive_wait();
 
+        void enter() noexcept;
+        void leave() noexcept;
+        static void on_leave(void* context) noexcept {
+            static_cast<exclusive_wait*>(context)->leave();
+        }
+
     private:
         friend class db_pool;
 
         db_pool& pool_;
         const stop_token& stop_;
         std::uint64_t arrival_;
-        exclusive_wait* previous_;
+        exclusive_wait* previous_{nullptr};
         exclusive_wait* next_{nullptr};
+        bool linked_{false};
     };
 
-    // The pool's only wait for a lease: stamped and listed before the lease
-    // scheduler queues it, unlisted once its acquire returns. The awaitable
-    // lives for its co_await expression, so it adds no coroutine frame.
+    // The pool's only wait for a lease: stamped before the lease scheduler
+    // queues it, linked only when suspended, and unlinked immediately when its
+    // acquire resolves.
     class lease_acquire final {
     public:
         lease_acquire(db_pool& pool, const operation_deadline& timeout, const stop_token& stop) :
@@ -457,7 +463,18 @@ private:
             return acquire_.await_ready();
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return acquire_.await_suspend(continuation);
+            waiting_.enter();
+            acquire_.set_on_leave(&exclusive_wait::on_leave, &waiting_);
+            try {
+                if (!acquire_.await_suspend(continuation)) {
+                    waiting_.leave();
+                    return false;
+                }
+                return true;
+            } catch (...) {
+                waiting_.leave();
+                throw;
+            }
         }
         [[nodiscard]] std::size_t await_resume() {
             const auto index = acquire_.await_resume();

@@ -306,6 +306,7 @@ public:
     bool suppress_transport_callbacks_{false};
     bool local_draining_{false};
     bool local_drain_final_{false};
+    bool final_goaway_submitted_{false};
     bool peer_draining_{false};
 };
 

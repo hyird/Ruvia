@@ -842,6 +842,40 @@ TEST(Ruvia, http3_server_drain_sends_notice_then_final_goaway) {
     EXPECT_TRUE(peers.server_.drain_final());
 }
 
+TEST(Ruvia, http3_server_receiving_client_goaway_queues_final_goaway_and_stops_admitting_streams) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+
+    ruvia::test::http3_event_log server_events;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server_events));
+    EXPECT_TRUE(server_events.ended(0));
+
+    // Client initiates graceful drain (GOAWAY push_id=0).
+    ASSERT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::accepted);
+    EXPECT_TRUE(peers.client_.local_draining());
+    EXPECT_TRUE(peers.client_.drain_final());
+    ASSERT_TRUE(peers.to_server(server_events));
+
+    EXPECT_FALSE(peers.server_.local_draining());
+    EXPECT_TRUE(peers.server_.peer_draining());
+    EXPECT_TRUE(peers.server_.drain_final());
+    EXPECT_FALSE(peers.server_.drained());
+
+    // Server automatically queued its directional final GOAWAY(4) without round-trip.
+    ruvia::test::http3_event_log client_events;
+    ASSERT_TRUE(peers.to_client(client_events));
+    ASSERT_EQ(client_events.goaways_.size(), std::size_t{1});
+    EXPECT_EQ(client_events.goaways_[0], std::optional<ruvia::http_stream_id>(4));
+
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
+    ASSERT_TRUE(peers.to_client(client_events));
+    EXPECT_TRUE(client_events.ended(0));
+    ASSERT_EQ(peers.server_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    while (peers.server_.next_event()) {
+    }
+    EXPECT_TRUE(peers.server_.drained());
+}
+
 TEST(Ruvia, http3_peer_termination_keeps_unknown_error_codes) {
     for (const bool receive_reset : {false, true}) {
         SCOPED_TRACE(receive_reset);
@@ -1643,7 +1677,7 @@ TEST(Ruvia, http3_request_trailers_drop_forbidden_names_and_reject_pseudo_fields
     fields.emplace_back("server-timing", "db;dur=5");
 
     ruvia::http_request_trailers trailers;
-    EXPECT_TRUE(!trailers.append_received(fields).has_value());
+    EXPECT_EQ(trailers.append_received(fields), ruvia::http_request_trailer_status::accepted);
     EXPECT_EQ(trailers.fields().size(), std::size_t{2});
     EXPECT_TRUE(trailers.field("x-checksum") == std::string_view("sha-256=abc"));
     EXPECT_TRUE(trailers.field("server-timing") == std::string_view("db;dur=5"));
@@ -1653,13 +1687,13 @@ TEST(Ruvia, http3_request_trailers_drop_forbidden_names_and_reject_pseudo_fields
     std::vector<ruvia::http_header> pseudo;
     pseudo.emplace_back("x-extra", "1");
     pseudo.emplace_back(":path", "/");
-    EXPECT_TRUE(trailers.append_received(pseudo) == std::optional<ruvia::http_request_trailer_error>(ruvia::http_request_trailer_error::invalid_field));
+    EXPECT_EQ(trailers.append_received(pseudo), ruvia::http_request_trailer_status::invalid_field);
     EXPECT_EQ(trailers.fields().size(), std::size_t{2});
     EXPECT_TRUE(!trailers.field("x-extra").has_value());
 
     std::vector<ruvia::http_header> invalid_value;
     invalid_value.emplace_back("x-extra", "bad\r\nvalue");
-    EXPECT_TRUE(trailers.append_received(invalid_value) == std::optional<ruvia::http_request_trailer_error>(ruvia::http_request_trailer_error::invalid_field));
+    EXPECT_EQ(trailers.append_received(invalid_value), ruvia::http_request_trailer_status::invalid_field);
     EXPECT_EQ(trailers.fields().size(), std::size_t{2});
 }
 

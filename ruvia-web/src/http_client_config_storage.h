@@ -13,16 +13,17 @@
 #include <string_view>
 #include <vector>
 
-#include "client_host_resolver.h"
-#include "client_tls.h"
+#include "config_validation.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/client_transport_config.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/timeout_duration.h"
-#include "startup_config.h"
-#include "tcp_socket_policy.h"
+#include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 

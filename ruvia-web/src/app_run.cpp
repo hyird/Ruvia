@@ -18,6 +18,7 @@
 #include "document_root_publisher.h"
 #include "route_table.h"
 #include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
 #include "ruvia/failure_report.h"
@@ -66,7 +67,7 @@ class shutdown_signal_listener final {
 public:
     explicit shutdown_signal_listener(application& owner) :
         runtime_({.queue_capacity_ = 1, .io_policy_ = worker_io_policy::single_owner}),
-        signals_(runtime_.io_context()) {
+        signals_(asio_context(runtime_)) {
         runtime_.configure({
             .stop_admission_ =
                 [this] {
@@ -297,7 +298,7 @@ private:
             auto controllers = i == 0 ? std::move(first_controllers) : detail::controller_store(controller_registrars);
             auto routes_value = std::make_unique<detail::route_table>(*runtime->route_plan_, controllers);
             const detail::worker_capability_definitions capabilities{
-                .extensions_ = std::span<const detail::worker_capability_extension>(state_.capability_extensions_),
+                .extensions_ = std::span<const worker_capability_extension>(state_.capability_extensions_),
                 .worker_states_ = state_.configuration_.worker_states(),
                 .http_clients_ = std::span<const detail::http_client_definition_type>(state_.http_clients_),
             };

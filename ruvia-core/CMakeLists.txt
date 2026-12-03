@@ -1,5 +1,4 @@
 set(ruvia_core_sources
-    src/asio_bridge.cpp
     src/blocking_pool.cpp
     src/event_loop.cpp
     src/failure_report.cpp
@@ -60,6 +59,7 @@ ruvia_install_public_headers(core
     include/ruvia/blocking_pool.h
     include/ruvia/blocking_pool_options.h
     include/ruvia/channel.h
+    include/ruvia/client_lifecycle.h
     include/ruvia/delivery_result.h
     include/ruvia/event_loop.h
     include/ruvia/failure_report.h

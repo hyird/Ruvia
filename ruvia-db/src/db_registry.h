@@ -14,8 +14,8 @@
 #include "db_query_cache.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
-#include "startup_config.h"
 
 #if defined(RUVIA_ENABLE_MARIADB) || defined(RUVIA_ENABLE_POSTGRESQL)
 
@@ -42,6 +42,7 @@ public:
 
     task<void> connect(operation_options options = {});
     void close_now() noexcept;
+    [[nodiscard]] task<void> join();
     [[nodiscard]] bool empty() const noexcept;
     // `io_metrics` is the request's counter block, or null outside a request.
     [[nodiscard]] db_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics) const;

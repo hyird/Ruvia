@@ -254,7 +254,7 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
     ruvia::test::http_server_fixture server(io);
     auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_capsule> retained;
-        std::unique_ptr<ruvia::scoped_task<void>> cold;
+        std::unique_ptr<ruvia::task<void>> cold;
         {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
@@ -311,7 +311,7 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
                 }
                 {
                     auto stream = second.tunnel()->stream().capsules();
-                    cold.reset(new ruvia::scoped_task<void>(stream.write(12, std::string(4099, 'x'))));
+                    cold.reset(new ruvia::task<void>(stream.write(12, std::string(4099, 'x'))));
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -593,7 +593,7 @@ TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
-    std::uint32_t second_conn_rst_stream_id = 0;
+    ruvia::http_stream_id second_conn_rst_stream_id = 0;
     std::uint32_t second_conn_rst_code = 0;
     bool server_done = false;
 
@@ -707,7 +707,7 @@ TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected
     attachment.run();
     std::move(root).take_value();
     EXPECT_TRUE(udp1_threw);
-    EXPECT_EQ(second_conn_rst_stream_id, std::uint32_t{0});
+    EXPECT_EQ(second_conn_rst_stream_id, ruvia::http_stream_id{0});
     EXPECT_EQ(second_conn_rst_code, std::uint32_t{0});
 }
 

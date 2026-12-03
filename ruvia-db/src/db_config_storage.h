@@ -11,9 +11,10 @@
 #include <string_view>
 
 #include "client_support.h"
+#include "config_validation.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/timeout_duration.h"
-#include "startup_config.h"
+#include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 

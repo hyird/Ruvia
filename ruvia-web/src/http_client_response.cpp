@@ -460,7 +460,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 #endif
     auto* const tunnel = state_value.tunnel_ ? &*state_value.tunnel_ : nullptr;
     if (tunnel != nullptr) {
-        if (head.opens_tunnel_ && tunnel->udp_ && validate_http_connect_udp_response(state_value.protocol_version_, state_value.status_.status(), state_value.headers_).has_value()) {
+        if (head.opens_tunnel_ && tunnel->udp_ && validate_http_connect_udp_response(state_value.protocol_version_, state_value.status_.status(), state_value.headers_) != http_connect_udp_status::valid) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
         }
         tunnel->accepted_ = head.opens_tunnel_;
@@ -957,12 +957,12 @@ bool http_client_response_body::complete() const {
     return true;
 }
 
-scoped_task<std::optional<std::span<const std::byte>>> http_client_response_body::read(operation_options operation) & {
+task<std::optional<std::span<const std::byte>>> http_client_response_body::read(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::span<const std::byte>>(std::move(operation)));
 }
 
-scoped_task<std::optional<std::string_view>> http_client_response_body::read_text(operation_options operation) & {
+task<std::optional<std::string_view>> http_client_response_body::read_text(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::string_view>(std::move(operation)));
 }
@@ -1005,7 +1005,7 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
 template task<std::optional<std::span<const std::byte>>> detail::http_client_response_state::consume_body<std::span<const std::byte>>(operation_options, std::nullptr_t);
 template task<std::optional<std::string_view>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
 
-scoped_task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
+task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.collect_body<http_client_response_bytes>(max_bytes, std::move(operation)));
 }

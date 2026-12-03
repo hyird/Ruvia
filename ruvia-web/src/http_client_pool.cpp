@@ -27,9 +27,6 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "client_host_resolver.h"
-#include "client_tcp_transport.h"
-#include "client_tls.h"
 #include "http1_client_exchange.h"
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
@@ -39,6 +36,9 @@
 #include "io_operation.h"
 #include "ip_address_conversion.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_tls.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_authority.h"
@@ -294,7 +294,7 @@ std::vector<http_client_endpoint_address> http_client_pool::dns_snapshot() const
     return result;
 }
 
-void http_client_pool::validate_addresses(const client_resolve_result& result) const {
+void http_client_pool::validate_addresses(const dns_resolve_result& result) const {
     if (!config_.address_validator_) {
         return;
     }
@@ -312,7 +312,7 @@ void http_client_pool::validate_addresses(const client_resolve_result& result) c
     }
 }
 
-void http_client_pool::install_addresses(client_resolve_result result) {
+void http_client_pool::install_addresses(dns_resolve_result result) {
     validate_addresses(result);
     if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
         throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
@@ -359,7 +359,7 @@ void http_client_pool::update_dns(std::span<const http_client_endpoint_address> 
             endpoints.push_back(endpoint);
         }
     }
-    client_resolve_result result;
+    dns_resolve_result result;
     if (endpoints.size() == 1) {
         result.literal_ = endpoints.front();
     } else {
@@ -368,7 +368,7 @@ void http_client_pool::update_dns(std::span<const http_client_endpoint_address> 
     install_addresses(std::move(result));
 }
 
-task<client_resolve_result> http_client_pool::resolve_addresses(std::string_view host, std::uint16_t port, client_host_resolver& resolver, const operation_deadline& timeout) {
+task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, std::uint16_t port, dns_resolver& resolver, const operation_deadline& timeout) {
     const bool primary = host == config_.dial_host_ && port == config_.dial_port_;
     if (primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty())) {
         validate_addresses(dns_addresses_);
@@ -376,11 +376,11 @@ task<client_resolve_result> http_client_pool::resolve_addresses(std::string_view
     }
     const auto revision = dns_revision_;
     auto pending = resolver.resolve(host, port, timeout, dns_stop_.token());
-    client_resolve_result result;
-    if (auto* immediate = std::get_if<client_resolve_result>(&pending)) {
+    dns_resolve_result result;
+    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
         result = std::move(*immediate);
     } else {
-        result = co_await std::move(std::get<task<client_resolve_result>>(pending));
+        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
     }
     if (primary && revision != dns_revision_) {
         validate_addresses(dns_addresses_);
@@ -410,17 +410,17 @@ task<void> http_client_pool::refresh_dns(std::shared_ptr<http_client_pool> self,
             pool_.dns_changed_.notify();
         }
     } lease{*self};
-    client_host_resolver resolver(self->worker_);
+    dns_resolver resolver(self->worker_);
     const linked_operation_options linked(options, host_stop, self->dns_stop_.token());
     const stop_token& cancellation = linked.options().stop_token_;
     const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : std::optional{self->config_.connect_timeout_});
     const auto revision = self->dns_revision_;
     auto pending = resolver.resolve(self->config_.dial_host_, self->config_.dial_port_, timeout, cancellation);
-    client_resolve_result result;
-    if (auto* immediate = std::get_if<client_resolve_result>(&pending)) {
+    dns_resolve_result result;
+    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
         result = std::move(*immediate);
     } else {
-        result = co_await std::move(std::get<task<client_resolve_result>>(pending));
+        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
     }
     if (cancellation.stop_requested()) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled");
@@ -450,7 +450,7 @@ void http_client_pool::schedule_dns_refresh() {
 }
 
 namespace {
-[[nodiscard]] bool resolved_to(const client_resolve_result& result, const asio::ip::address& address) noexcept {
+[[nodiscard]] bool resolved_to(const dns_resolve_result& result, const asio::ip::address& address) noexcept {
     if (result.literal_) {
         return result.literal_->address() == address;
     }
@@ -460,7 +460,7 @@ namespace {
 }
 }  // namespace
 
-void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t port, const client_resolve_result& result) noexcept {
+void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept {
     for_each_connection([host, port, &result](auto& connection) noexcept {
         if (connection_dial_port(connection) != port || !http_ascii_equals_ignore_case(connection_dial_host(connection), host)) {
             return;
@@ -503,15 +503,15 @@ task<void> http_client_pool::refresh_live_routes() {
             }
         } slot{*worker_limits_};
         ++dns_refreshes_;
-        client_host_resolver resolver(worker_);
+        dns_resolver resolver(worker_);
         const operation_deadline timeout(config_.connect_timeout_);
         const auto revision = dns_revision_;
         auto pending = resolver.resolve(host, port, timeout, dns_stop_.token());
-        client_resolve_result result;
-        if (auto* immediate = std::get_if<client_resolve_result>(&pending)) {
+        dns_resolve_result result;
+        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
             result = std::move(*immediate);
         } else {
-            result = co_await std::move(std::get<task<client_resolve_result>>(pending));
+            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
         }
         if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
             continue;
@@ -1446,7 +1446,7 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
             }
             break;
     }
-#if !defined(RUVIA_ENABLE_HTTP2)
+#if !defined(RUVIA_ENABLE_HTTP2) && !defined(RUVIA_ENABLE_HTTP3)
     (void)malformed;
 #endif
     if (auto* output = state_value.output()) {
@@ -1930,7 +1930,7 @@ const http2_push_request& http_client_push::request() const& {
     }
     return *state_value->promised_request_;
 }
-scoped_task<http_client_response> http_client_push::response(operation_options operation) & {
+task<http_client_response> http_client_push::response(operation_options operation) & {
     auto* state_value = response_.state_;
     (void)request();
     // Unlike an exchange, a push admits no second receive, even a cold one.

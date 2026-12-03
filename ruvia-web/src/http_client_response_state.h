@@ -385,7 +385,7 @@ public:
     // A cold receive of `pin`'s response, bound to this handoff's scope;
     // `head_message` (static text) reports a failure before the head. Its
     // own `operation` interrupts only this wait.
-    [[nodiscard]] scoped_task<http_client_response> receive(http_client_response pin, std::string_view head_message, operation_options operation);
+    [[nodiscard]] task<http_client_response> receive(http_client_response pin, std::string_view head_message, operation_options operation);
     // The owner retires: its pending receives close, and once the response was
     // transferred the owner's handle no longer consumes it.
     void release(http_client_response& owner) noexcept;
@@ -425,13 +425,13 @@ private:
     // - read_datagram, write_datagram: pool operations outside both scopes
     //   that hold no pin. Only a capsule operation runs them, and it pins the
     //   response state for its whole duration.
-    static scoped_task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
-    static scoped_task<void> write(void* target, std::string&& bytes, operation_options operation);
-    static scoped_task<void> finish(void* target, operation_options operation);
+    static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
+    static task<void> write(void* target, std::string&& bytes, operation_options operation);
+    static task<void> finish(void* target, operation_options operation);
     static void abort(void* target, bool malformed) noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
-    static scoped_task<std::optional<http_tunnel_input>> read_datagram(void* target, operation_options operation);
-    static scoped_task<bool> write_datagram(void* target, std::string_view bytes, operation_options operation);
+    static task<std::optional<http_tunnel_input>> read_datagram(void* target, operation_options operation);
+    static task<bool> write_datagram(void* target, std::string_view bytes, operation_options operation);
 #endif
 };
 

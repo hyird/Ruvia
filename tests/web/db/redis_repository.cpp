@@ -45,6 +45,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/model_json.h"
 #include "ruvia/redis_orm.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"

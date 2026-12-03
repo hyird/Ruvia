@@ -208,7 +208,7 @@ public:
     void start(std::shared_ptr<root_task_state> self) noexcept {
         try {
             task_->prepare_direct_start();
-            task_->coroutine_.promise().control_.set_completion(this, &root_task_state::on_complete);
+            task_->set_completion(this, &root_task_state::on_complete);
             self_pin_ = std::move(self);
             task_->start();
         } catch (...) {
@@ -251,16 +251,18 @@ private:
 
     void deliver_and_retire() noexcept {
         const auto lease = std::move(retirement_lease_);
+        task_->prepare_direct_completion();
         try {
             if constexpr (std::is_void_v<t_type>) {
-                task_->coroutine_.promise().result();
+                task_->coroutine().promise().result();
                 stage_value();
             } else {
-                stage_value(task_->coroutine_.promise().result());
+                stage_value(task_->coroutine().promise().result());
             }
         } catch (...) {
             completion_.stage_failure(std::current_exception());
         }
+        task_->finish_direct_completion();
         task_.reset();
         completion_.publish_completion();
     }

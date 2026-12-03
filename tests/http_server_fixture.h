@@ -53,6 +53,7 @@
 #include <openssl/x509v3.h>
 
 #include "ruvia/app.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_request_head_view.h"
@@ -707,9 +708,9 @@ private:
 
 namespace ruvia::test {
 
-inline void append_frame(std::string& wire, http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
+inline void append_frame(std::string& wire, http2_frame_type type, std::uint8_t flags, http_stream_id stream_id, std::string_view payload) {
     std::array<std::byte, http2_frame_header_bytes> header{};
-    if (payload.size() > std::numeric_limits<std::uint32_t>::max() || !encode_http2_frame_header(header, static_cast<std::uint32_t>(payload.size()), type, flags, stream_id)) {
+    if (payload.size() > std::numeric_limits<std::uint32_t>::max() || stream_id > std::numeric_limits<std::uint32_t>::max() || !encode_http2_frame_header(header, static_cast<std::uint32_t>(payload.size()), type, flags, static_cast<std::uint32_t>(stream_id))) {
         throw std::logic_error("invalid HTTP/2 test frame");
     }
     wire.append(reinterpret_cast<const char*>(header.data()), header.size());

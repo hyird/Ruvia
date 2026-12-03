@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/middleware.h"
 #include "ruvia/operation_options.h"
@@ -152,21 +153,23 @@ protected:
 // registering session_middleware on an application or router.
 using session_store_factory = std::function<std::shared_ptr<session_store>()>;
 
-// Per-request resolver for stores that borrow request-scoped worker resources
-// (such as ruvia::redis_session_middleware).
-using session_store_resolver = std::function<std::shared_ptr<session_store>(context&)>;
+// Executes one server-side session exchange around `next`: verifies the
+// incoming cookie via `policy`, loads recognized sessions from `resolve_store`
+// (invoked lazily at most once per request), and persists mutations or
+// deletions before the response head commits.
+[[nodiscard]] task<void> run_session(const session_cookie_policy& policy, function_ref<session_store&(context&)> resolve_store, context& c, next& next);
+[[nodiscard]] task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next);
 
-// Server-side session middleware backed by a caller-supplied session_store,
-// worker-local factory, or per-request resolver. Reads the configured cookie
-// only when its ID is exactly 48 lowercase hexadecimal characters; other IDs
-// are treated as absent. Before the response head is sent, persists changes
-// with the configured TTL or deletes the session. A new or mutated session
-// mints a random ID in an HttpOnly cookie.
+// Server-side session middleware backed by a caller-supplied session_store or
+// worker-local factory. Reads the configured cookie only when its ID is
+// exactly 48 lowercase hexadecimal characters; other IDs are treated as absent.
+// Before the response head is sent, persists changes with the configured TTL or
+// deletes the session. A new or mutated session mints a random ID in an
+// HttpOnly cookie.
 class session_middleware final {
 public:
     explicit session_middleware(std::shared_ptr<session_store> store, const session_config& config = {});
     explicit session_middleware(session_store_factory store_factory, const session_config& config = {});
-    explicit session_middleware(session_store_resolver store_resolver, const session_config& config = {});
 
     session_middleware(const session_middleware&) = delete;
     session_middleware& operator=(const session_middleware&) = delete;
@@ -176,13 +179,8 @@ public:
     task<void> invoke(context& c, next& next);
 
 private:
-    friend struct detail::session_access;
-
-    [[nodiscard]] std::shared_ptr<session_store> resolve_store(context& c) const;
-
     session_cookie_policy cookie_policy_;
     std::shared_ptr<session_store> store_;
-    session_store_resolver store_resolver_;
 };
 
 }  // namespace ruvia

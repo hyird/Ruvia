@@ -38,16 +38,16 @@ static_assert(!can_build_http2_request<ruvia::http2_request_head_event&, const s
 static_assert(!can_build_http2_request<ruvia::http2_request_head_event, std::string_view>);
 static_assert(!can_build_http2_request<const ruvia::http2_request_head_event, std::string_view>);
 
-void append_frame(std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload_value) {
+void append_frame(std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload_value) {
     std::array<char, ruvia::http2_frame_header_bytes> header_value{};
-    if (!ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header_value)), static_cast<std::uint32_t>(payload_value.size()), type, flags, stream_id)) {
+    if (stream_id > std::numeric_limits<std::uint32_t>::max() || !ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header_value)), static_cast<std::uint32_t>(payload_value.size()), type, flags, static_cast<std::uint32_t>(stream_id))) {
         throw std::logic_error("invalid test HTTP/2 frame");
     }
     wire.append(header_value.data(), header_value.size());
     wire.append(payload_value);
 }
 
-void append_header_section(std::string& wire, std::uint32_t stream_id, std::string_view block, bool end_stream, bool fragmented) {
+void append_header_section(std::string& wire, ruvia::http_stream_id stream_id, std::string_view block, bool end_stream, bool fragmented) {
     const auto flags = static_cast<std::uint8_t>(end_stream ? 0x1 : 0);
     if (!fragmented) {
         append_frame(wire, ruvia::http2_frame_type::headers, static_cast<std::uint8_t>(flags | 0x4), stream_id, block);
@@ -750,7 +750,7 @@ TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
                 }
                 return true;
             });
-            EXPECT_TRUE(!failure);
+            EXPECT_EQ(failure, ruvia::hpack_decode_status::accepted);
             EXPECT_EQ(matched, 2U);
         }
     }
@@ -903,7 +903,7 @@ TEST(Ruvia, http2_public_retried_data_and_trailers_keep_hpack_state_across_windo
                 EXPECT_EQ(field_value, expected);
                 return true;
             });
-            EXPECT_TRUE(!decoded.has_value());
+            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
             EXPECT_EQ(field_count, 1u);
             EXPECT_TRUE(!server.send_window_state(1));
         }
@@ -1828,7 +1828,7 @@ TEST(Ruvia, http2_public_malformed_response_streams_do_not_consume_server_abuse_
     append_peer_settings(settings);
     EXPECT_TRUE(client.feed(settings) == ruvia::http2_feed_status::accepted);
 
-    std::array<std::uint32_t, 32> stream_ids{};
+    std::array<ruvia::http_stream_id, 32> stream_ids{};
     for (auto& stream_id : stream_ids) {
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
         EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));

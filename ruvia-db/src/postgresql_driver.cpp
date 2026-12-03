@@ -20,14 +20,13 @@
 #include <type_traits>
 #include <utility>
 
-#include "client_host_resolver.h"
-#include "connection_lifecycle.h"
 #include "db_pool.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
-#include "tls.h"
+#include "ruvia/dns_resolver.h"
 
 namespace ruvia::detail {
 namespace {

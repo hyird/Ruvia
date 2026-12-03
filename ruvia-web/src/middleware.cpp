@@ -22,16 +22,6 @@ namespace ruvia {
 
 using namespace detail;
 
-namespace detail {
-
-struct next_access final {
-    [[nodiscard]] static next& make_at(void* storage, next_state state_value, next_invoke_type invoke) noexcept {
-        return *::new (storage) next(state_value, invoke);
-    }
-};
-
-}  // namespace detail
-
 namespace {
 
 void store_next_misuse_error(context& context_value, const char* message, std::string_view code) {
@@ -74,14 +64,6 @@ private:
     detail::next_state::control_type* control_;
 };
 
-// One hop's control block and the next() handed to its frame share a single
-// request-arena allocation; both outlive the frame so a late next() stays safe.
-struct next_hop_layout final {
-    static constexpr std::size_t next_offset = (sizeof(detail::next_state::control_type) + alignof(next) - 1) / alignof(next) * alignof(next);
-    static constexpr std::size_t size = next_offset + sizeof(next);
-    static constexpr std::size_t alignment = alignof(next) > alignof(detail::next_state::control_type) ? alignof(next) : alignof(detail::next_state::control_type);
-};
-
 task<void> run_chain_hop(detail::next_state state_value);
 
 [[nodiscard]] std::size_t applicable_frame(const detail::middleware_chain& chain, std::size_t index, const context& context_value) noexcept {
@@ -112,11 +94,9 @@ task<void> run_chain_hop(detail::next_state state_value) {
         if (index >= chain.frames_.size()) {
             co_await chain.terminal_(context_value);
         } else {
-            auto* storage = static_cast<std::byte*>(detail::context_access::allocate_request_storage(context_value, next_hop_layout::size, next_hop_layout::alignment));
-            auto& control = *std::construct_at(reinterpret_cast<detail::next_state::control_type*>(storage));
-            const next_control_scope control_scope(control);
-            auto& next_value = detail::next_access::make_at(storage + next_hop_layout::next_offset, detail::next_state{.chain_ = &chain, .context_ = &context_value, .control_ = &control, .index_ = index + 1}, &run_chain_hop);
-            co_await chain.frames_[index](context_value, next_value);
+            auto& hop = detail::context_access::emplace_next_hop(context_value, chain, index + 1, &run_chain_hop);
+            const next_control_scope control_scope(hop.control_);
+            co_await chain.frames_[index](context_value, hop.next_);
         }
     } catch (...) {
         if (!contained) {

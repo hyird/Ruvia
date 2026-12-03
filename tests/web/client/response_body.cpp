@@ -55,7 +55,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
-#include "ruvia/model.h"
+#include "ruvia/model_json.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_signal.h"
@@ -315,7 +315,7 @@ private:
                     body_.append(chunk->bytes());
                 }
                 if (const auto* complete = decoded.get_if<ruvia::http1_chunk_decode_complete>()) {
-                    if (trailers_.append_received(complete->trailers())) {
+                    if (trailers_.append_received(complete->trailers()) != ruvia::http_request_trailer_status::accepted) {
                         throw std::runtime_error("invalid upload trailers");
                     }
                     break;

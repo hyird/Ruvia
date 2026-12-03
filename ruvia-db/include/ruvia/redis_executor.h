@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -582,15 +583,15 @@ private:
 };
 
 class redis_executor;
+class request_io_metrics;
 
 namespace detail {
 class redis_client_runtime;
 class redis_client_state;
-struct request_io_metrics;
 class redis_subscription_connection;
 class redis_subscription_set;
-[[nodiscard]] redis_executor redis_from_services(worker_services services);
-[[nodiscard]] redis_executor redis_from_services(worker_services services, std::string_view alias);
+[[nodiscard]] redis_executor redis_from_services(ruvia::worker_services services);
+[[nodiscard]] redis_executor redis_from_services(ruvia::worker_services services, std::string_view alias);
 
 // One textual argument the variadic Redis entry points accept. A span of
 // string_view is not itself convertible to string_view, so a caller that already
@@ -722,7 +723,7 @@ struct redis_command_reply;
 template <>
 struct redis_command_reply<redis_executor> final {
     template <typename result_type>
-    using type = scoped_task<result_type>;
+    using type = task<result_type>;
 };
 
 template <redis_batch_mode mode>
@@ -1004,7 +1005,61 @@ private:
     }
 };
 
-// Typed commands come from redis_command_set; exec() returns their raw replies.
+namespace detail {
+
+template <typename result_type>
+using redis_batch_slot_t = std::conditional_t<std::is_void_v<result_type>, std::monostate, result_type>;
+
+struct redis_batch_decoder_entry final {
+    const void* result_type_key_{nullptr};
+    void (*raw_fn_)(){nullptr};
+    void (*invoke_)(void (*raw_fn)(), redis_value&&, void*){nullptr};
+};
+
+template <typename requested_type>
+[[nodiscard]] redis_batch_slot_t<requested_type> decode_redis_batch_slot(const redis_batch_decoder_entry& entry, redis_value&& reply) {
+    using slot_type = redis_batch_slot_t<requested_type>;
+    if constexpr (std::is_same_v<slot_type, redis_value>) {
+        return std::move(reply);
+    } else {
+        std::optional<slot_type> out;
+        entry.invoke_(entry.raw_fn_, std::move(reply), &out);
+        return std::move(*out);
+    }
+}
+
+template <typename... results_type>
+[[nodiscard]] task<std::tuple<redis_batch_slot_t<results_type>...>> map_redis_batch_tuple(task<std::vector<redis_value>> batch_task, std::vector<redis_batch_decoder_entry> decoders) {
+    auto replies = co_await std::move(batch_task);
+    if (replies.size() != sizeof...(results_type)) {
+        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
+    }
+    co_return [&]<std::size_t... indices>(std::index_sequence<indices...>) {
+        return std::tuple<redis_batch_slot_t<results_type>...>{
+            decode_redis_batch_slot<results_type>(decoders[indices], std::move(replies[indices]))...,
+        };
+    }(std::index_sequence_for<results_type...>{});
+}
+
+template <typename result_type>
+[[nodiscard]] task<std::vector<redis_batch_slot_t<result_type>>> map_redis_batch_vector(task<std::vector<redis_value>> batch_task, std::vector<redis_batch_decoder_entry> decoders) {
+    using slot_type = redis_batch_slot_t<result_type>;
+    auto replies = co_await std::move(batch_task);
+    if (replies.size() != decoders.size()) {
+        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
+    }
+    std::vector<slot_type> results;
+    results.reserve(replies.size());
+    for (std::size_t index = 0; index < replies.size(); ++index) {
+        results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move(replies[index])));
+    }
+    co_return results;
+}
+
+}  // namespace detail
+
+// Typed commands come from redis_command_set; exec() returns their raw replies,
+// while exec_as<...>() and exec_each<...>() run each command's typed decoder.
 template <redis_batch_mode mode>
 class redis_batch final : public redis_command_set<redis_batch<mode>> {
 public:
@@ -1040,7 +1095,46 @@ public:
 
     // Consumes the batch before returning the lazy task, so the coroutine frame
     // owns every command and never borrows this builder through `this`.
-    [[nodiscard]] scoped_task<std::vector<redis_value>> exec() &&;
+    [[nodiscard]] task<std::vector<redis_value>> exec() &&;
+
+    // Executes the batch and decodes each reply into a heterogeneous tuple.
+    // `void` commands map to `std::monostate` (pass `void` or `std::monostate`
+    // in `results_type...`); `redis_value` preserves any slot undecoded.
+    template <typename... results_type>
+    [[nodiscard]] task<std::tuple<detail::redis_batch_slot_t<results_type>...>> exec_as() && {
+        require_ready();
+        if (commands_.size() != sizeof...(results_type)) {
+            throw std::invalid_argument("redis batch command count does not match exec_as arity");
+        }
+        bool matched = true;
+        [&]<std::size_t... indices>(std::index_sequence<indices...>) {
+            ((matched = matched && (std::is_same_v<detail::redis_batch_slot_t<results_type>, redis_value> || decoders_[indices].result_type_key_ == type_key<detail::redis_batch_slot_t<results_type>>())), ...);
+        }(std::index_sequence_for<results_type...>{});
+        if (!matched) {
+            throw std::invalid_argument("redis batch command result type does not match exec_as");
+        }
+        auto payload_value = consume();
+        auto decoders = std::move(decoders_);
+        return registration_.attach(detail::map_redis_batch_tuple<results_type...>(execute_raw(std::move(payload_value)), std::move(decoders)));
+    }
+
+    // Executes a homogeneous batch and decodes every reply as `result_type`
+    // (`void` commands produce `std::vector<std::monostate>`).
+    template <typename result_type>
+    [[nodiscard]] task<std::vector<detail::redis_batch_slot_t<result_type>>> exec_each() && {
+        using slot_type = detail::redis_batch_slot_t<result_type>;
+        require_ready();
+        if constexpr (!std::is_same_v<slot_type, redis_value>) {
+            for (const auto& entry : decoders_) {
+                if (entry.result_type_key_ != type_key<slot_type>()) {
+                    throw std::invalid_argument("redis batch command result type does not match exec_each");
+                }
+            }
+        }
+        auto payload_value = consume();
+        auto decoders = std::move(decoders_);
+        return registration_.attach(detail::map_redis_batch_vector<result_type>(execute_raw(std::move(payload_value)), std::move(decoders)));
+    }
 
 private:
     friend class redis_executor;
@@ -1048,17 +1142,33 @@ private:
 
     // `io_metrics` is the request's counter block, or null outside a request;
     // `request_stop` is the caller request's cancellation, empty outside one.
-    redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics) noexcept;
+    redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics) noexcept;
     void require_ready() const;
     [[nodiscard]] detail::redis_command_payload consume();
-    redis_batch& append_owned(detail::redis_owned_command command);
+    [[nodiscard]] task<std::vector<redis_value>> execute_raw(detail::redis_command_payload&& payload) const;
+    redis_batch& append_owned(detail::redis_owned_command command, detail::redis_batch_decoder_entry decoder);
 
-    // Typed commands are trusted: neither blocking nor connection-stateful.
-    // The batch returns raw replies, so the decoder is not kept.
     template <typename result_type, typename decoder_type>
-    redis_batch& issue(detail::redis_owned_command&& command, decoder_type) {
+    redis_batch& issue(detail::redis_owned_command&& command, decoder_type decoder) {
+        using slot_type = detail::redis_batch_slot_t<result_type>;
+        static_assert(std::is_convertible_v<decoder_type, result_type (*)(redis_value&&)>);
         require_ready();
-        return append_owned(std::move(command));
+        result_type (*const typed_fn)(redis_value&&) = decoder;
+        detail::redis_batch_decoder_entry entry{
+            type_key<slot_type>(),
+            reinterpret_cast<void (*)()>(typed_fn),
+            +[](void (*raw_fn)(), redis_value&& reply_val, void* out) {
+            auto* const fn = reinterpret_cast<result_type (*)(redis_value&&)>(raw_fn);
+            auto* const target = static_cast<std::optional<slot_type>*>(out);
+            if constexpr (std::is_void_v<result_type>) {
+                fn(std::move(reply_val));
+                target->emplace();
+            } else {
+                target->emplace(fn(std::move(reply_val)));
+            }
+        },
+        };
+        return append_owned(std::move(command), entry);
     }
 
     void expire_capability() noexcept;
@@ -1067,7 +1177,8 @@ private:
     operation_options options_;
     stop_token request_stop_;
     std::vector<detail::redis_owned_command> commands_;
-    detail::request_io_metrics* io_metrics_;
+    std::vector<detail::redis_batch_decoder_entry> decoders_;
+    request_io_metrics* io_metrics_;
     ::ruvia::capability_registration<&redis_batch::expire_capability> registration_;
 };
 
@@ -1205,55 +1316,55 @@ public:
     ~redis_subscription();
 
     // Non-empty name lists; names are binary-safe.
-    [[nodiscard]] scoped_task<void> subscribe(std::span<const std::string_view> channels) &;
-    scoped_task<void> subscribe(std::span<const std::string_view>) && = delete;
-    [[nodiscard]] scoped_task<void> psubscribe(std::span<const std::string_view> patterns) &;
-    scoped_task<void> psubscribe(std::span<const std::string_view>) && = delete;
+    [[nodiscard]] task<void> subscribe(std::span<const std::string_view> channels) &;
+    task<void> subscribe(std::span<const std::string_view>) && = delete;
+    [[nodiscard]] task<void> psubscribe(std::span<const std::string_view> patterns) &;
+    task<void> psubscribe(std::span<const std::string_view>) && = delete;
     // An empty list unsubscribes from every channel (pattern) of this connection.
-    [[nodiscard]] scoped_task<void> unsubscribe(std::span<const std::string_view> channels = {}) &;
-    scoped_task<void> unsubscribe(std::span<const std::string_view> = {}) && = delete;
-    [[nodiscard]] scoped_task<void> punsubscribe(std::span<const std::string_view> patterns = {}) &;
-    scoped_task<void> punsubscribe(std::span<const std::string_view> = {}) && = delete;
+    [[nodiscard]] task<void> unsubscribe(std::span<const std::string_view> channels = {}) &;
+    task<void> unsubscribe(std::span<const std::string_view> = {}) && = delete;
+    [[nodiscard]] task<void> punsubscribe(std::span<const std::string_view> patterns = {}) &;
+    task<void> punsubscribe(std::span<const std::string_view> = {}) && = delete;
 
     template <typename... channels_type>
         requires detail::redis_argument_pack<channels_type...>
-    [[nodiscard]] scoped_task<void> subscribe(channels_type&&... channels) & {
+    [[nodiscard]] task<void> subscribe(channels_type&&... channels) & {
         const std::string_view views[]{std::string_view(channels)...};
         return subscribe(std::span<const std::string_view>(views));
     }
     template <typename... channels_type>
         requires detail::redis_argument_pack<channels_type...>
-    scoped_task<void> subscribe(channels_type&&...) && = delete;
+    task<void> subscribe(channels_type&&...) && = delete;
 
     template <typename... patterns_type>
         requires detail::redis_argument_pack<patterns_type...>
-    [[nodiscard]] scoped_task<void> psubscribe(patterns_type&&... patterns) & {
+    [[nodiscard]] task<void> psubscribe(patterns_type&&... patterns) & {
         const std::string_view views[]{std::string_view(patterns)...};
         return psubscribe(std::span<const std::string_view>(views));
     }
     template <typename... patterns_type>
         requires detail::redis_argument_pack<patterns_type...>
-    scoped_task<void> psubscribe(patterns_type&&...) && = delete;
+    task<void> psubscribe(patterns_type&&...) && = delete;
 
     template <typename... channels_type>
         requires detail::redis_argument_pack<channels_type...>
-    [[nodiscard]] scoped_task<void> unsubscribe(channels_type&&... channels) & {
+    [[nodiscard]] task<void> unsubscribe(channels_type&&... channels) & {
         const std::string_view views[]{std::string_view(channels)...};
         return unsubscribe(std::span<const std::string_view>(views));
     }
     template <typename... channels_type>
         requires detail::redis_argument_pack<channels_type...>
-    scoped_task<void> unsubscribe(channels_type&&...) && = delete;
+    task<void> unsubscribe(channels_type&&...) && = delete;
 
     template <typename... patterns_type>
         requires detail::redis_argument_pack<patterns_type...>
-    [[nodiscard]] scoped_task<void> punsubscribe(patterns_type&&... patterns) & {
+    [[nodiscard]] task<void> punsubscribe(patterns_type&&... patterns) & {
         const std::string_view views[]{std::string_view(patterns)...};
         return punsubscribe(std::span<const std::string_view>(views));
     }
     template <typename... patterns_type>
         requires detail::redis_argument_pack<patterns_type...>
-    scoped_task<void> punsubscribe(patterns_type&&...) && = delete;
+    task<void> punsubscribe(patterns_type&&...) && = delete;
     // The next confirmation or message. std::nullopt once the subscription is
     // closed by abort(), its stop token or worker shutdown. The server ending
     // the connection throws redis_error(io_error); an error reply (for example
@@ -1269,8 +1380,8 @@ public:
     // Once started, its timeout or stop request closes the connection -- a
     // Redis connection interrupted mid-reply is never reused -- and throws
     // redis_error(timeout / cancelled).
-    [[nodiscard]] scoped_task<std::optional<redis_pubsub_event>> read(operation_options operation = {}) &;
-    scoped_task<std::optional<redis_pubsub_event>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::optional<redis_pubsub_event>> read(operation_options operation = {}) &;
+    task<std::optional<redis_pubsub_event>> read(operation_options = {}) && = delete;
 
     // Closes the connection now; a pending read() completes with std::nullopt.
     void abort() noexcept;
@@ -1281,7 +1392,7 @@ private:
     redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::operation_scope& scope, const operation_options& options, const stop_token& request_stop);
 
     void expire_capability() noexcept;
-    scoped_task<void> send(std::string_view command, std::span<const std::string_view> names, bool require_names);
+    task<void> send(std::string_view command, std::span<const std::string_view> names, bool require_names);
 
     // The user/request cancellation link the connection observes; declared
     // first so it outlives the connection's registration on its token.
@@ -1318,10 +1429,10 @@ public:
     // 将写入与屏障合并到同一非事务 pipeline，参见 pipeline()。
     // XREAD/XREADGROUP 在 STREAMS 前只接受 COUNT、BLOCK 及 XREADGROUP 的 CLAIM、NOACK；
     // 含 BLOCK 时走阻塞池，其他选项同步抛出 std::invalid_argument。
-    [[nodiscard]] scoped_task<redis_value> command(std::span<const std::string_view> args) const;
-    scoped_task<redis_value> command(std::initializer_list<std::string_view> args) const = delete;
+    [[nodiscard]] task<redis_value> command(std::span<const std::string_view> args) const;
+    task<redis_value> command(std::initializer_list<std::string_view> args) const = delete;
     // Takes ownership synchronously, before the returned cold task can suspend.
-    [[nodiscard]] scoped_task<redis_value> command(redis_compiled_command command) const {
+    [[nodiscard]] task<redis_value> command(redis_compiled_command command) const {
         registration_.require_active();
         if (command.arguments().empty()) {
             throw std::invalid_argument("Redis compiled command has been consumed");
@@ -1331,40 +1442,40 @@ public:
 
     // EVALSHA, falling back to EVAL only for NOSCRIPT, under one deadline.
     // Owns the script and all keys/arguments before returning the cold task.
-    [[nodiscard]] scoped_task<redis_value> eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) const;
-    scoped_task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::span<const std::string_view> = {}) const = delete;
-    scoped_task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete;
-    scoped_task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::initializer_list<std::string_view>) const = delete;
+    [[nodiscard]] task<redis_value> eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) const;
+    task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::span<const std::string_view> = {}) const = delete;
+    task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete;
+    task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::initializer_list<std::string_view>) const = delete;
 
     // Every command owns its arguments before this call returns.
     template <typename... args_type>
         requires detail::redis_argument_pack<args_type...>
-    [[nodiscard]] scoped_task<redis_value> command(args_type&&... args) const {
+    [[nodiscard]] task<redis_value> command(args_type&&... args) const {
         const std::string_view views[]{std::string_view(args)...};
         return command(std::span<const std::string_view>(views));
     }
 
     // Blocking reads run on the blocking pool and never join a batch.
-    [[nodiscard]] scoped_task<std::optional<redis_key_value>> blpop(std::string_view key, redis_block_wait wait) const {
+    [[nodiscard]] task<std::optional<redis_key_value>> blpop(std::string_view key, redis_block_wait wait) const {
         const std::string_view keys[]{key};
         return blpop(std::span<const std::string_view>(keys), wait);
     }
-    [[nodiscard]] scoped_task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
-    scoped_task<std::optional<redis_key_value>> blpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
-    [[nodiscard]] scoped_task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const {
+    [[nodiscard]] task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
+    task<std::optional<redis_key_value>> blpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
+    [[nodiscard]] task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const {
         const std::string_view keys[]{key};
         return brpop(std::span<const std::string_view>(keys), wait);
     }
-    [[nodiscard]] scoped_task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
-    scoped_task<std::optional<redis_key_value>> brpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
+    [[nodiscard]] task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
+    task<std::optional<redis_key_value>> brpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
     // std::nullopt is the server's nil reply: no stream returned an entry.
     // With options.block_ set, runs on the blocking pool (requiring a stop_token
     // or finite timeout); without block_, runs on the regular pool.
-    [[nodiscard]] scoped_task<std::optional<std::vector<redis_stream_read_result>>> xread(std::span<const redis_stream_read_view> streams, redis_xread_options options = {}) const;
-    scoped_task<std::optional<std::vector<redis_stream_read_result>>> xread(std::initializer_list<redis_stream_read_view> streams, redis_xread_options options = {}) const = delete;
+    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread(std::span<const redis_stream_read_view> streams, redis_xread_options options = {}) const;
+    task<std::optional<std::vector<redis_stream_read_result>>> xread(std::initializer_list<redis_stream_read_view> streams, redis_xread_options options = {}) const = delete;
     // std::nullopt is the server's nil reply: no stream returned an entry.
-    [[nodiscard]] scoped_task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const;
-    scoped_task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::initializer_list<redis_stream_read_view> streams, redis_xread_group_options options = {}) const = delete;
+    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const;
+    task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::initializer_list<redis_stream_read_view> streams, redis_xread_group_options options = {}) const = delete;
 
     // 每批命令共享一次租约及同一连接，WAIT/WAITAOF 只保护该批中位于
     // 屏障之前的写入，不保护此前通过独立 executor 调用完成的写入。
@@ -1419,25 +1530,25 @@ private:
     [[nodiscard]] task<redis_value> execute_script(redis_script script, detail::redis_encoded_script_call&& call) const;
 
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<result_type> command_mapped(std::vector<std::string>&& args, mapper_type mapper) const {
+    [[nodiscard]] task<result_type> command_mapped(std::vector<std::string>&& args, mapper_type mapper) const {
         registration_.require_active();
         return registration_.attach(detail::map_redis_command<result_type>(command_owned(std::move(args)), std::move(mapper)));
     }
 
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<result_type> command_mapped(detail::redis_owned_command&& command, mapper_type mapper) const {
+    [[nodiscard]] task<result_type> command_mapped(detail::redis_owned_command&& command, mapper_type mapper) const {
         registration_.require_active();
         return registration_.attach(detail::map_redis_command<result_type>(command_owned(std::move(command)), std::move(mapper)));
     }
 
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<result_type> script_mapped(const redis_script& script, detail::redis_encoded_script_call&& call, mapper_type mapper) const {
+    [[nodiscard]] task<result_type> script_mapped(const redis_script& script, detail::redis_encoded_script_call&& call, mapper_type mapper) const {
         registration_.require_active();
         return registration_.attach(detail::map_redis_command<result_type>(execute_script(script, std::move(call)), std::move(mapper)));
     }
 
     // `io_metrics` is the request's counter block, or null outside a request.
-    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, detail::request_io_metrics* io_metrics) noexcept;
+    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) noexcept;
     // A standalone client handle: no request, so no request I/O metrics.
     redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, operation_options options) noexcept;
 
@@ -1446,21 +1557,21 @@ private:
 
     // One scoped pooled command whose decoder runs inside the pool task frame.
     template <typename result_type, typename mapper_type>
-    [[nodiscard]] scoped_task<result_type> execute_mapped(detail::redis_pool& pool, detail::redis_owned_command&& command, mapper_type mapper, std::optional<timeout_duration> reply_timeout = std::nullopt) const;
+    [[nodiscard]] task<result_type> execute_mapped(detail::redis_pool& pool, detail::redis_owned_command&& command, mapper_type mapper, std::optional<timeout_duration> reply_timeout = std::nullopt) const;
 
     // A typed command from redis_command_set: trusted, neither blocking nor
     // connection-stateful, so it runs on the ordinary pool.
     template <typename result_type, typename decoder_type>
-    [[nodiscard]] scoped_task<result_type> issue(detail::redis_owned_command&& command, decoder_type decoder) const;
+    [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, decoder_type decoder) const;
 
-    friend redis_executor detail::redis_from_services(detail::worker_services);
-    friend redis_executor detail::redis_from_services(detail::worker_services, std::string_view);
-    [[nodiscard]] redis_executor bind_caller_scope(::ruvia::operation_scope& scope, detail::request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
+    friend redis_executor detail::redis_from_services(ruvia::worker_services);
+    friend redis_executor detail::redis_from_services(ruvia::worker_services, std::string_view);
+    [[nodiscard]] redis_executor bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     [[nodiscard]] detail::redis_pool& pool() const noexcept;
     [[nodiscard]] detail::redis_pool& blocking_pool() const noexcept;
     detail::redis_client_runtime* runtime_;
-    detail::request_io_metrics* io_metrics_{nullptr};
+    request_io_metrics* io_metrics_{nullptr};
     operation_options operation_options_;
     // The caller request's cancellation, linked into every operation; empty
     // outside a request.
@@ -1508,14 +1619,21 @@ private:
     std::shared_ptr<detail::redis_client_state> state_;
 };
 
-// Registers a worker-local Redis pool on `app`. Pass nullptr to clear all
-// registered Redis aliases on a stopped application.
+// Registers a worker-local Redis pool on `app` or `test_app`. Pass nullptr to
+// clear all registered Redis aliases before the host starts.
 application& use_redis(application& app RUVIA_LIFETIMEBOUND, redis_registration_config config);
 application& use_redis(application&&, redis_registration_config) = delete;
 application& use_redis(application& app RUVIA_LIFETIMEBOUND, redis_config config);
 application& use_redis(application&&, redis_config) = delete;
 application& use_redis(application& app RUVIA_LIFETIMEBOUND, std::nullptr_t);
 application& use_redis(application&&, std::nullptr_t) = delete;
+
+test_app& use_redis(test_app& app RUVIA_LIFETIMEBOUND, redis_registration_config config);
+test_app& use_redis(test_app&&, redis_registration_config) = delete;
+test_app& use_redis(test_app& app RUVIA_LIFETIMEBOUND, redis_config config);
+test_app& use_redis(test_app&&, redis_config) = delete;
+test_app& use_redis(test_app& app RUVIA_LIFETIMEBOUND, std::nullptr_t);
+test_app& use_redis(test_app&&, std::nullptr_t) = delete;
 
 // Lends a caller-owned standalone redis_client to a standalone router or test_app.
 router& bind_redis(router& target RUVIA_LIFETIMEBOUND, std::string_view alias, const redis_client& client);
@@ -1526,15 +1644,76 @@ test_app& bind_redis(test_app& target RUVIA_LIFETIMEBOUND, std::string_view alia
 test_app& bind_redis(test_app&&, std::string_view, const redis_client&) = delete;
 test_app& bind_redis(test_app&, std::string_view, const redis_client&&) = delete;
 
+namespace detail {
+
+struct redis_capability_installer final {
+    redis_registration_config config_;
+
+    void operator()(application& app) && {
+        use_redis(app, std::move(config_));
+    }
+    void operator()(test_app& app) && {
+        use_redis(app, std::move(config_));
+    }
+    void operator()(application&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+struct redis_capability_clear_installer final {
+    void operator()(application& app) && {
+        use_redis(app, nullptr);
+    }
+    void operator()(test_app& app) && {
+        use_redis(app, nullptr);
+    }
+    void operator()(application&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+struct borrowed_redis_installer final {
+    std::string_view alias_;
+    const redis_client* client_;
+
+    void operator()(::ruvia::router& target) && {
+        bind_redis(target, alias_, *client_);
+    }
+    void operator()(test_app& target) && {
+        bind_redis(target, alias_, *client_);
+    }
+    void operator()(::ruvia::router&) & = delete;
+    void operator()(test_app&) & = delete;
+    void operator&() const = delete;
+};
+
+}  // namespace detail
+
+// Immediate host installers for fluent `host.install(use_redis(...))` and
+// `host.install(bind_redis(...))` chaining.
+[[nodiscard]] inline detail::redis_capability_installer use_redis(redis_registration_config config) noexcept {
+    return detail::redis_capability_installer{std::move(config)};
+}
+[[nodiscard]] inline detail::redis_capability_installer use_redis(redis_config config) noexcept {
+    return detail::redis_capability_installer{redis_registration_config{.config_ = std::move(config)}};
+}
+[[nodiscard]] inline detail::redis_capability_clear_installer use_redis(std::nullptr_t) noexcept {
+    return {};
+}
+[[nodiscard]] inline detail::borrowed_redis_installer bind_redis(std::string_view alias, const redis_client& client RUVIA_LIFETIMEBOUND) noexcept {
+    return detail::borrowed_redis_installer{alias, &client};
+}
+detail::borrowed_redis_installer bind_redis(std::string_view, const redis_client&&) = delete;
+
 // Resolves a worker-local Redis executor from context, request_stream, or
 // web_worker_context.
 template <typename host_type>
 [[nodiscard]] redis_executor redis(const worker_services_access<host_type>& host) {
-    return detail::redis_from_services(detail::worker_services_extractor::get(host));
+    return detail::redis_from_services(host.worker_services());
 }
 template <typename host_type>
 [[nodiscard]] redis_executor redis(const worker_services_access<host_type>& host, std::string_view alias) {
-    return detail::redis_from_services(detail::worker_services_extractor::get(host), alias);
+    return detail::redis_from_services(host.worker_services(), alias);
 }
 template <typename host_type>
 redis_executor redis(const worker_services_access<host_type>&&) = delete;

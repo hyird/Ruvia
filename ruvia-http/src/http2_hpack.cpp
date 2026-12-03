@@ -59,12 +59,12 @@ public:
         }
     }
 
-    [[nodiscard]] std::optional<hpack_decode_error> decode(byte_view fragment, bool end_headers, void* target, bool (*callback)(void*, std::string_view, std::string_view)) {
+    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, void* target, bool (*callback)(void*, std::string_view, std::string_view)) {
         if (decoding_) {
             throw std::logic_error("nested HPACK decode on the same decoder");
         }
         if (poisoned_) {
-            return hpack_decode_error::compression_error;
+            return hpack_decode_status::compression_error;
         }
         struct decoding_guard final {
             bool& decoding_;
@@ -93,7 +93,7 @@ public:
                 if (consumed == NGHTTP2_ERR_NOMEM) {
                     memory_.rethrow_allocation_failure();
                 }
-                return hpack_decode_error::compression_error;
+                return hpack_decode_status::compression_error;
             }
             cursor += consumed;
             remaining -= static_cast<std::size_t>(consumed);
@@ -104,10 +104,10 @@ public:
                 nghttp2_hd_inflate_end_headers(inflater_);
                 const bool rejected = std::exchange(current_block_rejected_, false);
                 in_fragment_sequence_ = false;
-                return rejected ? std::optional(hpack_decode_error::callback_rejected) : std::nullopt;
+                return rejected ? hpack_decode_status::callback_rejected : hpack_decode_status::accepted;
             }
             if (!end_headers && remaining == 0 && (flags & NGHTTP2_HD_INFLATE_EMIT) == 0) {
-                return current_block_rejected_ ? std::optional(hpack_decode_error::callback_rejected) : std::nullopt;
+                return current_block_rejected_ ? hpack_decode_status::callback_rejected : hpack_decode_status::accepted;
             }
         }
     }
@@ -285,7 +285,7 @@ void hpack_decoder::set_max_dynamic_table_size(hpack_table_size bytes_value) {
     impl_->set_max_dynamic_table_size(bytes_value.value());
 }
 
-std::optional<hpack_decode_error> hpack_decoder::decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback_value) {
+hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback_value) {
     return impl_->decode(fragment, end_headers, target, callback_value);
 }
 

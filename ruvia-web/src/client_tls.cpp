@@ -1,4 +1,4 @@
-#include "client_tls.h"
+#include "ruvia/client_tls.h"
 
 #include <algorithm>
 #include <array>
@@ -18,8 +18,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#include "client_host_resolver.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -122,7 +122,12 @@ struct client_tls_material final {
     std::exception_ptr failure_;
 };
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
 namespace {
+
+using detail::client_tls_material;
 
 // The one hold on a started flight, owned by its blocking callable so the
 // flight ends exactly once wherever that callable retires: its parse settles
@@ -398,4 +403,4 @@ std::error_code make_client_tls_setup_error_code(client_tls_setup_error error) n
     return {static_cast<int>(error), category};
 }
 
-}  // namespace ruvia::detail
+}  // namespace ruvia
