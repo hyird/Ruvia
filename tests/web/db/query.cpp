@@ -184,6 +184,52 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
     });
 }
 
+#ifdef RUVIA_ENABLE_MARIADB
+class maria_query_live_test : public query_live_test {};
+
+TEST_P(maria_query_live_test, pages_grouped_unicode_values_by_shadowing_projection_alias) {
+    exercise([](db_executor& db) -> task<void> {
+        (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_labels (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, sort_label VARCHAR(20) NOT NULL, label VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)");
+        (void)co_await db.execute("INSERT INTO query_live_labels VALUES (1,1,'fixed',NULL), (2,2,'fixed','zèbre'), (3,3,'fixed','éLan'), (4,3,'fixed','Élan'), (5,4,'fixed','Äpfel'), (6,5,'fixed','ELAN')");
+
+        const auto bucket = db_expr::column("bucket", "r");
+        const auto sort_label = db_expr::column("sort_label", "r");
+        const auto label = db_expr::column("label", "r");
+        const auto lower_label = db_expr::call("lower", {db_expr::min(label)}).collate("utf8mb4_unicode_ci");
+        const auto upper_label = db_expr::call("upper", {db_expr::max(label)});
+        db_query query;
+        query.select({sort_label, lower_label.as("sort_label"), upper_label.as("upper_label"), bucket.as("row_id")})
+            .from("query_live_labels", "r")
+            .group_by({bucket, sort_label})
+            .order_by(db_expr::column("SORT_LABEL"), order_direction::asc, db_nulls_order::last)
+            .add_order_by(db_expr::column("row_id"))
+            .limit(2);
+
+        const auto first_page = co_await db.query(query);
+        expect_row_ids(first_page, {4, 3});
+        if (first_page.size() == 2) {
+            EXPECT_EQ(first_page[0][1].value(), "äpfel");
+            EXPECT_EQ(first_page[1]["upper_label"].value(), "ÉLAN");
+        }
+        query.offset(2);
+        expect_row_ids(co_await db.query(query), {5, 2});
+        query.limit(std::nullopt).offset(4);
+        const auto tail = co_await db.query(query);
+        expect_row_ids(tail, {1});
+        if (tail.size() == 1) {
+            EXPECT_TRUE(tail[0][1].is_null());
+        }
+        query.order_by(db_expr::column("SORT_LABEL"), order_direction::desc, db_nulls_order::first)
+            .add_order_by(db_expr::column("row_id"))
+            .limit(2)
+            .offset(0);
+        expect_row_ids(co_await db.query(query), {1, 2});
+    });
+}
+
+INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
+#endif
+
 constexpr db_driver live_drivers[]{
 #ifdef RUVIA_ENABLE_POSTGRESQL
     db_driver::postgresql,

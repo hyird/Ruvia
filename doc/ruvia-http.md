@@ -4998,7 +4998,7 @@ public:
 | `empty()` | 既非通配也没有字段名 |
 | `field_names()` / `take_field_names() &&` | 排序后的小写字段名；`field_names()` 借用 `*this` 至下一次 `update` / `update_headers` / `reset` 或对象销毁，右值重载 `= delete`；`take_field_names() &&` 移出列表并清空通配标记 |
 | `parse_http_vary(...)` | 构造并 `update` / `update_headers` 一次的便捷函数 |
-| `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序为每个字段生成一行：请求含该字段时为 `name:1:value`（多行以 `", "` 连接，每个值去除首尾 OWS 并把内部连续 SP/HTAB 折叠为单个空格，直接追加到最终键），缺失时为 `name:0`，每行以 `\n` 结尾。缺失与空值因此可区分 |
+| `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序生成 `name:1:value`（存在）或 `name:0`（缺失），每行以 `\n` 结尾。多行以 `", "` 连接；去除值首尾 OWS，折叠未加引号的连续 SP/HTAB。`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language` 的逗号和分号统一为分隔符后一个空格，引号内的字节和列表顺序保持不变（RFC 9111 §4.1） |
 | `http_vary_requests_match(vary, a, b)` | 两个请求的缓存键均存在且相等时返回 `true`；通配时恒为 `false` |
 
 #### 9.1.8 `Age` 计算
@@ -5781,7 +5781,7 @@ public:
 接收 Cookie 的存储规则：
 
 - 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。
-- **过期**：`Max-Age` 优先于 `Expires`。`Max-Age <= 0` 或 `Expires <= now` 删除同一标识的条目（不存在也返回 `true`）。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。两者均缺省时为会话 Cookie。
+- **过期**：`Max-Age` 优先于 `Expires`，两者均缺省则为会话 Cookie。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。期限已到（包括饱和后等于 `now`）或 `Max-Age <= 0` 时只删除同一标识，不占配额；没有对应条目也返回 `true`。
 - 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替，域比较大小写不敏感。命中时替换值、域、过期时间、`Secure` 与 `Partitioned`；值或域缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
 - **发送顺序（RFC 6265 §5.4）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
 - 容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。容器不会为腾出空间而淘汰未过期的条目，过期条目在吸收或生成首部时惰性淘汰。
@@ -8889,7 +8889,7 @@ public:
 
   `stream_id()`、`action()`、`error()`（携带的 `http3_error_code`）、`origin()` 为只读访问器。畸形消息（RFC 9114 §4.1.2）由编解码器以本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）回应，此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。`http3_quic_connection` 自行处理该事件，从不发布它。
-- `http3_goaway_event`：对端发送 GOAWAY（RFC 9114 §5.2）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。`std::nullopt` 表示其标识不限定任何流的 shutdown notice（2^62-4 或更大）。
+- `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。
 - `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`payload()` 为 Quarter Stream ID 之后的载荷，借用事件，`const&&` 删除；`take_payload() &&` 移出 `std::string`。仅可移动构造，不可赋值。
 - `origin_advertisement()`：对端 ORIGIN 帧（RFC 9412），类型 `http_origin_advertisement` 见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。
 

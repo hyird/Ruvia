@@ -247,7 +247,8 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         return !stored.configured_ && stored.name_ == cookie.name_ && stored.path_ == cookie.path_ && stored.partitioned_ == cookie.partitioned_ && http_ascii_equals_ignore_case(identity_domain(stored.domain_), cookie_domain);
     });
     const auto replaced_bytes = match == cookies_.end() ? 0 : entry_storage_bytes(match->name_, match->value_, match->path_, match->domain_);
-    if (cookie.expired_) {
+    // A saturated future deadline can already be due at the clock maximum.
+    if (cookie.expired_ || (cookie.expires_.has_value() && *cookie.expires_ <= now)) {
         if (match != cookies_.end()) {
             const bool removed_earliest = match->expires_.has_value() && next_expiry_ == match->expires_;
             cookie_bytes_ -= replaced_bytes;

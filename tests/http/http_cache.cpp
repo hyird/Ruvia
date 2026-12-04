@@ -168,6 +168,34 @@ TEST(RuviaHttpPublicApi, vary_preserves_whitespace_inside_quoted_values) {
     EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, different));
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_fields_match_optional_whitespace_around_separators) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
+    const std::array split{
+        ruvia::http_header_view{"Accept", R"(text/plain;profile="x, ;y")"},
+        ruvia::http_header_view{"Accept", "text/html;q=0.5"},
+        ruvia::http_header_view{"Accept-Charset", "utf-8, us-ascii"},
+        ruvia::http_header_view{"Accept-Encoding", "br;q=0.9, gzip"},
+        ruvia::http_header_view{"Accept-Language", "en, de;q=0.4"},
+    };
+    auto joined = std::array{
+        ruvia::http_header_view{"Accept", "text/plain \t; \tprofile=\"x, ;y\"\t,text/html \t; q=0.5"},
+        ruvia::http_header_view{"Accept-Charset", "utf-8,us-ascii"},
+        ruvia::http_header_view{"Accept-Encoding", "br \t; q=0.9 ,gzip"},
+        ruvia::http_header_view{"Accept-Language", "en,de \t;q=0.4"},
+    };
+    const auto key = ruvia::format_http_vary_cache_key(vary, split);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, joined));
+
+    joined[0] = {"Accept", R"(text/plain;profile="x,;y",text/html;q=0.5)"};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, joined));
+    joined[0] = {"Accept", R"(text/html;q=0.5,text/plain;profile="x, ;y")"};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, joined));
+}
+
 TEST(RuviaHttpPublicApi, vary_names_sort_folded_ascii_and_own_only_distinct_names) {
     ruvia::http_vary_spec vary;
     {

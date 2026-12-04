@@ -537,6 +537,8 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 
 PostgreSQL 的 ISO `timestamptz` 保留结果原文；转换为 `utc_*` 时，历史时区偏移中的秒也参与换算。会话时区可将日期显示为 `BC` 或五位年份 `10000`，只要换算后的 UTC 年份仍在 `0000..9999` 内即可转换。
 
+转换为 `decimal` 时，合法 NUMERIC 超出精度或标度范围报告 `out_of_range`；`NaN` 和不符合十进制语法的文本仍报告 `invalid_format`。
+
 **`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`http_header.h`](ruvia-http.md#api-http-header-h)。
 
 **`class db_row final`**：借用 `db_rows`（或流）存储的一行。
@@ -1000,7 +1002,7 @@ ins.insert_into("users", {"email", "name"})
 | | `tables_` | `borrowed_span<borrowed_text>` | `{}` | `OF` 目标（未限定的 FROM 名或别名） |
 | `db_order_term` | `expression_` | `db_expr` | `{}` | 排序表达式 |
 | | `direction_` | `order_direction` | `order_direction::asc` | 方向 |
-| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST`；按排序表达式的值判定，引用投影别名或位置时按投影值判定。MariaDB 需要反转原生 NULL 顺序时，按位置排序须显式列出该位置及之前的投影 |
+| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST`；按排序表达式的值判定，引用投影别名或位置时按投影值判定。MariaDB 需要反转原生 NULL 顺序时，按位置排序须显式列出该位置及之前的投影；未限定列名优先匹配显式别名，非 ASCII 别名请沿用 `SELECT` 中的拼写 |
 | `db_window_options` | `partition_by_` | `borrowed_span<db_expr>` | `{}` | `PARTITION BY` |
 | | `order_by_` | `borrowed_span<db_order_term>` | `{}` | `ORDER BY` |
 | | `frame_` | `std::optional<db_window_frame_options>` | `{}` | 帧子句 |

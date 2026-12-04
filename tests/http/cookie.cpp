@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 
 namespace {
@@ -874,6 +876,20 @@ TEST(Ruvia, cookie_jar_expires_preserves_subsecond_clock_boundaries) {
     EXPECT_TRUE(jar.format_cookie_header("/", true, limit).empty());
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_does_not_charge_due_cookies_against_batch_capacity) {
+    const auto now = (std::chrono::system_clock::time_point::max)();
+    for (const std::string_view expiry : {"sid=value; Max-Age=1", "sid=value; Expires=Fri, 31 Dec 9999 23:59:59 GMT"}) {
+        SCOPED_TRACE(expiry);
+        ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test", {.max_cookies_ = 1});
+        const std::array fields{
+            ruvia::http_header_view("Set-Cookie", expiry),
+            ruvia::http_header_view("Set-Cookie", "theme=light"),
+        };
+        jar.apply_response_cookies("/", fields, now);
+        EXPECT_EQ(jar.format_cookie_header("/", true, now), "theme=light");
+    }
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_uses_the_path_of_an_absolute_request_target) {
     const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
     ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
@@ -911,6 +927,25 @@ TEST(RuviaHttpPublicApi, cookie_jar_replaces_expiry_without_resetting_creation_o
     ASSERT_TRUE(jar.apply_set_cookie("/", "sid=persistent-again; Max-Age=2", now + seconds{2}));
     EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{3}), "sid=persistent-again; theme=light");
     EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{4}), "theme=light");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_keeps_empty_session_replacement_until_explicit_deletion) {
+    using namespace std::chrono;
+    const auto now = sys_days{year{2024} / January / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test", {.max_cookies_ = 1});
+    ASSERT_TRUE(jar.apply_set_cookie("/account", "sid=original; Max-Age=2", now));
+
+    ruvia::http_response response;
+    const ruvia::cookie_options session;
+    response.set_cookie(ruvia::set_cookie_plan("sid", "", session));
+    jar.apply_response_cookies("/account", response, now + seconds{1});
+    EXPECT_EQ(jar.format_cookie_header("/account", true, now + seconds{2}), "sid=");
+
+    const ruvia::cookie_options deletion{.expires_ = now + days{1}, .max_age_ = seconds{0}};
+    response.set_cookie(ruvia::set_cookie_plan("sid", "", deletion));
+    jar.apply_response_cookies("/account", response, now + seconds{3});
+    EXPECT_TRUE(jar.format_cookie_header("/account", true, now + seconds{3}).empty());
+    EXPECT_TRUE(jar.apply_set_cookie("/account", "theme=light", now + seconds{3}));
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_sorts_by_original_receipt_time_and_keeps_equal_times_stable) {

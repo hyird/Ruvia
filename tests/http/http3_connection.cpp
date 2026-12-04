@@ -829,10 +829,11 @@ TEST(Ruvia, http3_server_drain_sends_notice_then_final_goaway) {
     EXPECT_TRUE(peers.client_.peer_draining());
     EXPECT_TRUE(peers.client_.drain_final());
     EXPECT_FALSE(peers.client_.drained());
-    // The shutdown notice bounds no stream (RFC 9114 §5.2).
+    // The shutdown notice leaves the already admitted stream 0 unaffected.
     EXPECT_EQ(client.goaways_.size(), std::size_t{1});
     EXPECT_TRUE(!client.goaways_.empty() && !client.goaways_[0].has_value());
     EXPECT_TRUE(client.unprocessed_.empty());
+    EXPECT_EQ(peers.client_.submit_request_head(4, get_request_head), ruvia::http_submit_status::closed);
 
     EXPECT_TRUE(peers.server_.finish_drain() == ruvia::http_submit_status::accepted);
     EXPECT_TRUE(peers.server_.drain_final());
@@ -874,6 +875,7 @@ TEST(Ruvia, http3_server_receiving_client_goaway_queues_final_goaway_and_stops_a
     EXPECT_TRUE(peers.client_.local_draining());
     EXPECT_TRUE(peers.client_.drain_final());
     ASSERT_TRUE(peers.to_server(server_events));
+    EXPECT_EQ(server_events.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{0}));
 
     EXPECT_FALSE(peers.server_.local_draining());
     EXPECT_TRUE(peers.server_.peer_draining());
@@ -893,6 +895,34 @@ TEST(Ruvia, http3_server_receiving_client_goaway_queues_final_goaway_and_stops_a
     while (peers.server_.next_event()) {
     }
     EXPECT_TRUE(peers.server_.drained());
+}
+
+TEST(Ruvia, http3_client_goaway_preserves_decreasing_push_ids) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    server.clear();
+
+    // A peer may tighten its push cutoff, using IDs that are not request
+    // stream IDs. Only the maximum push ID is the shutdown notice.
+    constexpr auto notice = (ruvia::http_stream_id{1} << 62) - 1;
+    for (const auto push_id : {notice, notice - 1, notice - 3, ruvia::http_stream_id{0}}) {
+        std::string payload;
+        ruvia::test::append_quic_varint(payload, push_id);
+        std::string frame;
+        ruvia::test::append_http3_wire_frame(frame, 0x7, payload);
+        ASSERT_EQ(ruvia::test::receive_http3_wire(peers.server_, 2, frame, false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    }
+    EXPECT_EQ(server.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{std::nullopt, notice - 1, notice - 3, 0}));
+    EXPECT_EQ(server.sequence_, "GGGG");
+
+    // Rejecting pushes does not cancel an accepted request, even at push ID 0.
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{4}));
+    EXPECT_TRUE(client.ended(0));
 }
 
 TEST(Ruvia, http3_peer_termination_keeps_unknown_error_codes) {
@@ -943,41 +973,52 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_as_unprocessed) {
     ASSERT_TRUE(peers.bind());
     ruvia::test::http3_event_log server;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
-    // Streams 4 and 8 never reach the server before its final GOAWAY.
-    ASSERT_EQ(peers.client_.submit_request_head(4, get_request_head), ruvia::http_submit_status::accepted);
-    ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
-    ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
     ruvia::test::http3_event_log client;
     ASSERT_TRUE(peers.to_client(client));
-    // The shutdown notice names no stream, so every request may still finish.
-    EXPECT_EQ(client.sequence_, std::string("G"));
+    ASSERT_TRUE(client.ended(0));
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+
+    // Streams 8 and up never reach the server before it drains.
+    constexpr auto notice = (ruvia::http_stream_id{1} << 62) - 4;
+    ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.submit_request_head(12, get_request_head), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.submit_request_head(notice, get_request_head), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
+    client.clear();
+    ASSERT_TRUE(peers.to_client(client));
+    // Even the notice is an inclusive cutoff for the last possible request ID.
+    EXPECT_EQ(client.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{std::nullopt}));
+    EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{notice}));
+    EXPECT_EQ(client.sequence_, "GUTT");
 
     ASSERT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
     client.clear();
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.goaways_.size(), std::size_t{1});
-    EXPECT_EQ(client.goaways_[0], std::optional<ruvia::http_stream_id>(4));
-    EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{4, 8}));
+    EXPECT_EQ(client.goaways_[0], std::optional<ruvia::http_stream_id>(8));
+    EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{8, 12}));
     EXPECT_EQ(client.sequence_, std::string("GUTTUTT"));
-    for (const ruvia::http_stream_id stream_id : {4U, 8U}) {
+    for (const ruvia::http_stream_id stream_id : {8U, 12U}) {
         SCOPED_TRACE(stream_id);
         EXPECT_TRUE(has_local_cancel(client, stream_id, ruvia::http3_transport_action::stop_sending));
         EXPECT_TRUE(has_local_cancel(client, stream_id, ruvia::http3_transport_action::reset_stream));
     }
 
-    // Stream 0 was admitted and still completes.
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
+    // Stream 0 already completed; stream 4 is below the cutoff and completes now.
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 4)));
     client.clear();
     ASSERT_TRUE(peers.to_client(client));
-    EXPECT_TRUE(client.ended(0));
+    EXPECT_TRUE(client.ended(4));
     EXPECT_TRUE(client.unprocessed_.empty());
 
     // QUIC retires the cancelled streams without another event naming them;
-    // stream 0 closes cleanly and publishes no stream_closed event either.
-    for (const ruvia::http_stream_id stream_id : {4U, 8U}) {
+    // the two completed streams close cleanly without stream_closed events.
+    for (const auto stream_id : {ruvia::http_stream_id{8}, ruvia::http_stream_id{12}, notice}) {
         EXPECT_EQ(peers.client_.close_stream(stream_id, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
     }
     EXPECT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(peers.client_.close_stream(4, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
     client.clear();
     while (auto event = peers.client_.next_event()) {
         client(*event);

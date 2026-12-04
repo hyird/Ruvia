@@ -592,7 +592,8 @@ class vary_header_value_cursor final {
 public:
     vary_header_value_cursor(const http_header_range_view& headers, std::string_view field_name) noexcept :
         headers_(headers),
-        field_name_(field_name) {
+        field_name_(field_name),
+        fold_separators_(field_name == "accept" || field_name == "accept-charset" || field_name == "accept-encoding" || field_name == "accept-language") {
         move_to_matching_header(0);
         present_ = current_index_ < headers_.size();
     }
@@ -618,10 +619,16 @@ public:
                         in_quotes_ = false;
                     }
                 } else if (is_http_ows_char(ch)) {
-                    do {
-                        ++pos_;
-                    } while (pos_ < current_slice_.size() && is_http_ows_char(current_slice_[pos_]));
+                    skip_ows();
+                    if (pos_ != current_slice_.size() && folds_separator(current_slice_[pos_])) {
+                        continue;
+                    }
                     return ' ';
+                } else if (folds_separator(ch)) {
+                    ++pos_;
+                    skip_ows();
+                    pending_space_ = true;
+                    return ch;
                 } else if (ch == '"') {
                     in_quotes_ = true;
                 }
@@ -641,6 +648,18 @@ public:
     }
 
 private:
+    // RFC 9111 §4.1: elide syntax-only OWS. The Accept family permits
+    // OWS on both sides of commas and semicolons (RFC 9110 §12.5).
+    [[nodiscard]] bool folds_separator(char ch) const noexcept {
+        return fold_separators_ && (ch == ',' || ch == ';');
+    }
+
+    void skip_ows() noexcept {
+        while (pos_ < current_slice_.size() && is_http_ows_char(current_slice_[pos_])) {
+            ++pos_;
+        }
+    }
+
     void move_to_matching_header(std::size_t start) noexcept {
         for (current_index_ = start; current_index_ < headers_.size(); ++current_index_) {
             const auto header = headers_[current_index_];
@@ -658,6 +677,7 @@ private:
 
     const http_header_range_view& headers_;
     std::string_view field_name_;
+    bool fold_separators_;
     std::size_t current_index_{0};
     std::string_view current_slice_{};
     std::size_t pos_{0};

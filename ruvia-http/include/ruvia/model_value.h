@@ -506,6 +506,10 @@ private:
     std::array<std::byte, byte_size> bytes_{};
 };
 
+namespace detail {
+struct decimal_parse_access;
+}
+
 // Exact base-10 fixed-point decimal (up to 28 significant digits, scale 0..28).
 // Normalized on construction: trailing fractional zeros beyond scale 0? No —
 // canonical value comparison normalizes trailing fractional zeros (-0.00 == 0,
@@ -549,6 +553,13 @@ public:
     }
 
     [[nodiscard]] static constexpr std::optional<decimal> try_parse(std::string_view text) noexcept {
+        return parse(text, nullptr);
+    }
+
+private:
+    friend struct detail::decimal_parse_access;
+
+    [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool* out_of_range) noexcept {
         if (text.empty()) {
             return std::nullopt;
         }
@@ -593,11 +604,19 @@ public:
                 ++significant_digits;
             }
             if (frac_digits > max_digits || significant_digits > max_digits) {
-                return std::nullopt;
+                if (out_of_range == nullptr) {
+                    return std::nullopt;
+                }
+                // Finish checking the syntax before reporting a range error.
+                continue;
             }
             multiply_add_10(hi, lo, digit);
         }
         if (int_digits == 0 || (in_fraction && frac_digits == 0)) {
+            return std::nullopt;
+        }
+        if (frac_digits > max_digits || significant_digits > max_digits) {
+            *out_of_range = true;
             return std::nullopt;
         }
         decimal result;
@@ -609,6 +628,7 @@ public:
         return result;
     }
 
+public:
     [[nodiscard]] constexpr bool is_zero() const noexcept {
         return hi_ == 0 && lo_ == 0;
     }
@@ -721,6 +741,15 @@ private:
     std::uint8_t scale_{0};
     bool negative_{false};
 };
+
+namespace detail {
+struct decimal_parse_access final {
+    [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool& out_of_range) noexcept {
+        out_of_range = false;
+        return decimal::parse(text, &out_of_range);
+    }
+};
+}  // namespace detail
 
 // Enum string reflection (ADL-discovered, works inside any namespace).
 template <typename enum_type>

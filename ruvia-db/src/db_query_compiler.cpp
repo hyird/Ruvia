@@ -928,11 +928,24 @@ private:
     [[nodiscard]] static std::size_t maria_null_order_key(const db_query_storage& s, std::size_t index) {
         const auto& order = s.nodes_[index];
         if (order.kind_ == db_node_kind::column && order.qualifier_.empty()) {
+            auto field_key = index;
             for (const auto projection : s.projections_) {
                 const auto& node = s.nodes_[projection];
-                if ((node.kind_ == db_node_kind::alias || node.kind_ == db_node_kind::column) && client_ascii_equals_ignore_case(node.text_, order.text_)) {
-                    return node.kind_ == db_node_kind::alias ? node.left_ : projection;
+                if ((node.kind_ != db_node_kind::alias && node.kind_ != db_node_kind::column) || !client_ascii_equals_ignore_case(node.text_, order.text_)) {
+                    continue;
                 }
+                const auto key = node.kind_ == db_node_kind::alias ? node.left_ : projection;
+                // A matching expression alias can supersede a projected field.
+                // The bare ORDER BY term still lets MariaDB diagnose ambiguity.
+                if (s.nodes_[key].kind_ != db_node_kind::column) {
+                    return key;
+                }
+                if (field_key == index) {
+                    field_key = key;
+                }
+            }
+            if (field_key != index) {
+                return field_key;
             }
         }
         auto ordinal = maria_order_ordinal(order);

@@ -1077,31 +1077,38 @@ TEST(Ruvia, TimerRescheduledDeadlinesKeepTheirOrderAcrossTimerRounds) {
     const auto& worker = loop.worker();
     ruvia::worker_timer_registration triggering;
     ruvia::worker_timer_registration pending;
+    ruvia::worker_timer_registration replaced;
     ruvia::worker_timer_registration rescheduled_later;
     ruvia::worker_timer_registration rescheduled_earlier;
     std::string order;
     const auto record = [&order](char value) {
         return [&order, value](ruvia::worker_timer_status status) {
-            if (status == ruvia::worker_timer_status::expired) {
-                order += value;
-            }
+            EXPECT_EQ(status, ruvia::worker_timer_status::expired);
+            order += value;
         };
     };
     asio::post(context, [&] {
-        const auto deadline = std::chrono::steady_clock::now();
+        const auto deadline = std::chrono::steady_clock::time_point::min() + std::chrono::seconds(1);
         EXPECT_TRUE(triggering.schedule(worker, deadline, [&, deadline](ruvia::worker_timer_status status) {
-            if (status == ruvia::worker_timer_status::expired) {
-                order += 'A';
-                EXPECT_TRUE(rescheduled_later.schedule(worker, deadline - std::chrono::milliseconds(1), record('D')));
-                EXPECT_TRUE(rescheduled_earlier.schedule(worker, deadline - std::chrono::milliseconds(2), record('C')));
-            }
+            EXPECT_EQ(status, ruvia::worker_timer_status::expired);
+            order += 'A';
+            const auto earlier = deadline - std::chrono::milliseconds(2);
+            EXPECT_TRUE(rescheduled_later.schedule(worker, deadline - std::chrono::milliseconds(1), record('E')));
+            EXPECT_TRUE(rescheduled_earlier.schedule(worker, earlier, record('C')));
+            const auto stale = replaced.cancellation();
+            replaced.cancel();
+            EXPECT_TRUE(replaced.schedule(worker, earlier, record('D')));
+            stale.cancel();
+        }));
+        EXPECT_TRUE(replaced.schedule(worker, deadline, [](ruvia::worker_timer_status) {
+            ADD_FAILURE() << "the replaced timer delivered its old completion";
         }));
         EXPECT_TRUE(pending.schedule(worker, deadline, record('B')));
     });
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (order.size() < 4 && context.run_one_until(limit) != 0) {
+    while (order.size() < 5 && context.run_one_until(limit) != 0) {
     }
-    EXPECT_EQ(order, "ABCD");
+    EXPECT_EQ(order, "ABCDE");
     attachment.request_stop();
     attachment.run();
 }
@@ -1231,6 +1238,57 @@ TEST(Ruvia, TimerRetiredHandlesAndRearmAcrossClose) {
     context.restart();
     context.run();
     EXPECT_EQ(order, "ERCS");
+}
+
+TEST(Ruvia, timer_cancel_notification_does_not_retire_replacement) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    int original_notifications = 0;
+    int replacement_notifications = 0;
+    ruvia::worker_timer_registration timer;
+    ruvia::worker_timer_cancellation stale;
+
+    asio::post(context, [&] {
+        const auto deadline = clock_type::time_point::max();
+        ASSERT_TRUE(timer.schedule(worker, deadline, [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_EQ(++original_notifications, 1);
+            EXPECT_TRUE(timer.registered());
+            stale.cancel();
+            ASSERT_NO_THROW(timer.cancellation().cancel());
+            EXPECT_EQ(replacement_notifications, 0);
+        }));
+        stale = timer.cancellation();
+        timer.cancel_and_notify();
+        EXPECT_FALSE(timer.registered());
+        EXPECT_THROW(static_cast<void>(timer.cancellation()), std::logic_error);
+        EXPECT_EQ(original_notifications, 0);
+
+        ASSERT_TRUE(timer.schedule(worker, deadline, [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_EQ(++replacement_notifications, 1);
+            EXPECT_THROW(static_cast<void>(timer.cancellation()), std::logic_error);
+            timer.cancel();
+            EXPECT_FALSE(timer.registered());
+        }));
+    });
+
+    const auto limit = clock_type::now() + std::chrono::seconds(1);
+    while (replacement_notifications == 0 && context.run_one_until(limit) != 0) {
+    }
+    EXPECT_EQ(replacement_notifications, 1);
+    attachment.request_stop();
+    context.restart();
+    context.run();
+    EXPECT_EQ(original_notifications, 1);
+    EXPECT_EQ(replacement_notifications, 1);
 }
 
 namespace ruvia::test {

@@ -475,11 +475,13 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
 int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
-        // The shutdown-notice identifiers bound nothing (RFC 9114 §5.2).
-        const bool notice = static_cast<std::uint64_t>(id) >= NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID;
+        const bool client = self.role_ == http_connection_role::client;
+        const auto cutoff = static_cast<http_stream_id>(id);
+        const bool notice = cutoff == (client ? NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID : NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID);
         self.peer_draining_ = true;
-        self.publish(http3_goaway_event(notice ? std::nullopt : std::optional<http_stream_id>(static_cast<http_stream_id>(id))));
-        if (self.role_ == http_connection_role::client && !notice) {
+        self.publish(http3_goaway_event(notice ? std::nullopt : std::optional<http_stream_id>(cutoff)));
+        // A server's notice is still an inclusive cutoff at the last request ID.
+        if (client && (!notice || self.streams_.contains(id))) {
             self.report_goaway_unprocessed(id);
         }
     });

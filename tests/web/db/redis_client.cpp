@@ -2095,6 +2095,28 @@ ruvia::task<void> check_unanswered_command_stands_in_for_the_ping(ruvia::redis_c
     co_await client.shutdown();
 }
 
+ruvia::task<void> expect_subscription_confirmation(ruvia::redis_subscription& subscription, ruvia::redis_pubsub_confirmation_kind kind, std::optional<std::string_view> name, std::int64_t count) {
+    const auto event = co_await subscription.read();
+    const auto* confirmation = event ? event->confirmation() : nullptr;
+    EXPECT_NE(confirmation, nullptr);
+    if (confirmation != nullptr) {
+        EXPECT_EQ(confirmation->kind(), kind);
+        EXPECT_EQ(confirmation->name(), name);
+        EXPECT_EQ(confirmation->subscription_count(), count);
+    }
+}
+
+ruvia::task<void> expect_subscription_message(ruvia::redis_subscription& subscription, std::string_view channel, std::optional<std::string_view> pattern, std::string_view payload) {
+    const auto event = co_await subscription.read();
+    const auto* message = event ? event->message() : nullptr;
+    EXPECT_NE(message, nullptr);
+    if (message != nullptr) {
+        EXPECT_EQ(message->channel(), channel);
+        EXPECT_EQ(message->pattern(), pattern);
+        EXPECT_EQ(message->payload(), payload);
+    }
+}
+
 }  // namespace
 
 TEST(Ruvia, redis_subscription_delivers_confirmations_and_messages_in_wire_order) {
@@ -2217,6 +2239,105 @@ TEST(Ruvia, redis_subscription_distinguishes_empty_channel_empty_pattern_and_nil
     pool.loop(0).submit(check_empty_names_keep_their_wire_identity(client)).take_value().take_value();
     pool.request_stop();
     pool.join();
+}
+
+TEST(Ruvia, redis_subscription_typed_events_against_live_redis) {
+    using namespace std::chrono_literals;
+    using namespace std::string_view_literals;
+    using enum ruvia::redis_pubsub_confirmation_kind;
+    redis_client_test::with_live_redis_commands([](ruvia::redis_client& client) -> ruvia::task<void> {
+        const auto redis = client.redis().with_options({.timeout_ = 2s});
+        auto subscription = redis.subscription();
+        constexpr auto channel = "ruvia:pubsub:news:\0direct"sv;
+        constexpr auto news = "ruvia:pubsub:news:*"sv;
+        constexpr auto notes = "ruvia:pubsub:[mn]otes:?"sv;
+        constexpr auto notes_channel = "ruvia:pubsub:notes:a"sv;
+        constexpr auto binary = "pay\0load\r\n\xff"sv;
+
+        co_await subscription.subscribe(channel, channel, "");
+        co_await subscription.psubscribe(news, notes);
+        co_await expect_subscription_confirmation(subscription, subscribed, channel, 1);
+        co_await expect_subscription_confirmation(subscription, subscribed, channel, 1);
+        co_await expect_subscription_confirmation(subscription, subscribed, ""sv, 2);
+        co_await expect_subscription_confirmation(subscription, pattern_subscribed, news, 3);
+        co_await expect_subscription_confirmation(subscription, pattern_subscribed, notes, 4);
+
+        EXPECT_EQ(co_await redis.publish(channel, binary), 2);
+        co_await expect_subscription_message(subscription, channel, std::nullopt, binary);
+        co_await expect_subscription_message(subscription, channel, news, binary);
+        EXPECT_EQ(co_await redis.publish("", ""), 1);
+        co_await expect_subscription_message(subscription, "", std::nullopt, "");
+
+        co_await subscription.unsubscribe(channel, "");
+        co_await expect_subscription_confirmation(subscription, unsubscribed, channel, 3);
+        co_await expect_subscription_confirmation(subscription, unsubscribed, ""sv, 2);
+        co_await subscription.unsubscribe();
+        co_await expect_subscription_confirmation(subscription, unsubscribed, std::nullopt, 2);
+        EXPECT_EQ(co_await redis.publish(channel, binary), 1);
+        co_await expect_subscription_message(subscription, channel, news, binary);
+
+        co_await subscription.punsubscribe(news);
+        co_await expect_subscription_confirmation(subscription, pattern_unsubscribed, news, 1);
+        EXPECT_EQ(co_await redis.publish(channel, binary), 0);
+        EXPECT_EQ(co_await redis.publish(notes_channel, binary), 1);
+        co_await expect_subscription_message(subscription, notes_channel, notes, binary);
+        co_await subscription.punsubscribe();
+        co_await expect_subscription_confirmation(subscription, pattern_unsubscribed, notes, 0);
+        co_await subscription.punsubscribe();
+        co_await expect_subscription_confirmation(subscription, pattern_unsubscribed, std::nullopt, 0);
+
+        co_await subscription.subscribe(channel);
+        co_await expect_subscription_confirmation(subscription, subscribed, channel, 1);
+        EXPECT_EQ(co_await redis.publish(channel, binary), 1);
+        co_await expect_subscription_message(subscription, channel, std::nullopt, binary);
+    });
+}
+
+TEST(Ruvia, redis_subscription_cancellation_and_reuse_against_live_redis) {
+    using namespace std::chrono_literals;
+    using namespace std::string_view_literals;
+    redis_client_test::with_live_redis_commands([](ruvia::redis_client& client) -> ruvia::task<void> {
+        const auto redis = client.redis().with_options({.timeout_ = 2s});
+        auto subscription = redis.subscription();
+        constexpr auto channel = "ruvia:pubsub:cancellation"sv;
+        co_await subscription.subscribe(channel);
+        const auto expect_cancelled_read = [&](ruvia::stop_token token) -> ruvia::task<void> {
+            std::optional<std::error_code> code;
+            try {
+                (void)co_await subscription.read({.stop_token_ = std::move(token)});
+            } catch (const ruvia::redis_error& error) {
+                code = error.code();
+            }
+            EXPECT_EQ(code, ruvia::backend_error_code::cancelled);
+        };
+
+        ruvia::stop_source already_stopped;
+        already_stopped.request_stop();
+        co_await expect_cancelled_read(already_stopped.token());
+        co_await expect_subscription_confirmation(subscription, ruvia::redis_pubsub_confirmation_kind::subscribed, channel, 1);
+
+        ruvia::stop_source in_flight;
+        ruvia::task_scope waiting(client.worker());
+        waiting.spawn(expect_cancelled_read(in_flight.token()));
+        in_flight.request_stop();
+        co_await waiting.join();
+        EXPECT_FALSE((co_await subscription.read()).has_value());
+
+        // Redis may observe the closed socket after the publisher's next command.
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        auto receivers = co_await redis.publish(channel, "retired");
+        while (receivers != 0 && std::chrono::steady_clock::now() < deadline) {
+            (void)co_await ruvia::sleep_for(client.worker(), 5ms);
+            receivers = co_await redis.publish(channel, "retired");
+        }
+        EXPECT_EQ(receivers, 0);
+
+        auto replacement = redis.subscription();
+        co_await replacement.subscribe(channel);
+        co_await expect_subscription_confirmation(replacement, ruvia::redis_pubsub_confirmation_kind::subscribed, channel, 1);
+        EXPECT_EQ(co_await redis.publish(channel, "fresh"), 1);
+        co_await expect_subscription_message(replacement, channel, std::nullopt, "fresh");
+    });
 }
 
 TEST(Ruvia, redis_subscription_idle_probe_fails_a_silent_peer) {

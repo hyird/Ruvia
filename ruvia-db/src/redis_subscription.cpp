@@ -126,6 +126,10 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
         // An already-stopped token: nothing was read, the subscription stays open.
         throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
     }
+    // Arming can deliver a stop inline if it races the initial token check.
+    if (read_stop->interrupted()) {
+        throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+    }
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
     try {
         for (;;) {

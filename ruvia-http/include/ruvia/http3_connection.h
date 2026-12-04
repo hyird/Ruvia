@@ -200,8 +200,8 @@ private:
 
 // The peer sent GOAWAY (RFC 9114 §5.2). For a client, id() is the first
 // request stream the server will not process; for a server, the first push
-// ID the client will not accept. nullopt: a shutdown notice whose identifier
-// bounds no stream (2^62-4, or larger).
+// ID the client will not accept. nullopt represents the role's maximum
+// identifier: 2^62-4 for request streams or 2^62-1 for pushes.
 class http3_goaway_event final {
 public:
     [[nodiscard]] std::optional<http_stream_id> id() const noexcept {

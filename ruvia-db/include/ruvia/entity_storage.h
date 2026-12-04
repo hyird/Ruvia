@@ -277,10 +277,11 @@ template <text_scalar t_type>
         }
         return text_scalar_parse_error::invalid_format;
     } else if constexpr (std::is_same_v<t_type, decimal>) {
-        if (const auto parsed = decimal::try_parse(text)) {
+        bool out_of_range;
+        if (const auto parsed = decimal_parse_access::parse(text, out_of_range)) {
             return result_type(std::in_place_index<0>, *parsed);
         }
-        return text_scalar_parse_error::invalid_format;
+        return out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format;
     } else if constexpr (is_civil_date<t_type>) {
         if (const auto parsed = try_parse_civil_date(text)) {
             return result_type(std::in_place_index<0>, *parsed);
@@ -333,7 +334,7 @@ template <text_scalar t_type>
         } else if constexpr (std::is_same_v<t_type, uuid>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID");
         } else if constexpr (std::is_same_v<t_type, decimal>) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid decimal");
+            throw conversion_error(*error == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid decimal");
         } else if constexpr (is_civil_date<t_type> || is_chrono_timestamp<t_type>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp");
         } else if constexpr (is_ruvia_enum<t_type>) {
