@@ -644,8 +644,9 @@ public:
     // submitted DATA bytes.
     [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
     // Call after all body bytes have been consumed. Encodes trailers before returning;
-    // field storage may then be released. Incomplete Content-Length returns
-    // invalid_message. Without trailers it returns backpressured under the same
+    // field storage may then be released. Incomplete Content-Length or a trailer
+    // section over the HTTP/2 header list limit returns invalid_message without
+    // ending the stream. Without trailers it returns backpressured under the same
     // window rule as finish_request().
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
     // Ends the open send half of either role without trailers: request

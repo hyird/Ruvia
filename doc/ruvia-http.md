@@ -8357,7 +8357,7 @@ DATA 提交（双角色）：
 - `submit_response_head(stream_id, response, write_plan)`：只提交缓冲响应的最终头；返回已提交的 [`http_buffered_response_write_plan`](#api-http-response-body-h)，告知剩余多少表示需要以 DATA 或文件输出。
 - `submit_streaming_response_head(stream_id, response, trailer_intent)`：提交最终通用响应头，并为后续 `submit_data()` 保持合格的响应正文打开，返回 [`http_response_stream_commit_plan`](#api-http-response-stream-h)。不自动生成 `Content-Length`；显式值存在时约束提交的 DATA 总字节。
   - 两种最终头提交都以 `invalid_message` 拒绝连接专用字段（RFC 9113 §8.2.2），唯一例外是值恰为 `chunked` 的 `Transfer-Encoding`（忽略 OWS 与 ASCII 大小写）：它是 HTTP/1 也会替换的分帧提示，HTTP/2 写入器将其省略。重复的 `Priority` 字段合成一个结构化字段字典，合法的响应参数覆盖对应的请求调度值。
-- `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 返回 `invalid_message`；无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
+- `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 或 Trailer 超过本地字段节 64 KiB 上限（每字段计名称和值的字节数另加 32，RFC 9113 §6.5.2）时，返回 `invalid_message`，不关闭发送半边。无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
 - `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（请求内容、响应内容或已建立隧道），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
 - `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则临时头返回 `peer_capability_unavailable`、最终头返回 `peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 `http2_request_head_event`；取消未应答的承诺使用 `submit_reset()`。
 

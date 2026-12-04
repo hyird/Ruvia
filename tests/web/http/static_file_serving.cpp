@@ -30,10 +30,15 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
+#include "ruvia/event_loop.h"
 #include "ruvia/http_cache.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/request_stream.h"
 #include "worker_task_fixture.h"
 namespace static_file_test {
 
@@ -766,6 +771,119 @@ TEST(Ruvia, static_file_preserves_context_vary_when_adding_accept_encoding) {
         EXPECT_TRUE(vary.find("Origin") != std::string_view::npos);
         EXPECT_TRUE(vary.find("Accept-Encoding") != std::string_view::npos);
     });
+}
+
+TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) {
+    namespace fs = std::filesystem;
+    const ruvia::test::scoped_temp_directory directory("ruvia-static-selected-encodings");
+    const auto path = directory.path() / "asset.txt";
+    const auto sidecar = directory.path() / "asset.txt.gz";
+    const std::string plain(256, 'a');
+    const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = 256});
+    ASSERT_TRUE(encoded.has_value());
+    ASSERT_TRUE((std::ofstream(path, std::ios::binary) << plain).good());
+    ASSERT_TRUE((std::ofstream(sidecar, std::ios::binary) << *encoded).good());
+    fs::last_write_time(path, fs::last_write_time(sidecar) - std::chrono::hours(1));
+    const ruvia::static_root files(directory.path(), {.cache_control_ = "max-age=60"});
+
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto loop = attachment.loop();
+        // Enable only indexed sidecars, not on-the-fly response compression.
+        ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            constexpr std::array fields{ruvia::http_header_view{"Vary", "Origin"}};
+            stream.respond(co_await stream.static_file(files, {.relative_path_ = "asset.txt", .negotiate_precompressed_ = true}, {.headers_ = fields}));
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client client(loop, {.base_url_ = origin, .decode_content_ = false, .versions_ = {.http2_ = false}});
+        const auto fetch = [&](std::string_view encoding, std::string_view etag = {}) {
+            auto request = client.ref().get("/asset.txt");
+            request.header("Accept-Encoding", encoding);
+            if (!etag.empty()) {
+                request.header("If-None-Match", etag);
+            }
+            return std::move(request).send();
+        };
+        const auto expect_cache_fields = [](const ruvia::http_client_response& response) {
+            bool varies_on_encoding = false;
+            bool varies_on_origin = false;
+            for (const auto& header : response.headers()) {
+                if (ruvia::http_ascii_equals_ignore_case(header.name(), "Vary")) {
+                    auto names = ruvia::http_field_name_list(header.value());
+                    while (const auto name = names.next()) {
+                        varies_on_encoding |= ruvia::http_ascii_equals_ignore_case(*name, "Accept-Encoding");
+                        varies_on_origin |= ruvia::http_ascii_equals_ignore_case(*name, "Origin");
+                    }
+                    EXPECT_TRUE(names.valid());
+                }
+            }
+            EXPECT_TRUE(varies_on_encoding);
+            EXPECT_TRUE(varies_on_origin);
+            EXPECT_EQ(response.header("Cache-Control"), "max-age=60");
+        };
+        const auto expect_content = [&](ruvia::http_client_response& response, bool gzip) -> ruvia::task<void> {
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response.header("Content-Type"), "text/plain; charset=utf-8");
+            EXPECT_EQ(response.header("Content-Encoding"), gzip ? std::optional<std::string_view>{"gzip"} : std::nullopt);
+            expect_cache_fields(response);
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), gzip ? *encoded : plain);
+        };
+
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            constexpr std::array<std::string_view, 2> preferences{
+                "gzip;q=0.4, identity;q=0.8",
+                "br, gzip;q=0.8, identity;q=0",
+            };
+            std::array<std::string, 2> tags;
+            for (std::size_t i = 0; i < preferences.size(); ++i) {
+                SCOPED_TRACE(preferences[i]);
+                auto response = co_await fetch(preferences[i]);
+                co_await expect_content(response, i == 1);
+                const auto tag = response.header("ETag").value_or("");
+                if (tag.size() < 2 || !tag.starts_with('"') || !tag.ends_with('"')) {
+                    throw std::runtime_error("static representation did not publish a strong ETag");
+                }
+                tags[i] = tag;
+            }
+            EXPECT_NE(tags[0], tags[1]);
+
+            // Either representation is legal at equal quality; its bytes,
+            // content coding and strong validator must agree.
+            auto tied = co_await fetch("identity;q=0.5, gzip;q=0.5");
+            const bool gzip = tied.header("Content-Encoding").has_value();
+            co_await expect_content(tied, gzip);
+            EXPECT_EQ(tied.header("ETag"), tags[gzip ? 1 : 0]);
+
+            for (std::size_t i = 0; i < preferences.size(); ++i) {
+                SCOPED_TRACE(preferences[i]);
+                for (const auto& tag : {tags[i], "W/" + tags[i]}) {
+                    auto current = co_await fetch(preferences[i], tag);
+                    EXPECT_EQ(current.status(), ruvia::http_status::not_modified);
+                    EXPECT_EQ(current.header("ETag"), tags[i]);
+                    expect_cache_fields(current);
+                    const auto body = co_await current.collect_body();
+                    EXPECT_TRUE(body.text().empty());
+                }
+                auto other = co_await fetch(preferences[i], "W/" + tags[1 - i]);
+                co_await expect_content(other, i == 1);
+                EXPECT_EQ(other.header("ETag"), tags[i]);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        co_await server.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
 }
 
 TEST(Ruvia, static_file_if_range_dates_do_not_authorize_partial_responses) {

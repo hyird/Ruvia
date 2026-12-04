@@ -9,12 +9,14 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "backend_client_fixture.h"
+#include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
@@ -22,6 +24,19 @@
 #include "worker_task_fixture.h"
 
 namespace pipeline_test {
+
+enum class shape_state { cold,
+    quoted,
+    null_label };
+RUVIA_ENUM(shape_state, RUVIA_ENUM_VALUE(shape_state::cold, "cold"), RUVIA_ENUM_VALUE(shape_state::quoted, R"(comma,quote"slash\)"), RUVIA_ENUM_VALUE(shape_state::null_label, "NULL"))
+
+using shape_states = std::vector<std::optional<shape_state>>;
+constexpr ruvia::db_column_options nullable_shape_field{.nullable_ = true};
+RUVIA_DB_PROJECTION(prepared_shape,
+    ruvia::db_column<"point", std::string, nullable_shape_field>,
+    ruvia::db_column<"states", shape_states, nullable_shape_field>,
+    ruvia::db_column<"score", int, nullable_shape_field>,
+    ruvia::db_column<"state", shape_state, nullable_shape_field>)
 
 [[nodiscard]] inline std::vector<std::string> parsed_sql(peer_type& peer) {
     std::vector<std::string> sql{};
@@ -422,6 +437,130 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
         if (!plans.empty()) {
             EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
         }
+    });
+}
+
+TEST(Ruvia, db_postgresql_live_prepared_custom_types_follow_result_shape_changes) {
+    using namespace ruvia;
+    using namespace pipeline_test;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view select = "SELECT * FROM prepared_shapes WHERE id >= $1 ORDER BY id";
+    constexpr std::string_view plans = "SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1";
+    constexpr std::array<std::string_view, 5> original_names{"id", "score", "state", "point", "states"};
+    constexpr std::array<std::string_view, 6> changed_names{"id", "score", "state", "point", "states", "note"};
+    using text = std::optional<std::string_view>;
+    constexpr std::array<std::array<text, 4>, 4> native{{
+        {"42", R"(comma,quote"slash\)", R"((5,"a,b"))", R"({cold,NULL,"NULL","comma,quote\"slash\\"})"},
+        {"0", "NULL", R"((,""))", "{}"},
+        {std::nullopt, std::nullopt, "(,)", std::nullopt},
+        {std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+    }};
+    const shape_states expected_states{shape_state::cold, std::nullopt, shape_state::null_label, shape_state::quoted};
+
+    const auto check_native = [&](const db_row& row, std::size_t index, std::span<const std::string_view> names) {
+        SCOPED_TRACE(index);
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+        EXPECT_EQ(row["id"].as<std::size_t>(), index + 1);
+        for (std::size_t i = 0; i < native[index].size(); ++i) {
+            const auto& field = row[names[i + 1]];
+            EXPECT_EQ(field.value(), native[index][i]);
+            EXPECT_EQ(field.type(), native[index][i] ? db_value_type::string : db_value_type::null);
+        }
+    };
+    const auto check_plans = [](const db_rows& rows) {
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_GE(rows.front()["executions"].as<std::int64_t>().value_or(0), 2);
+    };
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET standard_conforming_strings = on");
+        (void)co_await db.execute("CREATE DOMAIN pg_temp.shape_score AS integer CHECK (VALUE >= 0)");
+        (void)co_await db.execute(R"(CREATE TYPE pg_temp.shape_state AS ENUM ('cold', 'comma,quote"slash\', 'NULL'))");
+        (void)co_await db.execute("CREATE TYPE pg_temp.shape_point AS (amount pg_temp.shape_score, label text)");
+        (void)co_await db.execute(
+            "CREATE TEMP TABLE prepared_shapes (id integer PRIMARY KEY, score pg_temp.shape_score, state pg_temp.shape_state, point pg_temp.shape_point, states pg_temp.shape_state[])");
+        (void)co_await db.execute(R"(
+            INSERT INTO prepared_shapes VALUES
+                (1, 42, 'comma,quote"slash\', ROW(5, 'a,b'), ARRAY['cold', NULL, 'NULL', 'comma,quote"slash\']::pg_temp.shape_state[]),
+                (2, 0, 'NULL', ROW(NULL, ''), '{}'),
+                (3, NULL, NULL, ROW(NULL, NULL), NULL),
+                (4, NULL, NULL, NULL, NULL)
+        )");
+
+        (void)co_await db.query(select, 4);
+        const auto original = co_await db.query(select, 1);
+        const auto empty = co_await db.query(select, 5);
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), original_names));
+        check_plans(co_await db.query(plans, select));
+
+        // SELECT * acquires a new result shape while the old prepared plan is still cached.
+        (void)co_await db.execute("ALTER TABLE prepared_shapes ADD COLUMN note text");
+        const auto changed = co_await db.query(select, 1);
+        EXPECT_TRUE(std::ranges::equal(changed.column_names(), changed_names));
+        const auto check_buffered = [&](const db_rows& before, const db_rows& after) {
+            ASSERT_EQ(before.size(), native.size());
+            ASSERT_EQ(after.size(), native.size());
+            for (std::size_t i = 0; i < native.size(); ++i) {
+                check_native(before[i], i, original_names);
+                check_native(after[i], i, changed_names);
+                EXPECT_EQ(before[i].find("note").status_, unique_lookup_status::absent);
+                const auto note = after[i].find("note");
+                ASSERT_EQ(note.status_, unique_lookup_status::found);
+                EXPECT_TRUE(note.value_->is_null());
+                EXPECT_EQ(decode_db_field<std::optional<std::string>>(*note.value_), std::nullopt);
+            }
+        };
+        check_buffered(original, changed);
+
+        const auto typed = decode_db_rows<prepared_shape>(co_await db.query(select, 1));
+        const auto check_typed = [&](const auto& rows) {
+            ASSERT_EQ(rows.size(), native.size());
+            EXPECT_EQ(rows[0].template get<"score">(), 42);
+            EXPECT_EQ(rows[0].template get<"state">(), shape_state::quoted);
+            EXPECT_EQ(rows[0].template get<"point">(), R"((5,"a,b"))");
+            EXPECT_EQ(rows[0].template get<"states">(), expected_states);
+            EXPECT_EQ(rows[1].template get<"score">(), 0);
+            EXPECT_EQ(rows[1].template get<"state">(), shape_state::null_label);
+            EXPECT_EQ(rows[1].template get<"point">(), R"((,""))");
+            EXPECT_TRUE(rows[1].template get<"states">().empty());
+            EXPECT_TRUE(rows[2].template is_null<"score">());
+            EXPECT_TRUE(rows[2].template is_null<"state">());
+            EXPECT_EQ(rows[2].template get<"point">(), "(,)");
+            EXPECT_TRUE(rows[2].template is_null<"states">());
+            EXPECT_TRUE(rows[3].template is_null<"point">());
+        };
+
+        auto stream = co_await db.query_stream(select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), changed_names));
+        std::vector<prepared_shape> streamed;
+        while (auto row = co_await stream.read()) {
+            if (streamed.size() < native.size()) {
+                check_native(*row, streamed.size(), changed_names);
+            }
+            EXPECT_TRUE((*row)["note"].is_null());
+            streamed.push_back(decode_db_row<prepared_shape>(*row));
+        }
+        check_typed(streamed);
+        check_typed(typed);
+
+        const auto empty_after = co_await db.query(select, 5);
+        EXPECT_TRUE(empty_after.empty());
+        EXPECT_TRUE(std::ranges::equal(empty_after.column_names(), changed_names));
+        check_plans(co_await db.query(plans, select));
     });
 }
 

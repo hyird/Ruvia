@@ -384,9 +384,16 @@ http_finish_status http2_engine::finish_response(std::uint32_t stream_id, const 
             return http_finish_status::backpressured;
         }
     } else {
+        const auto trailer_fields = trailers.fields();
+        binary_field_section_size size(max_http_header_bytes);
+        for (const auto& field : trailer_fields) {
+            if (!size.add(field.name(), field.value())) {
+                return http_finish_status::invalid_message;
+            }
+        }
         fields_.clear();
-        fields_.reserve(trailers.fields().size());
-        fields_.add_lowercase_fields(trailers.fields());
+        fields_.reserve(trailer_fields.size());
+        fields_.add_lowercase_fields(trailer_fields);
     }
     end_local_stream(*stream, trailers.empty());
     return http_finish_status::accepted;

@@ -926,7 +926,7 @@ private:
                 co_return;
             }
             if (result_value == http_finish_status::invalid_message) {
-                throw std::invalid_argument("HTTP/2 response ended before its declared Content-Length");
+                throw std::invalid_argument("HTTP/2 response cannot end: incomplete Content-Length or oversized trailer section");
             }
             if (result_value == http_finish_status::backpressured && co_await await_http2_send_window(connection_, stream_id_, &signal_) == http2_send_window_wait_status::ready) {
                 continue;

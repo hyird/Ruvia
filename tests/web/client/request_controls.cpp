@@ -1011,6 +1011,43 @@ TEST(Ruvia, http1_client_response_unique_header_reports_repeated_lines) {
     });
 }
 
+TEST(Ruvia, http1_client_keeps_early_hints_link_fields_separate_from_the_final_response) {
+    (void)client_upgrade_tests::exchange(
+        "HTTP/1.1 103 Early Hints\r\n"
+        "Link: </main.css>; rel=preload; as=style\r\n"
+        "Link: </font.woff2>; rel=preload; as=font\r\n\r\n"
+        "HTTP/1.1 103 Early Hints\r\n"
+        "Link: </draft.css>; rel=preload; as=style\r\n\r\n"
+        "HTTP/1.1 200 OK\r\n"
+        "Link: </final.css>; rel=preload; as=style\r\n"
+        "Content-Length: 2\r\n\r\nok",
+        [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto response = co_await client.ref().get("/early-hints").send();
+        const auto body = co_await response.collect_body();
+        EXPECT_EQ(body.text(), "ok");
+        const auto hints = response.informational_responses();
+        EXPECT_EQ(hints.size(), 2U);
+        if (hints.size() == 2) {
+            const auto links = [](std::span<const ruvia::http_header> fields) {
+                std::vector<std::string_view> values;
+                for (const auto& field : fields) {
+                    if (ruvia::http_ascii_equals_ignore_case(field.name(), "Link")) {
+                        values.push_back(field.value());
+                    }
+                }
+                return values;
+            };
+            EXPECT_EQ(hints[0].status(), ruvia::http_status::early_hints);
+            EXPECT_EQ(hints[1].status(), ruvia::http_status::early_hints);
+            EXPECT_EQ(links(hints[0].headers()), (std::vector<std::string_view>{"</main.css>; rel=preload; as=style", "</font.woff2>; rel=preload; as=font"}));
+            EXPECT_EQ(links(hints[1].headers()), (std::vector<std::string_view>{"</draft.css>; rel=preload; as=style"}));
+        }
+        const auto link = response.unique_header("Link");
+        EXPECT_EQ(link.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(link.value_, "</final.css>; rel=preload; as=style");
+    });
+}
+
 TEST(Ruvia, http1_client_informational_callbacks_backpressure_coalesced_heads) {
     client_upgrade_tests::exchange(
         "HTTP/1.1 103 Early Hints\r\nX-Order: first\r\n\r\n"

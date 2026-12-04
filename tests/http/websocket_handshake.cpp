@@ -1655,6 +1655,127 @@ TEST(Ruvia, ws_public_client_waits_for_server_eof_after_initiating_close) {
     EXPECT_TRUE(connection.liveness_mode() == websocket_liveness_mode::inactive);
 }
 
+TEST(Ruvia, ws_public_normal_close_echoes_code_and_utf8_reason_in_both_roles) {
+    constexpr websocket_compression compression{.enabled_ = true};
+    const std::string reason = std::string(120, 'x') + "\xe2\x98\x83";
+    for (const bool client_initiates : {false, true}) {
+        SCOPED_TRACE(client_initiates);
+        mask_source masks;
+        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server({.compression_ = compression});
+        auto& initiator = client_initiates ? client_side : server;
+        auto& responder = client_initiates ? server : client_side;
+        const auto code = client_initiates ? websocket_close_status::normal_closure : websocket_close_status::going_away;
+
+        ASSERT_EQ(initiator.submit_close(code, reason), websocket_close_submit_status::accepted);
+        const auto request_wire = drain(initiator);
+        ASSERT_EQ(request_wire.size(), client_initiates ? 131U : 127U);
+        EXPECT_EQ(static_cast<unsigned char>(request_wire.front()), 0x88U);
+        ASSERT_EQ(responder.feed(request_wire), websocket_feed_status::accepted);
+        const auto request = responder.next_event();
+        ASSERT_TRUE(request && request->close());
+        EXPECT_EQ(request->close()->close_code(), code.value());
+        EXPECT_EQ(request->close()->reason(), reason);
+        EXPECT_EQ(responder.termination(), websocket_termination::peer_close);
+
+        const auto reply_wire = drain(responder);
+        ASSERT_EQ(reply_wire.size(), client_initiates ? 127U : 131U);
+        EXPECT_EQ(static_cast<unsigned char>(reply_wire.front()), 0x88U);
+        ASSERT_EQ(initiator.feed(reply_wire), websocket_feed_status::accepted);
+        const auto reply = initiator.next_event();
+        ASSERT_TRUE(reply && reply->close());
+        EXPECT_EQ(reply->close()->close_code(), code.value());
+        EXPECT_EQ(reply->close()->reason(), reason);
+        EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
+        EXPECT_EQ(initiator.output_plan().size(), 0U);
+        EXPECT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        EXPECT_EQ(client_side.output_plan().disposition(), websocket_transport_disposition::keep_open);
+        EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
+    }
+}
+
+TEST(Ruvia, ws_public_normal_close_answers_empty_payload_with_empty_payload) {
+    // RFC 6455 §7.1.5: 1005 is an observation, not a wire status.
+    constexpr std::string_view unmasked_close("\x88\x00", 2);
+    constexpr std::string_view masked_close("\x88\x80\x01\x23\x45\x67", 6);
+    for (const auto role : {websocket_connection_role::server, websocket_connection_role::client}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        const bool is_client = role == websocket_connection_role::client;
+        mask_source masks;
+        websocket_connection connection({.compression_ = {.enabled_ = true}, .role_ = role, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        const auto incoming = is_client ? unmasked_close : masked_close;
+        const auto split = incoming.size() - 1;
+        ASSERT_EQ(connection.feed(incoming.substr(0, split)), websocket_feed_status::accepted);
+        EXPECT_FALSE(connection.next_event());
+        EXPECT_EQ(connection.output_plan().size(), 0U);
+
+        ASSERT_EQ(connection.feed(incoming.substr(split)), websocket_feed_status::accepted);
+        const auto event = connection.next_event();
+        ASSERT_TRUE(event && event->close());
+        EXPECT_EQ(event->close()->close_code(), 1005);
+        EXPECT_TRUE(event->close()->reason().empty());
+        EXPECT_EQ(connection.termination(), websocket_termination::peer_close);
+        EXPECT_EQ(drain(connection), is_client ? masked_close : unmasked_close);
+    }
+}
+
+TEST(Ruvia, ws_public_normal_close_preserves_partially_written_output_when_closes_cross) {
+    constexpr websocket_compression compression{.enabled_ = true};
+    const std::string message(256, 'x');
+    for (const bool client_has_pending_output : {false, true}) {
+        SCOPED_TRACE(client_has_pending_output);
+        mask_source masks;
+        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server({.compression_ = compression});
+        auto& pending = client_has_pending_output ? client_side : server;
+        auto& flushed = client_has_pending_output ? server : client_side;
+        const auto pending_code = client_has_pending_output ? websocket_close_status::normal_closure : websocket_close_status::going_away;
+        const auto flushed_code = client_has_pending_output ? websocket_close_status::going_away : websocket_close_status::normal_closure;
+
+        ASSERT_EQ(pending.submit_frame(websocket_opcode::text, message), websocket_frame_submit_status::accepted);
+        const auto message_size = pending.output_plan().size();
+        ASSERT_EQ(pending.submit_close(pending_code, "pending"), websocket_close_submit_status::accepted);
+        ASSERT_EQ(flushed.submit_close(flushed_code, "flushed"), websocket_close_submit_status::accepted);
+        const std::string wire(pending.output_plan().bytes());
+        ASSERT_GT(wire.size(), message_size);
+        EXPECT_EQ(static_cast<unsigned char>(wire.front()), 0xc1U);
+        EXPECT_EQ(static_cast<unsigned char>(wire[message_size]), 0x88U);
+
+        // The other Close can arrive while a preceding data frame is partially written.
+        const std::string_view bytes(wire);
+        ASSERT_EQ(flushed.feed(bytes.substr(0, 1)), websocket_feed_status::accepted);
+        ASSERT_EQ(pending.consume_output(1), websocket_output_consume_status::pending);
+        ASSERT_EQ(pending.feed(drain(flushed)), websocket_feed_status::accepted);
+        const auto first = pending.next_event();
+        ASSERT_TRUE(first && first->close());
+        EXPECT_EQ(first->close()->close_code(), flushed_code.value());
+        EXPECT_EQ(first->close()->reason(), "flushed");
+        EXPECT_EQ(pending.termination(), websocket_termination::local_close);
+
+        // The original queued Close still follows the data, with no extra echo.
+        const auto plan = pending.output_plan();
+        EXPECT_EQ(plan.bytes(), bytes.substr(1));
+        EXPECT_EQ(plan.disposition(), client_has_pending_output ? websocket_transport_disposition::keep_open : websocket_transport_disposition::end_transport);
+        ASSERT_EQ(flushed.feed(drain(pending)), websocket_feed_status::accepted);
+        const auto second = flushed.next_event();
+        ASSERT_TRUE(second && second->close());
+        EXPECT_EQ(second->close()->close_code(), pending_code.value());
+        EXPECT_EQ(second->close()->reason(), "pending");
+        EXPECT_EQ(flushed.termination(), websocket_termination::local_close);
+        EXPECT_EQ(flushed.output_plan().size(), 0U);
+
+        EXPECT_EQ(server.output_plan().size(), 0U);
+        EXPECT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        server.commit_transport_end();
+        EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
+        EXPECT_EQ(client_side.output_plan().disposition(), websocket_transport_disposition::keep_open);
+        client_side.notify_transport_eof();
+        const auto end = client_side.next_event();
+        ASSERT_TRUE(end && end->transport_end());
+        EXPECT_EQ(client_side.termination(), websocket_termination::local_close);
+    }
+}
+
 TEST(Ruvia, ws_public_close_status_and_ping_precede_buffered_eof) {
     mask_source masks;
     http_io_buffer input;

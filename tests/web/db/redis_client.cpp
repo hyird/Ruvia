@@ -391,6 +391,72 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key("ruvia:list:indices\0source", 25);
+        constexpr std::string_view binary("item\0a", 6);
+        constexpr std::string_view neighbor("item\0b", 6);
+        constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
+        constexpr auto maximum = (std::numeric_limits<std::int64_t>::max)();
+        (void)co_await redis.del(key);
+
+        const std::vector<std::string> initial{"head", std::string(binary), "", std::string(neighbor), std::string(binary), "tail"};
+        (void)co_await redis.command("RPUSH", key, "head", binary, "", neighbor, binary, "tail");
+        EXPECT_EQ(co_await redis.lrange(key, minimum, maximum), initial);
+        EXPECT_EQ(co_await redis.lrange(key, -5, -3), (std::vector<std::string>{std::string(binary), "", std::string(neighbor)}));
+        EXPECT_TRUE((co_await redis.lrange(key, -2, -3)).empty());
+        EXPECT_EQ(co_await redis.lindex(key, -4), std::optional<std::string>(""));
+        EXPECT_EQ(co_await redis.lindex(key, -7), std::nullopt);
+        EXPECT_EQ(co_await redis.lindex(key, minimum), std::nullopt);
+        EXPECT_EQ(co_await redis.lindex(key, maximum), std::nullopt);
+
+        co_await redis.lset(key, -1, binary);
+        EXPECT_EQ(co_await redis.lrem(key, -1, binary), 1);
+        const auto last = co_await redis.command("LPOS", key, binary, "RANK", "-1");
+        EXPECT_EQ(last.integer(), 4);
+        EXPECT_EQ(co_await redis.lrem(key, 1, binary), 1);
+        EXPECT_EQ(co_await redis.lrange(key, -3, -1), (std::vector<std::string>{"", std::string(neighbor), std::string(binary)}));
+        co_await redis.ltrim(key, -3, -1);
+        (void)co_await redis.rpush(key, binary);
+        EXPECT_EQ(co_await redis.lrem(key, 0, binary), 2);
+        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{"", std::string(neighbor)}));
+        EXPECT_TRUE((co_await redis.command("LPOS", key, binary)).is_null());
+        const auto absent_matches = co_await redis.command("LPOS", key, binary, "COUNT", "0");
+        EXPECT_TRUE(absent_matches.array().empty());
+
+        co_await redis.ltrim(key, maximum, -1);
+        const auto absent_range = co_await redis.command("LRANGE", key, "-2", "-1");
+        EXPECT_TRUE(absent_range.array().empty());
+        EXPECT_TRUE((co_await redis.command("LINDEX", key, "-1")).is_null());
+    });
+}
+
+TEST(Ruvia, redis_list_moves_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view source = "ruvia:list:move:source";
+        constexpr std::string_view destination = "ruvia:list:move:destination";
+        constexpr std::string_view binary("x\0y", 3);
+        (void)co_await redis.del(source, destination);
+        (void)co_await redis.command("RPUSH", source, "", binary);
+        (void)co_await redis.rpush(destination, "existing");
+
+        const auto moved_binary = co_await redis.command("LMOVE", source, destination, "RIGHT", "LEFT");
+        EXPECT_EQ(moved_binary.string(), binary);
+        const auto moved_empty = co_await redis.command("BLMOVE", source, destination, "LEFT", "RIGHT", "0.25");
+        EXPECT_EQ(moved_empty.string(), "");
+        EXPECT_TRUE((co_await redis.command("LMOVE", source, destination, "LEFT", "LEFT")).is_null());
+        EXPECT_TRUE((co_await redis.command("BLMOVE", source, destination, "LEFT", "RIGHT", "0.01")).is_null());
+        EXPECT_EQ(co_await redis.lrange(destination, -3, -1), (std::vector<std::string>{std::string(binary), "existing", ""}));
+
+        const auto rotated = co_await redis.command("LMOVE", destination, destination, "RIGHT", "LEFT");
+        EXPECT_EQ(rotated.string(), "");
+        EXPECT_EQ(co_await redis.lrange(destination, -3, -1), (std::vector<std::string>{"", std::string(binary), "existing"}));
+        (void)co_await redis.del(destination);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

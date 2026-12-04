@@ -168,7 +168,7 @@ inline ruvia::task<void> execute_with(ruvia::db_executor handle, std::string_vie
 }
 
 template <typename run_type>
-void with_live_mariadb(run_type&& run) {
+void with_live_mariadb(run_type&& run, std::size_t pool_size = 1) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
     if (port_text == nullptr) {
@@ -190,6 +190,7 @@ void with_live_mariadb(run_type&& run) {
         .password_ = "ruvia",
         .tls_ = {.mode_ = client_tls_mode::disabled},
         .database_ = "ruvia",
+        .pool_size_per_worker_ = pool_size,
     };
     db_client client(attachment.loop(), live_config);
     test::drive_backend_client(attachment, client, std::forward<run_type>(run));
@@ -681,6 +682,169 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
         const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
         EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "12", "Com_stmt_prepare", "3"}));
     });
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_transactions) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_pipeline_order (id INT PRIMARY KEY, tier INT, score INT) ENGINE=InnoDB");
+        (void)co_await db.execute(
+            "INSERT INTO prepared_pipeline_order VALUES (1, NULL, 10), (2, 1, 7), (3, 1, NULL), (4, NULL, NULL), (5, 1, 7), (6, 2, 99)");
+        const auto make_page = [](int first_id) {
+            const auto id = db_expr::column("id");
+            db_query page;
+            page.select({id.as("item_id"), db_expr::column("tier").as("bucket"), db_expr::column("score").as("rank_score")})
+                .from("prepared_pipeline_order")
+                .where(id >= first_id)
+                .order_by(db_expr::column("bucket"), order_direction::asc, db_nulls_order::last)
+                .add_order_by(db_expr::column("rank_score"), order_direction::desc, db_nulls_order::first)
+                .add_order_by(id)
+                .limit(5);
+            return page;
+        };
+        struct ranked_row {
+            int id_;
+            std::optional<int> bucket_;
+            std::optional<int> score_;
+        };
+        constexpr std::array<ranked_row, 5> all{{{3, 1, {}}, {2, 1, 7}, {5, 1, 7}, {6, 2, 99}, {4, {}, {}}}};
+        constexpr std::array<ranked_row, 4> tail{{{3, 1, {}}, {5, 1, 7}, {6, 2, 99}, {4, {}, {}}}};
+        const auto expect_page = [](const db_rows& rows, std::span<const ranked_row> expected) {
+            constexpr std::array<std::string_view, 3> columns{"item_id", "bucket", "rank_score"};
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), columns));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                SCOPED_TRACE(i);
+                EXPECT_EQ(rows[i]["item_id"].as<int>(), expected[i].id_);
+                EXPECT_EQ(rows[i]["bucket"].as<int>(), expected[i].bucket_);
+                EXPECT_EQ(rows[i]["rank_score"].as<int>(), expected[i].score_);
+            }
+        };
+        constexpr std::string_view insert = "INSERT INTO prepared_pipeline_order VALUES (?, ?, ?)";
+        const auto duplicate = [insert](auto commands) -> task<void> {
+            try {
+                (void)co_await commands.execute(insert, 2, 9, 9);
+                ADD_FAILURE() << "MariaDB accepted a duplicate primary key";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                EXPECT_EQ(error.native_code(), 1062);
+                EXPECT_EQ(error.sql_state(), "23000");
+            }
+        };
+        const auto first_page = make_page(1);
+        const auto tail_page = make_page(3);
+        const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        // Prime the prepared handles before joining the shared lane concurrently.
+        expect_page(co_await db.query(first_page), all);
+        co_await duplicate(db);
+        const auto collect = [&](const db_query& page, std::span<const ranked_row> expected) -> task<void> {
+            expect_page(co_await db.query(page), expected);
+        };
+        task_scope queries(connected.worker());
+        queries.spawn(collect(first_page, all));
+        queries.spawn(duplicate(db));
+        queries.spawn(collect(tail_page, tail));
+        co_await queries.join();
+        const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
+        EXPECT_EQ(after[0]["Value"].as<int>(), before[0]["Value"].as<int>().value() + 5);
+
+        auto tx = co_await db.begin_transaction();
+        expect_page(co_await tx.query(first_page), all);
+        expect_page(co_await tx.query(tail_page), tail);
+        EXPECT_EQ((co_await tx.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
+        constexpr std::array<ranked_row, 5> staged{{{7, 0, {}}, {3, 1, {}}, {2, 1, 7}, {5, 1, 7}, {6, 2, 99}}};
+        expect_page(co_await tx.query(first_page), staged);
+        co_await tx.rollback();
+        // The temporary table survives the successful rollback, but its staged row does not.
+        expect_page(co_await db.query(first_page), all);
+
+        // A direct error without a savepoint rolls back the transaction
+        // before the connection returns to the shared lane.
+        constexpr std::string_view session = "SELECT @@in_transaction AS in_tx WHERE ? = 1";
+        auto failed = co_await db.begin_transaction();
+        EXPECT_EQ((co_await failed.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
+        co_await duplicate(failed.with_options({}));
+        EXPECT_FALSE(failed.active());
+        if (failed.active()) {
+            co_await failed.rollback();
+        }
+        const auto recovered = co_await db.query(session, 1);
+        EXPECT_EQ(recovered[0]["in_tx"].as<int>(), 0);
+        expect_page(co_await db.query(first_page), all);
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transaction) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        // Hold the second lease throughout so session identity is meaningful
+        // on both sides of the cancellation.
+        auto observer = co_await db.begin_transaction();
+        constexpr std::string_view session = "SELECT CONNECTION_ID() AS id, @@in_transaction AS in_tx, @@autocommit AS autocommit WHERE ? = 1";
+        for (const bool exclusive : {false, true}) {
+            SCOPED_TRACE(exclusive ? "exclusive" : "shared");
+            auto tx = co_await db.begin_transaction();
+            const auto before = co_await tx.query(session, 1);
+            const auto id = before[0]["id"].as<std::uint64_t>().value();
+            EXPECT_EQ(before[0]["in_tx"].as<int>(), 1);
+            if (!exclusive) {
+                co_await tx.commit();
+            }
+            const auto gate = "ruvia_prepared_cancel_" + std::to_string(id);
+            const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
+            EXPECT_EQ(locked[0]["acquired"].as<int>(), 1);
+            stop_source stop;
+            const auto wait = [&gate](auto commands) -> task<void> {
+                try {
+                    // Only a cancellation should end the wait in this test.
+                    (void)co_await commands.query("SELECT GET_LOCK(?, 25)", gate);
+                    ADD_FAILURE() << "The blocked MariaDB query completed without cancellation";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), backend_error_code::cancelled);
+                }
+            };
+            task_scope pending(connected.worker());
+            if (exclusive) {
+                pending.spawn(wait(tx.with_options({.stop_token_ = stop.token()})));
+            } else {
+                pending.spawn(wait(db.with_options({.stop_token_ = stop.token()})));
+            }
+            const auto observe_session = [&](bool blocked) -> task<bool> {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                do {
+                    const auto rows = co_await observer.query("SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = ?", id);
+                    if (blocked ? !rows.empty() && rows[0]["STATE"].value() == "User lock" : rows.empty()) {
+                        co_return true;
+                    }
+                    (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(10));
+                } while (std::chrono::steady_clock::now() < deadline);
+                co_return false;
+            };
+            const bool entered = co_await observe_session(true);
+            EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
+            stop.request_stop();
+            co_await pending.join();
+            EXPECT_FALSE(tx.active());
+            if (tx.active()) {
+                co_await tx.rollback();
+            }
+            const auto released = co_await observer.query("SELECT RELEASE_LOCK(?) AS released", gate);
+            EXPECT_EQ(released[0]["released"].as<int>(), 1);
+            if (!entered) {
+                co_await observer.rollback();
+                co_return;
+            }
+            EXPECT_TRUE(co_await observe_session(false));
+            const auto after = co_await db.query(session, 1);
+            EXPECT_NE(after[0]["id"].as<std::uint64_t>(), id);
+            EXPECT_EQ(after[0]["in_tx"].as<int>(), 0);
+            EXPECT_EQ(after[0]["autocommit"].as<int>(), 1);
+        }
+        co_await observer.rollback();
+    }, 2);
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_failure) {

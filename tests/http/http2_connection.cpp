@@ -63,6 +63,10 @@ void append_peer_settings(std::string& wire) {
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
 }
 
+constexpr std::size_t regular_get_pseudo_field_bytes(std::string_view authority) {
+    return 4 * 32 + std::string_view(":methodGET:schemehttps:authority:path/").size() + authority.size();
+}
+
 void append_response(std::string& wire, std::uint32_t stream_id, std::string_view status, std::string_view body = {}, std::string_view trailer_name = {}, std::string_view trailer_value = {}) {
     std::string block;
     ruvia::hpack_encoder::encode_header(block, ":status", status);
@@ -1532,6 +1536,191 @@ TEST(Ruvia, http2_public_peer_settings_report_handshake_readiness) {
     append_peer_settings(wire);
     EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(client.peer_settings().has_value());
+}
+
+TEST(Ruvia, http2_public_header_list_settings_changes_preserve_request_progress) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({.receive_frame_metadata_ = true});
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+    const auto initial_settings = client.next_event();
+    ASSERT_TRUE(initial_settings && initial_settings->received_settings());
+    while (client.next_event()) {
+    }
+
+    constexpr std::string_view authority = "example.test";
+    constexpr std::string_view field_name = "x-phase";
+    for (const std::string_view value : {"low", "restored"}) {
+        const auto limit = static_cast<std::uint32_t>(regular_get_pseudo_field_bytes(authority) + 32 + field_name.size() + value.size());
+        constexpr auto setting_id = ruvia::http2_setting_id::max_header_list_size;
+        std::array<char, 6> payload{0, static_cast<char>(setting_id), 0, 0, 0, 0};
+        for (std::size_t i = 0; i < 4; ++i) {
+            payload[i + 2] = static_cast<char>((limit >> (24 - 8 * i)) & 0xffU);
+        }
+        // This update comes from the test rather than the peer's session: collect its ACK here.
+        std::string settings;
+        append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, std::string_view(payload.data(), payload.size()));
+        ASSERT_EQ(client.feed(settings), ruvia::http2_feed_status::accepted);
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->received_settings());
+        ASSERT_EQ(event->received_settings()->size(), 1U);
+        EXPECT_EQ(event->received_settings()->at(0).id_, setting_id);
+        EXPECT_EQ(event->received_settings()->at(0).value_, limit);
+        std::string acknowledgment;
+        append_frame(acknowledgment, ruvia::http2_frame_type::settings, 0x1, 0, {});
+        EXPECT_EQ(ruvia::test::drain_output(client), acknowledgment);
+
+        const std::array fields{ruvia::http_header_view{field_name, value}};
+        const auto submitted = client.submit_request_head({.authority_ = authority, .headers_ = fields});
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+        relay.transfer(client, server);
+        const auto request = server.next_event();
+        ASSERT_TRUE(request && request->request_head());
+        EXPECT_EQ(request->request_head()->stream_id(), stream_id);
+        const auto decoded_request = request->request_head()->build_request();
+        EXPECT_EQ(decoded_request.header(field_name), value);
+        const auto request_end = server.next_event();
+        ASSERT_TRUE(request_end && request_end->message_end());
+
+        ruvia::http_response response;
+        response.status(ruvia::http_status::no_content);
+        ASSERT_EQ(submit_buffered_response(server, stream_id, response), ruvia::http_submit_status::accepted);
+        relay.transfer(server, client);
+        const auto reply = client.next_event();
+        ASSERT_TRUE(reply && reply->response_head());
+        EXPECT_EQ(reply->response_head()->head().status(), ruvia::http_status::no_content);
+        const auto response_end = client.next_event();
+        ASSERT_TRUE(response_end && response_end->message_end());
+        EXPECT_EQ(response_end->message_end()->stream_id(), stream_id);
+        EXPECT_FALSE(client.next_event());
+        EXPECT_FALSE(server.next_event());
+    }
+}
+
+TEST(Ruvia, http2_public_header_list_budget_includes_request_and_response_pseudo_fields) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    constexpr std::string_view authority = "example.test";
+    constexpr std::string_view field_name = "x-note";
+    constexpr std::string_view date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    constexpr auto request_value_size = ruvia::max_http_header_bytes - regular_get_pseudo_field_bytes(authority) - 32 - field_name.size();
+    constexpr auto interim_value_size = ruvia::max_http_header_bytes - 2 * 32 - std::string_view(":status103").size() - field_name.size();
+    constexpr auto final_value_size = ruvia::max_http_header_bytes - 3 * 32 - std::string_view(":status204date").size() - date.size() - field_name.size();
+    const std::string field_text(interim_value_size + 1, 'a');
+    const std::string_view value = field_text;
+
+    std::array fields{ruvia::http_header_view{field_name, value.substr(0, request_value_size + 1)}};
+    const ruvia::http_request_head_view request{.authority_ = authority, .headers_ = fields};
+    const auto oversized_request = client.submit_request_head(request);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_submit_status>(oversized_request));
+    EXPECT_EQ(std::get<ruvia::http_submit_status>(oversized_request), ruvia::http_submit_status::invalid_message);
+    EXPECT_FALSE(client.wants_write());
+    fields.front() = {field_name, value.substr(0, request_value_size)};
+    const auto submitted = client.submit_request_head(request);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+    EXPECT_EQ(stream_id, 1U);
+    relay.transfer(client, server);
+    const auto request_head = server.next_event();
+    ASSERT_TRUE(request_head && request_head->request_head());
+    const auto decoded_request = request_head->request_head()->build_request();
+    EXPECT_TRUE(decoded_request.header(field_name) == fields.front().value());
+    const auto request_end = server.next_event();
+    ASSERT_TRUE(request_end && request_end->message_end());
+
+    fields.front() = {field_name, value};
+    EXPECT_EQ(server.submit_interim_response_head(stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)), ruvia::http_submit_status::invalid_message);
+    EXPECT_FALSE(server.wants_write());
+    fields.front() = {field_name, value.substr(0, interim_value_size)};
+    ASSERT_EQ(server.submit_interim_response_head(stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)), ruvia::http_submit_status::accepted);
+    relay.transfer(server, client);
+    const auto hint = client.next_event();
+    ASSERT_TRUE(hint && hint->informational_head());
+    EXPECT_EQ(hint->informational_head()->head().status(), ruvia::http_status::early_hints);
+    EXPECT_TRUE(hint->informational_head()->head().header(field_name) == fields.front().value());
+    EXPECT_FALSE(client.next_event());
+
+    ruvia::http_response response;
+    response.status(ruvia::http_status::no_content);
+    response.header("Date", date);
+    response.header(field_name, value.substr(0, final_value_size + 1));
+    const auto rejected = server.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(rejected));
+    EXPECT_EQ(std::get<ruvia::http_response_head_error>(rejected), ruvia::http_response_head_error::invalid_message);
+    EXPECT_FALSE(server.wants_write());
+    const auto final_value = value.substr(0, final_value_size);
+    response.header(field_name, final_value);
+    ASSERT_EQ(submit_buffered_response(server, stream_id, response), ruvia::http_submit_status::accepted);
+    relay.transfer(server, client);
+    const auto final = client.next_event();
+    ASSERT_TRUE(final && final->response_head());
+    EXPECT_EQ(final->response_head()->head().status(), ruvia::http_status::no_content);
+    EXPECT_TRUE(final->response_head()->head().header(field_name) == final_value);
+    const auto response_end = client.next_event();
+    ASSERT_TRUE(response_end && response_end->message_end());
+    EXPECT_EQ(response_end->message_end()->stream_id(), stream_id);
+    EXPECT_FALSE(client.next_event());
+}
+
+TEST(Ruvia, http2_public_header_list_budget_rejects_oversized_trailers_without_ending_stream) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const auto submitted = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+    relay.transfer(client, server);
+    const auto request = server.next_event();
+    ASSERT_TRUE(request && request->request_head());
+    EXPECT_FALSE(server.next_event());
+
+    constexpr std::string_view field_name = "x-check";
+    constexpr auto value_size = ruvia::max_http_header_bytes - field_name.size() - 32;
+    const std::string value(value_size + 1, 'a');
+    const std::array oversized{ruvia::http_header_view{field_name, value}};
+    const std::array exact{ruvia::http_header_view{field_name, std::string_view(value).substr(0, value_size)}};
+    ASSERT_EQ(client.finish_request(stream_id, oversized), ruvia::http_finish_status::invalid_message);
+    EXPECT_FALSE(client.wants_write());
+    ASSERT_EQ(client.finish_request(stream_id, exact), ruvia::http_finish_status::accepted);
+    relay.transfer(client, server);
+    const auto request_end = server.next_event();
+    ASSERT_TRUE(request_end && request_end->message_end());
+    const auto request_trailers = request_end->message_end()->trailers();
+    ASSERT_EQ(request_trailers.size(), 1U);
+    EXPECT_EQ(request_trailers.front().name(), field_name);
+    EXPECT_TRUE(request_trailers.front().value() == exact.front().value());
+
+    ruvia::http_response response;
+    const auto committed = server.submit_streaming_response_head(stream_id, std::move(response), ruvia::http_response_trailer_intent::present);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed));
+    relay.transfer(server, client);
+    const auto response_head = client.next_event();
+    ASSERT_TRUE(response_head && response_head->response_head());
+    EXPECT_FALSE(client.next_event());
+    ASSERT_EQ(server.finish_response(stream_id, ruvia::validate_http_response_trailers(oversized)), ruvia::http_finish_status::invalid_message);
+    EXPECT_FALSE(server.wants_write());
+    ASSERT_EQ(server.finish_response(stream_id, ruvia::validate_http_response_trailers(exact)), ruvia::http_finish_status::accepted);
+    relay.transfer(server, client);
+    const auto response_end = client.next_event();
+    ASSERT_TRUE(response_end && response_end->message_end());
+    EXPECT_EQ(response_end->message_end()->stream_id(), stream_id);
+    const auto response_trailers = response_end->message_end()->trailers();
+    ASSERT_EQ(response_trailers.size(), 1U);
+    EXPECT_EQ(response_trailers.front().name(), field_name);
+    EXPECT_TRUE(response_trailers.front().value() == exact.front().value());
+    EXPECT_FALSE(client.next_event());
 }
 
 TEST(Ruvia, http2_public_output_drain_enforces_undrained_control_frame_limits) {
