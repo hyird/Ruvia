@@ -1263,6 +1263,60 @@ TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
     }
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_mixed_sign_interval_math) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view select =
+        "SELECT EXTRACT(EPOCH FROM $1::interval) AS full_seconds, DATE '2024-01-31' + $1::interval AS shifted";
+    struct sample final {
+        std::string_view input_;
+        decimal full_seconds_;
+        utc_microseconds shifted_;
+    };
+    const std::array samples{
+        sample{"1 mon -2 days -3661.125 seconds", decimal("2415538.875"), sys_days(year{2024} / 2 / 26) + hours{22} + minutes{58} + seconds{58} + milliseconds{875}},
+        sample{"-1 mon +3 days +3661.875 seconds", decimal("-2329138.125"), sys_days(year{2024} / 1 / 3) + hours{1} + minutes{1} + seconds{1} + milliseconds{875}},
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET plan_cache_mode = 'force_generic_plan'");
+        for (const std::string_view style : {"postgres", "postgres_verbose", "sql_standard", "iso_8601"}) {
+            SCOPED_TRACE(style);
+            (void)co_await db.query("SELECT set_config('IntervalStyle', $1, false)", style);
+            for (const auto& expected : samples) {
+                SCOPED_TRACE(expected.input_);
+                const auto rows = co_await db.query(select, expected.input_);
+                EXPECT_EQ(rows.size(), 1U);
+                if (rows.size() != 1U) {
+                    co_return;
+                }
+                EXPECT_EQ(decode_db_field<decimal>(rows.front()["full_seconds"]), expected.full_seconds_);
+                EXPECT_EQ(decode_db_field<utc_microseconds>(rows.front()["shifted"]), expected.shifted_);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        EXPECT_EQ(plans.size(), 1U);
+        if (plans.size() == 1U) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 6);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_cursor_positions_and_reuse) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_CURSOR_PORT");

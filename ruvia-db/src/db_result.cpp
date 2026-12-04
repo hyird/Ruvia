@@ -581,14 +581,25 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
 
 bytes unescape_postgresql_bytea(std::string_view text) {
     if (text.starts_with("\\x")) {
-        const auto hex = text.substr(2);
-        if (hex.size() % 2 != 0) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
+        constexpr std::string_view whitespace = " \t\r\n";
+        auto digit = text.find_first_not_of(whitespace, 2);
+        if (digit == std::string_view::npos) {
+            return {};
         }
-        std::vector<std::byte> decoded(hex.size() / 2);
-        if (!decode_hex(hex, decoded)) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
-        }
+        std::vector<std::byte> decoded;
+        decoded.reserve((text.size() - digit) / 2);
+        do {
+            if (text.size() - digit < 2) {
+                throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
+            }
+            const auto high = decode_hex_nibble(text[digit]);
+            const auto low = decode_hex_nibble(text[digit + 1]);
+            if ((high | low) < 0) {
+                throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
+            }
+            decoded.push_back(static_cast<std::byte>((high << 4) | low));
+            digit = text.find_first_not_of(whitespace, digit + 2);
+        } while (digit != std::string_view::npos);
         return bytes(std::move(decoded));
     }
     std::vector<std::byte> decoded;

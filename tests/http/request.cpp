@@ -2446,6 +2446,59 @@ TEST(Ruvia, rfc3339_utc_offsets_can_cross_the_four_digit_wire_year_boundary) {
     EXPECT_EQ(ruvia::format_rfc3339_utc(*last_microsecond, ruvia::rfc3339_subsecond_precision::microseconds), "9999-12-31T23:59:59.999999Z");
 }
 
+TEST(Ruvia, rfc3339_utc_minute_offsets_preserve_fractions_across_calendar_rollovers) {
+    using namespace std::chrono;
+    struct date_case final {
+        std::string_view wire_;
+        sys_time<microseconds> instant_;
+        std::string_view utc_;
+    };
+    constexpr date_case cases[]{
+        // RFC 3339 §5.8 gives the Netherlands example with a minute offset.
+        {"1937-01-01T12:00:27.87+00:20", sys_days{year{1937} / January / 1} + hours{11} + minutes{40} + seconds{27} + milliseconds{870}, "1937-01-01T11:40:27.870000Z"},
+        {"2000-03-01T05:44:59.000001+05:45", sys_days{year{2000} / March / 1} - seconds{1} + microseconds{1}, "2000-02-29T23:59:59.000001Z"},
+        {"2100-02-28T20:30:00.010-03:30", sys_days{year{2100} / March / 1} + milliseconds{10}, "2100-03-01T00:00:00.010000Z"},
+    };
+    for (const auto& [wire, instant, utc] : cases) {
+        SCOPED_TRACE(wire);
+        const auto parsed = ruvia::parse_rfc3339_utc(wire);
+        ASSERT_EQ(parsed, instant);
+        EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed, ruvia::rfc3339_subsecond_precision::microseconds), utc);
+    }
+    EXPECT_FALSE(ruvia::parse_rfc3339_utc("2100-02-29T00:30:00+05:45"));
+}
+
+TEST(Ruvia, rfc3339_utc_zero_offsets_refer_to_the_same_instant) {
+    using namespace std::chrono;
+    constexpr auto instant = sys_days{year{1985} / April / 12} + hours{23} + minutes{20} + seconds{50} + milliseconds{500};
+    // RFC 9557 §2 distinguishes reference-point metadata, not the UTC instant.
+    for (const auto wire : {"1985-04-12T23:20:50.5Z", "1985-04-12T23:20:50.5+00:00", "1985-04-12T23:20:50.5-00:00"}) {
+        EXPECT_EQ(ruvia::parse_rfc3339_utc(wire), instant) << wire;
+    }
+}
+
+TEST(Ruvia, rfc3339_utc_reduces_precision_toward_earlier_time_across_the_epoch) {
+    using namespace std::chrono;
+    using ruvia::rfc3339_subsecond_precision;
+    struct date_case final {
+        std::string_view wire_;
+        microseconds since_epoch_;
+        std::string_view seconds_wire_;
+        std::string_view milliseconds_wire_;
+    };
+    constexpr date_case cases[]{
+        {"1970-01-01T05:44:59.9989999+05:45", microseconds{-1001}, "1969-12-31T23:59:59Z", "1969-12-31T23:59:59.998Z"},
+        {"1969-12-31T20:30:00.0019999-03:30", microseconds{1999}, "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.001Z"},
+    };
+    for (const auto& [wire, since_epoch, seconds_wire, milliseconds_wire] : cases) {
+        SCOPED_TRACE(wire);
+        const auto parsed = ruvia::parse_rfc3339_utc(wire);
+        ASSERT_EQ(parsed, sys_time<microseconds>{since_epoch});
+        EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed, rfc3339_subsecond_precision::seconds), seconds_wire);
+        EXPECT_EQ(ruvia::format_rfc3339_utc(*parsed, rfc3339_subsecond_precision::milliseconds), milliseconds_wire);
+    }
+}
+
 TEST(Ruvia, protocol_error_preserves_static_code_and_copies_message) {
     const ruvia::http_protocol_error failure(ruvia::http_status::bad_request, ruvia::static_text{"invalid_request"}, std::string("invalid request"));
     EXPECT_EQ(failure.code(), "invalid_request");

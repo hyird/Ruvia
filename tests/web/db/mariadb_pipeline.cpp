@@ -606,6 +606,66 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE transaction_totals (bucket INT NOT NULL, amount DECIMAL(28,8), reading DOUBLE) ENGINE=InnoDB");
+        constexpr std::string_view select =
+            "SELECT CAST(COUNT(amount) AS UNSIGNED) AS `Entry Count`, SUM(amount) AS exact_total, SUM(reading) AS measured_total "
+            "FROM transaction_totals WHERE bucket = ? GROUP BY bucket";
+        constexpr std::array<std::string_view, 3> names{"Entry Count", "exact_total", "measured_total"};
+        constexpr std::string_view total = "12345678901234567890.12345669";
+        const auto check_empty = [&](const db_rows& rows) {
+            EXPECT_TRUE(rows.empty());
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+        };
+        const auto check_total = [&](const db_rows& rows, std::optional<std::string_view> exact, std::optional<double> measured) {
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), 1U);
+            const auto& row = rows.front();
+            EXPECT_EQ(row["Entry Count"].type(), db_value_type::unsigned_value);
+            EXPECT_EQ(row["Entry Count"].as<std::uint64_t>(), exact ? 2U : 0U);
+            EXPECT_EQ(row["exact_total"].type(), exact ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(row["exact_total"].value(), exact);
+            EXPECT_EQ(row["measured_total"].type(), measured ? db_value_type::double_ : db_value_type::null);
+            EXPECT_EQ(row["measured_total"].as<double>(), measured);
+        };
+
+        const auto before_insert = co_await db.query(select, 17);
+        check_empty(before_insert);
+        auto insert = co_await db.begin_transaction();
+        EXPECT_EQ((co_await insert.execute(
+                       "INSERT INTO transaction_totals VALUES (?, 12345678901234567890.12345678, 1.125), (?, -0.00000009, -0.25)", 17, 17))
+                      .affected_rows(),
+            2U);
+        const auto inserted = co_await insert.query(select, 17);
+        check_total(inserted, total, 0.875);
+        co_await insert.commit();
+        check_total(co_await db.query(select, 17), total, 0.875);
+
+        // An existing group with only NULL measures is not an empty result.
+        auto discard = co_await db.begin_transaction();
+        EXPECT_EQ((co_await discard.execute("UPDATE transaction_totals SET amount = NULL, reading = NULL WHERE bucket = ?", 17)).affected_rows(), 2U);
+        check_total(co_await discard.query(select, 17), std::nullopt, std::nullopt);
+        EXPECT_EQ((co_await discard.execute("DELETE FROM transaction_totals WHERE bucket = ?", 17)).affected_rows(), 2U);
+        check_empty(co_await discard.query(select, 17));
+        co_await discard.rollback();
+
+        check_total(co_await db.query(select, 17), total, 0.875);
+        check_empty(before_insert);
+        check_total(inserted, total, 0.875);
+    });
+}
+
 // Both EOF and an explicit close consume the procedure's trailing status
 // before buffered queries share the same connection again. Retained rows
 // must not borrow either the streamed row storage or a later result.

@@ -934,6 +934,91 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
     EXPECT_EQ(escaped_part.filename(), filenames.front());
 }
 
+TEST(Ruvia, multipart_preserves_payload_line_endings_between_padded_delimiters) {
+    // RFC 2046 §5.1.1: the boundary's spaces and hyphens are significant,
+    // transport padding is not, and the CRLF before a delimiter is framing.
+    constexpr std::string_view document =
+        "-- form  edge-- \t\t  \r\n"
+        "Content-Disposition: form-data; name=first\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+        "First line\r\n-- form  edge-\r\nLast byte is LF\n"
+        "\r\n-- form  edge--\t   \t\r\n"
+        "Content-Disposition: form-data; name=second\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+        "Last byte is CR\r"
+        "\r\n-- form  edge----  \t \t  ";
+    constexpr std::array<std::string_view, 3> preambles{
+        "",
+        "\r\n",
+        "-- form  edge--more \t\r\n"
+        "\r\n"
+        "-- form  edge---- \t footer\r\n",
+    };
+    constexpr std::array<std::string_view, 3> endings{
+        "",
+        "\r\n",
+        "\r\n-- form  edge-- \t\r\nAfter the form.",
+    };
+    constexpr std::array<std::string_view, 2> names{"first", "second"};
+    constexpr std::array<std::string_view, 2> bodies{"First line\r\n-- form  edge-\r\nLast byte is LF\n", "Last byte is CR\r"};
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary(" form  edge--")};
+
+    for (const auto preamble : preambles) {
+        for (const auto ending : endings) {
+            SCOPED_TRACE(preamble.size());
+            SCOPED_TRACE(ending.size());
+            std::string wire(preamble);
+            wire.append(document).append(ending);
+            const auto buffered = ruvia::parse_multipart_body(wire, options);
+            const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
+            ASSERT_NE(parts, nullptr);
+            ASSERT_EQ(parts->size(), bodies.size());
+            for (std::size_t index = 0; index < bodies.size(); ++index) {
+                EXPECT_EQ((*parts)[index].name(), names[index]);
+                EXPECT_EQ((*parts)[index].body(), bodies[index]);
+            }
+
+            // The closing CRLF can arrive in pieces, or be absent at EOF.
+            const std::array chunks{preamble, document, ending.substr(0, 1), ending.substr(ending.empty() ? 0 : 1)};
+            ruvia::multipart_parser parser(options);
+            std::size_t next_chunk = 0;
+            std::size_t part_index = 0;
+            bool eof = false;
+            std::string received;
+            for (;;) {
+                const auto result = parser.poll();
+                if (const auto* part = result.get_if<ruvia::multipart_stream_part>()) {
+                    ASSERT_LT(part_index, bodies.size());
+                    EXPECT_EQ(part->name(), names[part_index]);
+                    received.append(part->body());
+                    if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                        EXPECT_EQ(received, bodies[part_index]);
+                        received.clear();
+                        ++part_index;
+                    }
+                } else if (result.holds<ruvia::decode_complete>()) {
+                    EXPECT_EQ(next_chunk, chunks.size());
+                    EXPECT_EQ(eof, ending.empty());
+                    break;
+                } else {
+                    ASSERT_TRUE(result.holds<ruvia::decode_need_input>());
+                    ASSERT_FALSE(eof);
+                    while (next_chunk < chunks.size() && chunks[next_chunk].empty()) {
+                        ++next_chunk;
+                    }
+                    if (next_chunk == chunks.size()) {
+                        parser.finish_input();
+                        eof = true;
+                    } else {
+                        parser.feed(chunks[next_chunk++]);
+                    }
+                }
+            }
+            EXPECT_EQ(part_index, bodies.size());
+        }
+    }
+}
+
 TEST(Ruvia, multipart_parser_state_and_reset_parse_two_bodies_in_a_row) {
     ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("b")});
     EXPECT_EQ(parser.state(), ruvia::decoder_state::active);

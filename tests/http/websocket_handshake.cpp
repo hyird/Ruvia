@@ -2193,6 +2193,87 @@ TEST(Ruvia, ws_public_client_requires_entropy_and_handles_transport_end) {
     EXPECT_TRUE(eof.liveness_mode() == websocket_liveness_mode::inactive);
 }
 
+TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wire_totals) {
+    constexpr std::string_view first_text = "first";
+    constexpr std::string_view second_text = "second";
+    constexpr std::string_view prior_text = "prior";
+    constexpr std::string_view queued_text = "queued";
+    constexpr std::string_view unsolicited_payload{"\x93\x00", 2};
+    constexpr std::string_view ping_payload{"\xff\x00\x81\x2c\xfe", 5};
+
+    for (const bool client_initiates : {false, true}) {
+        SCOPED_TRACE(client_initiates);
+        mask_source masks;
+        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server;
+        auto& initiator = client_initiates ? client_side : server;
+        auto& responder = client_initiates ? server : client_side;
+        const auto initiator_header = client_initiates ? 6U : 2U;
+        const auto responder_header = client_initiates ? 2U : 6U;
+        const auto sent_base = responder_header + prior_text.size();
+
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, prior_text), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        const auto prior = initiator.next_event();
+        ASSERT_TRUE(prior && prior->message() && prior->message()->text());
+        EXPECT_EQ(prior->message()->payload(), prior_text);
+        EXPECT_EQ(responder.bytes_sent(), sent_base);
+        EXPECT_EQ(initiator.bytes_received(), sent_base);
+
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, queued_text), websocket_frame_submit_status::accepted);
+        const auto queued_size = responder_header + queued_text.size();
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::text, first_text), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::pong, unsolicited_payload), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::text, second_text), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::ping, ping_payload), websocket_frame_submit_status::accepted);
+        const auto input = drain(initiator);
+        const auto receive_base = 3 * initiator_header + first_text.size() + unsolicited_payload.size() + second_text.size();
+        ASSERT_EQ(input.size(), receive_base + initiator_header + ping_payload.size());
+        ASSERT_EQ(responder.feed(std::string_view(input).substr(0, input.size() - 1)), websocket_feed_status::accepted);
+
+        const auto first = responder.next_event();
+        ASSERT_TRUE(first && first->message() && first->message()->text());
+        EXPECT_EQ(first->message()->payload(), first_text);
+        EXPECT_EQ(responder.bytes_received(), initiator_header + first_text.size());
+        const auto unsolicited = responder.next_event();
+        ASSERT_TRUE(unsolicited && unsolicited->pong());
+        EXPECT_EQ(unsolicited->pong()->payload(), unsolicited_payload);
+        EXPECT_EQ(responder.bytes_received(), 2 * initiator_header + first_text.size() + unsolicited_payload.size());
+        // RFC 6455 §5.5.3: an unsolicited Pong gets no response.
+        EXPECT_EQ(responder.output_plan().size(), queued_size);
+        const auto second = responder.next_event();
+        ASSERT_TRUE(second && second->message() && second->message()->text());
+        EXPECT_EQ(second->message()->payload(), second_text);
+        EXPECT_FALSE(responder.next_event());
+        EXPECT_EQ(responder.bytes_received(), receive_base);
+        EXPECT_EQ(responder.output_plan().size(), queued_size);
+
+        ASSERT_EQ(responder.feed(std::string_view(input).substr(input.size() - 1)), websocket_feed_status::accepted);
+        const auto ping = responder.next_event();
+        ASSERT_TRUE(ping && ping->ping());
+        EXPECT_EQ(ping->ping()->payload(), ping_payload);
+        EXPECT_EQ(responder.bytes_received(), input.size());
+        EXPECT_EQ(responder.bytes_sent(), sent_base);
+
+        const auto reply = drain(responder);
+        ASSERT_EQ(reply.size(), queued_size + responder_header + ping_payload.size());
+        EXPECT_EQ(static_cast<unsigned char>(reply[queued_size]), 0x8aU);
+        EXPECT_EQ(static_cast<unsigned char>(reply[queued_size + 1]), (client_initiates ? 0U : 0x80U) | ping_payload.size());
+        EXPECT_EQ(responder.bytes_sent(), sent_base + reply.size());
+        ASSERT_EQ(initiator.feed(reply), websocket_feed_status::accepted);
+        const auto queued = initiator.next_event();
+        ASSERT_TRUE(queued && queued->message() && queued->message()->text());
+        EXPECT_EQ(queued->message()->payload(), queued_text);
+        EXPECT_EQ(initiator.bytes_received(), sent_base + queued_size);
+        const auto pong = initiator.next_event();
+        ASSERT_TRUE(pong && pong->pong());
+        EXPECT_EQ(pong->pong()->payload(), ping_payload);
+        EXPECT_EQ(initiator.bytes_received(), sent_base + reply.size());
+        EXPECT_FALSE(initiator.next_event());
+        EXPECT_EQ(initiator.output_plan().size(), 0U);
+    }
+}
+
 TEST(Ruvia, ws_public_wire_bytes_count_whole_frames_and_close_roles_fix_termination) {
     mask_source source;
     http_io_buffer client_input;

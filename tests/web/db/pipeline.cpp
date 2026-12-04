@@ -582,6 +582,23 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
             EXPECT_EQ(decode_db_field<std::optional<text_array>>(value), std::optional(text_array{}));
         }
     };
+    const auto check_bytea_array = [](const db_rows& rows) {
+        ASSERT_EQ(rows.size(), 1U);
+        using bytea_array = std::vector<std::optional<bytes>>;
+        constexpr std::array<std::optional<std::string_view>, 4> expected{"\0\xab\xff"sv, std::nullopt, ""sv, "\\'"sv};
+        const auto& row = rows.front();
+        for (const std::string_view column : {"native_array", "text_fallback"}) {
+            SCOPED_TRACE(column);
+            const auto actual = decode_db_field<bytea_array>(row[column]);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                ASSERT_EQ(actual[i].has_value(), expected[i].has_value()) << i;
+                if (actual[i]) {
+                    EXPECT_EQ(as_chars(actual[i]->view()), *expected[i]) << i;
+                }
+            }
+        }
+    };
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("SET bytea_output = 'hex'");
@@ -612,6 +629,15 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
         for (const auto& row : original) {
             check_row(row, id++);
         }
+
+        constexpr std::string_view bytea_input = "{\"\\\\x 00 aB\tff\", NULL, \"\\\\x \r\n\", \"\\\\x5C\r\n27 \"}";
+        constexpr std::string_view bytea_sql = "SELECT $1::text::bytea[] AS native_array, $1::text AS text_fallback";
+        check_bytea_array(co_await db.query(bytea_sql, bytea_input));
+        (void)co_await db.execute("SET bytea_output = 'hex'");
+        check_bytea_array(co_await db.query(bytea_sql, bytea_input));
+
+        const auto invalid_pair = co_await db.query("SELECT $1::text AS v", R"({"\\x0 a"})");
+        EXPECT_THROW((void)decode_db_field<std::vector<bytes>>(invalid_pair.front()["v"]), conversion_error);
     });
 }
 

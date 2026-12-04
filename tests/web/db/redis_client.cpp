@@ -1669,6 +1669,41 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
     });
 }
 
+TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using hash_values = std::vector<std::optional<std::string>>;
+        constexpr std::string_view key = "ruvia:hash:pipeline:target";
+        constexpr std::string_view neighbor = "ruvia:hash:pipeline:neighbor";
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key, neighbor);
+        EXPECT_EQ(co_await redis.hset(neighbor, "", "neighbor", "blank", "", "keeper", "untouched"), 3);
+
+        auto pipeline = redis.pipeline();
+        pipeline.hset(key, "", "unnamed", "blank", "first", "keeper", "untouched", "blank", "");
+        pipeline.hmget(key, "blank", "missing", "", "blank", "missing");
+        pipeline.hexists(key, "").hexists(key, "blank").hexists(key, "missing").hlen(key);
+        const auto [added, values, has_empty_field, has_empty_value, has_missing_field, count] = co_await std::move(pipeline).exec_as<std::int64_t, hash_values, bool, bool, bool, std::int64_t>();
+        EXPECT_EQ(added, 3);
+        EXPECT_EQ(values, (hash_values{"", std::nullopt, "unnamed", "", std::nullopt}));
+        EXPECT_TRUE(has_empty_field);
+        EXPECT_TRUE(has_empty_value);
+        EXPECT_FALSE(has_missing_field);
+        EXPECT_EQ(count, 3);
+
+        const auto removed = co_await redis.command("HDEL", key, "", "", "missing");
+        EXPECT_EQ(removed.integer(), 1);
+        EXPECT_EQ(co_await redis.hdel(key, ""), 0);
+        EXPECT_EQ(co_await redis.hdel(key, "blank"), 1);
+        EXPECT_EQ(co_await redis.hlen(key), 1);
+        EXPECT_EQ(co_await redis.hmget(key, "", "keeper", "blank", "keeper"), (hash_values{std::nullopt, "untouched", std::nullopt, "untouched"}));
+        EXPECT_EQ(co_await redis.hdel(key, "keeper"), 1);
+        EXPECT_FALSE(co_await redis.exists(key));
+        EXPECT_EQ(co_await redis.hlen(key), 0);
+        EXPECT_EQ(co_await redis.hmget(neighbor, "", "blank", "keeper"), (hash_values{"neighbor", "", "untouched"}));
+        EXPECT_EQ(co_await redis.del(key, neighbor), 1);
+    });
+}
+
 TEST(Ruvia, redis_hash_transaction_replies_convert_stored_numbers) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -534,9 +534,6 @@ namespace {
     url.reserve(scheme_prefix.size() + authority.size() + target.size() + fragment_suffix.size());
     url.append(scheme_prefix);
     url.append(authority);
-    if (!target.empty() && target.front() != '/' && target != "*") {
-        url.push_back('/');
-    }
     url.append(target);
     url.append(fragment_suffix);
     return url;
@@ -622,25 +619,37 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
         }
         const std::string_view location = location_lookup.value_;
         const auto current_origin = request_origin(request.client_, request.request_options_);
-        auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = request.target_, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
+        const std::string_view source_target = request.target_;
+        const bool source_asterisk = source_target == "*";
+        // RFC 9112 §§3.2.1, 3.3: OPTIONS * has an empty URI path, which
+        // projects to "/" when resolving a resource's origin-form target.
+        const auto resolution_target = source_asterisk ? std::string_view("/") : source_target;
+        auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = resolution_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
         auto* next = std::get_if<http_client_resolved_redirect>(&resolved);
         if (next == nullptr) {
             co_return response;
         }
+        const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
+        const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
+        const bool query_only = source_asterisk && reference.starts_with('?');
+        const bool inherit_empty_path = source_asterisk && (query_only || reference.empty() || reference.front() == '#');
+        // Without a resource path or query, an unchanged OPTIONS remains server-wide.
+        const bool keep_asterisk = inherit_empty_path && !query_only && !drop;
 
         const bool cross_origin = next->cross_origin();
-        const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
         std::string_view location_fragment_suffix;
         if (has_custom_policy) {
             // RFC 9110 §10.2.2: inherit only when the fragment component is
             // missing. Retain the '#' so an explicitly empty fragment replaces it.
-            const auto reference = http_trim_ows(location);
             if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
                 location_fragment_suffix = reference.substr(hash);
             }
-            const auto source_url = format_origin_target_url(current_origin, request.target_, fragment_suffix);
-            const auto target_url = format_origin_target_url(next->origin(), next->target(), location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
-            const http_client_redirect_hop hop_event(redirects, current_origin, request.target_, source_url, response.connection_info(), status, location, next->origin(), next->target(), target_url, cross_origin);
+            const auto target = keep_asterisk ? source_target : next->target();
+            const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
+            // The leading slash for an empty URI path belongs only to origin-form.
+            const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
+            const auto target_url = format_origin_target_url(next->origin(), target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
+            const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, next->origin(), target, target_url, cross_origin);
             if (request.redirect_observer_) {
                 if (!request.redirect_observer_(hop_event)) {
                     co_return response;
@@ -706,7 +715,9 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
         if (action == http_client_redirect_request_action::get_without_content) {
             request.method_ = "GET";
         }
-        request.target_ = std::move(*next).take_target();
+        if (!keep_asterisk) {
+            request.target_ = std::move(*next).take_target();
+        }
         if (!location_fragment_suffix.empty()) {
             fragment_suffix.assign(location_fragment_suffix);
         }

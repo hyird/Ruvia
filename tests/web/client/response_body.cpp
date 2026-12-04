@@ -866,6 +866,64 @@ TEST(Ruvia, http1_client_keeps_encoded_head_metadata_and_reuses_connection) {
     });
 }
 
+TEST(Ruvia, http1_client_follows_query_only_options_asterisk_redirect) {
+    using ruvia::http_client_test::http_client_pool_test::run_against;
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket socket(io);
+    origin.watch(socket);
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    constexpr std::string_view location = "?view=routes%2Factive&empty=#scope";
+    constexpr std::string_view destination = "/?view=routes%2Factive&empty=";
+    const auto redirect = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: " + std::string(location) + "\r\n\r\n";
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+        origin.stop_accepting();
+        std::string input;
+        const auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_TRUE(input.starts_with("OPTIONS * HTTP/1.1\r\n")) << input;
+        input.erase(0, head_size);
+        co_await asio::async_write(socket, asio::buffer(redirect), asio::use_awaitable);
+
+        std::error_code error;
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::redirect_error(asio::use_awaitable, error));
+        if (error == asio::error::eof) {
+            co_return;
+        }
+        if (error) {
+            throw std::system_error(error);
+        }
+        EXPECT_TRUE(input.starts_with("OPTIONS " + std::string(destination) + " HTTP/1.1\r\n")) << input;
+        constexpr std::string_view reply = "HTTP/1.1 204 No Content\r\nAllow: GET, HEAD\r\n\r\n";
+        co_await asio::async_write(socket, asio::buffer(reply), asio::use_awaitable);
+    };
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+    ruvia::task_scope requests(worker.handle_);
+    origin.start(serve());
+    const auto operation = [&]() -> ruvia::task<void> {
+        // RFC 9110 §10.2.2 resolves Location against the target URI; RFC
+        // 9112 §3.3 gives OPTIONS * an empty path and query, not a path of "*".
+        std::size_t hops = 0;
+        auto response = co_await client.ref().options("*").on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
+            ++hops;
+            EXPECT_FALSE(hop.cross_origin());
+            EXPECT_EQ(hop.source_target(), "*");
+            EXPECT_EQ(hop.source_url(), url);
+            EXPECT_EQ(hop.target(), destination);
+            EXPECT_EQ(hop.target_url(), url + std::string(location));
+            return true;
+        }).send();
+        EXPECT_EQ(hops, 1U);
+        EXPECT_EQ(response.status(), ruvia::http_status::no_content);
+        EXPECT_EQ(response.header("Allow"), "GET, HEAD");
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 #if defined(RUVIA_ENABLE_HTTP2)
 namespace encoded_revalidation_test {
 constexpr std::string_view representation = "the selected representation for conditional requests";
