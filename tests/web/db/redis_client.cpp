@@ -1225,6 +1225,45 @@ TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
     });
 }
 
+TEST(Ruvia, redis_transaction_preserves_all_keys_on_multi_key_conflict) {
+    with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
+        using optional_string = std::optional<std::string>;
+        using ruvia::redis_value;
+        constexpr std::string_view sibling = "ruvia:transaction:msetnx:sibling";
+        constexpr std::string_view guard = "ruvia:transaction:msetnx:guard";
+        const auto redis = connected.redis();
+        const auto peer = connected_peer.redis();
+        for (const bool initially_present : {false, true}) {
+            SCOPED_TRACE(initially_present);
+            (void)co_await redis.del(sibling, guard);
+            if (initially_present) {
+                EXPECT_TRUE((co_await redis.set(guard, "original")).applied());
+            }
+            EXPECT_EQ(co_await redis.get(guard), initially_present ? optional_string("original") : std::nullopt);
+
+            // MSETNX provides an atomic existence check without putting WATCH state on a pooled connection.
+            auto attempt = redis.transaction();
+            attempt.command("MSETNX", sibling, "stale-sibling", guard, "stale-guard").get(sibling).get(guard);
+            EXPECT_TRUE((co_await peer.set(guard, "peer")).applied());
+            const auto [conflict, absent, preserved] = co_await std::move(attempt).exec_as<redis_value, optional_string, optional_string>();
+            EXPECT_EQ(conflict.as<std::int64_t>(), 0);
+            EXPECT_EQ(absent, std::nullopt);
+            EXPECT_EQ(preserved, optional_string("peer"));
+            EXPECT_EQ(co_await peer.get(sibling), std::nullopt);
+            EXPECT_EQ(co_await peer.get(guard), optional_string("peer"));
+
+            const auto [removed, inserted, sibling_value, guard_value] = co_await redis.transaction().del(guard).command("MSETNX", sibling, "new-sibling", guard, "new-guard").get(sibling).get(guard).exec_as<std::int64_t, redis_value, optional_string, optional_string>();
+            EXPECT_EQ(removed, 1);
+            EXPECT_EQ(inserted.as<std::int64_t>(), 1);
+            EXPECT_EQ(sibling_value, optional_string("new-sibling"));
+            EXPECT_EQ(guard_value, optional_string("new-guard"));
+            EXPECT_EQ(co_await peer.get(sibling), optional_string("new-sibling"));
+            EXPECT_EQ(co_await peer.get(guard), optional_string("new-guard"));
+            EXPECT_EQ(co_await redis.del(sibling, guard), 2);
+        }
+    });
+}
+
 // Stops `user` only if the request cancellation never arrived, so a request
 // token detached by with_options() fails the expectation instead of hanging.
 ruvia::task<void> stop_unless_done(const ruvia::worker_ref& worker, ruvia::stop_source& user, ruvia::stop_token done) {

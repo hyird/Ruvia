@@ -7,10 +7,12 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include <asio/bind_allocator.hpp>
 #include <asio/bind_executor.hpp>
@@ -19,6 +21,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/one_shot.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
@@ -436,6 +439,11 @@ ruvia::task<owned_result> return_with_payload(tracked_payload payload_value, pay
         throw std::runtime_error("payload unexpectedly empty");
     }
     co_return result_value;
+}
+
+ruvia::task<ruvia::wait_result<owned_result>> wait_for_owned_result(tracked_payload frame_payload, ruvia::one_shot_receiver<owned_result>& receiver, ruvia::stop_token token) {
+    static_cast<void>(frame_payload);
+    co_return co_await receiver.wait({.stop_token_ = std::move(token)});
 }
 
 struct throw_on_second_move final {
@@ -883,6 +891,89 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     EXPECT_EQ(result_resource.live_allocations(), 0U);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compete) {
+    auto exercise = [](const ruvia::worker_ref& worker, bool stop_first) -> ruvia::task<void> {
+        using outcome_type = ruvia::wait_result<owned_result>;
+        using completion_type = ruvia::task_completion_result<outcome_type>;
+        payload_counter parameter_resource;
+        payload_counter result_resource;
+        auto [producer, receiver] = ruvia::make_one_shot<owned_result>(worker);
+        ruvia::stop_source stop;
+        ruvia::worker_signal delivered(worker);
+        std::optional<completion_type> completion;
+        {
+            ruvia::operation_scope scope;
+            scope.bind_worker(worker);
+            int expired_count = 0;
+            std::size_t bytes_at_expire = std::numeric_limits<std::size_t>::max();
+            test_scoped_capability capability(scope, expired_count, &parameter_resource, &bytes_at_expire);
+            ruvia::async_start(scope.attach(wait_for_owned_result(tracked_payload(1024, 'p', &parameter_resource), receiver, stop.token())), asio::bind_executor(ruvia::asio_executor(worker), [&](completion_type&& result) {
+                EXPECT_FALSE(scope.has_pending_operations());
+                EXPECT_EQ(parameter_resource.live_allocations(), 0U);
+                EXPECT_FALSE(completion.has_value());
+                completion.emplace(std::move(result));
+                delivered.notify();
+            }));
+
+            // Run both events in one worker turn, after join seals the scope
+            // but before the result or cancellation can resume the waiter.
+            const auto posted = worker.post([&] {
+                EXPECT_FALSE(scope.active());
+                EXPECT_TRUE(scope.has_pending_operations());
+                EXPECT_EQ(expired_count, 0);
+                if (stop_first) {
+                    stop.request_stop();
+                }
+                if (!producer.complete(owned_result(2048, 'r', &result_resource)).accepted()) {
+                    ADD_FAILURE() << "one-shot rejected the owned result";
+                    receiver.close();
+                }
+                if (!stop_first) {
+                    stop.request_stop();
+                }
+            });
+            if (!posted.ok()) {
+                ADD_FAILURE() << "worker rejected the competing events";
+                receiver.close();
+            }
+            co_await scope.close_and_join();
+            EXPECT_FALSE(scope.has_pending_operations());
+            EXPECT_EQ(expired_count, 1);
+            EXPECT_EQ(bytes_at_expire, 0U);
+            EXPECT_THROW(capability.use(), std::logic_error);
+            co_await delivered.wait();
+        }
+
+        EXPECT_EQ(result_resource.live_allocations(), 1U);
+        auto& completed = completion.value();
+        if (const auto* failure = std::get_if<std::exception_ptr>(&completed)) {
+            std::rethrow_exception(*failure);
+        }
+        auto& outcome = std::get<outcome_type>(completed);
+        const auto check_payload = [](outcome_type&& result) {
+            ASSERT_TRUE(result.has_value());
+            const auto value = std::move(result).take_value();
+            EXPECT_EQ(value.bytes_.size(), 2048U);
+            EXPECT_EQ(value.bytes_.find_first_not_of('r'), std::string::npos);
+        };
+        if (stop_first) {
+            EXPECT_EQ(outcome.status(), ruvia::wait_status::cancelled);
+            check_payload(co_await receiver.wait());
+        } else {
+            check_payload(std::move(outcome));
+        }
+        EXPECT_EQ(result_resource.live_allocations(), 0U);
+    };
+
+    for (const bool stop_first : {false, true}) {
+        SCOPED_TRACE(stop_first ? "stop before result" : "result before stop");
+        auto& context = ruvia::test::new_test_io_context();
+        ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+        const auto loop = attachment.loop();
+        ruvia::test::run_worker_tasks(attachment, exercise(loop.worker(), stop_first));
+    }
 }
 
 TEST(Ruvia, root_result_publication_retires_delivery_borrows_before_get_returns) {

@@ -304,6 +304,44 @@ TEST(Ruvia, chunked_body_decoder_handles_chunk_extensions_at_every_split) {
     }
 }
 
+TEST(Ruvia, chunked_response_drains_bounded_output_before_split_trailer_terminator) {
+    constexpr std::string_view first_chunk = "5;part=one\r\nhello\r";
+    constexpr std::string_view second_chunk = "\n6;part=\"two; end\"\r\n world\r\n";
+    constexpr std::string_view closing = "00;end\r\nX-Trace: alpha\r\nX-Check: done\r\n\r";
+    constexpr std::string_view final_read = "\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    http1_chunked_body_decoder decoder({.trailer_message_ = ruvia::http1_trailer_message::response});
+    std::string pending;
+    std::string body;
+
+    for (const auto fragment : {first_chunk, second_chunk, closing}) {
+        pending.append(fragment);
+        for (;;) {
+            const auto step = decoder.decode(pending, 2);
+            ASSERT_LE(step.consumed_bytes(), pending.size());
+            if (const auto* output = step.get_if<decode_output>()) {
+                ASSERT_FALSE(output->bytes().empty());
+                ASSERT_LE(output->bytes().size(), 2U);
+                ASSERT_GE(step.consumed_bytes(), output->bytes().size());
+                body.append(output->bytes());
+                pending.erase(0, step.consumed_bytes());
+                continue;
+            }
+            ASSERT_TRUE(step.holds<decode_need_input>());
+            pending.erase(0, step.consumed_bytes());
+            break;
+        }
+        EXPECT_EQ(body, fragment == first_chunk ? "hello" : "hello world");
+    }
+
+    pending.append(final_read);
+    const auto step = decoder.decode(pending, 2);
+    const auto* complete = step.get_if<http1_chunk_decode_complete>();
+    ASSERT_NE(complete, nullptr);
+    EXPECT_EQ(rendered(complete->trailers()), "x-trace=alpha;x-check=done;");
+    ASSERT_LE(step.consumed_bytes(), pending.size());
+    EXPECT_EQ(std::string_view(pending).substr(step.consumed_bytes()), final_read.substr(1));
+}
+
 TEST(Ruvia, chunked_body_decoder_waits_for_empty_trailer_section_terminator) {
     constexpr std::string_view prefix = "000; End=\"\"\r\n\r";
     for (std::size_t split = 0; split <= prefix.size(); ++split) {

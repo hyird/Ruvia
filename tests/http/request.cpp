@@ -1425,7 +1425,34 @@ TEST(Ruvia, http_accept_match_calendar_uses_default_utf8_charset) {
     EXPECT_EQ(wildcard.quality(), 300);
 }
 
+TEST(Ruvia, http_accept_match_language_filters_at_whole_subtag_boundaries) {
+    // RFC 4647 §3.3.1: basic filtering neither truncates the range nor
+    // skips subtags in the tag. A region is not a prefix of a script.
+    constexpr auto mode = ruvia::http_accept_token_match_mode::language_prefix;
+    struct language_case final {
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr language_case cases[] = {
+        {"de-DE", 800},
+        {"de-DE-1996", 800},
+        {"de", 0},
+        {"de-Deva", 0},
+        {"de-Latn-DE", 0},
+        {"es-419", 600},
+        {"es-ES", 0},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.offered_);
+        ruvia::http_accept_match match;
+        match.update_token("dE-dE;q=0.8, ES-419;q=0.6", item.offered_, mode);
+        EXPECT_EQ(match.quality(), item.quality_);
+    }
+}
+
 TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {
+    // Longest match and highest weight at equal specificity are Ruvia's
+    // selection policy, not requirements of basic filtering.
     constexpr auto mode = ruvia::http_accept_token_match_mode::language_prefix;
     struct language_case final {
         std::string_view field_;
@@ -1451,18 +1478,50 @@ TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {
     }
 }
 
-TEST(Ruvia, http_accept_match_language_combines_field_lines) {
-    constexpr auto mode = ruvia::http_accept_token_match_mode::language_prefix;
-    for (const bool specific_first : {false, true}) {
-        ruvia::http_accept_match split;
-        split.update_token(specific_first ? "de-DE;q=0" : "de;q=1", "de-DE-1996", mode);
-        split.update_token(specific_first ? "de;q=1" : "de-DE;q=0", "de-DE-1996", mode);
-        ruvia::http_accept_match joined;
-        joined.update_token("de;q=1, de-DE;q=0", "de-DE-1996", mode);
-        EXPECT_EQ(split.quality(), joined.quality());
-        EXPECT_TRUE(!split.matched());
+TEST(Ruvia, http_accept_match_language_combines_wire_field_lines) {
+    // RFC 9110 §§5.2–5.3 and §12.5.4: this list field can be sent on
+    // separate lines or joined with commas. Under Ruvia's policy, q=0
+    // overrides a less specific match but not a more specific one.
+    constexpr std::string_view requests[] = {
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4\r\n"
+        "accept-language: de;q=0.7, fr;q=0\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "accept-language: de;q=0.7, fr;q=0\r\n"
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, de;q=0.7, fr;q=0\r\n\r\n",
+    };
+    struct language_case final {
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr language_case cases[] = {
+        {"de-DE-1996", 0},
+        {"de-Latn-DE", 700},
+        {"fr-FR", 0},
+        {"fr-CA", 400},
+        {"it-IT", 300},
+    };
+    for (const auto wire : requests) {
+        SCOPED_TRACE(wire);
+        const auto request = parse_http1_request_message(wire);
+        ASSERT_TRUE(request.complete());
+        for (const auto& item : cases) {
+            SCOPED_TRACE(item.offered_);
+            ruvia::http_accept_match match;
+            for (const auto& header : request.state_.request().headers()) {
+                if (ruvia::http_ascii_equals_ignore_case(header.name(), "Accept-Language")) {
+                    match.update_token(header.value(), item.offered_, ruvia::http_accept_token_match_mode::language_prefix);
+                }
+            }
+            EXPECT_EQ(match.quality(), item.quality_);
+            EXPECT_EQ(match.matched(), item.quality_ > 0);
+        }
     }
+}
 
+TEST(Ruvia, http_accept_match_exact_mode_does_not_use_language_prefixes) {
     ruvia::http_accept_match exact;
     exact.update_token("de-DE;q=1", "de-DE-1996", ruvia::http_accept_token_match_mode::exact);
     EXPECT_TRUE(!exact.matched());

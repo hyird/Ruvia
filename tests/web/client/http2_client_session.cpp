@@ -985,6 +985,113 @@ TEST(Ruvia, http2_client_stops_streaming_upload_on_final_before_100) {
     http_client_pool_test::expect_continue_upload(false);
 }
 
+TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    const std::string tail(32 * 1024, 'b');
+    std::optional<ruvia::http2_error_code> dropped_reset;
+    const auto script = [&]() -> asio::awaitable<void> {
+        // All three requests must arrive on this one socket. The first two
+        // must overlap: neither response starts until both GETs are open.
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        const auto dropped = co_await peer.next_request();
+        origin.advance();
+        const auto slow = co_await peer.next_request();
+        const auto dropped_request = dropped.build_request();
+        const auto slow_request = slow.build_request();
+        EXPECT_EQ(dropped_request.target(), "/drop");
+        EXPECT_EQ(slow_request.target(), "/slow");
+
+        auto& connection = peer.connection();
+        ruvia::http_response head;
+        const auto length = std::to_string(tail.size() + 1);
+        head.header("Content-Length", length);
+        head.header("Trailer", "ETag");
+        if (!std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(slow.stream_id(), std::move(head), ruvia::http_response_trailer_intent::present)) ||
+            !std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(dropped.stream_id(), ruvia::http_response{})) ||
+            connection.submit_data(slow.stream_id(), "a", ruvia::http2_end_stream::keep_open, 1).consumed_bytes_ != 1 ||
+            connection.submit_data(dropped.stream_id(), "x", ruvia::http2_end_stream::keep_open, 1).consumed_bytes_ != 1) {
+            throw std::runtime_error("scripted HTTP/2 response prefixes rejected");
+        }
+        const auto receive = [&](const ruvia::http2_event& event) {
+            if (const auto* closed = event.stream_closed(); closed != nullptr && closed->stream_id() == dropped.stream_id() && closed->source() == ruvia::http_stream_close_source::peer) {
+                dropped_reset = closed->error_as<ruvia::http2_error_code>();
+            }
+        };
+        auto next = co_await peer.next_request(receive);
+        const auto next_request = next.build_request();
+        EXPECT_EQ(next_request.target(), "/after-drop");
+        constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"finished\""}};
+        if (connection.submit_data(slow.stream_id(), tail, ruvia::http2_end_stream::keep_open, tail.size()).consumed_bytes_ != tail.size() ||
+            connection.finish_response(slow.stream_id(), ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("scripted HTTP/2 trailing response rejected");
+        }
+        // The third response puts its completion after the slow stream's
+        // END_STREAM, without waiting for its application to read again.
+        peer.respond(std::move(next), "reused");
+        co_await peer.read_until_end(receive);
+    };
+    origin.start(script());
+    const std::string url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.attachment_.loop(), http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    ruvia::worker_signal drop_finished(worker.handle_);
+    std::optional<std::uint64_t> dropped_connection;
+    std::exception_ptr drop_failure;
+    bool drop_done = false;
+    struct application_drop final : std::exception {};
+    const auto drop = [&]() -> ruvia::task<void> {
+        try {
+            auto response = co_await client.ref().get("/drop").send();
+            EXPECT_EQ(co_await response.body().read_text(), "x");
+            dropped_connection = response.connection_info().id_;
+            throw application_drop{};
+        } catch (const application_drop&) {
+            // Unwinding destroyed an incomplete response owned by the app.
+        } catch (...) {
+            drop_failure = std::current_exception();
+        }
+        drop_done = true;
+        drop_finished.notify();
+    };
+    const auto operation = [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            requests.spawn(drop());
+            co_await origin.reach(1);
+            auto slow = co_await client.ref().get("/slow").send();
+            EXPECT_EQ(slow.protocol_version(), ruvia::http_protocol_version::http2);
+            const auto first = co_await slow.body().read_text();
+            EXPECT_EQ(first, "a");
+            EXPECT_FALSE(slow.trailer("etag"));
+
+            while (!drop_done) {
+                co_await drop_finished.wait();
+            }
+            if (drop_failure) {
+                std::rethrow_exception(drop_failure);
+            }
+            EXPECT_EQ(dropped_connection, slow.connection_info().id_);
+            auto next = co_await client.ref().get("/after-drop").send();
+            EXPECT_EQ(next.connection_info().id_, slow.connection_info().id_);
+            EXPECT_EQ(response_text(co_await next.collect_body()), "reused");
+
+            EXPECT_EQ(first, "a");
+            EXPECT_EQ(slow.trailer("etag"), "\"finished\"");
+            EXPECT_FALSE(slow.header("etag"));
+            EXPECT_FALSE(slow.body().complete());
+            EXPECT_EQ(response_text(co_await slow.collect_body()), tail);
+            EXPECT_FALSE(co_await slow.body().read_text());
+            EXPECT_TRUE(slow.body().complete());
+            EXPECT_EQ(slow.trailer("etag"), "\"finished\"");
+        });
+    };
+    run_operation(worker, io, operation);
+    EXPECT_EQ(dropped_reset, ruvia::http2_error_code::cancel);
+}
+
 // A stream timeout on a session that read nothing since the stream's head
 // evicts the session: the client closes the black-holed connection instead of
 // returning it to idle, and the next request opens a new one.

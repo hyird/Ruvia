@@ -428,6 +428,27 @@ TEST(Ruvia, http1_partial_response_round_trips_digest_trailers_separately_from_h
     EXPECT_FALSE(accepted->head().header("Repr-Digest").has_value());
 }
 
+TEST(Ruvia, http1_content_range_reports_full_length_above_four_gibibytes) {
+    constexpr std::uint64_t representation_size = 4'294'967'299;
+    http_response partial;
+    partial.status(ruvia::http_status::partial_content);
+    partial.body("xy");
+    partial.content_range(representation_size - 2, 2, representation_size);
+
+    const auto partial_wire = emit_buffered_head(partial);
+    EXPECT_TRUE(partial_wire.starts_with("HTTP/1.1 206 "));
+    EXPECT_NE(partial_wire.find("\r\nContent-Range: bytes 4294967297-4294967298/4294967299\r\n"), std::string::npos);
+    EXPECT_NE(partial_wire.find("\r\nContent-Length: 2\r\n"), std::string::npos);
+
+    http_response unsatisfied;
+    unsatisfied.status(ruvia::http_status::range_not_satisfiable);
+    unsatisfied.content_range_unsatisfied(representation_size);
+
+    const auto unsatisfied_wire = emit_buffered_head(unsatisfied);
+    EXPECT_TRUE(unsatisfied_wire.starts_with("HTTP/1.1 416 "));
+    EXPECT_NE(unsatisfied_wire.find("\r\nContent-Range: bytes */4294967299\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, response_headers_validate_representation_metadata_on_insertion) {
     for (const auto invalid : {ruvia::http_header_view{"Content-Type", "text plain"}, ruvia::http_header_view{"Content-Encoding", "gzip;q=1"}, ruvia::http_header_view{"Trailer", "Content-Length"}}) {
         http_response response;

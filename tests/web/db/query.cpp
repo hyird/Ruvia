@@ -184,6 +184,76 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
     });
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
+class pg_query_live_test : public query_live_test {};
+
+TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
+    exercise([](db_executor& db) -> task<void> {
+        (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_samples (row_id BIGINT NOT NULL, amount BIGINT, accepted BOOLEAN)");
+        (void)co_await db.execute("INSERT INTO query_live_samples VALUES (2,NULL,TRUE), (3,9,TRUE), (3,3,TRUE), (3,NULL,TRUE), (3,80,FALSE), (3,60,NULL), (4,12,TRUE), (4,12,TRUE), (5,2,TRUE), (6,100,FALSE), (6,200,NULL)");
+
+        const auto id = db_expr::column("id", "r");
+        const auto sample_row = db_expr::column("row_id", "s");
+        const auto amount = db_expr::column("amount", "s");
+        const auto accepted = db_expr::column("accepted", "s") == true;
+        db_query query;
+        query.select({
+                         id.as("row_id"),
+                         db_expr::count(sample_row).as("matched"),
+                         pg_expr::filter(db_expr::count(), accepted).as("accepted"),
+                         pg_expr::filter(db_expr::sum(amount, true), accepted).as("score"),
+                     })
+            .from("query_live_rows", "r")
+            .join(db_join_type::left, "query_live_samples", sample_row == id, "s")
+            .group_by({id})
+            // Bare ORDER BY names resolve to the output aliases, not r.score or s.row_id.
+            .order_by(db_expr::column("score"), order_direction::desc, db_nulls_order::last)
+            .add_order_by(db_expr::column("row_id"), order_direction::desc);
+
+        struct expected_group {
+            std::int64_t id_;
+            std::int64_t matched_;
+            std::int64_t accepted_;
+            std::optional<std::int64_t> score_;
+        };
+        constexpr std::array<expected_group, 6> expected{{
+            {4, 2, 2, 12},
+            {3, 5, 3, 12},
+            {5, 1, 1, 2},
+            {6, 2, 0, std::nullopt},
+            {2, 1, 1, std::nullopt},
+            {1, 0, 0, std::nullopt},
+        }};
+        constexpr std::size_t page_size = 2;
+        query.limit(page_size);
+        for (std::size_t offset = 0; offset < expected.size(); offset += page_size) {
+            SCOPED_TRACE(offset);
+            query.offset(offset);
+            const auto rows = co_await db.query(query);
+            EXPECT_EQ(rows.size(), page_size);
+            if (rows.size() != page_size) {
+                co_return;
+            }
+            for (std::size_t i = 0; i < page_size; ++i) {
+                SCOPED_TRACE(i);
+                const auto& group = expected[offset + i];
+                const auto& row = rows[i];
+                EXPECT_EQ(row["row_id"].as<std::int64_t>(), group.id_);
+                EXPECT_EQ(row["matched"].as<std::int64_t>(), group.matched_);
+                EXPECT_EQ(row["accepted"].as<std::int64_t>(), group.accepted_);
+                if (group.score_) {
+                    EXPECT_EQ(row["score"].as<std::int64_t>(), group.score_);
+                } else {
+                    EXPECT_TRUE(row["score"].is_null());
+                }
+            }
+        }
+    });
+}
+
+INSTANTIATE_TEST_SUITE_P(database, pg_query_live_test, ::testing::Values(db_driver::postgresql));
+#endif
+
 #ifdef RUVIA_ENABLE_MARIADB
 class maria_query_live_test : public query_live_test {};
 

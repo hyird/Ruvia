@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 
@@ -40,6 +41,46 @@ TEST(RuviaHttpPublicApi, cache_freshness_accepts_mixed_case_http_dates) {
     EXPECT_EQ(current_age("sun, 06 nOv 1994 08:49:37 gmt"), 19U);
     EXPECT_EQ(current_age("SUN NOV  6 08:49:37 1994"), 19U);
     EXPECT_EQ(current_age("Sun, 06 Nov 1994 08:49:37 PST"), 10U);
+}
+
+TEST(RuviaHttpPublicApi, cache_age_counts_response_delay_and_residence_without_date) {
+    const std::array headers{ruvia::http_header_view{"Age", "11"}};
+    constexpr std::time_t sent{784111777};
+    constexpr auto received = sent + 3;
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, sent, received, received), 14U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, sent, received, received + 4), 18U);
+
+    const std::span<const ruvia::http_header_view> no_headers;
+    EXPECT_EQ(ruvia::compute_http_cache_age(no_headers, sent, received, received), 3U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(no_headers, sent, received, received + 4), 7U);
+}
+
+TEST(RuviaHttpPublicApi, cache_age_reaches_expires_lifetime_without_age_header) {
+    const std::array headers{
+        ruvia::http_header_view{"Expires", "Sun, 06 Nov 1994 08:50:07 GMT"},
+        ruvia::http_header_view{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"},
+    };
+    const auto expires = ruvia::parse_http_date(headers[0].value());
+    const auto date = ruvia::parse_http_date(headers[1].value());
+    ASSERT_TRUE(expires.has_value());
+    ASSERT_TRUE(date.has_value());
+    constexpr std::time_t sent{784111784};
+    constexpr auto received = sent + 3;
+
+    // RFC 9111 §4.2.1 uses receipt time instead of Date when Date is absent.
+    // Without Age, the response delay still contributes to the age at receipt.
+    const std::span<const ruvia::http_header_view> without_date{headers.data(), 1};
+    const auto dated_lifetime = static_cast<std::uint64_t>(*expires - *date);
+    const auto undated_lifetime = static_cast<std::uint64_t>(*expires - received);
+    ASSERT_EQ(dated_lifetime, 30U);
+    ASSERT_EQ(undated_lifetime, 20U);
+
+    EXPECT_LT(ruvia::compute_http_cache_age(headers, sent, received, received + 19), dated_lifetime);
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, sent, received, received + 20), dated_lifetime);
+    EXPECT_GT(ruvia::compute_http_cache_age(headers, sent, received, received + 21), dated_lifetime);
+    EXPECT_LT(ruvia::compute_http_cache_age(without_date, sent, received, received + 16), undated_lifetime);
+    EXPECT_EQ(ruvia::compute_http_cache_age(without_date, sent, received, received + 17), undated_lifetime);
+    EXPECT_GT(ruvia::compute_http_cache_age(without_date, sent, received, received + 18), undated_lifetime);
 }
 
 TEST(RuviaHttpPublicApi, rfc9111_shared_cache_primitives) {

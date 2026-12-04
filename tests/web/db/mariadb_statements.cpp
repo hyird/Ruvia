@@ -1448,6 +1448,86 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
     EXPECT_EQ(bound_values, (std::vector<std::string>{expected, expected, expected, "s:2024-02-29T00:00:00.123456"}));
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
+    using namespace std::chrono;
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute("SET SESSION time_zone = '+00:00', sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'");
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_temporals ("
+            "id INT PRIMARY KEY, elapsed TIME(6), day DATE, recorded DATETIME(6))");
+        constexpr std::string_view insert = "INSERT INTO prepared_temporals VALUES (?, ?, ?, ?)";
+        const civil_date before_epoch = year{1969} / 12 / 31;
+        const civil_date leap_day = year{2024} / 2 / 29;
+        const auto before_midnight = sys_days{before_epoch} + days{1} - microseconds{1};
+        const auto after_midnight = sys_days{leap_day} + microseconds{7};
+        (void)co_await db.execute(insert, 1, "-00:00:00.000001", before_epoch, before_midnight);
+        (void)co_await db.execute(insert, 2, nullptr, nullptr, nullptr);
+        (void)co_await db.execute(insert, 3, "838:59:59.000007", leap_day, after_midnight);
+        (void)co_await db.execute(insert, 4, "-25:01:02.003400", leap_day, after_midnight);
+
+        const auto check_temporals = [&](const db_row& row, int id) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(row["id"].as<int>(), id);
+            if (id == 2) {
+                for (const auto name : {"elapsed", "day", "recorded"}) {
+                    EXPECT_TRUE(row[name].is_null()) << name;
+                    EXPECT_FALSE(row[name].value()) << name;
+                }
+                return;
+            }
+            constexpr std::array<std::string_view, 4> durations{"-00:00:00.000001", "", "838:59:59.000007", "-25:01:02.003400"};
+            EXPECT_EQ(row["elapsed"].value(), durations[static_cast<std::size_t>(id - 1)]);
+            const auto expected = id == 1 ? before_midnight : after_midnight;
+            EXPECT_EQ(row["day"].value(), id == 1 ? "1969-12-31" : "2024-02-29");
+            EXPECT_EQ(row["day"].as<civil_date>(), id == 1 ? before_epoch : leap_day);
+            EXPECT_EQ(row["recorded"].value(), id == 1 ? "1969-12-31 23:59:59.999999" : "2024-02-29 00:00:00.000007");
+            EXPECT_EQ(row["recorded"].as<utc_microseconds>(), expected);
+            EXPECT_EQ(row["recorded"].as<utc_milliseconds>(), floor<milliseconds>(expected));
+            EXPECT_EQ(row["recorded"].as<ruvia::utc_seconds>(), floor<seconds>(expected));
+        };
+        const auto check_rows = [&](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 4U);
+            for (int id = 1; id <= 4; ++id) {
+                check_temporals(rows[static_cast<std::size_t>(id - 1)], id);
+            }
+        };
+
+        // The first parameterless query provides the text baseline. The
+        // parameterized query uses MYSQL_STMT in both buffered and stream modes.
+        check_rows(co_await db.query("SELECT id, elapsed, day, recorded FROM prepared_temporals ORDER BY id"));
+        const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        constexpr std::string_view query = "SELECT id, elapsed, day, recorded FROM prepared_temporals WHERE id >= ? ORDER BY id";
+        check_rows(co_await db.query(query, 1));
+        auto stream = co_await db.query_stream(query, 1);
+        for (int id = 1; id <= 4; ++id) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before temporal row " << id;
+                break;
+            }
+            check_temporals(*row, id);
+        }
+        if (stream.active()) {
+            EXPECT_FALSE(co_await stream.read());
+        }
+        EXPECT_FALSE(stream.active());
+
+        // Use a different SQL string so the counter read itself stays on COM_QUERY.
+        const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
+        EXPECT_EQ(before.size(), 1U);
+        EXPECT_EQ(after.size(), 1U);
+        if (before.size() == 1 && after.size() == 1) {
+            const auto start = before.front()[1].as<unsigned int>();
+            EXPECT_TRUE(start);
+            if (start) {
+                EXPECT_EQ(after.front()[1].as<unsigned int>(), *start + 2);
+            }
+        }
+    });
+}
+
 // Multiple pooled connections on the same worker execute cached prepared
 // statements concurrently in the binary protocol without disabling MYSQL_STMT,
 // and parameterized query_stream() streams binary rows (including columns
