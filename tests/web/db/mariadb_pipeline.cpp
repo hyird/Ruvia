@@ -664,6 +664,72 @@ TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_fixed_width_values_match_text_and_native_results) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMPORARY TABLE fixed_values (id INT PRIMARY KEY, label CHAR(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, token BINARY(5))");
+        (void)co_await db.execute("INSERT INTO fixed_values VALUES (1, ' a ', X'410020'), (2, ' ', X''), (3, NULL, NULL)");
+
+        constexpr std::string_view text_select = "SELECT label, token FROM fixed_values WHERE id >= 1 ORDER BY id";
+        // Keep both parameterless queries on the text protocol, even with statement caching.
+        constexpr std::string_view padded_text_select = "SELECT label, token FROM fixed_values WHERE id >= 1 ORDER BY id ASC";
+        constexpr std::string_view native_select = "SELECT label, token FROM fixed_values WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 2> names{"label", "token"};
+        constexpr std::array<std::optional<std::string_view>, 3> trimmed{" a", "", std::nullopt};
+        constexpr std::array<std::optional<std::string_view>, 3> padded{" a  ", "    ", std::nullopt};
+        constexpr std::array<std::optional<std::string_view>, 3> tokens{std::string_view("A\0 \0\0", 5), std::string_view("\0\0\0\0\0", 5), std::nullopt};
+        const auto check_row = [&](const db_row& row, std::size_t index, bool pad, bool native) {
+            SCOPED_TRACE(index);
+            const auto& label = row["label"];
+            const auto& token = row["token"];
+            const auto expected_label = (pad ? padded : trimmed)[index];
+            EXPECT_EQ(label.type(), expected_label ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(label.value(), expected_label);
+            EXPECT_EQ(token.type(), tokens[index] ? (native ? db_value_type::bytes : db_value_type::string) : db_value_type::null);
+            EXPECT_EQ(token.value(), tokens[index]);
+            const auto raw = token.bytes();
+            if (tokens[index]) {
+                EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*tokens[index])));
+            } else {
+                EXPECT_FALSE(raw);
+            }
+        };
+        const auto check_buffered = [&](const db_rows& rows, bool pad, bool native) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), tokens.size());
+            for (std::size_t index = 0; index < tokens.size(); ++index) {
+                check_row(rows[index], index, pad, native);
+            }
+        };
+
+        for (const bool pad : {false, true}) {
+            SCOPED_TRACE(pad);
+            (void)co_await db.execute(pad ? "SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'" : "SET SESSION sql_mode = ''");
+            check_buffered(co_await db.query(pad ? padded_text_select : text_select), pad, false);
+            check_buffered(co_await db.query(native_select, 1), pad, true);
+            auto stream = co_await db.query_stream(native_select, 1);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t index = 0; index < tokens.size(); ++index) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before fixed-width row " << index;
+                    co_return;
+                }
+                check_row(*row, index, pad, true);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

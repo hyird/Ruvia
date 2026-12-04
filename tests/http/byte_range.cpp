@@ -200,6 +200,24 @@ TEST(RuviaHttpPublicApi, suffix_and_open_ended_ranges_emit_single_range_wire_met
     EXPECT_EQ(whole[0].length(), payload.size());
 }
 
+TEST(RuviaHttpPublicApi, exact_length_suffix_emits_the_entire_selected_representation_as_one_range) {
+    constexpr std::string_view payload = "0123456789";
+    constexpr ruvia::http_header_view headers[]{{"Range", "bytes=-10"}};
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto plan = ruvia::plan_http_representation_response(request, {.length_ = payload.size()}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
+    ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
+    const auto* range = plan.partial();
+    ASSERT_NE(range, nullptr);
+
+    ruvia::http_byte_range_slicer slicer({range, 1}, payload.size());
+    std::string body;
+    slicer.write(payload, body);
+    slicer.finish(body);
+    EXPECT_EQ(slicer.content_range(), "bytes 0-9/10");
+    EXPECT_EQ(slicer.content_length(), payload.size());
+    EXPECT_EQ(body, payload);
+}
+
 TEST(RuviaHttpPublicApi, oversized_suffix_uses_the_entire_maximum_length_representation) {
     constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=-18446744073709551616", length);

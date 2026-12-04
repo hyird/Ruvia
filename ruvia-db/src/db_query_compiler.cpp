@@ -215,7 +215,7 @@ enum class pg_parameter_cast : std::uint8_t {
 
 struct pg_function_parameter_casts final {
     std::string_view name_;
-    // Bit i selects argument i.
+    // Bit i selects argument i; bit 31 also selects the rest of a variadic tail.
     std::uint32_t value_category_positions_;
     std::uint32_t int4_positions_;
 };
@@ -230,24 +230,24 @@ constexpr std::uint32_t pg_after_first_argument = ~std::uint32_t{1};
 // Every other function argument keeps the type of its selected overload.
 // Function names are emitted quoted, so the match is exact.
 constexpr std::array pg_function_parameter_cast_table{
-    pg_function_parameter_casts{"array_agg", pg_every_argument, 0},
+    pg_function_parameter_casts{"array_agg", 0b1, 0},
     pg_function_parameter_casts{"array_length", 0, 0b10},
     pg_function_parameter_casts{"array_lower", 0, 0b10},
     pg_function_parameter_casts{"array_upper", 0, 0b10},
     pg_function_parameter_casts{"chr", 0, 0b1},
     pg_function_parameter_casts{"concat", pg_every_argument, 0},
     pg_function_parameter_casts{"concat_ws", pg_after_first_argument, 0},
-    pg_function_parameter_casts{"count", pg_every_argument, 0},
+    pg_function_parameter_casts{"count", 0b1, 0},
     pg_function_parameter_casts{"first_value", 0b1, 0},
     pg_function_parameter_casts{"format", pg_after_first_argument, 0},
-    pg_function_parameter_casts{"json_agg", pg_every_argument, 0},
+    pg_function_parameter_casts{"json_agg", 0b1, 0},
     pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
     pg_function_parameter_casts{"json_build_object", pg_every_argument, 0},
-    pg_function_parameter_casts{"json_object_agg", pg_every_argument, 0},
-    pg_function_parameter_casts{"jsonb_agg", pg_every_argument, 0},
+    pg_function_parameter_casts{"json_object_agg", 0b11, 0},
+    pg_function_parameter_casts{"jsonb_agg", 0b1, 0},
     pg_function_parameter_casts{"jsonb_build_array", pg_every_argument, 0},
     pg_function_parameter_casts{"jsonb_build_object", pg_every_argument, 0},
-    pg_function_parameter_casts{"jsonb_object_agg", pg_every_argument, 0},
+    pg_function_parameter_casts{"jsonb_object_agg", 0b11, 0},
     pg_function_parameter_casts{"lag", 0, 0b10},
     pg_function_parameter_casts{"last_value", 0b1, 0},
     pg_function_parameter_casts{"lead", 0, 0b10},
@@ -270,8 +270,8 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"split_part", 0, 0b100},
     pg_function_parameter_casts{"substr", 0, 0b110},
     pg_function_parameter_casts{"substring", 0, 0b110},
-    pg_function_parameter_casts{"to_json", pg_every_argument, 0},
-    pg_function_parameter_casts{"to_jsonb", pg_every_argument, 0},
+    pg_function_parameter_casts{"to_json", 0b1, 0},
+    pg_function_parameter_casts{"to_jsonb", 0b1, 0},
     pg_function_parameter_casts{"trim_array", 0, 0b10},
     pg_function_parameter_casts{"trunc", 0, 0b10},
     pg_function_parameter_casts{"width_bucket", 0, 0b1000},
@@ -285,11 +285,9 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
     if (function.starts_with(catalog)) {
         function.remove_prefix(catalog.size());
     }
-    if (position >= 32) {
-        return pg_parameter_cast::context;
-    }
     const auto found = std::ranges::lower_bound(pg_function_parameter_cast_table, function, {}, &pg_function_parameter_casts::name_);
     if (found != pg_function_parameter_cast_table.end() && found->name_ == function) {
+        position = std::min(position, std::size_t{31});
         if ((found->int4_positions_ >> position) & 1U) {
             return pg_parameter_cast::int4;
         }

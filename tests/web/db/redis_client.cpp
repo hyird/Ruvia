@@ -1156,6 +1156,51 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
     });
 }
 
+TEST(Ruvia, redis_sorted_set_rank_removal_preserves_bytewise_order_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:sorted:rank\0removal"sv;
+        constexpr auto prefix = "a"sv;
+        constexpr auto binary = "a\0"sv;
+        constexpr auto high_byte = "a\x80"sv;
+
+        const auto expect_integer = [](const ruvia::redis_value& reply, std::int64_t expected) {
+            ASSERT_TRUE(reply.is_integer());
+            EXPECT_EQ(reply.integer(), expected);
+        };
+        const auto expect_empty_range = [](const ruvia::redis_value& reply) {
+            ASSERT_TRUE(reply.is_array());
+            EXPECT_TRUE(reply.array().empty());
+        };
+
+        (void)co_await redis.del(key);
+        EXPECT_EQ(co_await redis.zadd(key, 6, "upper"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, high_byte), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, binary), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, prefix), 1);
+        EXPECT_EQ(co_await redis.zadd(key, -2, "lower"), 1);
+
+        expect_integer(co_await redis.command("ZRANK", key, "lower"), 0);
+        expect_integer(co_await redis.command("ZRANK", key, binary), 2);
+        expect_integer(co_await redis.command("ZREVRANK", key, high_byte), 1);
+        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "3", "2"), 0);
+        expect_empty_range(co_await redis.command("ZRANGE", key, "3", "2"));
+        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "1", "2"), 2);
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"lower", std::string(high_byte), "upper"}));
+        EXPECT_TRUE((co_await redis.command("ZRANK", key, binary)).is_null());
+
+        // Negative ranks are relative to the remaining cardinality.
+        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "-2", "-1"), 2);
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"lower"}));
+        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "-10", "10"), 1);
+        EXPECT_FALSE(co_await redis.exists(key));
+        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "0", "-1"), 0);
+        expect_empty_range(co_await redis.command("ZRANGE", key, "0", "-1"));
+        EXPECT_TRUE((co_await redis.command("ZREVRANK", key, "lower")).is_null());
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

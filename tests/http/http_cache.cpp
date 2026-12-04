@@ -71,6 +71,19 @@ TEST(RuviaHttpPublicApi, cache_age_counts_response_delay_and_residence_without_d
     EXPECT_EQ(ruvia::compute_http_cache_age(no_headers, sent, received, received + 4), 7U);
 }
 
+TEST(RuviaHttpPublicApi, cache_age_keeps_elapsed_time_when_clock_samples_move_backward) {
+    constexpr std::time_t received{784111777};
+    const std::array headers{
+        ruvia::http_header_view{"Date", "Sun, 06 Nov 1994 08:49:42 GMT"},
+        ruvia::http_header_view{"Age", "11"},
+    };
+
+    // A future Date cannot cancel the upstream Age. A backward adjustment
+    // zeroes only the affected interval, not the other elapsed intervals.
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, received + 2, received, received + 4), 15U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, received - 2, received, received - 4), 13U);
+}
+
 TEST(RuviaHttpPublicApi, cache_age_reaches_expires_lifetime_without_age_header) {
     const std::array headers{
         ruvia::http_header_view{"Expires", "Sun, 06 Nov 1994 08:50:07 GMT"},

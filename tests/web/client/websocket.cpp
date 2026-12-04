@@ -36,6 +36,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/websocket_handshake.h"
@@ -581,6 +582,77 @@ TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
     EXPECT_TRUE(received_owned_route);
     EXPECT_TRUE(received_informational);
     EXPECT_TRUE(connected);
+}
+
+TEST(Ruvia, websocket_client_preserves_subprotocol_offer_order_and_optional_selection) {
+    constexpr std::array<std::string_view, 2> offered{"mqtt", "Redfish"};
+    constexpr std::array<std::string_view, 3> preferred{"redfish", "Redfish", "mqtt"};
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    std::exception_ptr peer_failure;
+    const auto serve = [&]() -> asio::awaitable<void> {
+        const std::span<const std::string_view> supported(preferred);
+        // First prefer Redfish over mqtt. Then support only the differently
+        // cased name, which is not in the client's offer.
+        for (const auto protocols : {supported, supported.first(1)}) {
+            auto socket = co_await peer.async_accept(asio::use_awaitable);
+            std::string request;
+            co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+            ruvia::http1_server_request_parser parsed;
+            if (!parsed.parse(request).holds<ruvia::decode_complete>()) {
+                throw std::runtime_error("invalid WebSocket handshake request");
+            }
+            std::size_t index = 0;
+            for (const auto& field : parsed.request().headers()) {
+                if (ruvia::http_ascii_equals_ignore_case(field.name(), "sec-websocket-protocol")) {
+                    const auto status = ruvia::http_visit_token_list(field.value(), ruvia::http_field_list_role::sender, [&](std::string_view protocol) {
+                        return index < offered.size() && protocol == offered[index++];
+                    });
+                    EXPECT_EQ(status, ruvia::http_field_list_parse_status::ok);
+                }
+            }
+            EXPECT_EQ(index, offered.size());
+            const auto handshake = ruvia::prepare_http1_websocket_handshake(parsed.request(), {.supported_subprotocols_ = protocols});
+            std::string response;
+            handshake.for_each_response_part([&response](std::string_view part) {
+                response.append(part);
+            });
+            co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
+        }
+    };
+    asio::co_spawn(io, serve(), [&peer_failure](std::exception_ptr failure) {
+        peer_failure = failure;
+    });
+
+    const auto run_client = [&]() -> ruvia::task<void> {
+        const std::string base_url("http://127.0.0.1:" + std::to_string(peer.local_endpoint().port()));
+        ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
+        std::exception_ptr failure;
+        try {
+            for (const auto expected : {offered.back(), std::string_view{}}) {
+                auto request = client.ref().websocket("/");
+                request.subprotocol(offered.front()).subprotocol(offered.back()).configure({.timeouts_ = {.connect_ = std::chrono::seconds(2), .read_ = std::chrono::seconds(2)}});
+                auto websocket = co_await std::move(request).connect();
+                EXPECT_TRUE(websocket.connected());
+                EXPECT_EQ(websocket.subprotocol(), expected);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        peer.close();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run_client()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    if (peer_failure) {
+        std::rethrow_exception(peer_failure);
+    }
 }
 
 // One User-Agent rule for every client: the configured agent (default "Ruvia")

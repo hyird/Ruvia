@@ -1111,6 +1111,63 @@ TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) 
     });
 }
 
+TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_with_early_hints) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        const auto request = co_await peer.next_request();
+        const auto stream_id = request.stream_id();
+        auto& connection = peer.connection();
+        constexpr std::array hints{ruvia::http_header_view{"Link", "</style.css>; rel=preload; as=style"}};
+        ruvia::http_response final;
+        final.header("Content-Length", "1");
+        final.header("Trailer", "ETag");
+        if (connection.submit_interim_response_head(stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)) != ruvia::http_submit_status::accepted ||
+            !std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(stream_id, std::move(final), ruvia::http_response_trailer_intent::present)) ||
+            connection.submit_data(stream_id, "x", ruvia::http2_end_stream::keep_open, 1).status_ != ruvia::http_data_submit_status::complete ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("scripted HTTP/2 response rejected");
+        }
+
+        co_await origin.wait_for_release();
+        constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"finished\""}};
+        if (connection.finish_response(stream_id, ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("scripted HTTP/2 trailers rejected");
+        }
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    const auto operation = [&]() -> ruvia::task<void> {
+        try {
+            auto response = co_await client.ref().get("/trailered").send();
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response.content_length(), 1U);
+            EXPECT_EQ(co_await response.body().read_text(), "x");
+            // RFC 9113 §8.1: matching Content-Length does not end the stream.
+            EXPECT_FALSE(response.body().complete());
+            EXPECT_FALSE(response.trailer("etag"));
+
+            origin.release();
+            EXPECT_FALSE(co_await response.body().read_text());
+            EXPECT_TRUE(response.body().complete());
+            EXPECT_EQ(response.trailer("etag"), "\"finished\"");
+        } catch (...) {
+            origin.release();
+            throw;
+        }
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();

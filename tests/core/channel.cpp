@@ -730,13 +730,15 @@ ruvia::task<void> verify_send_wait_admission(ruvia::worker_ref worker_value, boo
 
 ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_ref worker_value) {
     using value_type = std::unique_ptr<int>;
-    auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 1});
+    auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 2});
     auto first = std::make_unique<int>(1);
     auto second = std::make_unique<int>(2);
     auto third = std::make_unique<int>(3);
+    auto fourth = std::make_unique<int>(4);
     const auto* first_identity = first.get();
     const auto* second_identity = second.get();
     const auto* third_identity = third.get();
+    const auto* fourth_identity = fourth.get();
 
     const ruvia::operation_options bounds{.timeout_ = std::chrono::seconds(1)};
     std::optional<ruvia::wait_result<value_type>> handed_off;
@@ -746,13 +748,14 @@ ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_re
         result.emplace(co_await rx.receive(bounds));
     }(receiver, bounds, handed_off));
 
-    // The first send claims the suspended receiver; the second fills the
-    // buffer before that receiver can resume. The third must wait for space.
+    // The first send claims the suspended receiver; the next two fill the
+    // buffer before that receiver can resume. The fourth must wait for space.
     EXPECT_TRUE(sender.send(std::move(first)).accepted());
     EXPECT_TRUE(sender.send(std::move(second)).accepted());
+    EXPECT_TRUE(sender.send(std::move(third)).accepted());
     scope.spawn([](const auto& tx, auto value, auto bounds, auto& result) -> ruvia::task<void> {
         result.emplace(co_await tx.send_wait(std::move(value), bounds));
-    }(sender, std::move(third), bounds, rejected));
+    }(sender, std::move(fourth), bounds, rejected));
     EXPECT_FALSE(handed_off.has_value());
     EXPECT_FALSE(rejected.has_value());
     sender.close();
@@ -765,19 +768,21 @@ ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_re
         ADD_FAILURE() << "close lost a value already assigned to the receiver";
     }
     if (rejected && rejected->status() == ruvia::channel_send_status::closed) {
-        EXPECT_EQ(std::move(*rejected).take_rejected().get(), third_identity);
+        EXPECT_EQ(std::move(*rejected).take_rejected().get(), fourth_identity);
     } else {
         ADD_FAILURE() << "close did not reject the waiting send";
     }
 
-    // Both receives must complete without waiting, even if close or drain
-    // regresses. An already-available value takes precedence over the bound.
+    // Use an expired deadline so a missing value or closure cannot hang.
+    // Already queued values must still take precedence and drain in FIFO order.
     const ruvia::operation_options immediate{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})};
-    auto buffered = co_await receiver.receive(immediate);
-    if (buffered.has_value()) {
-        EXPECT_EQ(std::move(buffered).take_value().get(), second_identity);
-    } else {
-        ADD_FAILURE() << "close lost the buffered value";
+    for (const auto* expected : {second_identity, third_identity}) {
+        auto buffered = co_await receiver.receive(immediate);
+        if (buffered.has_value()) {
+            EXPECT_EQ(std::move(buffered).take_value().get(), expected);
+        } else {
+            ADD_FAILURE() << "close lost a buffered value";
+        }
     }
     EXPECT_EQ((co_await receiver.receive(immediate)).status(), ruvia::wait_status::closed);
 }
@@ -808,12 +813,21 @@ ruvia::task<void> verify_close_or_release_with_pending_receive(ruvia::worker_ref
 }
 
 ruvia::task<void> verify_buffered_receive_and_send_wait_cancellation(ruvia::worker_ref worker) {
+    using value_type = std::unique_ptr<int>;
     using ruvia::channel_send_status;
     using ruvia::wait_status;
     for (const bool stop_before_admission : {true, false}) {
         SCOPED_TRACE(stop_before_admission ? "stop before slot reservation" : "stop after slot reservation");
-        auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 2});
-        if (!sender.send(1).accepted() || !sender.send(2).accepted()) {
+        auto [sender, receiver] = ruvia::make_channel<value_type>(worker, {.capacity_ = 2});
+        auto first_payload = std::make_unique<int>(1);
+        auto buffered_payload = std::make_unique<int>(2);
+        auto stopped_payload = std::make_unique<int>(3);
+        auto next_payload = std::make_unique<int>(4);
+        const auto* first_identity = first_payload.get();
+        const auto* buffered_identity = buffered_payload.get();
+        const auto* stopped_identity = stopped_payload.get();
+        const auto* next_identity = next_payload.get();
+        if (!sender.send(std::move(first_payload)).accepted() || !sender.send(std::move(buffered_payload)).accepted()) {
             ADD_FAILURE() << "could not fill the channel";
             co_return;
         }
@@ -821,17 +835,17 @@ ruvia::task<void> verify_buffered_receive_and_send_wait_cancellation(ruvia::work
         receive_stop.request_stop();
         ruvia::stop_source send_stop;
         const ruvia::operation_options bounds{.timeout_ = std::chrono::seconds(1)};
-        std::optional<ruvia::channel_send_result<int>> stopped_send;
+        std::optional<ruvia::channel_send_result<value_type>> stopped_send;
         std::optional<channel_send_status> next_send;
         int next_completions = 0;
         ruvia::task_scope scope(worker);
-        scope.spawn([](const auto& tx, auto options, auto& outcome) -> ruvia::task<void> {
-            outcome.emplace(co_await tx.send_wait(3, std::move(options)));
-        }(sender, ruvia::operation_options{.timeout_ = bounds.timeout_, .stop_token_ = send_stop.token()}, stopped_send));
-        scope.spawn([](const auto& tx, auto options, auto& status, int& completions) -> ruvia::task<void> {
-            status = (co_await tx.send_wait(4, options)).status();
+        scope.spawn([](const auto& tx, auto value, auto options, auto& outcome) -> ruvia::task<void> {
+            outcome.emplace(co_await tx.send_wait(std::move(value), std::move(options)));
+        }(sender, std::move(stopped_payload), ruvia::operation_options{.timeout_ = bounds.timeout_, .stop_token_ = send_stop.token()}, stopped_send));
+        scope.spawn([](const auto& tx, auto value, auto options, auto& status, int& completions) -> ruvia::task<void> {
+            status = (co_await tx.send_wait(std::move(value), options)).status();
             ++completions;
-        }(sender, bounds, next_send, next_completions));
+        }(sender, std::move(next_payload), bounds, next_send, next_completions));
         EXPECT_FALSE(stopped_send.has_value());
         EXPECT_FALSE(next_send.has_value());
 
@@ -841,25 +855,29 @@ ruvia::task<void> verify_buffered_receive_and_send_wait_cancellation(ruvia::work
         // A buffered value wins over an already stopped receive token. The
         // released slot admits a waiting sender, but cannot resume it inline.
         const auto first = co_await receiver.receive({.stop_token_ = receive_stop.token()});
-        EXPECT_EQ(first.has_value() ? first.value() : -1, 1);
+        EXPECT_EQ(first.has_value() ? first.value().get() : nullptr, first_identity);
         EXPECT_FALSE(stopped_send.has_value());
         if (!stop_before_admission) {
             send_stop.request_stop();
         }
         const auto buffered = co_await receiver.receive({.stop_token_ = receive_stop.token()});
-        EXPECT_EQ(buffered.has_value() ? buffered.value() : -1, 2);
+        EXPECT_EQ(buffered.has_value() ? buffered.value().get() : nullptr, buffered_identity);
 
         if (!stop_before_admission) {
             const auto admitted = co_await receiver.receive(bounds);
-            EXPECT_EQ(admitted.has_value() ? admitted.value() : -1, 3);
+            EXPECT_EQ(admitted.has_value() ? admitted.value().get() : nullptr, stopped_identity);
         }
         const auto next = co_await receiver.receive(bounds);
-        EXPECT_EQ(next.has_value() ? next.value() : -1, 4);
+        EXPECT_EQ(next.has_value() ? next.value().get() : nullptr, next_identity);
         co_await scope.join();
 
         EXPECT_TRUE(stopped_send && stopped_send->status() == (stop_before_admission ? channel_send_status::cancelled : channel_send_status::sent));
         if (stop_before_admission) {
-            EXPECT_EQ(stopped_send && stopped_send->rejected() ? *stopped_send->rejected() : -1, 3);
+            if (stopped_send && stopped_send->rejected()) {
+                EXPECT_EQ(std::move(*stopped_send).take_rejected().get(), stopped_identity);
+            } else {
+                ADD_FAILURE() << "cancelled send did not return its payload";
+            }
         }
         EXPECT_EQ(next_send, channel_send_status::sent);
         EXPECT_EQ(next_completions, 1);

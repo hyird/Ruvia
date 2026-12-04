@@ -1465,6 +1465,70 @@ TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_displ
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_ranges_keep_canonical_native_text) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT span AS \"Native Range\", spans AS \"Native Multirange\" "
+        "FROM (VALUES (0, '[1,3]'::int4range, $1::int4multirange), "
+        "(1, NULL, NULL), (2, '(3,4)'::int4range, '{}'::int4multirange), "
+        "(3, '(,0]'::int4range, '{[10,),(,0]}'::int4multirange)) AS samples(pos, span, spans) ORDER BY pos";
+    constexpr std::string_view input = "{[8,9],(0,2],[3,4)}";
+    constexpr std::array<std::string_view, 2> names{"Native Range", "Native Multirange"};
+    using text_fields = std::array<std::optional<std::string_view>, 2>;
+    constexpr std::array expected{
+        text_fields{"[1,4)", "{[1,4),[8,10)}"},
+        text_fields{std::nullopt, std::nullopt},
+        text_fields{"empty", "{}"},
+        text_fields{"(,1)", "{(,1),[10,)}"},
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_row = [&](const db_row& row, std::size_t pos) {
+            SCOPED_TRACE(pos);
+            for (std::size_t column = 0; column < names.size(); ++column) {
+                SCOPED_TRACE(names[column]);
+                const auto& field = row[names[column]];
+                const auto text = expected[pos][column];
+                EXPECT_EQ(field.type(), text ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.as<std::string_view>(), text);
+            }
+        };
+        for (int execution = 0; execution < 3; ++execution) {
+            const auto rows = co_await db.query(sql, input);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t pos = 0; pos < std::min(rows.size(), expected.size()); ++pos) {
+                check_row(rows[pos], pos);
+            }
+        }
+        auto stream = co_await db.query_stream(sql, input);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t pos = 0; pos < expected.size(); ++pos) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Missing streamed range row " << pos;
+                co_return;
+            }
+            check_row(*row, pos);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

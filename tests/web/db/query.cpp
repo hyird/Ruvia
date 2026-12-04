@@ -254,6 +254,33 @@ TEST_P(pg_query_live_test, resolves_bound_values_for_pg_typeof) {
     });
 }
 
+TEST_P(pg_query_live_test, resolves_postgresql_variadic_arguments_past_the_first_32) {
+    exercise([](db_executor& db) -> task<void> {
+        std::vector<db_expr> parts;
+        std::string combined;
+        std::string joined;
+        for (int number = 1; number <= 35; ++number) {
+            parts.push_back(db_expr::value(number));
+            if (number > 1) {
+                joined += ':';
+            }
+            const auto text = std::to_string(number);
+            combined += text;
+            joined += text;
+        }
+        db_query query;
+        query.add_select(db_expr::call("concat", std::span<const db_expr>(parts)).as("combined"));
+        parts.insert(parts.begin(), db_expr::value(":"));
+        query.add_select(db_expr::call("concat_ws", std::span<const db_expr>(parts)).as("joined"));
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            EXPECT_EQ(rows.front()["combined"].value(), combined);
+            EXPECT_EQ(rows.front()["joined"].value(), joined);
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
     exercise([](db_executor& db) -> task<void> {
         (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_samples (row_id BIGINT NOT NULL, amount BIGINT, accepted BOOLEAN)");
