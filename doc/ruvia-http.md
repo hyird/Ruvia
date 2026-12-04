@@ -5045,6 +5045,7 @@ bool weaken_http_cache_etag(editable_http_headers headers);
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
 - **304 准入**：`merge_http_304_response_headers` 先检查校验器、编码与 Connection 语法/预算；拒绝返回 `false` 且不修改缓存，成功才执行上述合并并返回 `true`。
+- **重算年龄**：合并成功使用验证响应的 `Age`；验证响应未提供可合并的 `Age` 时移除旧值，避免把旧响应的年龄算进新一次验证（RFC 9111 §§4.2.3、5.1）。
 
 ### 9.2 `"ruvia/http_representation.h"`
 <a id="api-http-representation-h"></a>
@@ -7785,7 +7786,7 @@ HTTP/2 与 HTTP/3 引擎以完全对称的五个查询命名并实现排空状�
 | `peer_draining()` | 收到了合法的对端 GOAWAY |
 | `draining()` | `local_draining() \|\| peer_draining()` |
 | `drain_final()` | 本端最终 GOAWAY 已排队（`finish_drain()`、客户端 `begin_drain()` 或 HTTP/2 服务端往返完成）**或**收到合法对端 GOAWAY；不再接纳新的对端流 |
-| `drained()` | `drain_final()` 且不再跟踪任何流（HTTP/2：所有打开的流与尚待归还 DATA 凭证的流；HTTP/3：所有打开的请求流，且在本地服务端 `finish_drain()` 后满足 `nghttp3_conn_is_drained2()`） |
+| `drained()` | `drain_final()` 且排空完成；各版本还需满足各自的 [HTTP/2](#api-http2-connection-h) / [HTTP/3](#api-http3-connection-h) 条件 |
 
 ### 11.2 `"ruvia/http2_frame.h"`
 <a id="api-http2-frame-h"></a>
@@ -9151,7 +9152,7 @@ public:
 | `peer_draining()` | 收到合法对端 GOAWAY 后为 `true`。 |
 | `draining()` | `local_draining() \|\| peer_draining()`。 |
 | `drain_final()` | 本端最终 GOAWAY 已排队（`finish_drain()` 或客户端 `begin_drain()`）**或**收到合法对端 GOAWAY 后为 `true`。 |
-| `drained()` | `drain_final()` 且不再跟踪任何打开请求流（在本地服务端 `finish_drain()` 后同时满足 `nghttp3_conn_is_drained2()` 非零）。 |
+| `drained()` | `drain_final()`、无打开的请求流且排队的 ORIGIN 已全部交给 QUIC，不等待 ACK；本地服务端 `finish_drain()` 后还须满足 `nghttp3_conn_is_drained2()` 非零。 |
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 
 服务端对每个收到的请求头、客户端对每个响应头与 trailer 字段节进行校验；畸形消息是 `H3_MESSAGE_ERROR` 流错误（RFC 9114 §4.1.2），编解码器以本地 STOP_SENDING 与 RESET_STREAM 传输动作回应，驱动无需自行重置。核心校验 Content-Length 与实际字节数及终结的一致性。
@@ -10094,7 +10095,7 @@ public:
 | 构造函数 | 校验选项：`max_buffered_input_bytes_` 为 0、`role_` 不是合法枚举值、`compression_` 窗口位越界、`client` 角色缺少 `mask_key_generator_` 时抛 `std::invalid_argument` |
 | `feed(input)` | 追加输入。`input` 可以借用上一事件的负载：回收已消费输入前先取必要快照。返回 [`websocket_feed_status`](#api-websocket-connection-h)。右值拥有型字符串重载删除（避免在复制前就已失效的临时对象被误当作稳定输入） |
 | `next_event()` | 解析下一事件：完整消息、Ping、Pong、Close、协议错误或传输结束；输入不足返回 `std::nullopt` 并更新 `needed_input_bytes()`。自动排队 Pong 与 Close 应答；协议违规时排队对应 Close 并返回 `protocol_error()` 事件。只能对左值调用，事件借用连接（`RUVIA_LIFETIMEBOUND`） |
-| `needed_input_bytes()` | 每次 `next_event()` 开始时清零；该调用因输入不足返回 `std::nullopt` 时，设为解析当前帧还缺少的字节数。因此 0 表示上次 `next_event()` 不是因输入不足而返回 |
+| `needed_input_bytes()` | 每次 `next_event()` 开始时清零；已知完整帧头但缺少帧内容时，返回尚缺的字节数。帧头不完整时返回 0，仍需更多输入。 |
 | `output_plan()` | 当前待写输出，见 `websocket_output_plan`；只能对左值调用 |
 | `consume_output(bytes)` | 确认传输已写出 `bytes` 字节（先 `bytes()` 后 `borrowed_bytes()`），推进输出游标并计入 `bytes_sent()`；写完全部自有字节时释放超过 16 KiB 保留量的存储。全部输出确认后返回 `drained` 并推进关闭阶段：本端 Close 已排队则进入 `awaiting_peer_close`；最终输出（关闭握手后服务端的输出）写完则进入传输结束（`output_plan().disposition()` 为 `end_transport`）；客户端关闭握手应答写完则进入 `awaiting_peer_eof`。传输结束或已关闭后确认 0 字节返回 `drained`。超出待发总量返回 `out_of_range` 且不变 |
 | `commit_transport_end()` | 驱动已按 `end_transport` 结束传输后调用，连接进入已关闭状态 |

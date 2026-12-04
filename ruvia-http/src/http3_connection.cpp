@@ -531,7 +531,7 @@ bool http3_connection::drained() const noexcept {
         return false;
     }
     if (impl_->role_ == http_connection_role::server) {
-        return impl_->final_goaway_submitted_ && nghttp3_conn_is_drained2(impl_->connection_) != 0;
+        return impl_->final_goaway_submitted_ && impl_->control_output_.flushed() && nghttp3_conn_is_drained2(impl_->connection_) != 0;
     }
     return true;
 }

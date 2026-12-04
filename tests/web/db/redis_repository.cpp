@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <future>
@@ -486,6 +488,82 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
         // Insert and delete are distinct scripts.
         EXPECT_TRUE(commands[0][1] != commands[stride][1]);
     }
+}
+
+TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
+    using namespace std::chrono_literals;
+
+    const auto* port_text = std::getenv("RUVIA_REDIS_REPOSITORY_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_REPOSITORY_PORT to an isolated Redis with Search";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& io = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io);
+    ruvia::redis_config config;
+    config.host_ = "127.0.0.1";
+    config.port_ = port;
+    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
+    config.pool_size_per_worker_ = 1;
+    ruvia::redis_client client(worker.loop(), config);
+    const auto mapping = ruvia::redis_search_mapping::create<test_redis_user>({
+        .indexes_ = {
+            {.column_ = "name", .kind_ = redis_index_kind::tag},
+            {.column_ = "role", .kind_ = redis_index_kind::tag},
+            {.column_ = "score", .kind_ = redis_index_kind::numeric},
+        },
+    });
+    ruvia::test::drive_backend_client(worker.attachment(), client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr std::string_view id = "茶-🍵";
+        constexpr std::string_view name = "Étagère 東京";
+        constexpr std::string_view next_name = "Récolte 台北";
+        constexpr double score = -0.12345678912345678;
+        const auto repository = connected.redis().repository<test_redis_user>(mapping);
+        co_await repository.create_index();
+
+        auto user = make_user(id);
+        user.set<"name">(name).set<"role">("").set<"score">(score);
+        EXPECT_EQ((co_await repository.insert(user, {.ttl_ = 5min})).affected_entities(), 1U);
+        test_redis_user duplicate;
+        duplicate.set<"id">(id).set<"name">(next_name);
+        try {
+            EXPECT_EQ((co_await repository.insert(duplicate, {.persist_ = true})).affected_entities(), 0U);
+        } catch (const ruvia::redis_error& error_value) {
+            ADD_FAILURE() << error_value.what();
+        }
+        EXPECT_EQ((co_await repository.ttl_by_id(id)).state(), ruvia::redis_ttl_state::expiring);
+        const auto original = co_await repository.find_first({
+            .where_ = (test_redis_user::column<"name">() == name) && (test_redis_user::column<"score">() == score),
+        });
+        EXPECT_TRUE(original.has_value());
+        if (original) {
+            EXPECT_EQ(original->get<"id">().view(), id);
+            EXPECT_EQ(original->get<"score">(), score);
+            EXPECT_TRUE(original->has_value<"role">() && original->get<"role">().empty());
+        }
+
+        test_redis_user changes;
+        changes.set<"name">(next_name).set_null<"role">();
+        EXPECT_EQ((co_await repository.update_by_id(id, changes)).affected_entities(), 1U);
+        const auto updated = co_await repository.find_first({
+            .where_ = (test_redis_user::column<"name">() == next_name) && test_redis_user::column<"role">().is_null(),
+        });
+        EXPECT_TRUE(updated.has_value());
+        if (updated) {
+            EXPECT_EQ(updated->get<"name">(), next_name);
+            EXPECT_EQ(updated->get<"score">(), score);
+            EXPECT_TRUE(updated->is_null<"role">());
+        }
+        EXPECT_EQ((co_await repository.delete_by_id(id)).affected_entities(), 1U);
+        EXPECT_EQ((co_await repository.update_by_id(id, changes)).affected_entities(), 0U);
+        co_await repository.drop_index();
+    });
 }
 
 TEST(Ruvia, redis_repository_script_reload_shares_the_operation_timeout) {

@@ -959,8 +959,11 @@ struct cache_validator_fields final {
 // the lines are written back in order.
 template <typename line_range_type>
 void replace_stored_304_fields(editable_http_headers stored_headers, const line_range_type& replacements) {
+    // Age measures time since the most recent origin validation, so the
+    // previously stored value cannot survive an Age-less 304.
+    stored_headers.remove("Age");
     for (const auto& line : replacements) {
-        if (!line.repeated_) {
+        if (!line.repeated_ && !http_ascii_equals_ignore_case(line.name_, "Age")) {
             stored_headers.remove(line.name_);
         }
     }
@@ -1078,6 +1081,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     }
     const auto planned = overflow_lines.empty() ? std::span<const planned_304_line>(inline_lines.data(), inline_count) : std::span<const planned_304_line>(overflow_lines);
     if (planned.empty()) {
+        replace_stored_304_fields(cached_headers, planned);
         return true;
     }
     if (header_range_overlaps(cached_headers.headers(), planned)) {

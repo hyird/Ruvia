@@ -56,12 +56,12 @@ struct http3_withheld_acknowledgement final {
 // retain borrowed DATA views. Returns false on any codec failure or when the
 // source never runs dry within the iteration bound.
 template <typename event_consumer_type>
-[[nodiscard]] bool relay_http3(http3_connection& source, http3_connection& destination, event_consumer_type&& consume, std::uint64_t& timestamp, std::vector<http3_withheld_acknowledgement>* withheld = nullptr) {
+[[nodiscard]] bool relay_http3(http3_connection& source, http3_connection& destination, event_consumer_type&& consume, std::uint64_t& timestamp, std::vector<http3_withheld_acknowledgement>* withheld = nullptr, std::size_t max_output_bytes = 64 * 1024) {
     constexpr int max_outputs = 4096;
     http3_stream_output output;
     std::vector<std::byte> input;
     for (int iteration = 0; iteration < max_outputs; ++iteration) {
-        const auto produced = source.peek_output(64 * 1024, output);
+        const auto produced = source.peek_output(max_output_bytes, output);
         if (produced.status_ == http3_transport_status::would_block) {
             return true;
         }
@@ -1208,6 +1208,85 @@ TEST(Ruvia, http3_origin_frame_advertises_initial_and_dynamic_origins) {
         }
         EXPECT_TRUE(client_log.origins_[1].empty());
     }
+}
+
+TEST(Ruvia, http3_fragmented_origin_frames_share_control_ack_budget) {
+    constexpr std::array<std::string_view, 1> initial_origins{"https://initial.example.test"};
+    constexpr std::array<std::string_view, 3> dynamic_origins{"https://example.test", "https://api.example.test:8443", "https://cdn.example.test"};
+    constexpr auto payload_size = 2 * dynamic_origins.size() + dynamic_origins[0].size() + dynamic_origins[1].size() + dynamic_origins[2].size();
+    // One type byte and a two-byte length for the list, then a two-byte empty frame.
+    constexpr auto output_budget = 3 + payload_size + 2;
+    constexpr ruvia::http_stream_id server_control_stream = 3;
+    ruvia::test::http3_peers peers({.max_stream_output_bytes_ = output_budget, .origins_ = initial_origins});
+    ASSERT_TRUE(peers.bind());
+    ASSERT_EQ(peers.server_.submit_origin_advertisement(dynamic_origins), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+
+    ruvia::test::http3_event_log client_log;
+    std::vector<ruvia::test::http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(ruvia::test::relay_http3(peers.server_, peers.client_, client_log, peers.timestamp_, &withheld, 1));
+    ASSERT_TRUE(peers.client_.peer_settings().has_value());
+    const std::vector<std::string> initial(initial_origins.begin(), initial_origins.end());
+    const std::vector<std::string> dynamic(dynamic_origins.begin(), dynamic_origins.end());
+    EXPECT_EQ(client_log.origins_, (std::vector<std::vector<std::string>>{initial, dynamic, {}}));
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::backpressured);
+
+    std::size_t control_bytes = 0;
+    for (const auto& acknowledgement : withheld) {
+        if (acknowledgement.stream_id_ == server_control_stream) {
+            control_bytes += acknowledgement.bytes_;
+        } else {
+            ASSERT_EQ(peers.server_.acknowledge_output(acknowledgement.stream_id_, acknowledgement.bytes_), ruvia::http3_transport_status::accepted);
+        }
+    }
+    // This wire ACK spans both nghttp3's control bytes and the first byte
+    // of the dynamic ORIGIN. It cannot free enough space for an empty frame.
+    ASSERT_GT(control_bytes, output_budget);
+    ASSERT_EQ(peers.server_.acknowledge_output(server_control_stream, control_bytes - output_budget + 1), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::backpressured);
+    ASSERT_EQ(peers.server_.acknowledge_output(server_control_stream, output_budget - 1), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.submit_origin_advertisement(dynamic_origins), ruvia::http_submit_status::accepted);
+    client_log.clear();
+    ASSERT_TRUE(peers.to_client(client_log));
+    EXPECT_EQ(client_log.origins_, (std::vector<std::vector<std::string>>{dynamic}));
+}
+
+TEST(Ruvia, http3_origin_drain_waits_for_queued_control_output) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log client_log;
+    ruvia::test::http3_event_log server_log;
+    ASSERT_TRUE(peers.to_client(client_log));
+    ASSERT_TRUE(peers.to_server(server_log));
+
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
+    constexpr ruvia::http_stream_id server_control_stream = 3;
+    std::size_t committed_bytes = 0;
+    for (; committed_bytes < 64; ++committed_bytes) {
+        ruvia::http3_stream_output output;
+        const auto offered = peers.server_.peek_output(64, output);
+        if (offered.status_ == ruvia::http3_transport_status::would_block) {
+            break;
+        }
+        ASSERT_EQ(offered.status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(output.stream_id_, server_control_stream);
+        ASSERT_FALSE(output.buffers_[0].empty());
+        // QUIC accepts just the first byte of the offer, without an ACK yet.
+        ASSERT_EQ(peers.server_.commit_output(server_control_stream, 1), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(peers.client_.read_stream(server_control_stream, output.buffers_[0].first(1), false, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+        while (auto event = peers.client_.next_event()) {
+            client_log(*event);
+        }
+        if (client_log.origins_.empty() || client_log.goaways_.empty()) {
+            EXPECT_FALSE(peers.server_.drained());
+        }
+    }
+    ASSERT_EQ(client_log.goaways_.size(), 1);
+    ASSERT_EQ(client_log.origins_.size(), 1);
+    EXPECT_TRUE(client_log.origins_.front().empty());
+    EXPECT_TRUE(peers.server_.drained());
+    ASSERT_EQ(peers.server_.acknowledge_output(server_control_stream, committed_bytes), ruvia::http3_transport_status::accepted);
 }
 
 TEST(Ruvia, http3_priority_headers_and_priority_update_frames_reprioritize_streams) {

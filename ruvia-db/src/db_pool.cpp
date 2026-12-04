@@ -672,9 +672,8 @@ task<void> db_pool<driver_type>::retire_failed_transaction_slot(std::size_t inde
 // A statement inside an open transaction runs on the slot the transaction
 // already holds, so it neither acquires nor releases one -- unless it fails:
 // a transaction without an active savepoint retires and gives the slot back,
-// whereas an active savepoint keeps a drained connection open on command_failed
-// so ROLLBACK TO SAVEPOINT can recover it. The lease deadline fails it like any
-// other failure.
+// whereas a recoverable command failure keeps the lease only when the server
+// still has a transaction that ROLLBACK TO SAVEPOINT can recover.
 template <typename driver_type>
 template <typename result_type>
 task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t index, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement, bool keep_on_command_failure, bool* lease_kept) {
@@ -685,12 +684,14 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
     std::exception_ptr failure;
+    operation_deadline command_timeout;
     try {
         enter_lease_operation(index);
         if (!slot(index).connected_) {
             co_await connect_slot(index, timeout);
         }
-        auto result_value = co_await statement(*this, index, sql, std::span<const db_value>(params), timeout.constrained_by(config_.command_timeout_));
+        command_timeout = timeout.constrained_by(config_.command_timeout_);
+        auto result_value = co_await statement(*this, index, sql, std::span<const db_value>(params), command_timeout);
         leave_lease_operation(index);
         co_return result_value;
     } catch (...) {
@@ -699,24 +700,42 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
     std::string().swap(sql);
     std::vector<db_value>().swap(params);
     if (keep_on_command_failure && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
-        bool lease_expired = false;
+        std::optional<bool> transaction_open = true;
         try {
-            leave_lease_operation(index);
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                // ERR packets do not report transaction status. InnoDB can
+                // roll back the entire transaction on a deadlock or timeout.
+                transaction_open.reset();
+                if (!command_timeout.expired()) {
+                    leases_.throw_if_aborted(index);
+                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout);
+                    transaction_open = rows.front()[std::size_t{0}].template as<bool>().value();
+                }
+            }
+            if (transaction_open.has_value()) {
+                leave_lease_operation(index);
+            }
         } catch (...) {
-            failure = std::current_exception();
-            lease_expired = true;
+            if (transaction_open.has_value()) {
+                failure = std::current_exception();
+            }
+            transaction_open.reset();
         }
-        if (!lease_expired) {
+        if (transaction_open.value_or(false)) {
             if (lease_kept != nullptr) {
                 *lease_kept = true;
             }
             std::rethrow_exception(failure);
         }
-    }
-    try {
-        co_await retire_failed_transaction_slot(index, timeout, failure);
-    } catch (...) {
-        close_slot(index);
+        if (!transaction_open.has_value()) {
+            close_slot(index);
+        }
+    } else {
+        try {
+            co_await retire_failed_transaction_slot(index, timeout, failure);
+        } catch (...) {
+            close_slot(index);
+        }
     }
     cancellation.finish();
     release_slot(index);

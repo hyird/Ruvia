@@ -641,8 +641,9 @@ public:
     // True once this endpoint's final GOAWAY was queued (finish_drain() or
     // client begin_drain()), or a valid peer GOAWAY arrived.
     [[nodiscard]] bool drain_final() const noexcept;
-    // drain_final() and no tracked request stream remains (and, after local
-    // server finish_drain(), nghttp3_conn_is_drained2() is nonzero).
+    // drain_final() and no tracked request stream remains. A server also
+    // requires its final GOAWAY and queued control frames, including ORIGIN,
+    // to have been accepted by QUIC, but does not wait for acknowledgements.
     [[nodiscard]] bool drained() const noexcept;
     [[nodiscard]] std::optional<http3_error_code> connection_error() const noexcept;
 

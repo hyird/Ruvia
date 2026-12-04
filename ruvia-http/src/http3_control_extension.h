@@ -62,6 +62,10 @@ public:
         return shutdown_;
     }
 
+    [[nodiscard]] bool flushed() const noexcept {
+        return unwritten_bytes_ == 0;
+    }
+
 private:
     void acknowledge_frames(std::size_t bytes) noexcept;
     void reset() noexcept;

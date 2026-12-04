@@ -50,16 +50,24 @@ detail::http_client_response_state& require_response_body_state(detail::http_cli
     return *state_value;
 }
 
+[[nodiscard]] bool digest_of_original_bytes(std::string_view name, bool decoded) noexcept {
+    // Both content and representation digests cover the coded bytes (RFC 9530
+    // §§2–3, §6.5). A forwarder cannot reuse them for its decoded output.
+    return decoded &&
+        (http_ascii_equals_ignore_case(name, "Content-Digest") || http_ascii_equals_ignore_case(name, "Repr-Digest") ||
+            http_ascii_equals_ignore_case(name, "Content-MD5") || http_ascii_equals_ignore_case(name, "Digest"));
+}
+
 // Trailer names describe the outgoing trailer section. Reannounce only the
 // names that can survive forwarding, leaving the writer to drop the field
 // when the selected framing cannot carry trailers (RFC 9110 §6.6.2, §7.6.1).
-void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, bool& announced) {
+void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, bool decoded, bool& announced) {
     std::string_view prefix;
     std::string filtered;
     bool gap = false;
     bool valid = true;
     http_visit_comma_separated_quoted_field_items(value, [&](std::string_view name) {
-        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated)) {
+        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || digest_of_original_bytes(name, decoded)) {
             gap = !prefix.empty();
         } else if (!is_valid_http_header_name(name)) {
             valid = false;
@@ -115,11 +123,11 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         }
         if (http_ascii_equals_ignore_case(name, "trailer")) {
             if (!nominated.contains(name)) {
-                announce_forwarded_trailers(staged, field->value(), nominated, announced_trailers);
+                announce_forwarded_trailers(staged, field->value(), nominated, state.body_decoded_, announced_trailers);
             }
             continue;
         }
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated)) {
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !digest_of_original_bytes(name, state.body_decoded_)) {
             const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
                 return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
             });
@@ -172,7 +180,7 @@ std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::
     }
     const auto etag = state.body_decoded_ ? find_unique_http_header(state.trailers_, "etag") : http_unique_field_lookup{};
     for (const auto& field : state.trailers_) {
-        if (is_http_hop_by_hop_trailer_field(field.name(), nominated)) {
+        if (is_http_hop_by_hop_trailer_field(field.name(), nominated) || digest_of_original_bytes(field.name(), state.body_decoded_)) {
             continue;
         }
         if (state.body_decoded_ && http_ascii_equals_ignore_case(field.name(), "etag")) {

@@ -1683,6 +1683,52 @@ TEST(Ruvia, http_capsule_retention_skips_dropped_capsules_beyond_the_length_limi
     }
 }
 
+TEST(Ruvia, http_udp_capsule_delivers_fragmented_empty_datagram_in_order) {
+    // A GREASE capsule, "up", then half of the empty packet's two-byte Context ID 0.
+    constexpr char first[] = "\x17\x00\x00\x03\x00up\x00\x02\x40";
+    // Finish the empty packet, skip a GREASE capsule and Context ID 66, then deliver "z".
+    constexpr char second[] = "\x00\x36\x02ok\x00\x02\x40\x42\x00\x02\x00z";
+    const auto prefix = ruvia::as_bytes(std::string_view(first, sizeof(first) - 1));
+    const auto suffix = ruvia::as_bytes(std::string_view(second, sizeof(second) - 1));
+    constexpr auto mode = ruvia::http_datagram_mode::connect_udp;
+    constexpr auto retention = ruvia::http_capsule_retention::udp_payloads;
+    ruvia::http_capsule_decoder decoder;
+    ruvia::http_datagram_session session;
+    std::string value;
+    std::vector<std::string> received;
+    const auto collect = [&](ruvia::http_capsule_event&& event) {
+        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
+        if (!event.payload_.empty()) {
+            value.append(ruvia::as_chars(event.payload_));
+        }
+        if (event.end_capsule_) {
+            const auto result_value = session.receive_datagram(mode, ruvia::as_bytes(std::string_view(value)));
+            ASSERT_EQ(result_value.index(), 0u);
+            const auto& payload = std::get<0>(result_value);
+            ASSERT_TRUE(payload.has_value());
+            received.emplace_back(ruvia::as_chars(*payload));
+            value.clear();
+        }
+    };
+
+    const auto initial = decoder.feed(prefix, false, collect, retention);
+    ASSERT_TRUE(initial.holds<ruvia::decode_need_input>());
+    EXPECT_EQ(initial.consumed_bytes(), prefix.size());
+    EXPECT_EQ(received, (std::vector<std::string>{"up"}));
+
+    const auto empty = decoder.feed_one(suffix, true, collect, retention);
+    ASSERT_TRUE(empty.holds<ruvia::http_capsule_boundary>());
+    ASSERT_EQ(empty.consumed_bytes(), std::size_t{1});
+    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+    EXPECT_EQ(received, (std::vector<std::string>{"up", ""}));
+
+    const auto last = decoder.feed_one(suffix.subspan(empty.consumed_bytes()), true, collect, retention);
+    ASSERT_TRUE(last.holds<ruvia::http_capsule_boundary>());
+    EXPECT_EQ(last.consumed_bytes(), suffix.size() - empty.consumed_bytes());
+    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    EXPECT_EQ(received, (std::vector<std::string>{"up", "", "z"}));
+}
+
 TEST(Ruvia, http_datagram_capsule_channel_frames_opaque_payloads_and_obeys_half_close) {
     ruvia::http_datagram_session session;
     const std::string_view opaque("\1\0\xff", 3);

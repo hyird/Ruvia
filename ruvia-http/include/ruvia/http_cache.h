@@ -197,7 +197,9 @@ public:
     }
     const cache_control& control() const&& = delete;
     [[nodiscard]] cache_control take_control() && noexcept {
-        return std::exchange(value_, {});
+        auto result = std::move(value_);
+        reset();
+        return result;
     }
     cache_control take_control() & = delete;
 

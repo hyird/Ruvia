@@ -4,12 +4,14 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 
 #include "ruvia/borrowed_text.h"
@@ -98,10 +100,7 @@ public:
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
     [[nodiscard]] http_capsule_feed_result feed(byte_view input, bool fin, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
-        auto& target = visitor;
-        return feed(input, fin, +[](void* context, http_capsule_event event) {
-            (*static_cast<std::remove_reference_t<visitor_type>*>(context))(event);
-        }, std::addressof(target), retention);
+        return feed_visitor(input, fin, visitor, false, retention);
     }
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
@@ -116,16 +115,25 @@ public:
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
     [[nodiscard]] http_capsule_feed_result feed_one(byte_view input, bool fin, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
-        auto& target = visitor;
-        return feed_one(input, fin, +[](void* context, http_capsule_event event) {
-            (*static_cast<std::remove_reference_t<visitor_type>*>(context))(event);
-        }, std::addressof(target), retention);
+        return feed_visitor(input, fin, visitor, true, retention);
     }
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
     http_capsule_feed_result feed_one(byte_view, bool, visitor_type&&, http_capsule_retention = http_capsule_retention::all) && = delete;
 
 private:
+    template <typename visitor_type>
+    [[nodiscard]] http_capsule_feed_result feed_visitor(byte_view input, bool fin, visitor_type& visitor, bool one, http_capsule_retention retention) {
+        if constexpr (std::is_function_v<visitor_type>) {
+            auto* target = std::addressof(visitor);
+            return feed_visitor(input, fin, target, one, retention);
+        } else {
+            return feed_impl(input, fin, [](void* context, http_capsule_event event) {
+                std::invoke(*static_cast<visitor_type*>(context), std::move(event));
+            }, const_cast<void*>(static_cast<const volatile void*>(std::addressof(visitor))), one, retention);
+        }
+    }
+
     enum class payload_mode : std::uint8_t { deliver,
         skip,
         context_id };

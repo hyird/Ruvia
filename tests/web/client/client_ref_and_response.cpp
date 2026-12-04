@@ -361,6 +361,9 @@ std::atomic<std::size_t> committed_pipe_rejections{};
 
 constexpr char gzip_payload[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x4d\xce\x4f\x49\x4d\x51\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\xde\xa6\x1e\x06\x16\x00\x00\x00";
 constexpr std::string_view encoded_representation(gzip_payload, sizeof(gzip_payload) - 1);
+constexpr std::string_view encoded_digest = "sha-256=:vrPTezhk1SNaYbv/eicOBAg1JASM7q2s0DjKtLdm2NQ=:";
+constexpr std::string_view encoded_legacy_digest = "SHA-256=vrPTezhk1SNaYbv/eicOBAg1JASM7q2s0DjKtLdm2NQ=";
+constexpr std::string_view encoded_md5 = "HhL8I7WaIvCzFkAtiU6fQQ==";
 
 struct redirect_destinations final {
     std::string source_{};
@@ -450,12 +453,13 @@ public:
     }
 
     ruvia::task<void> stream_source(ruvia::context& c) {
-        if (c.request().query("mode") == "decoded-trailer") {
-            const std::array headers{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Trailer", "ETag"}};
+        const auto mode = c.request().query("mode");
+        if (mode == "decoded-trailer" || mode == "raw-trailer") {
+            const std::array headers{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Trailer", "Content-Digest, ETag, Repr-Digest, X-Finished"}};
             auto& output = c.stream({.headers_ = headers});
             if (co_await output.commit() == ruvia::stream_commit_result::body) {
                 co_await output.write(encoded_representation);
-                const std::array trailers{ruvia::http_header_view{"ETag", "\"gzip-v1\""}};
+                const std::array trailers{ruvia::http_header_view{"Content-Digest", encoded_digest}, ruvia::http_header_view{"ETag", "\"gzip-v1\""}, ruvia::http_header_view{"Repr-Digest", encoded_digest}, ruvia::http_header_view{"X-Finished", "yes"}};
                 co_await output.finish(trailers);
             }
             co_return;
@@ -476,6 +480,10 @@ public:
             ruvia::http_response response;
             response.header("content-encoding", "gzip");
             response.header("etag", "\"gzip-v1\"");
+            response.header("Content-Digest", encoded_digest);
+            response.header("Repr-Digest", encoded_digest);
+            response.header("Digest", encoded_legacy_digest);
+            response.header("Content-MD5", encoded_md5);
             response.body(encoded_representation);
             co_return response;
         }
@@ -495,9 +503,9 @@ public:
     ruvia::task<void> pipe_fixed(ruvia::context& c) {
         const auto mode = c.request().query("mode").value_or("");
         auto origin = c.http_client("source");
-        const auto target = mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source";
+        const auto target = (mode == "decoded-trailer" || mode == "raw-trailer") ? "/fluent/stream-source" : "/fluent/framed-source";
         auto request = mode == "head" ? origin.head(target) : origin.get(target);
-        if (mode == "raw") {
+        if (mode == "raw" || mode == "raw-trailer") {
             request.configure({.decode_content_ = false});
         }
         request.query("mode", mode);
@@ -754,6 +762,9 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                     EXPECT_FALSE(piped.header("content-encoding"));
                     EXPECT_FALSE(piped.header("content-length"));
                     EXPECT_EQ(piped.header("etag"), "W/\"gzip-v1\"");
+                    for (const auto field : {"Content-Digest", "Repr-Digest", "Digest", "Content-MD5"}) {
+                        EXPECT_FALSE(piped.header(field)) << field;
+                    }
                     const auto body = co_await piped.collect_body();
                     EXPECT_EQ(body.text(), "decoded representation");
                 } else if (suppressed) {
@@ -780,16 +791,32 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                 auto piped = co_await origin.get("/fluent/pipe-fixed").query("mode", "decoded-trailer").send();
                 EXPECT_FALSE(piped.header("content-encoding"));
                 EXPECT_FALSE(piped.header("etag"));
+                EXPECT_EQ(piped.header("Trailer"), "ETag, X-Finished");
                 const auto body = co_await piped.collect_body();
                 EXPECT_EQ(body.text(), "decoded representation");
                 EXPECT_EQ(piped.trailer("etag"), "W/\"gzip-v1\"");
+                EXPECT_FALSE(piped.trailer("Content-Digest"));
+                EXPECT_FALSE(piped.trailer("Repr-Digest"));
+                EXPECT_EQ(piped.trailer("X-Finished"), "yes");
             }
             {
                 auto piped = co_await origin.get("/fluent/pipe-fixed").configure({.decode_content_ = false}).query("mode", "raw").send();
                 EXPECT_EQ(piped.header("content-encoding"), "gzip");
                 EXPECT_EQ(piped.header("etag"), "\"gzip-v1\"");
+                EXPECT_EQ(piped.header("Content-Digest"), fluent_client_tests::encoded_digest);
+                EXPECT_EQ(piped.header("Repr-Digest"), fluent_client_tests::encoded_digest);
+                EXPECT_EQ(piped.header("Digest"), fluent_client_tests::encoded_legacy_digest);
+                EXPECT_EQ(piped.header("Content-MD5"), fluent_client_tests::encoded_md5);
                 const auto body = co_await piped.collect_body();
                 EXPECT_EQ(body.text(), fluent_client_tests::encoded_representation);
+            }
+            {
+                auto piped = co_await origin.get("/fluent/pipe-fixed").configure({.decode_content_ = false}).query("mode", "raw-trailer").send();
+                EXPECT_EQ(piped.header("Trailer"), "Content-Digest, ETag, Repr-Digest, X-Finished");
+                const auto body = co_await piped.collect_body();
+                EXPECT_EQ(body.text(), fluent_client_tests::encoded_representation);
+                EXPECT_EQ(piped.trailer("Content-Digest"), fluent_client_tests::encoded_digest);
+                EXPECT_EQ(piped.trailer("Repr-Digest"), fluent_client_tests::encoded_digest);
             }
             {
                 auto head = co_await origin.head("/fluent/pipe-fixed").send();

@@ -664,7 +664,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 
 #### 4.2.9 `db_transaction` 与 `db_transaction_operations`
 
-`class db_transaction final : public db_command_set<db_transaction>`：拥有一条连接租约。所有操作接受尾参 `operation_options`（SQL 参数与选项不混入同一参数包）；除“已停止令牌在触及连接前被拒”外，语句、提交或回滚失败后事务不再活跃。
+`class db_transaction final : public db_command_set<db_transaction>`：拥有一条连接租约。所有操作接受尾参 `operation_options`（SQL 参数与选项不混入同一参数包）。提交或回滚失败、会令整个事务回滚的语句错误均使事务失效；可恢复的语句错误只有在保存点与事务仍有效时才保留租约。连接未被触及时拒绝已停止的操作，不改变事务状态。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -3198,7 +3198,7 @@ auto reply = co_await redis.command(std::move(command));
 
 | 方法 | 键不存在 | 键已存在 | `affected_entities()` |
 | --- | --- | --- | --- |
-| `insert` | 创建；全部非空列必须已设置 | 不写入 | 创建为 `1`，已存在为 `0` |
+| `insert` | 创建；全部非空列必须已设置 | 不写入，也不检查未设置的必填列 | 创建为 `1`，已存在为 `0` |
 | `upsert` | 创建；全部非空列必须已设置 | 只写入已设置的列；未设置的非空列须已存在于 HASH | `1` |
 | `update` | 不写入 | 只写入 `changes` 中已设置的列 | 存在为 `1`，否则 `0` |
 | `delete_by` / `remove` | — | `DEL` | 删除为 `1`，不存在为 `0` |

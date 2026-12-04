@@ -1014,6 +1014,67 @@ TEST(Ruvia, db_mariadb_releasing_replaced_unicode_savepoint_does_not_leave_trans
     });
 }
 
+TEST(Ruvia, db_mariadb_savepoint_recovery_requires_an_open_server_transaction) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    using namespace std::chrono_literals;
+    const peer_type::maria_reply held{.column_ = "", .status_ = 3};
+    const peer_type::maria_reply idle{.column_ = ""};
+    for (const auto server_transaction_open : std::array<std::optional<bool>, 3>{false, true, std::nullopt}) {
+        const bool still_open = server_transaction_open.value_or(false);
+        SCOPED_TRACE(server_transaction_open.has_value() ? (still_open ? "open" : "ended") : "status unavailable");
+        std::vector<peer_type::maria_reply> replies{
+            held,
+            held,
+            {.error_ = "Lock wait timeout exceeded", .code_ = 1205, .sql_state_ = "HY000"},
+        };
+        if (server_transaction_open.has_value()) {
+            replies.push_back({.rows_ = {still_open ? "1" : "0"}, .status_ = still_open ? held.status_ : idle.status_});
+        } else {
+            replies.push_back({.drop_ = true});
+        }
+        if (still_open) {
+            replies.insert(replies.end(), {held, held, idle});
+        }
+        replies.push_back({.rows_ = {"42"}});
+        peer_type peer(std::move(replies), peer_type::after_startup::reaccept);
+        auto& context = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context);
+        auto config = peer.config();
+        config.driver_ = db_driver::mariadb;
+        config.username_ = "test";
+        config.pool_size_per_worker_ = 1;
+        config.acquire_timeout_ = 1s;
+        db_client client(attachment.loop(), config);
+        test::drive_backend_client(attachment, client, [still_open](db_client& connected) -> task<void> {
+            const auto db = connected.db();
+            auto transaction = co_await db.begin_transaction();
+            co_await transaction.savepoint("stage");
+            try {
+                (void)co_await transaction.execute("UPDATE records SET v = 7 WHERE id = 1");
+                ADD_FAILURE() << "the update should report a server lock timeout";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.native_code(), 1205);
+                EXPECT_EQ(error.sql_state(), "HY000");
+            }
+            EXPECT_EQ(transaction.active(), still_open);
+            if (transaction.active() != still_open) {
+                co_return;
+            }
+            if (still_open) {
+                co_await transaction.rollback_to_savepoint("stage");
+                co_await transaction.release_savepoint("stage");
+                co_await transaction.commit();
+            }
+            const auto rows = co_await db.query("SELECT 42 AS v");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front()["v"].as<int>(), 42);
+            }
+        });
+    }
+}
+
 TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands) {
     using namespace ruvia;
     using namespace std::chrono_literals;
