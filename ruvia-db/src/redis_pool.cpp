@@ -46,9 +46,8 @@ void release_redis_source_storage(container_type& source) noexcept {
 }
 
 void encode_and_release_redis_source(std::string& write_buffer, std::vector<redis_owned_command>& source, bool wrap_transaction) {
-    constexpr std::string_view multi_command = "*1\r\n$5\r\nMULTI\r\n";
     constexpr std::string_view exec_command = "*1\r\n$4\r\nEXEC\r\n";
-    std::size_t serialized_bytes = wrap_transaction ? multi_command.size() + exec_command.size() : 0U;
+    std::size_t serialized_bytes = wrap_transaction ? exec_command.size() : 0U;
     for (const auto& command : source) {
         const auto wire = command.view();
         if (wire.empty()) {
@@ -60,9 +59,6 @@ void encode_and_release_redis_source(std::string& write_buffer, std::vector<redi
         serialized_bytes += wire.size();
     }
     write_buffer.reserve(serialized_bytes);
-    if (wrap_transaction) {
-        write_buffer.append(multi_command);
-    }
     for (const auto& command : source) {
         write_buffer.append(command.view());
     }
@@ -1047,17 +1043,31 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
         }
         slots_.throw_if_aborted(slot);
 
+        const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
+        result.reserve(reply_count);
+        if (wrap_transaction) {
+            // Redis executes commands normally if MULTI is rejected (for
+            // example by an ACL). Do not send the body until MULTI succeeds.
+            auto& write_buffer = connection.write_buffer();
+            write_buffer.assign("*1\r\n$5\r\nMULTI\r\n");
+            co_await connection.write_request(deadline_value);
+            auto reply = co_await connection.read_reply(deadline_value);
+            slots_.throw_if_aborted(slot);
+            const bool rejected = reply.kind() == redis_value::kind_type::error;
+            if (!rejected && (reply.kind() != redis_value::kind_type::string || reply.string() != "OK")) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
+            }
+            result.emplace_back(std::move(reply));
+            if (rejected) {
+                co_return result;
+            }
+        }
+
         auto& write_buffer = connection.write_buffer();
         write_buffer.clear();
         encode_and_release_redis_source(write_buffer, commands, wrap_transaction);
 
-        const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
-        {
-            const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
-            const auto written = co_await connection.start_transport_write(deadline_value);
-            connection.finish_transport_write(written);
-        }
-        result.reserve(reply_count);
+        co_await connection.write_request(deadline_value);
         while (result.size() < reply_count) {
             if (auto buffered = connection.try_read_buffered_reply()) {
                 result.emplace_back(std::move(*buffered));

@@ -179,9 +179,16 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
         cookie_bytes_ = saturating_add(cookie_bytes_ - replaced_bytes, replacement_bytes);
         return;
     }
-    std::string stored_name = owned_name != nullptr ? std::move(*owned_name) : std::string(name);
-    std::string stored_value = owned_value != nullptr ? std::move(*owned_value) : std::string(value);
-    cookies_.emplace_back(std::move(stored_name), std::move(stored_value));
+    if (owned_name != nullptr) {
+        // A borrowed value or a second reference to the same string may
+        // depend on the name's contents. Capture it before moving the name.
+        std::string stored_value = owned_value == nullptr || owned_value == owned_name ? std::string(value) : std::move(*owned_value);
+        cookies_.emplace_back(std::move(*owned_name), std::move(stored_value));
+    } else {
+        std::string stored_name(name);
+        std::string stored_value = owned_value != nullptr ? std::move(*owned_value) : std::string(value);
+        cookies_.emplace_back(std::move(stored_name), std::move(stored_value));
+    }
     cookie_bytes_ = saturating_add(cookie_bytes_, replacement_bytes);
 }
 

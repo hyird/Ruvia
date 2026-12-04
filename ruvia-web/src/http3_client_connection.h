@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include <asio/ip/address.hpp>
+#include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
 
 #include "http_client_request_storage.h"
@@ -83,7 +83,7 @@ public:
         return route_;
     }
     // The current QUIC peer while a session is open.
-    [[nodiscard]] std::optional<asio::ip::address> peer_address() const noexcept;
+    [[nodiscard]] std::optional<asio::ip::udp::endpoint> peer_endpoint() const noexcept;
     [[nodiscard]] bool serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept;
     // An endpoint selection (resolve and handshake race) is in progress;
     // further requests of the route queue behind it.

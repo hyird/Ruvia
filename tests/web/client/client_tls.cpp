@@ -287,6 +287,103 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
     }
 }
 
+TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_endpoint) {
+    using namespace std::chrono_literals;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    ruvia::test::tls_identity identity("pool.example", "DNS:pool.example", true);
+    using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
+    std::optional<tls_stream> first_socket;
+    std::optional<tls_stream> replacement_socket;
+    http_client_pool_test::scripted_origin peer(io, worker.handle_);
+    const auto port = peer.port();
+    unsigned connections = 0;
+    bool closed_after_shutdown = false;
+    const auto accept = [&](std::optional<tls_stream>& socket) -> asio::awaitable<void> {
+        socket.emplace(co_await peer.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        peer.watch(socket->lowest_layer());
+        ++connections;
+        co_await socket->async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        EXPECT_STREQ(SSL_get_servername(socket->native_handle(), TLSEXT_NAMETYPE_host_name), "pool.example");
+    };
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await accept(first_socket);
+        constexpr std::string_view reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        std::string head;
+        co_await asio::async_read_until(*first_socket, asio::dynamic_buffer(head), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_NE(head.find("\r\nHost: source.example\r\n"), std::string::npos);
+        co_await asio::async_write(*first_socket, asio::buffer(reply), asio::use_awaitable);
+        head.clear();
+        std::error_code error;
+        co_await asio::async_read_until(*first_socket, asio::dynamic_buffer(head), "\r\n\r\n", asio::redirect_error(asio::use_awaitable, error));
+        auto* socket = &*first_socket;
+        if (error) {
+            co_await accept(replacement_socket);
+            socket = &*replacement_socket;
+            co_await asio::async_read_until(*socket, asio::dynamic_buffer(head), "\r\n\r\n", asio::use_awaitable);
+        }
+        EXPECT_TRUE(head.starts_with("GET /after-refresh HTTP/1.1\r\n"));
+        co_await asio::async_write(*socket, asio::buffer(reply), asio::use_awaitable);
+        char unused{};
+        (void)co_await socket->async_read_some(asio::buffer(&unused, 1), asio::redirect_error(asio::use_awaitable, error));
+        closed_after_shutdown = error == asio::error::eof || error == asio::error::connection_reset || error == asio::ssl::error::stream_truncated;
+    };
+    auto config = local_http_client_config("https://source.example");
+    config.dial_host_ = "localhost";
+    config.dial_port_ = port;
+    config.tls_.ca_file_ = identity.ca_file_;
+    config.tls_.server_name_ = "pool.example";
+    config.versions_ = {.http2_ = false};
+    config.connection_limits_.max_open_ = 1;
+    config.dns_refresh_interval_ = 10ms;
+    config.request_timeout_ = 2s;
+    const auto loopback = ruvia::http_client_endpoint_address{"127.0.0.1", port};
+    const auto extra = ruvia::http_client_endpoint_address{"127.0.0.2", port};
+    // Permit installing and using the seeded snapshot. Do not allow a refresh
+    // to replace it during the initial connection's handshake.
+    unsigned loopback_validations = 0;
+    bool primed = false;
+    config.address_validator_ = std::make_shared<ruvia::http_client_address_validator>([&](const ruvia::ip_address& address, std::uint16_t) {
+        return primed || address != loopback.ip_ || ++loopback_validations <= 2;
+    });
+    // Configuring DNS refresh must not require the external event loop to be running.
+    ruvia::http_client client(worker.loop_, config);
+    ruvia::task_scope requests(worker.handle_);
+    const auto operation = [&]() -> ruvia::task<void> {
+        const auto handle = client.ref();
+        const std::array initial{loopback, extra};
+        handle.update_dns(initial);
+        auto first = co_await handle.get("/prime").send();
+        const auto original_id = first.connection_info().id_;
+        EXPECT_EQ(first.connection_info().remote_.port(), port);
+        const auto first_body = co_await first.collect_body();
+        EXPECT_EQ(first_body.text(), "ok");
+        primed = true;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        const auto is_extra = [&](const auto& endpoint) {
+            return endpoint.ip_ == extra.ip_;
+        };
+        while (std::ranges::any_of(handle.dns_snapshot(), is_extra)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("periodic DNS refresh did not publish the localhost snapshot");
+            }
+            (void)co_await ruvia::sleep_for(worker.handle_, 5ms);
+        }
+        auto next = co_await handle.get("/after-refresh").send();
+        const auto next_body = co_await next.collect_body();
+        EXPECT_EQ(next_body.text(), "ok");
+        EXPECT_EQ(next.connection_info().id_, original_id);
+        EXPECT_TRUE(next.connection_info().reused_);
+    };
+    const auto run = [&]() -> ruvia::task<void> {
+        peer.start(serve());
+        co_await http_client_pool_test::run_against(client, peer, requests, operation);
+    };
+    run_operation(worker, io, run);
+    EXPECT_EQ(connections, 1U);
+    EXPECT_TRUE(closed_after_shutdown);
+}
+
 namespace tls_record_budget_tests {
 
 struct tunnel_peer final {

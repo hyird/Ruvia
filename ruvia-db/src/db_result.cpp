@@ -56,18 +56,18 @@ db_value::db_value(civil_date value) :
 }
 
 db_value::db_value(utc_seconds value) :
-    storage_(std::in_place_type<std::string>) {
-    detail::append_rfc3339(std::get<std::string>(storage_), value);
+    storage_(std::in_place_type<utc_timestamp_text>) {
+    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
 }
 
 db_value::db_value(utc_milliseconds value) :
-    storage_(std::in_place_type<std::string>) {
-    detail::append_rfc3339(std::get<std::string>(storage_), value);
+    storage_(std::in_place_type<utc_timestamp_text>) {
+    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
 }
 
 db_value::db_value(utc_microseconds value) :
-    storage_(std::in_place_type<std::string>) {
-    detail::append_rfc3339(std::get<std::string>(storage_), value);
+    storage_(std::in_place_type<utc_timestamp_text>) {
+    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
 }
 
 db_value::db_value(const db_value& other) :
@@ -90,7 +90,7 @@ db_value_type db_value::type() const noexcept {
         using value_type = std::remove_cvref_t<decltype(value)>;
         if constexpr (std::is_same_v<value_type, std::monostate>) {
             return db_value_type::null;
-        } else if constexpr (std::is_same_v<value_type, borrowed_text> || std::is_same_v<value_type, std::string>) {
+        } else if constexpr (std::is_same_v<value_type, borrowed_text> || std::is_same_v<value_type, std::string> || std::is_same_v<value_type, utc_timestamp_text>) {
             return db_value_type::string;
         } else if constexpr (std::is_same_v<value_type, borrowed_bytes> || std::is_same_v<value_type, ruvia::bytes>) {
             return db_value_type::bytes;
@@ -109,6 +109,9 @@ db_value_type db_value::type() const noexcept {
 std::string_view db_value::text() const& {
     if (const auto* borrowed = std::get_if<borrowed_text>(&storage_)) {
         return borrowed->view();
+    }
+    if (const auto* timestamp = std::get_if<utc_timestamp_text>(&storage_)) {
+        return timestamp->value_;
     }
     return std::get<std::string>(storage_);
 }

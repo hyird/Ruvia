@@ -108,8 +108,8 @@ template <typename owner_type>
     return connection.transport_.endpoint().port_;
 }
 
-[[nodiscard]] std::optional<asio::ip::address> connection_peer_address(const http_client_connection& connection) noexcept {
-    return connection.connected_ ? std::optional(connection.transport_.peer_endpoint().address()) : std::nullopt;
+[[nodiscard]] std::optional<asio::ip::tcp::endpoint> connection_peer_endpoint(const http_client_connection& connection) noexcept {
+    return connection.connected_ ? std::optional(connection.transport_.peer_endpoint()) : std::nullopt;
 }
 
 [[nodiscard]] bool connection_is_live(const http_client_connection& connection) noexcept {
@@ -133,8 +133,9 @@ void close_idle_connection(http_client_connection& connection) noexcept {
     return connection.route().port_;
 }
 
-[[nodiscard]] std::optional<asio::ip::address> connection_peer_address(const http3_client_connection& connection) noexcept {
-    return connection.peer_address();
+[[nodiscard]] std::optional<asio::ip::tcp::endpoint> connection_peer_endpoint(const http3_client_connection& connection) noexcept {
+    const auto peer = connection.peer_endpoint();
+    return peer ? std::optional(asio::ip::tcp::endpoint(peer->address(), peer->port())) : std::nullopt;
 }
 
 [[nodiscard]] bool connection_is_live(const http3_client_connection& connection) noexcept {
@@ -240,7 +241,6 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
         tls_ready_ = true;
     }
     response_memory_ = http_client_response_memory_domain::create(worker_, result_budget_domain_);
-    schedule_dns_refresh();
 }
 
 task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop_token stop) {
@@ -316,7 +316,7 @@ void http_client_pool::validate_addresses(const dns_resolve_result& result) cons
     }
 }
 
-void http_client_pool::install_addresses(dns_resolve_result result) {
+void http_client_pool::install_addresses(dns_resolve_result result, dns_update_policy policy) {
     validate_addresses(result);
     if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
         throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
@@ -328,13 +328,17 @@ void http_client_pool::install_addresses(dns_resolve_result result) {
     dns_addresses_ = std::move(result);
     ++dns_revision_;
     if (had_addresses && changed) {
-        // Only connections dialed through this snapshot: request routes with
-        // their own dial host keep theirs.
-        for_each_connection([this](auto& connection) noexcept {
-            if (is_primary_dial(config_, connection_dial_host(connection), connection_dial_port(connection))) {
-                connection.retire_addresses();
-            }
-        });
+        if (policy == dns_update_policy::retire_missing) {
+            retire_unresolved(config_.dial_host_, config_.dial_port_, dns_addresses_);
+        } else {
+            // Only connections dialed through this snapshot: request routes
+            // with their own dial host keep theirs.
+            for_each_connection([this](auto& connection) noexcept {
+                if (is_primary_dial(config_, connection_dial_host(connection), connection_dial_port(connection))) {
+                    connection.retire_addresses();
+                }
+            });
+        }
 #ifdef RUVIA_ENABLE_HTTP3
         if (http3_tls_) {
             http3_tls_->forget_endpoints();
@@ -454,12 +458,12 @@ void http_client_pool::schedule_dns_refresh() {
 }
 
 namespace {
-[[nodiscard]] bool resolved_to(const dns_resolve_result& result, const asio::ip::address& address) noexcept {
+[[nodiscard]] bool resolved_to(const dns_resolve_result& result, const asio::ip::tcp::endpoint& endpoint) noexcept {
     if (result.literal_) {
-        return result.literal_->address() == address;
+        return *result.literal_ == endpoint;
     }
-    return std::ranges::any_of(result.addresses_, [&address](const auto& entry) {
-        return entry.endpoint().address() == address;
+    return std::ranges::any_of(result.addresses_, [&endpoint](const auto& entry) {
+        return entry.endpoint() == endpoint;
     });
 }
 }  // namespace
@@ -469,7 +473,7 @@ void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t po
         if (connection_dial_port(connection) != port || !http_ascii_equals_ignore_case(connection_dial_host(connection), host)) {
             return;
         }
-        if (const auto peer = connection_peer_address(connection); peer && !resolved_to(result, *peer)) {
+        if (const auto peer = connection_peer_endpoint(connection); peer && !resolved_to(result, *peer)) {
             connection.retire_addresses();
         }
     });
@@ -523,7 +527,7 @@ task<void> http_client_pool::refresh_live_routes() {
         if (is_primary_dial(config_, host, port)) {
             if (revision == dns_revision_) {
                 try {
-                    install_addresses(std::move(result));
+                    install_addresses(std::move(result), dns_update_policy::retire_missing);
                 } catch (const http_client_error&) {
                     // A snapshot the validator rejects leaves the previous one.
                 }
@@ -1005,6 +1009,11 @@ void http_client_pool::connection_retired() noexcept {
 void http_client_pool::start_reclaimer() {
     if (!reclaimer_started_) {
         worker_limits_->join(*this);
+        // Construction can happen outside the bound worker. Only a pool
+        // starting its first connection needs a worker-local refresh timer.
+        if (!dns_refresh_timer_.registered()) {
+            schedule_dns_refresh();
+        }
         background_tasks_.spawn(run_reclaimer());
         reclaimer_started_ = true;
     }

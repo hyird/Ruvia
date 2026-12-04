@@ -615,6 +615,31 @@ TEST(Ruvia, session_middleware_custom_memory_store_lifecycle_and_csrf) {
     EXPECT_EQ(read_fourth.body(), "empty");
 }
 
+TEST(Ruvia, session_middleware_cookie_rejection_leaves_store_unchanged) {
+    auto store = std::make_shared<memory_session_test::memory_session_store>();
+    const auto old_id = ruvia::session_cookie_policy::generate_id();
+    store->entries_.emplace(old_id, "existing");
+
+    ruvia::test_app app;
+    app.controllers<memory_session_test::memory_session_controller>();
+    // Secure is selected from the transport; the test app dispatches over plain HTTP.
+    app.use<ruvia::session_middleware>(store, ruvia::session_config{.same_site_ = ruvia::cookie_same_site::none});
+
+    const auto created = app.dispatch(ruvia::test_request::post("/mem-session/write").body("new"));
+    EXPECT_EQ(created.status(), ruvia::http_status::internal_server_error);
+    EXPECT_FALSE(memory_session_test::find_set_cookie_value(created, "sid").has_value());
+    EXPECT_EQ(store->entries_.size(), std::size_t{1});
+
+    const auto rotated = app.dispatch(ruvia::test_request::post("/mem-session/rotate").cookie("sid", old_id));
+    EXPECT_EQ(rotated.status(), ruvia::http_status::internal_server_error);
+    EXPECT_FALSE(memory_session_test::find_set_cookie_value(rotated, "sid").has_value());
+    EXPECT_EQ(store->entries_.size(), std::size_t{1});
+
+    const auto read = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("sid", old_id));
+    EXPECT_EQ(read.status(), ruvia::http_status::ok);
+    EXPECT_EQ(read.body(), "existing");
+}
+
 TEST(Ruvia, session_middleware_accepts_store_factory_and_rejects_null_store) {
     EXPECT_THROW((void)ruvia::session_middleware(std::shared_ptr<ruvia::session_store>{}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::session_middleware(ruvia::session_store_factory{}), std::invalid_argument);

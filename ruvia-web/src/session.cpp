@@ -512,34 +512,25 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
             // 存储成功后通过无分配移动发布完整字段，既有 commit guard 保证只持久化一次。
             auto& response = detail::context_access::response_policy(context_value);
             auto staged = response.headers().clone(1);
-            const auto publish = [&]() noexcept {
-                response.commit_headers(std::move(staged));
-            };
+            // Build and validate the cookie for this transport before changing the store.
+            // A failed cookie plan (e.g. SameSite=None over plain HTTP) must not revoke the old ID.
+            const auto cookie_name = policy.cookie_name();
             if (const auto* cleared = state_value.cleared()) {
-                detail::set_session_cookie(staged, policy.cookie_name(), "", policy.deletion_cookie_attributes(secure));
+                detail::set_session_cookie(staged, cookie_name, "", policy.deletion_cookie_attributes(secure));
                 if (cleared->old_id_.has_value()) {
                     (void)(co_await state_value.store(context_value).destroy(*cleared->old_id_, store_options));
                 }
-                publish();
-            } else if (const auto* rotated = state_value.rotate()) {
-                std::string new_id = session_cookie_policy::generate_id();
-                const bool rotated_ok = co_await state_value.store(context_value).rotate(rotated->old_id_, new_id, rotated->payload_, policy.ttl(), store_options);
-                if (!rotated_ok) {
-                    throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
-                }
-                const auto wire_value = policy.format_cookie_value(new_id);
-                detail::set_session_cookie(staged, policy.cookie_name(), wire_value, policy.cookie_attributes(secure));
-                publish();
             } else {
-                std::string new_id = session_cookie_policy::generate_id();
-                const bool saved_ok = co_await state_value.store(context_value).save(new_id, state_value.persist_new()->payload_, policy.ttl(), store_options);
-                if (!saved_ok) {
+                auto new_id = session_cookie_policy::generate_id();
+                detail::set_session_cookie(staged, cookie_name, policy.format_cookie_value(new_id), policy.cookie_attributes(secure));
+                const auto* rotated = state_value.rotate();
+                auto& store = state_value.store(context_value);
+                auto operation = rotated != nullptr ? store.rotate(rotated->old_id_, std::move(new_id), rotated->payload_, policy.ttl(), store_options) : store.save(std::move(new_id), state_value.persist_new()->payload_, policy.ttl(), store_options);
+                if (!(co_await std::move(operation))) {
                     throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
                 }
-                const auto wire_value = policy.format_cookie_value(new_id);
-                detail::set_session_cookie(staged, policy.cookie_name(), wire_value, policy.cookie_attributes(secure));
-                publish();
             }
+            response.commit_headers(std::move(staged));
         }
         state_value.finish_commit();
     } catch (...) {

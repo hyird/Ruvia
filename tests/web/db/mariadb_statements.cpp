@@ -15,6 +15,7 @@
 
 #include "backend_client_fixture.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_query.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
@@ -324,6 +325,56 @@ TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     EXPECT_EQ(r1["n"].as<double>(), std::optional<double>(0.1));
 }
 
+TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
+    using namespace ruvia;
+    using namespace mariadb_statement_test;
+    const reply text_reply{.rows_ = {"001.250"}};
+    const reply binary_reply{
+        .columns_ = {{.name_ = "f", .type_ = type_float, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 7}, {.name_ = "d", .type_ = type_double, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 7}, {.name_ = "n", .type_ = type_newdecimal, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 8}},
+        .binary_rows_ = {{single(1.25F), real(1.25), text("0001.250")}, {std::nullopt, real(0.0), text("0000.000")}},
+    };
+    peer_type peer(std::vector<reply>({text_reply, binary_reply, binary_reply, binary_reply}), peer_type::after_startup::idle);
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), config(peer));
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr std::string_view sql = "SELECT f, d, n FROM fixed_values";
+        const auto text_rows = co_await handle.query(sql);
+        const auto expected = text_rows[0][0].value();
+        EXPECT_EQ(expected, "001.250");
+        const auto check_first = [&](const db_row& row) {
+            EXPECT_EQ(row["f"].value(), expected);
+            EXPECT_EQ(row["d"].value(), expected);
+            EXPECT_EQ(row["f"].as<float>(), 1.25F);
+            EXPECT_EQ(row["d"].as<double>(), 1.25);
+            EXPECT_EQ(row["n"].value(), "0001.250");
+        };
+        for (int i = 0; i < 2; ++i) {
+            const auto rows = co_await handle.query(sql);
+            EXPECT_EQ(rows.size(), std::size_t{2});
+            if (rows.size() == 2) {
+                check_first(rows[0]);
+                EXPECT_TRUE(rows[1]["f"].is_null());
+                EXPECT_EQ(rows[1]["d"].value(), "000.000");
+            }
+        }
+        auto stream = co_await handle.query_stream("SELECT f, d, n FROM fixed_values WHERE ?", true);
+        const auto first = co_await stream.read();
+        EXPECT_TRUE(first.has_value());
+        if (first) {
+            check_first(*first);
+        }
+        const auto second = co_await stream.read();
+        EXPECT_TRUE(second.has_value());
+        if (second) {
+            EXPECT_TRUE((*second)["f"].is_null());
+            EXPECT_EQ((*second)["d"].value(), "000.000");
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 // A statement the server will not prepare runs as text from then on.
 TEST(Ruvia, db_mariadb_statement_the_server_will_not_prepare_runs_as_text) {
     using namespace ruvia;
@@ -522,6 +573,42 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
                                               std::string("prepare:SELECT v FROM t WHERE a = ?"),
                                               std::string("execute:4:s:") + with_nul,
                                           })));
+}
+
+TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strings) {
+    using namespace ruvia;
+    using namespace mariadb_statement_test;
+    const utc_seconds seconds = std::chrono::sys_days(std::chrono::year{2024} / 2 / 29);
+    const auto millis = seconds + std::chrono::milliseconds(123);
+    const auto micros = seconds + std::chrono::microseconds(123456);
+    constexpr std::string_view plain = "2024-02-29T00:00:00.123456Z";
+    const db_value timestamp(micros);
+    const std::array parameters{db_value(seconds), db_value(millis), timestamp, db_value(plain)};
+    EXPECT_EQ(timestamp.text(), plain);
+    constexpr std::string_view sql = "SELECT CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), ?";
+    peer_type peer(std::vector<reply>(4, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), config(peer));
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await handle.query(sql, parameters);
+        (void)co_await handle.query(sql, seconds, millis, timestamp, plain);
+        auto stream = co_await handle.query_stream(sql, std::span<const db_value>(parameters));
+        EXPECT_TRUE(co_await stream.read());
+        EXPECT_FALSE(co_await stream.read());
+        db_query query;
+        query.select(db_expr::value(timestamp).cast(db_type_definition{.data_type_ = db_data_type::timestamp}));
+        (void)co_await handle.query(query);
+    });
+    std::vector<std::string> bound_values;
+    for (const auto& command : peer.maria_commands()) {
+        if (command.starts_with("execute:")) {
+            bound_values.push_back(command.substr(command.find(':', std::string_view("execute:").size()) + 1));
+        }
+    }
+    const std::string expected = "s:2024-02-29T00:00:00,s:2024-02-29T00:00:00.123,s:2024-02-29T00:00:00.123456,s:2024-02-29T00:00:00.123456Z";
+    EXPECT_EQ(bound_values, (std::vector<std::string>{expected, expected, expected, "s:2024-02-29T00:00:00.123456"}));
 }
 
 // Multiple pooled connections on the same worker execute cached prepared

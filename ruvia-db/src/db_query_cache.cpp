@@ -389,7 +389,7 @@ std::string db_cache_key(std::string_view prefix, std::string_view id, db_cache_
             case db_value_type::null:
                 break;
             case db_value_type::string:
-                digest_text(input, value.text());
+                digest_text(input, driver == db_driver::mariadb ? db_value_access::mariadb_text(value) : value.text());
                 break;
             case db_value_type::signed_value:
                 input.update_u64_le(static_cast<std::uint64_t>(value.signed_value()));

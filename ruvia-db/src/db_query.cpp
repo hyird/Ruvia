@@ -987,7 +987,7 @@ db_owned_expression db_owned_expression::make_static_excluded(std::string_view n
 }
 
 db_owned_expression db_owned_expression::make_value(const db_value& value) {
-    if (value.type() == db_value_type::string) {
+    if (value.type() == db_value_type::string && !db_value_access::is_utc_timestamp(value)) {
         db_owned_expression result;
         result.kind_ = leaf_kind::string_value;
         result.string_value_.assign(value.text());
@@ -1025,6 +1025,11 @@ db_owned_expression db_owned_expression::make_value(db_value&& value) {
             result.scalar_.bool_value_ = value.bool_value();
             return result;
         case db_value_type::string:
+            if (db_value_access::is_utc_timestamp(value)) {
+                auto tree = allocate_tree();
+                tree->root_ = push_tree_node(*tree, db_query_node(db_node_kind::value, std::move(value)));
+                return from_tree(std::move(tree));
+            }
             result.kind_ = leaf_kind::string_value;
             result.string_value_ = db_value_access::take_text(std::move(value));
             return result;

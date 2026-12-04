@@ -83,7 +83,7 @@ target_link_libraries(my_web_service PRIVATE ruvia::web)
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 
-控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前的静态初始化阶段自动注册路由。若可执行文件未直接引用控制器符号，普通链接可能丢弃静态库中的控制器目标文件。找到 `web` 组件后，可用 `ruvia_link_controllers` 链接静态库或对象库中的控制器，并保留它们的链接依赖：
+控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前的静态初始化阶段自动注册路由。若可执行文件未直接引用控制器符号，普通链接可能丢弃静态库中的控制器目标文件。找到 `web` 组件后，可用 `ruvia_link_controllers` 链接静态库或对象库中的控制器，并保留它们的链接依赖。即使其他库已间接链接同一个控制器静态库，也可以用此函数保留完整注册：
 
 ```cmake
 add_library(user_controllers STATIC src/user_controller.cpp)

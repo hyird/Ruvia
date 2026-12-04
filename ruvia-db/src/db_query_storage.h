@@ -18,23 +18,7 @@
 namespace ruvia::detail {
 
 [[nodiscard]] inline db_value clone_db_value(const db_value& value) {
-    switch (value.type()) {
-        case db_value_type::null:
-            return db_value(nullptr);
-        case db_value_type::string:
-            return db_value_access::owned_string(std::string(value.text()));
-        case db_value_type::signed_value:
-            return db_value(value.signed_value());
-        case db_value_type::unsigned_value:
-            return db_value(value.unsigned_value());
-        case db_value_type::double_:
-            return db_value(value.double_value());
-        case db_value_type::bool_:
-            return db_value(value.bool_value());
-        case db_value_type::bytes:
-            return db_value_access::owned_bytes(ruvia::bytes(value.bytes()));
-    }
-    return db_value(nullptr);
+    return db_value_access::own(db_value(value));
 }
 
 [[nodiscard]] inline std::vector<db_value> clone_db_values(std::span<const db_value> values) {

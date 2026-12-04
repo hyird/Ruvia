@@ -651,6 +651,30 @@ TEST(Ruvia, redis_raw_stream_reads_accept_size_limits_and_reordered_group) {
     });
 }
 
+TEST(Ruvia, redis_rejected_multi_does_not_send_transaction_body) {
+    using namespace std::chrono_literals;
+    auto& io_context = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io_context);
+    scripted_redis_peer peer({"-NOPERM MULTI is not permitted\r\n", "+OK\r\n", "-ERR EXEC without MULTI\r\n"});
+    ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .command_timeout_ = 2s};
+    ruvia::redis_client client(worker.loop(), config);
+    ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        bool rejected = false;
+        try {
+            (void)co_await redis.transaction().set("key", "value").exec();
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::command_failed);
+            EXPECT_TRUE(std::string_view(error.what()).find("NOPERM MULTI") != std::string_view::npos);
+            rejected = true;
+        }
+        EXPECT_TRUE(rejected);
+    });
+    peer.join();
+    const std::vector<std::vector<std::string>> expected{{"MULTI"}};
+    EXPECT_EQ(peer.commands(), expected);
+}
+
 TEST(Ruvia, redis_typed_commands_preserve_arguments_across_direct_pipeline_and_transaction) {
     auto& io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);

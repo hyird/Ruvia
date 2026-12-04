@@ -377,7 +377,9 @@ private:
     void require_open() const;
     void require_fixed_dial() const;
     void validate_addresses(const dns_resolve_result& result) const;
-    void install_addresses(dns_resolve_result result);
+    enum class dns_update_policy : std::uint8_t { replace,
+        retire_missing };
+    void install_addresses(dns_resolve_result result, dns_update_policy policy = dns_update_policy::replace);
     void schedule_dns_refresh();
     // One refresh period: looks up each DNS dial target with a live connection
     // within the worker's concurrency bound, and retires connections to

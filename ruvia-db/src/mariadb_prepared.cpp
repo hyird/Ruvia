@@ -579,7 +579,7 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
                 bind.buffer_type = MYSQL_TYPE_NULL;
                 break;
             case db_value_type::string: {
-                const auto text = param.text();
+                const auto text = db_value_access::mariadb_text(param);
                 bind.buffer_type = MYSQL_TYPE_STRING;
                 bind.buffer = text.empty() ? const_cast<char*>("") : const_cast<char*>(text.data());
                 bind.buffer_length = static_cast<unsigned long>(text.size());
@@ -645,12 +645,16 @@ MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQ
                 size = sizeof(long long);
                 break;
             case MYSQL_TYPE_FLOAT:
-                bind.buffer_type = MYSQL_TYPE_FLOAT;
-                size = sizeof(float);
-                break;
             case MYSQL_TYPE_DOUBLE:
-                bind.buffer_type = MYSQL_TYPE_DOUBLE;
-                size = sizeof(double);
+                if ((field.flags & ZEROFILL_FLAG) != 0) {
+                    // Connector/C applies the column's width and scale only
+                    // when it converts the real value to text.
+                    bind.buffer_type = MYSQL_TYPE_BLOB;
+                    size = field.length;
+                } else {
+                    bind.buffer_type = field.type;
+                    size = field.type == MYSQL_TYPE_FLOAT ? sizeof(float) : sizeof(double);
+                }
                 break;
             case MYSQL_TYPE_DATE:
             case MYSQL_TYPE_DATETIME:

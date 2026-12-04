@@ -99,7 +99,11 @@ public:
     }
 
     ~current_worker_guard() {
-        g_current_worker = previous_;
+        // Detachment can clear the identity even inside a nested run of the
+        // same worker. Unwinding that run must not restore the retired worker.
+        if (g_current_worker != nullptr) {
+            g_current_worker = previous_;
+        }
     }
 
     current_worker_guard(const current_worker_guard&) = delete;
@@ -592,6 +596,11 @@ void worker_dispatcher::detach_context() noexcept {
         unregister_external_runner(this);
     }
     abandon_queued();
+    // An attached worker can retire while its caller-owned io_context keeps
+    // running. Release its identity before that context can host a new worker.
+    if (g_current_worker == this) {
+        g_current_worker = nullptr;
+    }
 }
 
 void worker_dispatcher::wait_for_reservations() noexcept {

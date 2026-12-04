@@ -74,6 +74,42 @@ TEST(Ruvia, db_postgresql_exhausted_stream_preserves_buffered_results_and_connec
     }
 }
 
+TEST(Ruvia, db_postgresql_utc_parameters_keep_the_offset_in_buffered_and_streamed_queries) {
+    using namespace ruvia;
+    using pipeline_test::peer_type;
+    const utc_seconds seconds = std::chrono::sys_days(std::chrono::year{2024} / 2 / 29);
+    const db_value timestamp(seconds + std::chrono::microseconds(123456));
+    constexpr std::string_view sql = "SELECT $1::timestamptz AS v";
+    const std::string result = "2024-02-29 05:30:00.123456+05:30";
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<peer_type::postgres_reply>(4, {.rows_ = {result}}));
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), peer.config());
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto expected = seconds + std::chrono::microseconds(123456);
+        for (int i = 0; i < 3; ++i) {
+            const auto rows = co_await handle.query(sql, timestamp);
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                EXPECT_EQ(rows[0]["v"].as<utc_microseconds>(), expected);
+            }
+        }
+        auto stream = co_await handle.query_stream(sql, timestamp);
+        const auto streamed = co_await stream.read();
+        EXPECT_TRUE(streamed.has_value());
+        if (streamed) {
+            EXPECT_EQ((*streamed)["v"].as<utc_microseconds>(), expected);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+    std::vector<std::optional<std::string>> bound_values;
+    for (const auto& parse : peer.postgres_parses()) {
+        bound_values.insert(bound_values.end(), parse.parameter_values_.begin(), parse.parameter_values_.end());
+    }
+    EXPECT_EQ(bound_values, std::vector<std::optional<std::string>>(4, "2024-02-29T00:00:00.123456Z"));
+}
+
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {
     using namespace ruvia;
     using pipeline_test::peer_type;

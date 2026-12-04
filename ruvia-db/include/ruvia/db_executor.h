@@ -222,7 +222,11 @@ concept db_mapped_value = detail::db_mapped_value_traits<t_type>::value;
 
 class db_value final {
 private:
-    using storage_type = std::variant<std::monostate, borrowed_text, std::string, std::int64_t, std::uint64_t, double, bool, borrowed_bytes, ruvia::bytes>;
+    struct utc_timestamp_text final {
+        std::string value_;
+    };
+
+    using storage_type = std::variant<std::monostate, borrowed_text, std::string, std::int64_t, std::uint64_t, double, bool, borrowed_bytes, ruvia::bytes, utc_timestamp_text>;
 
 public:
     db_value(std::nullptr_t);
@@ -340,7 +344,11 @@ struct db_value_access final {
     }
 
     [[nodiscard]] static std::string take_text(db_value&& value) {
-        if (auto* owned = std::get_if<std::string>(&value.storage_)) {
+        auto* owned = std::get_if<std::string>(&value.storage_);
+        if (auto* timestamp = std::get_if<db_value::utc_timestamp_text>(&value.storage_)) {
+            owned = &timestamp->value_;
+        }
+        if (owned != nullptr) {
             auto result_value = std::move(*owned);
             value.storage_.template emplace<std::monostate>();
             return result_value;
@@ -357,9 +365,25 @@ struct db_value_access final {
         return ruvia::bytes(std::get<borrowed_bytes>(value.storage_).view());
     }
 
+    [[nodiscard]] static bool is_utc_timestamp(const db_value& value) noexcept {
+        return std::holds_alternative<db_value::utc_timestamp_text>(value.storage_);
+    }
+
+    [[nodiscard]] static std::string_view mariadb_text(const db_value& value) {
+        if (const auto* timestamp = std::get_if<db_value::utc_timestamp_text>(&value.storage_)) {
+            // MariaDB accepts the ISO date/time separator but rejects the UTC
+            // suffix in DATETIME input. Only strip it from typed timestamps.
+            return std::string_view(timestamp->value_).substr(0, timestamp->value_.size() - 1);
+        }
+        return value.text();
+    }
+
     // Prepared statement parameters own their text and bytes. Requiring those
     // alternatives gives native protocols a checked borrowing boundary.
     [[nodiscard]] static const std::string& owned_text(const db_value& value) {
+        if (const auto* timestamp = std::get_if<db_value::utc_timestamp_text>(&value.storage_)) {
+            return timestamp->value_;
+        }
         return std::get<std::string>(value.storage_);
     }
     static const std::string& owned_text(const db_value&&) = delete;
@@ -414,7 +438,7 @@ template <typename param_type>
     } else if constexpr (std::same_as<param_type&&, db_value&&>) {
         return db_value_access::own(std::move(param));
     } else if constexpr (std::same_as<std::remove_cvref_t<param_type>, db_value>) {
-        if (param.type() == db_value_type::string) {
+        if (param.type() == db_value_type::string && !db_value_access::is_utc_timestamp(param)) {
             return db_value(param.text());
         }
         if (param.type() == db_value_type::bytes) {

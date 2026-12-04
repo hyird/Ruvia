@@ -210,7 +210,7 @@ inline void append_db_literal(std::string& output, const db_value& value, db_dri
             output += "NULL";
             return;
         case db_value_type::string:
-            append_db_string_literal(output, value.text(), driver);
+            append_db_string_literal(output, policy.supports_pg_extensions_ ? value.text() : db_value_access::mariadb_text(value), driver);
             return;
         case db_value_type::signed_value:
             append_db_number(output, value.signed_value());

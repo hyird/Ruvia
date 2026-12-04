@@ -515,6 +515,18 @@ TEST(RuviaHttpPublicApi, cookie_jar_scopes_prefixes_and_deletes_by_max_age) {
     EXPECT_EQ(jar.format_cookie_header("/app/dashboard", true, now), "static=1; __Host-token=xyz");
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_preserves_configured_values_that_share_the_name_storage) {
+    const auto now = std::chrono::system_clock::from_time_t(1'700'000'000);
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    std::string theme_name = "dark-theme";
+    const auto theme = std::string_view(theme_name).substr(0, 4);
+    jar.set_cookie(std::move(theme_name), theme);
+    std::string locale = "locale";
+    jar.set_cookie(std::move(locale), std::move(locale));
+
+    EXPECT_EQ(jar.format_cookie_header("/shop/checkout", false, now), "dark-theme=dark; locale=locale");
+}
+
 TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {
     std::uint64_t state_value = 0x5345'5443'4F4F'4B49ULL;
     const auto next_value = [&state_value]() {

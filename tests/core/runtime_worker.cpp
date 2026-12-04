@@ -2915,6 +2915,52 @@ TEST(Ruvia, WorkerAttachmentFailureReceiverSurvivesReentrantOwnerDestructionAndT
 TEST(Ruvia, WorkerExternalAttachmentRetainsStateUntilCleanup) {
     EXPECT_TRUE(test_external_attachment_retains_state_until_context_cleanup());
 }
+TEST(Ruvia, WorkerAttachmentCanReattachBeforePreviousRunReturns) {
+    asio::io_context context;
+    ruvia::event_loop_attachment first(context, {.blocking_pool_ = nullptr});
+    const auto first_loop = first.loop();
+    std::optional<ruvia::event_loop_attachment> replacement;
+    ruvia::worker_ref replacement_worker;
+    ruvia::worker_timer_registration timer;
+    bool timer_expired = false;
+    int attempts = 0;
+
+    const auto reattach = [&](const auto& retry) -> void {
+        if (first.valid()) {
+            ASSERT_LT(++attempts, 32);
+            asio::post(context, [&retry] {
+                retry(retry);
+            });
+            return;
+        }
+        EXPECT_FALSE(first_loop.worker().is_current());
+        EXPECT_FALSE(ruvia::worker_ref::current().valid());
+        replacement.emplace(context, ruvia::event_loop_attachment_options{.blocking_pool_ = nullptr});
+        const auto replacement_loop = replacement->loop();
+        replacement_worker = replacement_loop.worker();
+        EXPECT_TRUE(replacement_worker.is_current());
+        EXPECT_EQ(ruvia::worker_ref::current().id(), replacement_worker.id());
+
+        bool scheduled = false;
+        EXPECT_NO_THROW(scheduled = timer.schedule(replacement_worker, std::chrono::steady_clock::now(), [&](ruvia::worker_timer_status status) {
+            timer_expired = status == ruvia::worker_timer_status::expired;
+            replacement->request_stop();
+        }));
+        if (!scheduled) {
+            replacement->request_stop();
+        }
+    };
+
+    first.request_stop();
+    asio::post(context, [&] {
+        reattach(reattach);
+    });
+    first.run();
+
+    ASSERT_TRUE(replacement.has_value());
+    EXPECT_TRUE(timer_expired);
+    EXPECT_FALSE(replacement->valid());
+}
 TEST(Ruvia, WorkerExternalAttachmentHandlesContextDestruction) {
     EXPECT_TRUE(test_external_attachment_handles_context_destruction());
 }

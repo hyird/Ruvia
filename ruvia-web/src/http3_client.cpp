@@ -1633,11 +1633,11 @@ http3_client_connection::~http3_client_connection() = default;
 bool http3_client_connection::serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept {
     return !fresh_ && !race_->retired_ && route_.port_ == port && http_ascii_equals_ignore_case(route_.host_, host) && http_ascii_equals_ignore_case(route_.server_name_, server_name);
 }
-std::optional<asio::ip::address> http3_client_connection::peer_address() const noexcept {
+std::optional<asio::ip::udp::endpoint> http3_client_connection::peer_endpoint() const noexcept {
     if (!session_ || !session_->open_) {
         return std::nullopt;
     }
-    return session_->remote_.address();
+    return session_->remote_;
 }
 bool http3_client_connection::connecting() const noexcept {
     return race_->selecting_;
