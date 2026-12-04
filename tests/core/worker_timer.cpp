@@ -1156,6 +1156,50 @@ TEST(Ruvia, timer_expiration_follows_distinct_deadlines) {
     attachment.run();
 }
 
+TEST(Ruvia, timer_earlier_deadline_replaces_an_active_wait) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    ruvia::worker_timer_registration later;
+    ruvia::worker_timer_registration earlier;
+
+    asio::post(context, [&] {
+        ASSERT_TRUE(later.schedule(worker, clock_type::now() + std::chrono::hours(1), [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_THROW(static_cast<void>(later.cancellation()), std::logic_error);
+            order += 'L';
+        }));
+
+        // Insert the earlier deadline on a separate turn, after the wait is armed.
+        asio::post(context, [&] {
+            ASSERT_TRUE(later.registered());
+            ASSERT_TRUE(earlier.schedule(worker, clock_type::now(), [&](status_type status) {
+                EXPECT_EQ(status, status_type::expired);
+                EXPECT_TRUE(worker.is_current());
+                EXPECT_THROW(static_cast<void>(earlier.cancellation()), std::logic_error);
+                EXPECT_NO_THROW(static_cast<void>(later.cancellation()));
+                order += 'E';
+            }));
+            EXPECT_TRUE(order.empty());
+        });
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(2);
+    while (order.empty() && context.run_one_until(watchdog) != 0) {
+    }
+    EXPECT_EQ(order, "E");
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+    EXPECT_EQ(order, "EL");
+}
+
 TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;

@@ -377,6 +377,29 @@ TEST(RuviaHttpPublicApi, http1_client_preserves_content_language_list_lines_in_w
     expect_localized_response_fields(head->head());
 }
 
+TEST(RuviaHttpPublicApi, http1_round_trips_equivalent_content_type_spellings) {
+    // RFC 9110 §8.3.1: type, subtype, and charset are case-insensitive, and
+    // quoting a token-valued parameter does not change its meaning.
+    for (const std::string_view value : {"text/html; charset=utf-8", R"(Text/HTML; Charset="UTF-8")"}) {
+        SCOPED_TRACE(value);
+        ruvia::http_response response;
+        response.body("<p>Hello</p>");
+        ruvia::editable_http_headers(response).set("Content-Type", value);
+
+        const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+        const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+        ruvia::http_response_head_buffer wire;
+        ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan))));
+        wire.append(response.body());
+        const auto parsed = ruvia::test::parse_wire("GET", wire.view());
+        const auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+        ASSERT_NE(received, nullptr);
+        const auto content_type = received->head().unique_header("content-type");
+        ASSERT_EQ(content_type.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(content_type.value_, value);
+    }
+}
+
 TEST(RuviaHttpPublicApi, http1_relay_keeps_content_location_separate_from_relative_redirect) {
     const auto upstream = ruvia::test::parse_wire("HEAD",
         "HTTP/1.1 303 See Other\r\n"

@@ -1249,6 +1249,27 @@ TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_sorted_set_score_moves_across_zero_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:zset:increment";
+        (void)co_await redis.del(key);
+        EXPECT_EQ(co_await redis.zadd(key, -1.25, "moving"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0, "origin"), 1);
+
+        const auto increased = co_await redis.command("ZINCRBY", key, "2", "moving");
+        EXPECT_EQ(increased.as<double>(), std::optional<double>(0.75));
+        EXPECT_EQ(co_await redis.zscore(key, "moving"), std::optional<double>(0.75));
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"origin", "moving"}));
+
+        const auto decreased = co_await redis.command("ZINCRBY", key, "-1.25", "moving");
+        EXPECT_EQ(decreased.as<double>(), std::optional<double>(-0.5));
+        EXPECT_EQ(co_await redis.zscore(key, "moving"), std::optional<double>(-0.5));
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"moving", "origin"}));
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

@@ -1349,7 +1349,8 @@ private:
                 break;
             case db_node_kind::cast:
                 output_.sql_ += "CAST(";
-                expr(s, n.left_, depth + 1, false, pg_parameter_cast::context, n.type_.array_);
+                // A named type can resolve array elements without a written [].
+                expr(s, n.left_, depth + 1, false, pg_parameter_cast::context, n.type_.array_ || !n.type_.custom_name_.empty());
                 output_.sql_ += " AS ";
                 output_.type(n.type_);
                 output_.sql_ += ')';

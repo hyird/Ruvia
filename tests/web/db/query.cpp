@@ -187,6 +187,24 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, preserves_type_context_when_casting_arrays_to_named_types) {
+    exercise([](db_executor& db) -> task<void> {
+        (void)co_await db.execute("CREATE DOMAIN pg_temp.query_date_list AS date[] CHECK (cardinality(VALUE) = 3)");
+        const auto dates = pg_expr::array({db_expr::value(20240102), db_expr::value(20240229), db_expr::null()});
+        db_query query;
+        query.select({
+            dates.cast({.custom_name_ = "pg_temp.query_date_list"}).as("domain_dates"),
+            dates.cast({.custom_name_ = "pg_catalog._date"}).as("named_dates"),
+        });
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            EXPECT_EQ(rows.front()["domain_dates"].value(), "{2024-01-02,2024-02-29,NULL}");
+            EXPECT_EQ(rows.front()["named_dates"].value(), "{2024-01-02,2024-02-29,NULL}");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, infers_bound_boolean_arrays_and_preserves_unknown_comparisons) {
     exercise([](db_executor& db) -> task<void> {
         const auto flags = pg_expr::array({db_expr::value(false), db_expr::null()});

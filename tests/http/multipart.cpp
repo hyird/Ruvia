@@ -319,6 +319,61 @@ TEST(Ruvia, multipart_same_name_files_remain_distinct_in_wire_order) {
     EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
+TEST(Ruvia, multipart_utf8_text_fields_preserve_interleaved_duplicate_names) {
+    constexpr std::string_view wire =
+        "--feedback\r\nContent-Disposition: form-data; name=\"留言\"\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        "你好，世界\r\n"
+        "--feedback\r\nContent-Disposition: form-data; name=language\r\n\r\n"
+        "zh\r\n"
+        "--feedback\r\nContent-Disposition: form-data; name=\"留言\"\r\n"
+        "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n"
+        "再见 🌍\r\n"
+        "--feedback--\r\n";
+    struct expected_field {
+        std::string_view name;
+        std::string_view content_type;
+        std::string_view body;
+    };
+    constexpr std::array fields{
+        expected_field{"留言", "text/plain; charset=UTF-8", "你好，世界"},
+        expected_field{"language", "", "zh"},
+        expected_field{"留言", "text/plain; charset=\"utf-8\"", "再见 🌍"},
+    };
+    const auto check_part = [](const auto& part, const expected_field& expected) {
+        EXPECT_EQ(part.name(), expected.name);
+        EXPECT_FALSE(part.has_filename());
+        EXPECT_EQ(part.content_type(), expected.content_type);
+        EXPECT_EQ(part.body(), expected.body);
+    };
+
+    const auto boundary = ruvia::test::make_multipart_boundary("feedback");
+    const auto parsed = ruvia::parse_multipart_body(wire, {.boundary_ = boundary});
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), fields.size());
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+        SCOPED_TRACE(index);
+        check_part((*parts)[index], fields[index]);
+    }
+
+    ruvia::multipart_parser parser({.boundary_ = boundary});
+    constexpr auto split = wire.find("留言") + 1;  // Inside the first UTF-8 code point.
+    parser.feed(wire.substr(0, split));
+    ASSERT_TRUE(parser.poll().holds<ruvia::decode_need_input>());
+    parser.feed(wire.substr(split));
+    parser.finish_input();
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+        SCOPED_TRACE(index);
+        const auto result = parser.poll();
+        const auto* part = result.get_if<ruvia::multipart_stream_part>();
+        ASSERT_NE(part, nullptr);
+        EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
+        check_part(*part, fields[index]);
+    }
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_typed_empty_part) {
     // RFC 7578 §4.3: older senders may group files in a nested multipart/mixed
     // part. The outer parser must return the nested entity as a single payload.

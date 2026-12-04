@@ -1243,6 +1243,8 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
     constexpr std::string_view json = "{ \"word\" : \"\xc3\xa9 e\\u0301 \\uD83D\\uDE00\" }";
     constexpr std::string_view jsonb = "{\"word\": \"\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\"}";
     constexpr std::string_view empty_json = "\"\"";
+    constexpr std::string_view json_string = "\"caf\xc3\xa9 e\\u0301 \\uD83D\\uDE00 \\\"ok\\\"\"";
+    constexpr std::string_view jsonb_string = "\"caf\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80 \\\"ok\\\"\"";
     std::array<std::byte, 258> payload{std::byte{0x5c}, std::byte{0x78}};
     for (std::size_t index = 0; index < 256; ++index) {
         payload[index + 2] = static_cast<std::byte>(index);
@@ -1257,14 +1259,16 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
         constexpr fixed_string insert = "INSERT INTO prepared_documents VALUES ($1, $2, $3, $4, $5)";
         EXPECT_EQ((co_await db.execute<insert>(2, std::string_view{}, empty_json, empty_json, byte_view{})).affected_rows(), 1U);
         EXPECT_EQ((co_await db.execute<insert>(1, text, json, json, byte_view(payload))).affected_rows(), 1U);
-        EXPECT_EQ((co_await db.execute<insert>(3, nullptr, "null", "null", nullptr)).affected_rows(), 1U);
-        EXPECT_EQ((co_await db.execute<insert>(4, nullptr, nullptr, nullptr, nullptr)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(3, nullptr, json_string, json_string, nullptr)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(4, nullptr, "null", "null", nullptr)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(5, nullptr, nullptr, nullptr, nullptr)).affected_rows(), 1U);
 
-        const std::array<std::optional<std::string_view>, 4> plain{text, std::string_view{}, std::nullopt, std::nullopt};
-        const std::array<std::optional<std::string_view>, 4> original{json, empty_json, "null", std::nullopt};
-        const std::array<std::optional<std::string_view>, 4> normalized{jsonb, empty_json, "null", std::nullopt};
-        const std::array<std::optional<byte_view>, 4> binary{byte_view(payload), byte_view{}, std::nullopt, std::nullopt};
+        const std::array<std::optional<std::string_view>, 5> plain{text, std::string_view{}, std::nullopt, std::nullopt, std::nullopt};
+        const std::array<std::optional<std::string_view>, 5> original{json, empty_json, json_string, "null", std::nullopt};
+        const std::array<std::optional<std::string_view>, 5> normalized{jsonb, empty_json, jsonb_string, "null", std::nullopt};
+        const std::array<std::optional<byte_view>, 5> binary{byte_view(payload), byte_view{}, std::nullopt, std::nullopt, std::nullopt};
         const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.is_null(), !expected);
             EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(field.as<std::string_view>(), expected);
         };
@@ -1321,10 +1325,10 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
             EXPECT_TRUE(owned_bytes && std::ranges::equal(owned_bytes->view(), payload));
         }
 
-        const auto empty = co_await db.query(select, 5);
+        const auto empty = co_await db.query(select, 6);
         EXPECT_TRUE(empty.empty());
         EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
-        auto empty_stream = co_await db.query_stream(select, 5);
+        auto empty_stream = co_await db.query_stream(select, 6);
         EXPECT_TRUE(std::ranges::equal(empty_stream.column_names(), names));
         EXPECT_FALSE(co_await empty_stream.read());
         EXPECT_TRUE(std::ranges::equal(empty_stream.column_names(), names));

@@ -1302,6 +1302,68 @@ TEST(Ruvia, http_client_preserves_fixed_length_response_before_unsolicited_bytes
     run_operation(worker, io, operation);
 }
 
+TEST(Ruvia, http_client_chunked_body_preserves_trailer_ownership_after_read_or_collect) {
+    for (const bool with_trailers : {false, true}) {
+        for (const bool collect : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "with_trailers=" << with_trailers << ", collect=" << collect);
+            auto& io = ruvia::test::new_test_io_context();
+            test_worker worker(io);
+            constexpr std::string_view head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n";
+            std::string wire(head);
+            if (with_trailers) {
+                wire += "Trailer: X-Result, X-Note\r\n";
+            }
+            wire += "\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n";
+            if (with_trailers) {
+                wire += "X-Result: accepted\r\nX-Note: finished\r\n";
+            }
+            wire += "\r\n";
+            scripted_head_peer peer(io, worker.handle_, {wire});
+            const auto url = "http://127.0.0.1:" + std::to_string(peer.port());
+            ruvia::http_client client(worker.attachment_.loop(), local_http_client_config(url));
+            peer.start();
+            auto operation = [&]() -> ruvia::task<void> {
+                auto response = co_await client.ref().get("/chunked").send();
+                if (collect) {
+                    const auto body = co_await response.collect_body();
+                    EXPECT_EQ(body.text(), "abcde");
+                } else {
+                    std::string body;
+                    while (const auto piece = co_await response.body().read_text()) {
+                        EXPECT_FALSE(piece->empty());
+                        body.append(*piece);
+                    }
+                    EXPECT_EQ(body, "abcde");
+                }
+                EXPECT_TRUE(response.body().complete());
+                EXPECT_FALSE(response.header("X-Result"));
+                EXPECT_FALSE(response.header("X-Note"));
+                EXPECT_EQ(response.trailers().size(), with_trailers ? 2U : 0U);
+                if (with_trailers) {
+                    EXPECT_EQ(response.trailer("X-Result"), "accepted");
+                    EXPECT_EQ(response.trailer("x-note"), "finished");
+                } else {
+                    EXPECT_FALSE(response.trailer("X-Result"));
+                }
+                const auto owned = std::move(response).take_trailers();
+                if (with_trailers) {
+                    EXPECT_EQ(owned.size(), 2U);
+                    EXPECT_EQ(ruvia::find_first_http_header(owned, "X-Result"), "accepted");
+                    EXPECT_EQ(ruvia::find_first_http_header(owned, "x-note"), "finished");
+                } else {
+                    EXPECT_TRUE(owned.empty());
+                }
+                EXPECT_TRUE(response.trailers().empty());
+                EXPECT_FALSE(response.trailer("X-Result"));
+                EXPECT_FALSE(co_await response.body().read());
+                co_await peer.wait();
+                co_await client.shutdown();
+            };
+            run_operation(worker, io, operation);
+        }
+    }
+}
+
 TEST(Ruvia, client_body_collection_limit_rejects_before_end_and_preserves_bytes) {
     for (const bool parse_json : {false, true}) {
         auto& io = ruvia::test::new_test_io_context();

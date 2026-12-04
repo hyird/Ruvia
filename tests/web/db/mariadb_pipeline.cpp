@@ -1001,6 +1001,59 @@ TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positio
     });
 }
 
+TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr std::string_view run = "EXECUTE projected_value USING @input_value";
+        (void)co_await db.execute("SET @input_value = 41");
+        (void)co_await db.execute("PREPARE projected_value FROM 'SELECT CAST(? AS SIGNED) AS original'");
+        const auto initial = co_await db.query(run);
+        const auto check_initial = [&] {
+            constexpr std::array<std::string_view, 1> names{"original"};
+            EXPECT_TRUE(std::ranges::equal(initial.column_names(), names));
+            ASSERT_EQ(initial.size(), 1U);
+            EXPECT_EQ(initial.front()["original"].as<int>(), 41);
+        };
+        check_initial();
+
+        // MariaDB replaces the definition of the session's named statement.
+        // The same EXECUTE text must expose the new aliases and projection.
+        (void)co_await db.execute(
+            "PREPARE projected_value FROM 'SELECT CAST(? AS SIGNED) + 1 AS updated, NULL AS detail'");
+        constexpr std::array<std::string_view, 2> names{"updated", "detail"};
+        const auto check_updated = [](const db_row& row) {
+            EXPECT_EQ(row["updated"].as<int>(), 42);
+            EXPECT_EQ(row["detail"].type(), db_value_type::null);
+            EXPECT_EQ(row.find("original").status_, unique_lookup_status::absent);
+        };
+        const auto updated = co_await db.query(run);
+        EXPECT_TRUE(std::ranges::equal(updated.column_names(), names));
+        EXPECT_EQ(updated.size(), 1U);
+        if (updated.size() == 1U) {
+            check_updated(updated.front());
+        }
+
+        auto stream = co_await db.query_stream(run);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_updated(*row);
+        }
+        EXPECT_FALSE(co_await stream.read());
+        (void)co_await db.execute("DEALLOCATE PREPARE projected_value");
+        check_initial();
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

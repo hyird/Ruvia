@@ -845,6 +845,29 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_private_immutable_and_must_re
     EXPECT_EQ(after.max_age(), 0U);
 }
 
+TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_age_and_stale_windows) {
+    constexpr std::time_t origin_time{784111777};
+    constexpr auto sent = origin_time + 5;
+    constexpr auto received = origin_time + 7;
+    ruvia::http_response response;
+    response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+    response.header("Cache-Control", "public, max-age=60, stale-while-revalidate=25");
+    response.header("Age", "17");
+    response.header("cache-control", "s-maxage=240, stale-if-error=300", {.mode_ = ruvia::http_response_header_mode::append});
+
+    ruvia::rewrite_http_response_cache_max_age(response, 22);
+
+    const auto control = ruvia::parse_cache_control(response);
+    EXPECT_EQ(control.max_age(), 22U);
+    EXPECT_EQ(control.s_maxage(), 240U);
+    EXPECT_EQ(control.stale_while_revalidate(), 25U);
+    EXPECT_EQ(control.stale_if_error(), 300U);
+    EXPECT_EQ(response.header("Age"), "17");
+    // RFC 9111 §4.2.3: upstream Age + 2 seconds of response delay + 3
+    // seconds of residence reaches the new max-age; Date alone would not.
+    EXPECT_EQ(ruvia::compute_http_cache_age(response, sent, received, received + 3), 22U);
+}
+
 TEST(RuviaHttpPublicApi, private_field_protection_rejects_without_partial_stripping) {
     ruvia::http_response response;
     response.header("X-Secret", "secret");
