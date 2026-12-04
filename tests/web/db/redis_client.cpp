@@ -1057,6 +1057,38 @@ TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_set_intersection_store_replaces_distinct_destination_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto left = "ruvia:set:intersection-store:left";
+        constexpr auto right = "ruvia:set:intersection-store:right";
+        constexpr auto destination = "ruvia:set:intersection-store:destination";
+        (void)co_await redis.del(left, right, destination);
+        EXPECT_EQ(co_await redis.sadd(left, "shared"), 1);
+        EXPECT_EQ(co_await redis.sadd(right, "right-only"), 1);
+        EXPECT_EQ(co_await redis.sadd(destination, "stale"), 1);
+
+        const auto empty = co_await redis.command("SINTERSTORE", destination, left, right);
+        EXPECT_TRUE(empty.is_integer());
+        EXPECT_EQ(empty.integer(), 0);
+        EXPECT_FALSE(co_await redis.exists(destination));
+
+        EXPECT_EQ(co_await redis.sadd(right, "shared"), 1);
+        EXPECT_TRUE((co_await redis.set(destination, "stale", {.expiration_ = ruvia::redis_set_expiration::expires_after(1h)})).applied());
+        const auto stored = co_await redis.command("SINTERSTORE", destination, left, right);
+        EXPECT_TRUE(stored.is_integer());
+        EXPECT_EQ(stored.integer(), 1);
+        EXPECT_EQ(co_await redis.smembers(destination), (std::vector<std::string>{"shared"}));
+        EXPECT_EQ((co_await redis.pttl(destination)).state(), ruvia::redis_ttl_state::persistent);
+        EXPECT_EQ(co_await redis.smembers(left), (std::vector<std::string>{"shared"}));
+        const auto right_members = co_await redis.smembers(right);
+        EXPECT_EQ((std::set<std::string>{right_members.begin(), right_members.end()}), (std::set<std::string>{"right-only", "shared"}));
+
+        (void)co_await redis.del(left, right, destination);
+    });
+}
+
 TEST(Ruvia, redis_multi_member_lookup_preserves_order_and_duplicates_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

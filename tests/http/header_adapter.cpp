@@ -18,6 +18,7 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_cache.h"
+#include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
@@ -374,6 +375,48 @@ TEST(RuviaHttpPublicApi, http1_client_preserves_content_language_list_lines_in_w
     const auto* head = parsed.get_if<ruvia::http1_parsed_client_response_head>();
     ASSERT_NE(head, nullptr);
     expect_localized_response_fields(head->head());
+}
+
+TEST(RuviaHttpPublicApi, http1_relay_keeps_content_location_separate_from_relative_redirect) {
+    const auto upstream = ruvia::test::parse_wire("HEAD",
+        "HTTP/1.1 303 See Other\r\n"
+        "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+        "content-location: receipts/173?format=html\r\n"
+        "Location: orders/173?details=price,quantity#summary\r\n\r\n");
+    const auto* source = upstream.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(source, nullptr);
+
+    // Relay the metadata for the same request target without resolving either URI.
+    ruvia::http_response response;
+    response.status(source->head().status());
+    ruvia::editable_http_headers headers(response);
+    for (const auto& field : source->head().headers()) {
+        headers.set(field.name(), field.value());
+    }
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
+    const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    ruvia::http_response_head_buffer wire;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan))));
+    const auto downstream = ruvia::test::parse_wire("HEAD", wire.view());
+    const auto* received = downstream.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+    ASSERT_EQ(received->head().status(), ruvia::http_status::see_other);
+
+    const auto content_location = received->head().unique_header("Content-Location");
+    EXPECT_EQ(content_location.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(content_location.value_, "receipts/173?format=html");
+    const auto location = received->head().unique_header("location");
+    ASSERT_EQ(location.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(location.value_, "orders/173?details=price,quantity#summary");
+
+    // The redirect uses the request URI as its base, not the receipt URI.
+    // Its fragment remains in the field but is not sent as part of a request target.
+    const auto origin = ruvia::http_origin_view::https({.host_ = "example.test"});
+    const auto resolved = ruvia::resolve_http_client_redirect_target(origin, {.current_target_ = "/checkout/submit", .location_ = location.value_});
+    const auto* redirect = std::get_if<ruvia::http_client_resolved_redirect>(&resolved);
+    ASSERT_NE(redirect, nullptr);
+    EXPECT_EQ(redirect->target(), "/checkout/orders/173?details=price,quantity");
 }
 
 TEST(RuviaHttpPublicApi, http1_replaces_content_language_without_losing_cache_variant_metadata) {

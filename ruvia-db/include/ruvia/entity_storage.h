@@ -128,6 +128,25 @@ enum class text_scalar_parse_error {
     out_of_range,
 };
 
+[[nodiscard]] inline std::optional<civil_date> try_parse_db_calendar_date(
+    std::string_view text, std::size_t year_size, bool before_common_era) noexcept {
+    if (text.size() < year_size + 6 || text[year_size] != '-' || text[year_size + 3] != '-') {
+        return std::nullopt;
+    }
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (!parse_fixed_digits(text, 0, year_size, year) || !parse_fixed_digits(text, year_size + 1, 2, month) ||
+        !parse_fixed_digits(text, year_size + 4, 2, day) || (before_common_era && (year == 0 || year_size != 4))) {
+        return std::nullopt;
+    }
+    const civil_date date{std::chrono::year{before_common_era ? 1 - year : year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
+    if (!date.ok()) {
+        return std::nullopt;
+    }
+    return date;
+}
+
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_db_timestamp(std::string_view text) noexcept {
     // PostgreSQL applies the session offset before rendering ISO timestamptz.
@@ -140,20 +159,13 @@ template <typename duration_type>
     const bool postgresql_era = expanded_year || before_common_era;
     const std::size_t year_size = expanded_year ? 5 : 4;
     const auto clock_start = year_size + 7;
-    if (text.size() < clock_start + 8 || text[year_size] != '-' || text[year_size + 3] != '-' ||
+    if (text.size() < clock_start + 8 ||
         (text[clock_start - 1] != ' ' && (postgresql_era || (text[clock_start - 1] != 'T' && text[clock_start - 1] != 't'))) ||
         text[clock_start + 2] != ':' || text[clock_start + 5] != ':') {
         return std::nullopt;
     }
-    int year = 0;
-    int month = 0;
-    int day = 0;
-    if (!parse_fixed_digits(text, 0, year_size, year) || !parse_fixed_digits(text, year_size + 1, 2, month) ||
-        !parse_fixed_digits(text, year_size + 4, 2, day) || (before_common_era && (year == 0 || expanded_year))) {
-        return std::nullopt;
-    }
-    const civil_date ymd{std::chrono::year{before_common_era ? 1 - year : year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
-    if (!ymd.ok()) {
+    const auto date = try_parse_db_calendar_date(text, year_size, before_common_era);
+    if (!date) {
         return std::nullopt;
     }
     int hh = 0;
@@ -184,7 +196,8 @@ template <typename duration_type>
             subsecond_micros *= 10;
         }
     }
-    if (postgresql_era && (pos == text.size() || (text[pos] != '+' && text[pos] != '-'))) {
+    // ISO TIMESTAMP has no offset; ISO TIMESTAMPTZ uses a numeric offset.
+    if (postgresql_era && pos != text.size() && text[pos] != '+' && text[pos] != '-') {
         return std::nullopt;
     }
     int tz_offset_seconds = 0;
@@ -225,7 +238,7 @@ template <typename duration_type>
     if (pos != text.size()) {
         return std::nullopt;
     }
-    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{ymd});
+    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*date});
     const auto offset_seconds = static_cast<std::int64_t>(hh) * 3600 + static_cast<std::int64_t>(mm) * 60 + static_cast<std::int64_t>(ss - tz_offset_seconds);
     const auto total_micros = day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
     if (postgresql_era) {
@@ -283,7 +296,11 @@ template <text_scalar t_type>
         }
         return out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format;
     } else if constexpr (is_civil_date<t_type>) {
-        if (const auto parsed = try_parse_civil_date(text)) {
+        // PostgreSQL's ISO DATE spells the first supported civil year as 0001 BC.
+        const auto parsed = text.size() == 13 && text.starts_with("0001-") && text.ends_with(" BC")
+            ? try_parse_db_calendar_date(text, 4, true)
+            : try_parse_civil_date(text);
+        if (parsed) {
             return result_type(std::in_place_index<0>, *parsed);
         }
         return text_scalar_parse_error::invalid_format;

@@ -617,6 +617,69 @@ bool rejects_configuration(std::span<const ruvia::http_header_view> headers = {}
 
 }  // namespace
 
+TEST(Ruvia, ws_rfc7692_server_preserves_offer_order_across_extension_fields) {
+    // Both offers are valid, but their takeover and window preferences differ.
+    // Ruvia selects the first acceptable offer without merging the alternatives.
+    constexpr std::string_view first = "permessage-deflate; server_no_context_takeover; server_max_window_bits=10";
+    constexpr std::string_view second = "permessage-deflate; client_no_context_takeover; server_max_window_bits=13";
+    const client_handshake client({}, {}, {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false}, .offer_client_max_window_bits_ = false});
+    for (const bool reverse_order : {false, true}) {
+        const auto preferred = reverse_order ? second : first;
+        const auto fallback = reverse_order ? first : second;
+        const ruvia::websocket_compression expected{
+            .enabled_ = true,
+            .server_no_context_takeover_ = !reverse_order,
+            .client_no_context_takeover_ = reverse_order,
+            .server_max_window_bits_ = reverse_order ? 13 : 10,
+        };
+        for (const std::string_view separator : {", ", "\r\nSec-WebSocket-Extensions: "}) {
+            std::string wire_request(valid_handshake());
+            wire_request.resize(wire_request.size() - 2);
+            wire_request.append("Sec-WebSocket-Extensions: ").append(preferred).append(separator).append(fallback).append("\r\n\r\n");
+            SCOPED_TRACE(wire_request);
+            ASSERT_TRUE(accepts_request(wire_request));
+            const auto request = parse_request(wire_request);
+            const auto handshake = ruvia::prepare_http1_websocket_handshake(request, {.deflate_ = {.context_takeover_ = true}});
+            EXPECT_EQ(handshake.compression(), expected);
+
+            std::string wire_response;
+            handshake.for_each_response_part([&](std::string_view part) {
+                wire_response.append(part);
+            });
+            const auto response = client.parse(wire_response);
+            const auto result = client.validate(response);
+            const auto* accepted = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
+            ASSERT_NE(accepted, nullptr);
+            EXPECT_EQ(accepted->compression_, expected);
+        }
+    }
+}
+
+TEST(Ruvia, ws_rfc7692_client_accepts_smaller_server_window_with_asymmetric_takeover) {
+    const client_handshake client({}, {}, {.compression_ = {
+                                               .enabled_ = true,
+                                               .server_no_context_takeover_ = true,
+                                               .client_no_context_takeover_ = false,
+                                               .server_max_window_bits_ = 13,
+                                           }});
+    // The server can reduce its own window below the offered ceiling and
+    // independently pick a window for the client, whose offer left it open.
+    const auto wire = valid_response(
+        "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; "
+        "server_max_window_bits=11; client_max_window_bits=12\r\n");
+    const auto response = client.parse(wire);
+    const auto result = client.validate(response);
+    const auto* accepted = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->compression_, (ruvia::websocket_compression{
+                                          .enabled_ = true,
+                                          .server_no_context_takeover_ = true,
+                                          .client_no_context_takeover_ = false,
+                                          .server_max_window_bits_ = 11,
+                                          .client_max_window_bits_ = 12,
+                                      }));
+}
+
 TEST(Ruvia, websocket_client_handshake_prepares_rfc_request) {
     const std::array protocols{std::string_view{"Redfish"}, std::string_view{"mqtt"}};
     const std::array headers{ruvia::http_header_view{"X-Trace", "one"}, ruvia::http_header_view{"User-Agent", "RuviaTest/1"}};

@@ -863,6 +863,78 @@ void verify_request_host_cancellation(server& server);
 
 }  // namespace fluent_client_tests
 
+TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    asio::ip::tcp::socket socket(io);
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    std::exception_ptr peer_failure;
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        std::string request;
+        const auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        request.erase(0, head_size);
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n0\r\n\r\n", asio::use_awaitable);
+
+        // Supported content coding makes this response wholly buffered before
+        // the handoff returns, regardless of how TCP delivers these bytes.
+        constexpr auto encoded = fluent_client_tests::encoded_representation;
+        static_assert(encoded.size() == 0x2a);
+        constexpr std::string_view head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nTrailer: X-Receipt\r\nX-Job: completed\r\n\r\n2a\r\n";
+        constexpr std::string_view end = "\r\n0\r\nX-Receipt: verified\r\n\r\n";
+        const std::array buffers{asio::buffer(head), asio::buffer(encoded), asio::buffer(end)};
+        co_await asio::async_write(socket, buffers, asio::use_awaitable);
+    };
+    asio::co_spawn(io, serve(), [&](std::exception_ptr error) {
+        peer_failure = error;
+    });
+
+    const auto run = [&]() -> ruvia::task<void> {
+        std::optional<ruvia::http_client_response> retained;
+        std::optional<ruvia::task<ruvia::http_client_response_bytes>> collect;
+        std::exception_ptr failure;
+        {
+            ruvia::http_client client(attachment.loop(), {.base_url_ = url, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+            try {
+                const auto origin = client.ref();
+                const auto shared = origin;
+                auto exchange = co_await shared.post("/upload").upload({});
+                co_await exchange.body().write("data");
+                co_await exchange.body().finish();
+                auto response = co_await exchange.response();
+                EXPECT_EQ(response.trailer("x-receipt"), "verified");
+                collect.emplace(response.collect_body());
+                retained.emplace(std::move(response));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            co_await client.shutdown();
+        }
+        peer.close();
+        socket.close();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+
+        EXPECT_EQ(retained->status(), ruvia::http_status::ok);
+        EXPECT_EQ(retained->header("x-job"), "completed");
+        EXPECT_FALSE(retained->body().complete());
+        const auto body = co_await std::move(*collect);
+        EXPECT_EQ(body.text(), "decoded representation");
+        EXPECT_TRUE(retained->body().complete());
+        EXPECT_EQ(retained->trailer("X-Receipt"), "verified");
+        const auto trailers = std::move(*retained).take_trailers();
+        EXPECT_TRUE(retained->trailers().empty());
+        retained.reset();
+        EXPECT_EQ(ruvia::find_first_http_header(trailers, "x-receipt"), "verified");
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+    if (peer_failure) {
+        std::rethrow_exception(peer_failure);
+    }
+}
+
 TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) {
     fluent_client_tests::server server;
     auto& io = ruvia::test::new_test_io_context();

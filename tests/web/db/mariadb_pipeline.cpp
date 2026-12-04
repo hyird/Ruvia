@@ -794,6 +794,76 @@ TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepared_stream_results) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE decimal_values ("
+            "id INT PRIMARY KEY, balance DECIMAL(65,30), charge DECIMAL(8,3) UNSIGNED ZEROFILL)");
+        (void)co_await db.execute(
+            "INSERT INTO decimal_values VALUES "
+            "(1, -12345678901234567890123456789012345.123456789012345678901234567890, 12.5), "
+            "(2, NULL, 0), (3, 0, NULL)");
+
+        constexpr std::string_view text_select =
+            "SELECT balance, charge, CAST(charge AS DECIMAL(9,5)) AS adjusted FROM decimal_values WHERE id >= 1 ORDER BY id";
+        constexpr std::string_view native_select =
+            "SELECT balance, charge, CAST(charge AS DECIMAL(9,5)) AS adjusted FROM decimal_values WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 3> names{"balance", "charge", "adjusted"};
+        using row_values = std::array<std::optional<std::string_view>, names.size()>;
+        constexpr std::array expected{
+            row_values{"-12345678901234567890123456789012345.123456789012345678901234567890", "00012.500", "12.50000"},
+            row_values{std::nullopt, "00000.000", "0.00000"},
+            row_values{"0.000000000000000000000000000000", std::nullopt, std::nullopt},
+        };
+        const auto check_row = [&](const db_row& row, std::size_t index) {
+            SCOPED_TRACE(index);
+            for (std::size_t column = 0; column < names.size(); ++column) {
+                SCOPED_TRACE(names[column]);
+                const auto& field = row[names[column]];
+                const auto value = expected[index][column];
+                EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.value(), value);
+            }
+        };
+        const auto check_buffered = [&](const db_rows& rows) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                check_row(rows[index], index);
+            }
+        };
+        {
+            SCOPED_TRACE("buffered text");
+            check_buffered(co_await db.query(text_select));
+        }
+        {
+            SCOPED_TRACE("buffered prepared");
+            check_buffered(co_await db.query(native_select, 1));
+        }
+        SCOPED_TRACE("streamed prepared");
+        auto stream = co_await db.query_stream(native_select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before DECIMAL row " << index;
+                co_return;
+            }
+            check_row(*row, index);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

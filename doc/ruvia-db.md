@@ -536,7 +536,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `bool is_null() const noexcept` | 是否 `NULL` |
 | `template <typename t_type> std::optional<t_type> as() const&` | 转换为 `bool`、整数、浮点、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_*`、`RUVIA_ENUM` 或原始借用 `std::string_view` / `byte_view`（`RUVIA_LIFETIMEBOUND`）；内联标量形态直接做受检数值转换而不经文本往返；`NULL` 为 `std::nullopt`，转换失败抛 [`conversion_error`](#api-entity-storage-h)（`const&& = delete`） |
 
-PostgreSQL 的 ISO `timestamptz` 保留结果原文；转换为 `utc_*` 时，历史时区偏移中的秒也参与换算。会话时区可将日期显示为 `BC` 或五位年份 `10000`，只要换算后的 UTC 年份仍在 `0000..9999` 内即可转换。
+PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date` 或 `utc_*` 时，`0001-… BC` 对应天文纪年的 `0000` 年；无时区时间戳按 UTC 解释。`timestamptz` 的历史偏移可精确到秒，会话显示年份可为 `BC` 或五位年份，只要换算后的 UTC 年份仍在 `0000..9999`。
 
 转换为 `decimal` 时，合法 NUMERIC 超出精度或标度范围报告 `out_of_range`；`NaN` 和不符合十进制语法的文本仍报告 `invalid_format`。
 

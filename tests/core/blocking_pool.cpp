@@ -1308,6 +1308,64 @@ TEST(Ruvia, blocking_pool_joined_queued_cancellation_and_timeout_beat_claim) {
     expect_queued_offload_to_skip(true, blocking_status::timed_out);
 }
 
+TEST(Ruvia, blocking_pool_cold_work_owns_move_only_argument_until_submission) {
+    offload_test_driver driver(1);
+    ASSERT_EQ(driver.pool_.post([&] {
+        EXPECT_TRUE(driver.hold_pool_thread());
+    }),
+        post_status::accepted);
+    ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+
+    const auto make_work = [&driver](int value) {
+        std::promise<int> argument;
+        auto delivered = argument.get_future();
+        auto work = ruvia::run_blocking(driver.loop_.worker(), [argument = std::move(argument), value]() mutable {
+            argument.set_value(value);
+        });
+        return std::pair(std::move(work), std::move(delivered));
+    };
+
+    std::future<int> abandoned_delivery;
+    {
+        auto [abandoned, delivered] = make_work(17);
+        abandoned_delivery = std::move(delivered);
+        EXPECT_EQ(abandoned_delivery.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        EXPECT_EQ(driver.pool_.stats().queued_, 0U);
+    }
+    ASSERT_EQ(abandoned_delivery.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    try {
+        static_cast<void>(abandoned_delivery.get());
+        ADD_FAILURE() << "destroying an unsubmitted task ran its callable";
+    } catch (const std::future_error& error) {
+        EXPECT_EQ(error.code(), std::future_errc::broken_promise);
+    }
+
+    const auto submit_work = [&driver, &make_work](int value, bool held) {
+        SCOPED_TRACE(value);
+        auto [work, delivered] = make_work(value);
+        auto submitted = driver.loop_.submit(std::move(work));
+        ASSERT_EQ(submitted.status(), post_status::accepted);
+        auto root = std::move(submitted).take_value();
+        if (held) {
+            ASSERT_TRUE(driver.drive_until([&] {
+                return driver.pool_.stats().queued_ == 1 || root.ready();
+            }));
+            ASSERT_EQ(driver.pool_.stats().queued_, 1U);
+            EXPECT_FALSE(root.ready());
+            EXPECT_EQ(delivered.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+            driver.release_pool();
+        }
+        ASSERT_TRUE(driver.drive_until([&] {
+            return root.ready();
+        }));
+        ASSERT_EQ(std::move(root).take_value().status(), blocking_status::completed);
+        ASSERT_EQ(delivered.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        EXPECT_EQ(delivered.get(), value);
+    };
+    ASSERT_NO_FATAL_FAILURE(submit_work(42, true));
+    submit_work(43, false);
+}
+
 TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancellation) {
     std::atomic_bool cancelled_call_ran{false};
     std::atomic_bool refused_call_ran{false};
