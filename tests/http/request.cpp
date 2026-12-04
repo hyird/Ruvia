@@ -2322,23 +2322,41 @@ TEST(Ruvia, parse_http_date_rfc850_uses_a_rolling_century) {
     using namespace std::chrono;
     const auto now = std::time(nullptr);
     ASSERT_NE(now, std::time_t{-1});
-    const auto current_year = year_month_day{floor<days>(sys_seconds{seconds{now}})}.year();
+    const sys_seconds current{seconds{now}};
     constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    for (const auto offset : {48, 52}) {
-        const auto wire_year = current_year + years{offset};
-        const auto expected_year = offset > 50 ? wire_year - years{100} : wire_year;
-        const auto date = sys_days{expected_year / January / 1};
-        const auto unix_seconds = duration_cast<seconds>(date.time_since_epoch()).count();
+    // Leave a margin on both sides for the two wall-clock reads. The
+    // nearby candidates distinguish a full timestamp pivot from a year pivot.
+    constexpr std::array<minutes, 4> offsets{-days{366}, -minutes{1}, minutes{1}, days{366}};
+    for (const auto offset : offsets) {
+        const auto reference = current + offset;
+        const auto reference_day = floor<days>(reference);
+        const year_month_day calendar{reference_day};
+        const auto wire_date = calendar + years{50};
+        const auto expected_date = calendar + years{offset > minutes{0} ? -50 : 50};
+        if (!wire_date.ok() || !expected_date.ok()) {
+            continue;
+        }
+        const auto day = sys_days{expected_date};
+        const auto unix_seconds = (day + (reference - reference_day)).time_since_epoch().count();
         if (!std::in_range<std::time_t>(unix_seconds)) {
             continue;
         }
-        const int short_year = static_cast<int>(wire_year) % 100;
-        std::string wire(weekdays[weekday{date}.c_encoding()]);
-        wire.append(", 01-Jan-");
-        wire.push_back(static_cast<char>('0' + short_year / 10));
-        wire.push_back(static_cast<char>('0' + short_year % 10));
-        wire.append(" 00:00:00 GMT");
-        EXPECT_EQ(ruvia::parse_http_date(wire), static_cast<std::time_t>(unix_seconds)) << wire;
+        const auto expected = static_cast<std::time_t>(unix_seconds);
+        const auto canonical = format_date(expected);
+        std::string wire(weekdays[weekday{day}.c_encoding()]);
+        wire.append(", ").append(canonical, 5, 2).append("-").append(canonical, 8, 3).append("-").append(canonical, 14, 2).append(canonical, 16);
+        EXPECT_EQ(ruvia::parse_http_date(wire), expected) << wire;
+    }
+}
+
+TEST(Ruvia, obsolete_http_dates_keep_a_leap_second_before_midnight) {
+    constexpr std::time_t midnight{1'483'228'800};
+    for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
+        SCOPED_TRACE(date);
+        EXPECT_EQ(ruvia::parse_http_date(date), midnight);
+        EXPECT_TRUE(ruvia::http_date_not_modified(date, midnight - 1));
+        EXPECT_FALSE(ruvia::http_date_not_modified(date, midnight));
+        EXPECT_FALSE(ruvia::http_if_range_allows(date, {}, midnight, true));
     }
 }
 

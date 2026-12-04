@@ -160,6 +160,30 @@ TEST(RuviaHttpPublicApi, proxy_asterisk_form_applies_only_to_options_with_no_pat
     }
 }
 
+TEST(RuviaHttpPublicApi, proxy_preserves_path_and_query_delimiters_when_forwarding_absolute_targets) {
+    constexpr std::array cases{
+        std::pair<std::string_view, std::string_view>{"http://example.test:8080?next=/status?brief", "/?next=/status?brief"},
+        std::pair<std::string_view, std::string_view>{"http://example.test:8080/report%3Ffinal?next=%2Fsummary", "/report%3Ffinal?next=%2Fsummary"},
+    };
+    for (const auto& [received, expected] : cases) {
+        SCOPED_TRACE(received);
+        std::string wire("GET ");
+        wire.append(received).append(" HTTP/1.1\r\nHost: example.test:8080\r\n\r\n");
+        ruvia::http1_server_request_parser proxy;
+        ASSERT_TRUE(proxy.parse(wire).holds<ruvia::decode_complete>());
+        std::string storage;
+        const auto target = ruvia::normalize_http_proxy_request_target(proxy.request(), storage);
+        std::array<char, 512> output;
+        const auto forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test", .port_ = 8080}),
+            {.method_ = proxy.request().method(), .target_ = target, .field_source_ = ruvia::http_request_field_source::forwarded}, output);
+        const auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&forwarded);
+        ASSERT_NE(prepared, nullptr);
+        ruvia::http1_server_request_parser origin;
+        ASSERT_TRUE(origin.parse(prepared->head()).holds<ruvia::decode_complete>());
+        EXPECT_EQ(origin.request().target(), expected);
+    }
+}
+
 TEST(RuviaHttpPublicApi, connection_nominations_borrow_original_bytes_and_report_terminal_failures) {
     std::string input = "X-Mixed-Case, x-mixed-case, close";
     auto nominated = ruvia::parse_http_connection_nominated_fields(input);

@@ -982,6 +982,66 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     }
 }
 
+TEST(Ruvia, db_postgresql_live_clock_precision_and_date_composition) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view text(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, text.data() + text.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = seconds(5)});
+    constexpr std::string_view sql =
+        "SELECT local_clock, zoned_clock, $1::date + local_clock AS plain, $1::date + zoned_clock AS zoned "
+        "FROM (VALUES (0, time(3) '07:08:09.123550', timetz(4) '07:08:09.123550-00:00:30'), "
+        "(1, time(3) '10:11:59.999600', timetz(4) '10:11:59.999960+00:00:30')) "
+        "AS samples(pos, local_clock, zoned_clock) ORDER BY pos";
+    constexpr civil_date date = year{2024} / 2 / 29;
+    constexpr auto day = sys_days{date};
+    const auto check_row = [=](const db_row& row, std::size_t index) {
+        SCOPED_TRACE(index);
+        EXPECT_EQ(row["local_clock"].type(), db_value_type::string);
+        EXPECT_EQ(row["zoned_clock"].type(), db_value_type::string);
+        EXPECT_EQ(row["local_clock"].as<std::string>(), index == 0 ? "07:08:09.124" : "10:12:00");
+        EXPECT_EQ(row["zoned_clock"].as<std::string>(), index == 0 ? "07:08:09.1236-00:00:30" : "10:12:00+00:00:30");
+        const auto plain = index == 0 ? day + hours{7} + minutes{8} + seconds{9} + milliseconds{124} : day + hours{10} + minutes{12};
+        const auto zoned = index == 0 ? day + hours{7} + minutes{8} + seconds{39} + microseconds{123600} : day + hours{10} + minutes{11} + seconds{30};
+        EXPECT_EQ(row["plain"].as<utc_microseconds>(), plain);
+        EXPECT_EQ(row["zoned"].as<utc_microseconds>(), zoned);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET TIME ZONE 'UTC'");
+        for (int execution = 0; execution < 3; ++execution) {
+            SCOPED_TRACE(execution);
+            const auto rows = co_await db.query(sql, date);
+            EXPECT_EQ(rows.size(), 2U);
+            if (rows.size() == 2) {
+                check_row(rows[0], 0);
+                check_row(rows[1], 1);
+            }
+        }
+        auto stream = co_await db.query_stream(sql, date);
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row);
+            if (row) {
+                check_row(*row, index);
+            }
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_timestamptz_tracks_transaction_local_time_zone) {
     using namespace ruvia;
     using namespace std::chrono;

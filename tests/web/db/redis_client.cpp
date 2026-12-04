@@ -349,6 +349,35 @@ TEST(Ruvia, redis_absolute_expiration_and_persist_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_rename_preserves_source_expiration_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view source = "ruvia:rename-expiration:source";
+        constexpr std::string_view destination = "ruvia:rename-expiration:destination";
+        const auto deadline = redis_time_milliseconds(co_await redis.command("TIME")) + 1h;
+        const std::optional<std::string> source_value("source value");
+        const std::optional<std::string> destination_value("destination value");
+
+        EXPECT_TRUE((co_await redis.set(source, *source_value)).applied());
+        EXPECT_TRUE((co_await redis.set(destination, *destination_value)).applied());
+        EXPECT_TRUE(co_await redis.expire_at(source, std::chrono::system_clock::time_point{deadline}));
+        const auto source_expiry = (co_await redis.command("PEXPIRETIME", source)).integer();
+        EXPECT_EQ(source_expiry, deadline.count());
+
+        EXPECT_FALSE(co_await redis.rename_nx(source, destination));
+        EXPECT_EQ(co_await redis.get(destination), destination_value);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", source)).integer(), source_expiry);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", destination)).integer(), -1);
+
+        co_await redis.rename(source, destination);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", destination)).integer(), source_expiry);
+        EXPECT_EQ(co_await redis.get(destination), source_value);
+        EXPECT_FALSE(co_await redis.exists(source));
+        EXPECT_EQ(co_await redis.del(destination), 1);
+    });
+}
+
 TEST(Ruvia, redis_relative_expiration_units_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -59,6 +59,12 @@ ruvia::task<void> fail_with_payload(std::shared_ptr<int> payload) {
     co_return;
 }
 
+ruvia::task<void> join_failed_child(const ruvia::worker_ref& worker, std::shared_ptr<int> payload) {
+    ruvia::task_scope children(worker);
+    children.spawn(fail_with_payload(std::move(payload)));
+    co_await children.join();
+}
+
 ruvia::task<void> verify_join_releases_observed_failure(ruvia::worker_ref worker_value) {
     ruvia::task_scope scope(worker_value);
     auto payload = std::make_shared<int>(27);
@@ -703,4 +709,31 @@ TEST(Ruvia, TaskScopeJoinWaitsForDeadlineResult) {
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_join_waits_for_deadline_result(loop.worker()));
+}
+
+TEST(Ruvia, TaskScopeSettledFailureReachesPoolJoinDuringStop) {
+    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    const auto loop = pool.loop(0);
+    const auto payload = std::make_shared<int>(27);
+    auto submitted = loop.submit(ruvia::test::task_scope_tests::join_failed_child(loop.worker(), payload));
+    ASSERT_TRUE(submitted.accepted());
+    auto root = std::move(submitted).take_value();
+    pool.start();
+    ASSERT_TRUE(root.wait_for(std::chrono::seconds(5)));
+    ASSERT_TRUE(loop.worker().accepting());
+
+    // Keep the settled exception owned until join has closed admission.
+    const auto abandon_on_stop = loop.on_stop([worker = loop.worker(), settled = std::move(root)]() mutable -> ruvia::task<void> {
+        EXPECT_FALSE(worker.accepting());
+        const auto abandoned = std::move(settled);
+        co_return;
+    });
+    ASSERT_TRUE(abandon_on_stop.registered());
+    try {
+        pool.join();
+        ADD_FAILURE() << "pool join did not rethrow the settled task's failure";
+    } catch (const ruvia::test::task_scope_tests::child_failure& failure) {
+        EXPECT_EQ(failure.payload_, payload);
+    }
+    EXPECT_FALSE(loop.valid());
 }

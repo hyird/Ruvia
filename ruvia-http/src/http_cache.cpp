@@ -872,13 +872,22 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
     std::optional<std::time_t> date_value;
     std::optional<std::uint64_t> age_value;
     bool age_seen = false;
+    bool date_at_leap_second = false;
     for (const auto field : response_headers) {
         if (!date_value.has_value() && http_ascii_equals_ignore_case(field.name(), "Date")) {
             date_value = detail::parse_http_cache_date(field.value());
+            date_at_leap_second = date_value && detail::http_date_uses_leap_second(field.value());
         } else if (!age_seen && http_ascii_equals_ignore_case(field.name(), "Age")) {
             age_seen = true;
             age_value = parse_http_age(field.value());
         }
+    }
+    if (date_at_leap_second && response_time >= *date_value) {
+        // An explicit :60 is one second before its normalized time_t.
+        // Apply that second only to the age inferred from Date (RFC 9111 §4.2.3).
+        const auto date_age = compute_http_cache_age(date_value, std::nullopt, response_time, response_time, now);
+        const auto corrected_age = compute_http_cache_age(std::nullopt, age_value, request_time, response_time, now);
+        return (std::max)(saturating_add(date_age, std::uint64_t{1}), corrected_age);
     }
     return compute_http_cache_age(date_value, age_value, request_time, response_time, now);
 }
@@ -1069,7 +1078,7 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     }
     const bool introducing_etag = validating.etag_.status_ == unique_lookup_status::found && cached.etag_.status_ == unique_lookup_status::absent;
     if (introducing_etag) {
-        if (!is_strong_http_entity_tag(validating.etag_.value_)) {
+        if (!is_valid_http_entity_tag(validating.etag_.value_)) {
             return http_cache_validator_match::none;
         }
         // RFC 9111 §4.3.4: absent a stored tag, another shared strong

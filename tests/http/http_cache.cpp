@@ -43,6 +43,22 @@ TEST(RuviaHttpPublicApi, cache_freshness_accepts_mixed_case_http_dates) {
     EXPECT_EQ(current_age("Sun, 06 Nov 1994 08:49:37 PST"), 10U);
 }
 
+TEST(RuviaHttpPublicApi, cache_age_distinguishes_a_leap_second_date_from_midnight) {
+    constexpr std::time_t midnight{1'483'228'800};
+    for (const auto date : {"Sat, 31 Dec 2016 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
+        SCOPED_TRACE(date);
+        const std::array date_only{ruvia::http_header_view{"Date", date}};
+        EXPECT_EQ(ruvia::compute_http_cache_age(date_only, midnight - 1, midnight - 1, midnight - 1), 0U);
+        EXPECT_EQ(ruvia::compute_http_cache_age(date_only, midnight, midnight, midnight), 1U);
+        EXPECT_EQ(ruvia::compute_http_cache_age(date_only, midnight + 1, midnight + 1, midnight + 3), 4U);
+
+        const std::array with_age{ruvia::http_header_view{"Date", date}, ruvia::http_header_view{"Age", "8"}};
+        EXPECT_EQ(ruvia::compute_http_cache_age(with_age, midnight - 1, midnight, midnight + 3), 12U);
+        const std::array saturated_age{ruvia::http_header_view{"Date", date}, ruvia::http_header_view{"Age", "18446744073709551615"}};
+        EXPECT_EQ(ruvia::compute_http_cache_age(saturated_age, midnight - 1, midnight, midnight + 3), (std::numeric_limits<std::uint64_t>::max)());
+    }
+}
+
 TEST(RuviaHttpPublicApi, cache_age_counts_response_delay_and_residence_without_date) {
     const std::array headers{ruvia::http_header_view{"Age", "11"}};
     constexpr std::time_t sent{784111777};
@@ -993,38 +1009,41 @@ TEST(RuviaHttpPublicApi, cache_freshening_replaces_multiline_allow_and_accept_ra
 }
 
 TEST(RuviaHttpPublicApi, cache_freshening_can_add_an_etag_when_a_strong_last_modified_matches) {
-    ruvia::http_response cached;
-    cached.header("Date", "Wed, 21 Oct 2015 07:26:59 GMT");
-    cached.header("Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT");
-    cached.header("Cache-Control", "max-age=60");
-    std::array validation{
-        ruvia::http_header_view{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"},
-        ruvia::http_header_view{"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"},
-        ruvia::http_header_view{"ETag", "\"v1\""},
-        ruvia::http_header_view{"Cache-Control", "max-age=300"},
-    };
+    for (const std::string_view etag : {"\"v1\"", "W/\"v1\""}) {
+        SCOPED_TRACE(etag);
+        ruvia::http_response cached;
+        cached.header("Date", "Wed, 21 Oct 2015 07:26:59 GMT");
+        cached.header("Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT");
+        cached.header("Cache-Control", "max-age=60");
+        std::array validation{
+            ruvia::http_header_view{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"},
+            ruvia::http_header_view{"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"},
+            ruvia::http_header_view{"ETag", etag},
+            ruvia::http_header_view{"Cache-Control", "max-age=300"},
+        };
 
-    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
-    EXPECT_FALSE(cached.header("ETag").has_value());
-    EXPECT_EQ(cached.header("Cache-Control"), std::optional<std::string_view>("max-age=60"));
+        EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
+        EXPECT_FALSE(cached.header("ETag").has_value());
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=60");
 
-    cached.header("Date", "Wed, 21 Oct 2015 07:27:00 GMT");
-    validation[0] = {"Date", "Wed, 21 Oct 2015 07:26:59 GMT"};
-    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
-    EXPECT_FALSE(cached.header("ETag").has_value());
-    EXPECT_EQ(cached.header("Cache-Control"), std::optional<std::string_view>("max-age=60"));
+        cached.header("Date", "Wed, 21 Oct 2015 07:27:00 GMT");
+        validation[0] = {"Date", "Wed, 21 Oct 2015 07:26:59 GMT"};
+        EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
+        EXPECT_FALSE(cached.header("ETag").has_value());
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=60");
 
-    validation[0] = {"Date", "Wed, 21 Oct 2015 07:27:00 GMT"};
+        validation[0] = {"Date", "Wed, 21 Oct 2015 07:27:00 GMT"};
+        EXPECT_EQ(ruvia::match_http_cache_validators(cached.headers(), validation), ruvia::http_cache_validator_match::strong);
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+        EXPECT_EQ(cached.header("ETag"), etag);
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=300");
 
-    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
-    EXPECT_EQ(cached.header("ETag"), std::optional<std::string_view>("\"v1\""));
-    EXPECT_EQ(cached.header("Cache-Control"), std::optional<std::string_view>("max-age=300"));
-
-    validation[2] = {"ETag", "\"v2\""};
-    validation[3] = {"Cache-Control", "max-age=900"};
-    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
-    EXPECT_EQ(cached.header("ETag"), std::optional<std::string_view>("\"v1\""));
-    EXPECT_EQ(cached.header("Cache-Control"), std::optional<std::string_view>("max-age=300"));
+        validation[2] = {"ETag", "\"v2\""};
+        validation[3] = {"Cache-Control", "max-age=900"};
+        EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, validation));
+        EXPECT_EQ(cached.header("ETag"), etag);
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=300");
+    }
 }
 
 TEST(RuviaHttpPublicApi, cache_date_validators_use_exact_match_and_sixty_second_strength) {

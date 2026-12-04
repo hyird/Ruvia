@@ -530,6 +530,82 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
     });
 }
 
+TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE narrow_integers (id INT PRIMARY KEY, "
+            "s8 TINYINT, u8 TINYINT UNSIGNED, s16 SMALLINT, u16 SMALLINT UNSIGNED, "
+            "s24 MEDIUMINT, u24 MEDIUMINT UNSIGNED, s32 INT, u32 INT UNSIGNED)");
+        (void)co_await db.execute(
+            "INSERT INTO narrow_integers VALUES "
+            "(1, -128, 255, -32768, 65535, -8388608, 16777215, -2147483648, 4294967295), "
+            "(2, 127, 0, 32767, 0, 8388607, 0, 2147483647, 0)");
+
+        constexpr std::string_view text_select = "SELECT s8, u8, s16, u16, s24, u24, s32, u32 FROM narrow_integers WHERE id >= 1 ORDER BY id";
+        constexpr std::string_view native_select = "SELECT s8, u8, s16, u16, s24, u24, s32, u32 FROM narrow_integers WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::array<std::int64_t, 8>, 2> values{{
+            {-128, 255, -32768, 65535, -8388608, 16777215, -2147483648LL, 4294967295LL},
+            {127, 0, 32767, 0, 8388607, 0, 2147483647, 0},
+        }};
+        const auto check_row = [&](const db_row& row, std::size_t index, bool native) {
+            SCOPED_TRACE(index);
+            const auto& expected = values[index];
+            for (std::size_t column = 0; column < expected.size(); ++column) {
+                SCOPED_TRACE(column);
+                EXPECT_EQ(row[column].type(), native ? (column % 2 == 0 ? db_value_type::signed_value : db_value_type::unsigned_value) : db_value_type::string);
+                EXPECT_EQ(row[column].as<std::int64_t>(), expected[column]);
+                EXPECT_EQ(row[column].as<std::string>(), std::to_string(expected[column]));
+            }
+            EXPECT_EQ(row["s8"].as<std::int8_t>(), expected[0]);
+            EXPECT_EQ(row["u8"].as<std::uint8_t>(), expected[1]);
+            EXPECT_EQ(row["s16"].as<std::int16_t>(), expected[2]);
+            EXPECT_EQ(row["u16"].as<std::uint16_t>(), expected[3]);
+            EXPECT_EQ(row["s32"].as<std::int32_t>(), expected[6]);
+            EXPECT_EQ(row["u32"].as<std::uint32_t>(), expected[7]);
+            EXPECT_THROW((void)row["s24"].as<std::int16_t>(), conversion_error);
+            if (index == 0) {
+                EXPECT_THROW((void)row["s8"].as<std::uint8_t>(), conversion_error);
+                EXPECT_THROW((void)row["u8"].as<std::int8_t>(), conversion_error);
+                EXPECT_THROW((void)row["u16"].as<std::int16_t>(), conversion_error);
+                EXPECT_THROW((void)row["u24"].as<std::uint16_t>(), conversion_error);
+                EXPECT_THROW((void)row["u32"].as<std::int32_t>(), conversion_error);
+            }
+        };
+        const auto check_buffered = [&](const db_rows& rows, bool native) {
+            ASSERT_EQ(rows.size(), values.size());
+            for (std::size_t index = 0; index < rows.size(); ++index) {
+                check_row(rows[index], index, native);
+            }
+        };
+        const auto check_stream = [&](db_stream_result stream, bool native) -> task<void> {
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << index;
+                    co_return;
+                }
+                check_row(*row, index, native);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        };
+
+        // The same parameterless query starts in text and then promotes to native preparation.
+        check_buffered(co_await db.query(text_select), false);
+        check_buffered(co_await db.query(text_select), true);
+        co_await check_stream(co_await db.query_stream(text_select), false);
+        co_await check_stream(co_await db.query_stream(native_select, 1), true);
+    });
+}
+
 // Both EOF and an explicit close consume the procedure's trailing status
 // before buffered queries share the same connection again. Retained rows
 // must not borrow either the streamed row storage or a later result.

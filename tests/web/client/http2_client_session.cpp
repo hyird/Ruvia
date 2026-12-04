@@ -8,6 +8,7 @@
 #include <deque>
 #include <exception>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -983,6 +984,131 @@ TEST(Ruvia, http2_client_releases_streaming_upload_on_100_after_early_hints) {
 
 TEST(Ruvia, http2_client_stops_streaming_upload_on_final_before_100) {
     http_client_pool_test::expect_continue_upload(false);
+}
+
+TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::array first_fields{
+        ruvia::http_header_view{"link", "</main.css>; rel=preload; as=style"},
+        ruvia::http_header_view{"link", "</app.js>; rel=preload; as=script"},
+    };
+    constexpr std::array second_fields{ruvia::http_header_view{"link", "</font.woff2>; rel=preload; as=font"}};
+    constexpr std::string_view final_link = "</index>; rel=canonical";
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        const auto hinted = co_await peer.next_request();
+        EXPECT_EQ(hinted.request_view().path_, "/hints");
+        auto& connection = peer.connection();
+        if (connection.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, first_fields)) != ruvia::http_submit_status::accepted ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("first scripted HTTP/2 early hints rejected");
+        }
+
+        auto sibling = co_await peer.next_request();
+        EXPECT_EQ(sibling.request_view().path_, "/sibling");
+        ruvia::http_response final;
+        final.header("link", final_link);
+        final.body("hinted response");
+        if (connection.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, second_fields)) != ruvia::http_submit_status::accepted ||
+            !std::holds_alternative<ruvia::http_buffered_response_write_plan>(connection.submit_response_head(hinted.stream_id(), final, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, final))) ||
+            connection.submit_data(hinted.stream_id(), final.body(), ruvia::http2_end_stream::end_stream, final.body().size()).status_ != ruvia::http_data_submit_status::complete ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("remaining scripted HTTP/2 response rejected");
+        }
+        peer.respond(std::move(sibling), "sibling response");
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    auto config = http2_client_config(url);
+    config.max_concurrent_http2_streams_per_connection_ = 2;
+    ruvia::http_client client(worker.loop_, config);
+    ruvia::task_scope requests(worker.handle_);
+    ruvia::worker_signal first_hint_entered(worker.handle_);
+    ruvia::worker_signal release_first_hint(worker.handle_);
+    ruvia::worker_signal hinted_done(worker.handle_);
+    std::size_t callbacks = 0;
+    bool final_received = false;
+    std::optional<std::uint64_t> sibling_connection;
+    std::exception_ptr failure;
+    const auto expect_fields = [](std::span<const ruvia::http_header> actual, std::span<const ruvia::http_header_view> expected) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_EQ(actual[index].name(), expected[index].name());
+            EXPECT_EQ(actual[index].value(), expected[index].value());
+        }
+    };
+    const auto send_with_hints = [&]() -> ruvia::task<void> {
+        try {
+            auto request = client.ref().get("/hints");
+            request.configure({.informational_ = [&](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token) -> ruvia::task<void> {
+                EXPECT_EQ(status, ruvia::http_status::early_hints);
+                if (++callbacks == 1) {
+                    first_hint_entered.notify();
+                    co_await release_first_hint.wait();
+                    expect_fields(fields, first_fields);
+                } else {
+                    expect_fields(fields, second_fields);
+                }
+            }});
+            auto response = co_await std::move(request).send();
+            final_received = true;
+            first_hint_entered.notify();
+            EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+            EXPECT_EQ(sibling_connection, response.connection_info().id_);
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            const auto link = response.unique_header("link");
+            EXPECT_EQ(link.status_, ruvia::unique_lookup_status::found);
+            EXPECT_EQ(link.value_, final_link);
+            EXPECT_EQ(response_text(co_await response.collect_body()), "hinted response");
+            const auto hints = response.informational_responses();
+            EXPECT_EQ(hints.size(), 2U);
+            if (hints.size() == 2) {
+                EXPECT_EQ(hints[0].status(), ruvia::http_status::early_hints);
+                EXPECT_EQ(hints[1].status(), ruvia::http_status::early_hints);
+                expect_fields(hints[0].headers(), first_fields);
+                expect_fields(hints[1].headers(), second_fields);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            first_hint_entered.notify();
+        }
+        hinted_done.notify();
+    };
+    const auto operation = [&]() -> ruvia::task<void> {
+        requests.spawn(send_with_hints());
+        co_await first_hint_entered.wait();
+        if (!failure) {
+            try {
+                // This stream must complete while the first observer is suspended,
+                // even though the peer has already sent the other hint and final response.
+                auto sibling = co_await client.ref().get("/sibling").send();
+                sibling_connection = sibling.connection_info().id_;
+                EXPECT_EQ(sibling.status(), ruvia::http_status::ok);
+                EXPECT_FALSE(sibling.header("link"));
+                EXPECT_TRUE(sibling.informational_responses().empty());
+                EXPECT_EQ(response_text(co_await sibling.collect_body()), "sibling response");
+                EXPECT_EQ(callbacks, 1U);
+                EXPECT_FALSE(final_received);
+            } catch (...) {
+                release_first_hint.notify();
+                throw;
+            }
+        }
+        release_first_hint.notify();
+        co_await hinted_done.wait();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        EXPECT_TRUE(final_received);
+        EXPECT_EQ(callbacks, 2U);
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
 }
 
 TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {

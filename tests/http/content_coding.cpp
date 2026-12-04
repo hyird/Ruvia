@@ -13,6 +13,9 @@
 
 #include "content_decoding_fixture.h"
 #include "ruvia/decode_step.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
@@ -1266,6 +1269,68 @@ TEST(Ruvia, response_custom_coding_explicit_quality_overrides_wildcard_across_li
     EXPECT_EQ(ruvia::evaluate_http_response_content_coding(selection, response, &parsed.state_.request()), ruvia::http_response_content_coding_status::accepted);
     response.header("Content-Encoding", "compress", {.mode_ = ruvia::http_response_header_mode::append});
     EXPECT_EQ(ruvia::evaluate_http_response_content_coding(selection, response, &parsed.state_.request()), ruvia::http_response_content_coding_status::not_acceptable);
+}
+
+TEST(Ruvia, mixed_content_encoding_preserves_application_order_and_negotiates_every_coding) {
+    // HEAD exposes the coding stack of an application-supplied representation
+    // without requiring Ruvia to implement either exi or the private coding.
+    ruvia::http_response response;
+    response.header("Content-Encoding", "exi, Example+Delta");
+    response.header("Content-Type", "application/xml");
+    response.header("content-encoding", "gzip", {.mode_ = ruvia::http_response_header_mode::append});
+
+    using status = ruvia::http_response_content_coding_status;
+    const std::pair<std::string_view, status> cases[] = {
+        {"Accept-Encoding: gzip, exi\r\n"
+         "accept-encoding: *;q=0.250\r\n",
+            status::accepted},
+        {"Accept-Encoding: *;q=0.25, exi, example+delta\r\n"
+         "accept-encoding: GZIP;q=0.\r\n",
+            status::not_acceptable},
+        {"Accept-Encoding: gzip, exi, *;q=0.25\r\n"
+         "accept-encoding: EXAMPLE+DELTA;q=0.000\r\n",
+            status::not_acceptable},
+        {"Accept-Encoding: *;q=0., Example+Delta \t; \tQ=0.001\r\n"
+         "accept-encoding: gzip;Q=1., EXI\r\n",
+            status::accepted},
+        {"Accept-Encoding: *;q=0., gzip\r\n"
+         "accept-encoding: EXI\r\n",
+            status::not_acceptable},
+    };
+    for (const auto& [fields, expected] : cases) {
+        SCOPED_TRACE(fields);
+        const auto wire = std::string("HEAD / HTTP/1.1\r\nHost: example.test\r\n").append(fields).append("\r\n");
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& request = parsed.state_.request();
+        EXPECT_EQ(ruvia::evaluate_http_response_content_coding(ruvia::http_response_coding_selection_for(request), response, &request), expected);
+    }
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, ruvia::plan_http1_buffered_response_head(write_plan, connection))));
+    const auto received = parse_wire("HEAD", head.view());
+    const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+
+    constexpr std::array<std::string_view, 3> expected{"exi", "example+delta", "gzip"};
+    std::size_t index = 0;
+    for (const auto& field : parsed->head().headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Content-Encoding")) {
+            ruvia::http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view coding) {
+                if (index < expected.size()) {
+                    EXPECT_TRUE(ruvia::http_ascii_equals_ignore_case(coding, expected[index])) << "coding " << index << ": " << coding;
+                }
+                ++index;
+                return true;
+            });
+        }
+    }
+    EXPECT_EQ(index, expected.size());
+    const auto decode_plan = ruvia::parse_http_content_coding_headers(parsed->head().headers());
+    EXPECT_NE(decode_plan.unsupported(), nullptr);
+    EXPECT_EQ(decode_plan.invalid(), nullptr);
 }
 
 TEST(Ruvia, response_coding_stack_checks_every_known_and_custom_member_without_common_case_allocation) {
