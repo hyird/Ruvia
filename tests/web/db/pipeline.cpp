@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "backend_client_fixture.h"
@@ -270,16 +271,21 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     constexpr auto tiny_float = std::numeric_limits<float>::denorm_min();
     constexpr auto tiny_double = std::numeric_limits<double>::denorm_min();
     constexpr std::string_view precise = "1234567890123456789.123456789";
+    constexpr std::string_view scaled = "1234567890123456789.12340000";
+    const decimal exact(precise);
+    const decimal scaled_exact("1234567890123456789.1234");
     constexpr std::string_view excess_precision = "12345678901234567890123456789";
     constexpr std::string_view sql =
         "SELECT $1::bigint AS signed_int, $1::bigint::numeric AS signed_numeric, "
         "$2::numeric AS unsigned_numeric, $2::numeric + 1 AS beyond_unsigned, "
         "$3::real AS single, $4::double precision AS dbl, "
-        "$5::numeric(28,9) AS exact, $6::numeric AS missing, "
+        "$5::numeric(28,9) AS exact, $5::numeric(29,10) AS padded_over_limit, $6::numeric AS missing, "
         "0.000::numeric AS zero, 1.25::numeric AS fractional, "
+        "1234567890123456789.12340000::numeric AS scaled, "
         "12345678901234567890123456789::numeric AS oversized, "
         "0.00000000000000000000000000001::numeric AS excess_scale, "
-        "'12345678901234567890123456789x'::text AS malformed, 'NaN'::numeric AS nan";
+        "'12345678901234567890123456789x'::text AS malformed, "
+        "'NaN'::numeric AS nan, 'Infinity'::numeric AS pos_inf, '-Infinity'::numeric AS neg_inf";
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto check_error = []<typename value_type>(const db_field& field, conversion_error::code_type expected) {
@@ -290,13 +296,7 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
                 EXPECT_EQ(failure.code(), expected) << field.value().value_or("NULL");
             }
         };
-        for (const auto signed_value : {min_i64, max_i64, std::int64_t{0}}) {
-            const auto rows = co_await db.query(sql, signed_value, max_u64, tiny_float, tiny_double, decimal(precise), nullptr);
-            EXPECT_EQ(rows.size(), 1U);
-            if (rows.empty()) {
-                co_return;
-            }
-            const auto& row = rows.front();
+        const auto check = [&](const db_row& row, std::int64_t signed_value) {
             EXPECT_EQ(row["signed_int"].as<std::int64_t>(), signed_value);
             EXPECT_EQ(row["signed_numeric"].as<std::int64_t>(), signed_value);
             EXPECT_EQ(row["unsigned_numeric"].as<std::uint64_t>(), max_u64);
@@ -304,10 +304,21 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
             check_error.template operator()<std::uint64_t>(row["beyond_unsigned"], conversion_error::code_type::out_of_range);
             EXPECT_EQ(row["single"].as<float>(), tiny_float);
             EXPECT_EQ(row["dbl"].as<double>(), tiny_double);
-            EXPECT_EQ(row["exact"].as<decimal>(), decimal(precise));
+            EXPECT_EQ(row["exact"].as<decimal>(), exact);
             EXPECT_EQ(row["exact"].value(), precise);
+            const auto scaled_decimal = row["scaled"].as<decimal>();
+            EXPECT_EQ(scaled_decimal, scaled_exact);
+            if (scaled_decimal) {
+                EXPECT_EQ(scaled_decimal->scale(), 8);
+            }
+            EXPECT_EQ(row["scaled"].value(), scaled);
+            EXPECT_EQ(row["padded_over_limit"].value(), "1234567890123456789.1234567890");
+            check_error.template operator()<decimal>(row["padded_over_limit"], conversion_error::code_type::out_of_range);
             EXPECT_TRUE(row["missing"].is_null());
             EXPECT_EQ(row["missing"].as<decimal>(), std::nullopt);
+            EXPECT_EQ(row["missing"].as<double>(), std::nullopt);
+            EXPECT_EQ(row["missing"].as<std::int64_t>(), std::nullopt);
+            EXPECT_EQ(row["missing"].as<std::string_view>(), std::nullopt);
             EXPECT_FALSE(row["zero"].is_null());
             EXPECT_EQ(row["zero"].as<decimal>(), decimal{});
             EXPECT_EQ(row["zero"].value(), "0.000");
@@ -317,14 +328,35 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
             check_error.template operator()<decimal>(row["oversized"], conversion_error::code_type::out_of_range);
             check_error.template operator()<decimal>(row["excess_scale"], conversion_error::code_type::out_of_range);
             check_error.template operator()<decimal>(row["malformed"], conversion_error::code_type::invalid_format);
-            check_error.template operator()<decimal>(row["nan"], conversion_error::code_type::invalid_format);
-            check_error.template operator()<double>(row["nan"], conversion_error::code_type::invalid_format);
+            for (const auto& [column, text] : {std::pair{"nan", "NaN"}, std::pair{"pos_inf", "Infinity"}, std::pair{"neg_inf", "-Infinity"}}) {
+                const auto& field = row[column];
+                EXPECT_FALSE(field.is_null()) << column;
+                EXPECT_EQ(field.as<std::string_view>(), text) << column;
+                check_error.template operator()<decimal>(field, conversion_error::code_type::invalid_format);
+                check_error.template operator()<double>(field, conversion_error::code_type::invalid_format);
+                check_error.template operator()<std::int64_t>(field, conversion_error::code_type::invalid_format);
+            }
+        };
+        for (const auto signed_value : {min_i64, max_i64, std::int64_t{0}}) {
+            const auto rows = co_await db.query(sql, signed_value, max_u64, tiny_float, tiny_double, exact, nullptr);
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                check(rows.front(), signed_value);
+            }
         }
         const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
         EXPECT_EQ(plans.size(), 1U);
         if (!plans.empty()) {
             EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
         }
+
+        auto stream = co_await db.query_stream(sql, max_i64, max_u64, tiny_float, tiny_double, exact, nullptr);
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check(*row, max_i64);
+        }
+        EXPECT_FALSE(co_await stream.read());
     });
 }
 

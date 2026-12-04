@@ -523,6 +523,70 @@ TEST(Ruvia, multipart_streaming_handles_bytewise_long_syntax_and_false_delimiter
     }
 }
 
+TEST(Ruvia, multipart_streaming_preserves_inline_boundary_text_with_transport_padding) {
+    // RFC 2046 §5.1.1 and RFC 7578 §4.1 reserve the dash-boundary at the
+    // start of a part line, not inline. Composers must omit transport padding,
+    // but recipients must accept it when added in transit.
+    constexpr std::string_view wire =
+        "--form-boundary \t\r\n"
+        "Content-Disposition: form-data; name=\"notes\"\r\n\r\n"
+        "form-boundary is the label.\r\n"
+        "Print --form-boundary-- \t\r\n"
+        "Keep --form-boundary \t\r\n"
+        "--form-boundary\t \r\n"
+        "Content-Disposition: form-data; name=\"caption\"\r\n\r\n"
+        "Finished.\r\n\r\n"
+        "--form-boundary-- \t";
+    constexpr std::array<std::string_view, 2> names{"notes", "caption"};
+    constexpr std::array<std::string_view, 2> bodies{
+        "form-boundary is the label.\r\nPrint --form-boundary-- \t\r\nKeep --form-boundary \t",
+        "Finished.\r\n",
+    };
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form-boundary")};
+
+    // Exercise bytewise input (zero) and each two-chunk partition.
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::multipart_parser parser(options);
+        std::string received;
+        std::size_t index = 0;
+        std::size_t offset = 0;
+        bool eof = false;
+        for (;;) {
+            const auto result = parser.poll();
+            if (const auto* part = result.get_if<ruvia::multipart_stream_part>()) {
+                ASSERT_LT(index, bodies.size());
+                EXPECT_EQ(part->name(), names[index]);
+                received.append(part->body());
+                if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                    EXPECT_EQ(received, bodies[index]);
+                    received.clear();
+                    ++index;
+                    if (index == bodies.size()) {
+                        EXPECT_TRUE(eof);
+                    }
+                }
+                continue;
+            }
+            if (result.holds<ruvia::decode_complete>()) {
+                break;
+            }
+            ASSERT_TRUE(result.holds<ruvia::decode_need_input>());
+            ASSERT_FALSE(eof);
+            if (offset == wire.size()) {
+                parser.finish_input();
+                eof = true;
+            } else {
+                const auto chunk_size = offset == 0 ? split : wire.size() - offset;
+                const auto bytes = split == 0 ? 1 : chunk_size;
+                parser.feed(wire.substr(offset, bytes));
+                offset += bytes;
+            }
+        }
+        EXPECT_EQ(index, bodies.size());
+    }
+}
+
 TEST(Ruvia, multipart_part_may_end_at_its_header_block) {
     // RFC 2046 section 5.1.1: body-part = MIME-part-headers [CRLF *OCTET]. The
     // CRLF after the header block may be the one that starts the next delimiter,

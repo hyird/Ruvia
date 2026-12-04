@@ -1676,3 +1676,131 @@ TEST(Ruvia, http1_client_streaming_continue_preserves_final_trailers_and_reuses_
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, http1_client_retries_head_but_not_streaming_put_after_reused_connection_closes) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    asio::ip::tcp::socket socket(io);
+    ruvia::worker_signal peer_finished(loop.worker());
+    bool peer_done = false;
+    bool stopping = false;
+    std::exception_ptr peer_failure;
+    const auto authority = "127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    const auto read_head = [&](std::string& input) -> asio::awaitable<std::string> {
+        const auto length = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+        auto head = input.substr(0, length);
+        input.erase(0, length);
+        co_return head;
+    };
+    const auto serve = [&]() -> asio::awaitable<void> {
+        constexpr std::string_view empty = "HTTP/1.1 204 No Content\r\n\r\n";
+        constexpr std::string_view head_reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        constexpr std::string_view get_reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready";
+        std::string input;
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        const auto prime = co_await read_head(input);
+        EXPECT_TRUE(prime.starts_with("GET /prime HTTP/1.1\r\n"));
+        co_await asio::async_write(socket, asio::buffer(empty), asio::use_awaitable);
+        // Close only after seeing the next request on the previously idle
+        // socket, so a preflight idle check cannot replace it before the attempt.
+        const auto original = co_await read_head(input);
+        EXPECT_TRUE(original.starts_with("HEAD /item HTTP/1.1\r\n"));
+        socket.close();
+
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        const auto retry = co_await read_head(input);
+        EXPECT_EQ(retry, original);
+        co_await asio::async_write(socket, asio::buffer(head_reply), asio::use_awaitable);
+        const auto get = co_await read_head(input);
+        EXPECT_TRUE(get.starts_with("GET /item HTTP/1.1\r\n"));
+        co_await asio::async_write(socket, asio::buffer(get_reply), asio::use_awaitable);
+        const auto put = co_await read_head(input);
+        EXPECT_TRUE(put.starts_with("PUT /item HTTP/1.1\r\n"));
+        EXPECT_NE(put.find("\r\nContent-Length: 6\r\n"), std::string::npos);
+        if (input.size() < 6) {
+            co_await asio::async_read(socket, asio::dynamic_buffer(input), asio::transfer_exactly(6 - input.size()), asio::use_awaitable);
+        }
+        EXPECT_EQ(input, "abcdef");
+        input.clear();
+        socket.close();
+
+        // Keep listening: the next connection must carry the caller's GET,
+        // not an automatic replay of the idempotent but streamed PUT.
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        const auto recovery = co_await read_head(input);
+        EXPECT_TRUE(recovery.starts_with("GET /after-upload HTTP/1.1\r\n"));
+        co_await asio::async_write(socket, asio::buffer(empty), asio::use_awaitable);
+    };
+    asio::co_spawn(io, serve(), [&](std::exception_ptr failure) {
+        if (!stopping) {
+            peer_failure = failure;
+        }
+        peer_done = true;
+        peer_finished.notify();
+    });
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto url = "http://" + authority;
+        ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}});
+        const auto handle = client.ref();
+        std::exception_ptr failure;
+        try {
+            const auto prime = co_await handle.get("/prime").send();
+            EXPECT_EQ(prime.status().value(), 204);
+            auto head = co_await handle.head("/item").send();
+            EXPECT_EQ(head.status().value(), 200);
+            EXPECT_EQ(head.header("Content-Length"), "5");
+            EXPECT_EQ((co_await head.collect_body()).size(), 0U);
+            EXPECT_FALSE(head.connection_info().reused_);
+            auto get = co_await handle.get("/item").send();
+            const auto body = co_await get.collect_body();
+            EXPECT_EQ(body.text(), "ready");
+            EXPECT_TRUE(get.connection_info().reused_);
+            EXPECT_EQ(get.connection_info().id_, head.connection_info().id_);
+
+            {
+                auto upload = co_await handle.request("PUT", "/item").upload({.content_length_ = ruvia::http_content_length(6)});
+                try {
+                    co_await upload.body().write("abc");
+                    co_await upload.body().write("def");
+                    co_await upload.body().finish();
+                } catch (const ruvia::http_client_error& error) {
+                    // Peer EOF can close the write lane before finish() starts.
+                    EXPECT_TRUE(error.code() == ruvia::http_client_errc::io_error || error.code() == std::errc::operation_canceled) << error.what();
+                }
+                std::optional<std::error_code> response_failure;
+                try {
+                    (void)co_await upload.response();
+                } catch (const ruvia::http_client_error& error) {
+                    response_failure = error.code();
+                }
+                EXPECT_EQ(response_failure, ruvia::make_error_code(ruvia::http_client_errc::io_error));
+                EXPECT_FALSE(upload.body().writable());
+            }
+            const auto recovery = co_await handle.get("/after-upload").send();
+            EXPECT_EQ(recovery.status().value(), 204);
+            EXPECT_FALSE(recovery.connection_info().reused_);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        stopping = true;
+        std::error_code ignored;
+        peer.close(ignored);
+        socket.close(ignored);
+        while (!peer_done) {
+            co_await peer_finished.wait();
+        }
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (peer_failure) {
+            std::rethrow_exception(peer_failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

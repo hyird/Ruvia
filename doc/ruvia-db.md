@@ -407,6 +407,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 - **池模型**：每个 Worker 每个别名持有固定池，总连接数 = `worker_count * pool_size_per_worker_`；事务与流式结果在完成或释放前独占一条连接。
 - **共享连接**：事务外的 `query()` / `execute()` 在同一 Worker 上共享连接（PostgreSQL 管线模式与 MariaDB 多在途语句队列，各自隐式事务；遇独占事务/流等待者立即停止并入以防饥饿，等待者取消后立刻解锁并入）；改变会话状态的语句（`SET`、单独 `BEGIN`）会被其他调用看到，应放入事务。
 - **二进制协议与预处理缓存**：MariaDB 含参语句（含 `query_stream` 非缓冲参数化流）一律经原生 `MYSQL_STMT` 二进制协议绑定与取回（可缓存语句首次命中即缓存，不可缓存语句执行完毕立即 `COM_STMT_CLOSE`），彻底消除客户端 SQL 文本拼接；PostgreSQL 与 MariaDB 无参语句采用“二次命中才 prepare”与每连接代际 LRU 淘汰。流式查询在 PostgreSQL 上使用匿名语句，在 MariaDB 上支持无参 `mysql_use_result` 与含参非缓冲 `MYSQL_STMT`（>256B 宽列按需拉取，>64 KiB 缓冲用后收缩）。
+- **MariaDB 列变更**：预处理查询返回本次执行的列名。结构变更导致旧语句的列名失效时，当前结果仍可读取，下一次调用才重新准备；不会重放本次 SQL。若列数变更导致驱动拒绝当前结果，则返回命令错误，下一次调用重新准备。
 - **句柄不带选项**：取得的 `db_executor` 不带操作选项；超时与取消只经 `with_options(operation_options)` 派生，只能收紧，规则见 [`operation_options.h`](ruvia-core.md#api-operation-options-h)。请求绑定句柄始终链接请求取消，`with_options()` 不能替换。
 - **唯一命令面**：`query` / `execute` 的 span、参数包、编译期 `fixed_string` 三种形式只声明于 `db_command_set<surface_type>`，由 `db_executor`、`db_transaction`、`db_transaction_operations` 继承。执行器与选项视图经 `const&`（含临时量）调用；`db_transaction` 本体只接受可变左值。
 - **参数寿命**：每个入口在返回冷任务前校验 SQL 并把参数克隆进语句，实参临时量只需活过调用表达式，不必活到 `co_await`。

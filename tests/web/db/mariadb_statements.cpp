@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <span>
@@ -681,6 +682,94 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
         EXPECT_EQ(mariadb_statement_test::values(rows), (std::vector<std::optional<std::string>>{"3", "10"}));
         const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
         EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "12", "Com_stmt_prepare", "3"}));
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr fixed_string select = "SELECT t.id AS item_id, t.* FROM prepared_reparse AS t WHERE t.id >= ? ORDER BY t.id";
+        constexpr std::string_view drop_table = "DROP TABLE IF EXISTS prepared_reparse";
+        (void)co_await db.execute(drop_table);
+        (void)co_await db.execute("CREATE TABLE prepared_reparse (id INT PRIMARY KEY, amount INT NULL)");
+
+        std::exception_ptr failure;
+        try {
+            (void)co_await db.execute("INSERT INTO prepared_reparse VALUES (1, 42), (2, NULL)");
+            constexpr std::array<std::string_view, 3> initial_names{"item_id", "id", "amount"};
+            constexpr std::array<std::string_view, 4> added_names{"item_id", "id", "note", "amount"};
+            constexpr std::array<std::string_view, 4> retyped_names{"item_id", "id", "note", "quantity"};
+            constexpr std::array<std::string_view, 3> final_names{"item_id", "id", "quantity"};
+            constexpr auto large_quantity = std::uint64_t{1} << 63;
+            const auto check_rows = [&](const db_rows& rows, std::span<const std::string_view> names, db_value_type amount_type, auto expected_amount) {
+                const auto actual_names = rows.column_names();
+                ASSERT_EQ(actual_names.size(), names.size());
+                for (std::size_t i = 0; i < names.size(); ++i) {
+                    ASSERT_EQ(actual_names[i], names[i]) << "column " << i;
+                }
+                ASSERT_EQ(rows.size(), 2U);
+                EXPECT_EQ(rows[0]["item_id"].as<int>(), 1);
+                EXPECT_EQ(rows[1]["item_id"].as<int>(), 2);
+                if (names.size() == added_names.size()) {
+                    EXPECT_EQ(rows[0]["note"].value(), "ready");
+                    EXPECT_TRUE(rows[1]["note"].is_null());
+                }
+                const auto amount = names.back();
+                EXPECT_EQ(rows[0][amount].type(), amount_type);
+                EXPECT_EQ(rows[0][amount].as<decltype(expected_amount)>(), expected_amount);
+                EXPECT_TRUE(rows[1][amount].is_null());
+            };
+
+            const auto expect_width_change = [&]() -> task<void> {
+                try {
+                    (void)co_await db.query<select>(1);
+                    ADD_FAILURE() << "The cached statement accepted a different column count";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                    EXPECT_EQ(error.native_code(), 2057);  // CR_NEW_STMT_METADATA
+                }
+            };
+            const auto session_before = co_await db.query("SELECT CONNECTION_ID() AS session_id");
+            check_rows(co_await db.query<select>(1), initial_names, db_value_type::signed_value, 42);
+
+            // Keep the prepared handle on one session without a transaction
+            // or a DDL-blocking metadata lock between calls.
+            (void)co_await db.execute("ALTER TABLE prepared_reparse ADD COLUMN note VARCHAR(12) NULL AFTER id");
+            (void)co_await db.execute("UPDATE prepared_reparse SET note = 'ready' WHERE id = 1");
+            co_await expect_width_change();
+            const auto added = co_await db.query<select>(1);
+            check_rows(added, added_names, db_value_type::signed_value, 42);
+
+            const auto before = co_await db.query(
+                "SHOW STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare', 'Com_stmt_reprepare')");
+            (void)co_await db.execute("ALTER TABLE prepared_reparse CHANGE COLUMN amount quantity BIGINT UNSIGNED NULL");
+            (void)co_await db.execute("UPDATE prepared_reparse SET quantity = 9223372036854775808 WHERE id = 1");
+            for (int use = 0; use < 3; ++use) {
+                SCOPED_TRACE(use);
+                check_rows(co_await db.query<select>(1), retyped_names, db_value_type::unsigned_value, large_quantity);
+            }
+            const auto after = co_await db.query(
+                "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare', 'Com_stmt_reprepare')");
+            // MariaDB counts the automatic reprepare in both totals: three
+            // client executions without replay and only one new client prepare.
+            EXPECT_EQ(after[0]["Value"].as<int>(), before[0]["Value"].as<int>().value() + 4);
+            EXPECT_EQ(after[1]["Value"].as<int>(), before[1]["Value"].as<int>().value() + 2);
+            EXPECT_EQ(after[2]["Value"].as<int>(), before[2]["Value"].as<int>().value() + 1);
+            check_rows(added, added_names, db_value_type::signed_value, 42);
+
+            (void)co_await db.execute("ALTER TABLE prepared_reparse DROP COLUMN note");
+            co_await expect_width_change();
+            check_rows(co_await db.query<select>(1), final_names, db_value_type::unsigned_value, large_quantity);
+            const auto session_after = co_await db.query("SELECT CONNECTION_ID() AS session_id");
+            EXPECT_EQ(session_after[0]["session_id"].as<std::uint64_t>(), session_before[0]["session_id"].as<std::uint64_t>());
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute(drop_table);
+        if (failure != nullptr) {
+            std::rethrow_exception(failure);
+        }
     });
 }
 

@@ -184,6 +184,7 @@ struct mariadb_prepared_run final {
     std::uint64_t insert_id_{0};
     bool returned_rows_{false};
     bool extra_row_set_{false};
+    bool names_changed_{false};
     bool stale_{false};
     // Only set when a parameterless cached candidate falls back to COM_QUERY.
     bool text_{false};

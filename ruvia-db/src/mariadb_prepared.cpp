@@ -779,12 +779,21 @@ using cache_state = mariadb_statement_cache;
     return cache.transient_stmt_;
 }
 
-[[nodiscard]] run_step finish_run_step(cache_state& cache) noexcept {
+[[nodiscard]] run_step finish_run_step(cache_state& cache, const mariadb_prepared_run& run) {
+    if (run.names_changed_) {
+        cache.reserve_retired();
+        cache.retire(std::exchange(current_statement(cache, run), nullptr));
+        (void)cache.statements_.forget(*run.cached_entry_, true);
+    }
     if (cache.transient_stmt_ != nullptr) {
         cache.retire(std::exchange(cache.transient_stmt_, nullptr));
         return run_step::close_transient;
     }
     return run_step::done;
+}
+
+[[nodiscard]] std::string_view column_name(const MYSQL_FIELD& field) noexcept {
+    return {field.name, static_cast<std::size_t>(field.name_length)};
 }
 
 void materialize_rows(cache_state& cache, MYSQL_STMT& statement, db_rows& output) {
@@ -798,8 +807,11 @@ void materialize_rows(cache_state& cache, MYSQL_STMT& statement, db_rows& output
     auto& values = db_result_access::fields(output);
     auto& names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
+    // Same-width reprepares can leave the statement's column names stale.
+    // The connection still owns the metadata received for this execution.
+    const auto* executed_fields = statement.mysql->fields;
     for (std::size_t index = 0; index < field_count; ++index) {
-        names.emplace_back(fields[index].name, static_cast<std::size_t>(fields[index].name_length));
+        names.emplace_back(column_name(executed_fields[index]));
     }
     for (;;) {
         const int fetched = mysql_stmt_fetch(&statement);
@@ -860,7 +872,7 @@ void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output) {
     cache.release_wide_column_buffers();
     run.returned_rows_ = true;
     (void)mysql_stmt_free_result(&statement);
-    run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache);
+    run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache, run);
 }
 
 int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int ready) {
@@ -1023,7 +1035,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 if (run.step_ == run_step::execute) {
                     if (auto failure = bind_mariadb_stmt_params(cache, statement, run.params_); failure != nullptr) {
                         run.failure_ = std::move(failure);
-                        run.step_ = finish_run_step(cache);
+                        run.step_ = finish_run_step(cache, run);
                         if (run.step_ == run_step::done) {
                             return 0;
                         }
@@ -1058,7 +1070,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                         (void)cache.statements_.forget(*run.cached_entry_, true);
                         run.stale_ = true;
                     }
-                    run.step_ = finish_run_step(cache);
+                    run.step_ = finish_run_step(cache, run);
                     if (run.step_ == run_step::done) {
                         return 0;
                     }
@@ -1066,11 +1078,15 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 }
                 run.affected_rows_ = mysql_stmt_affected_rows(&statement);
                 run.insert_id_ = mysql_stmt_insert_id(&statement);
-                if (mysql_stmt_field_count(&statement) != 0) {
+                if (const auto count = mysql_stmt_field_count(&statement); count != 0) {
+                    // Later executions may omit metadata and reuse the stale
+                    // names. Retire only this handle after its results drain.
+                    run.names_changed_ = run.cached_entry_.has_value() &&
+                        !std::ranges::equal(std::span(statement.fields, count), std::span(connection.fields, count), {}, column_name, column_name);
                     run.step_ = run_step::storing;
                     continue;
                 }
-                run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache);
+                run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache, run);
                 if (run.step_ == run_step::done) {
                     return 0;
                 }
@@ -1116,14 +1132,14 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (run.failure_ == nullptr) {
                         run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_next_result"));
                     }
-                    run.step_ = finish_run_step(cache);
+                    run.step_ = finish_run_step(cache, run);
                     if (run.step_ == run_step::done) {
                         return 0;
                     }
                     continue;
                 }
                 if (result < 0) {
-                    run.step_ = finish_run_step(cache);
+                    run.step_ = finish_run_step(cache, run);
                     if (run.step_ == run_step::done) {
                         return 0;
                     }
@@ -1134,7 +1150,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     continue;
                 }
                 if (mysql_stmt_more_results(&statement) == 0) {
-                    run.step_ = finish_run_step(cache);
+                    run.step_ = finish_run_step(cache, run);
                     if (run.step_ == run_step::done) {
                         return 0;
                     }
@@ -1161,8 +1177,9 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (run.cached_entry_.has_value()) {
                         (void)cache.statements_.forget(*run.cached_entry_, true);
                     }
+                    run.names_changed_ = false;
                 }
-                run.step_ = finish_run_step(cache);
+                run.step_ = finish_run_step(cache, run);
                 if (run.step_ == run_step::done) {
                     return 0;
                 }

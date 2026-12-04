@@ -125,6 +125,64 @@ ruvia::task<void> consume_child_result(ruvia::task<std::unique_ptr<int>> child, 
     result = co_await std::move(child);
 }
 
+struct release_sibling_on_retirement final {
+    ruvia::worker_signal& gate_;
+
+    ~release_sibling_on_retirement() {
+        gate_.notify();
+    }
+};
+
+ruvia::task<std::unique_ptr<int>> first_scoped_result(ruvia::worker_signal& gate, bool fail_first) {
+    co_await gate.wait();
+    if (fail_first) {
+        throw std::runtime_error("first scoped result failed");
+    }
+    co_return std::make_unique<int>(17);
+}
+
+ruvia::task<void> await_first_scoped_result(ruvia::worker_signal& gate, bool fail_first, std::unique_ptr<int>& result, std::unique_ptr<release_sibling_on_retirement> retirement) {
+    // Keep the notification in a frame parameter so it runs on retirement,
+    // not when the waiter returns or unwinds from the result.
+    static_cast<void>(retirement);
+    result = co_await first_scoped_result(gate, fail_first);
+}
+
+ruvia::task<void> await_second_scoped_result(ruvia::worker_signal& gate, const ruvia::task_scope& children, bool fail_first, std::unique_ptr<int>& result) {
+    result = co_await return_after_wake(gate, std::make_unique<int>(29));
+    EXPECT_EQ(children.size(), 1U);
+    EXPECT_EQ(children.stop_requested(), fail_first);
+}
+
+ruvia::task<void> verify_scoped_result_retirement_order(ruvia::worker_ref worker, bool fail_first) {
+    ruvia::worker_signal first_gate(worker);
+    ruvia::worker_signal second_gate(worker);
+    std::unique_ptr<int> first_result;
+    std::unique_ptr<int> second_result;
+    ruvia::task_scope children(worker);
+    children.spawn(await_first_scoped_result(first_gate, fail_first, first_result, std::make_unique<release_sibling_on_retirement>(second_gate)));
+    children.spawn(await_second_scoped_result(second_gate, children, fail_first, second_result));
+    EXPECT_EQ(children.size(), 2U);
+
+    first_gate.notify();
+    try {
+        co_await children.join();
+        EXPECT_FALSE(fail_first) << "join did not report the first result's exception";
+    } catch (const std::runtime_error& error) {
+        EXPECT_TRUE(fail_first);
+        EXPECT_STREQ(error.what(), "first scoped result failed");
+    }
+    EXPECT_TRUE(children.empty());
+    EXPECT_EQ(children.stop_requested(), fail_first);
+    EXPECT_EQ(first_result ? *first_result : 0, fail_first ? 0 : 17);
+    EXPECT_EQ(second_result ? *second_result : 0, 29);
+    try {
+        co_await children.join();
+        ADD_FAILURE() << "a completed join allowed a second join";
+    } catch (const std::logic_error&) {
+    }
+}
+
 ruvia::task<void> verify_same_wake_completion_and_reuse(ruvia::worker_ref worker) {
     ruvia::task_scope children(worker);
     ruvia::operation_scope first_wave;
@@ -586,4 +644,18 @@ TEST(Ruvia, TaskScopeStopCallbackCanStartAnImmediatelyFailingChild) {
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_stop_callback_starts_child(loop.worker()));
+}
+
+TEST(Ruvia, TaskScopeRetiresFirstResultAndDeliversSecondBeforeJoin) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_scoped_result_retirement_order(loop.worker(), false));
+}
+
+TEST(Ruvia, TaskScopeReportsFirstResultFailureAndDeliversSecondBeforeJoin) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_scoped_result_retirement_order(loop.worker(), true));
 }

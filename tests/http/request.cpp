@@ -987,6 +987,31 @@ TEST(Ruvia, http_date_leap_day_formats_round_trip_in_utc) {
     }
 }
 
+TEST(Ruvia, http_date_preserves_seconds_across_signed_32_bit_boundary) {
+    struct date_case final {
+        std::int64_t seconds_;
+        std::string_view imf_;
+        std::string_view asctime_;
+    };
+    constexpr date_case cases[]{
+        {2'147'483'647, "Tue, 19 Jan 2038 03:14:07 GMT", "Tue Jan 19 03:14:07 2038"},
+        {2'147'483'648, "Tue, 19 Jan 2038 03:14:08 GMT", "Tue Jan 19 03:14:08 2038"},
+        {4'107'542'400, "Mon, 01 Mar 2100 00:00:00 GMT", "Mon Mar  1 00:00:00 2100"},
+    };
+    for (const auto& [seconds, imf, asctime] : cases) {
+        SCOPED_TRACE(imf);
+        if (!std::in_range<std::time_t>(seconds)) {
+            EXPECT_FALSE(ruvia::parse_http_date(imf));
+            EXPECT_FALSE(ruvia::parse_http_date(asctime));
+            continue;
+        }
+        const auto expected = static_cast<std::time_t>(seconds);
+        EXPECT_EQ(ruvia::parse_http_date(imf), expected);
+        EXPECT_EQ(ruvia::parse_http_date(asctime), expected);
+        EXPECT_EQ(format_date(expected), imf);
+    }
+}
+
 TEST(Ruvia, http_date_conversion_rejects_unrepresentable_years) {
     for (const auto time : {std::int64_t{-62167219201LL}, std::int64_t{-2208988801LL}, std::int64_t{253402300800LL}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
         if (!std::in_range<std::time_t>(time)) {

@@ -249,6 +249,42 @@ TEST(Ruvia, http1_response_body_decoder_close_delimited_completes_only_at_eof) {
     EXPECT_TRUE(complete_value.holds<ruvia::decode_complete>());
 }
 
+TEST(Ruvia, http1_response_body_decoder_legacy_close_and_keep_alive_have_distinct_boundaries) {
+    constexpr std::string_view last_read_with_next_response = "cHTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    for (const bool keep_alive : {false, true}) {
+        SCOPED_TRACE(keep_alive);
+        // RFC 9112 sections 6.3 and 9.3: only the response with a declared
+        // length can leave this HTTP/1.0 connection open for another exchange.
+        const auto head = parse_head("GET", keep_alive ? "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3" : "HTTP/1.0 200 OK");
+        EXPECT_EQ(head.plan().close_policy(), keep_alive ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response);
+        ASSERT_TRUE(has_framing(head.plan(), keep_alive ? ruvia::http1_framing_kind::known_length : ruvia::http1_framing_kind::close_delimited));
+        client_body_decoder decoder(head.plan());
+        std::array<char, 4> scratch{};
+
+        const auto first = decoder.decode("ab", scratch);
+        const auto* prefix = first.get_if<ruvia::decode_output>();
+        ASSERT_NE(prefix, nullptr);
+        EXPECT_EQ(prefix->bytes(), "ab");
+        EXPECT_EQ(first.consumed_bytes(), std::size_t{2});
+        EXPECT_TRUE(decoder.decode({}, scratch).holds<ruvia::decode_need_input>());
+
+        const auto last_read = keep_alive ? last_read_with_next_response : std::string_view("c");
+        const auto last = keep_alive ? decoder.decode(last_read, scratch) : decoder.finish_input(last_read, scratch);
+        const auto* suffix = last.get_if<ruvia::decode_output>();
+        ASSERT_NE(suffix, nullptr);
+        EXPECT_EQ(suffix->bytes(), "c");
+        ASSERT_EQ(last.consumed_bytes(), std::size_t{1});
+
+        const auto remaining = last_read.substr(last.consumed_bytes());
+        const auto complete = keep_alive ? decoder.decode(remaining, scratch) : decoder.finish_input(remaining, scratch);
+        ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
+        ASSERT_EQ(complete.consumed_bytes(), std::size_t{0});
+        if (keep_alive) {
+            expect_following_get_response(remaining);
+        }
+    }
+}
+
 TEST(Ruvia, http1_response_body_decoder_transfer_gzip_and_deflate_stream_with_tiny_scratch) {
     constexpr std::string_view gzip_hello{
         "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9"

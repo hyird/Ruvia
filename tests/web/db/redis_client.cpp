@@ -864,6 +864,58 @@ TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_sorted_set_weighted_combine_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto left = "ruvia:sorted:combine:left";
+        constexpr auto right = "ruvia:sorted:combine:right";
+        constexpr auto missing = "ruvia:sorted:combine:missing";
+        constexpr std::string_view embedded_nul("a\0", 2);
+        constexpr std::string_view high_byte("a\x80", 2);
+
+        (void)co_await redis.del(left, right, missing);
+        EXPECT_EQ(co_await redis.zadd(left, 2, embedded_nul), 1);
+        EXPECT_EQ(co_await redis.zadd(left, 3, high_byte), 1);
+        EXPECT_EQ(co_await redis.zadd(left, 1.25, "a"), 1);
+        EXPECT_EQ(co_await redis.zadd(right, 4, embedded_nul), 1);
+        EXPECT_EQ(co_await redis.zadd(right, 10, high_byte), 1);
+        EXPECT_EQ(co_await redis.zadd(right, -3, ""), 1);
+
+        const auto expect_scored = [](const ruvia::redis_value& reply, std::initializer_list<std::pair<std::string_view, double>> expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto entries = reply.array();
+            ASSERT_EQ(entries.size(), expected.size() * 2);
+            std::size_t index = 0;
+            for (const auto& [member, score] : expected) {
+                EXPECT_EQ(entries[index].string(), member);
+                EXPECT_EQ(entries[index + 1].as<double>(), std::optional<double>(score));
+                index += 2;
+            }
+        };
+
+        // The negative weight is applied before aggregation, even for members present only on the right.
+        expect_scored(co_await redis.command("ZUNION", "2", left, right, "WEIGHTS", "2", "-0.5", "WITHSCORES"),
+            {{high_byte, 1}, {"", 1.5}, {embedded_nul, 2}, {"a", 2.5}});
+        expect_scored(co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5", "AGGREGATE", "MIN", "WITHSCORES"),
+            {{high_byte, -5}, {embedded_nul, -2}});
+        expect_scored(co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5", "AGGREGATE", "MAX", "WITHSCORES"),
+            {{embedded_nul, 4}, {high_byte, 6}});
+        expect_scored(co_await redis.command("ZINTER", "2", left, left, "WEIGHTS", "2", "-0.5", "WITHSCORES"),
+            {{"a", 1.875}, {embedded_nul, 3}, {high_byte, 4.5}});
+
+        const auto unscored = co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5");
+        const auto members = unscored.array();
+        EXPECT_EQ(members.size(), 2);
+        if (members.size() == 2) {
+            EXPECT_EQ(members[0].string(), high_byte);
+            EXPECT_EQ(members[1].string(), embedded_nul);
+        }
+        expect_scored(co_await redis.command("ZINTER", "2", left, missing, "WITHSCORES"), {});
+        expect_scored(co_await redis.command("ZUNION", "1", missing, "WITHSCORES"), {});
+        (void)co_await redis.del(left, right);
+    });
+}
+
 TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

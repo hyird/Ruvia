@@ -83,6 +83,33 @@ TEST(RuviaHttpPublicApi, cache_age_reaches_expires_lifetime_without_age_header) 
     EXPECT_GT(ruvia::compute_http_cache_age(without_date, sent, received, received + 18), undated_lifetime);
 }
 
+TEST(RuviaHttpPublicApi, cache_control_keeps_explicit_zero_ages_separate_from_validation_directives) {
+    ruvia::http_response cached;
+    cached.header("ETag", "\"v1\"");
+    cached.header("Cache-Control", "public, must-revalidate");
+
+    const auto before = ruvia::parse_cache_control(cached);
+    EXPECT_TRUE(before.is_public());
+    EXPECT_TRUE(before.must_revalidate());
+    EXPECT_FALSE(before.max_age().has_value());
+    EXPECT_FALSE(before.s_maxage().has_value());
+    EXPECT_TRUE(ruvia::strip_http_cache_no_cache_headers(cached, before));
+
+    const std::array validation{
+        ruvia::http_header_view{"ETag", "\"v1\""},
+        ruvia::http_header_view{"Cache-Control", "public, no-cache, max-age=0, s-maxage=0"},
+    };
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+    const auto after = ruvia::parse_cache_control(cached);
+    // An explicit zero lifetime is not an absent lifetime (RFC 9111 §4.2.2).
+    EXPECT_EQ(after.max_age(), 0U);
+    EXPECT_EQ(after.s_maxage(), 0U);
+    EXPECT_FALSE(after.must_revalidate());
+    EXPECT_TRUE(after.is_unqualified_no_cache());
+    EXPECT_FALSE(ruvia::strip_http_cache_no_cache_headers(cached, after));
+    EXPECT_EQ(cached.header("ETag"), "\"v1\"");
+}
+
 TEST(RuviaHttpPublicApi, rfc9111_shared_cache_primitives) {
     const auto cc = ruvia::parse_cache_control("public, max-age=120, s-maxage=300, stale-while-revalidate=30, stale-if-error=600, must-revalidate");
     EXPECT_TRUE(cc.is_public());
