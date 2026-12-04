@@ -51,6 +51,16 @@ function(ruvia_add_db_test name timeout)
 endfunction()
 
 if(RUVIA_BUILD_CORE)
+    if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        add_test(NAME ruvia_package_lookup
+            COMMAND "${CMAKE_COMMAND}"
+                "-Dbuild_dir=${PROJECT_BINARY_DIR}"
+                "-Dconfig=$<CONFIG>"
+                "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
+        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 30)
+    endif()
+
     set(_ruvia_core_unit_sources
         core/blocking_pool.cpp
         core/channel.cpp

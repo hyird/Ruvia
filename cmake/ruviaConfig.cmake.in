@@ -18,10 +18,14 @@ if(NOT ruvia_FIND_COMPONENTS)
     set(ruvia_NOT_FOUND_MESSAGE "find_package(ruvia) requires explicit components: core, http, web, or db")
     return()
 endif()
-set(_ruvia_saved_module_path "${CMAKE_MODULE_PATH}")
-list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
-
 include(CMakeFindDependencyMacro)
+block(SCOPE_FOR VARIABLES PROPAGATE
+    ruvia_FOUND ruvia_NOT_FOUND_MESSAGE
+    ruvia_core_FOUND ruvia_http_FOUND ruvia_web_FOUND ruvia_db_FOUND)
+    list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+    # find_dependency() returns early on failure. Let it leave the EVAL
+    # script so the block still publishes the result and restores the path.
+    cmake_language(EVAL CODE [[
 set(requested ${ruvia_FIND_COMPONENTS})
 if(db IN_LIST requested AND db IN_LIST ruvia_AVAILABLE_COMPONENTS)
     list(APPEND requested web)
@@ -63,11 +67,11 @@ foreach(component IN ITEMS core http web db)
     endif()
     set(ruvia_${component}_FOUND TRUE)
 endforeach()
-set(CMAKE_MODULE_PATH "${_ruvia_saved_module_path}")
-unset(_ruvia_saved_module_path)
+    ]])
+endblock()
 
 # Controller archives register through static initialization.
-if(ruvia_web_FOUND)
+if(ruvia_FOUND AND ruvia_web_FOUND)
     function(ruvia_link_controllers application)
         if(NOT TARGET "${application}")
             message(FATAL_ERROR "ruvia_link_controllers requires an existing application target")
