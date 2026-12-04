@@ -1540,6 +1540,46 @@ TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
     EXPECT_EQ(order, "AB");
 }
 
+TEST(Ruvia, TimerCompletionTransfersOwnershipOfPendingPeer) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    std::unique_ptr<ruvia::worker_timer_registration> adopted;
+    ruvia::worker_timer_registration first;
+
+    asio::post(context, [&] {
+        const auto due = clock_type::time_point::min();
+        auto peer = std::make_unique<ruvia::worker_timer_registration>();
+        ASSERT_TRUE(peer->schedule(worker, due + std::chrono::milliseconds(1), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            ASSERT_NE(adopted, nullptr);
+            EXPECT_THROW((void)adopted->cancellation(), std::logic_error);
+            adopted.reset();
+            order += 'B';
+        }));
+        ASSERT_TRUE(first.schedule(worker, due, [&order, &adopted, peer = std::move(peer)](status_type status) mutable {
+            EXPECT_EQ(status, status_type::expired);
+            ASSERT_NE(peer, nullptr);
+            EXPECT_TRUE(peer->registered());
+            adopted = std::move(peer);
+            order += 'A';
+        }));
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+    while (order.size() < 2 && context.run_one_until(watchdog) != 0) {
+    }
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+    EXPECT_EQ(order, "AB");
+}
+
 TEST(Ruvia, timer_due_callback_replaces_token_cancelled_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;

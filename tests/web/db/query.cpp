@@ -468,6 +468,35 @@ TEST_P(pg_query_live_test, preserves_integer_precision_in_power_and_pow) {
     });
 }
 
+TEST_P(pg_query_live_test, two_argument_log_accepts_direct_floating_values) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto unary = db_expr::call("log", {db_expr::value(100.0)});
+        const auto binary = db_expr::call("pg_catalog.log", {db_expr::value(2.5), db_expr::value(6.25)});
+        const auto typed_base = db_expr::value(4).cast(db_data_type::numeric);
+        db_query query;
+        query.select({
+            unary.as("common_log"),
+            db_expr::call("pg_typeof", {unary}).as("common_type"),
+            binary.as("fractional_base_log"),
+            db_expr::call("pg_typeof", {binary}).as("binary_type"),
+            db_expr::call("log", {typed_base, db_expr::value(2.0)}).as("typed_base_log"),
+        });
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["common_log"].as<double>(), 2.0);
+                EXPECT_EQ(row["common_type"].value(), "double precision");
+                EXPECT_EQ(row["fractional_base_log"].as<double>(), 2.0);
+                EXPECT_EQ(row["binary_type"].value(), "numeric");
+                EXPECT_EQ(row["typed_base_log"].as<double>(), 0.5);
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();

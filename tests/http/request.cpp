@@ -1549,6 +1549,21 @@ TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {
     }
 }
 
+TEST(Ruvia, http_accept_match_language_keeps_locale_extension_subtags) {
+    // Basic filtering compares extension subtags too. Ruvia gives the
+    // longer matching range precedence even though its weight is lower.
+    constexpr auto mode = ruvia::http_accept_token_match_mode::language_prefix;
+    constexpr std::string_view field = "zh-Hant;q=0.9, zh-Hant-TW-u-ca-roc; q=0.075";
+
+    ruvia::http_accept_match roc_calendar;
+    roc_calendar.update_token(field, "zh-Hant-TW-u-ca-roc-nu-hanidec", mode);
+    EXPECT_EQ(roc_calendar.quality(), 75);
+
+    ruvia::http_accept_match gregorian_calendar;
+    gregorian_calendar.update_token(field, "zh-Hant-TW-u-ca-gregory-nu-hanidec", mode);
+    EXPECT_EQ(gregorian_calendar.quality(), 900);
+}
+
 TEST(Ruvia, http_accept_match_language_combines_wire_field_lines) {
     // RFC 9110 §§5.2–5.3 and §12.5.4: this list field can be sent on
     // separate lines or joined with commas. Under Ruvia's policy, q=0

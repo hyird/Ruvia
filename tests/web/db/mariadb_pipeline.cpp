@@ -1147,6 +1147,78 @@ TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepare
     });
 }
 
+TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_type) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE decimal_sign_samples (id INT PRIMARY KEY, amount DECIMAL(6,3))");
+        (void)co_await db.execute(
+            "INSERT INTO decimal_sign_samples VALUES (1, -0.125), (2, NULL), (3, 0), (4, 0.125)");
+
+        constexpr std::string_view native_select =
+            "SELECT SIGN(amount) AS `Amount Sign`, amount AS `Exact Amount` "
+            "FROM decimal_sign_samples ORDER BY id LIMIT ?";
+        constexpr auto text_select = native_select.substr(0, native_select.rfind(" LIMIT ?"));
+        static constexpr std::array<std::string_view, 2> names{"Amount Sign", "Exact Amount"};
+        struct expected_row {
+            std::optional<std::int64_t> sign_;
+            std::optional<std::string_view> amount_;
+        };
+        static constexpr std::array<expected_row, 4> expected{{
+            {-1, "-0.125"},
+            {std::nullopt, std::nullopt},
+            {0, "0.000"},
+            {1, "0.125"},
+        }};
+        const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
+            SCOPED_TRACE(index);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& sign = row[names[0]];
+            const auto& amount = row[names[1]];
+            const auto& values = expected[index];
+            const auto sign_type = native ? db_value_type::signed_value : db_value_type::string;
+            EXPECT_EQ(sign.type(), values.sign_ ? sign_type : db_value_type::null);
+            EXPECT_EQ(sign.as<std::int64_t>(), values.sign_);
+            EXPECT_EQ(amount.type(), values.amount_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(amount.value(), values.amount_);
+        };
+        const auto check_buffered = [&check_row](const db_rows& rows, bool native) -> void {
+            SCOPED_TRACE(native ? "buffered prepared" : "buffered text");
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                check_row(rows[index], index, native);
+            }
+        };
+        const auto check_stream = [&check_row](db_stream_result stream, bool native) -> task<void> {
+            SCOPED_TRACE(native ? "streamed prepared" : "streamed text");
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before decimal sign row " << index;
+                    co_return;
+                }
+                check_row(*row, index, native);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        };
+
+        check_buffered(co_await db.query(text_select), false);
+        check_buffered(co_await db.query(native_select, expected.size()), true);
+        co_await check_stream(co_await db.query_stream(text_select), false);
+        co_await check_stream(co_await db.query_stream(native_select, expected.size()), true);
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

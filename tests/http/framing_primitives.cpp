@@ -388,6 +388,45 @@ TEST(RuviaHttpPrimitives, structured_display_string_decodes_combined_field_lines
     }
 }
 
+TEST(RuviaHttpPrimitives, structured_display_strings_keep_inner_list_and_parameter_boundaries) {
+    using kind = ruvia::http_structured_item::kind_type;
+    using parameter = std::tuple<std::string_view, kind, std::string>;
+    const std::string_view wire =
+        R"sf((%"Tokyo %28%e6%9d%b1%e4%ba%ac%29";label=%"Caf%c3%a9%3b Paris%2c France";lang=fr ready);lang=ja, done)sf";
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+    std::vector<std::pair<kind, std::string>> elements;
+    std::vector<parameter> item_parameters;
+    std::vector<parameter> list_parameters;
+    const auto visit_element = [&](const ruvia::http_structured_item& element, auto& list) {
+        elements.emplace_back(element.kind_, element.text());
+        return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+            EXPECT_EQ(elements.size(), 1u);
+            item_parameters.emplace_back(key, value.kind_, value.text());
+        });
+    };
+    const auto visit_list_parameter = [&](std::string_view key, const ruvia::http_structured_item& value) {
+        list_parameters.emplace_back(key, value.kind_, value.text());
+    };
+    ASSERT_TRUE(parser.inner_list(visit_element, visit_list_parameter));
+    EXPECT_EQ(elements, (std::vector<std::pair<kind, std::string>>{
+                            {kind::display_string, "Tokyo (\xe6\x9d\xb1\xe4\xba\xac)"},
+                            {kind::token, "ready"},
+                        }));
+    EXPECT_EQ(item_parameters, (std::vector<parameter>{
+                                   {"label", kind::display_string, "Caf\xc3\xa9; Paris, France"},
+                                   {"lang", kind::token, "fr"},
+                               }));
+    EXPECT_EQ(list_parameters, (std::vector<parameter>{{"lang", kind::token, "ja"}}));
+
+    ASSERT_TRUE(parser.consume(','));
+    parser.ows();
+    ruvia::http_structured_item item;
+    ASSERT_TRUE(parser.item(item));
+    EXPECT_EQ(item.kind_, kind::token);
+    EXPECT_EQ(item.text(), "done");
+    EXPECT_TRUE(parser.empty());
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_position_and_last_value) {
     using kind = ruvia::http_structured_item::kind_type;
     const std::string_view wire = R"sf(Token/Part; flag; *opt_1.name-v=?1;expires=@-1;title=%"caf%c3%a9";flag=?0;expires=@0)sf";

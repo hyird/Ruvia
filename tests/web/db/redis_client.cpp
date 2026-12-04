@@ -1651,6 +1651,41 @@ TEST(Ruvia, redis_sorted_set_pops_preserve_direction_and_remaining_members_again
     });
 }
 
+TEST(Ruvia, redis_sorted_set_default_popmax_after_score_update_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:sorted:popmax-after-update";
+        (void)co_await redis.del(key);
+        EXPECT_EQ(co_await redis.zadd(key, 1.5, "zulu"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 1.5, "alpha"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, -2, "mike"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, -0.75, "reserve"), 1);
+        const auto promoted = co_await redis.command("ZINCRBY", key, "3.5", "mike");
+        EXPECT_EQ(promoted.as<double>(), std::optional(1.5));
+
+        const auto expect_pop = [](const ruvia::redis_value& reply, std::string_view member) {
+            ASSERT_TRUE(reply.is_array());
+            const auto items = reply.array();
+            ASSERT_EQ(items.size(), 2);
+            EXPECT_EQ(items[0].as<std::string_view>(), std::optional(member));
+            EXPECT_EQ(items[1].as<double>(), std::optional(1.5));
+        };
+
+        // The promoted member falls between the original leaders in reverse lexicographic order.
+        expect_pop(co_await redis.command("ZPOPMAX", key), "zulu");
+        expect_pop(co_await redis.command("ZPOPMAX", key), "mike");
+        const auto remaining = co_await redis.zrange_with_scores(key, 0, -1);
+        EXPECT_EQ(remaining.size(), 2);
+        if (remaining.size() == 2) {
+            EXPECT_EQ(remaining[0].value(), "reserve");
+            EXPECT_EQ(remaining[0].score(), -0.75);
+            EXPECT_EQ(remaining[1].value(), "alpha");
+            EXPECT_EQ(remaining[1].score(), 1.5);
+        }
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

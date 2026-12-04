@@ -206,7 +206,7 @@ enum class pg_parameter_cast : std::uint8_t {
     // Nothing types the value: signed integers render ::int8, unsigned
     // integers ::numeric, doubles ::float8, booleans ::bool and text ::text.
     value_category,
-    // Exact numeric arithmetic for integers, or explicit-scale rounding.
+    // Exact integer arithmetic or a numeric-only parameter.
     numeric,
     // Bare integer bitwise operands use bigint's signed range.
     bitwise_integer,
@@ -223,6 +223,7 @@ struct pg_function_parameter_casts final {
     pg_parameter_cast numeric_first_{pg_parameter_cast::context};
     bool type_ordered_value_{false};
     pg_parameter_cast integer_pair_{pg_parameter_cast::context};
+    std::uint8_t binary_numeric_positions_{0};
 };
 
 constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
@@ -287,6 +288,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{.name_ = "lcm", .integer_pair_ = pg_parameter_cast::value_category},
     pg_function_parameter_casts{"lead", 0, 0b10},
     pg_function_parameter_casts{"left", 0, 0b10},
+    pg_function_parameter_casts{.name_ = "log", .binary_numeric_positions_ = 0b11},
     pg_function_parameter_casts{"lpad", 0, 0b10},
     pg_function_parameter_casts{"make_date", 0, 0b111},
     pg_function_parameter_casts{"make_interval", 0, 0b111111},
@@ -307,7 +309,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{.name_ = "power", .integer_pair_ = pg_parameter_cast::numeric},
     pg_function_parameter_casts{"repeat", 0, 0b10},
     pg_function_parameter_casts{"right", 0, 0b10},
-    pg_function_parameter_casts{"round", 0, 0b10, pg_parameter_cast::numeric},
+    pg_function_parameter_casts{.name_ = "round", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
     pg_function_parameter_casts{"rpad", 0, 0b10},
     pg_function_parameter_casts{"split_part", 0, 0b100},
     pg_function_parameter_casts{"substr", 0, 0b110},
@@ -316,7 +318,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"to_json", 0b1, 0},
     pg_function_parameter_casts{"to_jsonb", 0b1, 0},
     pg_function_parameter_casts{"trim_array", 0, 0b10},
-    pg_function_parameter_casts{"trunc", 0, 0b10, pg_parameter_cast::numeric},
+    pg_function_parameter_casts{.name_ = "trunc", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
     pg_function_parameter_casts{"width_bucket", 0, 0b1000},
 };
 
@@ -340,6 +342,10 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         if ((found->value_category_positions_ >> position) & 1U) {
             return pg_parameter_cast::value_category;
         }
+        if (node.args_.size() == 2 && ((found->binary_numeric_positions_ >> position) & 1U) &&
+            is_numeric_or_null_value(storage.nodes_[node.args_[position]])) {
+            return pg_parameter_cast::numeric;
+        }
         // One typed operand can resolve the overload. Only supply both
         // types when neither operand provides context.
         if (found->integer_pair_ != pg_parameter_cast::context && node.args_.size() == 2) {
@@ -355,10 +361,8 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         const auto cast = found->numeric_first_;
         if (position == 0 && cast != pg_parameter_cast::context) {
             const auto& argument = storage.nodes_[node.args_[0]];
-            // The two-argument round and trunc overloads accept numeric, not float8.
-            const bool explicit_scale = cast == pg_parameter_cast::numeric && node.args_.size() == 2;
             if (is_numeric_or_null_value(argument) &&
-                (cast == pg_parameter_cast::value_category || is_integer_db_value_type(argument.value_.type()) || explicit_scale)) {
+                (cast == pg_parameter_cast::value_category || is_integer_db_value_type(argument.value_.type()))) {
                 return cast;
             }
         }

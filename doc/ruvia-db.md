@@ -1488,7 +1488,7 @@ auto migrations = schema.compile("0002_metrics");
 
 PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_agg_strict`、`jsonb_agg_strict`，以及 `json_object_agg` / `jsonb_object_agg` 的 `_strict`、`_unique` 和 `_unique_strict` 变体。直接绑定的实参按值类别定型，无需手写类型转换。
 
-`abs` 保持直接绑定整数的精确值。`ceil`、`ceiling`、`floor`、`round` 和 `trunc` 对直接传入的整数使用 `NUMERIC`；`round(value, scale)` 与 `trunc(value, scale)` 同样对直接绑定的数值使用 `NUMERIC`。
+`abs` 保持直接绑定整数的精确值。`ceil`、`ceiling`、`floor`、`round` 和 `trunc` 对直接传入的整数使用 `NUMERIC`。`round(value, scale)`、`trunc(value, scale)` 的 `value` 和 `log(base, value)` 的两个参数均使用 `NUMERIC` 重载，直接传入浮点实参无需手写转换；单参数 `log(value)` 的重载选择不变。
 
 `mod`、`gcd` 和 `lcm` 的直接绑定整数按其类别定型，另一实参须同为直接绑定的整数或 `NULL`；有列或显式类型转换时，仍由 PostgreSQL 根据该类型选择重载。`gcd` 和 `lcm` 需要 PostgreSQL 13 或更新版本。
 

@@ -1890,7 +1890,7 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
     constexpr std::string_view canonical = "00112233-4455-7677-8899-aabbccddeeff";
     constexpr std::string_view nil_text = "00000000-0000-0000-0000-000000000000";
     constexpr std::string_view alternate = "{00112233-4455-7677-8899-AABBCCDDEEFF}";
-    constexpr std::array<std::string_view, 6> names{"Device ID", "wire", "Host Address", "Route/Prefix", "mac", "mac8"};
+    constexpr std::array<std::string_view, 6> names{"Device ID", "wire", "Host Address", "Route/Prefix", "MAC Address", "MAC Address (EUI-64)"};
     constexpr std::array<std::array<std::optional<std::string_view>, 4>, 3> networks{{
         {"127.0.0.42", "127.0.0.0/24", "08:00:2b:01:02:03", "08:00:2b:ff:fe:01:02:03"},
         {"::ffff:192.0.2.7/120", "2001:db8::cafe/128", "fe:dc:ba:98:76:54", "fe:dc:ba:98:76:54:32:10"},
@@ -1901,7 +1901,8 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
         "(1, $1::uuid, '127.0.0.42/32'::inet, '127.0.0.0/24'::cidr, '08-00-2B-01-02-03'::macaddr, '08-00-2B-01-02-03'::macaddr8), "
         "(2, $2::uuid, '0:0:0:0:0:FFFF:C000:0207/120', '2001:0DB8:0:0:0:0:0:CAFE/128', 'FE:DC:BA:98:76:54', 'FE:DC:BA:98:76:54:32:10'), "
         "(3, NULL, NULL, NULL, NULL, NULL)) "
-        "SELECT id AS \"Device ID\", uuid_send(id) AS wire, ip AS \"Host Address\", subnet AS \"Route/Prefix\", mac, mac8 "
+        "SELECT id AS \"Device ID\", uuid_send(id) AS wire, ip AS \"Host Address\", subnet AS \"Route/Prefix\", "
+        "mac AS \"MAC Address\", mac8 AS \"MAC Address (EUI-64)\" "
         "FROM samples WHERE $3::integer <> 0 ORDER BY pos * $3";
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});

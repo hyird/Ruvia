@@ -990,6 +990,39 @@ TEST(RuviaHttpPublicApi, cache_freshening_validates_etags_and_content_encoding_b
     EXPECT_EQ(ruvia::match_http_cache_validators(cached, strong), ruvia::http_cache_validator_match::none);
 }
 
+TEST(RuviaHttpPublicApi, weak_cache_freshening_keeps_multiline_vary_and_updates_content_location) {
+    constexpr std::string_view etag = R"(W/"guide-en-v1")";
+    ruvia::http_response cached;
+    cached.header("ETag", etag);
+    cached.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+    cached.header("Vary", "Accept");
+    cached.header("Vary", "Accept-Language", {.mode_ = ruvia::http_response_header_mode::append});
+    cached.header("Content-Location", "/guides/en/previous.txt");
+    cached.body("Guide");
+
+    const std::array validation{
+        ruvia::http_header_view{"ETag", etag},
+        ruvia::http_header_view{"Date", "Sun, 06 Nov 1994 08:51:37 GMT"},
+        ruvia::http_header_view{"Vary", "Accept"},
+        ruvia::http_header_view{"vary", "Accept-Language"},
+        ruvia::http_header_view{"content-location", "/guides/en/current.txt"},
+    };
+    ASSERT_EQ(ruvia::match_http_cache_validators(cached, validation), ruvia::http_cache_validator_match::weak);
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+
+    std::vector<std::string_view> vary_lines;
+    for (const auto field : cached.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Vary")) {
+            vary_lines.push_back(field.value());
+        }
+    }
+    EXPECT_EQ(vary_lines, (std::vector<std::string_view>{"Accept", "Accept-Language"}));
+    const auto location = ruvia::find_unique_http_header(cached, "Content-Location");
+    EXPECT_EQ(location.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(location.value_, "/guides/en/current.txt");
+    EXPECT_EQ(cached.body(), "Guide");
+}
+
 TEST(RuviaHttpPublicApi, cache_freshening_uses_the_validation_response_age) {
     constexpr std::time_t validation_time{784111897};
     for (const bool has_age : {false, true}) {
