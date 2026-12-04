@@ -760,6 +760,29 @@ TEST(RuviaHttpPublicApi, browser_ttl_removal_preserves_shared_and_explicit_expir
     EXPECT_TRUE(response.header("Expires").has_value());
 }
 
+TEST(RuviaHttpPublicApi, browser_ttl_removal_keeps_zero_shared_lifetime_and_dated_expiry) {
+    constexpr std::string_view date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    constexpr std::string_view expires = "Wed, 21 Oct 2015 07:29:30 GMT";
+    ruvia::http_response response;
+    response.header("Date", date);
+    response.header("Cache-Control", "max-age=60, s-maxage=0");
+    response.header("Expires", expires);
+
+    const auto before = ruvia::parse_cache_control(response);
+    EXPECT_EQ(before.max_age(), 60U);
+    EXPECT_EQ(before.s_maxage(), 0U);
+
+    ruvia::rewrite_http_response_cache_max_age(response, std::nullopt);
+
+    // RFC 9111 §4.2.1: after removing max-age, a private cache can use
+    // Expires - Date, whereas a shared cache still has an explicit zero TTL.
+    const auto after = ruvia::parse_cache_control(response);
+    EXPECT_EQ(after.max_age(), std::nullopt);
+    EXPECT_EQ(after.s_maxage(), 0U);
+    EXPECT_EQ(response.header("Date"), date);
+    EXPECT_EQ(response.header("Expires"), expires);
+}
+
 TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_multiline_shared_policy_and_quoted_directives) {
     constexpr std::string_view expires = "Wed, 21 Oct 2015 07:28:00 GMT";
     constexpr std::string_view replaced = R"(public, extension="a\", max-age=999; b=c,  d", s-maxage=900, Immutable, max-age=0)";

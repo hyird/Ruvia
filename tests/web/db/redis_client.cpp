@@ -1842,6 +1842,32 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
     });
 }
 
+TEST(Ruvia, redis_hash_field_lengths_count_bytes_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto key = "ruvia:hash:field-length"sv;
+        constexpr auto field = "label\0suffix"sv;
+        constexpr auto value = "\xc3\xa9\0\xf0\x9f\x8d\x8e"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key);
+
+        const auto missing_key = co_await redis.command("HSTRLEN", key, field);
+        EXPECT_EQ(missing_key.integer(), 0);
+
+        EXPECT_EQ(co_await redis.hset(key, field, value, "label", "x", "", ""), 3);
+        const auto binary_field = co_await redis.command("HSTRLEN", key, field);
+        const auto prefix_field = co_await redis.command("HSTRLEN", key, "label");
+        const auto empty_value = co_await redis.command("HSTRLEN", key, "");
+        const auto missing_field = co_await redis.command("HSTRLEN", key, "absent");
+        EXPECT_EQ(co_await redis.del(key), 1);
+
+        EXPECT_EQ(binary_field.integer(), 7);
+        EXPECT_EQ(prefix_field.integer(), 1);
+        EXPECT_EQ(empty_value.integer(), 0);
+        EXPECT_EQ(missing_field.integer(), 0);
+    });
+}
+
 TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         using hash_values = std::vector<std::optional<std::string>>;

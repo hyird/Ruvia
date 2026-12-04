@@ -1191,6 +1191,87 @@ TEST(Ruvia, response_coding_selection_uses_only_available_representations) {
     EXPECT_TRUE(brotli_selection.coding() == http_content_coding::brotli);
 }
 
+TEST(Ruvia, response_coding_variants_publish_consistent_validators_and_vary) {
+    constexpr std::string_view plain = "Hello World!\nHello World!\nHello World!\nHello World!\nHello World!\n";
+    const auto gzip = gzip_compress(plain);
+    ASSERT_FALSE(gzip.empty());
+    constexpr ruvia::http_response_header_options append{.mode_ = ruvia::http_response_header_mode::append};
+    constexpr struct {
+        std::string_view etag_;
+        std::string_view gzip_etag_;
+        std::string_view first_vary_;
+        std::string_view second_vary_;
+        std::string_view expected_vary_;
+        bool wildcard_;
+    } cases[] = {
+        {R"("Page,42")", R"(W/"Page,42")", "Accept-Language, Origin", "User-Agent", "Accept-Language, Origin, User-Agent, Accept-Encoding", false},
+        {R"(W/"Page,42")", R"(W/"Page,42")", "Accept-Language", "aCcEpT-eNcOdInG, Origin", "Accept-Language, Accept-Encoding, Origin", false},
+        {R"("Page,42")", R"(W/"Page,42")", "*", {}, "*", true},
+        {R"(W/"Page,42")", R"(W/"Page,42")", "Accept-Language", "Origin, *", "Accept-Language, Origin, *", true},
+    };
+    constexpr std::array identity_request{ruvia::http_header_view{"Accept-Encoding", "identity"}};
+    constexpr std::array gzip_request{ruvia::http_header_view{"Accept-Encoding", "gzip"}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.expected_vary_);
+        for (const auto& request : {identity_request, gzip_request}) {
+            const auto preference = request.front().value();
+            SCOPED_TRACE(preference);
+            const auto selection = select_field(preference);
+            ASSERT_TRUE(selection.acceptable());
+            const bool coded = selection.coding() == http_content_coding::gzip;
+
+            ruvia::http_response response;
+            response.header("Content-Type", "text/plain");
+            response.header("ETag", test.etag_);
+            response.header("Vary", test.first_vary_);
+            if (!test.second_vary_.empty()) {
+                response.header("vary", test.second_vary_, append);
+            }
+            response.body(plain);
+            response.add_vary_token("Accept-Encoding");
+            if (coded) {
+                response.replace_body_with_content_encoding(std::string(gzip), ruvia::http_content_coding_token(selection.coding()));
+            }
+
+            const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+            const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+            ruvia::http_response_head_buffer wire;
+            ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection))));
+            const auto received = parse_wire("GET", wire.view(), http1_close_policy::allow_reuse, request);
+            const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
+            ASSERT_NE(parsed, nullptr);
+            const auto& head = parsed->head();
+
+            // RFC 9110 §8.8.3.3: coded bytes cannot share the original strong validator.
+            const bool expect_gzip = preference == "gzip";
+            const auto expected_body = expect_gzip ? std::string_view(gzip) : plain;
+            EXPECT_EQ(response.body(), expected_body);
+            EXPECT_EQ(head.content_length(), expected_body.size());
+            EXPECT_EQ(head.header("Content-Encoding"), expect_gzip ? std::optional<std::string_view>{"gzip"} : std::nullopt);
+            const auto etag = head.unique_header("ETag");
+            ASSERT_EQ(etag.status_, ruvia::unique_lookup_status::found);
+            EXPECT_EQ(etag.value_, expect_gzip ? test.gzip_etag_ : test.etag_);
+
+            // RFC 9110 §5.3: folding field lines preserves their member order.
+            std::string vary_value;
+            for (const auto& field : head.headers()) {
+                if (ruvia::http_ascii_equals_ignore_case(field.name(), "Vary")) {
+                    if (!vary_value.empty()) {
+                        vary_value.append(", ");
+                    }
+                    vary_value.append(field.value());
+                }
+            }
+            EXPECT_TRUE(ruvia::http_ascii_equals_ignore_case(vary_value, test.expected_vary_)) << vary_value;
+
+            // RFC 9111 §4.1: a wildcard cannot match even the original request.
+            const auto vary = ruvia::parse_http_vary(head.headers());
+            EXPECT_EQ(ruvia::http_vary_requests_match(vary, request, request), !test.wildcard_);
+            EXPECT_FALSE(ruvia::http_vary_requests_match(vary, identity_request, gzip_request));
+        }
+    }
+}
+
 TEST(Ruvia, http_accepts_encoding_rfc9110_identity_rules) {
     using ruvia::http_accepts_encoding;
 

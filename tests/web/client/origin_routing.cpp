@@ -108,6 +108,7 @@ public:
     std::size_t held_{0};
     std::string redirect_location_;
     std::string_view redirect_source_ = "/redirect";
+    bool redirect_once_{false};
 #if defined(RUVIA_ENABLE_HTTP2)
     std::deque<ruvia::http_response> http2_responses_;
     std::vector<std::pair<std::string, std::string>> http2_requests_;
@@ -214,6 +215,9 @@ private:
                     const auto end = co_await asio::async_read_until(stream, asio::dynamic_buffer(input), "\r\n0\r\n\r\n", asio::use_awaitable);
                     observed.content_bytes_ += end;
                     input.erase(0, end);
+                }
+                if (redirect_once_ && target == redirect_source_) {
+                    redirect_source_ = {};
                 }
                 const std::string response = "HTTP/1.1 302 Found\r\nLocation: " + redirect_location_ + "\r\nContent-Length: 0\r\n\r\n";
                 co_await asio::async_write(stream, asio::buffer(response), asio::use_awaitable);
@@ -1344,6 +1348,46 @@ TEST(Ruvia, http_client_relative_redirect_merges_directory_path_and_replaces_que
             peer.redirect_source_ = example.source_;
             peer.redirect_location_ = example.location_;
             auto response = co_await client.ref().get(example.source_).send();
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), example.target_);
+        }
+    });
+}
+
+TEST(Ruvia, http_client_empty_path_redirect_distinguishes_empty_and_absent_query) {
+    using namespace origin_routing_tests;
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer peer(io, nullptr);
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(peer.port());
+    const ruvia::http_client_config config{.base_url_ = base_url, .request_timeout_ = 5s};
+    peer.redirect_once_ = true;
+    run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        constexpr std::string_view source = "/catalog/season?view=all";
+        struct redirect_case final {
+            std::string_view location_;
+            std::string_view target_;
+            std::string_view fragment_;
+        };
+        // RFC 3986 §5.2.2: both references keep the base path. A defined empty
+        // query replaces the base query; an absent query inherits it.
+        constexpr redirect_case cases[]{
+            {"?", "/catalog/season?", ""},
+            {"#details/summary?ref=%2F", source, "#details/summary?ref=%2F"},
+        };
+        for (const auto& example : cases) {
+            SCOPED_TRACE(example.location_);
+            peer.redirect_source_ = source;
+            peer.redirect_location_ = example.location_;
+            std::size_t hops = 0;
+            auto response = co_await client.ref().get(source).on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
+                ++hops;
+                EXPECT_EQ(hop.target(), example.target_);
+                EXPECT_EQ(hop.target_url(), base_url + std::string(example.target_) + std::string(example.fragment_));
+                return true;
+            }).send();
+            EXPECT_EQ(hops, 1U);
             EXPECT_EQ(response.status(), ruvia::http_status::ok);
             const auto body = co_await response.collect_body();
             EXPECT_EQ(body.text(), example.target_);

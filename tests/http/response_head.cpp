@@ -785,6 +785,32 @@ TEST(Ruvia, http1_buffered_head_uses_zero_length_for_an_empty_file_representatio
     }
 }
 
+TEST(Ruvia, http1_head_reports_the_coded_length_of_an_empty_representation) {
+    auto gzip = ruvia::test::gzip_compress("");
+    ASSERT_FALSE(gzip.empty());
+    const auto coded_length = "Content-Length: " + std::to_string(gzip.size()) + "\r\n";
+
+    http_response response;
+    response.body("");
+    response.replace_body_with_content_encoding(std::move(gzip), "gzip");
+
+    // Even an empty decoded representation has bytes on the wire after coding
+    // (RFC 9110 §§8.6, 9.3.2). Both forms of HEAD describe the matching GET.
+    const auto expect_coded_metadata = [&](std::string_view wire) {
+        EXPECT_EQ(count_occurrences(wire, "Content-Length:"), std::size_t{1});
+        EXPECT_NE(wire.find(coded_length), std::string_view::npos);
+        EXPECT_NE(wire.find("Content-Encoding: gzip\r\n"), std::string_view::npos);
+    };
+    EXPECT_TRUE(ruvia::plan_buffered_http_response_write(http_known_method::get, response).send_body());
+    expect_coded_metadata(emit_buffered_head(response, http_known_method::get));
+
+    EXPECT_FALSE(ruvia::plan_buffered_http_response_write(http_known_method::head, response).send_body());
+    expect_coded_metadata(emit_buffered_head(response, http_known_method::head));
+
+    response.mark_head_metadata_only();
+    expect_coded_metadata(emit_buffered_head(response, http_known_method::head));
+}
+
 TEST(Ruvia, response_head_close_delimited_stream_rejects_declared_framing) {
     http_response response;
     response.body("streamed");

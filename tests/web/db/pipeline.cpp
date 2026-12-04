@@ -1462,6 +1462,70 @@ TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style
     });
 }
 
+TEST(Ruvia, db_postgresql_live_timetz_keeps_its_wall_clock_and_offset) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT clock, EXTRACT(TIMEZONE FROM clock)::integer AS offset_seconds, "
+        "DATE '2024-02-29' + clock AS instant "
+        "FROM (VALUES ($1::text::time with time zone)) AS sample(clock)";
+    constexpr std::string_view clock = "01:15:42.123456+05:45";
+    constexpr auto instant = sys_days{year{2024} / 2 / 28} + hours{19} + minutes{30} + seconds{42} + microseconds{123456};
+    const auto check_row = [&](const db_row& row, std::string_view localized_instant) {
+        const auto& field = row["clock"];
+        EXPECT_EQ(field.type(), db_value_type::string);
+        EXPECT_EQ(field.value(), clock);
+        EXPECT_EQ(field.as<std::string_view>(), clock);
+        EXPECT_EQ(row["offset_seconds"].as<int>(), duration_cast<seconds>(hours{5} + minutes{45}).count());
+        EXPECT_THROW((void)field.as<utc_microseconds>(), conversion_error);
+        EXPECT_EQ(row["instant"].value(), localized_instant);
+        EXPECT_EQ(row["instant"].as<utc_microseconds>(), instant);
+    };
+    const auto check_buffered = [&](const db_rows& rows, std::string_view localized_instant) {
+        ASSERT_EQ(rows.size(), 1U);
+        check_row(rows.front(), localized_instant);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET TIME ZONE 'UTC'");
+        for (int execution = 0; execution < 3; ++execution) {
+            check_buffered(co_await db.query(sql, clock), "2024-02-28 19:30:42.123456+00");
+        }
+
+        (void)co_await db.execute("SET TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE");
+        constexpr std::string_view localized_instant = "2024-02-28 16:00:42.123456-03:30";
+        check_buffered(co_await db.query(sql, clock), localized_instant);
+        auto stream = co_await db.query_stream(sql, clock);
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_row(*row, localized_instant);
+        }
+        EXPECT_FALSE(co_await stream.read());
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 3);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_display_style) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

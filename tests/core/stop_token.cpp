@@ -217,16 +217,28 @@ TEST(Ruvia, stop_token_registration_can_be_reset) {
     EXPECT_EQ(calls, 0);
 }
 
-TEST(Ruvia, stop_token_registration_after_stop_runs_immediately) {
-    ruvia::stop_source source;
-    source.request_stop();
+TEST(Ruvia, stop_token_late_registration_runs_once_after_source_teardown) {
+    ruvia::stop_token token;
+    {
+        ruvia::stop_source source;
+        token = source.token();
+        source.request_stop();
+    }
+
     int calls = 0;
-    ruvia::stop_registration registration;
-    source.token().register_callback(registration, [&calls] {
-        ++calls;
-    });
-    EXPECT_TRUE(!registration.registered());
+    auto payload = std::make_shared<int>(42);
+    const std::weak_ptr<int> retained = payload;
+    {
+        auto registration = token.register_callback([&calls, owned = std::move(payload)] {
+            ASSERT_TRUE(owned);
+            EXPECT_EQ(*owned, 42);
+            ++calls;
+        });
+        EXPECT_EQ(calls, 1);
+        EXPECT_FALSE(registration.registered());
+    }
     EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(retained.expired());
 }
 
 TEST(Ruvia, stop_token_registration_reuse_replaces_previous_callback) {
@@ -244,6 +256,45 @@ TEST(Ruvia, stop_token_registration_reuse_replaces_previous_callback) {
     source.request_stop();
     EXPECT_EQ(first_calls, 0);
     EXPECT_EQ(second_calls, 1);
+}
+
+TEST(Ruvia, stop_token_rearms_registration_detached_between_live_callbacks) {
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    auto token = first.token();
+    int older_calls = 0;
+    int newer_calls = 0;
+    int rearmed_calls = 0;
+
+    auto older = token.register_callback([&] {
+        ++older_calls;
+    });
+    ruvia::stop_registration registration;
+    token.register_callback(registration, [] {
+        ADD_FAILURE() << "a detached callback must not run";
+    });
+    const auto moved = std::move(token);
+    auto newer = moved.register_callback([&] {
+        ++newer_calls;
+    });
+
+    registration.reset();
+    second.token().register_callback(registration, [&] {
+        ++rearmed_calls;
+    });
+    first.request_stop();
+    EXPECT_EQ(older_calls, 1);
+    EXPECT_EQ(newer_calls, 1);
+    EXPECT_EQ(rearmed_calls, 0);
+    EXPECT_TRUE(registration.registered());
+
+    second.request_stop();
+    first.request_stop();
+    second.request_stop();
+    EXPECT_EQ(older_calls, 1);
+    EXPECT_EQ(newer_calls, 1);
+    EXPECT_EQ(rearmed_calls, 1);
+    EXPECT_FALSE(registration.registered());
 }
 
 TEST(Ruvia, stop_token_worker_unregisters_and_rearms_across_independent_sources) {

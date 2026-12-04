@@ -218,22 +218,31 @@ struct pg_function_parameter_casts final {
     // Bit i selects argument i; bit 31 also selects the rest of a variadic tail.
     std::uint32_t value_category_positions_;
     std::uint32_t int4_positions_;
+    bool type_numeric_first_{false};
 };
 
 constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
 // Every argument after a leading text one (a separator or format string).
 constexpr std::uint32_t pg_after_first_argument = ~std::uint32_t{1};
 
-// Built-in functions whose arguments at these positions are declared only as
-// "any", anyelement or anycompatible, so an untyped argument cannot be
-// resolved, and int4-only arguments, where an integer is typed int4 explicitly.
-// Every other function argument keeps the type of its selected overload.
+[[nodiscard]] bool is_numeric_or_null_value(const db_query_node& node) noexcept {
+    if (node.kind_ != db_node_kind::value) {
+        return false;
+    }
+    const auto type = node.value_.type();
+    return type == db_value_type::signed_value || type == db_value_type::unsigned_value || type == db_value_type::double_ || type == db_value_type::null;
+}
+
+// Built-ins that need help selecting a type: polymorphic arguments, positions
+// restricted to int4, and numeric inputs to overloaded aggregates. Other
+// arguments keep the type of their selected overload.
 // Function names are emitted quoted, so the match is exact.
 constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"array_agg", 0b1, 0},
     pg_function_parameter_casts{"array_length", 0, 0b10},
     pg_function_parameter_casts{"array_lower", 0, 0b10},
     pg_function_parameter_casts{"array_upper", 0, 0b10},
+    pg_function_parameter_casts{"avg", 0, 0, true},
     pg_function_parameter_casts{"chr", 0, 0b1},
     pg_function_parameter_casts{"concat", pg_every_argument, 0},
     pg_function_parameter_casts{"concat_ws", pg_after_first_argument, 0},
@@ -258,6 +267,8 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"make_time", 0, 0b11},
     pg_function_parameter_casts{"make_timestamp", 0, 0b11111},
     pg_function_parameter_casts{"make_timestamptz", 0, 0b11111},
+    pg_function_parameter_casts{"max", 0, 0, true},
+    pg_function_parameter_casts{"min", 0, 0, true},
     pg_function_parameter_casts{"nth_value", 0b1, 0b10},
     pg_function_parameter_casts{"ntile", 0, 0b1},
     pg_function_parameter_casts{"num_nonnulls", pg_every_argument, 0},
@@ -270,6 +281,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"split_part", 0, 0b100},
     pg_function_parameter_casts{"substr", 0, 0b110},
     pg_function_parameter_casts{"substring", 0, 0b110},
+    pg_function_parameter_casts{"sum", 0, 0, true},
     pg_function_parameter_casts{"to_json", 0b1, 0},
     pg_function_parameter_casts{"to_jsonb", 0b1, 0},
     pg_function_parameter_casts{"trim_array", 0, 0b10},
@@ -293,6 +305,9 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
             return pg_parameter_cast::int4;
         }
         if ((found->value_category_positions_ >> position) & 1U) {
+            return pg_parameter_cast::value_category;
+        }
+        if (position == 0 && found->type_numeric_first_ && is_numeric_or_null_value(storage.nodes_[node.args_[0]])) {
             return pg_parameter_cast::value_category;
         }
         // The value and default of lag/lead share a type; the offset does not.
@@ -340,14 +355,6 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         default:
             return false;
     }
-}
-
-[[nodiscard]] bool is_numeric_or_null_value(const db_query_node& node) noexcept {
-    if (node.kind_ != db_node_kind::value) {
-        return false;
-    }
-    const auto type = node.value_.type();
-    return type == db_value_type::signed_value || type == db_value_type::unsigned_value || type == db_value_type::double_ || type == db_value_type::null;
 }
 
 // A bound non-NULL value: it has no SQL type until a cast or its context gives one.

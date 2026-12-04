@@ -187,6 +187,36 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto sum = db_expr::sum(db_expr::value(wide));
+        const auto avg = db_expr::avg(db_expr::value(6));
+        const auto min = db_expr::min(db_expr::value(-8));
+        const auto max = db_expr::aggregate("pg_catalog.max", {db_expr::value(wide)});
+        db_query query;
+        query.select({
+            sum.as("total"),
+            avg.as("mean"),
+            min.as("smallest"),
+            max.as("largest"),
+            db_expr::call("pg_typeof", {min}).as("min_type"),
+            db_expr::call("pg_typeof", {max}).as("max_type"),
+        });
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["total"].as<std::uint64_t>(), wide);
+            EXPECT_EQ(row["mean"].as<decimal>(), decimal(6));
+            EXPECT_EQ(row["smallest"].as<std::int64_t>(), -8);
+            EXPECT_EQ(row["largest"].as<std::uint64_t>(), wide);
+            EXPECT_EQ(row["min_type"].value(), "bigint");
+            EXPECT_EQ(row["max_type"].value(), "numeric");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, infers_arithmetic_and_bitwise_types_next_to_null) {
     exercise([](db_executor& db) -> task<void> {
         const auto absent = db_expr::value(nullptr);

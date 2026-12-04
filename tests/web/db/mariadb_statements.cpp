@@ -1893,6 +1893,109 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
     });
 }
 
+TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_blob_family (id INT PRIMARY KEY, "
+            "tiny_text TINYTEXT, medium_text MEDIUMTEXT, long_text LONGTEXT, "
+            "tiny_blob TINYBLOB, medium_blob MEDIUMBLOB, long_blob LONGBLOB) "
+            "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+
+        // The TINYTEXT value fits exactly 255 bytes, including the final
+        // multibyte character. The LONG columns have large declared lengths
+        // but need only small buffers for the values in these rows.
+        const auto tiny_text = std::string(251, 't') + "\xF0\x9F\x8C\x8D";
+        const auto medium_text = std::string(257, 'm') + "\xC3\xA9";
+        const std::array<std::string_view, 3> text{tiny_text, medium_text, "\xE6\xBC\xA2"};
+        const std::array bytes{
+            std::string_view("a\0\xff", 3),
+            std::string_view("\0b\x80\0", 4),
+            std::string_view("\xff\0c", 3),
+        };
+        const auto as_bytes = [](std::string_view value) {
+            return std::as_bytes(std::span(value));
+        };
+        (void)co_await db.execute("INSERT INTO native_blob_family VALUES (0, ?, ?, ?, ?, ?, ?)",
+            text[0], text[1], text[2], as_bytes(bytes[0]), as_bytes(bytes[1]), as_bytes(bytes[2]));
+        (void)co_await db.execute(
+            "INSERT INTO native_blob_family VALUES (1, '', '', '', X'', X'', X''), "
+            "(2, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+        constexpr std::array<std::string_view, 7> names{
+            "id", "tiny_text", "medium_text", "long_text", "tiny_blob", "medium_blob", "long_blob"
+        };
+        const auto check_row = [&](const db_row& row, int id, bool prepared) {
+            SCOPED_TRACE(id);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            EXPECT_EQ(row["id"].as<int>(), id);
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                const auto text_name = names[i + 1];
+                const auto blob_name = names[i + 1 + text.size()];
+                const auto& body = row[text_name];
+                const auto& blob = row[blob_name];
+                if (id == 2) {
+                    EXPECT_TRUE(body.is_null()) << text_name;
+                    EXPECT_TRUE(blob.is_null()) << blob_name;
+                    EXPECT_FALSE(body.value()) << text_name;
+                    EXPECT_FALSE(blob.bytes()) << blob_name;
+                } else {
+                    EXPECT_EQ(body.type(), db_value_type::string) << text_name;
+                    EXPECT_EQ(body.value(), id == 0 ? text[i] : std::string_view{}) << text_name;
+                    if (prepared) {
+                        EXPECT_EQ(blob.type(), db_value_type::bytes) << blob_name;
+                    }
+                    const auto raw = blob.bytes();
+                    EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(id == 0 ? bytes[i] : std::string_view{}))) << blob_name;
+                }
+            }
+        };
+
+        constexpr std::string_view select =
+            "SELECT id, tiny_text, medium_text, long_text, tiny_blob, medium_blob, long_blob "
+            "FROM native_blob_family ORDER BY id";
+        constexpr int row_count = 3;
+        const auto check_buffered = [&](const db_rows& rows, bool prepared) {
+            ASSERT_EQ(rows.size(), static_cast<std::size_t>(row_count));
+            for (int id = 0; id < row_count; ++id) {
+                check_row(rows[static_cast<std::size_t>(id)], id, prepared);
+            }
+        };
+        {
+            SCOPED_TRACE("buffered text");
+            check_buffered(co_await db.query(select), false);
+        }
+        {
+            SCOPED_TRACE("buffered prepared");
+            check_buffered(co_await db.query(select), true);
+        }
+        {
+            SCOPED_TRACE("streamed prepared");
+            const auto stream_select = std::string(select) + " LIMIT ?";
+            auto stream = co_await db.query_stream(stream_select, row_count);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (int id = 0; id < row_count; ++id) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << id;
+                    break;
+                }
+                check_row(*row, id, true);
+            }
+            if (stream.active()) {
+                EXPECT_FALSE(co_await stream.read());
+            }
+            EXPECT_FALSE(stream.active());
+        }
+
+        // The parameterized INSERT and both prepared SELECTs use the binary protocol.
+        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        EXPECT_EQ(mariadb_statement_test::values(status),
+            (std::vector<std::optional<std::string>>{"Com_stmt_execute", "3"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_nulls) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
