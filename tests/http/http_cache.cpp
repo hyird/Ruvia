@@ -356,6 +356,22 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_combines_only_the_selected_field
     EXPECT_FALSE(extension_only.control_.s_maxage().has_value());
 }
 
+TEST(RuviaHttpPublicApi, targeted_cache_control_ignores_structured_extension_values_and_parameters) {
+    constexpr std::string_view extension = R"sf(profile=(%"caf%c3%a9";tag=:AAE=: @0);deployed, max-age=75;at=@0, must-revalidate;note=%"cache")sf";
+    const std::array headers{
+        ruvia::http_header_view{"Cache-Control", "max-age=15, immutable"},
+        ruvia::http_header_view{"CDN-Cache-Control", extension},
+        ruvia::http_header_view{"cdn-cache-control", "stale-if-error=30"},
+    };
+    const std::array<ruvia::borrowed_text, 1> targets{"CDN-Cache-Control"};
+    const auto selected = ruvia::resolve_targeted_cache_control(headers, targets);
+    ASSERT_TRUE(selected.targeted_);
+    EXPECT_EQ(selected.control_.max_age(), 75U);
+    EXPECT_EQ(selected.control_.stale_if_error(), 30U);
+    EXPECT_TRUE(selected.control_.must_revalidate());
+    EXPECT_FALSE(selected.control_.immutable());
+}
+
 TEST(RuviaHttpPublicApi, cache_control_field_qualified_private_and_no_cache_strip_named_fields) {
     // RFC 9111 §5.2.2.7 private="field" and §5.2.2.3 no-cache="field".
     const auto field_priv = ruvia::parse_cache_control("public, max-age=120, private=\"Set-Cookie, X-User-Secret\", no-cache=\"X-Auth-State\"");

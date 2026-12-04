@@ -1408,6 +1408,73 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_and_null) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_binary_widths ("
+            "id INT PRIMARY KEY, fixed_bytes BINARY(255), varying_bytes VARBINARY(255))");
+        constexpr std::array raw{std::byte{0xff}, std::byte{0}, std::byte{0x20}};
+        std::array<std::byte, 255> padded{};
+        std::ranges::copy(raw, padded.begin());
+        constexpr std::array<std::byte, 255> empty_padded{};
+        constexpr std::string_view insert = "INSERT INTO prepared_binary_widths VALUES (?, ?, ?)";
+        (void)co_await db.execute(insert, 0, byte_view(raw), byte_view(raw));
+        (void)co_await db.execute(insert, 1, byte_view{}, byte_view{});
+        (void)co_await db.execute(insert, 2, nullptr, byte_view{});
+        (void)co_await db.execute(insert, 3, byte_view{}, nullptr);
+        (void)co_await db.execute(insert, 4, byte_view(raw), byte_view(raw));
+
+        constexpr std::array<std::string_view, 3> names{"row_id", "padded", "unpadded"};
+        const auto check_bytes = [](const db_field& field, std::optional<byte_view> expected) {
+            EXPECT_EQ(field.type(), expected ? db_value_type::bytes : db_value_type::null);
+            const auto actual = field.bytes();
+            if (expected) {
+                EXPECT_TRUE(actual && std::ranges::equal(*actual, *expected));
+            } else {
+                EXPECT_FALSE(actual);
+            }
+        };
+        const std::array<std::optional<byte_view>, 5> fixed{byte_view(padded), byte_view(empty_padded), std::nullopt, byte_view(empty_padded), byte_view(padded)};
+        const std::array<std::optional<byte_view>, 5> varying{byte_view(raw), byte_view{}, byte_view{}, std::nullopt, byte_view(raw)};
+        const auto check_row = [&](const db_row& row, std::size_t id) {
+            SCOPED_TRACE(id);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            EXPECT_EQ(row["row_id"].as<std::size_t>(), id);
+            check_bytes(row["padded"], fixed[id]);
+            check_bytes(row["unpadded"], varying[id]);
+        };
+        constexpr std::string_view select =
+            "SELECT id AS row_id, fixed_bytes AS padded, varying_bytes AS unpadded "
+            "FROM prepared_binary_widths WHERE id >= ? ORDER BY id";
+        for (const auto first : {std::size_t{0}, std::size_t{1}}) {
+            SCOPED_TRACE(first);
+            const auto buffered = co_await db.query(select, first);
+            EXPECT_EQ(buffered.size(), fixed.size() - first);
+            for (std::size_t i = 0; i < std::min(buffered.size(), fixed.size() - first); ++i) {
+                SCOPED_TRACE("buffered");
+                check_row(buffered[i], first + i);
+            }
+
+            auto stream = co_await db.query_stream(select, first);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t id = first; id < fixed.size(); ++id) {
+                SCOPED_TRACE("streamed");
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << id;
+                    break;
+                }
+                check_row(*row, id);
+            }
+            if (stream.active()) {
+                EXPECT_FALSE(co_await stream.read());
+            }
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_precision) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

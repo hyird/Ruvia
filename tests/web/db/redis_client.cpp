@@ -741,6 +741,38 @@ TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_list_position_reverse_rank_respects_count_and_scan_bounds_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:list:position"sv;
+        constexpr auto member = "item\0a"sv;
+        constexpr auto neighbor = "item\0b"sv;
+        (void)co_await redis.del(key);
+        (void)co_await redis.command("RPUSH", key, member, "item", member, "", neighbor, member, "between", member, "tail");
+
+        const auto expect_positions = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto positions = reply.array();
+            ASSERT_EQ(positions.size(), expected.size());
+            std::size_t i = 0;
+            for (const auto index : expected) {
+                EXPECT_EQ(positions[i++].integer(), index);
+            }
+        };
+
+        // The second match from the right is the fourth item scanned.
+        const auto ranked = co_await redis.command("LPOS", key, member, "RANK", "-2", "MAXLEN", "4");
+        EXPECT_EQ(ranked.integer(), 5);
+        EXPECT_TRUE((co_await redis.command("LPOS", key, member, "RANK", "-2", "MAXLEN", "3")).is_null());
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "3"), {});
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "7"), {5, 2});
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "2"), {5, 2});
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "0"), {5, 2, 0});
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_list_moves_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

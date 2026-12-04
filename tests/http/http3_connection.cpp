@@ -2701,6 +2701,78 @@ TEST(Ruvia, http3_buffered_response_head_to_head_request_ends_with_head) {
     EXPECT_TRUE(client.ended(0));
 }
 
+// RFC 9110 §8.6: a 304 can report the corresponding 200's length, but a 204
+// cannot report any length. Neither response has DATA (RFC 9114 §4.1).
+TEST(Ruvia, http3_bodyless_responses_end_while_another_response_is_open) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    constexpr std::string_view etag = "\"original\"";
+    const std::array validators{ruvia::http_header_view{"if-none-match", etag}};
+    auto conditional = get_request_head;
+    conditional.headers_ = validators;
+
+    ruvia::test::http3_event_log request;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    ASSERT_TRUE(peers.send_request(4, conditional, true, request));
+    ASSERT_TRUE(peers.send_request(8, {.method_ = "DELETE", .authority_ = "example.test", .target_ = "/expired"}, true, request));
+
+    ruvia::http_response original;
+    original.header("etag", etag);
+    original.body("original");
+    const auto original_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, original);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, original, original_plan)));
+    ASSERT_EQ(peers.server_.submit_data(0, "ori").consumed_bytes_, 3u);
+    ruvia::test::http3_event_log full;
+    ASSERT_TRUE(peers.to_client(full));
+    EXPECT_EQ(full.data(0), "ori");
+    EXPECT_FALSE(full.ended(0));
+
+    ruvia::http_response not_modified;
+    not_modified.status(ruvia::http_status::not_modified);
+    not_modified.header("etag", etag);
+    not_modified.header("content-length", "8");
+    const auto not_modified_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, not_modified);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(4, not_modified, not_modified_plan)));
+    ruvia::http_response deleted;
+    deleted.status(ruvia::http_status::no_content);
+    const auto deleted_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::delete_, deleted);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(8, deleted, deleted_plan)));
+
+    ruvia::test::http3_event_log bodyless;
+    ASSERT_TRUE(peers.to_client([&](const ruvia::http3_event& event) {
+        bodyless(event);
+        if (const auto* head = event.response_head()) {
+            const bool is_not_modified = head->stream_id() == 4;
+            EXPECT_TRUE(is_not_modified || head->stream_id() == 8);
+            EXPECT_EQ(head->head().received_status().value(), is_not_modified ? 304 : 204);
+            EXPECT_EQ(head->head().content_length(), is_not_modified ? std::optional<std::uint64_t>{8} : std::nullopt);
+            EXPECT_TRUE(head->stream_ended());
+        } else if (const auto* end = event.message_end()) {
+            EXPECT_EQ(end->content_semantics(), ruvia::http_message_content_semantics::metadata_only);
+            EXPECT_TRUE(end->trailers().empty());
+        }
+    }));
+    ASSERT_EQ(bodyless.headers_.size(), 2u);
+    const auto cached = std::ranges::find(bodyless.headers_, 4, &ruvia::test::http3_headers_record::stream_id_);
+    ASSERT_NE(cached, bodyless.headers_.end());
+    EXPECT_EQ(cached->field("etag"), etag);
+    EXPECT_EQ(cached->field("content-length"), "8");
+    const auto empty = std::ranges::find(bodyless.headers_, 8, &ruvia::test::http3_headers_record::stream_id_);
+    ASSERT_NE(empty, bodyless.headers_.end());
+    EXPECT_FALSE(empty->field("content-length").has_value());
+    EXPECT_TRUE(bodyless.data_.empty());
+    EXPECT_EQ(bodyless.ends_.size(), 2u);
+    EXPECT_TRUE(bodyless.ended(4));
+    EXPECT_TRUE(bodyless.ended(8));
+    EXPECT_TRUE(bodyless.transport_actions_.empty());
+
+    ASSERT_EQ(peers.server_.submit_data(0, "ginal").consumed_bytes_, 5u);
+    ASSERT_EQ(peers.server_.finish_stream(0), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(full));
+    EXPECT_EQ(full.data(0), "original");
+    EXPECT_TRUE(full.ended(0));
+}
+
 // RFC 9114 §4.2: connection-specific fields have no HTTP/3 meaning.
 TEST(Ruvia, http3_response_head_rejects_connection_specific_fields) {
     ruvia::test::http3_peers peers;

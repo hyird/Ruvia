@@ -1817,6 +1817,52 @@ TEST(Ruvia, ws_public_normal_close_preserves_partially_written_output_when_close
     }
 }
 
+TEST(Ruvia, ws_local_close_suppresses_in_flight_fragmented_message_but_answers_ping) {
+    constexpr websocket_compression compression{.enabled_ = true};
+    for (const bool client_initiates : {false, true}) {
+        SCOPED_TRACE(client_initiates);
+        mask_source masks;
+        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server({.compression_ = compression});
+        auto& initiator = client_initiates ? client_side : server;
+        auto& responder = client_initiates ? server : client_side;
+
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, "first fragment", {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        ASSERT_FALSE(initiator.next_event());
+        ASSERT_TRUE(initiator.message_pending());
+
+        ASSERT_EQ(initiator.submit_close(websocket_close_status::normal_closure, "done"), websocket_close_submit_status::accepted);
+        const auto close_wire = drain(initiator);
+
+        // The responder has not yet received the Close. Its final fragment and
+        // Ping may cross the Close in flight, but only the Ping reaches the caller.
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, "last fragment"), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::ping, "still here"), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        const auto ping = initiator.next_event();
+        ASSERT_TRUE(ping && ping->ping());
+        EXPECT_EQ(ping->ping()->payload(), "still here");
+        EXPECT_FALSE(initiator.message_pending());
+        const auto pong_wire = drain(initiator);
+        ASSERT_FALSE(pong_wire.empty());
+        EXPECT_EQ(static_cast<unsigned char>(pong_wire.front()), 0x8aU);
+
+        ASSERT_EQ(responder.feed(close_wire), websocket_feed_status::accepted);
+        const auto request = responder.next_event();
+        ASSERT_TRUE(request && request->close());
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        const auto reply = initiator.next_event();
+        ASSERT_TRUE(reply && reply->close());
+        EXPECT_EQ(reply->close()->close_code(), 1000);
+        EXPECT_EQ(reply->close()->reason(), "done");
+        EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
+        EXPECT_EQ(initiator.output_plan().size(), 0U);
+        EXPECT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
+    }
+}
+
 TEST(Ruvia, ws_public_close_status_and_ping_precede_buffered_eof) {
     mask_source masks;
     http_io_buffer input;

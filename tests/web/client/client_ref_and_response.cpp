@@ -357,12 +357,16 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     const std::string base_url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
     constexpr std::string_view source_target = "/start?old=1";
+    constexpr std::string_view cached_target = "/cached";
+    constexpr std::string_view cached_etag = "\"cached-v1\"";
     struct redirect_case final {
         std::uint16_t status_;
         std::optional<std::string_view> location_suffix_;
         std::string_view response_body_;
         std::string_view next_target_;
     };
+    // RFC 9110 §15.4.1 permits following a 300's preferred choice; Ruvia
+    // leaves that choice to the caller. With a usable Location, it follows 308.
     constexpr redirect_case cases[]{
         {300, "/preferred", "text/plain /preferred\ntext/html /alternate\n", {}},
         {305, "/preferred", "Use Proxy", {}},
@@ -373,11 +377,25 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
         {308, "?", "", "/?"},
         {308, "?sort=name%2Fid&empty=", "", "/?sort=name%2Fid&empty="},
     };
-    const auto exchange = [&](std::string_view target, std::string_view response) -> asio::awaitable<void> {
+    const auto exchange = [&](std::string_view target, std::string_view response, std::optional<std::string_view> expected_etag = std::nullopt) -> asio::awaitable<void> {
         auto socket = co_await peer.async_accept(asio::use_awaitable);
         std::string request;
         co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
-        EXPECT_EQ(std::string_view(request).substr(0, request.find("\r\n")), "GET " + std::string(target) + " HTTP/1.1");
+        std::string_view fields = request;
+        const auto request_line_end = fields.find("\r\n");
+        EXPECT_EQ(fields.substr(0, request_line_end), "GET " + std::string(target) + " HTTP/1.1");
+        fields.remove_prefix(request_line_end + 2);
+        std::optional<std::string_view> validator;
+        while (!fields.starts_with("\r\n")) {
+            const auto line_end = fields.find("\r\n");
+            const auto field = fields.substr(0, line_end);
+            const auto colon = field.find(':');
+            if (ruvia::http_ascii_equals_ignore_case(field.substr(0, colon), "if-none-match")) {
+                validator = ruvia::http_trim_ows(field.substr(colon + 1));
+            }
+            fields.remove_prefix(line_end + 2);
+        }
+        EXPECT_EQ(validator, expected_etag);
         co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
     };
     const auto serve = [&]() -> asio::awaitable<void> {
@@ -392,6 +410,8 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
                 co_await exchange(test.next_target_, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded");
             }
         }
+        co_await exchange(cached_target, "HTTP/1.1 200 OK\r\nETag: \"cached-v1\"\r\nCache-Control: no-cache\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncached");
+        co_await exchange(cached_target, "HTTP/1.1 304 Not Modified\r\nETag: \"cached-v1\"\r\nCache-Control: no-cache\r\nLocation: /preferred\r\nConnection: close\r\n\r\n", cached_etag);
     };
     std::exception_ptr peer_failure;
     asio::co_spawn(io, serve(), [&](std::exception_ptr error) {
@@ -416,6 +436,23 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
                     EXPECT_EQ(body.text(), "landed");
                 }
             }
+            auto initial = co_await client.ref().get(cached_target).send();
+            const auto cached_body = co_await initial.collect_body();
+            EXPECT_EQ(initial.status(), ruvia::http_status::ok);
+            EXPECT_EQ(cached_body.text(), "cached");
+            EXPECT_EQ(initial.header("etag"), cached_etag);
+
+            // RFC 9110 §15.4.5: a conditional 304 directs reuse of the stored
+            // representation; Location does not turn it into a redirect.
+            auto revalidated = co_await client.ref().get(cached_target).header("If-None-Match", initial.header("etag").value()).on_redirect([](const ruvia::http_client_redirect_hop&) {
+                ADD_FAILURE() << "304 Location was offered as a redirect";
+                return false;
+            }).send();
+            EXPECT_EQ(revalidated.status(), ruvia::http_status::not_modified);
+            EXPECT_EQ(revalidated.header("etag"), cached_etag);
+            EXPECT_EQ(revalidated.header("location"), "/preferred");
+            const auto validation_body = co_await revalidated.collect_body();
+            EXPECT_TRUE(validation_body.text().empty());
         } catch (...) {
             failure = std::current_exception();
         }

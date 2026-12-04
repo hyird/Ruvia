@@ -406,7 +406,21 @@ struct postgresql_array_text_storage final {
 
 namespace {
 
+[[nodiscard]] constexpr bool is_postgresql_array_space(char ch) noexcept {
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+[[nodiscard]] constexpr bool is_postgresql_array_null(std::string_view token) noexcept {
+    return token.size() == 4 && (token[0] == 'N' || token[0] == 'n') && (token[1] == 'U' || token[1] == 'u') && (token[2] == 'L' || token[2] == 'l') && (token[3] == 'L' || token[3] == 'l');
+}
+
 [[nodiscard]] postgresql_array_text_storage parse_postgresql_array_text_impl(std::string_view source) {
+    while (!source.empty() && is_postgresql_array_space(source.front())) {
+        source.remove_prefix(1);
+    }
+    while (!source.empty() && is_postgresql_array_space(source.back())) {
+        source.remove_suffix(1);
+    }
     std::optional<std::size_t> elements;
     if (source.starts_with('[')) {
         std::int32_t lower{};
@@ -448,6 +462,7 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
     std::size_t element_count = 0;
     std::size_t token_start = 1;
     std::size_t chunk_start = 1;
+    // Unquoted, unescaped trailing whitespace does not extend the token.
     std::size_t token_end = 1;
     bool quoted = false;
     bool quoted_token = false;
@@ -455,7 +470,7 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
     bool escaped = false;
     bool has_escapes = false;
     auto append = [&](std::size_t default_end) {
-        const std::size_t end = quote_closed ? token_end : default_end;
+        const std::size_t end = token_end;
         if (quoted || escaped || (end == token_start && !quoted_token) || (array.elements_ && element_count >= *array.elements_)) {
             throw_invalid_postgresql_array();
         }
@@ -469,7 +484,7 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
             token = contents.substr(token_start, end - token_start);
         }
         ++element_count;
-        if (token == "NULL" && !quoted_token) {
+        if (!quoted_token && is_postgresql_array_null(token)) {
             visit(std::optional<std::string_view>{});
         } else {
             visit(std::optional<std::string_view>{token});
@@ -486,6 +501,7 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
         const char ch = contents[i];
         if (escaped) {
             chunk_start = i;
+            token_end = i + 1;
             escaped = false;
         } else if (ch == '\\') {
             if (quote_closed) {
@@ -516,13 +532,20 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
             }
         } else if (ch == ',' && !quoted) {
             append(i);
+        } else if (!quoted && is_postgresql_array_space(ch)) {
+            if (!quoted_token && i == token_start) {
+                token_start = i + 1;
+                chunk_start = token_start;
+                token_end = token_start;
+            }
         } else {
             if (quote_closed || (!quoted && (ch == '{' || ch == '}'))) {
                 throw_invalid_postgresql_array();
             }
+            token_end = i + 1;
         }
     }
-    if (contents.size() > 2) {
+    if (token_start != contents.size() - 1 || element_count != 0) {
         append(contents.size() - 1);
     }
     if (array.elements_ && element_count != *array.elements_) {

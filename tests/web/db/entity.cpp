@@ -300,6 +300,47 @@ TEST(Ruvia, db_postgresql_live_entity_and_scalar_array_round_trip) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_text_array_matches_text_fallback) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_ARRAY_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_ARRAY_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    // PostgreSQL parses the typed column; the text column keeps the same literal verbatim.
+    constexpr std::string_view sql = "SELECT $1::text::text[] AS native_array, $1::text AS text_fallback";
+    const auto check = [](const db_rows& rows, const pg_text_array& expected) {
+        ASSERT_EQ(rows.size(), 1U);
+        const auto& row = rows.front();
+        EXPECT_EQ(decode_db_field<pg_text_array>(row["native_array"]), expected);
+        EXPECT_EQ(decode_db_field<pg_text_array>(row["text_fallback"]), expected);
+    };
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const pg_text_array canonical{std::nullopt, "NULL", "", "a,b"};
+        check(co_await db.query(sql, R"({NULL,"NULL","","a,b"})"), canonical);
+
+        const pg_text_array spaced{std::nullopt, "NULL", "", "a,b", "two words", " \t ", " lead ", "end ", "NuLl"};
+        check(co_await db.query(sql, "{ \tNuLl , \"NULL\" , \"\" , \"a,b\" , two words , \" \t \" , \\ lead\\  , end\\  , N\\uLl }"), spaced);
+        const pg_text_array empty;
+        check(co_await db.query(sql, " \n{ \t }\r "), empty);
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+    });
+}
+
 TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_format_errors) {
     using namespace ruvia;
     std::vector<test::backend_startup_peer::postgres_reply> replies({

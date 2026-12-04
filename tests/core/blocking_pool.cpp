@@ -1311,6 +1311,8 @@ TEST(Ruvia, blocking_pool_joined_queued_cancellation_and_timeout_beat_claim) {
 TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancellation) {
     std::atomic_bool cancelled_call_ran{false};
     std::atomic_bool refused_call_ran{false};
+    auto cancelled_payload = std::make_shared<int>(17);
+    const std::weak_ptr cancelled_resource = cancelled_payload;
     ruvia::stop_source source;
     offload_test_driver driver(2);
     ASSERT_EQ(driver.pool_.post([&] {
@@ -1320,8 +1322,9 @@ TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancell
     ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
 
     const auto worker = driver.loop_.worker();
-    auto cancelled = driver.loop_.submit(ruvia::run_blocking(worker, [&] {
+    auto cancelled = driver.loop_.submit(ruvia::run_blocking(worker, [&cancelled_call_ran, owned = std::move(cancelled_payload)]() mutable {
         cancelled_call_ran.store(true, std::memory_order_relaxed);
+        return std::move(owned);
     }, {.stop_token_ = source.token()}))
                          .take_value();
     auto payload = std::make_unique<int>(42);
@@ -1362,6 +1365,7 @@ TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancell
     driver.pool_.request_stop();
     driver.pool_.join();
     EXPECT_FALSE(cancelled_call_ran.load(std::memory_order_relaxed));
+    EXPECT_TRUE(cancelled_resource.expired());
     EXPECT_FALSE(refused_call_ran.load(std::memory_order_relaxed));
     const auto stats = driver.pool_.stats();
     EXPECT_EQ(stats.queued_, 0U);
@@ -1422,28 +1426,74 @@ TEST(Ruvia, blocking_pool_running_cancellation_retires_result_before_queued_hand
     EXPECT_EQ(*value, 42);
 }
 
-TEST(Ruvia, blocking_pool_joined_cancellation_after_claim_waits_for_callable) {
-    ruvia::stop_source source;
-    offload_test_driver driver;
-    auto call = [&] {
-        return driver.hold_pool_thread() ? 99 : 0;
-    };
-    auto root = driver.loop_.submit(ruvia::run_blocking_joined(driver.loop_.worker(), call, {.stop_token_ = source.token()})).take_value();
-    driver.context_.poll();
-    ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+TEST(Ruvia, blocking_pool_join_delivers_running_value_or_exception_after_cancellation) {
+    for (const bool throws : {false, true}) {
+        SCOPED_TRACE(throws ? "exception" : "value");
+        ruvia::stop_source source;
+        offload_test_driver driver(1);
+        const auto worker = driver.loop_.worker();
+        auto payload = std::make_shared<int>(99);
+        const std::weak_ptr resource = payload;
+        auto work = ruvia::run_blocking_joined(worker, [&driver, throws, owned = std::move(payload)]() mutable {
+            EXPECT_TRUE(driver.hold_pool_thread());
+            if (throws) {
+                throw std::system_error(std::make_error_code(std::errc::io_error));
+            }
+            return std::move(owned);
+        }, {.stop_token_ = source.token()});
+        auto running = driver.loop_.submit(std::move(work)).take_value();
+        driver.context_.poll();
+        ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
 
-    source.request_stop();
-    // Drain the cancellation and any resulting resume while the gate is closed.
-    driver.context_.poll();
-    EXPECT_FALSE(root.ready());
+        source.request_stop();
+        driver.context_.poll();
+        EXPECT_FALSE(running.ready());
 
-    driver.release_pool();
-    ASSERT_TRUE(driver.drive_until([&] {
-        return root.ready();
-    }));
-    auto result = std::move(root).take_value();
-    ASSERT_EQ(result.status(), blocking_status::completed);
-    EXPECT_EQ(std::move(result).take_value(), 99);
+        auto queued = driver.loop_.submit(ruvia::run_blocking(worker, [] {
+            return 41;
+        })).take_value();
+        ASSERT_TRUE(driver.drive_until([&] {
+            return driver.pool_.stats().queued_ == 1 || queued.ready();
+        }));
+        ASSERT_EQ(driver.pool_.stats().queued_, 1U);
+
+        std::jthread joiner([&] {
+            driver.pool_.join();
+        });
+        // Discarding the queued offload signals that join has stopped the pool
+        // while the running callable still holds its thread.
+        const bool discarded = driver.drive_until([&] {
+            return queued.ready();
+        });
+        const bool running_pending = !running.ready();
+        driver.release_pool();
+        joiner.join();
+        EXPECT_EQ(resource.expired(), throws);
+
+        ASSERT_TRUE(discarded);
+        EXPECT_EQ(std::move(queued).take_value().status(), blocking_status::pool_stopped);
+        EXPECT_TRUE(running_pending);
+        EXPECT_EQ(driver.pool_.stats().completed_, 1U);
+        ASSERT_TRUE(driver.drive_until([&] {
+            return running.ready();
+        }));
+        auto result = std::move(running).take_value();
+        if (throws) {
+            ASSERT_EQ(result.status(), blocking_status::failed);
+            try {
+                static_cast<void>(std::move(result).take_value());
+                ADD_FAILURE() << "the joined result lost the callable's exception";
+            } catch (const std::system_error& error) {
+                EXPECT_EQ(error.code(), std::errc::io_error);
+            }
+        } else {
+            ASSERT_EQ(result.status(), blocking_status::completed);
+            const auto value = std::move(result).take_value();
+            ASSERT_NE(value, nullptr);
+            EXPECT_EQ(value, resource.lock());
+            EXPECT_EQ(*value, 99);
+        }
+    }
 }
 
 TEST(Ruvia, blocking_pool_late_result_honors_deadline_unless_joined) {

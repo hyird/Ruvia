@@ -926,15 +926,19 @@ TEST(RuviaHttpPublicApi, cookie_jar_uses_the_path_of_an_absolute_request_target)
     EXPECT_EQ(jar.format_cookie_header("/orders/view", true, now), "theme=light");
 }
 
-TEST(RuviaHttpPublicApi, cookie_jar_uses_last_valid_expiry_attributes) {
+TEST(RuviaHttpPublicApi, cookie_jar_uses_last_valid_expiry_attributes_regardless_of_case) {
     using namespace std::chrono;
-    const auto now = sys_days{year{2024} / 6 / 9} + hours{10} + minutes{18} + seconds{12};
+    const auto now = sys_days{year{2024} / 6 / 9} + hours{10} + minutes{18} + seconds{12} + milliseconds{250};
     ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
-    ASSERT_TRUE(jar.apply_set_cookie("/", "dated=1; Expires=Sun, 09 Jun 2024 10:18:13 GMT; Expires=Sunday, 09-Jun-24 10:18:14 GMT; Expires=invalid", now));
-    ASSERT_TRUE(jar.apply_set_cookie("/", "aged=1; Max-Age=1; Max-Age=3; Max-Age=+2; Expires=Thu, 01 Jan 1970 00:00:00 GMT", now));
-    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{1}), "dated=1; aged=1");
-    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{2}), "aged=1");
-    EXPECT_TRUE(jar.format_cookie_header("/", true, now + seconds{3}).empty());
+    ASSERT_TRUE(jar.apply_set_cookie("/", "dated=1; Expires=Sun, 09 Jun 2024 10:18:13 GMT; eXpIrEs=Sunday, 09-jUn-24 10:18:14 GMT; EXPIRES=invalid", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "aged=1; eXPiReS=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=1; mAx-aGe=3; MAX-AGE=+2", now));
+
+    const auto date_deadline = floor<seconds>(now) + seconds{2};
+    const auto age_deadline = now + seconds{3};
+    EXPECT_EQ(jar.format_cookie_header("/", true, date_deadline - milliseconds{1}), "dated=1; aged=1");
+    EXPECT_EQ(jar.format_cookie_header("/", true, date_deadline), "aged=1");
+    EXPECT_EQ(jar.format_cookie_header("/", true, age_deadline - milliseconds{1}), "aged=1");
+    EXPECT_TRUE(jar.format_cookie_header("/", true, age_deadline).empty());
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_falls_back_to_cookie_date_when_max_age_is_invalid) {
