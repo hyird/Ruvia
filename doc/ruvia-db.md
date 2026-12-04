@@ -811,8 +811,8 @@ co_await client.shutdown();
 - **有序迁移**：`db_migrator` 在调用方事件循环上开一条独立连接（不属于任何池，与 `pool_size_per_worker_` 无关），持后端锁（MariaDB `GET_LOCK`、PostgreSQL 会话级咨询锁）串行化并发部署者，按顺序执行未应用的迁移并记入迁移表（默认 `ruvia_schema_migrations`）。
 - **单语句**：每个 `db_migration::sql()` 恰为一条语句（允许尾随 `;` 及方言空白）。预检不解析含内部分号的例程体；需要多条语句的变更拆成多个迁移。
 - **id**：在 schema 生命周期内标识一次已应用迁移；按迁移表排序规则比较，因此仅大小写不同的 id 直接拒绝。
-- **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB DDL 隐式提交，两者是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（`CREATE TABLE IF NOT EXISTS` 等）。
-- **摘要与只追加校验**：在执行任何未应用 DDL 前，先对全部已应用迁移校验 SHA-256 摘要及严格前缀顺序（禁止中间插入、删除或乱序修改已应用历史）；摘要列缺失、`NULL` / 空、不符或历史偏离只追加前缀一律拒绝，不从当前源码补记。升级旧历史须先独立核实实际执行的 SQL 再显式写入其摘要。
+- **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB 的专用迁移会话启用自动提交；DDL 与记录是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（如 `CREATE TABLE IF NOT EXISTS`）。
+- **摘要与只追加校验**：执行前，非空计划须包含全部已应用 id，且不得在它们之前插入新迁移；每个已应用 id 的 SHA-256 摘要必须与计划一致。历史表不记录已应用项的相对顺序，部署者不得重排。空计划只检查历史表结构。摘要列缺失、`NULL`、空或不符时拒绝执行，不从当前源码补记。
 - **期限**：`db_config` 的各超时作用于每一步；无 `connect_timeout_` / `command_timeout_` 时，停滞的后端会无限阻塞，除非运行自身的 `operation_options` 限定。超时关闭客户端连接，不等于服务端已取消 SQL；MariaDB 自动提交迁移可能在超时后仍成功却未记录，重试前须核对。
 - **会话不可替换**：锁归属会话，迁移器连接中断后不重连，后续迁移以 `db_error(io_error)` 失败；失败时关闭会话使锁释放。
 - **生成迁移**：DDL 可由 [`db_schema::compile(id)`](#api-db-schema-h) 生成 `std::vector<db_migration>`。

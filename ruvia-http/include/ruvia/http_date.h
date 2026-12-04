@@ -35,10 +35,9 @@ enum class rfc3339_subsecond_precision : std::uint8_t {
 // microsecond precision: "YYYY-MM-DDTHH:MM:SS.ffffffZ" (27 bytes).
 inline constexpr std::size_t rfc3339_utc_max_size = 27;
 
-// Parses an RFC 3339 date-time (UTC 'Z'/'z' or explicit ±HH:MM offset; optional
-// 1..9 fractional digits floored to microseconds) into a UTC
-// std::chrono::sys_time<std::chrono::microseconds>. Returns std::nullopt on
-// malformed syntax or invalid calendar date/time.
+// Parses an RFC 3339 date-time (UTC 'Z'/'z' or explicit ±HH:MM offset). A
+// fractional part may contain any positive number of digits; the result is
+// floored to UTC microseconds. Returns std::nullopt for invalid input.
 [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept;
 
 // Formats a UTC timestamp in RFC 3339 form ("YYYY-MM-DDTHH:MM:SS[.fff[fff]]Z")

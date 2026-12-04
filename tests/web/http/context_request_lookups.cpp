@@ -567,6 +567,29 @@ TEST(Ruvia, context_request_negotiate_language_uses_basic_prefix_filtering) {
     });
 }
 
+TEST(Ruvia, context_request_negotiate_language_uses_subtag_boundaries_and_server_ties) {
+    auto request = make_request("/", {http_header_view{"Accept-Language", "de-DE, ES-419;q=1."}});
+
+    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        constexpr auto field = ruvia::context_request::negotiable_field::language;
+        EXPECT_EQ(context_value.request().negotiate(field, {"de-Deva", "de-Latn-DE", "es-419", "de-DE-1996"}), "es-419");
+        EXPECT_EQ(context_value.request().negotiate(field, {"de-DE-1996", "es-419"}), "de-DE-1996");
+        co_return;
+    });
+}
+
+TEST(Ruvia, context_request_negotiate_charset_honours_exclusions_through_aliases) {
+    auto request = make_request("/", {http_header_view{"Accept-Charset", "*;q=0.8"}, http_header_view{"Accept-Charset", "latin1;q=0, csUTF8;q=0.5"}});
+
+    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        constexpr auto field = ruvia::context_request::negotiable_field::charset;
+        EXPECT_EQ(context_value.request().negotiate(field, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");
+        EXPECT_EQ(context_value.request().negotiate(field, {"ISO-8859-1", "UTF-8"}), "UTF-8");
+        EXPECT_FALSE(context_value.request().negotiate(field, {"ISO-8859-1"}).has_value());
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_negotiate_honours_explicit_zero_quality_exclusion) {
     auto request = make_request("/", {http_header_view{"Accept-Encoding", "*, gzip;q=0"}});
     // "*" accepts everything except the explicitly excluded, more specific tag.

@@ -1461,6 +1461,34 @@ TEST(Ruvia, http_accept_match_token_weights_accumulate_across_field_lines) {
     }
 }
 
+TEST(Ruvia, http_accept_match_charset_uses_registered_aliases_before_wildcard) {
+    constexpr auto mode = ruvia::http_accept_token_match_mode::charset;
+    ruvia::http_accept_match latin1;
+    latin1.update_token("*;q=1", "ISO-8859-1", mode);
+    latin1.update_token("LaTiN1;q=0.", "ISO-8859-1", mode);
+    EXPECT_EQ(latin1.quality(), 0);
+
+    ruvia::http_accept_match alternate_alias;
+    alternate_alias.update_token("cp819;Q=0.125", "latin1", mode);
+    EXPECT_EQ(alternate_alias.quality(), 125);
+
+    ruvia::http_accept_match utf8;
+    utf8.update_token("UTF-8;q=1.", "csUTF8", mode);
+    EXPECT_EQ(utf8.quality(), 1000);
+
+    ruvia::http_accept_match distinct;
+    distinct.update_token("latin1, *;q=0.001", "windows-1252", mode);
+    EXPECT_EQ(distinct.quality(), 1);
+
+    ruvia::http_accept_match custom;
+    custom.update_token("x-example, *;q=0", "X-Example", mode);
+    EXPECT_EQ(custom.quality(), 1000);
+
+    ruvia::http_accept_match generic_token;
+    generic_token.update_token("latin1, *;q=0.1", "ISO-8859-1", ruvia::http_accept_token_match_mode::exact);
+    EXPECT_EQ(generic_token.quality(), 100);
+}
+
 TEST(Ruvia, media_range_specificity_ordering) {
     // Full type/subtype overrides type/*, which overrides */*, even at lower q.
     constexpr std::string_view field = "*/*;q=0.9, text/*;q=0.7, text/html;q=0.2";
@@ -2041,6 +2069,8 @@ TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
     const auto with_offset = ruvia::parse_rfc3339_utc("2024-03-01t07:59:59.123456789+08:00");
     ASSERT_TRUE(with_offset.has_value());
     EXPECT_EQ(*with_offset, *parsed_us);
+    const auto long_fraction = ruvia::parse_rfc3339_utc("2024-03-01T07:59:59.123456789123+08:00");
+    EXPECT_EQ(long_fraction, parsed_us);
     const auto neg_offset = ruvia::parse_rfc3339_utc("2024-02-29 18:29:59.12z");
     ASSERT_TRUE(neg_offset.has_value());
     EXPECT_EQ(ruvia::format_rfc3339_utc(*neg_offset, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("2024-02-29T18:29:59.120000Z"));
@@ -2053,6 +2083,8 @@ TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
     ASSERT_TRUE(pre_epoch.has_value());
     EXPECT_EQ(pre_epoch->time_since_epoch().count(), -500000LL);
     EXPECT_EQ(ruvia::format_rfc3339_utc(*pre_epoch, ruvia::rfc3339_subsecond_precision::microseconds), std::optional<std::string>("1969-12-31T23:59:59.500000Z"));
+    const auto pre_epoch_long_fraction = ruvia::parse_rfc3339_utc("1969-12-31T23:59:59.999999999999999999Z");
+    EXPECT_EQ(pre_epoch_long_fraction, sys_time<microseconds>{microseconds{-1}});
     const auto year_zero = ruvia::parse_rfc3339_utc("0000-01-01T00:00:00Z");
     ASSERT_TRUE(year_zero.has_value());
     EXPECT_EQ(ruvia::format_rfc3339_utc(*year_zero), std::optional<std::string>("0000-01-01T00:00:00Z"));
@@ -2076,7 +2108,7 @@ TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
              "2024-01-01T00:60:00Z",
              "2024-01-01T00:00:60Z",
              "2024-01-01T00:00:00.Z",
-             "2024-01-01T00:00:00.1234567890Z",
+             "2024-01-01T00:00:00.1234567890xZ",
              "2024-01-01T00:00:00+24:00",
              "2024-01-01T00:00:00+00:60",
              "2024-01-01T00:00:00Z ",

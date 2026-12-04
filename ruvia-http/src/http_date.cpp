@@ -360,7 +360,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
             ++frac_digits;
             ++pos;
         }
-        if (frac_digits == 0 || frac_digits > 9) {
+        if (frac_digits == 0) {
             return std::nullopt;
         }
         while (frac_digits++ < 6) {

@@ -306,6 +306,15 @@ void validate_db_migrator_options(const db_migrator_options& options, db_driver 
     return sql;
 }
 
+[[nodiscard]] std::string build_count_migrations_sql(std::string_view table_value, db_driver driver) {
+    constexpr std::string_view prefix = "SELECT COUNT(*) FROM ";
+    std::string sql;
+    sql.reserve(prefix.size() + table_value.size() + 2);
+    sql.append(prefix);
+    detail::append_db_identifier(sql, table_value, driver);
+    return sql;
+}
+
 [[nodiscard]] std::string build_insert_migration_sql(std::string_view table_value, db_driver driver) {
     std::string sql;
     sql.reserve(table_value.size() + 40);
@@ -429,6 +438,9 @@ private:
     // failure path, which closes it.
     [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view lock_name, timeout_duration lock_timeout) {
         if (driver == db_driver::mariadb) {
+            // Each statement relinquishes its lease. A session that inherits
+            // autocommit=0 would be closed by the pool and lose the lock.
+            (void)co_await executor.execute("SET SESSION autocommit = 1");
             // Milliseconds are already bounded by int64; rounding after
             // division by 1000 keeps the SQL integer safely in range.
             const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout.value()).count();
@@ -484,47 +496,49 @@ private:
             co_return;
         }
 
-        auto find_sql = build_find_migration_sql(options.table_, driver);
-        auto insert_sql = build_insert_migration_sql(options.table_, driver);
-        std::vector<std::string> checksums;
-        std::vector<bool> already_applied;
-        checksums.reserve(migrations.size());
-        already_applied.reserve(migrations.size());
-        std::optional<std::string_view> first_pending_id;
+        const auto find_sql = build_find_migration_sql(options.table_, driver);
+        std::vector<std::string> pending_checksums;
         for (const auto& migration : migrations) {
             auto checksum = migration_checksum(migration.sql());
             std::array<db_value, 1> find_params{db_value{migration.id()}};
-            auto existing = co_await executor.query(find_sql, std::span<const db_value>(find_params));
-            if (!existing.empty()) {
-                const auto value = existing[0][0].value();
-                if (!value || *value != std::string_view(checksum)) {
-                    throw migration_drift(migration.id());
+            const auto existing = co_await executor.query(find_sql, std::span<const db_value>(find_params));
+            if (existing.empty()) {
+                if (pending_checksums.empty()) {
+                    pending_checksums.reserve(migrations.size() - report.skipped_.size());
                 }
-                if (first_pending_id.has_value()) {
-                    std::string message("database migration '");
-                    message.append(*first_pending_id);
-                    message.append("' precedes already-applied migration '");
-                    message.append(migration.id());
-                    message.append("'; migrations are append-only");
-                    throw std::runtime_error(message.c_str());
-                }
-                already_applied.push_back(true);
-                append_migration_id(report.skipped_, migration.id());
-            } else {
-                if (!first_pending_id.has_value()) {
-                    first_pending_id = migration.id();
-                }
-                already_applied.push_back(false);
-            }
-            checksums.push_back(std::move(checksum));
-        }
-
-        for (std::size_t index = 0; index < migrations.size(); ++index) {
-            if (already_applied[index]) {
+                pending_checksums.push_back(std::move(checksum));
                 continue;
             }
-            const auto& migration = migrations[index];
-            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{std::string_view(checksums[index])}};
+            const auto value = existing[0][0].value();
+            if (!value || *value != std::string_view(checksum)) {
+                throw migration_drift(migration.id());
+            }
+            if (!pending_checksums.empty()) {
+                std::string message("database migration '");
+                message.append(migrations[report.skipped_.size()].id());
+                message.append("' precedes already-applied migration '");
+                message.append(migration.id());
+                message.append("'; migrations are append-only");
+                throw std::runtime_error(message.c_str());
+            }
+            append_migration_id(report.skipped_, migration.id());
+        }
+
+        // Looking up only the supplied ids cannot detect rows that the plan
+        // omits, even if added migrations keep the plan's total length intact.
+        const auto history_count = co_await executor.query(build_count_migrations_sql(options.table_, driver));
+        if (history_count[0][0].as<std::uint64_t>() != report.skipped_.size()) {
+            throw std::runtime_error("database migration plan omits already-applied migrations; migrations are append-only");
+        }
+        if (pending_checksums.empty()) {
+            co_return;
+        }
+
+        const auto insert_sql = build_insert_migration_sql(options.table_, driver);
+        const auto pending = migrations.subspan(report.skipped_.size());
+        for (std::size_t index = 0; index < pending.size(); ++index) {
+            const auto& migration = pending[index];
+            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{std::string_view(pending_checksums[index])}};
             // On PostgreSQL the statement and the row recording it commit
             // together, so an interruption between them cannot leave the schema
             // changed and unrecorded. MariaDB commits DDL implicitly, so there

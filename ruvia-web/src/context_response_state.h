@@ -76,6 +76,9 @@ public:
     void policy_status(http_status_code status) {
         policy_status_ = status;
     }
+    void omit_strict_transport_security() noexcept {
+        omit_strict_transport_security_ = true;
+    }
     void apply_policy(http_response& response) const {
         if (staging_) {
             if (staging_->defaults_ && !staging_->defaults_->headers().empty()) {
@@ -84,6 +87,11 @@ public:
             if (staging_->policy_ && !staging_->policy_->headers().empty()) {
                 response.transfer_headers_from(*staging_->policy_, http_response_header_transfer::apply);
             }
+        }
+        // RFC 6797 §7.2: a non-secure response must not carry STS, even
+        // if the application supplied the field itself.
+        if (omit_strict_transport_security_) {
+            response.remove_header("Strict-Transport-Security");
         }
         if (policy_status_) {
             response.status(*policy_status_);
@@ -180,6 +188,7 @@ private:
     std::unique_ptr<http_response> final_;
     std::optional<http_status_code> policy_status_;
     bool defer_buffered_policy_{false};
+    bool omit_strict_transport_security_{false};
     context_before_commit_hook* before_commit_head_{nullptr};
     context_before_commit_hook* before_commit_tail_{nullptr};
 };

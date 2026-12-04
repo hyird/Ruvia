@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -744,6 +745,48 @@ TEST(Ruvia, db_query_dml_sources_distinct_and_query_joins_compile) {
     function_source.select(db_selection::star("kv")).from_function(function, "kv", {.lateral_ = true, .with_ordinality_ = true, .columns_ = function_columns});
     const auto function_statement = function_source.compile();
     EXPECT_TRUE(function_statement.sql().find("FROM LATERAL \"jsonb_each\"(\"payload\") WITH ORDINALITY AS \"kv\" (\"key\", \"value\")") != std::string_view::npos);
+}
+
+TEST(Ruvia, db_query_distinct_on_matches_bound_order_expressions_and_output_aliases) {
+    const auto id = db_expr::column("id");
+    const auto account = db_expr::column("account_id");
+    const auto bucket = [&] {
+        return db_expr::binary(account, op_type::divide, db_expr::value(10));
+    };
+    const std::array orders{
+        std::pair{bucket(), "(\"account_id\" / $1)"},
+        std::pair{db_expr::column("bucket"), "\"bucket\""},
+    };
+    const auto other_bucket = db_expr::binary(account, op_type::divide, db_expr::value(20));
+    const auto unsigned_bucket = db_expr::binary(account, op_type::divide, db_expr::value(std::uint64_t{10}));
+    for (const auto& [order_key, ordering] : orders) {
+        pg_query query;
+        query.select({bucket().as("bucket"), other_bucket.as("other"), unsigned_bucket.as("unsigned_bucket"), id}).from("events").distinct_on({bucket()});
+        query.where(id > 4).order_by(order_key).add_order_by(id, order_direction::desc).limit(3).offset(1);
+        const auto statement = query.compile();
+        EXPECT_EQ(statement.sql(), std::string("SELECT DISTINCT ON ((\"account_id\" / $1)) (\"account_id\" / $1) AS \"bucket\", (\"account_id\" / $2) AS \"other\", (\"account_id\" / $3) AS \"unsigned_bucket\", \"id\" FROM \"events\" WHERE (\"id\" > $4) ORDER BY ") + ordering + " ASC, \"id\" DESC LIMIT $5 OFFSET $6");
+        const auto params = statement.params();
+        ASSERT_EQ(params.size(), std::size_t{6});
+        EXPECT_EQ(params[0].signed_value(), 10);
+        EXPECT_EQ(params[1].signed_value(), 20);
+        EXPECT_EQ(params[2].unsigned_value(), 10U);
+        EXPECT_EQ(params[3].signed_value(), 4);
+        EXPECT_EQ(params[4].signed_value(), 3);
+        EXPECT_EQ(params[5].signed_value(), 1);
+    }
+}
+
+TEST(Ruvia, db_query_distinct_on_preserves_signed_zero_in_other_projections) {
+    const auto angle = [](double zero) {
+        return db_expr::call("atan2", {db_expr::value(zero).cast(db_data_type::double_), db_expr::value(-1).cast(db_data_type::double_)});
+    };
+    pg_query query;
+    query.select({angle(0.0).as("angle"), angle(-0.0).as("other")}).distinct_on({angle(0.0)}).order_by(db_expr::column("angle"));
+    const auto statement = query.compile();
+    const auto params = statement.params();
+    ASSERT_EQ(params.size(), std::size_t{4});
+    EXPECT_FALSE(std::signbit(params[0].double_value()));
+    EXPECT_TRUE(std::signbit(params[2].double_value()));
 }
 
 TEST(Ruvia, db_query_bulk_upsert_conditions_and_returning) {

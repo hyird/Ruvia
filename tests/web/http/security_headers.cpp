@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -72,6 +73,35 @@ using ruvia::xss_protection_header_policy;
     app.use<ruvia::test::context_callback<decltype(callback)>>(&callback);
     return app.dispatch(ruvia::test_request::get("/"));
 }
+
+constexpr std::string_view sts_name = "Strict-Transport-Security";
+constexpr std::string_view default_sts = "max-age=31536000; includeSubDomains";
+
+// test_app has no TLS transport; model an HTTPS request from a configured TLS-terminating proxy.
+[[nodiscard]] ruvia::test_request proxied_https_request(std::string_view path) {
+    return ruvia::test_request::get(path).remote("192.0.2.1").header("X-Forwarded-For", "203.0.113.1").header("X-Forwarded-Proto", "https");
+}
+
+void expect_single_sts(const ruvia::dispatch_response& response, std::string_view value) {
+    EXPECT_EQ(response.header(sts_name), value);
+    const auto count = std::ranges::count_if(response.headers(), [](const auto& field) {
+        return ruvia::http_ascii_equals_ignore_case(field.name(), sts_name);
+    });
+    EXPECT_EQ(count, 1);
+}
+
+class no_content_on_empty_path final {
+public:
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+
+    ruvia::task<void> invoke(ruvia::context& ctx, ruvia::next& next) {
+        if (ctx.request().path() == "/empty") {
+            ctx.respond(ctx.text("", {.status_ = ruvia::http_status::no_content}));
+        } else {
+            co_await next();
+        }
+    }
+};
 
 }  // namespace security_header_test
 
@@ -212,6 +242,65 @@ TEST(Ruvia, security_headers_respect_existing_header_conflict_policy) {
         },
         "SAMEORIGIN");
     EXPECT_EQ(replace.header("X-Frame-Options"), std::string_view("DENY"));
+}
+
+TEST(Ruvia, security_headers_hsts_follows_transport_for_shared_redirect) {
+    using namespace security_header_test;
+    constexpr std::string_view location = "https://example.test/docs";
+    auto redirect = [&](ruvia::context& ctx) -> ruvia::task<void> {
+        const std::array headers{ruvia::http_header_view{"strict-transport-security", "max-age=0"}};
+        ctx.respond(ctx.redirect({.location_ = location, .status_ = ruvia::http_status::permanent_redirect}, {.headers_ = headers}));
+        co_return;
+    };
+
+    for (const auto conflict : {security_header_conflict_policy::preserve_existing, security_header_conflict_policy::replace_existing}) {
+        ruvia::test_app app;
+        app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+        app.use<ruvia::security_headers_middleware>(security_headers_config{.existing_headers_ = conflict});
+        app.use<ruvia::test::context_callback<decltype(redirect)>>(&redirect);
+
+        const auto plain = app.dispatch(ruvia::test_request::get("/old"));
+        EXPECT_EQ(plain.status(), ruvia::http_status::permanent_redirect);
+        EXPECT_EQ(plain.header("Location"), location);
+        EXPECT_FALSE(plain.header(sts_name).has_value());
+        EXPECT_EQ(plain.header("X-Frame-Options"), "DENY");
+
+        const auto secure = app.dispatch(proxied_https_request("/old"));
+        EXPECT_EQ(secure.status(), ruvia::http_status::permanent_redirect);
+        EXPECT_EQ(secure.header("Location"), location);
+        expect_single_sts(secure, conflict == security_header_conflict_policy::preserve_existing ? std::string_view("max-age=0") : default_sts);
+    }
+}
+
+TEST(Ruvia, security_headers_hsts_applies_to_https_no_content_and_not_found) {
+    using namespace security_header_test;
+    ruvia::test_app app;
+    app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+    app.use<ruvia::security_headers_middleware>();
+    app.use<no_content_on_empty_path>();
+
+    const auto empty = app.dispatch(proxied_https_request("/empty"));
+    EXPECT_EQ(empty.status(), ruvia::http_status::no_content);
+    EXPECT_TRUE(empty.body().empty());
+    expect_single_sts(empty, default_sts);
+
+    const auto missing = app.dispatch(proxied_https_request("/missing"));
+    EXPECT_EQ(missing.status(), ruvia::http_status::not_found);
+    expect_single_sts(missing, default_sts);
+}
+
+TEST(Ruvia, security_headers_hsts_custom_value_can_disable_policy_over_https) {
+    using namespace security_header_test;
+    ruvia::test_app app;
+    app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+    app.use<ruvia::security_headers_middleware>(security_headers_config{
+        .custom_headers_ = {{"strict-transport-security", "max-age=0"}},
+    });
+
+    const auto secure = app.dispatch(proxied_https_request("/missing"));
+    expect_single_sts(secure, "max-age=0");
+    const auto plain = app.dispatch(ruvia::test_request::get("/missing"));
+    EXPECT_FALSE(plain.header(sts_name).has_value());
 }
 
 TEST(Ruvia, security_headers_reject_invalid_conflict_policy) {

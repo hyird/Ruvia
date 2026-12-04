@@ -1527,8 +1527,7 @@ std::optional<std::string_view> select_offer(context_request::negotiable_field f
     const bool media_type = field == negotiable_field::media_type;
     const bool encoding = field == negotiable_field::encoding;
     const auto header_name = negotiation_header_name(field);
-    // Only Accept-Language needs prefix matching in the generic token parser.
-    const auto token_mode = field == negotiable_field::language ? http_accept_token_match_mode::language_prefix : http_accept_token_match_mode::exact;
+    const auto token_mode = field == negotiable_field::language ? http_accept_token_match_mode::language_prefix : http_accept_token_match_mode::charset;
 
     static constexpr std::size_t inline_value_capacity = 8;
     std::array<std::string_view, inline_value_capacity> inline_values{};

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -85,7 +86,7 @@ void reject_pg_syntax_function(std::string_view name) {
     }
 }
 
-[[nodiscard]] bool same_db_value(const db_value& a, const db_value& b) noexcept {
+[[nodiscard]] bool same_db_value(const db_value& a, const db_value& b, bool exact) noexcept {
     if (a.type() != b.type()) {
         return false;
     }
@@ -99,7 +100,8 @@ void reject_pg_syntax_function(std::string_view name) {
         case db_value_type::unsigned_value:
             return a.unsigned_value() == b.unsigned_value();
         case db_value_type::double_:
-            return a.double_value() == b.double_value();
+            // PostgreSQL receives -0 separately from +0 and functions such as atan2 distinguish them.
+            return exact ? std::bit_cast<std::uint64_t>(a.double_value()) == std::bit_cast<std::uint64_t>(b.double_value()) : a.double_value() == b.double_value();
         case db_value_type::bool_:
             return a.bool_value() == b.bool_value();
         case db_value_type::bytes:
@@ -750,7 +752,7 @@ public:
         }
         if (!s.orders_.empty()) {
             output_.sql_ += " ORDER BY ";
-            orders(s, s.orders_, depth + 1);
+            orders(s, s.orders_, depth + 1, s.set_operations_.empty());
         }
         if (s.limit_) {
             output_.sql_ += " LIMIT ";
@@ -833,6 +835,23 @@ private:
         return index;
     }
 
+    // PostgreSQL compares DISTINCT ON and ORDER BY expression trees before binding,
+    // including when ORDER BY resolves to a SELECT output alias.
+    [[nodiscard]] std::size_t distinct_key(const db_query_storage& s, std::size_t index) const {
+        if (s.distinct_on_.empty() || mode_ != db_parameter_mode::bound || !output_.pg()) {
+            return index;
+        }
+        for (const auto key : s.distinct_on_) {
+            if (key == index) {
+                break;
+            }
+            if (same_expression(s, key, index, true)) {
+                return contains_bound_value(s, key) ? key : index;
+            }
+        }
+        return index;
+    }
+
     template <class range_type, class fn_type>
     void separated(const range_type& range, fn_type&& fn) {
         bool first = true;
@@ -856,7 +875,7 @@ private:
             expr(s, index, depth, aliases, cast);
         });
     }
-    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth) {
+    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth, bool match_distinct_keys = false) {
         separated(terms, [&](const auto& term) {
             if (!output_.pg() && term.nulls_ != db_nulls_order::default_) {
                 output_.sql_ += '(';
@@ -864,7 +883,7 @@ private:
                 output_.sql_ += " IS NULL)";
                 output_.sql_ += term.nulls_ == db_nulls_order::first ? " DESC, " : " ASC, ";
             }
-            expr(s, term.expression_, depth);
+            expr(s, match_distinct_keys ? distinct_key(s, term.expression_) : term.expression_, depth);
             output_.sql_ += term.direction_ == order_direction::asc ? " ASC" : " DESC";
             if (output_.pg()) {
                 if (term.nulls_ == db_nulls_order::first) {
@@ -900,9 +919,9 @@ private:
                 break;
         }
     }
-    // Imports own their nodes. Equal grouped expressions must nevertheless use
-    // the same PostgreSQL parameter nodes in SELECT, GROUP BY and HAVING.
-    static bool same_expression(const db_query_storage& s, std::size_t lhs, std::size_t rhs, std::size_t depth = 0) {
+    // Imports own their nodes. Repeated GROUP BY and DISTINCT ON expressions
+    // sometimes need to reuse parameter nodes to compare equal in PostgreSQL.
+    static bool same_expression(const db_query_storage& s, std::size_t lhs, std::size_t rhs, bool exact_parameters = false, std::size_t depth = 0) {
         if (lhs == rhs) {
             return true;
         }
@@ -917,11 +936,11 @@ private:
         if (a.frame_ && (a.frame_->kind_ != b.frame_->kind_ || a.frame_->start_.kind_ != b.frame_->start_.kind_ || a.frame_->start_.offset_ != b.frame_->start_.offset_ || a.frame_->end_.kind_ != b.frame_->end_.kind_ || a.frame_->end_.offset_ != b.frame_->end_.offset_)) {
             return false;
         }
-        if (a.kind_ == db_node_kind::value && !same_db_value(a.value_, b.value_)) {
+        if (a.kind_ == db_node_kind::value && !same_db_value(a.value_, b.value_, exact_parameters)) {
             return false;
         }
         const auto same = [&](std::size_t x, std::size_t y) {
-            return same_expression(s, x, y, depth + 1);
+            return same_expression(s, x, y, exact_parameters, depth + 1);
         };
         if (!same(a.left_, b.left_) || !same(a.right_, b.right_)) {
             return false;
@@ -982,7 +1001,7 @@ private:
     // `cast` applies when the expression is a bound value; see pg_parameter_cast.
     void expr(const db_query_storage& s, std::size_t index, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context) {
         require_depth(depth);
-        index = grouped_node(s, index);
+        index = grouped_node(s, aliases ? distinct_key(s, index) : index);
         const auto& n = s.nodes_.at(index);
         const auto child_value = [&](std::size_t id) {
             expr(s, id, depth + 1);
@@ -1209,7 +1228,7 @@ private:
                 if (!aliases) {
                     throw std::invalid_argument("an alias is only valid in a projection or RETURNING");
                 }
-                child_value(n.left_);
+                expr(s, distinct_key(s, n.left_), depth + 1);
                 output_.sql_ += " AS ";
                 output_.identifier(n.text_);
                 break;
@@ -1604,7 +1623,9 @@ private:
                 if (!s.distinct_on_.empty()) {
                     output_.require_pg("DISTINCT ON");
                     output_.sql_ += "DISTINCT ON (";
-                    expressions(s, s.distinct_on_, depth + 1);
+                    separated(s.distinct_on_, [&](const auto key) {
+                        expr(s, distinct_key(s, key), depth + 1);
+                    });
                     output_.sql_ += ") ";
                 }
                 if (s.projections_.empty()) {

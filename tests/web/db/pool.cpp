@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <future>
@@ -818,6 +821,124 @@ TEST(Ruvia, db_migrator_validates_migration_list_before_allocating_runtime) {
     }));
 }
 
+namespace {
+
+class migration_live_test : public ::testing::TestWithParam<ruvia::db_driver> {
+protected:
+    void SetUp() override {
+        config_.driver_ = GetParam();
+        const auto* env = config_.driver_ == ruvia::db_driver::postgresql ? "MIGRATION_PG_PORT" : "MIGRATION_MARIA_PORT";
+        const auto* port_text = std::getenv(env);
+        if (!port_text) {
+            GTEST_SKIP() << "Set " << env << " to the isolated migration integration database port";
+        }
+        const std::string_view text(port_text);
+        std::uint16_t port = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+        ASSERT_EQ(error, std::errc{});
+        ASSERT_EQ(end, text.data() + text.size());
+        ASSERT_NE(port, 0);
+        config_.port_ = ruvia::port_number(port);
+        reset_tables();
+    }
+
+    void TearDown() override {
+        if (config_.port_.has_value()) {
+            reset_tables();
+        }
+    }
+
+    ruvia::db_migration_report migrate(std::span<const ruvia::db_migration> plan) const {
+        return ruvia::db_migrator::run(config_, plan, {.table_ = "ruvia_test_lifecycle_history", .lock_timeout_ = std::chrono::seconds(2)}, {.timeout_ = std::chrono::seconds(5)});
+    }
+
+    void expect_report(std::span<const ruvia::db_migration> plan, std::initializer_list<std::string_view> applied, std::initializer_list<std::string_view> skipped) const {
+        const auto report = migrate(plan);
+        EXPECT_TRUE(std::ranges::equal(report.applied(), applied));
+        EXPECT_TRUE(std::ranges::equal(report.skipped(), skipped));
+        EXPECT_EQ(report.changed(), applied.size() != 0);
+    }
+
+    void expect_amounts(std::initializer_list<int> amounts) const {
+        use_database([&](ruvia::db_executor& db) -> ruvia::task<void> {
+            const auto rows = co_await db.query("SELECT amount FROM ruvia_test_lifecycle_items ORDER BY id");
+            EXPECT_EQ(rows.size(), amounts.size());
+            if (rows.size() == amounts.size()) {
+                std::size_t index = 0;
+                for (const auto amount : amounts) {
+                    EXPECT_EQ(rows[index++][0].as<int>(), amount);
+                }
+            }
+        });
+    }
+
+private:
+    template <typename callback_type>
+    void use_database(callback_type&& callback) const {
+        using namespace ruvia;
+        event_loop_attachment attachment(test::new_test_io_context());
+        db_client client(attachment.loop(), config_);
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            auto db = connected.db();
+            if (config_.driver_ == db_driver::mariadb) {
+                // Only the migration connection is under test; inspection and
+                // cleanup must work with either server autocommit default.
+                (void)co_await db.execute("SET SESSION autocommit = 1");
+            }
+            co_await callback(db);
+        });
+    }
+
+    void reset_tables() const {
+        use_database([](ruvia::db_executor& db) -> ruvia::task<void> {
+            (void)co_await db.execute("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
+        });
+    }
+
+    ruvia::db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .database_ = "ruvia", .command_timeout_ = std::chrono::seconds(2)};
+};
+
+TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeated_startups) {
+    using namespace ruvia;
+    const std::array plan{
+        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE ruvia_test_lifecycle_items (id INT PRIMARY KEY, amount INT NOT NULL)"}},
+        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (1, 10)"}},
+        db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (2, 20)"}},
+        db_migration{{.id_ = "c_finalize", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (3, 30)"}},
+    };
+    expect_report({}, {}, {});
+    expect_report(std::span(plan).first(2), {"z_create", "a_seed"}, {});
+
+    auto failed_plan = plan;
+    failed_plan[2] = db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (2, 20), (1, 99)"}};
+    try {
+        (void)migrate(failed_plan);
+        FAIL() << "A migration violating a primary key unexpectedly succeeded";
+    } catch (const db_error& error) {
+        EXPECT_EQ(error.code(), backend_error_code::command_failed);
+        EXPECT_EQ(error.sql_state(), GetParam() == db_driver::postgresql ? "23505" : "23000");
+    }
+    expect_amounts({10});
+
+    expect_report(plan, {"b_extend", "c_finalize"}, {"z_create", "a_seed"});
+    expect_report({}, {}, {});
+    expect_report(plan, {}, {"z_create", "a_seed", "b_extend", "c_finalize"});
+
+    const db_migration added{{.id_ = "d_new", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (4, 40)"}};
+    const std::array too_early{plan[0], added, plan[1], plan[2], plan[3]};
+    EXPECT_THROW((void)migrate(too_early), std::runtime_error);
+    const std::array incomplete_plan{plan[0], plan[2], plan[3], added};
+    EXPECT_THROW((void)migrate(incomplete_plan), std::runtime_error);
+    expect_amounts({10, 20, 30});
+    expect_report(plan, {}, {"z_create", "a_seed", "b_extend", "c_finalize"});
+}
+
+INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), [](const auto& info) {
+    return info.param == ruvia::db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+});
+
+}  // namespace
+
 TEST(Ruvia, db_expression_values_and_db_value_copies_own_parameter_text) {
     const std::string value(128, 'v');
     ruvia::db_query source_value;
@@ -1597,7 +1718,7 @@ TEST(Ruvia, db_migrator_fails_once_its_locked_session_is_lost) {
     using peer_type = ruvia::test::backend_startup_peer;
     const std::array migrations{ruvia::db_migration({.id_ = "001", .sql_ = "BEGIN", .atomicity_ = ruvia::db_migration_atomicity::unwrapped})};
     peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>(
-        {std::vector<peer_type::postgres_reply>({{.column_ = "", .command_ = "SET"}, {.column_ = "pg_advisory_lock", .rows_ = {""}}, {.column_ = "", .command_ = "RESET"}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "?column?", .type_ = 23, .rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}}),
+        {std::vector<peer_type::postgres_reply>({{.column_ = "", .command_ = "SET"}, {.column_ = "pg_advisory_lock", .rows_ = {""}}, {.column_ = "", .command_ = "RESET"}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "?column?", .type_ = 23, .rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = "count", .type_ = 20, .rows_ = {"0"}}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}}),
             std::vector<peer_type::postgres_reply>(  // A replacement session, which never took the lock.
                 {{.column_ = "", .command_ = "INSERT 0 1"}, {.column_ = "pg_advisory_unlock", .type_ = 16, .rows_ = {"t"}}})}));
     auto config = peer.config();
@@ -1630,7 +1751,7 @@ TEST(Ruvia, db_migrator_looks_up_a_dns_host_on_its_loop_pool) {
 TEST(Ruvia, db_migrator_applies_and_records_postgresql_migrations_on_the_callers_loop) {
     using peer_type = ruvia::test::backend_startup_peer;
     const std::array migrations{ruvia::db_migration({.id_ = "001", .sql_ = "CREATE TABLE t(id INT)", .atomicity_ = ruvia::db_migration_atomicity::unwrapped})};
-    peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>({std::vector<peer_type::postgres_reply>({{.column_ = "", .command_ = "SET"}, {.column_ = "pg_advisory_lock", .rows_ = {""}}, {.column_ = "", .command_ = "RESET"}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "?column?", .type_ = 23, .rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "", .command_ = "INSERT 0 1"}, {.column_ = "pg_advisory_unlock", .type_ = 16, .rows_ = {"t"}}})}));
+    peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>({std::vector<peer_type::postgres_reply>({{.column_ = "", .command_ = "SET"}, {.column_ = "pg_advisory_lock", .rows_ = {""}}, {.column_ = "", .command_ = "RESET"}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "?column?", .type_ = 23, .rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = "count", .type_ = 20, .rows_ = {"0"}}, {.column_ = "", .command_ = "CREATE TABLE"}, {.column_ = "", .command_ = "INSERT 0 1"}, {.column_ = "pg_advisory_unlock", .type_ = 16, .rows_ = {"t"}}})}));
     const auto report = ruvia::db_migrator::run(scripted_config(peer, ruvia::db_driver::postgresql), migrations);
     ASSERT_EQ(report.applied().size(), std::size_t{1});
     EXPECT_EQ(report.applied()[0], "001");
@@ -1726,21 +1847,21 @@ TEST(Ruvia, db_migrator_rejects_unverifiable_mariadb_history) {
     using peer_type = ruvia::test::backend_startup_peer;
     const std::array migrations{ruvia::db_migration({.id_ = "001", .sql_ = "CREATE TABLE t(id INT)"})};
     for (const bool null : {false, true}) {
-        peer_type peer(std::vector<peer_type::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("checksum"), .rows_ = std::vector<std::string>({std::string("")}), .null_rows_ = std::vector<bool>(1, null)}, {.column_ = std::string(""), .affected_rows_ = 1}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
+        peer_type peer(std::vector<peer_type::maria_reply>({{.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("checksum"), .rows_ = std::vector<std::string>({std::string("")}), .null_rows_ = std::vector<bool>(1, null)}, {.column_ = std::string(""), .affected_rows_ = 1}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
         check_unverifiable_history(peer, ruvia::db_driver::mariadb, migrations);
     }
 }
 
 TEST(Ruvia, db_migrator_rejects_mariadb_history_without_a_digest_column) {
     using peer_type = ruvia::test::backend_startup_peer;
-    peer_type peer(std::vector<peer_type::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("")}, {}, {.column_ = std::string("")}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<peer_type::maria_reply>({{.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("1")})}, {.column_ = std::string("")}, {}, {.column_ = std::string("")}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
     check_unverifiable_history(peer, ruvia::db_driver::mariadb, {});
 }
 
 TEST(Ruvia, db_migrator_applies_and_records_mariadb_migrations_on_the_callers_loop) {
     using peer_type = ruvia::test::backend_startup_peer;
     const std::array migrations{ruvia::db_migration({.id_ = "001", .sql_ = "CREATE TABLE IF NOT EXISTS t(id INT)"})};
-    peer_type peer(std::vector<peer_type::maria_reply>({{.rows_ = {"1"}}, {.column_ = ""}, {.rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = ""}, {.column_ = "", .affected_rows_ = 1}, {.column_ = ""}}), peer_type::after_startup::idle);
+    peer_type peer(std::vector<peer_type::maria_reply>({{.column_ = ""}, {.rows_ = {"1"}}, {.column_ = ""}, {.rows_ = {"1"}}, {.column_ = "checksum"}, {.column_ = "count", .rows_ = {"0"}}, {.column_ = ""}, {.column_ = "", .affected_rows_ = 1}, {.column_ = ""}}), peer_type::after_startup::idle);
     const auto report = ruvia::db_migrator::run(scripted_config(peer, ruvia::db_driver::mariadb), migrations);
     ASSERT_EQ(report.applied().size(), std::size_t{1});
     EXPECT_EQ(report.applied()[0], "001");
@@ -1751,7 +1872,7 @@ TEST(Ruvia, db_migrator_mariadb_run_ends_on_cancellation_and_timeout) {
     using peer_type = ruvia::test::backend_startup_peer;
     for (const bool cancel : {true, false}) {
         SCOPED_TRACE(cancel ? "cancelled" : "timed out");
-        peer_type peer(std::vector<peer_type::maria_reply>({{.rows_ = {"1"}, .hold_ = 1}}), peer_type::after_startup::idle);
+        peer_type peer(std::vector<peer_type::maria_reply>({{.column_ = ""}, {.rows_ = {"1"}, .hold_ = 1}}), peer_type::after_startup::idle);
         ruvia::stop_source stop;
         const auto lock_requested = [&] {
             for (const auto& command : peer.maria_commands()) {

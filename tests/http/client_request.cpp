@@ -1172,6 +1172,10 @@ TEST(Ruvia, http_client_same_origin_redirect_resolves_uri_references) {
     check_resolved_target(origin, current, "/next#part/one?x=%2F:@!$&'()*+,;=", "/next");
     check_resolved_target(origin, current, "", current);
     check_resolved_target(origin, current, "/a/../b#section", "/b");
+    check_resolved_target(origin, current, "//example.com?#", "/?");
+    check_resolved_target(origin, current, "http://example.com?#", "/?");
+    check_resolved_target(origin, "/?old=1", "next", "/next");
+    check_resolved_target(origin, current, "./chapter:2", "/base/dir/chapter:2");
 }
 
 TEST(Ruvia, http_client_same_origin_redirect_reports_rejection_reason) {
@@ -1223,6 +1227,8 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
         std::string_view reference_;
         std::string_view target_;
     };
+    // RFC 3986 sections 5.4.1 and 5.4.2, projected onto HTTP origin-form.
+    // The fragment is not sent in the request target.
     constexpr example examples[] = {
         {"g", "/b/c/g"},
         {"./g", "/b/c/g"},
@@ -1232,7 +1238,10 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
         {"g?y", "/b/c/g?y"},
         {"#s", "/b/c/d;p?q"},
         {"g#s", "/b/c/g"},
-        {";p", "/b/c/;p"},
+        {"g?y#s", "/b/c/g?y"},
+        {";x", "/b/c/;x"},
+        {"g;x", "/b/c/g;x"},
+        {"g;x?y#s", "/b/c/g;x?y"},
         {"", "/b/c/d;p?q"},
         {".", "/b/c/"},
         {"./", "/b/c/"},
@@ -1240,21 +1249,48 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
         {"../", "/b/"},
         {"../g", "/b/g"},
         {"../..", "/"},
+        {"../../", "/"},
         {"../../g", "/g"},
         {"../../../g", "/g"},
+        {"../../../../g", "/g"},
         {"/./g", "/g"},
         {"/../g", "/g"},
+        {"g.", "/b/c/g."},
+        {".g", "/b/c/.g"},
+        {"g..", "/b/c/g.."},
+        {"..g", "/b/c/..g"},
+        {"./../g", "/b/g"},
+        {"./g/.", "/b/c/g/"},
         {"g/./h", "/b/c/g/h"},
         {"g/../h", "/b/c/h"},
+        {"g;x=1/./y", "/b/c/g;x=1/y"},
         {"g;x=1/../y", "/b/c/y"},
+        {"g?y/./x", "/b/c/g?y/./x"},
+        {"g?y/../x", "/b/c/g?y/../x"},
+        {"g#s/./x", "/b/c/g"},
+        {"g#s/../x", "/b/c/g"},
+        // Empty path segments are significant to dot-segment removal.
         {"/a//.", "/a//"},
         {"g//.", "/b/c/g//"},
-        {"g?y/./x", "/b/c/g?y/./x"},
+        {"/a//../b", "/a/b"},
     };
 
     for (const auto& example : examples) {
+        SCOPED_TRACE(example.reference_);
         check_resolved_target(origin, current, example.reference_, example.target_);
     }
+
+    const auto network = resolve_http_client_redirect_target(origin, {.current_target_ = current, .location_ = "//g"});
+    const auto* redirect = std::get_if<http_client_resolved_redirect>(&network);
+    ASSERT_NE(redirect, nullptr);
+    EXPECT_EQ(redirect->scheme(), http_scheme::http);
+    EXPECT_EQ(redirect->host(), "g");
+    EXPECT_EQ(redirect->target(), "/");
+    EXPECT_TRUE(redirect->cross_origin());
+
+    // These are absolute generic URIs, not followable HTTP URLs.
+    check_redirect_target_failure(origin, current, "g:h", http_client_redirect_resolution_error::unsupported_scheme);
+    check_redirect_target_failure(origin, current, "http:g", http_client_redirect_resolution_error::invalid_location);
 }
 
 namespace {

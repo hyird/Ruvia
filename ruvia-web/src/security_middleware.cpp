@@ -83,6 +83,7 @@ namespace {
 constexpr std::string_view content_security_policy_name = "Content-Security-Policy";
 constexpr std::string_view referrer_policy_name = "Referrer-Policy";
 constexpr std::string_view permissions_policy_name = "Permissions-Policy";
+constexpr std::string_view strict_transport_security_name = "Strict-Transport-Security";
 
 [[nodiscard]] bool emits_default_security_header(default_security_header_policy policy) {
     switch (policy) {
@@ -163,8 +164,10 @@ task<void> security_headers_middleware::invoke(context& context_value, next& nex
     if (emit_frame_options_) {
         set_header("X-Frame-Options", "DENY", true);
     }
-    if (emit_strict_transport_security_ && secure_transport) {
-        set_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains", true);
+    if (!secure_transport) {
+        detail::context_access::omit_strict_transport_security(context_value);
+    } else if (emit_strict_transport_security_) {
+        set_header(strict_transport_security_name, "max-age=31536000; includeSubDomains", true);
     }
     if (emit_disabled_xss_protection_) {
         set_header("X-XSS-Protection", "0", true);
@@ -175,7 +178,7 @@ task<void> security_headers_middleware::invoke(context& context_value, next& nex
     set_header(permissions_policy_name, permissions_policy_, true);
 
     for (const auto& header : custom_headers_) {
-        if (!secure_transport && http_ascii_equals_ignore_case(header.name(), "Strict-Transport-Security")) {
+        if (!secure_transport && http_ascii_equals_ignore_case(header.name(), strict_transport_security_name)) {
             continue;
         }
         set_header(header.name(), header.value(), false);

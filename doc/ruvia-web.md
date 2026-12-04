@@ -1869,7 +1869,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_request_target_form target_form() const noexcept` | 目标形式（[`http_request.h`](ruvia-http.md#api-http-request-h)） |
 | `std::string_view route_path() const noexcept` | 命中的注册路由模式 |
 | `http_priority priority() const noexcept` | 初始 RFC 9218 Priority 字段 |
-| `enum class negotiable_field : std::uint8_t { media_type, language, encoding, charset }` | 协商字段：`media_type` 按媒体范围；`language` 按 RFC 4647 基本过滤；`charset` 匹配 token 或 `*`；`encoding` 处理编码别名与 identity 默认可接受性 |
+| `enum class negotiable_field : std::uint8_t { media_type, language, encoding, charset }` | 协商字段：`media_type` 按媒体范围；`language` 按 RFC 4647 基本过滤；`charset` 按 [IANA 字符集别名](ruvia-http.md#api-http-content-negotiation-h)匹配；`encoding` 处理编码别名与 identity 默认可接受性 |
 | `std::optional<std::string_view> header(std::string_view name) const` | 首个同名头（不区分大小写） |
 | `std::optional<std::string_view> negotiate(negotiable_field field, std::initializer_list<borrowed_text> offers) const noexcept` / `negotiate(negotiable_field, range_type&& offers) const noexcept` | 按客户端权重选择候选，平局按服务器顺序，字段缺失时选首个，无可接受候选返回 `nullopt`。结果借用所选候选的字符，使用期间须保持字符存活且不变。花括号列表接受字面量和字符串左值，拒绝拥有字符的临时字符串。范围重载接受可转为 `std::span<const std::string_view>` 的左值容器或借用范围。 |
 | `std::optional<std::string_view> query(std::string_view name) const` | 首个查询参数（已解码） |

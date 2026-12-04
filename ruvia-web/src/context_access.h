@@ -613,6 +613,9 @@ struct context_access final {
         auto& response = replace ? state.policy() : state.defaults();
         response.header(name, value);
     }
+    static void omit_strict_transport_security(context& context_value) noexcept {
+        context_value.response_state().omit_strict_transport_security();
+    }
 
     // Called by a driver right before it hands the upgrade/CONNECT handshake
     // head to the transport: from here on no HTTP response can follow, and no

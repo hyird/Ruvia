@@ -40,6 +40,7 @@ struct http_media_range final {
 enum class http_accept_token_match_mode : std::uint8_t {
     exact,
     language_prefix,
+    charset,
 };
 
 // Accumulates one offered representation's match across multiple Accept field
@@ -48,6 +49,8 @@ enum class http_accept_token_match_mode : std::uint8_t {
 // Language-prefix mode uses the longest matching range; equal specificity takes
 // the highest quality, independently of field order. Token fields allow only
 // an optional q weight; unknown or additional parameters are unacceptable.
+// Charset mode also equates registered IANA aliases before applying wildcard
+// fallback. Unregistered names can still match exactly (case-insensitively).
 // Media ranges permit empty parameter slots; these do not affect specificity
 // or quality. Nonempty parameters constrain the offered type, even after q.
 // A media range, or an offered type, with more than 64 nonempty parameters

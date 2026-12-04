@@ -255,31 +255,57 @@ enum class http_accept_token_match : int {
     exact = 2,
 };
 
+struct http_charset_entry final {
+    std::string_view label_;
+    std::uint16_t mib_;
+};
+
+constexpr http_charset_entry http_charset_registry[] = {
+#include "http_charset_registry.inc"
+};
+
+[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label) noexcept {
+    const auto folded_less = [](std::string_view left, std::string_view right) noexcept {
+        return std::ranges::lexicographical_compare(left, right, {}, http_ascii_to_lower, http_ascii_to_lower);
+    };
+    const auto entry = std::ranges::lower_bound(http_charset_registry, label, folded_less, &http_charset_entry::label_);
+    return entry != std::ranges::end(http_charset_registry) && http_ascii_equals_ignore_case(entry->label_, label) ? entry->mib_ : 0;
+}
+
 // RFC 4647 section 3.3.1 basic filtering: a language range matches a tag that
 // equals it or extends it at a subtag boundary, so "en" matches "en-US" but
-// never "english". Only Accept-Language uses this; charsets match exactly or by
-// wildcard.
-[[nodiscard]] http_accept_token_match http_accept_token_matches(std::string_view range, std::string_view offered, bool prefix_matching) noexcept {
+// never "english". Only Accept-Language uses prefix matching; Accept-Charset
+// matches registered charset identities (RFC 2978 section 2.3).
+[[nodiscard]] http_accept_token_match http_accept_token_matches(std::string_view range, std::string_view offered, http_accept_token_match_mode mode, std::optional<std::uint16_t>& offered_charset) noexcept {
     if (range == "*") {
         return http_accept_token_match::wildcard;
     }
     if (http_ascii_equals_ignore_case(range, offered)) {
         return http_accept_token_match::exact;
     }
-    if (prefix_matching && offered.size() > range.size() && offered[range.size()] == '-' && http_ascii_equals_ignore_case(range, offered.substr(0, range.size()))) {
+    if (mode == http_accept_token_match_mode::language_prefix && offered.size() > range.size() && offered[range.size()] == '-' && http_ascii_equals_ignore_case(range, offered.substr(0, range.size()))) {
         return http_accept_token_match::prefix;
+    }
+    if (mode == http_accept_token_match_mode::charset) {
+        if (!offered_charset.has_value()) {
+            offered_charset = http_charset_mib(offered);
+        }
+        if (*offered_charset != 0 && *offered_charset == http_charset_mib(range)) {
+            return http_accept_token_match::exact;
+        }
     }
     return http_accept_token_match::none;
 }
 
-void http_accumulate_token_acceptance(std::string_view accept, std::string_view offered, bool prefix_matching, int& best_specificity, int& best_quality) noexcept {
-    http_visit_comma_separated_quoted(accept, [offered, prefix_matching, &best_specificity, &best_quality](std::string_view item) noexcept {
+void http_accumulate_token_acceptance(std::string_view accept, std::string_view offered, http_accept_token_match_mode mode, int& best_specificity, int& best_quality) noexcept {
+    std::optional<std::uint16_t> offered_charset;
+    http_visit_comma_separated_quoted(accept, [&](std::string_view item) noexcept {
         const auto range = http_header_token_before_parameters(item);
-        const auto match = http_accept_token_matches(range, offered, prefix_matching);
+        const auto match = http_accept_token_matches(range, offered, mode, offered_charset);
         if (match == http_accept_token_match::none) {
             return true;
         }
-        const auto specificity = prefix_matching && match != http_accept_token_match::wildcard ? static_cast<int>(std::min(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
+        const auto specificity = mode == http_accept_token_match_mode::language_prefix && match != http_accept_token_match::wildcard ? static_cast<int>(std::min(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
         const auto quality = http_weight_parameter(item);
         if (specificity > best_specificity || (specificity == best_specificity && quality > best_quality)) {
             best_specificity = specificity;
@@ -388,7 +414,7 @@ void http_accept_match::update_media_type(std::string_view field, std::string_vi
 }
 
 void http_accept_match::update_token(std::string_view field, std::string_view offered, http_accept_token_match_mode mode) noexcept {
-    detail::http_accumulate_token_acceptance(field, offered, mode == http_accept_token_match_mode::language_prefix, specificity_, quality_);
+    detail::http_accumulate_token_acceptance(field, offered, mode, specificity_, quality_);
 }
 
 namespace {

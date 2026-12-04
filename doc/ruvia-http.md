@@ -5927,6 +5927,7 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 enum class http_accept_token_match_mode : std::uint8_t {
     exact,
     language_prefix,
+    charset,
 };
 
 class http_accept_match final {
@@ -5941,8 +5942,9 @@ public:
 
 | 成员 | 含义 |
 | --- | --- |
-| `http_accept_token_match_mode::exact` | 令牌按 ASCII 大小写不敏感完全匹配，或由 `*` 匹配（如 `Accept-Charset`） |
+| `http_accept_token_match_mode::exact` | 令牌按 ASCII 大小写不敏感完全匹配，或由 `*` 匹配 |
 | `http_accept_token_match_mode::language_prefix` | RFC 4647 §3.3.1 基本过滤：语言范围等于标签，或在子标签边界上是其前缀（`en` 匹配 `en-US`，不匹配 `english`），或为 `*`（`Accept-Language`） |
+| `http_accept_token_match_mode::charset` | `Accept-Charset`：将 [IANA 登记](https://www.iana.org/assignments/character-sets/character-sets.xhtml)的同一字符集别名视为显式匹配，包括 `q=0`；未知名称仍按大小写不敏感的完整令牌匹配 |
 
 `http_accept_match` 累积一个候选表示跨多行 `Accept*` 字段的匹配结果，等价于逗号连接后的字段，但不分配也不复制。默认构造为“无匹配”。对每个候选表示使用一个独立对象，对该字段的每一行调用一次 `update_*`。
 
@@ -10436,7 +10438,7 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2 加速原地掩码、Close �
 | `ruvia::bytes` + `enum class bytes_encoding { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BYTES_BASE64`、`RUVIA_BYTES_BASE64URL` 或 `RUVIA_BYTES_HEX` |
 | `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`from_bytes(std::span<const std::byte, 16>)`、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
 | `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，指数标度 `0..28`，精确比较正规化尾随零）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`（全部非 `bool` 整数标量）、`from_scaled(unscaled, scale)`、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
-| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）；JSON 与 Form 均支持 |
+| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）。小数秒无固定位数上限，解析时向下截断至微秒。JSON 与 Form 均支持 |
 | `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`、`to_enum_string(val)`；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测自包含防 UB）：`array<T>` 连续存储并支持 `std::vector<T>&&` 零拷贝接管与 `take_items() &&`；`boxed_array<T>` 支持未完成类型的自引用递归模型；Form / Query / Header 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::map<V>` | 保序唯一键映射（JSON 对象动态键值字典，仅移动，提供 `.clone()`）：`find(key)`、`contains(key)`、`insert_or_assign(key, ...)`、`erase(key)`、`entries() const&`、`take_entries() &&` |

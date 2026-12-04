@@ -85,16 +85,6 @@ std::string_view http10_handshake() {
            "\r\n";
 }
 
-std::string_view bad_version_handshake() {
-    return "GET /ws HTTP/1.1\r\n"
-           "Host: example.test\r\n"
-           "Connection: Upgrade\r\n"
-           "Upgrade: websocket\r\n"
-           "Sec-WebSocket-Version: 8\r\n"
-           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-           "\r\n";
-}
-
 std::string_view content_length_zero_handshake() {
     return "GET /ws HTTP/1.1\r\n"
            "Host: example.test\r\n"
@@ -325,10 +315,20 @@ TEST(Ruvia, ws_valid_request_requires_all_conditions) {
         "Sec-WebSocket-Version: 13\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZR==\r\n\r\n";
     EXPECT_TRUE(rejects_request(non_canonical_key));
+}
 
-    const auto unsupported_version = validate_request(bad_version_handshake());
-    EXPECT_TRUE(std::holds_alternative<ruvia::websocket_handshake_error>(unsupported_version));
-    if (const auto* failure = std::get_if<ruvia::websocket_handshake_error>(&unsupported_version)) {
+TEST(Ruvia, ws_unsupported_registered_interim_versions_advertise_13) {
+    // IANA's interim versions 4–8 used Sec-WebSocket-Version and the
+    // single-key request format. Only RFC 6455 version 13 is supported.
+    for (const char version : {'4', '5', '6', '7', '8'}) {
+        SCOPED_TRACE(version);
+        std::string request(valid_handshake());
+        constexpr std::string_view version_field = "Sec-WebSocket-Version: ";
+        request.replace(request.find(version_field) + version_field.size(), 2, 1, version);
+        const auto result = validate_request(request);
+        const auto* failure = std::get_if<ruvia::websocket_handshake_error>(&result);
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(*failure, ruvia::websocket_handshake_error::unsupported_version);
         const auto error = ruvia::make_http_protocol_error(*failure);
         EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
         EXPECT_EQ(std::string_view(error.what()), std::string_view("unsupported WebSocket version"));
@@ -344,7 +344,8 @@ TEST(Ruvia, ws_upgrade_uses_the_shared_recipient_list_semantics) {
         "Host: example.test\r\n"
         "Connection: keep-alive\r\n"
         "Connection: , Upgrade,\r\n"
-        "Upgrade: , custom/1, websocket,\r\n"
+        "Upgrade: custom/1\r\n"
+        "Upgrade: , WeBsOcKeT,\r\n"
         "Sec-WebSocket-Version: 13\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "\r\n";
@@ -616,7 +617,7 @@ bool rejects_configuration(std::span<const ruvia::http_header_view> headers = {}
 }  // namespace
 
 TEST(Ruvia, websocket_client_handshake_prepares_rfc_request) {
-    const std::array protocols{std::string_view{"chat"}};
+    const std::array protocols{std::string_view{"Redfish"}, std::string_view{"mqtt"}};
     const std::array headers{ruvia::http_header_view{"X-Trace", "one"}, ruvia::http_header_view{"User-Agent", "RuviaTest/1"}};
     const client_handshake handshake(headers, protocols);
     std::array<char, 2048> buffer{};
@@ -627,9 +628,48 @@ TEST(Ruvia, websocket_client_handshake_prepares_rfc_request) {
     EXPECT_TRUE(wire.find("GET /chat HTTP/1.1\r\n") == 0);
     EXPECT_TRUE(wire.find("Host: example.com\r\n") != std::string::npos);
     EXPECT_TRUE(wire.find("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") != std::string::npos);
-    EXPECT_TRUE(wire.find("sec-websocket-protocol: chat\r\n") != std::string::npos);
+    EXPECT_TRUE(wire.find("sec-websocket-version: 13\r\n") != std::string::npos);
+    EXPECT_TRUE(wire.find("sec-websocket-protocol: Redfish, mqtt\r\n") != std::string::npos);
     EXPECT_TRUE(wire.find("User-Agent: RuviaTest/1\r\n") != std::string::npos);
     EXPECT_TRUE(wire.find("X-Trace: one\r\n") != std::string::npos);
+}
+
+TEST(Ruvia, ws_subprotocol_selection_uses_server_order_across_request_lines) {
+    constexpr std::array offered{std::string_view{"Redfish"}, std::string_view{"mqtt"}};
+    constexpr std::array supported{std::string_view{"redfish"}, std::string_view{"mqtt"}, std::string_view{"Redfish"}};
+    const client_handshake client({}, offered);
+    const auto parsed = parse_http1_request_message(
+        "GET /ws HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "Connection: Upgrade\r\n"
+        "Upgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Protocol: Redfish\r\n"
+        "sec-websocket-protocol: mqtt\r\n"
+        "\r\n");
+    ASSERT_TRUE(parsed.head_ready());
+    const auto& request = parsed.state_.request();
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(
+        validate_http1_websocket_handshake(request, parsed.state_.body_plan(),
+            {.supported_subprotocols_ = supported, .require_subprotocol_ = true})));
+
+    const auto check_selection = [&](std::span<const std::string_view> preferences, std::string_view expected) {
+        const auto plan = ruvia::prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = preferences});
+        EXPECT_EQ(plan.subprotocol(), expected);
+        std::string wire;
+        plan.for_each_response_part([&](std::string_view part) {
+            wire.append(part);
+        });
+        const auto response = client.parse(wire);
+        const auto result = client.validate(response);
+        const auto* negotiated = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
+        ASSERT_NE(negotiated, nullptr);
+        EXPECT_EQ(negotiated->selected_subprotocol_, expected);
+    };
+    check_selection(supported, "mqtt");
+    check_selection(std::span(supported).last<1>(), "Redfish");
+    check_selection(std::span(supported).first<1>(), "");
 }
 
 TEST(Ruvia, websocket_client_handshake_matches_subprotocol_case_exactly) {
