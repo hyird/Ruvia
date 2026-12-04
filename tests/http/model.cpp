@@ -93,6 +93,8 @@ RUVIA_MODEL(form_array_model,
     RUVIA_REQUIRED_FIELD(id, ruvia::array<std::int32_t>),
     RUVIA_OPTIONAL_FIELD(tag, ruvia::array<ruvia::string>));
 
+RUVIA_MODEL(uuid_text_model, RUVIA_REQUIRED_FIELD(value, ruvia::uuid));
+
 }  // namespace ruvia::test_model_ns
 
 TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_bytes_roundtrip) {
@@ -166,6 +168,52 @@ TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_byte
     ASSERT_TRUE(taken_b64.has_value());
     ruvia::outbound_bytes ob(std::move(*taken_b64));
     EXPECT_EQ(ob.size(), std::size_t{2});
+}
+
+TEST(RuviaHttpModel, rfc9562_uuid_text_roundtrips_through_json_and_form) {
+    using ruvia::test_model_ns::uuid_text_model;
+
+    // RFC 9562 §§5.9–5.10 and Appendix A.6 (UUIDv7 test vector).
+    struct vector {
+        std::string_view input;
+        std::string_view canonical;
+        bool is_nil;
+    };
+    constexpr vector vectors[] = {
+        {"00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", true},
+        {"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", "ffffffff-ffff-ffff-ffff-ffffffffffff", false},
+        {"017F22E2-79B0-7CC3-98C4-DC0C0C07398F", "017f22e2-79b0-7cc3-98c4-dc0c0c07398f", false},
+    };
+
+    for (const auto& [input, canonical, is_nil] : vectors) {
+        SCOPED_TRACE(input);
+        const auto value = ruvia::uuid::try_parse(input);
+        ASSERT_TRUE(value.has_value());
+        EXPECT_EQ(value->to_string(), canonical);
+        EXPECT_EQ(value->is_nil(), is_nil);
+
+        const std::string expected_scalar = "\"" + std::string(canonical) + '"';
+        const auto scalar = ruvia::parse_json<ruvia::uuid>("\"" + std::string(input) + '"');
+        ASSERT_TRUE(scalar.has_value());
+        EXPECT_EQ(scalar.value(), *value);
+        EXPECT_EQ(ruvia::to_json(scalar.value()), expected_scalar);
+
+        const auto form = ruvia::parse_form<uuid_text_model>("value=" + std::string(input));
+        ASSERT_TRUE(form.has_value());
+        EXPECT_EQ(form.value().get<"value">(), *value);
+        const auto json = ruvia::to_json(form.value());
+        EXPECT_EQ(json, R"({"value":)" + expected_scalar + '}');
+
+        const auto from_json = ruvia::parse_json<uuid_text_model>(json);
+        ASSERT_TRUE(from_json.has_value());
+        const auto form_again = ruvia::parse_form<uuid_text_model>("value=" + from_json.value().get<"value">().to_string());
+        ASSERT_TRUE(form_again.has_value());
+        EXPECT_EQ(form_again.value().get<"value">(), *value);
+    }
+
+    const auto v7 = ruvia::uuid::try_parse(vectors[2].input);
+    ASSERT_TRUE(v7.has_value());
+    EXPECT_EQ(v7->version(), 7);
 }
 
 TEST(RuviaHttpModel, utf8_chars_vs_bytes_aliases_each_rules_and_cross_field_validate) {

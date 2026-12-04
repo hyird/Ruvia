@@ -1304,10 +1304,25 @@ private:
             }
             case db_node_kind::array: {
                 output_.require_pg("SQL arrays");
-                // PostgreSQL otherwise infers text[] when every element is
-                // unknown. A typed element or CAST supplies its own context.
+                // Bound scalars alone can otherwise infer text[]. Preserve
+                // numeric and boolean families without choosing between them.
+                std::optional<bool> boolean_elements;
                 const auto element_cast = !explicit_array_type && mode_ == db_parameter_mode::bound && std::ranges::all_of(n.args_, [&](auto arg) {
-                    return is_numeric_or_null_value(s.nodes_[arg]);
+                    const auto& element = s.nodes_[arg];
+                    if (element.kind_ != db_node_kind::value) {
+                        return false;
+                    }
+                    const auto type = element.value_.type();
+                    if (type == db_value_type::null) {
+                        return true;
+                    }
+                    const bool is_boolean = type == db_value_type::bool_;
+                    if ((boolean_elements && *boolean_elements != is_boolean) ||
+                        (!is_boolean && !is_integer_db_value_type(type) && type != db_value_type::double_)) {
+                        return false;
+                    }
+                    boolean_elements = is_boolean;
+                    return true;
                 })
                     ? pg_parameter_cast::value_category
                     : pg_parameter_cast::context;

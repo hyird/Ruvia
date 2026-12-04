@@ -987,6 +987,34 @@ TEST(Ruvia, redis_list_position_reverse_rank_respects_count_and_scan_bounds_agai
     });
 }
 
+TEST(Ruvia, redis_list_position_forward_rank_limits_matches_and_scan_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:list:position:forward"sv;
+        constexpr auto member = "item\0a"sv;
+        constexpr auto neighbor = "item\0b"sv;
+        (void)co_await redis.del(key);
+        (void)co_await redis.command("RPUSH", key, neighbor, member, "", member, "item", neighbor, member, "", member);
+
+        const auto expect_positions = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto positions = reply.array();
+            ASSERT_EQ(positions.size(), expected.size());
+            std::size_t i = 0;
+            for (const auto index : expected) {
+                EXPECT_EQ(positions[i++].integer(), index);
+            }
+        };
+
+        // MAXLEN counts from the head, including nonmatches and the skipped first occurrence.
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "3", "MAXLEN", "6"), {3});
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "3", "MAXLEN", "7"), {3, 6});
+        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "1", "MAXLEN", "9"), {3});
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_list_moves_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

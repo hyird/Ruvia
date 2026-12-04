@@ -1191,6 +1191,53 @@ TEST(Ruvia, response_coding_selection_uses_only_available_representations) {
     EXPECT_TRUE(brotli_selection.coding() == http_content_coding::brotli);
 }
 
+TEST(RuviaHttpPublicApi, weighted_response_coding_publishes_the_selected_representation_metadata) {
+    const auto parsed_request = parse_http1_request_message(
+        "GET /notes HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Encoding: gzip;q=0.73, br;q=0.9\r\n"
+        "accept-encoding: zstd;q=0.729, identity;q=0.2, deflate;q=0.731\r\n\r\n");
+    ASSERT_TRUE(parsed_request.complete());
+    const auto& request = parsed_request.state_.request();
+
+    // Brotli is unavailable; deflate beats the available gzip by one thousandth.
+    auto candidates = http_response_coding_candidates::identity_only();
+    candidates.include(http_content_coding::gzip).include(http_content_coding::zstd).include(http_content_coding::deflate);
+    const auto selected = ruvia::http_response_coding_selection_for(request).select(candidates);
+    ASSERT_TRUE(selected.acceptable());
+    ASSERT_EQ(selected.coding(), http_content_coding::deflate);
+
+    constexpr std::string_view plain = "Release notes for today.\nRelease notes for today.\nRelease notes for today.\n";
+    auto coded = encode_http_content(selected.coding(), plain, {.max_encoded_bytes_ = 256});
+    ASSERT_TRUE(coded.has_value());
+    const auto coded_length = coded->size();
+    ASSERT_NE(coded_length, plain.size());
+    ruvia::http_response response;
+    response.header("Content-Type", "text/plain; charset=utf-8");
+    response.header("Content-Length", std::to_string(plain.size()));
+    response.header("ETag", R"("notes-v1")");
+    response.header("Accept-Ranges", "bytes");
+    response.body(plain);
+    response.replace_body_with_content_encoding(std::move(*coded), ruvia::http_content_coding_token(selected.coding()));
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(request.known_method(), response);
+    const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, parsed_request.state_.connection_plan());
+    ruvia::http_response_head_buffer head_wire;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head_wire, head_plan)));
+    ASSERT_TRUE(head_plan.send_body());
+    std::string wire(head_wire.view());
+    wire.append(response.body());
+    const auto received = parse_wire("GET", wire);
+    const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    const auto& head = parsed->head();
+    EXPECT_EQ(head.header("Content-Encoding"), "deflate");
+    EXPECT_EQ(head.content_length(), coded_length);
+    EXPECT_EQ(head.header("Content-Type"), "text/plain; charset=utf-8");
+    EXPECT_EQ(head.header("ETag"), R"(W/"notes-v1")");
+    EXPECT_FALSE(head.header("Accept-Ranges").has_value());
+    EXPECT_EQ(decoded(http_content_coding::deflate, std::string_view(wire).substr(received.consumed_bytes()), plain.size()), plain);
+}
+
 TEST(Ruvia, response_coding_variants_publish_consistent_validators_and_vary) {
     constexpr std::string_view plain = "Hello World!\nHello World!\nHello World!\nHello World!\nHello World!\n";
     const auto gzip = gzip_compress(plain);

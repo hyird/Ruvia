@@ -477,6 +477,79 @@ TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_money_preserves_server_text_and_ownership) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT amount AS \"Invoice Total\" "
+        "FROM (VALUES (0, $1::numeric::money), (1, NULL), (2, $2::numeric::money)) AS samples(pos, amount) ORDER BY pos";
+    constexpr std::string_view positive = "$1,234,567.80";
+    constexpr std::string_view negative = "-$42.05";
+    constexpr std::string_view zero = "$0.00";
+    constexpr std::string_view column = "Invoice Total";
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET lc_monetary = 'C'");
+        const auto check_field = [](const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.is_null(), !expected);
+            EXPECT_EQ(field.value(), expected);
+        };
+        const auto check_buffered = [&](const db_rows& rows, std::string_view first, std::string_view last) {
+            ASSERT_EQ(rows.size(), 3U);
+            check_field(rows[0][column], first);
+            check_field(rows[1][column], std::nullopt);
+            check_field(rows[2][column], last);
+        };
+
+        check_buffered(co_await db.query(sql, "0", "1234567.8"), zero, positive);
+        check_buffered(co_await db.query(sql, "-42.05", "0"), negative, zero);
+        const auto retained = co_await db.query(sql, "1234567.8", "-42.05");
+        check_buffered(retained, positive, negative);
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        std::optional<std::string> owned;
+        {
+            auto stream = co_await db.query_stream(sql, "-42.05", "0");
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), std::array{column}));
+            const std::array<std::optional<std::string_view>, 3> expected{negative, std::nullopt, zero};
+            for (std::size_t pos = 0; pos < expected.size(); ++pos) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Missing streamed money row " << pos;
+                    co_return;
+                }
+                const auto& field = (*row)[column];
+                check_field(field, expected[pos]);
+                if (pos == 0) {
+                    owned = field.as<std::string>();
+                }
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+        check_buffered(co_await db.query(sql, "0", "-42.05"), zero, negative);
+        EXPECT_EQ(owned, negative);
+        check_buffered(retained, positive, negative);
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
     using namespace ruvia;
     using namespace std::chrono;

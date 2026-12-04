@@ -1364,6 +1364,35 @@ TEST(Ruvia, ChannelSendWaitWaitsForSpaceAndReturnsUndeliveredValues) {
     EXPECT_TRUE(undelivered);
 }
 
+TEST(Ruvia, ChannelRefillsToCapacityAfterDrain) {
+    using namespace ruvia;
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](worker_ref worker) -> task<void> {
+        auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 2});
+        // Buffered receives succeed even with an expired deadline, but an
+        // unexpected empty queue fails immediately instead of suspending.
+        const operation_options immediate{.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})};
+        for (const int first : {1, 3}) {
+            SCOPED_TRACE(first);
+            EXPECT_EQ(sender.send(first).status(), channel_send_status::sent);
+            EXPECT_EQ(sender.send(first + 1).status(), channel_send_status::sent);
+            EXPECT_EQ(sender.send(0).status(), channel_send_status::full);
+
+            for (const int expected : {first, first + 1}) {
+                const auto received = co_await receiver.receive(immediate);
+                EXPECT_EQ(received.status(), wait_status::value);
+                if (received.has_value()) {
+                    EXPECT_EQ(received.value(), expected);
+                }
+            }
+            EXPECT_EQ((co_await receiver.receive(immediate)).status(), wait_status::timed_out);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, ChannelCloseDrainsAcceptedMoveOnlyValues) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});

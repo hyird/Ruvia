@@ -8,19 +8,23 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 
 #include <asio.hpp>
 
+#include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/context.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_server.h"
+#include "ruvia/router.h"
 #include "ruvia/task_scope.h"
 #ifdef RUVIA_ENABLE_HTTP2
-#include "http_server_fixture.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #endif
@@ -1201,6 +1205,66 @@ TEST(Ruvia, http1_client_copies_shared_accept_fields_before_sending) {
         head.remove_prefix(line_end + 2);
     }
     EXPECT_EQ(accepted, (std::vector<std::string_view>{"text/plain;q=0.5", "text/html", "application/xhtml+xml;q=0.9", "application/json;q=0.8"}));
+}
+
+TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+    const std::string representation(4096, 'r');
+    std::vector<std::optional<std::string>> received_encodings;
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto loop = attachment.loop();
+        ruvia::router routes(loop.worker());
+        routes.add("GET", "/representation", [&](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
+            received_encodings.emplace_back(context.request().header("Accept-Encoding"));
+            co_return context.text(representation);
+        });
+        routes.freeze();
+        ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+        }},
+            {.compression_ = ruvia::compression_config{.min_bytes_ = 16}});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        const auto origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client client(loop, {.base_url_ = origin, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            auto gzip = co_await client.ref().get("/representation").header("Accept-Encoding", "gzip").configure({.decode_content_ = false}).send();
+            EXPECT_EQ(gzip.status(), ruvia::http_status::ok);
+            EXPECT_EQ(gzip.protocol_version(), ruvia::http_protocol_version::http11);
+            EXPECT_EQ(gzip.header("Content-Encoding"), "gzip");
+            const auto encoded = co_await gzip.collect_body();
+            const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, encoded.text(), {.max_decoded_bytes_ = representation.size()});
+            if (const auto* text = std::get_if<std::string>(&decoded)) {
+                EXPECT_EQ(*text, representation);
+            } else {
+                ADD_FAILURE() << "Expected a decodable gzip response";
+            }
+
+            // Replacing a field with an empty value must not remove it: RFC
+            // 9110 §12.5.3 distinguishes identity-only from no preference.
+            auto identity = co_await client.ref().get("/representation").header("Accept-Encoding", "gzip").header("accept-encoding", "").configure({.decode_content_ = false}).send();
+            EXPECT_EQ(identity.status(), ruvia::http_status::ok);
+            EXPECT_EQ(identity.protocol_version(), ruvia::http_protocol_version::http11);
+            EXPECT_FALSE(identity.header("Content-Encoding"));
+            const auto plain = co_await identity.collect_body();
+            EXPECT_EQ(plain.text(), representation);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    EXPECT_EQ(received_encodings, (std::vector<std::optional<std::string>>{"gzip", ""}));
 }
 
 TEST(Ruvia, http1_client_response_unique_header_reports_repeated_lines) {

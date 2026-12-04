@@ -187,6 +187,32 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, infers_bound_boolean_arrays_and_preserves_unknown_comparisons) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto flags = pg_expr::array({db_expr::value(false), db_expr::null()});
+        const auto false_value = db_expr::value(false).cast({.data_type_ = db_data_type::boolean});
+        const auto true_value = db_expr::value(true).cast({.data_type_ = db_data_type::boolean});
+        db_query query;
+        query.select({
+            db_expr::call("pg_typeof", {flags}).as("array_type"),
+            db_expr(false_value == pg_expr::any(flags)).as("any_match"),
+            db_expr(true_value == pg_expr::any(flags)).as("any_unknown"),
+            db_expr(true_value == pg_expr::all(flags)).as("all_false"),
+            db_expr(false_value == pg_expr::all(flags)).as("all_unknown"),
+        });
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["array_type"].value(), "boolean[]");
+            EXPECT_EQ(row["any_match"].as<bool>(), true);
+            EXPECT_TRUE(row["any_unknown"].is_null());
+            EXPECT_EQ(row["all_false"].as<bool>(), false);
+            EXPECT_TRUE(row["all_unknown"].is_null());
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, infers_bound_numeric_arrays_without_overriding_explicit_types) {
     exercise([](db_executor& db) -> task<void> {
         const auto id = db_expr::column("id", "r");

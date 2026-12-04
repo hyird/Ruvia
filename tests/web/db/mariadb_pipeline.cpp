@@ -944,6 +944,63 @@ TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepare
     });
 }
 
+TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positions) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET NAMES utf8mb4");
+
+        constexpr std::string_view text_select =
+            "SELECT CONCAT('海', '🌊') AS `水面`, UPPER('été') AS `Étiquette`, LOWER('ÉTÉ') AS `étiquette`";
+        constexpr std::string_view native_select =
+            "SELECT CONCAT('海', CAST(? AS CHAR CHARACTER SET utf8mb4)) AS `水面`, UPPER('été') AS `Étiquette`, LOWER('ÉTÉ') AS `étiquette`";
+        constexpr std::array<std::string_view, 3> names{"水面", "Étiquette", "étiquette"};
+        constexpr std::array<std::string_view, 3> values{"海🌊", "ÉTÉ", "été"};
+        const auto check_row = [&](const db_row& row) {
+            ASSERT_EQ(row.size(), names.size());
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                SCOPED_TRACE(names[i]);
+                EXPECT_EQ(row[i].type(), db_value_type::string);
+                EXPECT_EQ(row[i].value(), values[i]);
+                const auto lookup = row.find(names[i]);
+                EXPECT_EQ(lookup.status_, unique_lookup_status::found);
+                EXPECT_EQ(lookup.value_, &row[i]);
+            }
+            EXPECT_EQ(row.find("ÉTIQUETTE").status_, unique_lookup_status::absent);
+        };
+        const auto check_buffered = [&](const db_rows& rows) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), 1U);
+            check_row(rows.front());
+        };
+        {
+            SCOPED_TRACE("buffered text");
+            check_buffered(co_await db.query(text_select));
+        }
+        {
+            SCOPED_TRACE("buffered prepared");
+            check_buffered(co_await db.query(native_select, std::string_view("🌊")));
+        }
+        SCOPED_TRACE("streamed prepared");
+        auto stream = co_await db.query_stream(native_select, std::string_view("🌊"));
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_row(*row);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

@@ -518,6 +518,36 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     EXPECT_EQ(multipart_body, expected);
     EXPECT_EQ(multipart.content_length(), expected.size());
     EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, representation.length_, media_type, boundary), expected.size());
+
+    // RFC 9110 §15.3.7.2: Content-Range belongs to the parts, not the HTTP head.
+    ruvia::http_response response;
+    response.status(multipart_plan.status());
+    response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+    response.header("Content-Type", multipart.content_type());
+    response.body(std::move(multipart_body));
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+    std::string wire(head.view());
+    wire.append(response.body());
+    const auto result = ruvia::test::parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, multipart_headers);
+    const auto* parsed = result.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(parsed->head().status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(parsed->head().header("Content-Type"), "multipart/byteranges; boundary=binary-parts");
+    EXPECT_FALSE(parsed->head().header("Content-Range").has_value());
+    EXPECT_EQ(parsed->head().header("Content-Length"), std::to_string(expected.size()));
+    const auto* framing = parsed->plan().framing();
+    ASSERT_NE(framing, nullptr);
+    ruvia::http1_body_decoder decoder(*framing);
+    const auto decoded = decoder.decode(std::string_view(wire).substr(result.consumed_bytes()), {});
+    const auto* output = decoded.get_if<ruvia::decode_output>();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bytes(), expected);
+    EXPECT_EQ(result.consumed_bytes() + decoded.consumed_bytes(), wire.size());
+    EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
 }
 
 TEST(RuviaHttpPublicApi, http1_partial_response_preserves_unknown_complete_length) {
