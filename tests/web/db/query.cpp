@@ -497,6 +497,41 @@ TEST_P(pg_query_live_test, two_argument_log_accepts_direct_floating_values) {
     });
 }
 
+TEST_P(pg_query_live_test, width_bucket_keeps_integer_boundaries_exact) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto edge = std::int64_t{9007199254740992};
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto value = db_expr::value(edge + 1);
+        const auto low = db_expr::value(edge);
+        const auto high = db_expr::value(edge + 2);
+        const auto bucket = [](const db_expr& sample, const db_expr& first, const db_expr& last) {
+            return db_expr::call("pg_catalog.width_bucket", {sample, first, last, db_expr::value(2)});
+        };
+        const auto thresholds = pg_expr::array({db_expr::value(0), db_expr::value(10), db_expr::value(20)});
+        db_query query;
+        query.select({
+            bucket(value, low, high).as("ascending"),
+            bucket(value, high, low).as("descending"),
+            bucket(db_expr::value(wide - 4096), db_expr::value(wide - 8191), db_expr::value(wide)).as("unsigned"),
+            bucket(value.cast(db_data_type::double_), low, high).as("explicit_float"),
+            db_expr::call("width_bucket", {db_expr::value(15), thresholds}).as("threshold_array"),
+        });
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["ascending"].as<int>(), 2);
+                EXPECT_EQ(row["descending"].as<int>(), 2);
+                EXPECT_EQ(row["unsigned"].as<int>(), 1);
+                EXPECT_EQ(row["explicit_float"].as<int>(), 1);
+                EXPECT_EQ(row["threshold_array"].as<int>(), 2);
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();

@@ -1494,6 +1494,8 @@ PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_ag
 
 `power` 和 `pow` 对两个直接传入的整数使用 `NUMERIC` 重载，绑定和内联模式均不经双精度浮点数；显式类型转换和浮点实参仍按 PostgreSQL 的规则选择重载。
 
+`width_bucket(value, lower, upper, count)` 的值与两个边界均为直接传入的整数时，使用 `NUMERIC` 比较，避免在分桶边界附近因浮点舍入落错桶。阈值数组形式和显式数值类型保持原有语义。
+
 #### 4.6.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。

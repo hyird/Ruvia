@@ -316,6 +316,52 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dates_in_inner_lists_and_par
     EXPECT_TRUE(parser.empty());
 }
 
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_date_and_decimal_parameter_scope) {
+    using kind = ruvia::http_structured_item::kind_type;
+    using parameter = std::tuple<std::string_view, kind, std::int64_t>;
+    const std::string_view wire =
+        "(@-86400;offset=-0.125 @1659578233;offset=2.5);offset=0.04;at=@-1, @1659578234;offset=-1.25;at=@-2, @-3";
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+    std::vector<std::pair<kind, std::int64_t>> dates;
+    std::vector<std::vector<parameter>> item_params;
+    std::vector<parameter> list_params;
+    const auto collect = [](auto& params) {
+        return [&params](std::string_view key, const ruvia::http_structured_item& value) {
+            params.emplace_back(key, value.kind_, value.kind_ == kind::decimal ? value.decimal_.milli_value_ : value.integer_);
+        };
+    };
+    const auto visit_date = [&](const ruvia::http_structured_item& element, auto& list) {
+        dates.emplace_back(element.kind_, element.integer_);
+        return list.parameters(collect(item_params.emplace_back()));
+    };
+    ASSERT_TRUE(parser.inner_list(visit_date, collect(list_params)));
+    EXPECT_EQ(dates, (std::vector<std::pair<kind, std::int64_t>>{
+                         {kind::date, -86400},
+                         {kind::date, 1659578233},
+                     }));
+    EXPECT_EQ(item_params, (std::vector<std::vector<parameter>>{
+                               {{"offset", kind::decimal, -125}},
+                               {{"offset", kind::decimal, 2500}},
+                           }));
+    EXPECT_EQ(list_params, (std::vector<parameter>{
+                               {"offset", kind::decimal, 40},
+                               {"at", kind::date, -1},
+                           }));
+
+    ASSERT_TRUE(parser.consume(','));
+    parser.ows();
+    ruvia::http_structured_item item;
+    ASSERT_TRUE(parser.member(item));
+    EXPECT_EQ(item.kind_, kind::date);
+    EXPECT_EQ(item.integer_, 1659578234);
+    ASSERT_TRUE(parser.consume(','));
+    parser.ows();
+    ASSERT_TRUE(parser.member(item));
+    EXPECT_EQ(item.kind_, kind::date);
+    EXPECT_EQ(item.integer_, -3);
+    EXPECT_TRUE(parser.empty());
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) {
     using namespace std::string_view_literals;
     using kind = ruvia::http_structured_item::kind_type;

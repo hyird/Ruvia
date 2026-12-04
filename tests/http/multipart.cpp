@@ -415,6 +415,48 @@ TEST(Ruvia, multipart_preserves_field_name_case) {
     EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
+TEST(Ruvia, multipart_stream_matches_disposition_parameter_names_without_folding_values) {
+    constexpr std::string_view wire =
+        "--form\r\n"
+        "Content-Disposition: FORM-DATA; FiLeNaMe=\"Résumé + Q&A.TXT\"; NaMe=\"Final Report\"\r\n"
+        "Content-Type: Text/Plain; CHARSET=UTF-8\r\n\r\n"
+        "quarterly results\r\n"
+        "--form\r\n"
+        "Content-Disposition: form-data; NAME=ReviewStatus\r\n\r\n"
+        "Approved\r\n"
+        "--form--\r\n";
+    constexpr std::array<std::string_view, 2> names{"Final Report", "ReviewStatus"};
+    constexpr std::array<std::string_view, 2> bodies{"quarterly results", "Approved"};
+
+    ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("form")});
+    std::size_t index = 0;
+    std::string body;
+    for (const char& byte : wire) {
+        parser.feed(std::string_view(&byte, 1));
+        for (;;) {
+            const auto result = parser.poll();
+            const auto* part = result.get_if<ruvia::multipart_stream_part>();
+            if (!part) {
+                ASSERT_TRUE(result.holds<ruvia::decode_need_input>() || result.holds<ruvia::decode_complete>());
+                break;
+            }
+            ASSERT_LT(index, names.size());
+            EXPECT_EQ(part->name(), names[index]);
+            EXPECT_EQ(part->has_filename(), index == 0);
+            EXPECT_EQ(part->filename(), index == 0 ? "Résumé + Q&A.TXT" : "");
+            EXPECT_EQ(part->content_type(), index == 0 ? "Text/Plain; CHARSET=UTF-8" : "");
+            body.append(part->body());
+            if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                EXPECT_EQ(body, bodies[index]);
+                body.clear();
+                ++index;
+            }
+        }
+    }
+    EXPECT_EQ(index, names.size());
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_typed_empty_part) {
     // RFC 7578 §4.3: older senders may group files in a nested multipart/mixed
     // part. The outer parser must return the nested entity as a single payload.

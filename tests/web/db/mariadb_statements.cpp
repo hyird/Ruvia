@@ -1931,6 +1931,72 @@ TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable
     });
 }
 
+TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_null) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_text_join (id INT PRIMARY KEY, "
+            "separator_text VARCHAR(8), first_text VARCHAR(16), second_text VARCHAR(16)) "
+            "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+        (void)co_await db.execute(
+            "INSERT INTO native_text_join VALUES "
+            "(1, ' \xC2\xB7 ', ' \xC3\xA9 ', '\xE6\xBC\xA2\xF0\x9F\x8C\x8D'), "
+            "(2, '\xC2\xB7', '   ', '\xE6\xBC\xA2'), "
+            "(3, '\xC2\xB7', NULL, '\xE6\xBC\xA2'), "
+            "(4, '\xC2\xB7', NULL, NULL), "
+            "(5, NULL, ' \xC3\xA9 ', '\xE6\xBC\xA2')");
+
+        constexpr std::string_view select =
+            "SELECT CONCAT_WS(TRIM(separator_text), TRIM(first_text), second_text) AS `Joined Text`, "
+            "TRIM(first_text) AS `Trimmed Text` FROM native_text_join ORDER BY id LIMIT ?";
+        constexpr auto text_select = select.substr(0, select.rfind(" LIMIT ?"));
+        static constexpr std::array<std::string_view, 2> names{"Joined Text", "Trimmed Text"};
+        static constexpr std::array<std::array<std::optional<std::string_view>, 2>, 5> expected{{
+            {"\xC3\xA9\xC2\xB7\xE6\xBC\xA2\xF0\x9F\x8C\x8D", "\xC3\xA9"},
+            {"\xC2\xB7\xE6\xBC\xA2", ""},
+            {"\xE6\xBC\xA2", std::nullopt},
+            {"", std::nullopt},
+            {std::nullopt, "\xC3\xA9"},
+        }};
+        const auto check = [](const db_row& row, std::size_t index) -> void {
+            SCOPED_TRACE(index);
+            for (std::size_t column = 0; column < names.size(); ++column) {
+                SCOPED_TRACE(names[column]);
+                const auto& value = expected[index][column];
+                const auto& field = row[names[column]];
+                EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.value(), value);
+            }
+        };
+        const auto check_rows = [](const db_rows& rows, const auto& check_row) -> void {
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                check_row(rows[i], i);
+            }
+        };
+
+        check_rows(co_await db.query(text_select), check);
+        check_rows(co_await db.query(select, expected.size()), check);
+        auto stream = co_await db.query_stream(select, expected.size());
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before row " << i;
+                break;
+            }
+            check(*row, i);
+        }
+        if (stream.active()) {
+            EXPECT_FALSE(co_await stream.read());
+        }
+        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "2"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

@@ -1001,6 +1001,69 @@ TEST(Ruvia, http2_client_keeps_relative_content_location_on_the_post_response) {
     });
 }
 
+TEST(Ruvia, http2_client_preserves_content_language_field_lines_through_body_eof) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::array<std::string_view, 2> languages{"fr-CA, en-CA", "es-419, pt-BR"};
+    constexpr std::string_view body = "Bienvenue / Welcome\n";
+
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        const auto request = co_await peer.next_request();
+        auto& connection = peer.connection();
+        ruvia::http_response head;
+        head.header("Content-Language", languages.front());
+        head.header("Content-Type", "text/plain; charset=utf-8");
+        head.header("Content-Language", languages.back(), {.mode_ = ruvia::http_response_header_mode::append});
+        if (!std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(request.stream_id(), std::move(head))) ||
+            !co_await peer.flush()) {
+            throw std::runtime_error("scripted HTTP/2 localized response head rejected");
+        }
+        // The client sees the final headers before any DATA is sent.
+        co_await origin.wait_for_release();
+        if (connection.submit_data(request.stream_id(), body, ruvia::http2_end_stream::end_stream, body.size()).status_ != ruvia::http_data_submit_status::complete) {
+            throw std::runtime_error("scripted HTTP/2 localized response body rejected");
+        }
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    const auto expect_languages = [&](const ruvia::http_client_response& response) {
+        std::size_t index = 0;
+        for (const auto& field : response.headers()) {
+            if (field.name() == "content-language") {
+                ASSERT_LT(index, languages.size());
+                EXPECT_EQ(field.value(), languages[index++]);
+            }
+        }
+        EXPECT_EQ(index, languages.size());
+        EXPECT_EQ(response.header("Content-Language"), languages.front());
+        EXPECT_EQ(response.unique_header("Content-Language").status_, ruvia::unique_lookup_status::repeated);
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            try {
+                auto response = co_await client.ref().get("/welcome").send();
+                EXPECT_EQ(response.status(), ruvia::http_status::ok);
+                EXPECT_FALSE(response.body().complete());
+                expect_languages(response);
+
+                origin.release();
+                EXPECT_EQ(response_text(co_await response.collect_body()), body);
+                EXPECT_TRUE(response.body().complete());
+                expect_languages(response);
+            } catch (...) {
+                origin.release();
+                throw;
+            }
+        });
+    });
+}
+
 namespace ruvia::http_client_test::http_client_pool_test {
 
 void expect_continue_upload(bool accept_upload) {

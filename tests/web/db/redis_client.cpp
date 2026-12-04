@@ -1469,6 +1469,36 @@ TEST(Ruvia, redis_sorted_set_rank_removal_preserves_bytewise_order_against_live_
     });
 }
 
+TEST(Ruvia, redis_sorted_set_score_removal_updates_rank_and_cardinality_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:sorted:score-removal";
+        (void)co_await redis.del(key);
+        EXPECT_EQ(co_await redis.zadd(key, 4, "high"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 1.5, "upper"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, "tie-b"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, "tie-a"), 1);
+        EXPECT_EQ(co_await redis.zadd(key, -0.5, "lower"), 1);
+
+        const auto expect_integer = [](const ruvia::redis_value& reply, std::int64_t expected) {
+            ASSERT_TRUE(reply.is_integer());
+            EXPECT_EQ(reply.integer(), expected);
+        };
+
+        expect_integer(co_await redis.command("ZREMRANGEBYSCORE", key, "-0.5", "(1.5"), 3);
+        EXPECT_EQ(co_await redis.zcard(key), 2);
+        EXPECT_TRUE((co_await redis.command("ZRANK", key, "lower")).is_null());
+        expect_integer(co_await redis.command("ZRANK", key, "upper"), 0);
+        expect_integer(co_await redis.command("ZRANK", key, "high"), 1);
+
+        expect_integer(co_await redis.command("ZREMRANGEBYSCORE", key, "(1.5", "4"), 1);
+        EXPECT_EQ(co_await redis.zcard(key), 1);
+        EXPECT_TRUE((co_await redis.command("ZRANK", key, "high")).is_null());
+        expect_integer(co_await redis.command("ZRANK", key, "upper"), 0);
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -222,8 +222,9 @@ struct pg_function_parameter_casts final {
     std::uint32_t int4_positions_{0};
     pg_parameter_cast numeric_first_{pg_parameter_cast::context};
     bool type_ordered_value_{false};
-    pg_parameter_cast integer_pair_{pg_parameter_cast::context};
+    pg_parameter_cast integer_prefix_cast_{pg_parameter_cast::context};
     std::uint8_t binary_numeric_positions_{0};
+    std::uint8_t integer_prefix_size_{2};
 };
 
 constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
@@ -266,7 +267,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"first_value", 0b1, 0},
     pg_function_parameter_casts{"floor", 0, 0, pg_parameter_cast::numeric},
     pg_function_parameter_casts{"format", pg_after_first_argument, 0},
-    pg_function_parameter_casts{.name_ = "gcd", .integer_pair_ = pg_parameter_cast::value_category},
+    pg_function_parameter_casts{.name_ = "gcd", .integer_prefix_cast_ = pg_parameter_cast::value_category},
     pg_function_parameter_casts{"json_agg", 0b1, 0},
     pg_function_parameter_casts{"json_agg_strict", 0b1, 0},
     pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
@@ -285,7 +286,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"jsonb_object_agg_unique_strict", 0b11, 0},
     pg_function_parameter_casts{"lag", 0, 0b10},
     pg_function_parameter_casts{"last_value", 0b1, 0},
-    pg_function_parameter_casts{.name_ = "lcm", .integer_pair_ = pg_parameter_cast::value_category},
+    pg_function_parameter_casts{.name_ = "lcm", .integer_prefix_cast_ = pg_parameter_cast::value_category},
     pg_function_parameter_casts{"lead", 0, 0b10},
     pg_function_parameter_casts{"left", 0, 0b10},
     pg_function_parameter_casts{.name_ = "log", .binary_numeric_positions_ = 0b11},
@@ -297,7 +298,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"make_timestamptz", 0, 0b11111},
     pg_function_parameter_casts{"max", 0, 0, pg_parameter_cast::value_category},
     pg_function_parameter_casts{"min", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{.name_ = "mod", .integer_pair_ = pg_parameter_cast::value_category},
+    pg_function_parameter_casts{.name_ = "mod", .integer_prefix_cast_ = pg_parameter_cast::value_category},
     pg_function_parameter_casts{"mode", 0, 0, pg_parameter_cast::context, true},
     pg_function_parameter_casts{"nth_value", 0b1, 0b10},
     pg_function_parameter_casts{"ntile", 0, 0b1},
@@ -305,8 +306,8 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"num_nulls", pg_every_argument, 0},
     pg_function_parameter_casts{"percentile_disc", 0, 0, pg_parameter_cast::context, true},
     pg_function_parameter_casts{"pg_typeof", 0b1, 0},
-    pg_function_parameter_casts{.name_ = "pow", .integer_pair_ = pg_parameter_cast::numeric},
-    pg_function_parameter_casts{.name_ = "power", .integer_pair_ = pg_parameter_cast::numeric},
+    pg_function_parameter_casts{.name_ = "pow", .integer_prefix_cast_ = pg_parameter_cast::numeric},
+    pg_function_parameter_casts{.name_ = "power", .integer_prefix_cast_ = pg_parameter_cast::numeric},
     pg_function_parameter_casts{"repeat", 0, 0b10},
     pg_function_parameter_casts{"right", 0, 0b10},
     pg_function_parameter_casts{.name_ = "round", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
@@ -319,7 +320,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"to_jsonb", 0b1, 0},
     pg_function_parameter_casts{"trim_array", 0, 0b10},
     pg_function_parameter_casts{.name_ = "trunc", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
-    pg_function_parameter_casts{"width_bucket", 0, 0b1000},
+    pg_function_parameter_casts{.name_ = "width_bucket", .int4_positions_ = 0b1000, .integer_prefix_cast_ = pg_parameter_cast::numeric, .integer_prefix_size_ = 3},
 };
 
 static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_function_parameter_casts::name_));
@@ -346,16 +347,17 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
             is_numeric_or_null_value(storage.nodes_[node.args_[position]])) {
             return pg_parameter_cast::numeric;
         }
-        // One typed operand can resolve the overload. Only supply both
-        // types when neither operand provides context.
-        if (found->integer_pair_ != pg_parameter_cast::context && node.args_.size() == 2) {
+        // Resolve the integer group only when no operand supplies its own type.
+        // A trailing argument (such as a bucket count) is independent.
+        const auto prefix_size = found->integer_prefix_size_;
+        if (found->integer_prefix_cast_ != pg_parameter_cast::context && position < prefix_size && node.args_.size() >= prefix_size) {
             const auto is_integer_or_null = [&](std::size_t index) noexcept {
                 const auto& operand = storage.nodes_[index];
                 return operand.kind_ == db_node_kind::value &&
                     (is_integer_db_value_type(operand.value_.type()) || operand.value_.type() == db_value_type::null);
             };
-            if (std::ranges::all_of(node.args_, is_integer_or_null)) {
-                return found->integer_pair_;
+            if (std::ranges::all_of(node.args_.begin(), node.args_.begin() + prefix_size, is_integer_or_null)) {
+                return found->integer_prefix_cast_;
             }
         }
         const auto cast = found->numeric_first_;

@@ -84,6 +84,24 @@ TEST(RuviaHttpPublicApi, cache_age_keeps_elapsed_time_when_clock_samples_move_ba
     EXPECT_EQ(ruvia::compute_http_cache_age(headers, received - 2, received, received - 4), 13U);
 }
 
+TEST(RuviaHttpPublicApi, cache_age_reaches_max_age_despite_origin_clock_skew) {
+    constexpr std::time_t received{784111777};
+    constexpr auto sent = received - 3;
+    ruvia::http_response cached;
+    cached.header("Date", "Sun, 06 Nov 1994 08:49:42 GMT");
+    cached.header("Age", "11");
+    cached.header("Cache-Control", "max-age=20");
+    const auto lifetime = ruvia::parse_cache_control(cached).max_age();
+    ASSERT_EQ(lifetime, 20U);
+
+    // RFC 9111 §4.2.3: Date is 5 s ahead at receipt, so the initial age
+    // is 11 s of upstream age plus 3 s of response delay. Residence
+    // starts at receipt, not at Date.
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, received), 14U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, received + 5), *lifetime - 1U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, received + 6), *lifetime);
+}
+
 TEST(RuviaHttpPublicApi, cache_age_reaches_expires_lifetime_without_age_header) {
     const std::array headers{
         ruvia::http_header_view{"Expires", "Sun, 06 Nov 1994 08:50:07 GMT"},

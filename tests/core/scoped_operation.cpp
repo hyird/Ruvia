@@ -840,6 +840,55 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
+TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
+    const auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::worker_signal tick(worker);
+        int ticks = 0;
+        ruvia::worker_timer_registration timer;
+        const auto wait_for_tick = [&]() -> ruvia::task<int> {
+            // A due timer completes on a later worker turn, without a timed sleep.
+            const auto on_tick = [&](ruvia::worker_timer_status status) {
+                EXPECT_EQ(status, ruvia::worker_timer_status::expired);
+                ++ticks;
+                tick.notify();
+            };
+            if (!timer.schedule(worker, std::chrono::steady_clock::now(), on_tick)) {
+                throw std::runtime_error("worker rejected the timer");
+            }
+            co_await tick.wait();
+            co_return ticks;
+        };
+
+        int first_expirations = 0;
+        ruvia::operation_scope first;
+        first.bind_worker(worker);
+        test_scoped_capability first_capability(first, first_expirations);
+        for (const int expected : {1, 2}) {
+            EXPECT_EQ(co_await first_capability.attach(wait_for_tick()), expected);
+            EXPECT_FALSE(first.has_pending_operations());
+            EXPECT_EQ(first_expirations, 0);
+        }
+        co_await first.close_and_join();
+        EXPECT_EQ(first_expirations, 1);
+
+        int second_expirations = 0;
+        ruvia::operation_scope second;
+        second.bind_worker(worker);
+        test_scoped_capability second_capability(second, second_expirations);
+        EXPECT_EQ(co_await second_capability.attach(wait_for_tick()), 3);
+        EXPECT_FALSE(second.has_pending_operations());
+        EXPECT_EQ(second_expirations, 0);
+        co_await second.close_and_join();
+        EXPECT_EQ(second_expirations, 1);
+        EXPECT_EQ(first_expirations, 1);
+    };
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
