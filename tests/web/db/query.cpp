@@ -342,6 +342,88 @@ TEST_P(maria_query_live_test, filters_correlated_exists_and_projects_the_top_mat
     });
 }
 
+TEST_P(maria_query_live_test, pages_union_branches_by_shadowing_projection_alias) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto score = db_expr::column("score", "r");
+        const auto label = db_expr::case_when({
+            {id == 1, db_expr::value("one")},
+            {id == 2, db_expr::value("two")},
+            {id == 4, db_expr::value("ten")},
+            {id == 5, db_expr::value("two-a")},
+            {id == 6, db_expr::value("two-b")},
+        });
+        db_query left;
+        left.select({score.as("sort_score"), label.as("label")})
+            .from("query_live_rows", "r")
+            .where(id <= 5)
+            .order_by(id, order_direction::desc)
+            .limit(3);
+        db_query right;
+        right.select({score.as("right_score"), label.as("right_label")})
+            .from("query_live_rows", "r")
+            .where(id >= 2)
+            .order_by(id)
+            .limit(4)
+            .offset(1);
+
+        struct page_row final {
+            std::optional<std::int64_t> original_;
+            std::optional<std::int64_t> projected_;
+            std::optional<std::string_view> label_;
+        };
+        const auto expect_page = [](const db_rows& rows, std::initializer_list<page_row> expected) {
+            ASSERT_EQ(rows.size(), expected.size());
+            std::size_t i = 0;
+            for (const auto& row : expected) {
+                SCOPED_TRACE(i);
+                EXPECT_EQ(rows[i]["original_score"].as<std::int64_t>(), row.original_);
+                EXPECT_EQ(rows[i]["sort_score"].as<std::int64_t>(), row.projected_);
+                EXPECT_EQ(rows[i]["label"].value(), row.label_);
+                ++i;
+            }
+        };
+        constexpr page_row missing{std::nullopt, -1, std::nullopt};
+        constexpr page_row two_a{2, 2, "two-a"};
+        constexpr page_row two_b{2, 2, "two-b"};
+        constexpr page_row ten{10, std::nullopt, "ten"};
+        for (const auto operation : {db_set_operation::union_all, db_set_operation::union_}) {
+            const bool preserves_duplicates = operation == db_set_operation::union_all;
+            SCOPED_TRACE(preserves_duplicates ? "UNION ALL" : "UNION DISTINCT");
+            db_query compound;
+            compound.select({db_expr::column("sort_score", "l"), db_expr::column("label", "l")})
+                .from(left, "l")
+                .combine(operation, right);
+
+            // Reverse the nullness of the outer key relative to the source for
+            // missing scores and tens so the null sort must use the projection.
+            const auto original = db_expr::column("sort_score", "u");
+            const auto projected = db_expr::case_when({{original.is_null(), db_expr::value(-1)}, {original == 2, original}});
+            db_query page;
+            page.select({original.as("original_score"), projected.as("sort_score"), db_expr::column("label", "u")})
+                .from(std::move(compound), "u")
+                .order_by(db_expr::column("SORT_SCORE"), order_direction::asc, db_nulls_order::last)
+                .add_order_by(db_expr::column("label"))
+                .limit(2);
+
+            const auto first = co_await db.query(page);
+            page.offset(2);
+            const auto second = co_await db.query(page);
+            page.limit(std::nullopt).offset(4);
+            const auto tail = co_await db.query(page);
+            if (preserves_duplicates) {
+                expect_page(first, {missing, missing});
+                expect_page(second, {two_a, two_a});
+                expect_page(tail, {two_b, ten, ten});
+            } else {
+                expect_page(first, {missing, two_a});
+                expect_page(second, {two_b, ten});
+                expect_page(tail, {});
+            }
+        }
+    });
+}
+
 INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
 #endif
 

@@ -119,25 +119,29 @@ public:
 
     // Publish only after the delivery owner has destroyed all intermediate
     // result objects and reclaimed their moved-from storage.
-    void publish_completion() noexcept {
+    // Returns whether the root owner was still present at publication.
+    [[nodiscard]] bool publish_completion() noexcept {
         std::exception_ptr unobserved;
+        bool owner_alive;
         {
             const std::lock_guard lock(mutex_);
             if (complete_) {
                 std::terminate();
             }
             complete_ = true;
-            if (!owner_alive_ && report_failure_) {
+            owner_alive = owner_alive_;
+            if (!owner_alive && report_failure_) {
                 unobserved = failure_;
             }
         }
         completed_.notify_all();
         report(std::move(unobserved));
+        return owner_alive;
     }
 
     void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
         stage_failure(std::move(failure), report_failure);
-        publish_completion();
+        (void)publish_completion();
     }
 
     [[nodiscard]] std::exception_ptr take_failure() {
@@ -264,7 +268,13 @@ private:
         }
         task_->finish_direct_completion();
         task_.reset();
-        completion_.publish_completion();
+        if (!completion_.publish_completion()) {
+            if constexpr (!std::is_void_v<t_type>) {
+                // An abandoned result is still ours to destroy. Its destructor
+                // may schedule cleanup, so keep the retirement lease until it returns.
+                value_.reset();
+            }
+        }
     }
 
     root_task_retirement retirement_lease_;

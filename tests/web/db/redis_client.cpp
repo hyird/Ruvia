@@ -281,6 +281,128 @@ void with_live_redis_commands(exercise_type exercise) {
     }
 }
 
+std::chrono::milliseconds redis_time_milliseconds(const ruvia::redis_value& reply) {
+    const auto parts = reply.array();
+    if (parts.size() != 2) {
+        throw std::runtime_error("Redis TIME did not return seconds and microseconds");
+    }
+    const auto seconds = std::chrono::seconds(parts[0].as<std::int64_t>().value());
+    const auto microseconds = std::chrono::microseconds(parts[1].as<std::int64_t>().value());
+    return std::chrono::floor<std::chrono::milliseconds>(seconds + microseconds);
+}
+
+TEST(Ruvia, redis_absolute_expiration_and_persist_against_live_redis) {
+    using namespace std::chrono_literals;
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:absolute-expiration:\0key"sv;
+        constexpr auto binary = "a\0b"sv;
+        const auto now = std::chrono::floor<std::chrono::seconds>(redis_time_milliseconds(co_await redis.command("TIME")));
+        const auto future = now + 1h;
+        const auto past = now - 1h;
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+        EXPECT_FALSE(co_await redis.persist(key));
+        EXPECT_TRUE((co_await redis.set(key, binary)).applied());
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -1);
+
+        EXPECT_EQ((co_await redis.command("EXPIREAT", key, std::to_string(future.count()))).integer(), 1);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), (future + 0ms).count());
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>(binary));
+
+        // A sub-millisecond absolute input rounds up without losing the millisecond offset.
+        EXPECT_TRUE(co_await redis.expire_at(key, std::chrono::system_clock::time_point{future + 123ms + 1us}));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), (future + 124ms).count());
+        EXPECT_EQ((co_await redis.pttl(key)).state(), ruvia::redis_ttl_state::expiring);
+
+        const auto set = co_await redis.command("SET", key, ""sv, "PXAT", std::to_string((future + 321ms).count()));
+        EXPECT_EQ(set.string(), "OK");
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), (future + 321ms).count());
+        const std::optional<std::string> empty("");
+        EXPECT_EQ(co_await redis.get(key), empty);
+
+        EXPECT_TRUE(co_await redis.persist(key));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -1);
+        const auto persistent = co_await redis.pttl(key);
+        EXPECT_EQ(persistent.state(), ruvia::redis_ttl_state::persistent);
+        EXPECT_FALSE(persistent.remaining().has_value());
+        EXPECT_EQ(co_await redis.get(key), empty);
+        EXPECT_FALSE(co_await redis.persist(key));
+
+        const auto past_time = std::chrono::system_clock::time_point{past};
+        EXPECT_TRUE(co_await redis.expire_at(key, past_time));
+        EXPECT_FALSE((co_await redis.get(key)).has_value());
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+        const auto missing = co_await redis.pttl(key);
+        EXPECT_EQ(missing.state(), ruvia::redis_ttl_state::missing);
+        EXPECT_FALSE(missing.remaining().has_value());
+        EXPECT_FALSE(co_await redis.expire_at(key, past_time));
+
+        EXPECT_TRUE((co_await redis.set(key, binary)).applied());
+        const auto set_past = co_await redis.command("SET", key, ""sv, "PXAT", std::to_string((past + 321ms).count()));
+        EXPECT_EQ(set_past.string(), "OK");
+        EXPECT_FALSE((co_await redis.get(key)).has_value());
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+        (void)co_await redis.del(key);
+    });
+}
+
+TEST(Ruvia, redis_getex_modes_against_live_redis) {
+    using namespace std::chrono_literals;
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:getex:key"sv;
+        constexpr auto binary = "value\0tail"sv;
+        const auto now = std::chrono::floor<std::chrono::seconds>(redis_time_milliseconds(co_await redis.command("TIME")));
+        const auto future = now + 1h;
+        const auto absolute_ms = future + 789ms;
+        const auto absolute_ms_text = std::to_string(absolute_ms.count());
+        (void)co_await redis.del(key);
+
+        EXPECT_TRUE((co_await redis.command("GETEX", key, "PXAT", absolute_ms_text)).is_null());
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+        EXPECT_TRUE((co_await redis.set(key, binary)).applied());
+
+        for (const auto mode : {"EX"sv, "PX"sv}) {
+            SCOPED_TRACE(mode);
+            const auto relative = mode == "EX" ? 1h : 7200123ms;
+            const auto wire_duration = mode == "EX" ? "3600" : "7200123";
+            // Bracket the relative deadline with Redis TIME in the same transaction.
+            const auto replies = co_await redis.transaction().command("TIME").command("GETEX", key, mode, wire_duration).command("PEXPIRETIME", key).command("TIME").exec();
+            EXPECT_EQ(replies.at(1).string(), binary);
+            const auto deadline = std::chrono::milliseconds(replies.at(2).integer());
+            EXPECT_LE(redis_time_milliseconds(replies.at(0)) + relative, deadline);
+            EXPECT_LE(deadline, redis_time_milliseconds(replies.at(3)) + relative);
+        }
+
+        const auto exat = co_await redis.command("GETEX", key, "EXAT", std::to_string(future.count()));
+        EXPECT_EQ(exat.string(), binary);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), (future + 0ms).count());
+        const auto pxat = co_await redis.command("GETEX", key, "PXAT", absolute_ms_text);
+        EXPECT_EQ(pxat.string(), binary);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), absolute_ms.count());
+
+        const auto unchanged = co_await redis.command("GETEX", key);
+        EXPECT_EQ(unchanged.string(), binary);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), absolute_ms.count());
+        const auto persisted = co_await redis.command("GETEX", key, "PERSIST");
+        EXPECT_EQ(persisted.string(), binary);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -1);
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>(binary));
+
+        EXPECT_TRUE((co_await redis.set(key, ""sv)).applied());
+        // A past GETEX still returns the existing empty bulk string before deleting it.
+        const auto expired = co_await redis.command("GETEX", key, "PXAT", std::to_string((now - 1h + 789ms).count()));
+        EXPECT_EQ(expired.string(), "");
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+        EXPECT_TRUE((co_await redis.command("GETEX", key, "PERSIST")).is_null());
+        (void)co_await redis.del(key);
+    });
+}
+
 template <typename entry_type, typename scan_type>
 ruvia::task<void> check_live_redis_scan(const ruvia::redis_executor& redis, std::string_view command, std::string_view key, std::string_view match, const std::set<entry_type>& expected, bool sparse, scan_type scan) {
     SCOPED_TRACE(command);

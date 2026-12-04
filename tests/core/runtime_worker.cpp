@@ -5,8 +5,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <coroutine>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -233,6 +235,127 @@ TEST(Ruvia, WorkerRootMoveAssignmentCanTakeSourceOwnedByOldResult) {
         }
         EXPECT_FALSE(destination.valid());
     }
+}
+
+struct root_resumption final {
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+    void await_suspend(std::coroutine_handle<> continuation) {
+        suspended_.set_value(continuation);
+    }
+    void await_resume() const noexcept {}
+
+    std::promise<std::coroutine_handle<>>& suspended_;
+};
+
+task<int> resume_root_after_stop(const worker_ref& worker, std::promise<std::coroutine_handle<>>& suspended) {
+    co_await root_resumption{suspended};
+    EXPECT_TRUE(worker.is_current());
+    EXPECT_FALSE(worker.accepting());
+    co_return 42;
+}
+
+TEST(Ruvia, WorkerRuntimeStopAdmissionWaitsForStartedRootResumption) {
+    std::promise<std::coroutine_handle<>> suspended;
+    auto continuation = suspended.get_future();
+    worker_runtime runtime({.queue_capacity_ = 1});
+    const auto loop = runtime.loop();
+    auto root = loop.submit(resume_root_after_stop(loop.worker(), suspended)).take_value();
+    bool stop_admission_ran = false;
+    runtime.configure({.stop_admission_ = [&] {
+        EXPECT_TRUE(root.ready());
+        stop_admission_ran = true;
+        runtime.finalize();
+    }});
+    ASSERT_TRUE(runtime.start());
+    const auto resume = continuation.get();
+
+    runtime.request_stop();
+    EXPECT_FALSE(root.ready());
+    loop.worker().defer_resume(resume);
+    runtime.join();
+
+    EXPECT_TRUE(stop_admission_ran);
+    EXPECT_FALSE(loop.valid());
+    ASSERT_TRUE(root.ready());
+    EXPECT_EQ(std::move(root).take_value(), 42);
+}
+
+TEST(Ruvia, WorkerPoolDrainsStartedRootResumptionAfterAdmissionCloses) {
+    std::promise<std::coroutine_handle<>> suspended;
+    auto continuation = suspended.get_future();
+    event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    const auto loop = pool.loop(0);
+    auto root = loop.submit(resume_root_after_stop(loop.worker(), suspended)).take_value();
+    pool.start();
+    const auto resume = continuation.get();
+
+    pool.request_stop();
+    EXPECT_FALSE(root.ready());
+    EXPECT_EQ(loop.worker().post([] {}).status(), post_status::stopping);
+    loop.worker().defer_resume(resume);
+    pool.join();
+
+    EXPECT_FALSE(loop.valid());
+    ASSERT_TRUE(root.ready());
+    EXPECT_EQ(std::move(root).take_value(), 42);
+}
+
+task<root_assignment_result> signal_root_result(worker_signal& signal, bool& started, std::function<void()>& retirement) {
+    started = true;
+    co_await signal.wait();
+    EXPECT_TRUE(signal.worker().is_current());
+    EXPECT_FALSE(signal.worker().accepting());
+    co_return root_assignment_result(42, &retirement);
+}
+
+TEST(Ruvia, WorkerAttachmentRetiresAbandonedRootResultBeforeClosingCleanupAdmission) {
+    asio::io_context context;
+    const auto failure = std::make_exception_ptr(std::runtime_error("abandoned result cleanup failed"));
+    std::exception_ptr reported;
+    int reports = 0;
+    int retirements = 0;
+    bool started = false;
+    bool cleanup_ran = false;
+    const auto receive_failure = [&](std::exception_ptr error) {
+        ++reports;
+        reported = std::move(error);
+    };
+    event_loop_attachment attachment(context, {.blocking_pool_ = nullptr, .failure_ = receive_failure});
+    const auto loop = attachment.loop();
+    worker_signal signal(loop.worker());
+    std::function<void()> retirement = [&] {
+        EXPECT_TRUE(loop.worker().is_current());
+        ++retirements;
+        const bool scheduled = loop.defer_cleanup([&] {
+            EXPECT_TRUE(loop.worker().is_current());
+            cleanup_ran = true;
+            loop.report_failure(failure);
+        });
+        EXPECT_TRUE(scheduled);
+    };
+    auto root = std::make_optional(loop.submit(signal_root_result(signal, started, retirement)).take_value());
+    context.poll();
+    EXPECT_TRUE(started);
+
+    attachment.request_stop();
+    context.poll();
+    EXPECT_TRUE(attachment.valid());
+    EXPECT_FALSE(loop.worker().accepting());
+    EXPECT_FALSE(root->ready());
+    root.reset();
+    EXPECT_TRUE(loop.worker().defer_completion([&] {
+        signal.notify();
+        EXPECT_EQ(retirements, 0);
+    }));
+    attachment.run();
+
+    EXPECT_FALSE(attachment.valid());
+    EXPECT_EQ(retirements, 1);
+    EXPECT_TRUE(cleanup_ran);
+    EXPECT_EQ(reports, 1);
+    EXPECT_EQ(reported, failure);
 }
 
 }  // namespace ruvia::test::runtime_worker_tests

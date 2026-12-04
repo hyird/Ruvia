@@ -2263,6 +2263,90 @@ TEST(Ruvia, http3_extended_connect_request_submission_requires_negotiation_and_v
     EXPECT_FALSE(server.ended(0));
 }
 
+TEST(Ruvia, http3_extended_connect_negotiation_only_gates_its_own_tunnel_stream) {
+    constexpr ruvia::http_stream_id ordinary_stream = 0;
+    constexpr ruvia::http_stream_id tunnel_stream = 4;
+    constexpr std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    const ruvia::http_request_head_view tunnel{
+        .method_ = "CONNECT",
+        .protocol_ = "connect-udp",
+        .authority_ = "proxy.example.test",
+        .target_ = "/.well-known/masque/udp/echo.example.test/443/",
+        .headers_ = fields,
+    };
+    ruvia::test::http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.bind());
+
+    // Server SETTINGS are still in flight. The ordinary request can proceed.
+    EXPECT_EQ(peers.client_.submit_request_head(tunnel_stream, tunnel), ruvia::http_submit_status::peer_settings_pending);
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(ordinary_stream, get_request_head, true, server));
+    ASSERT_EQ(server.headers_.size(), std::size_t{1});
+    EXPECT_TRUE(server.ended(ordinary_stream));
+    EXPECT_FALSE(server.names_message(tunnel_stream));
+
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(peers.client_.submit_request_head(tunnel_stream, tunnel), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    ASSERT_EQ(server.headers_.size(), std::size_t{2});
+    const auto& head = server.headers_.back();
+    EXPECT_EQ(head.stream_id_, tunnel_stream);
+    EXPECT_EQ(head.field(":method"), "CONNECT");
+    EXPECT_EQ(head.field(":protocol"), "connect-udp");
+    EXPECT_EQ(head.field(":scheme"), "https");
+    EXPECT_EQ(head.field(":authority"), "proxy.example.test");
+    EXPECT_EQ(head.field(":path"), "/.well-known/masque/udp/echo.example.test/443/");
+    EXPECT_EQ(head.field("capsule-protocol"), "?1");
+    EXPECT_FALSE(server.ended(tunnel_stream));
+
+    // A non-200 success accepts the tunnel without affecting the ordinary
+    // response on the other stream.
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, ordinary_stream)));
+    ruvia::http_response accepted;
+    accepted.status(ruvia::http_status::created);
+    accepted.header("Capsule-Protocol", "?1");
+    ASSERT_EQ(peers.server_.submit_connect_response_head(tunnel_stream, accepted), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), std::size_t{2});
+    const auto response = std::ranges::find(client.headers_, tunnel_stream, &ruvia::test::http3_headers_record::stream_id_);
+    ASSERT_NE(response, client.headers_.end());
+    ASSERT_TRUE(response->status_.has_value());
+    EXPECT_EQ(response->status_->status(), ruvia::http_status::created);
+    EXPECT_EQ(response->field("capsule-protocol"), "?1");
+    EXPECT_FALSE(response->field("content-length").has_value());
+    EXPECT_TRUE(client.ended(ordinary_stream));
+    EXPECT_FALSE(client.ended(tunnel_stream));
+
+    // DATAGRAM capsules: type 0, length 5, context ID 0 and the UDP payload.
+    constexpr std::string_view ping("\x00\x05\x00ping", 7);
+    constexpr std::string_view pong("\x00\x05\x00pong", 7);
+    ASSERT_EQ(peers.client_.submit_data(tunnel_stream, ping).consumed_bytes_, ping.size());
+    ASSERT_TRUE(peers.to_server([&](const ruvia::http3_event& event) {
+        if (const auto* data = event.data()) {
+            EXPECT_EQ(data->kind(), ruvia::http_stream_data_kind::tunnel);
+        }
+        server(event);
+    }));
+    EXPECT_EQ(server.data(tunnel_stream), ping);
+    EXPECT_FALSE(server.ended(tunnel_stream));
+
+    ASSERT_EQ(peers.server_.submit_data(tunnel_stream, pong).consumed_bytes_, pong.size());
+    ASSERT_EQ(peers.server_.finish_stream(tunnel_stream), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client([&](const ruvia::http3_event& event) {
+        if (const auto* data = event.data()) {
+            EXPECT_EQ(data->kind(), ruvia::http_stream_data_kind::tunnel);
+        }
+        client(event);
+    }));
+    EXPECT_EQ(client.data(tunnel_stream), pong);
+    EXPECT_TRUE(client.ended(tunnel_stream));
+    EXPECT_FALSE(server.ended(tunnel_stream));
+    ASSERT_EQ(peers.client_.finish_stream(tunnel_stream), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.ended(tunnel_stream));
+}
+
 TEST(Ruvia, http3_typed_streaming_request_sends_validated_trailers_after_exact_content_length) {
     ruvia::test::http3_peers peers;
     ASSERT_TRUE(peers.bind());

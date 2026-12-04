@@ -187,7 +187,7 @@ flowchart LR
 | 已完成 | 协程到达 `final_suspend` | 是 | 结果被提取后帧随宿主回收 |
 
 - **协作式取消**：取消只能经停止令牌、`task_scope::request_stop()` 或 `operation_options::stop_token_` 请求；请求后仍必须 `co_await` 或 `join` 等待任务退出。
-- **放弃根任务**：析构未 `take_value()` 的 `root_task` 不销毁挂起帧，事件循环继续拥有任务直到完成，未观察的失败交给循环失败出口。
+- **放弃根任务**：析构未 `take_value()` 的 `root_task` 不销毁挂起帧。事件循环继续拥有任务直到完成，并在停机退役前销毁仍由循环独占的结果，使结果析构提交的 `defer_cleanup` 得以执行。未观察的失败交给循环失败出口。
 - **宿主绑定任务**：Web 请求、客户端、数据库与 Redis 等宿主通过 [`operation_scope::attach`](#api-operation-scope-h) 在协程帧前缀挂接操作域并返回同一 `task<T>`，保持全库统一单指针任务句柄（`sizeof(task<T>) == sizeof(void*)`）。
 - **冷操作等待物**：`task_scope::join_operation`、`sleep_operation`、`channel_receiver::receive_operation`、`channel_send_operation`、`one_shot_receiver::wait_operation`、`worker_signal::wait_operation`、`pool_lease_acquire_operation` 遵循同一规则：
   - **单次**：只能 `co_await` 一次，第二次抛 `std::logic_error`。

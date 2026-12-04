@@ -303,6 +303,37 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) 
     }
 }
 
+TEST(RuviaHttpPrimitives, structured_display_string_decodes_combined_field_lines) {
+    static constexpr std::string_view clean = "cafe";
+    static constexpr std::string_view escaped = "caf%c3%a9";
+    for (const auto prefix : {clean, escaped}) {
+        const auto first = std::string(R"sf(%" )sf").append(prefix);
+        const std::array headers{
+            ruvia::http_header_view{"Example-List", first},
+            ruvia::http_header_view{"Other", "ignored"},
+            ruvia::http_header_view{"example-list", R"sf(menu%22";at=@-1, ready)sf"},
+        };
+        ruvia::http_structured_parser parser{ruvia::http_structured_header_input{headers.begin(), headers.end(), "example-list"}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(parser.item(item));
+        EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::display_string);
+        EXPECT_EQ(item.text(), prefix == clean ? " cafe, menu\"" : " caf\xc3\xa9, menu\"");
+        std::optional<std::int64_t> timestamp;
+        ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+            if (key == "at" && value.kind_ == ruvia::http_structured_item::kind_type::date) {
+                timestamp = value.integer_;
+            }
+        }));
+        EXPECT_EQ(timestamp, -1);
+        ASSERT_TRUE(parser.consume(','));
+        parser.ows();
+        ASSERT_TRUE(parser.item(item));
+        EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::token);
+        EXPECT_EQ(item.text(), "ready");
+        EXPECT_TRUE(parser.empty());
+    }
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_position_and_last_value) {
     using kind = ruvia::http_structured_item::kind_type;
     const std::string_view wire = R"sf(Token/Part; flag; *opt_1.name-v=?1;expires=@-1;title=%"caf%c3%a9";flag=?0;expires=@0)sf";

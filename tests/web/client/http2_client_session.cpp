@@ -31,6 +31,7 @@
 #include "http_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
@@ -260,6 +261,24 @@ public:
         requests_.pop_front();
         co_return request;
     }
+    [[nodiscard]] asio::awaitable<std::string> read_request_body(ruvia::http_stream_id stream_id) {
+        std::string body;
+        bool ended = false;
+        const auto receive = [&](const ruvia::http2_event& event) {
+            if (const auto* data = event.data(); data != nullptr && data->stream_id() == stream_id) {
+                body.append(data->bytes());
+            }
+            if (const auto* end = event.message_end(); end != nullptr && end->stream_id() == stream_id) {
+                ended = true;
+            }
+        };
+        while (!ended) {
+            if (!co_await read(receive)) {
+                throw std::runtime_error("client ended the scripted HTTP/2 connection before request EOF");
+            }
+        }
+        co_return body;
+    }
     // Reads until the drain this side started is final and written.
     [[nodiscard]] asio::awaitable<void> finish_drain() {
         while (!connection_.drain_final() || connection_.wants_write()) {
@@ -300,7 +319,7 @@ public:
 
 private:
     // One read: feeds the core, queues request heads and writes its answers.
-    [[nodiscard]] asio::awaitable<bool> read() {
+    [[nodiscard]] asio::awaitable<bool> read(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
         if (!co_await flush()) {
             co_return false;
         }
@@ -321,6 +340,9 @@ private:
                 }
                 if (auto* request = event->request_head()) {
                     requests_.push_back(std::move(*request));
+                }
+                if (receive) {
+                    receive(*event);
                 }
             }
             if (status != ruvia::http2_feed_status::events_pending) {
@@ -759,6 +781,96 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
     };
     run_operation(worker, io, operation);
     SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
+}
+
+TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_uploads) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        (void)co_await peer.flush(std::uint8_t{1});
+        const auto reply_no_content = [&](const ruvia::http2_request_head_event& request) {
+            ruvia::http_response response;
+            response.status(ruvia::http_status::no_content);
+            const auto submitted = peer.connection().submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response));
+            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
+                throw std::runtime_error("scripted HTTP/2 204 response rejected");
+            }
+        };
+        auto bodyless = co_await peer.next_request();
+        EXPECT_EQ(bodyless.request_view().path_, "/bodyless");
+        EXPECT_TRUE(bodyless.snapshot().initial_end_stream_);
+        EXPECT_FALSE(bodyless.snapshot().declared_content_length_.has_value());
+        reply_no_content(bodyless);
+
+        auto zero = co_await peer.next_request();
+        EXPECT_EQ(zero.request_view().path_, "/zero");
+        EXPECT_FALSE(zero.snapshot().initial_end_stream_);
+        EXPECT_EQ(zero.snapshot().declared_content_length_, 0U);
+        // End the response half first. Only the producer's finish() ends the
+        // still-open request half (RFC 9113 §§5.1, 8.1).
+        reply_no_content(zero);
+        EXPECT_TRUE((co_await peer.read_request_body(zero.stream_id())).empty());
+
+        auto streamed = co_await peer.next_request();
+        EXPECT_EQ(streamed.request_view().path_, "/streamed");
+        EXPECT_FALSE(streamed.snapshot().initial_end_stream_);
+        EXPECT_EQ(streamed.snapshot().declared_content_length_, 6U);
+        origin.advance();
+        EXPECT_EQ(co_await peer.read_request_body(streamed.stream_id()), "abcdef");
+        peer.respond(std::move(streamed), "received");
+
+        auto next = co_await peer.next_request();
+        EXPECT_EQ(next.request_view().path_, "/next");
+        reply_no_content(next);
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    const auto check_eof = [](ruvia::http_client_response& response) -> ruvia::task<void> {
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_EQ(response.status(), ruvia::http_status::no_content);
+        EXPECT_FALSE((co_await response.body().read()).has_value());
+        EXPECT_TRUE(response.body().complete());
+    };
+    const auto operation = [&]() -> ruvia::task<void> {
+        auto bodyless = co_await client.ref().post("/bodyless").send();
+        co_await check_eof(bodyless);
+        const auto connection_id = bodyless.connection_info().id_;
+
+        auto zero = co_await client.ref().post("/zero").upload({.content_length_ = 0});
+        co_await zero.body().write("");
+        auto empty = co_await zero.response();
+        EXPECT_EQ(empty.connection_info().id_, connection_id);
+        co_await check_eof(empty);
+        EXPECT_TRUE(zero.body().writable());
+        EXPECT_FALSE(zero.body().complete());
+        co_await zero.body().finish();
+        EXPECT_TRUE(zero.body().complete());
+
+        auto upload = co_await client.ref().post("/streamed").upload({.content_length_ = 6});
+        co_await origin.reach(1);
+        co_await upload.body().write("abc");
+        co_await upload.body().write("def");
+        co_await upload.body().finish();
+        auto streamed = co_await upload.response();
+        EXPECT_EQ(streamed.connection_info().id_, connection_id);
+        EXPECT_EQ(streamed.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response_text(co_await streamed.collect_body()), "received");
+        EXPECT_FALSE((co_await streamed.body().read()).has_value());
+
+        auto next = co_await client.ref().post("/next").send();
+        EXPECT_TRUE(next.connection_info().reused_);
+        EXPECT_EQ(next.connection_info().id_, connection_id);
+        co_await check_eof(next);
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
 }
 
 // A stream timeout on a session that read nothing since the stream's head

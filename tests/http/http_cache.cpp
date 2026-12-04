@@ -647,6 +647,34 @@ TEST(RuviaHttpPublicApi, browser_ttl_removal_preserves_shared_and_explicit_expir
     EXPECT_TRUE(response.header("Expires").has_value());
 }
 
+TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_multiline_shared_policy_and_quoted_directives) {
+    constexpr std::string_view expires = "Wed, 21 Oct 2015 07:28:00 GMT";
+    constexpr std::string_view replaced = R"(public, extension="a\", max-age=999; b=c,  d", s-maxage=900, Immutable, max-age=0)";
+    ruvia::http_response response;
+    response.header("Cache-Control", R"(public, extension="a\", max-age=999; b=c,  d")");
+    response.header("Age", "60");
+    response.header("cache-control", "MAX-AGE=120, s-maxage=900, Immutable", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Expires", expires);
+
+    auto removal = response.headers().clone();
+    ruvia::rewrite_http_response_cache_max_age(removal, std::nullopt);
+    EXPECT_EQ(removal.header("Cache-Control"), R"(public, extension="a\", max-age=999; b=c,  d", s-maxage=900, Immutable)");
+    EXPECT_EQ(removal.header("Expires"), expires);
+    EXPECT_EQ(removal.header("Age"), "60");
+    EXPECT_EQ(removal.size(), 3U);
+
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(response.headers(), 0), replaced);
+    ruvia::rewrite_http_response_cache_max_age(response, 0);
+    EXPECT_EQ(response.header("Cache-Control"), replaced);
+    EXPECT_FALSE(response.header("Expires").has_value());
+    EXPECT_EQ(response.header("Age"), "60");
+    EXPECT_EQ(response.headers().size(), 2U);
+    const auto control = ruvia::parse_cache_control(response.headers());
+    EXPECT_EQ(control.max_age(), 0U);
+    EXPECT_EQ(control.s_maxage(), 900U);
+    EXPECT_TRUE(control.immutable());
+}
+
 TEST(RuviaHttpPublicApi, private_field_protection_rejects_without_partial_stripping) {
     ruvia::http_response response;
     response.header("X-Secret", "secret");

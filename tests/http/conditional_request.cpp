@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <ctime>
 #include <optional>
 #include <span>
@@ -74,6 +75,38 @@ TEST(Ruvia, http_date_precondition_comparisons) {
     EXPECT_TRUE(http_date_unmodified(header_value, earlier));
     EXPECT_TRUE(!http_date_unmodified(header_value, later));
     EXPECT_TRUE(http_date_unmodified("not-a-date", later));
+}
+
+TEST(RuviaHttpPublicApi, conditional_dates_compare_all_http_date_formats) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr std::time_t last_modified{784111777};
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+
+    for (const auto date : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sunday, 06-Nov-94 08:49:37 GMT"}) {
+        const std::array modified_headers{http_header_view{"If-Modified-Since", date}};
+        const std::array unmodified_headers{http_header_view{"If-Unmodified-Since", date}};
+        const std::array range_headers{http_header_view{"Range", "bytes=1-2"}, http_header_view{"If-Range", date}};
+        const auto modified = ruvia::make_http_request("GET", "/", modified_headers, {});
+        const auto unmodified = ruvia::make_http_request("PUT", "/", unmodified_headers, {});
+        const auto ranged = ruvia::make_http_request("GET", "/", range_headers, {});
+
+        for (const auto offset : {-1, 0, 1}) {
+            SCOPED_TRACE(::testing::Message() << date << ", modification offset: " << offset);
+            ruvia::http_selected_representation_metadata representation{.length_ = 10, .last_modified_ = last_modified + offset};
+            EXPECT_EQ(ruvia::plan_http_representation_response(modified, representation).status(), offset <= 0 ? http_status::not_modified : http_status::ok);
+            EXPECT_EQ(ruvia::plan_http_representation_response(unmodified, representation).status(), offset <= 0 ? http_status::ok : http_status::precondition_failed);
+
+            representation.strong_date_validator_ = true;
+            const auto plan = ruvia::plan_http_representation_response(ranged, representation, options);
+            EXPECT_EQ(plan.status(), offset == 0 ? http_status::partial_content : http_status::ok);
+            if (offset == 0) {
+                ASSERT_NE(plan.partial(), nullptr);
+                EXPECT_EQ(plan.partial()->offset_, std::uint64_t{1});
+                EXPECT_EQ(plan.partial()->length_, std::uint64_t{2});
+            }
+        }
+    }
 }
 
 TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight) {
@@ -153,6 +186,33 @@ TEST(Ruvia, http_etag_preconditions_fold_repeated_field_lines) {
     EXPECT_TRUE(existence.if_match_.present_);
     EXPECT_TRUE(existence.if_match_.matches());
     EXPECT_TRUE(existence.if_match_.wildcard_);
+}
+
+TEST(RuviaHttpPublicApi, conditional_entity_tags_compare_weak_matches_across_field_lines) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr ruvia::http_selected_representation_metadata representation{.length_ = 10, .etag_ = R"("chapter,2")"};
+    const std::array none_match{
+        http_header_view{"If-None-Match", R"("stale", W/"chapter,1")"},
+        http_header_view{"if-none-match", R"(W/"chapter,2")"},
+    };
+    const auto get = ruvia::make_http_request("GET", "/", none_match, {});
+    const auto put = ruvia::make_http_request("PUT", "/", none_match, {});
+    EXPECT_EQ(ruvia::plan_http_representation_response(get, representation).status(), http_status::not_modified);
+    EXPECT_EQ(ruvia::plan_http_representation_response(put, representation).status(), http_status::precondition_failed);
+
+    auto different = representation;
+    different.etag_ = R"("Chapter,2")";
+    EXPECT_EQ(ruvia::plan_http_representation_response(get, different).status(), http_status::ok);
+
+    for (const auto& [tag, status] : {std::pair{R"(W/"chapter,2")", http_status::precondition_failed}, std::pair{R"("chapter,2")", http_status::ok}}) {
+        const std::array if_match{
+            http_header_view{"If-Match", none_match[0].value()},
+            http_header_view{"If-Match", tag},
+        };
+        const auto request = ruvia::make_http_request("PUT", "/", if_match, {});
+        EXPECT_EQ(ruvia::plan_http_representation_response(request, representation).status(), status) << tag;
+    }
 }
 
 namespace {

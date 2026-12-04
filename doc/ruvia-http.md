@@ -9139,6 +9139,8 @@ public:
 | `validate_websocket_handshake(stream_id, request, options)` | 校验 RFC 9220 extended CONNECT WebSocket 引导：该流收到了 `:protocol websocket` 的 CONNECT 头、流保持开启且未声明内容，且 `request` 带可接受的 `Sec-WebSocket-*` 字段。`request` 只需在调用期间存活。 |
 | `submit_websocket_handshake(stream_id, request, validation, options)` | 接受经 `validate_websocket_handshake()` 接受的引导：200 头携带协商的子协议与 permessage-deflate 参数，流随后像 `submit_connect_response_head()` 一样成为隧道。成功返回 `websocket_extended_connect_negotiation`。 |
 
+**互操作限制**：nghttp3 1.19.0 会拒收 HTTP/3 客户端收到的 `204` CONNECT 响应之后的隧道 DATA；RFC 9114 §4.4 规定所有 2xx 都开启隧道。与该版本互通时，接受 CONNECT 请用 `200`。
+
 数据报、设置与扩展帧：
 
 | 成员 | 说明 |

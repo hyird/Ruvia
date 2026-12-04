@@ -294,6 +294,53 @@ TEST_P(repository_live_test, save_returns_existing_and_new_rows_for_composite_ke
         }
     });
 }
+
+TEST_P(repository_live_test, typed_returning_preserves_aliases_and_nulls_across_transactions) {
+    if (GetParam() != db_driver::postgresql) {
+        GTEST_SKIP() << "PostgreSQL supports RETURNING on INSERT, UPDATE, and DELETE";
+    }
+    exercise([](db_client& client) -> task<void> {
+        auto db = client.db();
+        constexpr fixed_string insert =
+            "INSERT INTO repo_live_baskets (tenant, id, label) VALUES (8, $1, $2) "
+            "ON CONFLICT DO NOTHING RETURNING id AS \"ItemId\", label AS \"ItemLabel\"";
+        constexpr fixed_string update =
+            "UPDATE repo_live_baskets SET label = $2 WHERE tenant = 8 AND id = $1 "
+            "RETURNING id AS \"ItemId\", label AS \"ItemLabel\"";
+        constexpr fixed_string remove =
+            "DELETE FROM repo_live_baskets WHERE tenant = 8 AND id = $1 "
+            "RETURNING id AS \"ItemId\", label AS \"ItemLabel\"";
+        const auto expect_returning = [](const db_rows& rows, std::optional<std::int64_t> id, std::optional<std::string_view> label = {}) {
+            const auto columns = rows.column_names();
+            ASSERT_EQ(columns.size(), 2u);
+            EXPECT_EQ(columns[0], "ItemId");
+            EXPECT_EQ(columns[1], "ItemLabel");
+            ASSERT_EQ(rows.size(), id ? 1u : 0u);
+            if (id) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["ItemId"].as<std::int64_t>(), id);
+                EXPECT_EQ(row["ItemLabel"].is_null(), !label.has_value());
+                EXPECT_EQ(row["ItemLabel"].as<std::string_view>(), label);
+            }
+        };
+        for (const std::int64_t id : {1, 2}) {
+            auto transaction = co_await db.begin_transaction();
+            expect_returning(co_await transaction.query<insert, db_driver::postgresql>(id, ""), id, "");
+            expect_returning(co_await transaction.query<insert, db_driver::postgresql>(id, "ignored"), std::nullopt);
+            expect_returning(co_await transaction.query<update, db_driver::postgresql>(id + 10, nullptr), std::nullopt);
+            expect_returning(co_await transaction.query<update, db_driver::postgresql>(id, nullptr), id);
+            expect_returning(co_await transaction.query<remove, db_driver::postgresql>(id), id);
+            expect_returning(co_await transaction.query<remove, db_driver::postgresql>(id), std::nullopt);
+            expect_returning(co_await transaction.query<insert, db_driver::postgresql>(id, nullptr), id);
+            if (id == 1) {
+                co_await transaction.commit();
+            } else {
+                co_await transaction.rollback();
+            }
+        }
+        expect_returning(co_await db.query<"SELECT id AS \"ItemId\", label AS \"ItemLabel\" FROM repo_live_baskets WHERE tenant = 8", db_driver::postgresql>(), 1);
+    });
+}
 #endif
 
 constexpr db_driver live_drivers[]{
