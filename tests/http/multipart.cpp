@@ -223,6 +223,42 @@ TEST(Ruvia, multipart_part_preserves_empty_filename_parameter_presence) {
     }
 }
 
+TEST(Ruvia, multipart_same_name_files_remain_distinct_in_wire_order) {
+    constexpr std::string_view wire =
+        "--upload\r\nContent-Disposition: form-data; name=files; filename=z.txt\r\n\r\nfirst\r\n"
+        "--upload\r\nContent-Disposition: form-data; name=files; filename=a.txt\r\n\r\n\r\n"
+        "--upload\r\nContent-Disposition: form-data; name=files; filename=m.txt\r\n\r\nthird\r\n"
+        "--upload--\r\n";
+    constexpr std::array filenames{std::string_view("z.txt"), std::string_view("a.txt"), std::string_view("m.txt")};
+    constexpr std::array bodies{std::string_view("first"), std::string_view{}, std::string_view("third")};
+    const auto check_part = [&](const auto& part, std::size_t index) {
+        EXPECT_EQ(part.name(), "files");
+        EXPECT_TRUE(part.has_filename());
+        EXPECT_EQ(part.filename(), filenames[index]);
+        EXPECT_EQ(part.body(), bodies[index]);
+    };
+
+    const auto parsed = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("upload")});
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), filenames.size());
+    for (std::size_t index = 0; index < filenames.size(); ++index) {
+        check_part((*parts)[index], index);
+    }
+
+    ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("upload")});
+    parser.feed(wire);
+    parser.finish_input();
+    for (std::size_t index = 0; index < filenames.size(); ++index) {
+        const auto result = parser.poll();
+        const auto* part = result.get_if<ruvia::multipart_stream_part>();
+        ASSERT_NE(part, nullptr);
+        EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
+        check_part(*part, index);
+    }
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+}
+
 TEST(Ruvia, multipart_part_header_rejects_ambiguous_disposition_parameters) {
     for (const std::string_view invalid :
         {"Content-Disposition: form-data; name=\"unterminated", "Content-Disposition: form-data; name=unquoted value", "Content-Disposition: form-data; name=field; name=shadow", "Content-Disposition: form-data; name=field; filename=a; filename=b", "Content-Disposition: form-data; name=field; x=one; X=two", "Content-Disposition: form-data; name=field; broken",

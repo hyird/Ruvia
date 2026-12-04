@@ -329,27 +329,6 @@ task<void> exercise_results(worker_ref worker_value, bool& success) {
     success = true;
 }
 
-task<void> exercise_cancellation(worker_ref worker_value, thread_gate& gate_value, ruvia::stop_source& source_value, std::atomic_bool& callable_finished, std::weak_ptr<int>& abandoned_resource, bool& success) {
-    auto owned_resource = std::make_shared<int>(12);
-    abandoned_resource = owned_resource;
-    auto result_value = co_await ruvia::run_blocking(worker_value, [&, owned_resource = std::move(owned_resource)]() mutable {
-        gate_value.started_.release();
-        gate_value.release_.acquire();
-        callable_finished.store(true, std::memory_order_release);
-        return std::move(owned_resource);
-    }, {.timeout_ = std::chrono::seconds(30), .stop_token_ = source_value.token()});
-    if (result_value.status() != blocking_status::cancelled || result_value.completed() || result_value.failed()) {
-        gate_value.release_.release();
-        co_return;
-    }
-    try {
-        static_cast<void>(std::move(result_value).take_value());
-    } catch (const ruvia::blocking_operation_rejected& error) {
-        success = error.status() == blocking_status::cancelled;
-    }
-    gate_value.release_.release();
-}
-
 // A wedged callable must not pin its caller forever: the wait has a deadline,
 // even though the pool thread stays occupied until the callable returns.
 task<void> exercise_timeout(worker_ref worker_value, thread_gate& gate_value, std::weak_ptr<int>& abandoned_resource, bool& success) {
@@ -746,31 +725,6 @@ TEST(Ruvia, blocking_pool_receiver_move_failure_is_reported) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::blocking_pool_tests::exercise_receiver_move_failure(loop.worker(), success));
     pool.join();
     EXPECT_TRUE(success);
-}
-
-TEST(Ruvia, blocking_pool_cancellation_releases_the_waiter) {
-    bool cancelled = false;
-    std::atomic_bool cancelled_callable_finished{false};
-    std::weak_ptr<int> abandoned_resource;
-    {
-        thread_gate gate;
-        ruvia::stop_source source;
-        blocking_pool pool(blocking_pool_options{.thread_count_ = 1});
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8, .blocking_pool_ = &pool});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
-        std::thread canceller([&] {
-            gate.started_.acquire();
-            source.request_stop();
-        });
-        ruvia::test::run_worker_tasks(attachment, exercise_cancellation(worker_value, gate, source, cancelled_callable_finished, abandoned_resource, cancelled));
-        canceller.join();
-        pool.join();
-    }
-    EXPECT_TRUE(cancelled);
-    EXPECT_TRUE(cancelled_callable_finished.load(std::memory_order_acquire));
-    EXPECT_TRUE(abandoned_resource.expired());
 }
 
 TEST(Ruvia, blocking_pool_timeout_releases_the_waiter) {
@@ -1414,6 +1368,58 @@ TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancell
     EXPECT_EQ(stats.running_, 0U);
     EXPECT_EQ(stats.rejected_, 1U);
     EXPECT_EQ(stats.discarded_, 0U);
+}
+
+TEST(Ruvia, blocking_pool_running_cancellation_retires_result_before_queued_handoff) {
+    ruvia::stop_source source;
+    offload_test_driver driver(1);
+    const auto worker = driver.loop_.worker();
+    auto abandoned = std::make_shared<int>(12);
+    const std::weak_ptr abandoned_resource = abandoned;
+    auto cancelled = driver.loop_.submit(ruvia::run_blocking(worker, [&driver, owned = std::move(abandoned)]() mutable {
+        EXPECT_TRUE(driver.hold_pool_thread());
+        return std::move(owned);
+    }, {.stop_token_ = source.token()}))
+                         .take_value();
+    driver.context_.poll();
+    ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+
+    auto payload = std::make_unique<int>(42);
+    const auto* const identity = payload.get();
+    auto survivor = driver.loop_.submit(ruvia::run_blocking(worker, [abandoned_resource, owned = std::move(payload)]() mutable {
+        return std::pair(abandoned_resource.expired(), std::move(owned));
+    })).take_value();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return driver.pool_.stats().queued_ == 1 || survivor.ready();
+    }));
+    ASSERT_EQ(driver.pool_.stats().queued_, 1U);
+    ASSERT_FALSE(cancelled.ready());
+
+    source.request_stop();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return cancelled.ready();
+    }));
+    auto cancelled_result = std::move(cancelled).take_value();
+    EXPECT_EQ(cancelled_result.status(), blocking_status::cancelled);
+    EXPECT_THROW(static_cast<void>(std::move(cancelled_result).take_value()), ruvia::blocking_operation_rejected);
+    // Only the waiter is released: the first callable still owns its value
+    // and holds the sole pool thread, so the accepted successor cannot start.
+    const auto still_busy = driver.pool_.stats();
+    EXPECT_EQ(still_busy.running_, 1U);
+    EXPECT_EQ(still_busy.queued_, 1U);
+    EXPECT_FALSE(abandoned_resource.expired());
+    EXPECT_FALSE(survivor.ready());
+
+    driver.release_pool();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return survivor.ready();
+    }));
+    auto result = std::move(survivor).take_value();
+    ASSERT_EQ(result.status(), blocking_status::completed);
+    const auto [abandoned_retired, value] = std::move(result).take_value();
+    EXPECT_TRUE(abandoned_retired);
+    ASSERT_EQ(value.get(), identity);
+    EXPECT_EQ(*value, 42);
 }
 
 TEST(Ruvia, blocking_pool_joined_cancellation_after_claim_waits_for_callable) {

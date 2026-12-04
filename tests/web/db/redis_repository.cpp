@@ -2131,6 +2131,72 @@ TEST(Ruvia, redis_pipeline_owns_binary_input_and_retains_ordered_replies) {
     pool.join();
 }
 
+TEST(Ruvia, redis_live_pipeline_preserves_nested_replies_and_shared_mget_order) {
+    with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr std::string_view first_key = "ruvia:qa:pipeline:first";
+        constexpr std::string_view second_key = "ruvia:qa:pipeline:second";
+        constexpr std::string_view empty_key = "ruvia:qa:pipeline:empty";
+        constexpr std::string_view missing_key = "ruvia:qa:pipeline:missing";
+        constexpr std::string_view binary_value("a\0b", 3);
+        auto redis = connected.redis();
+        auto batch = redis.pipeline();
+        batch.del(missing_key)
+            .set(first_key, binary_value)
+            .set(second_key, "second")
+            .set(empty_key, "")
+            .eval("return {17, {'', false, {}, -7}, 'tail'}")
+            .mget(second_key, missing_key, empty_key, first_key, second_key)
+            .get(first_key);
+        const auto replies = co_await std::move(batch).exec();
+
+        using values_type = std::vector<std::optional<std::string>>;
+        values_type forwards;
+        values_type backwards;
+        auto read_forwards = [&]() -> ruvia::task<void> {
+            forwards = co_await redis.mget(first_key, missing_key, empty_key, second_key, first_key);
+        };
+        auto read_backwards = [&]() -> ruvia::task<void> {
+            backwards = co_await redis.mget(second_key, empty_key, missing_key, first_key);
+        };
+        ruvia::task_scope readers(connected.worker());
+        readers.spawn(read_forwards());
+        readers.spawn(read_backwards());
+        co_await readers.join();
+        (void)co_await redis.del(first_key, second_key, empty_key);
+
+        EXPECT_EQ(forwards, (values_type{std::string(binary_value), std::nullopt, "", "second", std::string(binary_value)}));
+        EXPECT_EQ(backwards, (values_type{"second", "", std::nullopt, std::string(binary_value)}));
+
+        const auto check_batch = [&] {
+            ASSERT_EQ(replies.size(), 7U);
+            EXPECT_TRUE(replies[0].is_integer());
+            EXPECT_EQ(replies[1].string(), "OK");
+            EXPECT_EQ(replies[2].string(), "OK");
+            EXPECT_EQ(replies[3].string(), "OK");
+            const auto nested = replies[4].array();
+            ASSERT_EQ(nested.size(), 3U);
+            EXPECT_EQ(nested[0].integer(), 17);
+            const auto children = nested[1].array();
+            ASSERT_EQ(children.size(), 4U);
+            EXPECT_EQ(children[0].string(), "");
+            EXPECT_TRUE(children[1].is_null());
+            EXPECT_TRUE(children[2].array().empty());
+            EXPECT_EQ(children[3].integer(), -7);
+            EXPECT_EQ(nested[2].string(), "tail");
+
+            const auto multi = replies[5].array();
+            ASSERT_EQ(multi.size(), 5U);
+            EXPECT_EQ(multi[0].string(), "second");
+            EXPECT_TRUE(multi[1].is_null());
+            EXPECT_EQ(multi[2].string(), "");
+            EXPECT_EQ(multi[3].string(), binary_value);
+            EXPECT_EQ(multi[4].string(), "second");
+            EXPECT_EQ(replies[6].string(), binary_value);
+        };
+        check_batch();
+    });
+}
+
 TEST(Ruvia, redis_pipeline_barriers_follow_writes_on_the_same_connection_and_drain_command_errors) {
     for (const auto mode : {redis_peer::mode_type::barrier_success, redis_peer::mode_type::barrier_error}) {
         redis_peer peer(mode);

@@ -930,6 +930,93 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     }
 }
 
+TEST(Ruvia, db_postgresql_live_read_only_repeatable_read_snapshot_survives_savepoint_release) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view text(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, text.data() + text.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    const db_config config{.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(5)};
+    db_client writer_client(attachment.loop(), config);
+    db_client reader_client(attachment.loop(), config);
+    test::drive_backend_client(attachment, writer_client, [&](db_client& connected_writer) -> task<void> {
+        const auto writer = connected_writer.db();
+        const auto writer_backend = co_await writer.query("SELECT pg_backend_pid() AS pid");
+        const auto writer_pid = writer_backend.front()["pid"].as<int>().value();
+        // A permanent relation is visible to both sessions; the writer's PID isolates concurrent runs.
+        const auto table = "public.ruvia_snapshot_" + std::to_string(writer_pid);
+        const auto select = "SELECT value, pg_backend_pid() AS pid, current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') = 'on' AS read_only FROM " + table;
+        const auto update = "UPDATE " + table + " SET value = $1";
+        (void)co_await writer.execute("CREATE TABLE " + table + " AS SELECT 10 AS value");
+
+        auto check_snapshot = [&](db_client& connected_reader) -> task<void> {
+            const auto db = connected_reader.db();
+            (void)co_await db.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE");
+            const auto reader_backend = co_await db.query("SELECT pg_backend_pid() AS pid");
+            const auto reader_pid = reader_backend.front()["pid"].as<int>().value();
+            EXPECT_NE(reader_pid, writer_pid);
+            const auto expect_row = [reader_pid](const db_rows& rows, int value, std::string_view isolation, bool read_only) {
+                ASSERT_EQ(rows.size(), 1U);
+                const auto& row = rows.front();
+                EXPECT_EQ(row["value"].as<int>(), value);
+                EXPECT_EQ(row["pid"].as<int>(), reader_pid);
+                EXPECT_EQ(row["isolation"].as<std::string_view>(), isolation);
+                EXPECT_EQ(row["read_only"].as<bool>(), read_only);
+            };
+
+            auto snapshot = co_await db.begin_transaction({.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
+            expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
+            co_await snapshot.savepoint("before_write");
+            try {
+                (void)co_await snapshot.execute(update, 99);
+                ADD_FAILURE() << "PostgreSQL allowed an update in a read-only transaction";
+            } catch (const db_error& failure) {
+                EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+                EXPECT_EQ(failure.driver(), db_driver::postgresql);
+                EXPECT_EQ(failure.sql_state(), "25006");
+            }
+            co_await snapshot.rollback_to_savepoint("before_write");
+
+            auto change = co_await writer.begin_transaction();
+            EXPECT_EQ((co_await change.execute(update, 20)).affected_rows(), 1U);
+            co_await change.commit();
+            EXPECT_FALSE(change.active());
+
+            co_await snapshot.release_savepoint("before_write");
+            expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
+            co_await snapshot.commit();
+            EXPECT_FALSE(snapshot.active());
+
+            auto fresh = co_await db.begin_transaction();
+            expect_row(co_await fresh.query(select), 20, "read committed", false);
+            EXPECT_EQ((co_await fresh.execute(update, 30)).affected_rows(), 1U);
+            expect_row(co_await fresh.query(select), 30, "read committed", false);
+            co_await fresh.rollback();
+            EXPECT_FALSE(fresh.active());
+            expect_row(co_await db.query(select), 20, "read committed", false);
+        };
+
+        std::exception_ptr failure;
+        try {
+            co_await test::exercise_backend_client(reader_client, check_snapshot);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await writer.execute("DROP TABLE " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_commit_reports_a_server_rollback_and_releases_the_lease) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;

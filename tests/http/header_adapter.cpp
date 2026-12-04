@@ -13,9 +13,19 @@
 #include <utility>
 #include <vector>
 
+#include "content_decoding_fixture.h"
+#include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response_headers.h"
+
+#if defined(RUVIA_ENABLE_HTTP2)
+#include <variant>
+
+#include "ruvia/http2_connection.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_body.h"
+#endif
 
 namespace {
 
@@ -119,6 +129,26 @@ private:
 
 static_assert(ruvia::http_header_field_range<packed_fields>);
 static_assert(!std::ranges::contiguous_range<packed_fields>);
+
+constexpr std::array localized_response_fields{
+    ruvia::http_header_view{"content-language", "fr-CA,\t en-GB"},
+    ruvia::http_header_view{"content-type", R"(text/plain ; charset="utf-8")"},
+    ruvia::http_header_view{"content-language", "es-419, zh-Hant-TW"},
+};
+
+void expect_localized_response_fields(const ruvia::http_client_response_head& head) {
+    std::size_t index = 0;
+    for (const auto& field : head.headers()) {
+        if (!ruvia::http_ascii_equals_ignore_case(field.name(), "content-language") && !ruvia::http_ascii_equals_ignore_case(field.name(), "content-type")) {
+            continue;
+        }
+        ASSERT_LT(index, localized_response_fields.size());
+        const auto& expected = localized_response_fields[index++];
+        EXPECT_TRUE(ruvia::http_ascii_equals_ignore_case(field.name(), expected.name()));
+        EXPECT_EQ(field.value(), expected.value());
+    }
+    EXPECT_EQ(index, localized_response_fields.size());
+}
 
 }  // namespace
 
@@ -331,3 +361,42 @@ TEST(RuviaHttpPublicApi, transferred_header_block_keeps_list_and_cookie_lines_in
     EXPECT_EQ(destination.header("Vary"), "Accept-Encoding");
     EXPECT_EQ(destination.header("X-Legacy"), "a\tb-opaque-\xE9");
 }
+
+TEST(RuviaHttpPublicApi, http1_client_preserves_content_language_list_lines_in_wire_order) {
+    const auto parsed = ruvia::test::parse_wire("HEAD",
+        "HTTP/1.1 200 OK\r\n"
+        "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+        "Content-Language: \tfr-CA,\t en-GB \t\r\n"
+        "Content-Type: text/plain ; charset=\"utf-8\"\r\n"
+        "content-language:\tes-419, zh-Hant-TW\r\n\r\n");
+    const auto* head = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(head, nullptr);
+    expect_localized_response_fields(head->head());
+}
+
+#if defined(RUVIA_ENABLE_HTTP2)
+TEST(RuviaHttpPublicApi, http2_client_preserves_content_language_list_lines_in_wire_order) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({});
+    auto server = ruvia::http2_connection::server({});
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+
+    const auto request = client.submit_request_head({.method_ = "HEAD", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
+    const auto* stream_id = std::get_if<ruvia::http_stream_id>(&request);
+    ASSERT_NE(stream_id, nullptr);
+    relay.transfer(client, server);
+
+    ruvia::http_response response;
+    response.header("Content-Language", localized_response_fields[0].value());
+    response.header("Content-Type", localized_response_fields[1].value());
+    response.header("content-language", localized_response_fields[2].value(), {.mode_ = ruvia::http_response_header_mode::append});
+    const auto submitted = server.submit_response_head(*stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted));
+    relay.transfer(server, client);
+
+    const auto event = client.next_event();
+    ASSERT_TRUE(event && event->response_head());
+    expect_localized_response_fields(event->response_head()->head());
+}
+#endif

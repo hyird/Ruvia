@@ -962,6 +962,89 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable_results) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_unsigned_keys (id BIGINT UNSIGNED PRIMARY KEY, "
+            "amount DECIMAL(30, 10), flags BIT(64), marker BINARY(4))");
+        constexpr auto signed_max = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+        constexpr auto unsigned_max = (std::numeric_limits<std::uint64_t>::max)();
+        struct expected_row {
+            std::uint64_t id_;
+            std::string_view id_text_;
+            std::optional<std::string_view> amount_;
+            std::uint64_t flags_;
+            std::string_view flag_bytes_;
+        };
+        constexpr std::array<expected_row, 5> expected{{
+            {0, "0", "0.0000000000", 0, std::string_view("\0\0\0\0\0\0\0\0", 8)},
+            {signed_max, "9223372036854775807", "-9223372036854775807.0000000001", 1, std::string_view("\0\0\0\0\0\0\0\x01", 8)},
+            {signed_max + 1, "9223372036854775808", std::nullopt, 0, {}},
+            {unsigned_max - 1, "18446744073709551614", "18446744073709551614.0000000001", signed_max + 1, std::string_view("\x80\0\0\0\0\0\0\0", 8)},
+            {unsigned_max, "18446744073709551615", "18446744073709551615.0000000000", unsigned_max, "\xff\xff\xff\xff\xff\xff\xff\xff"},
+        }};
+        for (const auto& row : expected) {
+            if (row.amount_) {
+                (void)co_await db.execute("INSERT INTO prepared_unsigned_keys VALUES (?, ?, ?, 'x')", row.id_, *row.amount_, row.flags_);
+            } else {
+                (void)co_await db.execute("INSERT INTO prepared_unsigned_keys VALUES (?, NULL, NULL, NULL)", row.id_);
+            }
+        }
+
+        constexpr std::string_view select = "SELECT id AS item_id, amount, flags, marker FROM prepared_unsigned_keys WHERE id = ?";
+        constexpr std::array<std::string_view, 4> names{"item_id", "amount", "flags", "marker"};
+        const auto check = [](const db_row& row, const expected_row& expected_value) {
+            const auto& id = row["item_id"];
+            EXPECT_EQ(id.type(), db_value_type::unsigned_value);
+            EXPECT_EQ(id.as<std::uint64_t>(), expected_value.id_);
+            EXPECT_EQ(id.value(), expected_value.id_text_);
+            if (expected_value.id_ > signed_max) {
+                EXPECT_THROW((void)id.as<std::int64_t>(), conversion_error);
+            }
+            if (!expected_value.amount_) {
+                for (const auto name : {"amount", "flags", "marker"}) {
+                    EXPECT_TRUE(row[name].is_null()) << name;
+                    EXPECT_FALSE(row[name].value()) << name;
+                }
+                return;
+            }
+            EXPECT_EQ(row["amount"].type(), db_value_type::string);
+            EXPECT_EQ(row["amount"].value(), expected_value.amount_);
+            EXPECT_EQ(row["flags"].type(), db_value_type::bytes);
+            EXPECT_EQ(row["flags"].value(), expected_value.flag_bytes_);
+            EXPECT_EQ(row["marker"].type(), db_value_type::bytes);
+            EXPECT_EQ(row["marker"].value(), std::string_view("x\0\0\0", 4));
+        };
+        for (const auto& row : expected) {
+            SCOPED_TRACE(row.id_);
+            const auto rows = co_await db.query(select, row.id_);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), 1U);
+            if (rows.size() == 1) {
+                check(rows.front(), row);
+            }
+        }
+        const auto buffered_status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        EXPECT_EQ(mariadb_statement_test::values(buffered_status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "10", "Com_stmt_prepare", "3"}));
+
+        for (const auto& row : expected) {
+            SCOPED_TRACE(row.id_);
+            auto stream = co_await db.query_stream(select, row.id_);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            if (const auto streamed = co_await stream.read()) {
+                check(*streamed, row);
+                EXPECT_FALSE(co_await stream.read());
+            } else {
+                ADD_FAILURE() << "Prepared stream did not find the indexed key";
+            }
+        }
+        const auto streamed_status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        EXPECT_EQ(mariadb_statement_test::values(streamed_status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "15"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

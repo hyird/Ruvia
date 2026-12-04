@@ -261,6 +261,38 @@ TEST(RuviaHttpPublicApi, content_decoder_concatenates_only_gzip_and_zstd) {
     }
 }
 
+TEST(RuviaHttpPublicApi, content_decoder_skips_zstd_metadata_between_fragmented_frames) {
+    // RFC 8878 §3.1.2: little-endian magic and payload length, then metadata.
+    constexpr std::string_view metadata("\x50\x2a\x4d\x18\x04\x00\x00\x00note", 12);
+    constexpr std::string_view empty_metadata("\x5f\x2a\x4d\x18\x00\x00\x00\x00", 8);
+    const auto first = zstd_compress("first-");
+    const auto empty = zstd_compress({});
+    const auto last = zstd_compress("second");
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(empty.empty());
+    ASSERT_FALSE(last.empty());
+    std::string wire(metadata);
+    wire.append(first).append(empty_metadata).append(empty).append(last).append(metadata);
+    EXPECT_EQ(decoded(http_content_coding::zstd, wire, 12), "first-second");
+
+    ruvia::http_content_decoder decoder(http_content_coding::zstd, {.max_decoded_bytes_ = 12});
+    std::string output;
+    for (const char& byte : wire) {
+        ASSERT_FALSE(append_content_decoded(decoder, std::string_view(&byte, 1), output, 1).has_value());
+    }
+    EXPECT_EQ(output, "first-second");
+    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+    EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
+
+    ruvia::http_content_decoder metadata_only(http_content_coding::zstd, {.max_decoded_bytes_ = 0});
+    output.clear();
+    for (const char& byte : empty_metadata) {
+        ASSERT_FALSE(append_content_decoded(metadata_only, std::string_view(&byte, 1), output, 1).has_value());
+    }
+    EXPECT_TRUE(output.empty());
+    EXPECT_TRUE(metadata_only.finish_input().holds<ruvia::decode_complete>());
+}
+
 TEST(RuviaHttpPublicApi, content_decoder_consumes_every_gzip_member_through_eof) {
     using namespace std::string_view_literals;
     constexpr auto empty_member =
@@ -795,32 +827,63 @@ TEST(Ruvia, http_content_encoder_accepts_empty_flushes_between_chunks) {
     }
 }
 
-TEST(RuviaHttpPublicApi, content_encoder_gzip_flush_exposes_pending_input_before_finish) {
+TEST(RuviaHttpPublicApi, content_encoder_flush_exposes_pending_input_before_finish) {
     constexpr std::string_view prefix = "before:";
+    constexpr std::string_view tail = ":after";
     std::string plain(prefix);
-    plain.append(32 * 1024 + 17, 's');
-    http_content_encoder encoder(http_content_coding::gzip, {.compression_level_ = 0});
-    ruvia::http_content_decoder decoder(http_content_coding::gzip, {.max_decoded_bytes_ = plain.size()});
-    std::string encoded;
-    std::string output;
+    std::uint32_t random = 0x12345678;
+    for (std::size_t i = 0; i < 256 * 1024 + 17; ++i) {
+        random = random * 1664525U + 1013904223U;
+        plain.push_back(static_cast<char>(random >> 24));
+    }
+    for (const auto coding : {http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}) {
+        SCOPED_TRACE(ruvia::http_content_coding_token(coding));
+        http_content_encoder encoder(coding, {.compression_level_ = coding == http_content_coding::gzip ? std::optional{0} : std::nullopt});
+        ruvia::http_content_decoder decoder(coding, {.max_decoded_bytes_ = plain.size() + tail.size()});
+        std::string encoded;
+        std::string output;
 
-    encoder.write(prefix, encoded);
-    encoder.write({}, encoded, true);
-    ASSERT_FALSE(append_content_decoded(decoder, encoded, output, 17).has_value());
-    EXPECT_EQ(output, prefix);
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+        encoder.write(prefix, encoded);
+        encoder.write({}, encoded, true);
+        ASSERT_FALSE(append_content_decoded(decoder, encoded, output, 17).has_value());
+        EXPECT_EQ(output, prefix);
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
 
-    encoded.clear();
-    encoder.write(std::string_view(plain).substr(prefix.size()), encoded, true);
-    ASSERT_FALSE(append_content_decoded(decoder, encoded, output, 17).has_value());
-    EXPECT_EQ(output, plain);
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+        encoded.clear();
+        encoder.write(std::string_view(plain).substr(prefix.size()), encoded, true);
+        for (std::size_t offset = 0; offset < encoded.size(); offset += 97) {
+            ASSERT_FALSE(append_content_decoded(decoder, std::string_view(encoded).substr(offset, 97), output, 17).has_value());
+        }
+        EXPECT_EQ(output, plain);
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
 
-    encoded.clear();
-    encoder.finish(encoded);
-    ASSERT_FALSE(append_content_decoded(decoder, encoded, output, 17).has_value());
-    EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
-    EXPECT_EQ(output, plain);
+        encoded.clear();
+        encoder.write(tail, encoded);
+        encoder.finish(encoded);
+        ASSERT_FALSE(append_content_decoded(decoder, encoded, output, 17).has_value());
+        EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
+        EXPECT_EQ(output, plain + std::string(tail));
+    }
+}
+
+TEST(RuviaHttpPublicApi, content_encoder_finishes_an_empty_stream_after_flushes) {
+    for (const auto coding : {http_content_coding::brotli, http_content_coding::zstd}) {
+        SCOPED_TRACE(ruvia::http_content_coding_token(coding));
+        http_content_encoder encoder(coding);
+        std::string encoded;
+        encoder.write({}, encoded, true);
+        encoder.write({}, encoded, true);
+        encoder.finish(encoded);
+        ASSERT_FALSE(encoded.empty());
+
+        ruvia::http_content_decoder decoder(coding, {.max_decoded_bytes_ = 0});
+        std::string output;
+        for (const char& byte : encoded) {
+            ASSERT_FALSE(append_content_decoded(decoder, std::string_view(&byte, 1), output, 1).has_value());
+        }
+        EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
+        EXPECT_TRUE(output.empty());
+    }
 }
 
 TEST(Ruvia, http_brotli_decode_checks_limits_and_complete_stream_after_output_blocks) {
@@ -1402,6 +1465,40 @@ TEST(Ruvia, content_encoding_field_lines_fold_in_order_ignoring_other_fields) {
     for (std::size_t i = 0; i < expected.size(); ++i) {
         EXPECT_TRUE(stacked.codings()[i] == expected[i]);
     }
+}
+
+TEST(RuviaHttpPublicApi, content_decoding_reverses_brotli_and_zstd_under_fragmented_consumption) {
+    const std::string plain = std::string(1024, 'x') + " stacked content";
+    const auto inner_wire = brotli_compress(plain);
+    ASSERT_GT(inner_wire.size(), 1U);
+    const auto inner = std::string_view(inner_wire);
+    const auto first = zstd_compress(inner.substr(0, inner.size() / 2));
+    const auto second = zstd_compress(inner.substr(inner.size() / 2));
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(second.empty());
+    const auto wire = first + second;
+
+    const auto field = parse_http_content_coding("br, zstd");
+    ASSERT_EQ(field.codings().size(), 2U);
+    const auto options = ruvia::http_content_decode_options{.max_decoded_bytes_ = plain.size()};
+    const auto buffered = decode_http_content(field.codings(), wire, options);
+    ASSERT_TRUE(std::holds_alternative<std::string>(buffered));
+    EXPECT_EQ(std::get<std::string>(buffered), plain);
+
+    ruvia::http_content_decoder outer(field.codings().back(), options);
+    ruvia::http_content_decoder inner_decoder(field.codings().front(), options);
+    std::string output;
+    std::string intermediate;
+    for (const char& byte : wire) {
+        intermediate.clear();
+        ASSERT_FALSE(append_content_decoded(outer, std::string_view(&byte, 1), intermediate, 1).has_value());
+        for (const char& decoded_byte : intermediate) {
+            ASSERT_FALSE(append_content_decoded(inner_decoder, std::string_view(&decoded_byte, 1), output, 1).has_value());
+        }
+    }
+    EXPECT_TRUE(outer.finish_input().holds<ruvia::decode_complete>());
+    EXPECT_TRUE(inner_decoder.finish_input().holds<ruvia::decode_complete>());
+    EXPECT_EQ(output, plain);
 }
 
 namespace {

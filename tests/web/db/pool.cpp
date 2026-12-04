@@ -1019,7 +1019,9 @@ protected:
     }
 
     ruvia::db_migration_report migrate(std::span<const ruvia::db_migration> plan) const {
-        return ruvia::db_migrator::run(config_, plan, {.table_ = "ruvia_test_lifecycle_history", .lock_timeout_ = std::chrono::seconds(2)}, {.timeout_ = std::chrono::seconds(5)});
+        // DDL on the real server may wait on storage; the test checks migration
+        // order and persistence, not the latency of an uncontended statement.
+        return ruvia::db_migrator::run(config_, plan, {.table_ = "ruvia_test_lifecycle_history", .lock_timeout_ = std::chrono::seconds(2)}, {.timeout_ = std::chrono::seconds(30)});
     }
 
     void expect_report(std::span<const ruvia::db_migration> plan, std::initializer_list<std::string_view> applied, std::initializer_list<std::string_view> skipped) const {
@@ -1065,7 +1067,7 @@ protected:
         });
     }
 
-    ruvia::db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .database_ = "ruvia", .command_timeout_ = std::chrono::seconds(2)};
+    ruvia::db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .database_ = "ruvia"};
 
 private:
     std::string_view drop_sql_;
