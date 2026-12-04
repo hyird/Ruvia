@@ -139,6 +139,27 @@ TEST(RuviaHttpPublicApi, proxy_target_from_request_preserves_empty_query) {
     }
 }
 
+TEST(RuviaHttpPublicApi, proxy_asterisk_form_applies_only_to_options_with_no_path_or_query) {
+    struct target_case final {
+        std::string_view method_;
+        std::string_view absolute_;
+        std::string_view forwarded_;
+    };
+    constexpr target_case cases[]{
+        {"OPTIONS", "http://example.test:8080", "*"},
+        {"OPTIONS", "http://example.test:8080/", "/"},
+        {"OPTIONS", "http://example.test:8080?", "/?"},
+        {"OPTIONS", "http://example.test:8080/?mode=status", "/?mode=status"},
+        {"options", "http://example.test:8080", "/"},
+    };
+    for (const auto& [method, absolute, forwarded] : cases) {
+        SCOPED_TRACE(absolute);
+        EXPECT_EQ(ruvia::normalize_http_proxy_request_target(method, absolute), forwarded);
+        const auto request = ruvia::make_http_request(method, absolute);
+        EXPECT_EQ(ruvia::normalize_http_proxy_request_target(request), forwarded);
+    }
+}
+
 TEST(RuviaHttpPublicApi, connection_nominations_borrow_original_bytes_and_report_terminal_failures) {
     std::string input = "X-Mixed-Case, x-mixed-case, close";
     auto nominated = ruvia::parse_http_connection_nominated_fields(input);

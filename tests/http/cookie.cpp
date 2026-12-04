@@ -1083,3 +1083,28 @@ TEST(RuviaHttpPublicApi, cookie_jar_orders_equal_paths_by_original_session_cooki
     EXPECT_EQ(jar.format_cookie_header("/Account?next=/Other/view", true, now), "sid=updated; theme=dark; layout=grid");
     EXPECT_EQ(jar.format_cookie_header("/Account/receipt", true, now), "view=detail; sid=updated; theme=dark; layout=grid");
 }
+
+TEST(RuviaHttpPublicApi, cookie_jar_orders_and_expires_same_name_cookies_by_path) {
+    using namespace std::chrono;
+    const auto start = sys_days{year{2024} / January / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=blue; Path=/; Max-Age=12", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=green; Max-Age=10", start + seconds{1}));
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "layout=grid", start + seconds{2}));
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=gold; Path=/shop/item; Max-Age=3", start + seconds{3}));
+
+    // The explicit path replaces the default-path cookie without moving it after layout.
+    const auto updated = start + seconds{4};
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=red; Path=/shop; Max-Age=4", updated));
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, updated), "color=gold; color=red; layout=grid; color=blue");
+    EXPECT_EQ(jar.format_cookie_header("/shop/items", true, updated), "color=red; layout=grid; color=blue");
+    EXPECT_EQ(jar.format_cookie_header("/home", true, updated), "color=blue");
+
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{6}), "color=red; layout=grid; color=blue");
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{8}), "layout=grid; color=blue");
+
+    // Recreating the expired path starts a new creation time.
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=purple", start + seconds{9}));
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{9}), "layout=grid; color=purple; color=blue");
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{12}), "layout=grid; color=purple");
+}

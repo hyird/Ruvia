@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -320,6 +321,87 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
             check_error.template operator()<double>(row["nan"], conversion_error::code_type::invalid_format);
         }
         const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+    });
+}
+
+TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array<std::string_view, 2> names{"Sensor Reading", "Reading Bits"};
+    // float8send exposes PostgreSQL's native scalar encoding as bytea.
+    constexpr std::string_view select =
+        "SELECT reading AS \"Sensor Reading\", pg_catalog.float8send(reading) AS \"Reading Bits\" "
+        "FROM (VALUES (1, $1::float8), (2, NULL::float8), (3, $2::float8)) AS samples(pos, reading) ORDER BY pos";
+    struct sample final {
+        double value_;
+        std::array<std::byte, 8> bits_;
+    };
+    constexpr sample finite{1.25, {std::byte{0x3f}, std::byte{0xf4}}};
+    constexpr sample negative_zero{-0.0, {std::byte{0x80}}};
+    constexpr sample positive_zero{0.0, {}};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_row = [&](const db_row& row, const sample* expected) {
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& reading = row[names[0]];
+            const auto& binary = row[names[1]];
+            const auto value = reading.as<double>();
+            const auto bits = binary.bytes();
+            if (expected == nullptr) {
+                EXPECT_TRUE(reading.is_null());
+                EXPECT_TRUE(binary.is_null());
+                EXPECT_EQ(value, std::nullopt);
+                EXPECT_EQ(bits, std::nullopt);
+                return;
+            }
+            EXPECT_EQ(binary.type(), db_value_type::bytes);
+            ASSERT_TRUE(value.has_value());
+            EXPECT_EQ(*value, expected->value_);
+            EXPECT_EQ(std::signbit(*value), std::signbit(expected->value_));
+            EXPECT_TRUE(bits && std::ranges::equal(*bits, expected->bits_));
+        };
+        const auto check_buffered = [&](const db_rows& rows, const sample& first, const sample& last) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), 3U);
+            check_row(rows[0], &first);
+            check_row(rows[1], nullptr);
+            check_row(rows[2], &last);
+        };
+
+        check_buffered(co_await db.query(select, finite.value_, positive_zero.value_), finite, positive_zero);
+        check_buffered(co_await db.query(select, negative_zero.value_, finite.value_), negative_zero, finite);
+
+        auto stream = co_await db.query_stream(select, finite.value_, negative_zero.value_);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (const auto* expected : std::array<const sample*, 3>{&finite, nullptr, &negative_zero}) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Stream ended before all three readings";
+                co_return;
+            }
+            check_row(*row, expected);
+        }
+        EXPECT_FALSE(co_await stream.read());
+
+        check_buffered(co_await db.query(select, positive_zero.value_, negative_zero.value_), positive_zero, negative_zero);
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
         EXPECT_EQ(plans.size(), 1U);
         if (!plans.empty()) {
             EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);

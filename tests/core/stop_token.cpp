@@ -246,6 +246,78 @@ TEST(Ruvia, stop_token_registration_reuse_replaces_previous_callback) {
     EXPECT_EQ(second_calls, 1);
 }
 
+TEST(Ruvia, stop_token_worker_unregisters_and_rearms_across_independent_sources) {
+    asio::io_context context;
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+
+    struct stop_on_retirement final {
+        ruvia::stop_source& source_;
+
+        ~stop_on_retirement() {
+            source_.request_stop();
+        }
+    };
+
+    const auto posted = worker.post([&] {
+        ruvia::stop_source first;
+        ruvia::stop_source second;
+        int first_calls = 0;
+        int second_calls = 0;
+        int rearmed_calls = 0;
+        auto first_subscriber = first.token().register_callback([&] {
+            EXPECT_TRUE(worker.is_current());
+            ++first_calls;
+        });
+        auto second_subscriber = second.token().register_callback([&] {
+            EXPECT_TRUE(worker.is_current());
+            ++second_calls;
+        });
+        ruvia::stop_registration registration;
+        auto retirement = std::make_unique<stop_on_retirement>(first);
+        first.token().register_callback(registration, [retirement = std::move(retirement)] {
+            ADD_FAILURE() << "reset must unlink the callback before destroying its captures";
+        });
+
+        registration.reset();
+        EXPECT_FALSE(registration.registered());
+        EXPECT_TRUE(first.stop_requested());
+        EXPECT_EQ(first_calls, 1);
+        EXPECT_FALSE(second.stop_requested());
+        EXPECT_TRUE(second_subscriber.registered());
+        EXPECT_EQ(second_calls, 0);
+
+        second.token().register_callback(registration, [&] {
+            EXPECT_TRUE(worker.is_current());
+            ++rearmed_calls;
+        });
+        EXPECT_TRUE(registration.registered());
+
+        int late_calls = 0;
+        auto late = first.token().register_callback([&] {
+            EXPECT_TRUE(worker.is_current());
+            ++late_calls;
+        });
+        EXPECT_EQ(late_calls, 1);
+        EXPECT_FALSE(late.registered());
+        EXPECT_EQ(rearmed_calls, 0);
+
+        first.request_stop();
+        second.request_stop();
+        second.request_stop();
+        EXPECT_EQ(first_calls, 1);
+        EXPECT_EQ(late_calls, 1);
+        EXPECT_EQ(second_calls, 1);
+        EXPECT_EQ(rearmed_calls, 1);
+        EXPECT_FALSE(second_subscriber.registered());
+        EXPECT_FALSE(registration.registered());
+        attachment.request_stop();
+    });
+    ASSERT_TRUE(posted.accepted());
+    attachment.run();
+}
+
 TEST(Ruvia, stop_token_replacement_preserves_entry_state_when_retirement_clears_token) {
     struct clear_token final {
         clear_token(ruvia::stop_token& token, ruvia::stop_source* source) noexcept :

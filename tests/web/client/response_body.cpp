@@ -1347,6 +1347,82 @@ TEST(Ruvia, http_client_strips_decoded_content_encoding_and_rejects_overdeep_kno
     run_operation(worker, io, operation);
 }
 
+TEST(Ruvia, http1_client_decodes_stacked_content_and_reuses_connection_after_eof) {
+    using ruvia::http_client_test::http_client_pool_test::run_against;
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    const std::string expected = std::string(20 * 1024, 'a') + '\n' + std::string(20 * 1024, 'b');
+    const auto gzip = ruvia::test::gzip_compress(expected);
+    ASSERT_FALSE(gzip.empty());
+    const auto encoded = ruvia::test::brotli_compress(gzip);
+    ASSERT_FALSE(encoded.empty());
+    ASSERT_NE(encoded.size(), expected.size());
+
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket socket(io);
+    origin.watch(socket);
+    const std::string wire =
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\n"
+        "Content-Type: text/plain\r\nETag: \"stacked\"\r\nContent-Length: " +
+        std::to_string(encoded.size()) + "\r\n\r\n" + encoded;
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+        // The follow-up can only succeed on this socket, not on a fresh dial.
+        origin.stop_accepting();
+        std::string input;
+        auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_TRUE(input.starts_with("GET /stacked HTTP/1.1\r\n"));
+        input.erase(0, head_size);
+        co_await asio::async_write(socket, asio::buffer(wire), asio::use_awaitable);
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_TRUE(input.starts_with("GET /next HTTP/1.1\r\n"));
+        constexpr std::string_view next = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext";
+        co_await asio::async_write(socket, asio::buffer(next), asio::use_awaitable);
+    };
+    origin.start(serve());
+
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .request_timeout_ = std::chrono::seconds(2)});
+    ruvia::task_scope requests(worker.handle_);
+    const auto operation = [&]() -> ruvia::task<void> {
+        auto response = co_await client.ref().get("/stacked").send();
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http11);
+        EXPECT_EQ(response.framing(), ruvia::http_client_response_framing::fixed_length);
+        EXPECT_EQ(response.content_length(), std::optional<std::uint64_t>{encoded.size()});
+        EXPECT_EQ(response.header("Content-Type"), std::optional<std::string_view>{"text/plain"});
+        EXPECT_EQ(response.header("ETag"), std::optional<std::string_view>{"\"stacked\""});
+        EXPECT_FALSE(response.header("Content-Encoding"));
+        EXPECT_FALSE(response.header("Content-Length"));
+        EXPECT_FALSE(response.body().complete());
+
+        const ruvia::operation_options bounded{.timeout_ = std::chrono::seconds(2)};
+        std::string_view remaining(expected);
+        while (!remaining.empty()) {
+            const auto chunk = co_await response.body().read_text(bounded);
+            if (!chunk || chunk->empty() || chunk->size() > remaining.size()) {
+                ADD_FAILURE() << "decoded read did not produce a nonempty chunk fitting the remaining body";
+                co_return;
+            }
+            EXPECT_EQ(*chunk, remaining.substr(0, chunk->size()));
+            remaining.remove_prefix(chunk->size());
+        }
+        EXPECT_FALSE((co_await response.body().read_text(bounded)).has_value());
+        EXPECT_TRUE(response.body().complete());
+        EXPECT_FALSE((co_await response.body().read(bounded)).has_value());
+
+        auto next = co_await client.ref().get("/next").send();
+        EXPECT_TRUE(next.connection_info().reused_);
+        EXPECT_EQ(next.connection_info().id_, response.connection_info().id_);
+        const auto next_body = co_await next.collect_body();
+        EXPECT_EQ(next_body.text(), "next");
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 TEST(Ruvia, http_client_preserves_large_unsigned_timeout_bounds) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

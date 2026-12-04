@@ -212,6 +212,37 @@ TEST(Ruvia, http_priority_http2_updates_preserve_target_and_reset_omitted_parame
     check_update(0x7ffffffe, true, {.urgency_ = 0}, 0, false);
 }
 
+TEST(Ruvia, http_priority_http2_complete_dictionary_roundtrip_keeps_explicit_false) {
+    constexpr char payload[] =
+        "\x00\x00\x00\x03"
+        R"(i=?0;source=origin, ext=(image "preview");enabled, u=5)";
+    const auto decoded = ruvia::decode_http2_priority_update(ruvia::as_bytes(std::string_view(payload, sizeof(payload) - 1)));
+    const auto* update = std::get_if<ruvia::http_priority_update>(&decoded);
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->element_id_, 3u);
+    EXPECT_EQ(update->fields_.urgency_, 5);
+    EXPECT_EQ(update->fields_.incremental_, false);
+
+    std::array<std::byte, 64> wire{};
+    const auto encoded = ruvia::encode_http2_priority_update(wire, 3, update->fields_);
+    const auto* size = std::get_if<std::size_t>(&encoded);
+    ASSERT_NE(size, nullptr);
+    ASSERT_GE(*size, ruvia::http2_frame_header_bytes);
+    ASSERT_LE(*size, wire.size());
+    const auto roundtrip = ruvia::decode_http2_priority_update(std::span(wire).first(*size).subspan(ruvia::http2_frame_header_bytes));
+    const auto* retained = std::get_if<ruvia::http_priority_update>(&roundtrip);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->fields_.urgency_, 5);
+    EXPECT_EQ(retained->fields_.incremental_, false);
+
+    // A response hint that only sets urgency does not ask to disable incremental delivery.
+    const auto hint = ruvia::parse_http_priority("ext=(image \"preview\");enabled, u=5");
+    const auto* fields = std::get_if<ruvia::http_priority_fields>(&hint);
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->urgency_, 5);
+    EXPECT_FALSE(fields->incremental_.has_value());
+}
+
 TEST(Ruvia, http_priority_rejects_wide_local_urgency_without_replacing_an_existing_signal) {
     std::array<char, 64> bytes{};
     const auto rejects = [&](auto input) {

@@ -828,6 +828,42 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
     });
 }
 
+TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:sorted:lex";
+        constexpr auto prefix = "a\0"sv;
+        constexpr auto extension = "a\0b"sv;
+        constexpr auto high_byte = "a\x80"sv;
+
+        (void)co_await redis.del(key);
+        // Redis defines lexicographic ranges only when every member has the same score.
+        for (const auto member : {"b"sv, high_byte, extension, prefix, "a"sv}) {
+            EXPECT_EQ(co_await redis.zadd(key, 7, member), 1);
+        }
+
+        const auto expect_members = [](const ruvia::redis_value& reply, std::initializer_list<std::string_view> expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto members = reply.array();
+            ASSERT_EQ(members.size(), expected.size());
+            auto member = members.begin();
+            for (const auto bytes : expected) {
+                EXPECT_EQ(member->string(), bytes);
+                ++member;
+            }
+        };
+
+        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "0", "1"), {extension});
+        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "1", "2"), {high_byte, "b"});
+        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "3", "1"), {});
+        expect_members(co_await redis.command("ZRANGE", key, "[a\x80"sv, "(a\0"sv, "BYLEX", "REV"), {high_byte, extension});
+        expect_members(co_await redis.command("ZRANGE", key, "(a\x80"sv, "[a\0"sv, "BYLEX", "REV"), {extension, prefix});
+        expect_members(co_await redis.command("ZRANGE", key, "(a\0b"sv, "(a\0"sv, "BYLEX", "REV"), {});
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

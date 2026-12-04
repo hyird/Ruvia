@@ -499,6 +499,107 @@ TEST(Ruvia, http2_client_graceful_drain_sends_final_goaway_at_once) {
     }
 }
 
+// RFC 9113 §§5.4.1, 6.8, 8.7: each lower GOAWAY excludes only newly
+// unprocessed requests. An explicit REFUSED_STREAM is already retryable,
+// and an ordinary response within the boundary can finish during the drain.
+TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
+    using error_code = ruvia::http2_error_code;
+    using submission = std::variant<ruvia::http_stream_id, ruvia::http_submit_status>;
+    constexpr ruvia::http_stream_id kept = 1, middle = 3, highest = 5;
+    constexpr std::array cases{std::pair{false, error_code::no_error}, std::pair{true, error_code::no_error}, std::pair{false, error_code::internal_error}};
+    for (const auto& [refuse_middle, final_error] : cases) {
+        SCOPED_TRACE(::testing::Message() << "REFUSED_STREAM on stream 3: " << refuse_middle << "; final GOAWAY code: " << static_cast<int>(final_error));
+        auto client = ruvia::http2_connection::client();
+        (void)ruvia::test::drain_output(client);
+        std::string settings;
+        append_frame(settings, ruvia::http2_frame_type::settings, 0, 0);
+        append_frame(settings, ruvia::http2_frame_type::settings, 0x1, 0);
+        ASSERT_EQ(client.feed(settings), ruvia::http2_feed_status::accepted);
+
+        const ruvia::http_request_head_view request{.authority_ = "example.test"};
+        for (const auto id : {kept, middle, highest}) {
+            ASSERT_EQ(client.submit_request_head(request), submission{id});
+        }
+        const auto requests = take_frames(client);
+        for (const auto id : {kept, middle, highest}) {
+            ASSERT_TRUE(has_frame(requests, ruvia::http2_frame_type::headers, static_cast<std::uint32_t>(id)));
+        }
+
+        const auto check_goaway = [&](std::uint32_t last, error_code code, std::optional<ruvia::http_stream_id> retry_id = std::nullopt) {
+            const std::array<char, 8> payload{
+                static_cast<char>(last >> 24), static_cast<char>(last >> 16), static_cast<char>(last >> 8), static_cast<char>(last),
+                0, 0, 0, static_cast<char>(code)
+            };
+            std::string wire;
+            append_frame(wire, ruvia::http2_frame_type::goaway, 0, 0, {payload.data(), payload.size()});
+            ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+            const auto notice = client.next_event();
+            ASSERT_TRUE(notice && notice->goaway());
+            EXPECT_EQ(notice->goaway()->last_stream_id(), last);
+            EXPECT_EQ(notice->goaway()->error(), code);
+            if (retry_id) {
+                const auto retry = client.next_event();
+                ASSERT_TRUE(retry && retry->request_unprocessed());
+                EXPECT_EQ(retry->request_unprocessed()->stream_id(), *retry_id);
+            }
+            EXPECT_FALSE(client.next_event());
+        };
+
+        ASSERT_NO_FATAL_FAILURE(check_goaway(0x7fffffffU, error_code::no_error));
+        (void)take_frames(client);
+        ASSERT_EQ(client.submit_request_head(request), submission{ruvia::http_submit_status::closed});
+        EXPECT_FALSE(client.drained());
+
+        std::string block;
+        ruvia::hpack_encoder::encode_header(block, ":status", "200");
+        std::string response;
+        append_frame(response, ruvia::http2_frame_type::headers, end_headers_flag, kept, block);
+        ASSERT_EQ(client.feed(response), ruvia::http2_feed_status::accepted);
+        const auto head = client.next_event();
+        ASSERT_TRUE(head && head->response_head());
+        EXPECT_EQ(head->response_head()->stream_id(), kept);
+        EXPECT_EQ(head->response_head()->head().status(), ruvia::http_status::ok);
+
+        ASSERT_NO_FATAL_FAILURE(check_goaway(middle, error_code::no_error, highest));
+        if (refuse_middle) {
+            const std::array<char, 4> refused{0, 0, 0, static_cast<char>(error_code::refused_stream)};
+            std::string reset;
+            append_frame(reset, ruvia::http2_frame_type::rst_stream, 0, middle, {refused.data(), refused.size()});
+            ASSERT_EQ(client.feed(reset), ruvia::http2_feed_status::accepted);
+            const auto retry = client.next_event();
+            ASSERT_TRUE(retry && retry->request_unprocessed());
+            EXPECT_EQ(retry->request_unprocessed()->stream_id(), middle);
+            EXPECT_FALSE(client.next_event());
+        }
+
+        const auto finish_response = [&] {
+            std::string wire;
+            append_frame(wire, ruvia::http2_frame_type::data, end_stream_flag, kept, "finished");
+            ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+            const auto data = client.next_event();
+            ASSERT_TRUE(data && data->data());
+            EXPECT_EQ(data->data()->stream_id(), kept);
+            EXPECT_EQ(data->data()->bytes(), "finished");
+            const auto end = client.next_event();
+            ASSERT_TRUE(end && end->message_end());
+            EXPECT_EQ(end->message_end()->stream_id(), kept);
+            EXPECT_FALSE(client.next_event());
+        };
+
+        // The peer sends no further response frames after an error GOAWAY.
+        if (final_error != error_code::no_error) {
+            ASSERT_NO_FATAL_FAILURE(finish_response());
+        }
+        ASSERT_NO_FATAL_FAILURE(check_goaway(kept, final_error, refuse_middle ? std::nullopt : std::optional{middle}));
+        if (final_error == error_code::no_error) {
+            EXPECT_FALSE(client.drained());
+            ASSERT_NO_FATAL_FAILURE(finish_response());
+        }
+        EXPECT_FALSE(client.connection_error());
+        EXPECT_TRUE(client.drained());
+    }
+}
+
 // RFC 9113 section 6.8 asks for "at least one round-trip time", not for the PING
 // ACK: the owner's time bound makes the boundary final through finish_drain().
 TEST(Ruvia, http2_server_finish_drain_ends_round_trip_without_ping_ack) {

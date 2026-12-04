@@ -895,6 +895,51 @@ TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_fai
     });
 }
 
+TEST(Ruvia, db_mariadb_live_nested_savepoints_release_before_outer_rollback_and_reuse) {
+    using namespace ruvia;
+    using mariadb_statement_test::values;
+    using fields = std::vector<std::optional<std::string>>;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_savepoint_order (id INT PRIMARY KEY) ENGINE=InnoDB");
+        constexpr std::string_view insert = "INSERT INTO prepared_savepoint_order VALUES (?)";
+        constexpr std::string_view select = "SELECT id FROM prepared_savepoint_order ORDER BY id";
+        (void)co_await db.execute(insert, 1);
+
+        for (const bool commit : {false, true}) {
+            SCOPED_TRACE(commit ? "commit" : "rollback");
+            auto tx = co_await db.begin_transaction();
+            co_await tx.savepoint("outer_stage");
+            (void)co_await tx.execute(insert, 2);
+            const auto kept = co_await tx.in_savepoint("inner_stage", [&]() -> task<db_exec_result> {
+                (void)co_await tx.execute(insert, 3);
+                co_await tx.rollback_to_savepoint("inner_stage");
+                co_return co_await tx.execute(insert, 4);
+            });
+            EXPECT_EQ(kept.affected_rows(), 1U);
+            EXPECT_EQ(values(co_await tx.query(select)), (fields{"1", "2", "4"}));
+
+            // Releasing the inner savepoint preserves its writes until the
+            // outer savepoint is rolled back.
+            co_await tx.rollback_to_savepoint("outer_stage");
+            EXPECT_EQ(values(co_await tx.query(select)), (fields{"1"}));
+            (void)co_await tx.execute(insert, 5);
+            co_await tx.release_savepoint("outer_stage");
+            if (commit) {
+                co_await tx.commit();
+            } else {
+                co_await tx.rollback();
+            }
+            EXPECT_FALSE(tx.active());
+
+            // The temporary table survives only on the original connection.
+            EXPECT_EQ(values(co_await db.query(select)), (commit ? fields{"1", "5"} : fields{"1"}));
+        }
+        const auto releases = co_await db.query("SHOW SESSION STATUS LIKE 'Com_release_savepoint'");
+        EXPECT_EQ(values(releases), (fields{"Com_release_savepoint", "4"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
