@@ -104,7 +104,7 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
     }
     const auto value = http_trim_ows(header_value);
     if (!value.empty() && (value.front() == '"' || value.starts_with("W/"))) {
-        return detail::http_strong_etag_equals(value, etag);
+        return http_strong_etag_equals(value, etag);
     }
     if (!date_validator_strong || !modified_seconds) {
         return false;

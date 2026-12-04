@@ -453,10 +453,14 @@ struct context_access final {
             value.param_values_ = values.data();
             value.param_count_ = values.size();
             value.route_rate_limit_scope_ = scope;
+            // A buffered response selected here still belongs to the listener
+            // callback; its policy stays editable until the callback returns.
+            value.response_state().defer_buffered_policy(true);
         }
         route_binding(const route_binding&) = delete;
         route_binding& operator=(const route_binding&) = delete;
         ~route_binding() {
+            context_.response_state().defer_buffered_policy(false);
             const auto output = context_.runtime_services().response_output();
             context_.runtime_services() = services_;
             context_.runtime_services().response_output() = output;
@@ -602,7 +606,7 @@ struct context_access final {
         return context_value.response_state().policy();
     }
     static void apply_response_policy(context& context_value, http_response& response) {
-        context_value.response_state().apply_policy(response);
+        context_value.response_state().apply_buffered_policy(response);
     }
     static void security_header(context& context_value, std::string_view name, std::string_view value, bool replace) {
         auto& state = context_value.response_state();

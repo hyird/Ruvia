@@ -739,7 +739,7 @@ TEST(Ruvia, client_response_body_collectors_return_public_results) {
     run_operation(worker, io, operation);
 }
 
-TEST(Ruvia, client_body_collection_honors_expired_deadline_with_buffered_body) {
+TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     constexpr std::string_view body = R"("buffered")";
@@ -753,6 +753,13 @@ TEST(Ruvia, client_body_collection_honors_expired_deadline_with_buffered_body) {
         // A decoded response is returned only after the encoded body has arrived.
         auto response = co_await client.ref().get("/").send();
         const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout((std::chrono::steady_clock::time_point::min)())};
+        std::error_code read_error;
+        try {
+            (void)co_await response.body().read_text(expired);
+        } catch (const ruvia::http_client_error& error) {
+            read_error = error.code();
+        }
+        EXPECT_EQ(read_error, std::errc::timed_out);
         std::error_code collect_error;
         try {
             (void)co_await response.collect_body(body.size(), expired);

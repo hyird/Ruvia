@@ -343,7 +343,7 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     ruvia::db_query bin_lit;
     bin_lit.select({ruvia::db_expr::value(ruvia::byte_view(raw_avatar)).as("raw")});
     const auto pg_lit_stmt = bin_lit.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
-    EXPECT_NE(pg_lit_stmt.sql().find(R"('\x0102ff'::bytea)"), std::string_view::npos);
+    EXPECT_EQ(pg_lit_stmt.sql(), R"(SELECT E'\\x0102ff'::bytea AS "raw")");
 #endif
 #ifdef RUVIA_ENABLE_MARIADB
     ruvia::db_query maria_lit;

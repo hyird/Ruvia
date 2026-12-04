@@ -155,6 +155,7 @@ struct postgresql_driver final {
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;
     static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
+    static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
     static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
     static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is closed.
@@ -490,7 +491,8 @@ private:
 
     template <typename result_type>
     task<result_type> run_on_transaction_slot(std::size_t index, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement, bool keep_on_command_failure, bool* lease_kept);
-    task<void> finish_transaction(std::size_t index, std::string_view command, const operation_options& options);
+    template <bool commit>
+    task<void> finish_transaction(std::size_t index, const operation_options& options);
     task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);
     task<void> open_slot(std::size_t index, const operation_deadline& timeout);
     // Starts the lease deadline of a transaction or stream on its fresh lease,

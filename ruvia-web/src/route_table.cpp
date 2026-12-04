@@ -737,13 +737,8 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             if (fallback_probe.entry_.has_value() && (method == http_known_method::get || method == http_known_method::head)) {
                 auto context_value = detail::context_access::make(request, services);
                 detail::context_access::services(context_value).bind_routes(*this);
-                auto fallback_response = co_await detail::context_access::static_file_resolved(context_value, *document_root.root(), fallback_probe.relative_, {}, *fallback_probe.entry_, static_file_mode, http_response{});
-                if (plan_->unmatched_middleware_count_ == 0) {
-                    response = std::move(fallback_response);
-                    co_return;
-                }
-                auto terminal = [&fallback_response](context&) -> task<http_response> {
-                    co_return std::move(fallback_response);
+                const auto terminal = [&](context& terminal_context) {
+                    return detail::context_access::static_file_resolved(terminal_context, *document_root.root(), fallback_probe.relative_, {}, *fallback_probe.entry_, static_file_mode, http_response{});
                 };
                 response = co_await run_unmatched_chain(context_value, route_handler(terminal));
                 co_return;

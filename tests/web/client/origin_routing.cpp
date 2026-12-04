@@ -1001,6 +1001,32 @@ TEST(Ruvia, http_client_alias_without_a_fixed_origin_requires_an_address_validat
     EXPECT_THROW(ruvia::http_client(attachment.loop(), cookies), std::invalid_argument);
 }
 
+TEST(Ruvia, http_client_dial_host_capitalization_preserves_dns_snapshot) {
+    using namespace origin_routing_tests;
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer original_peer(io, nullptr);
+    routing_peer snapshot_peer(io, nullptr);
+    const ruvia::http_client_config config{.base_url_ = "http://alias.example", .dial_host_ = "::ffff:127.0.0.1", .dial_port_ = original_peer.port(), .request_timeout_ = 3s, .versions_ = {.http2_ = false}};
+    run_client(io, attachment, {&original_peer, &snapshot_peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto handle = client.ref();
+        const std::array snapshot{ruvia::http_client_endpoint_address("127.0.0.1", snapshot_peer.port())};
+        handle.update_dns(snapshot);
+
+        // Dial the differently capitalized spelling before there is a socket to reuse.
+        ruvia::http_client_request_options options;
+        options.dial_host_ = "::FFFF:127.0.0.1";
+        auto first = co_await handle.get("/first").configure(std::move(options)).send();
+        EXPECT_EQ(first.connection_info().remote_.port(), snapshot_peer.port());
+        const auto body = co_await first.collect_body();
+        EXPECT_EQ(body.text(), "/first");
+
+        const auto reused_id = co_await get(client, "/second", {}, true);
+        EXPECT_EQ(reused_id, first.connection_info().id_);
+    });
+    EXPECT_TRUE(original_peer.connections_.empty());
+}
+
 TEST(Ruvia, http_client_dns_refresh_queries_only_live_routes_and_retires_moved_connections) {
     using namespace origin_routing_tests;
     ruvia::blocking_pool lookups({.thread_count_ = 1});

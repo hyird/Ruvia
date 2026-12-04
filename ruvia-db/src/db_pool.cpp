@@ -782,7 +782,8 @@ task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options o
 // After the lease deadline passed, nothing is sent: the connection is (or is
 // now) closed, which already ended the transaction on the server.
 template <typename driver_type>
-task<void> db_pool<driver_type>::finish_transaction(std::size_t index, std::string_view command, const operation_options& options) {
+template <bool commit>
+task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const operation_options& options) {
     require_slot_index(index);
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
@@ -793,7 +794,12 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, std::stri
         if (!slot(index).connected_) {
             co_await connect_slot(index, timeout);
         }
-        (void)co_await driver_type::execute(*this, index, command, {}, timeout.constrained_by(config_.command_timeout_));
+        const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
+        if constexpr (commit && driver_type::driver == db_driver::postgresql) {
+            (void)co_await driver_type::commit(*this, index, command_timeout);
+        } else {
+            (void)co_await driver_type::execute(*this, index, commit ? "COMMIT" : "ROLLBACK", {}, command_timeout);
+        }
     } catch (...) {
         failure = std::current_exception();
     }
@@ -813,12 +819,12 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, std::stri
 
 template <typename driver_type>
 task<void> db_pool<driver_type>::commit_transaction(std::size_t slot, const operation_options& options) {
-    return finish_transaction(slot, "COMMIT", options);
+    return finish_transaction<true>(slot, options);
 }
 
 template <typename driver_type>
 task<void> db_pool<driver_type>::rollback_transaction(std::size_t slot, const operation_options& options) {
-    return finish_transaction(slot, "ROLLBACK", options);
+    return finish_transaction<false>(slot, options);
 }
 
 template <typename driver_type>

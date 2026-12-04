@@ -92,6 +92,10 @@ template <typename owner_type>
     return connection_value != nullptr && connection_value->serial() == state_value.connection_serial_ ? connection_value : nullptr;
 }
 
+[[nodiscard]] bool is_primary_dial(const http_client_config_storage& config, std::string_view host, std::uint16_t port) noexcept {
+    return port == config.dial_port_ && http_ascii_equals_ignore_case(host, config.dial_host_);
+}
+
 [[nodiscard]] bool is_multiplexed_connection(const http_client_connection& connection) noexcept {
     return connection.protocol_ != http_client_connection::protocol_type::http1;
 }
@@ -327,7 +331,7 @@ void http_client_pool::install_addresses(dns_resolve_result result) {
         // Only connections dialed through this snapshot: request routes with
         // their own dial host keep theirs.
         for_each_connection([this](auto& connection) noexcept {
-            if (connection_dial_port(connection) == config_.dial_port_ && http_ascii_equals_ignore_case(connection_dial_host(connection), config_.dial_host_)) {
+            if (is_primary_dial(config_, connection_dial_host(connection), connection_dial_port(connection))) {
                 connection.retire_addresses();
             }
         });
@@ -369,7 +373,7 @@ void http_client_pool::update_dns(std::span<const http_client_endpoint_address> 
 }
 
 task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, std::uint16_t port, dns_resolver& resolver, const operation_deadline& timeout) {
-    const bool primary = host == config_.dial_host_ && port == config_.dial_port_;
+    const bool primary = is_primary_dial(config_, host, port);
     if (primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty())) {
         validate_addresses(dns_addresses_);
         co_return dns_addresses_;
@@ -516,7 +520,7 @@ task<void> http_client_pool::refresh_live_routes() {
         if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
             continue;
         }
-        if (host == config_.dial_host_ && port == config_.dial_port_) {
+        if (is_primary_dial(config_, host, port)) {
             if (revision == dns_revision_) {
                 try {
                     install_addresses(std::move(result));

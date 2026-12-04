@@ -90,6 +90,16 @@ public:
         }
     }
 
+    void defer_buffered_policy(bool defer) noexcept {
+        defer_buffered_policy_ = defer;
+    }
+
+    void apply_buffered_policy(http_response& response) const {
+        if (!defer_buffered_policy_) {
+            apply_policy(response);
+        }
+    }
+
     void finalize(http_response&& response) {
         if (final_) {
             *final_ = std::move(response);
@@ -100,7 +110,7 @@ public:
 
     [[nodiscard]] http_response&& take_final() & {
         assert(final_);
-        apply_policy(*final_);
+        apply_buffered_policy(*final_);
         return std::move(*final_);
     }
     http_response&& take_final() && = delete;
@@ -169,6 +179,7 @@ private:
     std::unique_ptr<staging_state> staging_;
     std::unique_ptr<http_response> final_;
     std::optional<http_status_code> policy_status_;
+    bool defer_buffered_policy_{false};
     context_before_commit_hook* before_commit_head_{nullptr};
     context_before_commit_hook* before_commit_tail_{nullptr};
 };

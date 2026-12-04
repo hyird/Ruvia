@@ -862,6 +862,64 @@ TEST(Ruvia, public_router_binds_http_clients_by_its_own_unique_aliases) {
     std::move(root).take_value();
 }
 
+TEST(Ruvia, public_router_defers_buffered_policy_until_wire_delivery) {
+    using namespace public_router_test;
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto loop = attachment.loop();
+        ruvia::router routes(loop.worker());
+        const auto select = [](ruvia::context& c) {
+            c.policy().header("X-Temporary-Policy", "earlier");
+            return c.text("selected");
+        };
+        const auto buffered = [&](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return select(c);
+        };
+        routes.get("/plain", buffered);
+        routes.add<scoped_header>("GET", "/middleware", buffered);
+        routes.stream("GET", "/stream-buffered", [&](ruvia::context& c) -> ruvia::task<void> {
+            c.respond(select(c));
+            co_return;
+        });
+        routes.freeze();
+
+        ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+            stream.policy().remove_header("X-Temporary-Policy");
+            stream.policy().header("X-Published-Policy", "later");
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client client(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            for (const auto path : {"/plain", "/middleware", "/stream-buffered"}) {
+                SCOPED_TRACE(path);
+                auto response = co_await client.ref().get(path).send();
+                EXPECT_EQ(response.status(), ruvia::http_status::ok);
+                EXPECT_FALSE(response.header("X-Temporary-Policy").has_value());
+                EXPECT_EQ(response.header("X-Published-Policy").value_or(""), "later");
+                const auto content = co_await response.collect_body();
+                EXPECT_EQ(content.text(), "selected");
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
 TEST(Ruvia, public_router_runs_on_error_and_retains_state_during_post_dispatch_406_recovery) {
     struct router_error_tag final {
         std::string label_{"router-owned"};

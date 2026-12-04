@@ -232,8 +232,10 @@ inline void append_db_literal(std::string& output, const db_value& value, db_dri
                 append_lower_hex(output, raw);
                 output.push_back('\'');
             } else {
-                output.reserve(output.size() + 11U + raw.size() * 2U);
-                output += "'\\x";
+                // Escape strings preserve the bytea hex introducer regardless
+                // of standard_conforming_strings.
+                output.reserve(output.size() + 13U + raw.size() * 2U);
+                output += "E'\\\\x";
                 append_lower_hex(output, raw);
                 output += "'::bytea";
             }

@@ -173,6 +173,7 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     }
 
     const bool strict = options.order_policy_ == http_byte_range_order_policy::strict_ascending_disjoint;
+    std::uint64_t furthest_end = 0;
     const auto add_range = [&](std::uint64_t offset, std::uint64_t length) -> bool {
         if (strict) {
             if (result.count_ > 0) {
@@ -187,19 +188,17 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             result.append_slot({offset, length});
             return true;
         }
-        if (result.count_ == 0) {
-            result.append_slot({offset, length});
-            return true;
-        }
-        if (const auto last_slot = result[result.count_ - 1]; offset > last_slot.offset_ + last_slot.length_) {
+        auto end = offset + length;
+        // Retained ranges are in request order, so the last one need not end furthest right.
+        if (result.count_ == 0 || offset > furthest_end) {
             if (result.count_ == options.max_ranges_) {
                 return false;
             }
             result.append_slot({offset, length});
+            furthest_end = end;
             return true;
         }
         auto start = offset;
-        auto end = offset + length;
         auto target = result.count_;
         std::size_t kept = 0;
         for (std::size_t index = 0; index < result.count_; ++index) {
@@ -224,6 +223,7 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             result.resize_slots(kept);
             result.mutable_at(target) = {start, end - start};
         }
+        furthest_end = (std::max)(furthest_end, end);
         return true;
     };
 

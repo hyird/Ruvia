@@ -570,22 +570,6 @@ void finish_rewritten_cache_control_max_age(sink_type& output, std::optional<std
     output.append(format_decimal(buffer, *client_max_age));
 }
 
-void append_normalized_vary_field_value(std::string_view raw, std::string& output) {
-    const auto trimmed = http_trim_ows(raw);
-    bool in_ows = false;
-    for (const char ch : trimmed) {
-        if (ch == ' ' || ch == '\t') {
-            if (!in_ows) {
-                output.push_back(' ');
-                in_ows = true;
-            }
-        } else {
-            output.push_back(ch);
-            in_ows = false;
-        }
-    }
-}
-
 class vary_header_value_cursor final {
 public:
     vary_header_value_cursor(const http_header_range_view& headers, std::string_view field_name) noexcept :
@@ -607,11 +591,21 @@ public:
         for (;;) {
             if (pos_ < current_slice_.size()) {
                 const char ch = current_slice_[pos_];
-                if (ch == ' ' || ch == '\t') {
-                    while (pos_ < current_slice_.size() && (current_slice_[pos_] == ' ' || current_slice_[pos_] == '\t')) {
-                        ++pos_;
+                if (in_quotes_) {
+                    if (escaped_) {
+                        escaped_ = false;
+                    } else if (ch == '\\') {
+                        escaped_ = true;
+                    } else if (ch == '"') {
+                        in_quotes_ = false;
                     }
+                } else if (is_http_ows_char(ch)) {
+                    do {
+                        ++pos_;
+                    } while (pos_ < current_slice_.size() && is_http_ows_char(current_slice_[pos_]));
                     return ' ';
+                } else if (ch == '"') {
+                    in_quotes_ = true;
                 }
                 ++pos_;
                 return ch;
@@ -635,6 +629,8 @@ private:
             if (http_ascii_equals_ignore_case(header.name(), field_name_)) {
                 current_slice_ = http_trim_ows(header.value());
                 pos_ = 0;
+                in_quotes_ = false;
+                escaped_ = false;
                 return;
             }
         }
@@ -649,6 +645,8 @@ private:
     std::size_t pos_{0};
     bool present_{false};
     bool pending_space_{false};
+    bool in_quotes_{false};
+    bool escaped_{false};
 };
 
 struct planned_304_line final {
@@ -768,20 +766,13 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
     std::string key;
     for (const auto& field_name : vary.field_names()) {
         key.append(field_name);
-        bool present = false;
-        for (const auto header : request_headers) {
-            if (!http_ascii_equals_ignore_case(header.name(), field_name)) {
-                continue;
+        vary_header_value_cursor cursor(request_headers, field_name);
+        if (cursor.present()) {
+            key.append(":1:");
+            while (const auto byte = cursor.next()) {
+                key.push_back(*byte);
             }
-            if (!present) {
-                key.append(":1:");
-                present = true;
-            } else {
-                key.append(", ");
-            }
-            append_normalized_vary_field_value(header.value(), key);
-        }
-        if (!present) {
+        } else {
             key.append(":0");
         }
         key.push_back('\n');

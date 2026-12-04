@@ -788,6 +788,44 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     }
 }
 
+TEST(Ruvia, db_postgresql_commit_reports_a_server_rollback_and_releases_the_lease) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+            {.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'},
+            {.status_ = 'E', .error_ = "division by zero", .sql_state_ = "22012"},
+            {.column_ = "", .command_ = "ROLLBACK"},
+            {.column_ = "", .command_ = "ROLLBACK"},
+            {.rows_ = {"42"}}});
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.pool_size_per_worker_ = 1;
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        auto transaction = co_await connected.db().begin_transaction();
+        co_await transaction.savepoint("stage");
+        try {
+            (void)co_await transaction.query("SELECT 1/0");
+            ADD_FAILURE() << "the statement should fail";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.sql_state(), "22012");
+        }
+        EXPECT_TRUE(transaction.active());
+        try {
+            co_await transaction.commit();
+            ADD_FAILURE() << "a server rollback must not look like a successful commit";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            EXPECT_EQ(error.driver(), db_driver::postgresql);
+        }
+        EXPECT_FALSE(transaction.active());
+        const auto rows = co_await connected.db().query("SELECT 42 AS v");
+        EXPECT_EQ(rows.front()["v"].as<int>(), 42);
+    });
+}
+
 TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("")}), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("")}), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("")}), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("t")}), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("")}), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("DECLARE CURSOR"), .status_ = 'T'}, {.column_ = std::string("v"), .rows_ = std::vector<std::string>({std::string("chunk-1"), std::string("chunk-2")}), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("CLOSE CURSOR"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("COMMIT")}}));
@@ -848,6 +886,39 @@ TEST(Ruvia, db_transaction_scalar_decode_failure_releases_slot_for_next_transact
     });
 }
 }  // namespace db_transaction_operation_test
+#endif
+
+#ifdef RUVIA_ENABLE_MARIADB
+TEST(Ruvia, db_mariadb_reusing_a_savepoint_name_leaves_no_hidden_savepoint) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    const peer_type::maria_reply held{.column_ = "", .status_ = 3};
+    peer_type peer({held, held, held, held, held, held,
+                       {.error_ = "table does not exist", .code_ = 1146, .sql_state_ = "42S02"},
+                       {.column_ = ""}},
+        peer_type::after_startup::idle);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        auto transaction = co_await connected.db().begin_transaction();
+        co_await transaction.savepoint("stage");
+        co_await transaction.savepoint("middle");
+        co_await transaction.savepoint("STAGE");
+        co_await transaction.release_savepoint("stage");
+        co_await transaction.release_savepoint("middle");
+        try {
+            (void)co_await transaction.query("SELECT * FROM missing_table");
+            ADD_FAILURE() << "the statement should fail";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.sql_state(), "42S02");
+        }
+        EXPECT_FALSE(transaction.active());
+    });
+}
 #endif
 
 namespace db_transaction_timeout_test {

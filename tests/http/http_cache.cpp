@@ -135,6 +135,27 @@ TEST(RuviaHttpPublicApi, vary_cache_key_normalizes_repeated_and_empty_field_valu
     EXPECT_EQ(*key, "accept:1:application/vnd.example+json; charset=utf-8, text/plain; charset=us-ascii\nx-empty:1:\nx-missing:0\n");
 }
 
+TEST(RuviaHttpPublicApi, vary_preserves_whitespace_inside_quoted_values) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array request{
+        ruvia::http_header_view{"Accept", R"(text/plain;profile="a\"  b")"},
+        ruvia::http_header_view{"Accept", "text/html"},
+    };
+    const std::array equivalent{
+        ruvia::http_header_view{"Accept", R"(text/plain;profile="a\"  b",   text/html)"},
+    };
+    const std::array different{
+        ruvia::http_header_view{"Accept", R"(text/plain;profile="a\" b", text/html)"},
+    };
+
+    const auto key = ruvia::format_http_vary_cache_key(vary, request);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, request, equivalent));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, request, different));
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, equivalent));
+    EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, different));
+}
+
 TEST(RuviaHttpPublicApi, vary_names_sort_folded_ascii_and_own_only_distinct_names) {
     ruvia::http_vary_spec vary;
     {

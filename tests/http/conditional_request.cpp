@@ -93,6 +93,17 @@ TEST(Ruvia, http_if_range_requires_exact_validator) {
     EXPECT_TRUE(http_if_range_allows(etag, etag, std::nullopt, false));
 }
 
+TEST(RuviaHttpPublicApi, if_range_requires_valid_strong_entity_tags) {
+    constexpr auto malformed = R"("two words")";
+    const std::array headers{
+        ruvia::http_header_view{"Range", "bytes=0-4"},
+        ruvia::http_header_view{"If-Range", malformed},
+    };
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto plan = ruvia::plan_http_representation_response(request, {.length_ = 10, .etag_ = malformed}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
+    EXPECT_EQ(plan.status(), ruvia::http_status::ok);
+}
+
 TEST(Ruvia, http_etag_preconditions_fold_repeated_field_lines) {
     using ruvia::http_etag_preconditions;
     using ruvia::http_header_view;

@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "client_support.h"
 #include "db_pool.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
@@ -157,18 +158,29 @@ task<detail::db_query_result<with_count>> db_transaction::query_plan_prepared(de
 
 namespace {
 
-void apply_savepoint_transition(std::vector<std::string>& savepoints, std::string_view name, auto sp_op) {
+void apply_savepoint_transition(std::vector<std::string>& savepoints, std::string name, auto sp_op, db_driver driver) {
     using op_type = decltype(sp_op);
-    if (sp_op == op_type::create) {
-        savepoints.emplace_back(name);
+    const bool maria = driver == db_driver::mariadb;
+    if (!maria && sp_op == op_type::create) {
+        savepoints.emplace_back(std::move(name));
         return;
     }
     for (std::size_t i = savepoints.size(); i > 0; --i) {
-        if (savepoints[i - 1] == name) {
+        const auto& saved = savepoints[i - 1];
+        if (maria ? detail::client_ascii_equals_ignore_case(saved, name) : saved == name) {
+            if (sp_op == op_type::create) {
+                // MariaDB replaces the older savepoint without dropping the
+                // intervening savepoints. PostgreSQL keeps the older one.
+                savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                break;
+            }
             const auto erase_from = sp_op == op_type::rollback_to ? i : i - 1;
             savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(erase_from), savepoints.end());
             return;
         }
+    }
+    if (sp_op == op_type::create) {
+        savepoints.emplace_back(std::move(name));
     }
 }
 
@@ -195,7 +207,12 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                 return client.execute_on_transaction_slot(lease_value.slot_, std::move(sql), std::move(params), linked.options(), keep_on_failure, &lease_kept);
             });
             if (sp_op != savepoint_op::none) {
-                apply_savepoint_transition(lease_value.savepoints_, savepoint_name, sp_op);
+                try {
+                    apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, detail::db_pool_driver(lease_value.client_));
+                } catch (...) {
+                    lease_value.abort();
+                    throw;
+                }
             }
             operation.finish_active();
             if constexpr (!std::is_void_v<result_type>) {

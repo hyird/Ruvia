@@ -173,6 +173,8 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
         co_await expect_timeout(bounded.xread(streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.xread_group("workers", "consumer", streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.command("BLPOP", "queue", "1"));
+        co_await expect_timeout(bounded.command("XREAD", "MAXCOUNT", "1", "MAXSIZE", "100", "BLOCK", "0", "STREAMS", "events", "$"));
+        co_await expect_timeout(bounded.command("XREADGROUP", "MAXSIZE", "100", "BLOCK", "0", "GROUP", "workers", "consumer", "STREAMS", "events", ">"));
 
         for (auto args : {std::initializer_list<std::string_view>{"SELECT", "1"}, {"CLIENT", "REPLY", "OFF"}, {"HELLO", "3"}, {"ASKING"}, {"unsubscribe", "a", "b"}, {"PUNSUBSCRIBE", "a"}, {"SUNSUBSCRIBE", "a"}}) {
             bool rejected = false;
@@ -338,11 +340,14 @@ TEST(Ruvia, redis_stream_read_options_route_claim_as_blocking_and_reject_unknown
         EXPECT_TRUE(throws_invalid_argument([&] {
             pipeline.command("xreadgroup", "GROUP", "g", "c", "COUNT", "1", "claim", "5", "NOACK", "block", "10", "STREAMS", "s", ">");
         }));
+        EXPECT_TRUE(throws_invalid_argument([&] {
+            pipeline.command("XREADGROUP", "MAXCOUNT", "1", "BLOCK", "0", "GROUP", "g", "c", "STREAMS", "s", ">");
+        }));
         pipeline.command("XREADGROUP", "GROUP", "g", "c", "CLAIM", "1000", "NOACK", "STREAMS", "s", ">");
         pipeline.command("XREAD", "COUNT", "1", "STREAMS", "s", "0");
         // An option outside the documented grammar is rejected rather than
         // guessed non-blocking; CLAIM and NOACK belong to XREADGROUP only.
-        for (auto args : {std::initializer_list<std::string_view>{"XREADGROUP", "GROUP", "g", "c", "LATER", "STREAMS", "s", ">"}, {"XREAD", "CLAIM", "1000", "BLOCK", "0", "STREAMS", "s", "0"}, {"XREAD", "NOACK", "STREAMS", "s", "0"}}) {
+        for (auto args : {std::initializer_list<std::string_view>{"XREADGROUP", "GROUP", "g", "c", "LATER", "STREAMS", "s", ">"}, {"XREADGROUP", "COUNT", "1", "STREAMS", "s", ">"}, {"XREAD", "CLAIM", "1000", "BLOCK", "0", "STREAMS", "s", "0"}, {"XREAD", "NOACK", "STREAMS", "s", "0"}}) {
             const std::span<const std::string_view> command(args.begin(), args.size());
             EXPECT_TRUE(throws_invalid_argument([&] {
                 (void)redis.command(command);
@@ -610,6 +615,40 @@ void check_redis_result_moves(const result_type& original, const result_type& se
 
 [[nodiscard]] std::string redis_bulk_reply(std::string_view value) {
     return "$" + std::string(std::to_string(value.size())) + "\r\n" + std::string(value) + "\r\n";
+}
+
+TEST(Ruvia, redis_raw_stream_reads_accept_size_limits_and_reordered_group) {
+    auto& io_context = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io_context);
+    const std::string stream_reply = "*1\r\n*2\r\n$6\r\nstream\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$5\r\nfield\r\n$5\r\nvalue\r\n";
+    scripted_redis_peer peer({stream_reply, stream_reply, "+PONG\r\n"});
+    ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
+    ruvia::redis_client client(worker.loop(), config);
+    ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        const auto check_entry = [](const ruvia::redis_value& reply) {
+            const auto streams = reply.array();
+            ASSERT_EQ(streams.size(), 1U);
+            const auto stream = streams.front().array();
+            ASSERT_EQ(stream.size(), 2U);
+            EXPECT_EQ(stream[0].string(), "stream");
+            const auto entries = stream[1].array();
+            ASSERT_EQ(entries.size(), 1U);
+            const auto entry = entries.front().array();
+            ASSERT_EQ(entry.size(), 2U);
+            EXPECT_EQ(entry[0].string(), "1-0");
+            EXPECT_EQ(entry[1].array()[1].string(), "value");
+        };
+        const auto direct = co_await redis.command("XREAD", "MAXCOUNT", "1", "MAXSIZE", "100", "STREAMS", "stream", "0");
+        check_entry(direct);
+        // GROUP's two names are data, even when they spell option tokens.
+        const auto pipelined = co_await redis.pipeline().command("XREADGROUP", "MAXCOUNT", "1", "GROUP", "BLOCK", "STREAMS", "MAXSIZE", "100", "STREAMS", "stream", "0").ping().exec();
+        EXPECT_EQ(pipelined.size(), 2U);
+        if (pipelined.size() == 2U) {
+            check_entry(pipelined[0]);
+            EXPECT_EQ(pipelined[1].string(), "PONG");
+        }
+    });
 }
 
 TEST(Ruvia, redis_typed_commands_preserve_arguments_across_direct_pipeline_and_transaction) {

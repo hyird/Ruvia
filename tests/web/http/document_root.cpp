@@ -36,6 +36,19 @@ public:
     }
 };
 
+class document_root_response_stamp final {
+public:
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
+        c.policy().header("X-Static-Middleware", "entered");
+        co_await next_value();
+        if (const auto* selected = c.response(); selected != nullptr && selected->status() == ruvia::http_status::precondition_failed) {
+            c.edit_response().header("X-Static-Status", "precondition-failed");
+        }
+    }
+};
+
 class document_root_routes final {
     RUVIA_ROUTES_BEGIN(document_root_routes)
     RUVIA_GET("/private/*", private_file, document_root_guard);
@@ -94,7 +107,7 @@ TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
     ruvia::document_root_config config;
     config.root_ = dir;
     config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    ruvia::app().document_root(std::move(config));
+    ruvia::app().document_root(std::move(config)).use<document_root_response_stamp>();
 
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io);
@@ -103,6 +116,15 @@ TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
     const auto public_file = exchange(io, server.endpoint(), "/public.txt");
     EXPECT_TRUE(has_status(public_file, "200"));
     EXPECT_TRUE(public_file.ends_with("public"));
+    EXPECT_NE(public_file.find("\r\nX-Static-Middleware: entered\r\n"), std::string::npos);
+
+    // A served file's failed precondition still goes through the same
+    // middleware: it can attach policy and observe the selected error.
+    const auto conditional = ruvia::test::exchange(io, server.endpoint(),
+        "GET /public.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\nIf-Match: \"stale\"\r\n\r\n");
+    EXPECT_TRUE(has_status(conditional, "412"));
+    EXPECT_NE(conditional.find("\r\nX-Static-Middleware: entered\r\n"), std::string::npos);
+    EXPECT_NE(conditional.find("\r\nX-Static-Status: precondition-failed\r\n"), std::string::npos);
 
     // The guarded route owns its prefix, under every equivalent spelling
     // (RFC 3986 6.2.2.2): an encoded unreserved character reaches the same

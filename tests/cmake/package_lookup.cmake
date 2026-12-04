@@ -32,3 +32,10 @@ foreach(module_path IN ITEMS "unset" "set")
         message(FATAL_ERROR "Ruvia changed the consumer's CMAKE_MODULE_PATH: ${CMAKE_MODULE_PATH}")
     endif()
 endforeach()
+
+set(CMAKE_FIND_REQUIRED TRUE)
+find_package(ruvia CONFIG REQUIRED OPTIONAL_COMPONENTS core
+    PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+if(NOT ruvia_FOUND OR ruvia_core_FOUND)
+    message(FATAL_ERROR "The missing dependency of optional core should not fail the package lookup")
+endif()

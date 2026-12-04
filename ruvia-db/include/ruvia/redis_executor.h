@@ -1427,7 +1427,7 @@ public:
 
     // 单次租约没有可依赖的前序写入历史；WAIT/WAITAOF 在此同步拒绝。
     // 将写入与屏障合并到同一非事务 pipeline，参见 pipeline()。
-    // XREAD/XREADGROUP 在 STREAMS 前只接受 COUNT、BLOCK 及 XREADGROUP 的 CLAIM、NOACK；
+    // 在 STREAMS 前接受 COUNT、MAXCOUNT、MAXSIZE、BLOCK，以及 XREADGROUP 的 GROUP、CLAIM、NOACK；
     // 含 BLOCK 时走阻塞池，其他选项同步抛出 std::invalid_argument。
     [[nodiscard]] task<redis_value> command(std::span<const std::string_view> args) const;
     task<redis_value> command(std::initializer_list<std::string_view> args) const = delete;

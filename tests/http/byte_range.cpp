@@ -158,6 +158,17 @@ TEST(RuviaHttpPublicApi, byte_range_limit_counts_retained_ranges_after_coalescin
     EXPECT_TRUE(ruvia::resolve_http_byte_range_set("bytes=0-4, 5-9, 10-14", 100, {.max_ranges_ = 2, .order_policy_ = ruvia::http_byte_range_order_policy::strict_ascending_disjoint}).ignored());
 }
 
+TEST(RuviaHttpPublicApi, byte_range_coalesces_against_earlier_out_of_order_ranges) {
+    constexpr ruvia::http_byte_range_options options{.max_ranges_ = 2};
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=20-24, 0-4, 19-21, 25-29", 100, options);
+    ASSERT_FALSE(ranges.ignored());
+    ASSERT_EQ(ranges.size(), 2U);
+    EXPECT_EQ(ranges[0].offset(), 19U);
+    EXPECT_EQ(ranges[0].length(), 11U);
+    EXPECT_EQ(ranges[1].offset(), 0U);
+    EXPECT_EQ(ranges[1].length(), 5U);
+}
+
 TEST(Ruvia, multipart_range_plan_owns_rfc_framing_and_reports_exact_length) {
     auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-2,7-9", 10);
     std::string media_type = "text/plain";

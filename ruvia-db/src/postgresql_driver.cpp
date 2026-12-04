@@ -372,7 +372,7 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
 // boundary (transport loss, COPY, an unexpected result) is thrown, and the
 // connection must close; an error the server reported for the flight is
 // recorded and the rest of the flight read up to its Sync.
-[[nodiscard]] bool consume_flight_result(pg_conn& connection, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, bool returns_rows, db_rows* output) {
+[[nodiscard]] bool consume_flight_result(pg_conn& connection, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, bool returns_rows, db_rows* output, bool require_commit = false) {
     const std::string_view operation = returns_rows ? "PostgreSQL query" : "PostgreSQL execute";
     postgresql_result_owner result_value(next_result);
     if (result_value.get() == nullptr) {
@@ -414,6 +414,12 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
         throw postgresql_protocol_failure("PostgreSQL statement returned an unsupported result status");
     }
     if (status != PGRES_TUPLES_OK) {
+        // COMMIT in an aborted transaction completes normally at the protocol
+        // level but sends the ROLLBACK command tag instead of COMMIT.
+        if (require_commit && std::string_view(PQcmdStatus(result_value.get())) != "COMMIT") {
+            results.failure_.emplace(backend_error_code::command_failed, db_driver::postgresql, "PostgreSQL transaction was not committed");
+            return false;
+        }
         results.affected_rows_ = postgresql_affected_rows(*result_value);
         return false;
     }
@@ -495,7 +501,7 @@ enum class postgresql_flight_end : std::uint8_t {
 // whole flight is read, so it is idle again whenever the statement itself
 // failed.
 template <typename result_type>
-task<result_type> run_cached_statement(postgresql_pool& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value) {
+task<result_type> run_cached_statement(postgresql_pool& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, bool require_commit = false) {
     constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
     const postgresql_params encoded(params);
     auto* connection = pool.slot(index).connection_;
@@ -516,7 +522,7 @@ task<result_type> run_cached_statement(postgresql_pool& pool, std::size_t index,
                 co_await wait_for_postgresql(pool, index, db_socket_readiness::read, deadline_value);
                 (void)exchange_postgresql_io(*connection, false);
             }
-            if (consume_flight_result(*connection, flight, results, PQgetResult(connection), returns_rows, &output)) {
+            if (consume_flight_result(*connection, flight, results, PQgetResult(connection), returns_rows, &output, require_commit)) {
                 break;
             }
         }
@@ -935,6 +941,10 @@ task<db_rows> postgresql_driver::query(pool_type& pool, std::size_t index, std::
 
 task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value) {
     return run_cached_statement<db_exec_result>(pool, index, sql, params, deadline_value);
+}
+
+task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t index, const operation_deadline& deadline_value) {
+    return run_cached_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, true);
 }
 
 // Retain the first libpq result so column metadata is available even for an

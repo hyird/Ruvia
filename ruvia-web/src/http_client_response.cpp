@@ -864,9 +864,8 @@ detail::http_client_operation_interruption::http_client_operation_interruption(h
     lane_(lane),
     interrupt_(state.interrupt_source_, state.memory_domain().worker(), operation, &state, lane == http_client_operation_lane::read ? &wake_reader : &abort_output, lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
     (lane == http_client_operation_lane::read ? state.read_operation_ : state.output_operation_) = &interrupt_;
-} catch (const std::system_error&) {
-    // The only system_error at construction is an already-stopped token.
-    throw_interrupted(state, operation_interrupt_cause::cancelled, {}, "HTTP client operation cancelled");
+} catch (const std::system_error& error) {
+    throw http_client_error(error.code(), lane == http_client_operation_lane::read ? "HTTP client read could not start" : "HTTP client write could not start", std::nullopt, state.connection_info_.id_ != 0 ? &state.connection_info_ : nullptr, state.request_written_);
 }
 
 detail::http_client_operation_interruption::~http_client_operation_interruption() {

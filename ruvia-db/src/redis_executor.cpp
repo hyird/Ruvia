@@ -141,20 +141,20 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
 enum class redis_stream_read_kind : bool { read,
     read_group };
 
-// Scans the options before STREAMS:
-//   XREAD [COUNT n] [BLOCK ms] STREAMS ...
-//   XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [CLAIM min-idle-time] [NOACK] STREAMS ...
+// Scans options up to STREAMS, consuming their operands before looking for
+// BLOCK. Redis also accepts XREADGROUP's GROUP g c after other options.
 // https://redis.io/docs/latest/commands/xreadgroup/
 // A token outside this grammar may change how the server waits, so it is
 // rejected rather than routed as non-blocking.
-[[nodiscard]] bool stream_read_options_block(std::span<const std::string_view> args, std::size_t first_option, redis_stream_read_kind kind) {
+[[nodiscard]] bool stream_read_options_block(std::span<const std::string_view> args, redis_stream_read_kind kind) {
     const bool group = kind == redis_stream_read_kind::read_group;
+    bool has_group = false;
     bool blocking = false;
-    for (std::size_t i = first_option; i < args.size();) {
+    for (std::size_t i = 1; i < args.size();) {
         const auto token = args[i];
         if (is_redis_token(token, "STREAMS")) {
             const auto remaining = args.size() - (i + 1);
-            if (remaining < 2 || (remaining & 1U) != 0) {
+            if ((group && !has_group) || remaining < 2 || (remaining & 1U) != 0) {
                 throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
             }
             return blocking;
@@ -165,11 +165,17 @@ enum class redis_stream_read_kind : bool { read,
             }
             blocking = true;
             i += 2;
-        } else if (is_redis_token(token, "COUNT") || (group && is_redis_token(token, "CLAIM"))) {
+        } else if (is_redis_token(token, "COUNT") || is_redis_token(token, "MAXCOUNT") || is_redis_token(token, "MAXSIZE") || (group && is_redis_token(token, "CLAIM"))) {
             if (i + 1 >= args.size()) {
                 throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
             }
             i += 2;
+        } else if (group && is_redis_token(token, "GROUP")) {
+            if (args.size() - i < 3) {
+                throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
+            }
+            has_group = true;
+            i += 3;
         } else if (group && is_redis_token(token, "NOACK")) {
             ++i;
         } else {
@@ -177,13 +183,6 @@ enum class redis_stream_read_kind : bool { read,
         }
     }
     throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
-}
-
-[[nodiscard]] bool xread_group_command_is_blocking(std::span<const std::string_view> args) {
-    if (args.size() < 4 || !is_redis_token(args[1], "GROUP")) {
-        throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
-    }
-    return stream_read_options_block(args, 4, redis_stream_read_kind::read_group);
 }
 
 }  // namespace
@@ -218,7 +217,7 @@ bool validate_redis_pooled_command(std::span<const std::string_view> args, bool 
             if (is_redis_token(command, "BLPOP") || is_redis_token(command, "BRPOP")) {
                 blocking = true;
             } else if (is_redis_token(command, "XREAD")) {
-                blocking = stream_read_options_block(args, 1, redis_stream_read_kind::read);
+                blocking = stream_read_options_block(args, redis_stream_read_kind::read);
             }
             break;
         case 6:
@@ -250,7 +249,7 @@ bool validate_redis_pooled_command(std::span<const std::string_view> args, bool 
             if (is_redis_token(command, "BRPOPLPUSH")) {
                 blocking = true;
             } else if (is_redis_token(command, "XREADGROUP")) {
-                blocking = xread_group_command_is_blocking(args);
+                blocking = stream_read_options_block(args, redis_stream_read_kind::read_group);
             }
             break;
         case 11:
