@@ -218,8 +218,10 @@ task<void> exercise_slot_reuse(const worker_ref& worker) {
     stop_source second_stop;
     std::optional<wait_status> first;
     std::optional<wait_status> second;
+    std::optional<wait_status> third;
     task_scope first_scope(worker);
     task_scope second_scope(worker);
+    task_scope third_scope(worker);
 
     first_scope.spawn(record_acquire(semaphore, first_stop.token(), first));
     first_stop.request_stop();
@@ -231,11 +233,24 @@ task<void> exercise_slot_reuse(const worker_ref& worker) {
     EXPECT_EQ(first, wait_status::cancelled);
     EXPECT_FALSE(second.has_value());
 
-    semaphore.release();
-    second_stop.request_stop();
+    // The worker cannot resume the second acquire while it joins the releaser.
+    std::thread releaser([&semaphore] {
+        semaphore.release();
+    });
+    releaser.join();
     EXPECT_FALSE(second.has_value());
+
+    // Reuse the slot before the successful awaiter resumes or unregisters its stop callback.
+    third_scope.spawn(record_acquire(semaphore, third_scope.token(), third));
+    second_stop.request_stop();
     co_await second_scope.join();
     EXPECT_EQ(second, wait_status::value);
+    EXPECT_FALSE(third.has_value());
+
+    semaphore.release();
+    third_scope.request_stop();
+    co_await third_scope.join();
+    EXPECT_EQ(third, wait_status::value);
 
     EXPECT_EQ((co_await semaphore.acquire({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
     semaphore.release();
@@ -260,7 +275,7 @@ TEST(Ruvia, PublicWorkerWaitBlocksComposeBoundSemaphore) {
     EXPECT_TRUE(outcomes.released_);
 }
 
-TEST(Ruvia, PublicWorkerWaitSlotReusesBeforeCancelledAwaiterRetires) {
+TEST(Ruvia, PublicWorkerWaitSlotReusesBeforeCompletedAwaiterRetires) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();

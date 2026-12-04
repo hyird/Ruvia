@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
@@ -601,6 +602,59 @@ TEST(Ruvia, transfer_coded_close_delimited_response_plan_preserves_all_stages) {
         return;
     }
     FAIL() << "close-delimited response body did not reach EOF";
+}
+
+TEST(Ruvia, transfer_coded_chunked_response_preserves_content_coded_representation) {
+    constexpr ruvia::http_header_view request_headers[]{
+        {"Connection", "TE"},
+        {"TE", "deflate, gzip"},
+        {"Accept-Encoding", "gzip"},
+    };
+    constexpr std::string_view head =
+        "HTTP/1.1 200 OK\r\n"
+        "cOnTeNt-EnCoDiNg: gZiP\r\n"
+        "tRaNsFeR-EnCoDiNg: DeFlAtE, GzIp, ChUnKeD\r\n\r\n";
+    constexpr std::string_view plain = "a small gzip representation";
+    const auto representation = gzip_compress(plain);
+    const auto wire = std::string(head) + chunked(gzip_compress(zlib_deflate_compress(representation)));
+
+    const auto parsed = parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, request_headers);
+    const auto* response = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(parsed.consumed_bytes(), head.size());
+    EXPECT_EQ(response->head().header("Content-Encoding"), "gZiP");
+    EXPECT_EQ(response->head().header("Transfer-Encoding"), "DeFlAtE, GzIp, ChUnKeD");
+
+    const auto& framing = require_chunked(response->plan());
+    const auto& transfer_codings = framing.transfer_codings();
+    ASSERT_EQ(transfer_codings.size(), 2U);
+    EXPECT_EQ(transfer_codings[0], http_content_coding::deflate);
+    EXPECT_EQ(transfer_codings[1], http_content_coding::gzip);
+
+    ruvia::http1_body_decoder decoder(framing);
+    std::array<char, 64> scratch{};
+    std::string content;
+    auto pending = std::string_view(wire).substr(parsed.consumed_bytes());
+    for (std::size_t step = 0; step < representation.size() + 2; ++step) {
+        const auto result = decoder.decode(pending, scratch);
+        ASSERT_LE(result.consumed_bytes(), pending.size());
+        pending.remove_prefix(result.consumed_bytes());
+        if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
+            content.append(bytes->bytes());
+        } else if (!result.holds<ruvia::http1_body_trailers>()) {
+            ASSERT_TRUE(result.holds<ruvia::decode_complete>());
+            break;
+        }
+    }
+    ASSERT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    EXPECT_TRUE(pending.empty());
+    ASSERT_EQ(content, representation);
+
+    const auto content_coding = ruvia::parse_http_content_coding_headers(response->head().headers());
+    const auto decoded = decode_http_content(content_coding.codings(), content, {.max_decoded_bytes_ = plain.size()});
+    const auto* payload = std::get_if<std::string>(&decoded);
+    ASSERT_NE(payload, nullptr);
+    EXPECT_EQ(*payload, plain);
 }
 
 TEST(Ruvia, transfer_coding_extensions_are_unsupported_not_malformed) {

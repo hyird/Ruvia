@@ -1118,6 +1118,31 @@ TEST(Ruvia, redis_multi_member_lookup_preserves_order_and_duplicates_against_liv
     });
 }
 
+TEST(Ruvia, redis_typed_set_membership_distinguishes_absent_and_removed_members_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:set:typed-membership"sv;
+        constexpr auto member = "active\0pending"sv;
+        constexpr auto other = "active"sv;
+        (void)co_await redis.del(key);
+
+        EXPECT_FALSE(co_await redis.sis_member(key, member));
+        EXPECT_EQ(co_await redis.sadd(key, member), 1);
+
+        auto transaction = redis.transaction();
+        transaction.sis_member(key, member).sis_member(key, other).srem(key, member).sis_member(key, member);
+        const auto [present, absent, removed, after_removal] =
+            co_await std::move(transaction).exec_as<bool, bool, std::int64_t, bool>();
+        EXPECT_TRUE(present);
+        EXPECT_FALSE(absent);
+        EXPECT_EQ(removed, 1);
+        EXPECT_FALSE(after_removal);
+        EXPECT_FALSE(co_await redis.sis_member(key, member));
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

@@ -330,6 +330,86 @@ TEST(Ruvia, db_postgresql_live_temporal_infinities_remain_distinct_from_null) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_xml_falls_back_to_text_in_prepared_and_streamed_queries) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT pos AS sample_id, document::xml AS \"XML Document\" "
+        "FROM (VALUES (0, $1::text), (1, NULL), (2, $2::text)) AS samples(pos, document) ORDER BY pos";
+    constexpr std::array<std::string_view, 2> documents{
+        "<note>caf\xc3\xa9 \xf0\x9f\x98\x80</note>",
+        "<note>plain text</note>",
+    };
+    constexpr std::array<std::string_view, 2> names{"sample_id", "XML Document"};
+    constexpr std::size_t row_count = 3;
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_row = [&](const db_row& row, std::size_t pos, std::size_t first) {
+            SCOPED_TRACE(pos);
+            EXPECT_EQ(row["sample_id"].as<int>(), static_cast<int>(pos));
+            const auto& field = row["XML Document"];
+            EXPECT_EQ(field.is_null(), pos == 1);
+            if (pos == 1) {
+                EXPECT_EQ(field.as<std::string_view>(), std::nullopt);
+            } else {
+                const auto expected = documents[pos == 0 ? first : 1 - first];
+                EXPECT_EQ(field.type(), db_value_type::string);
+                EXPECT_EQ(field.as<std::string_view>(), expected);
+            }
+        };
+        const auto check_buffered = [&](const db_rows& rows, std::size_t first) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), row_count);
+            for (std::size_t pos = 0; pos < row_count; ++pos) {
+                check_row(rows[pos], pos, first);
+            }
+        };
+
+        for (std::size_t iteration = 0; iteration < 3; ++iteration) {
+            SCOPED_TRACE(iteration);
+            const auto first = iteration % documents.size();
+            const auto rows = co_await db.query(sql, documents[first], documents[1 - first]);
+            check_buffered(rows, first);
+        }
+
+        for (std::size_t first = 0; first < documents.size(); ++first) {
+            SCOPED_TRACE(first);
+            auto stream = co_await db.query_stream(sql, documents[first], documents[1 - first]);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t pos = 0; pos < row_count; ++pos) {
+                const auto row = co_await stream.read();
+                EXPECT_TRUE(row.has_value());
+                if (!row) {
+                    break;
+                }
+                check_row(*row, pos, first);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+
+        const auto rows = co_await db.query(sql, documents[1], documents[0]);
+        check_buffered(rows, 1);
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 3);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
     using namespace ruvia;
     using namespace std::chrono;

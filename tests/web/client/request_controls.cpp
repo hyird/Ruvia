@@ -1150,6 +1150,59 @@ TEST(Ruvia, http1_client_same_origin_307_and_308_replay_buffered_put) {
     }
 }
 
+TEST(Ruvia, http1_client_copies_shared_accept_fields_before_sending) {
+    const auto observed = client_upgrade_tests::exchange("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        std::string name = "Accept";
+        std::string first = "text/html, application/xhtml+xml;q=0.9";
+        std::string second = "application/json;q=0.8";
+        std::array fields{ruvia::http_header_view{name, first}, ruvia::http_header_view{name, second}};
+        auto request = client.ref().get("/representations");
+        request.header("Accept", "image/webp").header("accept", "text/plain;q=0.5").headers(fields);
+
+        // Reuse both the shared backing text and the view array before the
+        // builder is consumed. Keep them alive so a borrowing regression is
+        // observable as different ordinary fields rather than dangling memory.
+        name.front() = 'X';
+        first.front() = 'x';
+        second.front() = 'x';
+        fields[0] = {"Accept", "image/png"};
+        fields[1] = {"Accept", "image/jpeg"};
+
+        auto send = std::move(request).send();
+        auto response = co_await std::move(send);
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        const auto body = co_await response.collect_body();
+        EXPECT_EQ(body.text(), "ok");
+    });
+
+    std::string_view head = observed.request_;
+    const auto request_line_end = head.find("\r\n");
+    ASSERT_EQ(head.substr(0, request_line_end), "GET /representations HTTP/1.1");
+    head.remove_prefix(request_line_end + 2);
+    std::vector<std::string_view> accepted;
+    while (!head.starts_with("\r\n")) {
+        const auto line_end = head.find("\r\n");
+        const auto line = head.substr(0, line_end);
+        const auto colon = line.find(':');
+        ASSERT_NE(colon, std::string_view::npos);
+        if (ruvia::http_ascii_equals_ignore_case(line.substr(0, colon), "Accept")) {
+            // Accept is list-valued: combining field lines must not change
+            // the order or content of the media ranges.
+            auto values = line.substr(colon + 1);
+            for (;;) {
+                const auto comma = values.find(',');
+                accepted.push_back(ruvia::http_trim_ows(values.substr(0, comma)));
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                values.remove_prefix(comma + 1);
+            }
+        }
+        head.remove_prefix(line_end + 2);
+    }
+    EXPECT_EQ(accepted, (std::vector<std::string_view>{"text/plain;q=0.5", "text/html", "application/xhtml+xml;q=0.9", "application/json;q=0.8"}));
+}
+
 TEST(Ruvia, http1_client_response_unique_header_reports_repeated_lines) {
     (void)client_upgrade_tests::exchange("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ncontent-type: text/html\r\nX-Empty:\r\nContent-Length: 2\r\n\r\nok", [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto response = co_await client.ref().get("/types").send();

@@ -1555,13 +1555,14 @@ TEST(Ruvia, http_accept_match_language_combines_wire_field_lines) {
     // overrides a less specific match but not a more specific one.
     constexpr std::string_view requests[] = {
         "GET / HTTP/1.1\r\nHost: example.test\r\n"
-        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4\r\n"
-        "accept-language: de;q=0.7, fr;q=0\r\n\r\n",
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, da, EN-gb;q=0.8, sr-Latn;q=0.9\r\n"
+        "accept-language: de;q=0.7, fr;q=0, en;q=0.7, SR-latn;q=0.2\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: example.test\r\n"
-        "accept-language: de;q=0.7, fr;q=0\r\n"
-        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4\r\n\r\n",
+        "accept-language: de;q=0.7, fr;q=0, en;q=0.7, SR-latn;q=0.2\r\n"
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, da, EN-gb;q=0.8, sr-Latn;q=0.9\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: example.test\r\n"
-        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, de;q=0.7, fr;q=0\r\n\r\n",
+        "Accept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, da, EN-gb;q=0.8, sr-Latn;q=0.9, "
+        "de;q=0.7, fr;q=0, en;q=0.7, SR-latn;q=0.2\r\n\r\n",
     };
     struct language_case final {
         std::string_view offered_;
@@ -1573,6 +1574,12 @@ TEST(Ruvia, http_accept_match_language_combines_wire_field_lines) {
         {"fr-FR", 0},
         {"fr-CA", 400},
         {"it-IT", 300},
+        {"da-DK", 1000},
+        {"en-GB", 800},
+        {"en-US", 700},
+        {"enm", 300},  // Middle English is a separate primary language tag.
+        {"sr-Latn-RS", 900},
+        {"sr-Cyrl-RS", 300},
     };
     for (const auto wire : requests) {
         SCOPED_TRACE(wire);

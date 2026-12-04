@@ -55,8 +55,10 @@ struct http3_withheld_acknowledgement final {
 // it out. Input bytes are scrubbed after each delivery: a consumer must not
 // retain borrowed DATA views. Returns false on any codec failure or when the
 // source never runs dry within the iteration bound.
+// `withheld_fin`, when provided, records one FIN for later delivery, while
+// any accompanying bytes are delivered normally.
 template <typename event_consumer_type>
-[[nodiscard]] bool relay_http3(http3_connection& source, http3_connection& destination, event_consumer_type&& consume, std::uint64_t& timestamp, std::vector<http3_withheld_acknowledgement>* withheld = nullptr, std::size_t max_output_bytes = 64 * 1024) {
+[[nodiscard]] bool relay_http3(http3_connection& source, http3_connection& destination, event_consumer_type&& consume, std::uint64_t& timestamp, std::vector<http3_withheld_acknowledgement>* withheld = nullptr, std::size_t max_output_bytes = 64 * 1024, std::optional<http_stream_id>* withheld_fin = nullptr) {
     constexpr int max_outputs = 4096;
     http3_stream_output output;
     std::vector<std::byte> input;
@@ -69,12 +71,22 @@ template <typename event_consumer_type>
         if (produced.status_ != http3_transport_status::accepted || source.commit_output(output.stream_id_, output_size) != http3_transport_status::accepted) {
             return false;
         }
+        const bool defer_fin = output.fin_ && withheld_fin != nullptr;
+        if (defer_fin) {
+            if (withheld_fin->has_value()) {
+                return false;
+            }
+            withheld_fin->emplace(output.stream_id_);
+            if (output_size == 0) {
+                continue;
+            }
+        }
         input.clear();
         input.reserve(output_size);
         for (std::size_t index = 0; index < output.buffer_count_; ++index) {
             input.insert(input.end(), output.buffers_[index].begin(), output.buffers_[index].end());
         }
-        const auto received = destination.read_stream(output.stream_id_, input, output.fin_, timestamp++);
+        const auto received = destination.read_stream(output.stream_id_, input, output.fin_ && !defer_fin, timestamp++);
         if (received.status_ != http3_transport_status::accepted) {
             return false;
         }
@@ -550,6 +562,43 @@ TEST(Ruvia, http3_nghttp3_client_server_exchange_headers_and_stream_end) {
     EXPECT_TRUE(response.headers_[0].status_ && response.headers_[0].status_->value() == 204);
     EXPECT_TRUE(response.ended(0));
     EXPECT_EQ(response.sequence_, std::string("HE"));
+}
+
+TEST(Ruvia, http3_no_content_response_completes_at_separate_fin) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log request;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
+
+    ruvia::test::http3_event_log response;
+    std::optional<ruvia::http_stream_id> withheld_fin;
+    ASSERT_TRUE(ruvia::test::relay_http3(peers.server_, peers.client_, response, peers.timestamp_, nullptr, 64 * 1024, &withheld_fin));
+    ASSERT_EQ(withheld_fin, ruvia::http_stream_id{0});
+    ASSERT_EQ(response.sequence_, "H");
+    const auto& head = response.headers_.front();
+    EXPECT_EQ(head.stream_id_, 0u);
+    ASSERT_TRUE(head.status_.has_value());
+    EXPECT_EQ(head.status_->status(), ruvia::http_status::no_content);
+    EXPECT_FALSE(head.stream_ended_);
+
+    ASSERT_EQ(ruvia::test::receive_http3_wire(peers.client_, *withheld_fin, {}, true, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(response.sequence_, "HE");
+    EXPECT_EQ(response.ends_.front().stream_id_, 0u);
+    ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+
+    ASSERT_TRUE(peers.send_request(4, {.authority_ = "example.test", .target_ = "/next"}, true, request));
+    ruvia::http_response next;
+    next.body("next page");
+    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, next);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(4, next, plan)));
+    ASSERT_EQ(peers.server_.submit_data(4, next.body()).consumed_bytes_, next.body().size());
+    ASSERT_EQ(peers.server_.finish_stream(4), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(response));
+    EXPECT_EQ(response.sequence_, "HEHDE");
+    EXPECT_EQ(response.data(4), "next page");
+    EXPECT_TRUE(response.ended(4));
 }
 
 struct http3_credit_sink final {

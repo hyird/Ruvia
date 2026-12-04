@@ -794,6 +794,86 @@ TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_datetime_wall_time) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        constexpr std::string_view set_utc = "SET SESSION time_zone = '+00:00'";
+        (void)co_await db.execute(set_utc);
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE session_temporal_values (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, dt DATETIME NOT NULL)");
+        (void)co_await db.execute(
+            "INSERT INTO session_temporal_values VALUES (1, '2024-01-02 01:20:30', '2024-01-02 01:20:30')");
+
+        constexpr std::string_view text_select =
+            "SELECT ts, dt, CAST(ts AS CHAR) AS ts_text, CAST(dt AS CHAR) AS dt_text, "
+            "UNIX_TIMESTAMP(ts) AS ts_epoch, UNIX_TIMESTAMP(dt) AS dt_epoch FROM session_temporal_values";
+        const auto prepared_select = std::string(text_select) + " WHERE id = ?";
+        constexpr auto stored = sys_days{year{2024} / January / 2} + hours(1) + minutes(20) + seconds(30);
+        constexpr std::string_view wall_text = "2024-01-02 01:20:30";
+        struct zone_case {
+            std::string_view set_zone;
+            minutes offset;
+            std::string_view timestamp_text;
+        };
+        constexpr std::array zones{
+            zone_case{set_utc, minutes(0), wall_text},
+            zone_case{"SET SESSION time_zone = '-03:30'", minutes(-210), "2024-01-01 21:50:30"},
+            zone_case{"SET SESSION time_zone = '+05:45'", minutes(345), "2024-01-02 07:05:30"},
+        };
+        for (const auto& zone : zones) {
+            SCOPED_TRACE(zone.set_zone);
+            (void)co_await db.execute(zone.set_zone);
+            const auto check_row = [&](const db_row& row) {
+                const auto& timestamp = row["ts"];
+                const auto& datetime = row["dt"];
+                EXPECT_EQ(timestamp.value(), row["ts_text"].value());
+                EXPECT_EQ(datetime.value(), row["dt_text"].value());
+                EXPECT_EQ(timestamp.value(), zone.timestamp_text);
+                EXPECT_EQ(datetime.value(), wall_text);
+                // Neither wire representation carries an offset. as<utc_seconds>()
+                // interprets the displayed wall time as UTC, not the stored instant.
+                EXPECT_EQ(timestamp.as<ruvia::utc_seconds>(), stored + zone.offset);
+                EXPECT_EQ(datetime.as<ruvia::utc_seconds>(), stored);
+                EXPECT_EQ(row["ts_epoch"].as<std::int64_t>(), stored.time_since_epoch().count());
+                EXPECT_EQ(row["dt_epoch"].as<std::int64_t>(), (stored - zone.offset).time_since_epoch().count());
+            };
+            const auto check_buffered = [&](const db_rows& rows) {
+                ASSERT_EQ(rows.size(), 1U);
+                check_row(rows.front());
+            };
+            {
+                SCOPED_TRACE("buffered text");
+                check_buffered(co_await db.query(text_select));
+            }
+            {
+                SCOPED_TRACE("buffered prepared");
+                check_buffered(co_await db.query(prepared_select, 1));
+            }
+            for (const bool prepared : {false, true}) {
+                SCOPED_TRACE(prepared ? "streamed prepared" : "streamed text");
+                auto stream = prepared ? co_await db.query_stream(prepared_select, 1) : co_await db.query_stream(text_select);
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Expected the session's temporal values";
+                    co_return;
+                }
+                check_row(*row);
+                EXPECT_FALSE(co_await stream.read());
+            }
+        }
+        (void)co_await db.execute(set_utc);
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepared_stream_results) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

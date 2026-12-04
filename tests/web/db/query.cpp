@@ -187,6 +187,28 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, aggregates_bound_integers_with_postgresql_bitwise_functions) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto low = (std::numeric_limits<std::int64_t>::min)();
+        constexpr auto high = (std::numeric_limits<std::int64_t>::max)();
+        const auto all = db_expr::aggregate("bit_and", {db_expr::value(low)});
+        const auto any = db_expr::aggregate("pg_catalog.bit_or", {db_expr::value(static_cast<std::uint64_t>(high))});
+        const auto parity = db_expr::aggregate("bit_xor", {db_expr::value(-7)});
+        const auto bits = db_expr::aggregate("bit_or", {db_expr::raw_sql({"B'101'"}, {})});
+        db_query query;
+        query.select({all.as("all_bits"), any.as("any_bits"), parity.as("parity"), bits.as("bit_string")});
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["all_bits"].as<std::int64_t>(), low);
+            EXPECT_EQ(row["any_bits"].as<std::int64_t>(), high);
+            EXPECT_EQ(row["parity"].as<std::int64_t>(), -7);
+            EXPECT_EQ(row["bit_string"].value(), "101");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
@@ -1120,6 +1142,11 @@ TEST(Ruvia, db_query_postgresql_bitwise_parameters_reject_unsigned_overflow_in_b
                     }
                     EXPECT_TRUE(rejected);
                 }
+            }
+            for (const auto function : {"bit_and", "bit_or", "bit_xor"}) {
+                db_query aggregate;
+                aggregate.select(db_expr::aggregate(function, {db_expr::value(value)}));
+                EXPECT_THROW((void)aggregate.compile(db_driver::postgresql, mode), std::invalid_argument) << function;
             }
             db_query query;
             query.select(db_expr::unary(db_unary_operator::bit_not, db_expr::value(value)));

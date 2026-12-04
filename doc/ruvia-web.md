@@ -3675,9 +3675,9 @@ co_return c.text(body.text());
 | `http_client_request& operator=(const http_client_request&) = delete` | 禁止复制赋值：构建器拥有请求输入且只能被消费一次 |
 | `http_client_request(http_client_request&&) = default` | 移动构造 |
 | `http_client_request& operator=(http_client_request&&) = delete` | 禁止移动赋值：构建器拥有请求输入且只能被消费一次 |
-| `http_client_request& header(std::string_view name, std::string_view value) &` | 追加一个请求字段 |
+| `http_client_request& header(std::string_view name, std::string_view value) &` | 替换首个同名字段（不区分大小写）；若不存在则追加 |
 | `http_client_request&& header(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
-| `http_client_request& headers(std::span<const http_header_view> fields) &` | 追加多个字段 |
+| `http_client_request& headers(std::span<const http_header_view> fields) &` | 复制并按输入顺序追加所有字段，包括同名字段 |
 | `http_client_request&& headers(std::span<const http_header_view> fields) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_request& query(std::string_view name, std::string_view value) &` | 追加查询参数 |
 | `http_client_request&& query(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
@@ -3710,9 +3710,9 @@ co_return c.text(body.text());
 | `http_client_connect_request& operator=(const http_client_connect_request&) = delete` | 禁止复制赋值：构建器拥有请求输入且只能被消费一次 |
 | `http_client_connect_request(http_client_connect_request&&) = default` | 移动构造 |
 | `http_client_connect_request& operator=(http_client_connect_request&&) = delete` | 禁止移动赋值：构建器拥有请求输入且只能被消费一次 |
-| `http_client_connect_request& header(std::string_view name, std::string_view value) &` | 追加字段 |
+| `http_client_connect_request& header(std::string_view name, std::string_view value) &` | 替换首个同名字段（不区分大小写）；若不存在则追加 |
 | `http_client_connect_request&& header(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
-| `http_client_connect_request& headers(std::span<const http_header_view> fields) &` | 追加多个字段 |
+| `http_client_connect_request& headers(std::span<const http_header_view> fields) &` | 复制并按输入顺序追加所有字段，包括同名字段 |
 | `http_client_connect_request&& headers(std::span<const http_header_view> fields) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_connect_request& configure(http_client_request_options options) &` | 每请求选项 |
 | `http_client_connect_request&& configure(http_client_request_options options) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
