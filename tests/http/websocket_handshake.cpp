@@ -2012,6 +2012,91 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
     }
 }
 
+TEST(Ruvia, ws_bidirectional_fragmented_utf8_survives_pings_and_clean_close) {
+    constexpr std::string_view initiator_text = "caf\xc3\xa9";
+    constexpr std::string_view responder_text = "hello \xf0\x9f\x99\x82";
+    constexpr std::string_view reason = "termin\xc3\xa9 \xe2\x98\x83";
+    constexpr auto code = websocket_close_status::normal_closure;
+    for (const bool client_initiates : {false, true}) {
+        SCOPED_TRACE(client_initiates);
+        mask_source masks;
+        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server;
+        auto& initiator = client_initiates ? client_side : server;
+        auto& responder = client_initiates ? server : client_side;
+
+        // RFC 6455 §§5.4, 5.6: both directions have a partial scalar when
+        // control traffic crosses; neither message depends on the other.
+        constexpr std::size_t initiator_split = 4;
+        constexpr std::size_t responder_split = 8;
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::text, initiator_text.substr(0, initiator_split), {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, responder_text.substr(0, responder_split), {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::ping, "request"), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::ping, "response"), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(responder.feed(drain(initiator)), websocket_feed_status::accepted);
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+
+        const auto request_ping = responder.next_event();
+        ASSERT_TRUE(request_ping && request_ping->ping());
+        EXPECT_EQ(request_ping->ping()->payload(), "request");
+        const auto response_ping = initiator.next_event();
+        ASSERT_TRUE(response_ping && response_ping->ping());
+        EXPECT_EQ(response_ping->ping()->payload(), "response");
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        ASSERT_EQ(responder.feed(drain(initiator)), websocket_feed_status::accepted);
+
+        const auto request_pong = initiator.next_event();
+        ASSERT_TRUE(request_pong && request_pong->pong());
+        EXPECT_EQ(request_pong->pong()->payload(), "request");
+        const auto response_pong = responder.next_event();
+        ASSERT_TRUE(response_pong && response_pong->pong());
+        EXPECT_EQ(response_pong->pong()->payload(), "response");
+        EXPECT_TRUE(initiator.message_pending());
+        EXPECT_TRUE(responder.message_pending());
+
+        ASSERT_EQ(responder.submit_frame(websocket_opcode::text, responder_text.substr(responder_split)), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        const auto response_message = initiator.next_event();
+        ASSERT_TRUE(response_message && response_message->message() && response_message->message()->text());
+        EXPECT_EQ(response_message->message()->payload(), responder_text);
+        EXPECT_FALSE(initiator.message_pending());
+        EXPECT_TRUE(responder.message_pending());
+
+        // Feed a final continuation and a Close together: the completed text
+        // must be delivered before the Close, with its own payload intact.
+        ASSERT_EQ(initiator.submit_frame(websocket_opcode::text, initiator_text.substr(initiator_split)), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(initiator.submit_close(code, reason), websocket_close_submit_status::accepted);
+        ASSERT_EQ(responder.feed(drain(initiator)), websocket_feed_status::accepted);
+        const auto request_message = responder.next_event();
+        ASSERT_TRUE(request_message && request_message->message() && request_message->message()->text());
+        EXPECT_EQ(request_message->message()->payload(), initiator_text);
+        const auto close_request = responder.next_event();
+        ASSERT_TRUE(close_request && close_request->close());
+        EXPECT_EQ(close_request->close()->close_code(), code.value());
+        EXPECT_EQ(close_request->close()->reason(), reason);
+        EXPECT_FALSE(responder.message_pending());
+
+        ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
+        const auto close_reply = initiator.next_event();
+        ASSERT_TRUE(close_reply && close_reply->close());
+        EXPECT_EQ(close_reply->close()->close_code(), code.value());
+        EXPECT_EQ(close_reply->close()->reason(), reason);
+        EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
+        EXPECT_EQ(responder.termination(), websocket_termination::peer_close);
+        ASSERT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        EXPECT_EQ(client_side.output_plan().disposition(), websocket_transport_disposition::keep_open);
+        EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
+        server.commit_transport_end();
+        client_side.notify_transport_eof();
+        const auto end = client_side.next_event();
+        ASSERT_TRUE(end && end->transport_end());
+        ASSERT_EQ(client_side.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        client_side.commit_transport_end();
+        EXPECT_EQ(server.liveness_mode(), websocket_liveness_mode::inactive);
+        EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::inactive);
+    }
+}
+
 TEST(Ruvia, ws_public_client_rejects_masked_server_and_oversized_message) {
     mask_source source;
     http_io_buffer invalid_server_input;

@@ -1633,18 +1633,36 @@ task<void> exercise_committed_handoff(const worker_ref& worker, bool& success) {
     success = handoff_deferred && handed_off == wait_status::value && closed == wait_status::closed;
 }
 
-task<void> exercise_close_defers_resumption(const worker_ref& worker, bool& success) {
-    pool_lease_scheduler scheduler(0, worker);
-    task_scope scope(worker);
+task<void> exercise_close_with_outstanding_lease(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    const auto held = scheduler.try_acquire();
+    EXPECT_TRUE(held.has_value());
+    if (!held) {
+        co_return;
+    }
+
+    stop_source cancellation;
     std::optional<wait_status> first;
     std::optional<wait_status> second;
-    scope.spawn(observe_waiter(scheduler, std::nullopt, {}, first));
-    scope.spawn(observe_waiter(scheduler, std::chrono::seconds(30), {}, second));
-    const bool closed_now = scheduler.close();
-    // Waiters observe closure only after the closing caller's turn.
-    const bool resumed_inline = first.has_value() || second.has_value();
+    task_scope scope(worker);
+    scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), first));
+    scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), second));
+    EXPECT_FALSE(first.has_value());
+    EXPECT_FALSE(second.has_value());
+
+    EXPECT_TRUE(scheduler.close());
+    scheduler.release(*held);
+    cancellation.request_stop();
+    EXPECT_TRUE(scheduler.closed());
+    EXPECT_FALSE(scheduler.try_acquire().has_value());
+    const auto late = co_await scheduler.acquire({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = cancellation.token()});
+    EXPECT_EQ(late.status(), wait_status::closed);
+    // Closing and returning the held slot must not resume old waiters inline.
+    EXPECT_FALSE(first.has_value());
+    EXPECT_FALSE(second.has_value());
     co_await scope.join();
-    success = closed_now && !resumed_inline && first == wait_status::closed && second == wait_status::closed;
+    EXPECT_EQ(first, wait_status::closed);
+    EXPECT_EQ(second, wait_status::closed);
 }
 
 }  // namespace ruvia::test::lease_handoff
@@ -1701,8 +1719,7 @@ TEST(Ruvia, PoolLeaseSchedulerLifecycle) {
     bool mixed_waiters_success = false;
     bool handoff_chain_success = false;
     bool committed_handoff_success = false;
-    bool close_deferred_success = false;
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_long_chain(worker_value, handoff_chain_success), ruvia::test::lease_handoff::exercise_committed_handoff(worker_value, committed_handoff_success), ruvia::test::lease_handoff::exercise_close_defers_resumption(worker_value, close_deferred_success), exercise_lease_and_close(lease_scheduler, io_context, lease_success), exercise_worker_bound_acquire_timeout(worker_timeout_scheduler, worker_timeout_success), exercise_passed_deadline_does_not_steal_same_turn_release(worker_value, nonpositive_timeout_success), exercise_saturated_acquire_timeout(saturated_timeout_scheduler, io_context, saturated_timeout_success), exercise_timeout_between_cancel_and_release(worker_value, mixed_waiters_success), exercise_acquire_cancellation(cancellation_scheduler, io_context, worker_value, cancellation_success), exercise_repeated_test(io_context, worker_value, repeated_lifecycle_success));
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_long_chain(worker_value, handoff_chain_success), ruvia::test::lease_handoff::exercise_committed_handoff(worker_value, committed_handoff_success), exercise_lease_and_close(lease_scheduler, io_context, lease_success), exercise_worker_bound_acquire_timeout(worker_timeout_scheduler, worker_timeout_success), exercise_passed_deadline_does_not_steal_same_turn_release(worker_value, nonpositive_timeout_success), exercise_saturated_acquire_timeout(saturated_timeout_scheduler, io_context, saturated_timeout_success), exercise_timeout_between_cancel_and_release(worker_value, mixed_waiters_success), exercise_acquire_cancellation(cancellation_scheduler, io_context, worker_value, cancellation_success), exercise_repeated_test(io_context, worker_value, repeated_lifecycle_success));
     EXPECT_TRUE(lease_success);
     EXPECT_TRUE(worker_timeout_success);
     EXPECT_TRUE(nonpositive_timeout_success);
@@ -1712,7 +1729,13 @@ TEST(Ruvia, PoolLeaseSchedulerLifecycle) {
     EXPECT_TRUE(mixed_waiters_success);
     EXPECT_TRUE(handoff_chain_success);
     EXPECT_TRUE(committed_handoff_success);
-    EXPECT_TRUE(close_deferred_success);
+}
+
+TEST(Ruvia, PoolLeaseCloseRejectsAcquiresAfterOutstandingLeaseReturns) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_close_with_outstanding_lease(loop.worker()));
 }
 
 TEST(Ruvia, SchedulerOwnsTimeoutForLazyAcquires) {

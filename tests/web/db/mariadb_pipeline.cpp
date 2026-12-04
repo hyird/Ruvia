@@ -35,6 +35,28 @@ using reply = peer_type::maria_reply;
     return value;
 }
 
+[[nodiscard]] inline std::optional<ruvia::db_config> live_config() {
+    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
+    if (port_text == nullptr) {
+        return std::nullopt;
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    if (error != std::errc{} || end != port_string.data() + port_string.size() || port == 0) {
+        throw std::invalid_argument("RUVIA_MARIA_PREPARED_PORT must be a nonzero TCP port");
+    }
+    return ruvia::db_config{
+        .driver_ = ruvia::db_driver::mariadb,
+        .port_ = ruvia::port_number(port),
+        .username_ = "ruvia",
+        .password_ = "ruvia",
+        .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+        .database_ = "ruvia",
+        .pool_size_per_worker_ = 1,
+    };
+}
+
 inline ruvia::task<void> query_with(ruvia::db_executor handle, std::string_view sql, std::string_view param, pipeline_test::outcome& result) {
     try {
         const ruvia::db_rows rows = co_await handle.query(sql, param);
@@ -177,29 +199,14 @@ TEST(Ruvia, db_mariadb_procedure_results_are_drained_before_the_next_statement) 
 
 TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_status) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
-    if (port_text == nullptr) {
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
 
     auto& context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    const db_config live_config{
-        .driver_ = db_driver::mariadb,
-        .port_ = port_number(port),
-        .username_ = "ruvia",
-        .password_ = "ruvia",
-        .tls_ = {.mode_ = client_tls_mode::disabled},
-        .database_ = "ruvia",
-        .pool_size_per_worker_ = 1,
-    };
-    db_client client(attachment.loop(), live_config);
+    db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE pipeline_items (id INT PRIMARY KEY, v INT NOT NULL)");
@@ -283,6 +290,77 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
         (void)co_await db.execute("DROP PROCEDURE " + procedure);
         if (failure) {
             std::rethrow_exception(failure);
+        }
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiting_query) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMPORARY TABLE cursor_items (id INT PRIMARY KEY, item_value INT NOT NULL)");
+        (void)co_await db.execute("INSERT INTO cursor_items VALUES (1, 42)");
+
+        constexpr std::string_view select = "SELECT item_value AS `Item Value`, id AS item_id FROM cursor_items WHERE id = ?";
+        constexpr std::array<std::string_view, 2> column_names{"Item Value", "item_id"};
+        for (const bool close_early : {false, true}) {
+            for (const int id : {0, 1}) {
+                SCOPED_TRACE(testing::Message() << "id=" << id << ", close_early=" << close_early);
+                auto stream = co_await db.query_stream(select, id);
+                const auto names = stream.column_names();
+                EXPECT_TRUE(std::ranges::equal(names, column_names));
+                EXPECT_TRUE(stream.active());
+
+                const auto finish_stream = [&]() -> task<void> {
+                    if (!close_early) {
+                        if (id == 1) {
+                            const auto row = co_await stream.read();
+                            EXPECT_TRUE(row.has_value());
+                            if (row) {
+                                EXPECT_TRUE(std::ranges::equal(row->column_names(), column_names));
+                                EXPECT_EQ((*row)["Item Value"].as<int>(), 42);
+                                EXPECT_EQ((*row)["item_id"].as<int>(), 1);
+                                EXPECT_TRUE(stream.active());
+                            }
+                        }
+                        if (stream.active()) {
+                            EXPECT_FALSE(co_await stream.read());
+                        }
+                    } else {
+                        co_await stream.close();
+                    }
+                };
+                std::optional<db_rows> buffered;
+                const auto read_buffered = [&]() -> task<void> {
+                    // The temporary table proves reuse of this exact session.
+                    buffered.emplace(co_await db.query("SELECT item_value AS buffered_value FROM cursor_items WHERE id = 1"));
+                };
+                task_scope work(connected.worker());
+                work.spawn(read_buffered());
+                EXPECT_FALSE(buffered.has_value());
+                work.spawn(finish_stream());
+                co_await work.join();
+
+                EXPECT_FALSE(stream.active());
+                EXPECT_THROW((void)co_await stream.read(), std::logic_error);
+                co_await stream.close();
+                EXPECT_FALSE(stream.active());
+                EXPECT_TRUE(std::ranges::equal(stream.column_names(), column_names));
+                EXPECT_TRUE(std::ranges::equal(names, column_names));
+                EXPECT_THROW((void)co_await stream.read(), std::logic_error);
+                const auto& rows = buffered.value();
+                EXPECT_EQ(rows.size(), 1U);
+                if (!rows.empty()) {
+                    EXPECT_EQ(rows.front()["buffered_value"].as<int>(), 42);
+                }
+            }
         }
     });
 }

@@ -169,6 +169,52 @@ TEST(RuviaHttpPublicApi, if_range_requires_valid_strong_entity_tags) {
     EXPECT_EQ(plan.status(), ruvia::http_status::ok);
 }
 
+TEST(RuviaHttpPublicApi, strong_if_range_tag_does_not_match_a_weak_current_tag) {
+    const std::array headers{
+        ruvia::http_header_view{"Range", "bytes=2-4"},
+        ruvia::http_header_view{"If-Range", R"("v1")"},
+    };
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+    const auto weak = ruvia::plan_http_representation_response(request, {.length_ = 10, .etag_ = R"(W/"v1")"}, options);
+    EXPECT_EQ(weak.status(), ruvia::http_status::ok);
+    EXPECT_NE(weak.full(), nullptr);
+
+    const auto strong = ruvia::plan_http_representation_response(request, {.length_ = 10, .etag_ = R"("v1")"}, options);
+    EXPECT_EQ(strong.status(), ruvia::http_status::partial_content);
+    EXPECT_TRUE(strong.authorized_by_if_range());
+}
+
+TEST(RuviaHttpPublicApi, if_range_date_strength_controls_range_only_after_cache_preconditions) {
+    using ruvia::http_header_view;
+    constexpr auto last_modified = "Sun, 06 Nov 1994 08:49:37 GMT";
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+    const std::array headers{
+        http_header_view{"Range", "bytes=10-"},
+        http_header_view{"If-Range", last_modified},
+        http_header_view{"If-Modified-Since", last_modified},
+    };
+    const auto resume = ruvia::make_http_request("GET", "/", std::span(headers).first<2>(), {});
+    const auto revalidate = ruvia::make_http_request("GET", "/", headers, {});
+    ruvia::http_selected_representation_metadata representation{.length_ = 10, .last_modified_ = std::time_t{784111777}};
+
+    // An exact but weak If-Range date ignores even an unsatisfiable Range.
+    const auto full = ruvia::plan_http_representation_response(resume, representation, options);
+    EXPECT_EQ(full.status(), ruvia::http_status::ok);
+    EXPECT_NE(full.full(), nullptr);
+
+    // The same weak date is sufficient for cache revalidation.
+    const auto cached_weak = ruvia::plan_http_representation_response(revalidate, representation, options);
+    EXPECT_EQ(cached_weak.status(), ruvia::http_status::not_modified);
+
+    representation.strong_date_validator_ = true;
+    const auto cached_strong = ruvia::plan_http_representation_response(revalidate, representation, options);
+    EXPECT_EQ(cached_strong.status(), ruvia::http_status::not_modified);
+
+    const auto unsatisfiable = ruvia::plan_http_representation_response(resume, representation, options);
+    EXPECT_EQ(unsatisfiable.status(), ruvia::http_status::range_not_satisfiable);
+}
+
 TEST(Ruvia, http_etag_preconditions_fold_repeated_field_lines) {
     using ruvia::http_etag_preconditions;
     using ruvia::http_header_view;

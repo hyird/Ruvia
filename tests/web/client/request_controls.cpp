@@ -1551,3 +1551,128 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
         EXPECT_EQ(connections[index].reused_, index != 0);
     }
 }
+
+TEST(Ruvia, http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    asio::ip::tcp::socket socket(io);
+    asio::steady_timer continue_gate(io, asio::steady_timer::time_point::max());
+    ruvia::worker_signal peer_finished(worker);
+    const auto authority = "127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    bool peer_done = false;
+    std::exception_ptr peer_failure;
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        std::string request;
+        const auto head_bytes = co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        const auto head = std::string_view(request).substr(0, head_bytes);
+        EXPECT_TRUE(head.starts_with("POST /continue HTTP/1.1\r\n"));
+        EXPECT_NE(head.find("\r\nContent-Length: 6\r\n"), std::string_view::npos);
+        EXPECT_NE(head.find("\r\nExpect: 100-continue\r\n"), std::string_view::npos);
+        request.erase(0, head_bytes);
+        constexpr std::string_view interim =
+            "HTTP/1.1 103 Early Hints\r\nLink: </upload.css>; rel=preload\r\n\r\n"
+            "HTTP/1.1 102 Processing\r\n\r\n";
+        co_await asio::async_write(socket, asio::buffer(interim), asio::use_awaitable);
+        std::error_code gate_error;
+        co_await continue_gate.async_wait(asio::redirect_error(asio::use_awaitable, gate_error));
+        if (!socket.is_open()) {
+            co_return;
+        }
+        EXPECT_TRUE(request.empty());
+        EXPECT_EQ(socket.available(), 0U);
+        constexpr std::string_view proceed = "HTTP/1.1 100 Continue\r\n\r\n";
+        co_await asio::async_write(socket, asio::buffer(proceed), asio::use_awaitable);
+        if (request.size() < 6) {
+            co_await asio::async_read(socket, asio::dynamic_buffer(request), asio::transfer_exactly(6 - request.size()), asio::use_awaitable);
+        }
+        EXPECT_EQ(request, "abcdef");
+        constexpr std::string_view reply =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Receipt\r\n\r\n"
+            "2\r\nre\r\n3\r\nady\r\n0\r\nX-Receipt: accepted\r\n\r\n";
+        co_await asio::async_write(socket, asio::buffer(reply), asio::use_awaitable);
+        request.clear();
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_EQ(request, "GET /next HTTP/1.1\r\nHost: " + authority + "\r\n\r\n");
+        constexpr std::string_view next = "HTTP/1.1 204 No Content\r\n\r\n";
+        co_await asio::async_write(socket, asio::buffer(next), asio::use_awaitable);
+    };
+    asio::co_spawn(io, serve(), [&](std::exception_ptr failure) {
+        peer_failure = failure;
+        peer_done = true;
+        peer_finished.notify();
+    });
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto url = "http://" + authority;
+        ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .user_agent_ = ""});
+        const auto handle = client.ref();
+        std::exception_ptr failure;
+        try {
+            std::vector<std::uint16_t> delivered;
+            auto request = handle.post("/continue");
+            request.configure({.informational_ = [&](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token) -> ruvia::task<void> {
+                delivered.push_back(status.value());
+                if (status == ruvia::http_status::early_hints) {
+                    EXPECT_EQ(fields.size(), 1U);
+                    if (!fields.empty()) {
+                        EXPECT_EQ(fields.front().value(), "</upload.css>; rel=preload");
+                    }
+                }
+                if (status.value() == 102) {
+                    // Release the peer only after the client consumed the non-100 heads.
+                    continue_gate.expires_at(asio::steady_timer::clock_type::now());
+                }
+                co_return;
+            }});
+            // The expectation timeout cannot release the writer during this request.
+            auto exchange = co_await std::move(request).upload({.content_length_ = ruvia::http_content_length(6), .expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::seconds(10)});
+            co_await exchange.body().write("abc");
+            co_await exchange.body().write("def");
+            co_await exchange.body().finish();
+            auto response = co_await exchange.response();
+            EXPECT_EQ(response.status().value(), 200);
+            EXPECT_EQ(response.framing(), ruvia::http_client_response_framing::chunked);
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), "ready");
+            EXPECT_FALSE(response.header("X-Receipt").has_value());
+            EXPECT_EQ(response.trailer("X-Receipt"), "accepted");
+            std::vector<std::uint16_t> retained;
+            for (const auto& item : response.informational_responses()) {
+                retained.push_back(item.status().value());
+            }
+            EXPECT_EQ(delivered, (std::vector<std::uint16_t>{103, 102, 100}));
+            EXPECT_EQ(retained, delivered);
+            const auto next = co_await handle.get("/next").send();
+            EXPECT_EQ(next.status().value(), 204);
+            EXPECT_TRUE(next.informational_responses().empty());
+            EXPECT_TRUE(next.trailers().empty());
+            EXPECT_TRUE(next.connection_info().reused_);
+            EXPECT_EQ(next.connection_info().id_, response.connection_info().id_);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        if (!peer_done && failure) {
+            std::error_code ignored;
+            peer.close(ignored);
+            socket.close(ignored);
+            continue_gate.cancel();
+        }
+        while (!peer_done) {
+            co_await peer_finished.wait();
+        }
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (peer_failure) {
+            std::rethrow_exception(peer_failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

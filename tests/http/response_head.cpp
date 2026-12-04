@@ -1953,8 +1953,9 @@ TEST(Ruvia, http1_interim_response_writer_emits_exact_typed_head) {
     }
 
     const http_header_view hints[] = {
-        {"Link", "</style.css>; rel=preload"},
+        {"Link", R"(</style.css>; rel=preload; as=style; title="screen, print")"},
         {"Content-Type", "text/html; charset=utf-8"},
+        {"Link", R"(</app.js>; rel=preload; as=script)"},
         {"X-Hint", "warm"},
     };
     std::array<char, 256> hints_buffer{};
@@ -1964,8 +1965,9 @@ TEST(Ruvia, http1_interim_response_writer_emits_exact_typed_head) {
     if (prepared_hints != nullptr) {
         EXPECT_EQ(prepared_hints->head(),
             std::string_view("HTTP/1.1 103 Early Hints\r\n"
-                             "Link: </style.css>; rel=preload\r\n"
+                             "Link: </style.css>; rel=preload; as=style; title=\"screen, print\"\r\n"
                              "Content-Type: text/html; charset=utf-8\r\n"
+                             "Link: </app.js>; rel=preload; as=script\r\n"
                              "X-Hint: warm\r\n\r\n"));
         EXPECT_TRUE(!(prepared_hints->head().find("Server:") != std::string_view::npos));
         EXPECT_TRUE(!(prepared_hints->head().find("Date:") != std::string_view::npos));

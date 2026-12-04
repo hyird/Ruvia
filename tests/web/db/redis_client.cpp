@@ -1179,6 +1179,55 @@ TEST(Ruvia, redis_hash_transaction_replies_convert_stored_numbers) {
     });
 }
 
+TEST(Ruvia, redis_hash_arithmetic_tracks_one_binary_field_across_transaction_replies) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using optional_string = std::optional<std::string>;
+        using ruvia::redis_value;
+        constexpr auto key = "ruvia:hash:arithmetic"sv;
+        constexpr auto field = "balance\0cents"sv;
+        constexpr auto binary = "value\0suffix\r\n\xff"sv;
+        constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
+        constexpr auto maximum = (std::numeric_limits<std::int64_t>::max)();
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ(co_await redis.hget(key, field), std::nullopt);
+        EXPECT_EQ(co_await redis.hincr_by(key, field, minimum), minimum);
+        EXPECT_EQ(co_await redis.hget(key, field), optional_string("-9223372036854775808"));
+        EXPECT_EQ(co_await redis.hincr_by(key, field, maximum), -1);
+        const auto decimal = co_await redis.command("HINCRBYFLOAT", key, field, "-0.125");
+        EXPECT_EQ(decimal.string(), "-1.125");
+        EXPECT_EQ(decimal.as<double>(), std::optional<double>(-1.125));
+        EXPECT_EQ(co_await redis.hget(key, field), optional_string("-1.125"));
+
+        auto transaction = redis.transaction();
+        transaction.hdel(key, field).hget(key, field);
+        transaction.hset(key, field, "").hget(key, field);
+        transaction.hset(key, field, binary).hget(key, field);
+        transaction.hdel(key, field).hincr_by(key, field, -9).hget(key, field);
+        transaction.command("HINCRBYFLOAT", key, field, "0.75").hget(key, field);
+        const auto [removed_numeric, absent, inserted_empty, empty, replaced, bytes, removed_binary, integer, stored_integer, fraction, stored_fraction] =
+            co_await std::move(transaction).exec_as<std::int64_t, optional_string, std::int64_t, optional_string, std::int64_t, optional_string, std::int64_t, redis_value, optional_string, redis_value, optional_string>();
+        const auto persisted = co_await redis.hmget(key, field, "balance", field);
+        EXPECT_EQ(co_await redis.del(key), 1);
+
+        EXPECT_EQ(removed_numeric, 1);
+        EXPECT_EQ(absent, std::nullopt);
+        EXPECT_EQ(inserted_empty, 1);
+        EXPECT_EQ(empty, optional_string(""));
+        EXPECT_EQ(replaced, 0);
+        EXPECT_EQ(bytes, optional_string(binary));
+        EXPECT_EQ(removed_binary, 1);
+        EXPECT_EQ(integer.integer(), -9);
+        EXPECT_EQ(stored_integer, optional_string("-9"));
+        EXPECT_EQ(fraction.string(), "-8.25");
+        EXPECT_EQ(fraction.as<double>(), std::optional<double>(-8.25));
+        EXPECT_EQ(stored_fraction, optional_string("-8.25"));
+        EXPECT_EQ(persisted, (std::vector<optional_string>{"-8.25", std::nullopt, "-8.25"}));
+    });
+}
+
 TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
     with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
         using optional_string = std::optional<std::string>;

@@ -539,6 +539,101 @@ TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) 
 }
 #endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(Ruvia, db_schema_postgresql_live_generated_identity_and_default_transitions) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("MIGRATION_PG_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set MIGRATION_PG_PORT to the isolated PostgreSQL migration test database port";
+    }
+    const std::string_view port_input(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_input.data(), port_input.data() + port_input.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_input.data() + port_input.size());
+    ASSERT_NE(port, 0);
+
+    const db_config config{.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        constexpr std::string_view table = "schema_live_pg_transitions";
+        constexpr std::string_view metadata_query = "SELECT column_name, is_generated, is_identity, identity_generation, column_default FROM information_schema.columns WHERE table_schema = (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()) AND table_name = 'schema_live_pg_transitions' ORDER BY column_name";
+        constexpr db_type_definition integer{.data_type_ = db_data_type::integer};
+        const auto db = connected.db();
+        pg_schema creation;
+        creation.create_table(pg_table_definition{.name_ = table, .columns_ = {{.name_ = "id", .type_ = integer, .primary_key_ = true}, {.name_ = "amount", .type_ = integer, .nullable_ = true}}, .temporary_ = true});
+        const auto create = creation.compile("pg_live_create");
+        (void)co_await db.execute(create.front().sql());
+        (void)co_await db.execute("INSERT INTO schema_live_pg_transitions (id, amount) VALUES (1, 4), (2, NULL)");
+
+        pg_schema addition;
+        addition.add_column(table, pg_schema_column{.name_ = "doubled", .type_ = integer, .nullable_ = true, .generated_type_ = db_generated_type::stored, .as_expression_ = db_expr::column("amount") * db_expr::value(2)});
+        addition.add_column(table, pg_schema_column{.name_ = "serial", .type_ = integer, .unique_ = true, .identity_ = pg_identity::always});
+        addition.set_column_default(table, "amount", db_expr::value(8) - db_expr::value(1));
+        const auto add = addition.compile("pg_live_add");
+        (void)co_await db.execute(add.front().sql());
+        (void)co_await db.execute("INSERT INTO schema_live_pg_transitions (id) VALUES (3)");
+
+        pg_schema removal;
+        removal.drop_column(table, "doubled");
+        removal.drop_column(table, "serial");
+        removal.drop_column_default(table, "amount");
+        const auto drop = removal.compile("pg_live_drop");
+        auto transaction = co_await db.begin_transaction();
+        (void)co_await transaction.execute(drop.front().sql());
+        (void)co_await transaction.execute("UPDATE schema_live_pg_transitions SET amount = 100 WHERE id = 1");
+        co_await transaction.rollback();
+
+        const auto metadata = co_await db.query(metadata_query);
+        EXPECT_EQ(metadata.size(), 4U);
+        if (metadata.size() == 4U) {
+            EXPECT_EQ(metadata[0]["column_name"].as<std::string_view>(), "amount");
+            EXPECT_FALSE(metadata[0]["column_default"].is_null());
+            EXPECT_EQ(metadata[1]["column_name"].as<std::string_view>(), "doubled");
+            EXPECT_EQ(metadata[1]["is_generated"].as<std::string_view>(), "ALWAYS");
+            EXPECT_EQ(metadata[3]["column_name"].as<std::string_view>(), "serial");
+            EXPECT_EQ(metadata[3]["is_identity"].as<std::string_view>(), "YES");
+            EXPECT_EQ(metadata[3]["identity_generation"].as<std::string_view>(), "ALWAYS");
+        }
+        const auto generated = co_await db.query("SELECT amount, doubled, serial FROM schema_live_pg_transitions ORDER BY id");
+        EXPECT_EQ(generated.size(), 3U);
+        if (generated.size() == 3U) {
+            EXPECT_EQ(generated[0]["amount"].as<int>(), 4);
+            EXPECT_EQ(generated[0]["doubled"].as<int>(), 8);
+            EXPECT_TRUE(generated[1]["amount"].is_null());
+            EXPECT_TRUE(generated[1]["doubled"].is_null());
+            EXPECT_EQ(generated[2]["amount"].as<int>(), 7);
+            EXPECT_EQ(generated[2]["doubled"].as<int>(), 14);
+            EXPECT_GT(generated[2]["serial"].as<int>(), generated[0]["serial"].as<int>());
+            EXPECT_GT(generated[2]["serial"].as<int>(), generated[1]["serial"].as<int>());
+        }
+
+        auto committed = co_await db.begin_transaction();
+        (void)co_await committed.execute(drop.front().sql());
+        (void)co_await committed.execute("INSERT INTO schema_live_pg_transitions (id) VALUES (4)");
+        co_await committed.commit();
+
+        const auto plain = co_await db.query(metadata_query);
+        EXPECT_EQ(plain.size(), 2U);
+        if (plain.size() == 2U) {
+            EXPECT_EQ(plain[0]["column_name"].as<std::string_view>(), "amount");
+            EXPECT_TRUE(plain[0]["column_default"].is_null());
+            EXPECT_EQ(plain[1]["column_name"].as<std::string_view>(), "id");
+        }
+        const auto preserved = co_await db.query("SELECT id, amount FROM schema_live_pg_transitions ORDER BY id");
+        EXPECT_EQ(preserved.size(), 4U);
+        if (preserved.size() == 4U) {
+            EXPECT_EQ(preserved[0]["amount"].as<int>(), 4);
+            EXPECT_TRUE(preserved[1]["amount"].is_null());
+            EXPECT_EQ(preserved[2]["amount"].as<int>(), 7);
+            EXPECT_EQ(preserved[3]["id"].as<int>(), 4);
+            EXPECT_TRUE(preserved[3]["amount"].is_null());
+        }
+    });
+}
+#endif
+
 TEST(Ruvia, db_schema_entity_relations_emit_owning_foreign_keys_and_one_to_one_unique) {
     db_schema schema({.driver_ = db_driver::postgresql});
     schema.create_table<schema_owner_type>();

@@ -1623,6 +1623,54 @@ TEST(Ruvia, media_range_specificity_ordering) {
     EXPECT_EQ(wildcard.quality(), 900);
 }
 
+TEST(Ruvia, http_accept_match_treats_structured_suffixes_as_part_of_the_subtype) {
+    constexpr std::string_view offered = "Application/Vnd.Api+Json";
+    ruvia::http_accept_match literal_suffix;
+    literal_suffix.update_media_type("application/*+json", offered);
+    EXPECT_FALSE(literal_suffix.matched());
+
+    ruvia::http_accept_match generic_json;
+    generic_json.update_media_type("application/json", offered);
+    EXPECT_FALSE(generic_json.matched());
+
+    ruvia::http_accept_match match;
+    match.update_media_type("*/*;q=0.9, application/*;q=0.7", offered);
+    EXPECT_EQ(match.quality(), 700);
+    match.update_media_type("application/vnd.api+json;q=0.3", offered);
+    EXPECT_EQ(match.quality(), 300);
+}
+
+TEST(Ruvia, http_accept_match_vendor_profile_exclusion_overrides_repeated_ranges) {
+    constexpr std::string_view compatible = "application/vnd.api+json;q=0.6, application/*;q=0.8";
+    constexpr std::string_view excluded = R"(APPLICATION/VND.API+JSON;PROFILE="https://example.org/profiles/Compact;a,b";q=0)";
+    constexpr std::string_view repeated = "application/vnd.api+json;q=0.6";
+    constexpr std::string_view compact = R"(application/vnd.api+json;profile="https://example.org/profiles/Compact;a,b")";
+    constexpr std::string_view other = R"(application/vnd.api+json;profile="https://example.org/profiles/compact;a,b")";
+    for (const bool exclusion_first : {false, true}) {
+        for (const auto offered : {compact, other}) {
+            SCOPED_TRACE(offered);
+            SCOPED_TRACE(exclusion_first);
+            ruvia::http_accept_match match;
+            match.update_media_type(exclusion_first ? excluded : compatible, offered);
+            match.update_media_type(repeated, offered);
+            match.update_media_type(exclusion_first ? compatible : excluded, offered);
+            EXPECT_EQ(match.quality(), offered == compact ? 0 : 600);
+            EXPECT_EQ(match.matched(), offered == other);
+        }
+    }
+}
+
+TEST(Ruvia, http_accept_match_related_type_compares_the_full_vendor_subtype_without_case) {
+    constexpr std::string_view field = R"(multipart/related;TYPE="APPLICATION/VND.API+JSON";q=0.4, multipart/related;type="application/json";q=0.9, multipart/*;q=0.8)";
+    ruvia::http_accept_match vendor;
+    vendor.update_media_type(field, R"(multipart/related;boundary=Parts;type="application/vnd.api+json")");
+    EXPECT_EQ(vendor.quality(), 400);
+
+    ruvia::http_accept_match another_vendor;
+    another_vendor.update_media_type(field, R"(multipart/related;type="application/vnd.example+json";boundary=Parts)");
+    EXPECT_EQ(another_vendor.quality(), 800);
+}
+
 TEST(Ruvia, http_accept_match_media_parameters_decide_specificity_across_fields) {
     constexpr std::string_view offered = "text/plain;charset=utf-8;format=flowed";
     constexpr std::string_view less_specific = "text/plain;format=flowed;q=0.8";
