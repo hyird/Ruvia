@@ -220,6 +220,86 @@ TEST(Ruvia, db_entity_set_owns_nested_values_and_supports_reset) {
 #ifdef RUVIA_ENABLE_POSTGRESQL
 RUVIA_DB_ENTITY(numeric_decode_entity, "numeric_decode", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"ratio", double>, ruvia::db_column<"ratios", std::vector<double>>, ruvia::db_column<"counts", std::vector<std::int64_t>>)
 
+using pg_text_array = std::vector<std::optional<std::string>>;
+using pg_bigint_array = std::vector<std::int64_t>;
+RUVIA_DB_ENTITY(pg_array_round_trip_entity, "pg_array_round_trip", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"texts", pg_text_array, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"numbers", pg_bigint_array>)
+
+TEST(Ruvia, db_postgresql_live_entity_and_scalar_array_round_trip) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_ARRAY_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_ARRAY_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto transaction = co_await db.begin_transaction();
+        co_await transaction.execute("CREATE TEMP TABLE pg_array_round_trip (id bigint PRIMARY KEY, texts text[], numbers bigint[] NOT NULL) ON COMMIT DROP");
+        auto repository = transaction.repository<pg_array_round_trip_entity>();
+        constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
+        constexpr auto maximum = (std::numeric_limits<std::int64_t>::max)();
+        const pg_text_array texts{std::nullopt, "NULL", "null", "", R"(a\"b)", R"(\\)", ",", "{text}", " \t "};
+        const pg_bigint_array numbers{minimum, -4294967297LL, 4294967297LL, maximum};
+        pg_array_round_trip_entity row;
+        row.set<"id">(minimum).set<"texts">(texts).set<"numbers">(numbers);
+        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+        row.set<"id">(0).set<"texts">(pg_text_array{}).set<"numbers">(pg_bigint_array{});
+        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+        row.set<"id">(maximum).set_null<"texts">();
+        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+
+        auto query = repository.query_builder();
+        query.order_by(pg_array_round_trip_entity::column<"id">().asc());
+        const auto rows = co_await query.get_many();
+        EXPECT_EQ(rows.size(), 3U);
+        if (rows.size() == 3) {
+            EXPECT_EQ(rows[0].get<"id">(), minimum);
+            EXPECT_EQ(rows[0].get<"texts">(), texts);
+            EXPECT_EQ(rows[0].get<"numbers">(), numbers);
+            EXPECT_FALSE(rows[1].is_null<"texts">());
+            EXPECT_TRUE(rows[1].get<"texts">().empty());
+            EXPECT_TRUE(rows[1].get<"numbers">().empty());
+            EXPECT_TRUE(rows[2].is_null<"texts">());
+        }
+        query.select({"id"});
+        const std::vector<std::int64_t> ids{minimum, 0, maximum};
+        EXPECT_EQ(co_await query.get_scalars<std::int64_t>(), ids);
+        query.select({"numbers"});
+        const std::vector<pg_bigint_array> number_rows{numbers, {}, {}};
+        EXPECT_EQ(co_await query.get_scalars<pg_bigint_array>(), number_rows);
+        for (const auto id : ids) {
+            auto text_query = repository.query_builder();
+            text_query.select({"texts"}).where(pg_array_round_trip_entity::column<"id">() == id);
+            const auto scalar = co_await text_query.get_scalar<pg_text_array>();
+            if (id == minimum) {
+                EXPECT_EQ(scalar, std::optional(texts));
+            } else if (id == 0) {
+                EXPECT_EQ(scalar, std::optional(pg_text_array{}));
+            } else {
+                EXPECT_FALSE(scalar);
+                const auto raw = co_await text_query.get_raw_many();
+                const auto& field = raw.front()["texts"];
+                EXPECT_FALSE(decode_db_field<std::optional<pg_text_array>>(field));
+                try {
+                    (void)decode_db_field<pg_text_array>(field);
+                    ADD_FAILURE() << "A non-optional array cannot represent SQL NULL";
+                } catch (const conversion_error& exception) {
+                    EXPECT_EQ(exception.code(), conversion_error::code_type::unexpected_null);
+                }
+            }
+        }
+        co_await transaction.commit();
+    });
+}
+
 TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_format_errors) {
     using namespace ruvia;
     std::vector<test::backend_startup_peer::postgres_reply> replies({
@@ -373,14 +453,19 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
         }
         {
             const auto rows = co_await handle.query("SELECT NULL AS v");
-            EXPECT_FALSE(decode_db_field<std::optional<std::string>>(rows.front()["v"]));
-            bool rejected = false;
-            try {
-                (void)decode_db_field<int>(rows.front()["v"]);
-            } catch (const conversion_error& error) {
-                rejected = error.code() == conversion_error::code_type::unexpected_null;
-            }
-            EXPECT_TRUE(rejected);
+            const auto& field = rows.front()["v"];
+            EXPECT_FALSE(decode_db_field<std::optional<std::string>>(field));
+            EXPECT_FALSE(decode_db_field<std::optional<array_type>>(field));
+            const auto expect_unexpected_null = [&]<typename value_type> {
+                try {
+                    (void)decode_db_field<value_type>(field);
+                    ADD_FAILURE() << "A non-optional destination cannot represent SQL NULL";
+                } catch (const conversion_error& error) {
+                    EXPECT_EQ(error.code(), conversion_error::code_type::unexpected_null);
+                }
+            };
+            expect_unexpected_null.template operator()<int>();
+            expect_unexpected_null.template operator()<array_type>();
         }
         for (const auto expected : {conversion_error::code_type::missing_column, conversion_error::code_type::invalid_format}) {
             const auto rows = co_await handle.query("SELECT * FROM invalid_mapping");

@@ -251,6 +251,23 @@ TEST(RuviaHttpPublicApi, cache_control_field_qualified_private_and_no_cache_stri
     EXPECT_FALSE(ruvia::strip_http_cache_private_headers(strip_headers, unqual_priv));
 }
 
+TEST(RuviaHttpPublicApi, qualified_no_cache_counts_decoded_field_names_not_list_whitespace) {
+    const auto qualified = std::string(R"(no-cache="X-Refresh, )") + std::string(300, ' ') + R"(X-\Related")";
+    const std::array cache_control{
+        ruvia::http_header_view{"Cache-Control", "max-age=60"},
+        ruvia::http_header_view{"cache-control", qualified},
+    };
+    ruvia::http_response cached;
+    cached.header("X-Refresh", "stale");
+    cached.header("X-Related", "stale");
+    cached.header("X-Keep", "current");
+
+    ASSERT_TRUE(ruvia::strip_http_cache_no_cache_headers(cached, ruvia::parse_cache_control(cache_control)));
+    EXPECT_FALSE(cached.header("X-Refresh").has_value());
+    EXPECT_FALSE(cached.header("X-Related").has_value());
+    EXPECT_EQ(cached.header("X-Keep"), "current");
+}
+
 TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_place) {
     ruvia::http_response response;
     response.header("Cache-Control", "public, s-maxage=300, max-age=120");
@@ -637,6 +654,33 @@ TEST(RuviaHttpPublicApi, cache_freshening_uses_the_validation_response_age) {
         EXPECT_EQ(control.s_maxage(), 240U);
         EXPECT_EQ(ruvia::compute_http_cache_age(cached, validation_time - 1, validation_time + 1, validation_time + 3), has_age ? 14U : 4U);
     }
+}
+
+TEST(RuviaHttpPublicApi, cache_freshening_replaces_multiline_allow_and_accept_ranges_in_order) {
+    ruvia::http_response cached;
+    cached.header("ETag", "\"v1\"");
+    cached.header("Allow", "GET, HEAD, PUT");
+    cached.header("Accept-Ranges", "none");
+    const std::array validation{
+        ruvia::http_header_view{"ETag", "\"v1\""},
+        ruvia::http_header_view{"Allow", "GET, HEAD"},
+        ruvia::http_header_view{"Accept-Ranges", "bytes"},
+        ruvia::http_header_view{"allow", "OPTIONS"},
+        ruvia::http_header_view{"accept-ranges", "example-units"},
+    };
+
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+    std::vector<std::string_view> allowed_methods;
+    std::vector<std::string_view> accepted_ranges;
+    for (const auto field : cached.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Allow")) {
+            allowed_methods.push_back(field.value());
+        } else if (ruvia::http_ascii_equals_ignore_case(field.name(), "Accept-Ranges")) {
+            accepted_ranges.push_back(field.value());
+        }
+    }
+    EXPECT_EQ(allowed_methods, (std::vector<std::string_view>{"GET, HEAD", "OPTIONS"}));
+    EXPECT_EQ(accepted_ranges, (std::vector<std::string_view>{"bytes", "example-units"}));
 }
 
 TEST(RuviaHttpPublicApi, cache_date_validators_use_exact_match_and_sixty_second_strength) {

@@ -420,6 +420,11 @@ TEST(Ruvia, context_request_negotiate_merges_multiple_accept_field_lines) {
     // a naive per-line OR would get wrong.
     EXPECT_TRUE(!accepts({"text/*", "text/html;q=0"}, "text/html"));
     EXPECT_TRUE(accepts({"text/*", "text/html;q=0"}, "text/plain"));
+
+    // The exclusions match media type defaults as well as explicit parameters.
+    EXPECT_FALSE(accepts({"text/*", "text/plain;charset=us-ascii;format=fixed;q=0"}, "text/plain"));
+    EXPECT_TRUE(accepts({"text/*", "text/plain;charset=us-ascii;format=fixed;q=0"}, "text/plain;charset=utf-8"));
+    EXPECT_TRUE(accepts({"text/plain;format=flowed;delsp=no"}, "text/plain;format=flowed"));
 }
 
 TEST(Ruvia, context_request_header_lookup_uses_first_match) {

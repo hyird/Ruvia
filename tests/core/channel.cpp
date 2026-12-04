@@ -20,6 +20,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/wait_result.h"
@@ -1055,6 +1056,39 @@ TEST(Ruvia, ChannelSendPinsStateDuringReentrantRebinding) {
 
 TEST(Ruvia, ChannelRejectedPayloadMovesCanCloseChannel) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_rejected_payload_moves_can_close_the_channel());
+}
+
+TEST(Ruvia, ChannelTreatsEmptyCallableAsPayload) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        using payload_type = ruvia::move_only_function<void()>;
+        using ruvia::channel_send_status;
+        const auto expect_rejected = [](ruvia::channel_send_result<payload_type> result, channel_send_status status) {
+            EXPECT_EQ(result.status(), status);
+            ASSERT_NE(result.rejected(), nullptr);
+            EXPECT_FALSE(std::move(result).take_rejected());
+        };
+
+        auto [sender, receiver] = ruvia::make_channel<payload_type>(worker, {.capacity_ = 1});
+        EXPECT_TRUE(sender.send(payload_type{}).accepted());
+        expect_rejected(sender.send(payload_type{}), channel_send_status::full);
+
+        ruvia::stop_source stop;
+        stop.request_stop();
+        expect_rejected(co_await sender.send_wait(payload_type{}, {.stop_token_ = stop.token()}), channel_send_status::cancelled);
+
+        sender.close();
+        expect_rejected(sender.send(payload_type{}), channel_send_status::closed);
+        const auto buffered = co_await receiver.receive();
+        EXPECT_EQ(buffered.status(), ruvia::wait_status::value);
+        if (buffered.has_value()) {
+            EXPECT_FALSE(buffered.value());
+        }
+        EXPECT_EQ((co_await receiver.receive()).status(), ruvia::wait_status::closed);
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
 TEST(Ruvia, ChannelRetiredReceiverStorageIsReleased) {

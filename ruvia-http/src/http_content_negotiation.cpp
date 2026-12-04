@@ -186,30 +186,47 @@ struct http_media_type_parameters final {
 
     [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts) const noexcept {
         auto index = find(name);
-        if (index == size_) {
+        const auto offered_value = [&](std::size_t position) noexcept {
+            return position == size_ ? std::string_view{} : values_[position].value();
+        };
+        auto parameter_value = offered_value(index);
+        const bool charset = http_ascii_equals_ignore_case(name, "charset");
+        if (parts.equals("text", "plain")) {
+            // RFC 3676 §4: only Flowed opts out of Fixed, and only Yes
+            // opts out of DelSp=No on flowed text.
+            const auto is_value = [](std::string_view actual, std::string_view expected) noexcept {
+                return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
+            };
+            if (http_ascii_equals_ignore_case(name, "format")) {
+                return http_media_parameter_value_equals(is_value(parameter_value, "flowed") ? "flowed" : "fixed", value, true);
+            }
+            if (http_ascii_equals_ignore_case(name, "delsp")) {
+                return is_value(offered_value(find("format")), "flowed") &&
+                    http_media_parameter_value_equals(is_value(parameter_value, "yes") ? "yes" : "no", value, true);
+            }
+            if (charset && parameter_value.empty()) {
+                parameter_value = "US-ASCII";  // RFC 6657 §4.
+            }
+        }
+        if (parameter_value.empty()) {
             return false;
         }
         // Parameter value semantics depend on the offered media type. See RFC
-        // 2978 section 2.3, RFC 3676 section 4, RFC 5023 section 12.1, RFC 2387
-        // section 3.1, RFC 5545 section 8.1 and RFC 6047 section 2.4.
-        const bool charset = http_ascii_equals_ignore_case(name, "charset");
+        // 2978 section 2.3, RFC 5023 section 12.1, RFC 2387 section 3.1,
+        // RFC 5545 section 8.1 and RFC 6047 section 2.4.
         const bool ascii_case_insensitive = charset ||
-            ((http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp")) && parts.equals("text", "plain")) ||
             (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
             ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
-        const auto matches_value = [&](std::size_t i) noexcept {
-            return http_media_parameter_value_equals(values_[i].value(), value, ascii_case_insensitive);
-        };
-        if (matches_value(index)) {
+        if (http_media_parameter_value_equals(parameter_value, value, ascii_case_insensitive)) {
             return true;
         }
         if (charset) {
             const auto mib = http_media_charset_mib(value);
-            return mib != 0 && mib == http_media_charset_mib(values_[index].value());
+            return mib != 0 && mib == http_media_charset_mib(parameter_value);
         }
         if (http_media_parameter_can_repeat(name, parts)) {
             while ((index = find(name, index + 1)) != size_) {
-                if (matches_value(index)) {
+                if (http_media_parameter_value_equals(values_[index].value(), value, ascii_case_insensitive)) {
                     return true;
                 }
             }

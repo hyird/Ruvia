@@ -52,39 +52,56 @@ namespace {
     return result_value;
 }
 
-[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view arg, auto&& add_field) noexcept {
-    if (arg.empty()) {
-        return false;
-    }
-    std::array<char, 256> unescaped_buf{};
-    std::string_view list_text = arg;
-    if (arg.front() == '"') {
-        http_quoted_string_cursor cursor(arg);
-        std::size_t len = 0;
-        unsigned char ch = 0;
-        while (cursor.next(ch)) {
-            if (len >= unescaped_buf.size()) {
-                return false;
-            }
-            unescaped_buf[len++] = static_cast<char>(ch);
-        }
-        if (!cursor.closed() || cursor.consumed() != arg.size()) {
-            return false;
-        }
-        list_text = std::string_view(unescaped_buf.data(), len);
-    } else if (!is_valid_http_header_name(arg)) {
-        return false;
+[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view validated_arg, auto&& add_field) noexcept {
+    if (validated_arg.front() != '"') {
+        return add_field(validated_arg);
     }
 
-    http_field_name_list names(list_text);
+    // Only decoded field names count against the storage limit. Borrow each
+    // name unless a quoted-pair interrupts its contiguous spelling.
+    std::array<char, (std::numeric_limits<std::uint8_t>::max)()> decoded_name;
+    http_quoted_string_cursor cursor(validated_arg);
+    std::size_t name_start = 0;
+    std::size_t name_size = 0;
+    bool copied = false;
+    bool trailing_ows = false;
     bool saw_name = false;
-    while (const auto name = names.next()) {
-        saw_name = true;
-        if (!add_field(*name)) {
-            return false;
+    for (;;) {
+        unsigned char byte = 0;
+        const bool has_byte = cursor.next(byte);
+        if (!has_byte || byte == ',') {
+            if (name_size != 0) {
+                const auto name = copied ? std::string_view(decoded_name.data(), name_size) : validated_arg.substr(name_start, name_size);
+                if (!add_field(name)) {
+                    return false;
+                }
+                saw_name = true;
+            }
+            if (!has_byte) {
+                return saw_name;
+            }
+            name_size = 0;
+            trailing_ows = false;
+        } else if (is_http_ows_char(static_cast<char>(byte))) {
+            trailing_ows = name_size != 0;
+        } else {
+            if (trailing_ows || name_size == decoded_name.size() || !is_http_token_char(byte)) {
+                return false;
+            }
+            const auto byte_offset = cursor.consumed() - 1;
+            if (name_size == 0) {
+                name_start = byte_offset;
+                copied = false;
+            } else if (!copied && byte_offset != name_start + name_size) {
+                std::copy_n(validated_arg.data() + name_start, name_size, decoded_name.data());
+                copied = true;
+            }
+            if (copied) {
+                decoded_name[name_size] = static_cast<char>(byte);
+            }
+            ++name_size;
         }
     }
-    return saw_name && names.valid();
 }
 }  // namespace
 void cache_control_field_parser::update(std::string_view value) noexcept {

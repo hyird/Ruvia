@@ -1450,6 +1450,21 @@ TEST(Ruvia, WorkerRefPostPayloadReturnsRefusedPayload) {
     });
     EXPECT_EQ(unbound.status(), ruvia::post_status::stopping);
     EXPECT_EQ(*std::move(unbound).take_rejected(), 5);
+
+    const auto check_empty_payload = [](ruvia::worker_ref worker, ruvia::post_status status) {
+        bool wrapped = false;
+        auto rejected = worker.post_payload(ruvia::move_only_function<void()>{}, [&](ruvia::move_only_function<void()>&&) -> ruvia::move_only_function<void()> {
+            wrapped = true;
+            return [] {};
+        });
+        EXPECT_EQ(rejected.status(), status);
+        ASSERT_NE(rejected.rejected(), nullptr);
+        EXPECT_FALSE(*rejected.rejected());
+        EXPECT_FALSE(wrapped);
+    };
+    check_empty_payload(worker_value, ruvia::post_status::queue_full);
+    check_empty_payload({}, ruvia::post_status::stopping);
+
     loops.start();
     auto future = ran.get_future();
     ASSERT_EQ(future.wait_for(std::chrono::seconds(10)), std::future_status::ready);

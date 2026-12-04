@@ -190,11 +190,6 @@ struct delivery_access final {
         if (status == accepted_status_of<result_type>()) {
             throw std::invalid_argument("rejected delivery result requires a rejection status");
         }
-        if constexpr (is_move_only_function<std::remove_cvref_t<rejected_type>>) {
-            if (!value) {
-                throw std::invalid_argument("rejected delivery result requires a callable task");
-            }
-        }
         return result_type(status, std::forward<rejected_type>(value));
     }
 

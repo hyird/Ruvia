@@ -1641,7 +1641,7 @@ inline constexpr std::size_t http_imf_fixdate_size = 29;
 | --- | --- |
 | `http_imf_fixdate_size` | `29`：IMF-fixdate 的线上宽度，例如 `Sun, 06 Nov 1994 08:49:37 GMT`。 |
 | `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；返回恰好 29 字节且不含结尾 NUL 的定长数组。发送端年份限 `1900..9999`，超界返回 `std::nullopt`；不依赖 C 运行库的时区设置。 |
-| `parse_http_date(value)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。RFC 850 取不晚于当前时间加 50 年的最晚有效匹配日期，跨世纪时按公历闰年校验。格式错误返回 `std::nullopt`。 |
+| `parse_http_date(value)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。RFC 850 取不晚于当前时间加 50 年的最晚有效匹配日期，跨世纪时按公历闰年校验；参考时间不受发送端四位年份限制。格式错误或解析结果超出 `time_t` 范围返回 `std::nullopt`。 |
 
 ---
 
@@ -2858,7 +2858,7 @@ static_assert(sizeof(http_response_header) <= 24);
 | 枚举成员 | 含义 |
 | --- | --- |
 | `http_response_header_mode::replace`（0） | 默认。替换同名字段：保留第一行位置写入新值，并折叠其余同名行。 |
-| `http_response_header_mode::append`（1） | 追加一行同名字段。不允许多行的字段（单值字段，如 `Content-Type`、`Content-Length`）以 `append` 写入时抛 `std::invalid_argument`；`Set-Cookie` 的 `append` 按 cookie 身份替换或追加（见 `set_cookie`）。 |
+| `http_response_header_mode::append`（1） | 追加一行同名字段；`Allow`、`Accept-Ranges` 等列表字段可保留多行（RFC 9110 §5.2）。单值字段（如 `Content-Type`、`Content-Length`）以 `append` 写入时抛 `std::invalid_argument`；`Set-Cookie` 的 `append` 按 cookie 身份替换或追加（见 `set_cookie`）。 |
 | `http_response_header_transfer::merge`（0） | 合并：单值字段仅在目的端缺失时复制；以追加方式加入的多行字段按出现次数补齐；`Set-Cookie` 按 cookie 身份替换或追加。 |
 | `http_response_header_transfer::assign`（1） | 赋值：源端 `Content-Type` 被跳过（保留目的端 `Content-Type`）；源端有 `Set-Cookie` 时先移除目的端全部 `Set-Cookie` 再写入源端的；其他单值字段覆盖目的端。 |
 | `http_response_header_transfer::apply`（2） | 应用：单值字段（含 `Content-Type`）覆盖目的端；`Set-Cookie` 按 cookie 身份替换或追加，不清除目的端其他 cookie。 |
@@ -5951,7 +5951,8 @@ public:
 `http_accept_match` 累积一个候选表示跨多行 `Accept*` 字段的匹配结果，等价于逗号连接后的字段，但不分配也不复制。默认构造为“无匹配”。对每个候选表示使用一个独立对象，对该字段的每一行调用一次 `update_*`。
 
 - 更具体的匹配覆盖较不具体的匹配，包括 `q=0` 排除；同等具体度取最高质量，与字段顺序无关。
-- `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名），`text/plain` 的 `format`、`delsp` 忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）；其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
+- `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名）。其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
+- **`text/plain`**：候选表示未声明 `charset` 时按 `US-ASCII` 匹配（[RFC 6657 §4](https://www.rfc-editor.org/rfc/rfc6657.html#section-4)）。`format` 和 `delsp` 忽略 ASCII 大小写；缺省或未知 `format` 按 `fixed`，`delsp` 仅在 `format=flowed` 时生效，缺省或未知值按 `no`（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。
 - `update_token(field, offered, mode)`：令牌字段只允许可选的 `q` 权重，未知或额外参数使该成员不可接受（质量 `0`）。`language_prefix` 模式取最长的匹配范围。
 - `matched()`：存在具体度不小于通配且质量大于 0 的匹配。
 - `quality()`：未匹配时为 `0`，否则为 HTTP qvalue 的千分制值（`1` 到 `1000`）。

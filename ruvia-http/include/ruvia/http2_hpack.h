@@ -96,7 +96,7 @@ public:
             }
             try {
                 if constexpr (std::predicate<callback&, std::string_view, std::string_view>) {
-                    return static_cast<bool>(std::invoke(callback_value, name, value));
+                    return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value)));
                 } else {
                     return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value), std::move(never_index)));
                 }

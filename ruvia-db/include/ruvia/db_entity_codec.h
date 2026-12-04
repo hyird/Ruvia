@@ -70,7 +70,7 @@ void decode_db_field(field_type& field, t_type& out) {
         using v_type = typename is_std_vector<u_type>::value_type;
         const auto source_value = field.value();
         if (!source_value) {
-            throw_invalid_postgresql_array();
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
         out.clear();
         for_each_postgresql_array_element(*source_value, [&out](std::optional<std::string_view> element) {

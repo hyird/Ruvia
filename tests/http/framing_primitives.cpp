@@ -395,6 +395,30 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(RuviaHpackInterop, rfc7541_fragmented_literal_accepts_rvalue_view_callback) {
+    using namespace std::string_view_literals;
+
+    // RFC 7541 C.2.1: literal name and value with incremental indexing.
+    constexpr auto block =
+        "\x40\x0a"
+        "custom-key"
+        "\x0d"
+        "custom-header"sv;
+    const std::vector<std::pair<std::string, std::string>> expected{{"custom-key", "custom-header"}};
+    for (std::size_t split = 0; split <= block.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::hpack_decoder decoder;
+        std::vector<std::pair<std::string, std::string>> decoded;
+        const auto collect = [&](std::string_view&& name, std::string_view&& value) {
+            decoded.emplace_back(name, value);
+            return true;
+        };
+        ASSERT_EQ(decoder.decode(block.substr(0, split), false, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(block.substr(split), true, collect), ruvia::hpack_decode_status::accepted);
+        EXPECT_EQ(decoded, expected);
+    }
+}
+
 TEST(RuviaHpackInterop, rfc7541_never_indexed_literal_survives_forwarding) {
     using namespace std::string_view_literals;
 

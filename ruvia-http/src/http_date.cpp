@@ -28,9 +28,8 @@ namespace {
 // in particular, Windows gmtime_s cannot represent pre-1970 UTC timestamps.
 // Check the range before calendar conversion so huge time_t values cannot
 // overflow it.
-[[nodiscard]] std::optional<std::tm> http_utc_tm(std::time_t time, std::chrono::seconds::rep first) noexcept {
+[[nodiscard]] std::optional<std::tm> http_utc_tm(std::time_t time, std::chrono::seconds::rep first, std::chrono::seconds::rep end) noexcept {
     using namespace std::chrono;
-    constexpr auto end = utc_year_start(10000);
     if (std::cmp_less(time, first) || std::cmp_greater_equal(time, end)) {
         return std::nullopt;
     }
@@ -226,7 +225,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (now == std::time_t{-1}) {
         return std::nullopt;
     }
-    const auto current_utc = detail::http_utc_tm(now, detail::utc_year_start(0));
+    using namespace std::chrono;
+    // The clock reference is not an IMF-fixdate and need not fit its four-digit year.
+    constexpr auto calendar_end = duration_cast<seconds>((sys_days{(year::max)() / December / 31} + days{1}).time_since_epoch()).count();
+    const auto current_utc = detail::http_utc_tm(now, detail::utc_year_start(0), calendar_end);
     if (!current_utc) {
         return std::nullopt;
     }
@@ -263,7 +265,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 // substituted with a different timestamp. Fixed English names are independent
 // of the process locale, as required by RFC 9110 section 5.6.7.
 [[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_utc_wire_date(std::time_t value, std::chrono::seconds::rep first) noexcept {
-    const auto utc = detail::http_utc_tm(value, first);
+    const auto utc = detail::http_utc_tm(value, first, detail::utc_year_start(10000));
     if (!utc) {
         return std::nullopt;
     }

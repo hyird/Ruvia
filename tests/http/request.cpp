@@ -978,6 +978,15 @@ TEST(Ruvia, http_format_date_round_trips_through_public_parser) {
     }
 }
 
+TEST(Ruvia, http_date_leap_day_formats_round_trip_in_utc) {
+    constexpr std::time_t leap_day_end{951868799};
+    constexpr std::string_view imf_fixdate = "Tue, 29 Feb 2000 23:59:59 GMT";
+    EXPECT_EQ(format_date(leap_day_end), imf_fixdate);
+    for (const auto wire : {imf_fixdate, std::string_view{"Tue Feb 29 23:59:59 2000"}}) {
+        EXPECT_EQ(ruvia::parse_http_date(wire), leap_day_end) << wire;
+    }
+}
+
 TEST(Ruvia, http_date_conversion_rejects_unrepresentable_years) {
     for (const auto time : {std::int64_t{-62167219201LL}, std::int64_t{-2208988801LL}, std::int64_t{253402300800LL}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
         if (!std::in_range<std::time_t>(time)) {
@@ -1589,6 +1598,35 @@ TEST(Ruvia, http_accept_match_plain_text_parameters_ignore_value_case) {
     };
     for (const auto& item : cases) {
         SCOPED_TRACE(item.field_);
+        ruvia::http_accept_match match;
+        match.update_media_type(item.field_, item.offered_);
+        EXPECT_EQ(match.quality(), item.quality_);
+    }
+}
+
+TEST(Ruvia, http_accept_match_plain_text_uses_media_type_defaults) {
+    struct media_case final {
+        std::string_view field_;
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr media_case cases[] = {
+        {"text/plain;format=fixed;q=0.5", "text/plain", 500},
+        {"text/plain;format=fixed", "text/plain;format=unrecognized", 1000},
+        {"text/plain;format=flowed", "text/plain", 0},
+        {"text/plain;format=flowed;DelSp=No", "text/plain;format=flowed", 1000},
+        {"text/plain;delsp=no", "text/plain;format=flowed;delsp=unrecognized", 1000},
+        {"text/plain;delsp=no", "text/plain;format=flowed;delsp=yes", 0},
+        {"text/plain;delsp=yes", "text/plain;format=fixed;delsp=yes", 0},
+        {"text/*;charset=\"ANSI_X3.4-1968\";q=0.7", "TEXT/PLAIN", 700},
+        {"text/plain;charset=us-ascii", "text/plain;charset=utf-8", 0},
+        {"text/*;charset=us-ascii", "text/example", 0},
+        {"*/*;format=fixed", "text/example", 0},
+        {"*/*;q=1, text/plain;format=fixed;charset=us-ascii;q=0", "text/plain", 0},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.field_);
+        SCOPED_TRACE(item.offered_);
         ruvia::http_accept_match match;
         match.update_media_type(item.field_, item.offered_);
         EXPECT_EQ(match.quality(), item.quality_);

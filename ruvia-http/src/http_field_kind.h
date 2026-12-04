@@ -141,7 +141,7 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
 }
 
 [[nodiscard]] inline bool response_header_append_forbidden(std::uint32_t bit) noexcept {
-    return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_allow || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_accept_ranges || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
+    return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
 }
 
 [[nodiscard]] std::uint32_t classify_response_header_name(std::string_view name) noexcept;
