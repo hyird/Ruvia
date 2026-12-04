@@ -1997,6 +1997,55 @@ TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_n
     });
 }
 
+TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prepared_results) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_text_padding (id INT PRIMARY KEY, "
+            "source_text VARCHAR(16), target_chars INT) "
+            "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+        (void)co_await db.execute(
+            "INSERT INTO native_text_padding VALUES "
+            "(1, '\xC3\xA9', 4), "
+            "(2, '\xF0\x9F\x8C\x8D\xC3\xA9z', 2), "
+            "(3, '', 1), "
+            "(4, NULL, 1)");
+
+        // The first row takes one full pad and only its first character again.
+        constexpr std::string_view select =
+            "SELECT LPAD(source_text, target_chars, '\xE6\xBC\xA2\xF0\x9F\x8C\x8D') AS `Left Padded`, "
+            "RPAD(source_text, target_chars, '\xE6\xBC\xA2\xF0\x9F\x8C\x8D') AS `Right Padded` "
+            "FROM native_text_padding ORDER BY id";
+        static constexpr std::array<std::string_view, 2> names{"Left Padded", "Right Padded"};
+        static constexpr std::array<std::array<std::optional<std::string_view>, 2>, 4> expected{{
+            {"\xE6\xBC\xA2\xF0\x9F\x8C\x8D\xE6\xBC\xA2\xC3\xA9", "\xC3\xA9\xE6\xBC\xA2\xF0\x9F\x8C\x8D\xE6\xBC\xA2"},
+            {"\xF0\x9F\x8C\x8D\xC3\xA9", "\xF0\x9F\x8C\x8D\xC3\xA9"},
+            {"\xE6\xBC\xA2", "\xE6\xBC\xA2"},
+            {std::nullopt, std::nullopt},
+        }};
+        const auto check = [](const db_rows& rows) -> void {
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                SCOPED_TRACE(i);
+                for (std::size_t column = 0; column < names.size(); ++column) {
+                    SCOPED_TRACE(names[column]);
+                    const auto& value = expected[i][column];
+                    const auto& field = rows[i][names[column]];
+                    EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+                    EXPECT_EQ(field.value(), value);
+                }
+            }
+        };
+
+        check(co_await db.query(select));  // Text protocol.
+        check(co_await db.query(select));  // Prepared protocol.
+        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "1"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

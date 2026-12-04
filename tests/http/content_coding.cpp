@@ -2416,6 +2416,35 @@ TEST(RuviaHttpPublicApi, request_body_decodes_mixed_case_deflate_content_encodin
     EXPECT_EQ(*body, plain);
 }
 
+TEST(RuviaHttpPublicApi, request_body_decodes_brotli_wrapped_gzip_members_across_utf8_boundary) {
+    constexpr std::string_view plain = "Caf\xc3\xa9 du matin.\n";
+    // Split é between gzip members; only the reassembled representation is UTF-8 text.
+    constexpr auto split = std::string_view("Caf\xc3").size();
+    auto members = gzip_compress(plain.substr(0, split));
+    const auto second = gzip_compress(plain.substr(split));
+    ASSERT_FALSE(members.empty());
+    ASSERT_FALSE(second.empty());
+    members.append(second);
+    const auto compressed = brotli_compress(members);
+    ASSERT_FALSE(compressed.empty());
+
+    std::string wire =
+        "POST /notes HTTP/1.1\r\nHost: example.test\r\n"
+        "Content-Encoding: GZip\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        "content-encoding: Br\r\nContent-Length: ";
+    wire.append(std::to_string(compressed.size())).append("\r\n\r\n").append(compressed);
+    const auto parsed = parse_http1_request_message(wire);
+    ASSERT_TRUE(parsed.complete());
+
+    const auto coding = ruvia::parse_http_request_content_coding(parsed.state_.request());
+    ASSERT_EQ(coding.invalid(), nullptr);
+    ASSERT_EQ(coding.unsupported(), nullptr);
+    const auto decoded_body = decode_http_content(coding.codings(), parsed.body_, {.max_decoded_bytes_ = decoded_body_limit});
+    const auto* body = std::get_if<std::string>(&decoded_body);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(*body, plain);
+}
+
 TEST(Ruvia, request_body_gzip_round_trip) {
     const std::string plain = "The quick brown fox jumps over the lazy dog";
     const std::string gz = gzip_compress(plain);

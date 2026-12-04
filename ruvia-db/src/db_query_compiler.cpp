@@ -224,6 +224,7 @@ struct pg_function_parameter_casts final {
     bool type_ordered_value_{false};
     pg_parameter_cast integer_prefix_cast_{pg_parameter_cast::context};
     std::uint8_t binary_numeric_positions_{0};
+    // Zero selects all positional operands.
     std::uint8_t integer_prefix_size_{2};
 };
 
@@ -268,6 +269,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"floor", 0, 0, pg_parameter_cast::numeric},
     pg_function_parameter_casts{"format", pg_after_first_argument, 0},
     pg_function_parameter_casts{.name_ = "gcd", .integer_prefix_cast_ = pg_parameter_cast::value_category},
+    pg_function_parameter_casts{.name_ = "generate_series", .integer_prefix_cast_ = pg_parameter_cast::value_category, .integer_prefix_size_ = 0},
     pg_function_parameter_casts{"json_agg", 0b1, 0},
     pg_function_parameter_casts{"json_agg_strict", 0b1, 0},
     pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
@@ -351,13 +353,15 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         // Resolve the integer group only when no operand supplies its own type.
         // A trailing argument (such as a bucket count) is independent.
         const auto prefix_size = found->integer_prefix_size_;
-        if (found->integer_prefix_cast_ != pg_parameter_cast::context && position < prefix_size && node.args_.size() >= prefix_size) {
+        if (found->integer_prefix_cast_ != pg_parameter_cast::context &&
+            (prefix_size == 0 || (position < prefix_size && node.args_.size() >= prefix_size))) {
             const auto is_integer_or_null = [&](std::size_t index) noexcept {
                 const auto& operand = storage.nodes_[index];
                 return operand.kind_ == db_node_kind::value &&
                     (is_integer_db_value_type(operand.value_.type()) || operand.value_.type() == db_value_type::null);
             };
-            if (std::ranges::all_of(node.args_.begin(), node.args_.begin() + prefix_size, is_integer_or_null)) {
+            const auto end = prefix_size == 0 ? node.args_.end() : node.args_.begin() + prefix_size;
+            if (std::ranges::all_of(node.args_.begin(), end, is_integer_or_null)) {
                 return found->integer_prefix_cast_;
             }
         }

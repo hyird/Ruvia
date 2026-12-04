@@ -1498,6 +1498,8 @@ PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_ag
 
 `to_char(value, format)` 按直接绑定数值的类别选择 PostgreSQL 数值重载，格式化大整数时不丢失精度；日期、时间戳和区间仍由表达式的 SQL 类型选择重载。
 
+`generate_series(start, stop [, step])` 在所有实参均为直接绑定的整数时按各自类别定型，支持精确的有符号和无符号大整数。已定型的实参（包括显式转换的步长和时间戳）仍由 PostgreSQL 决定重载。
+
 #### 4.6.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。

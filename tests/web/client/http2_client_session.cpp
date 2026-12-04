@@ -35,6 +35,7 @@
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -1060,6 +1061,68 @@ TEST(Ruvia, http2_client_preserves_content_language_field_lines_through_body_eof
                 origin.release();
                 throw;
             }
+        });
+    });
+}
+
+TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_response) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::array<std::string_view, 2> targets{"/guide", "/index"};
+    constexpr std::array<std::string_view, 2> bodies{"negotiated guide\n", "index\n"};
+    constexpr std::string_view language = "Accept-Language";
+    constexpr std::string_view encoding = "Accept-Encoding";
+
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        origin.stop_accepting();
+        auto& connection = peer.connection();
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            const auto request = co_await peer.next_request();
+            const auto built = request.build_request();
+            EXPECT_EQ(built.known_method(), ruvia::http_known_method::get);
+            EXPECT_EQ(built.target(), targets[i]);
+            ruvia::http_response response;
+            response.header("Vary", language);
+            if (i == 0) {
+                response.header("Vary", encoding, {.mode_ = ruvia::http_response_header_mode::append});
+            }
+            response.body(bodies[i]);
+            const auto submitted = connection.submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
+            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+                connection.submit_data(request.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, bodies[i].size()).status_ != ruvia::http_data_submit_status::complete) {
+                throw std::runtime_error("scripted HTTP/2 Vary response rejected");
+            }
+        }
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto guide = co_await client.ref().get(targets[0]).send();
+            EXPECT_EQ(response_text(co_await guide.collect_body()), bodies[0]);
+
+            auto index = co_await client.ref().get(targets[1]).send();
+            EXPECT_TRUE(index.connection_info().reused_);
+            EXPECT_EQ(index.connection_info().id_, guide.connection_info().id_);
+            EXPECT_EQ(response_text(co_await index.collect_body()), bodies[1]);
+
+            EXPECT_EQ(guide.header("vArY"), language);
+            EXPECT_EQ(guide.unique_header("vArY").status_, ruvia::unique_lookup_status::repeated);
+            const auto index_vary = index.unique_header("vArY");
+            EXPECT_EQ(index_vary.status_, ruvia::unique_lookup_status::found);
+            EXPECT_EQ(index_vary.value_, language);
+
+            // The second Vary line affects cache matching only for the guide.
+            constexpr std::array gzip{ruvia::http_header_view{"Accept-Encoding", "gzip"}};
+            constexpr std::array brotli{ruvia::http_header_view{"Accept-Encoding", "br"}};
+            EXPECT_FALSE(ruvia::http_vary_requests_match(ruvia::parse_http_vary(guide.headers()), gzip, brotli));
+            EXPECT_TRUE(ruvia::http_vary_requests_match(ruvia::parse_http_vary(index.headers()), gzip, brotli));
         });
     });
 }

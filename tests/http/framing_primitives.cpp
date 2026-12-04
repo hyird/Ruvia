@@ -631,6 +631,15 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
     EXPECT_TRUE(parser.empty());
 }
 
+TEST(RuviaHttpPrimitives, structured_priority_dictionary_skips_escaped_display_string_extension) {
+    constexpr std::string_view wire = R"sf(u=1, title=%"Caf%c3%a9, %2210%25 off%22";style=short, i=?0)sf";
+    const auto parsed = ruvia::parse_http_priority(wire);
+    const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->urgency_, 1);
+    EXPECT_EQ(fields->incremental_, false);
+}
+
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(RuviaHpackInterop, rfc7541_fragmented_literal_accepts_rvalue_view_callback) {
     using namespace std::string_view_literals;

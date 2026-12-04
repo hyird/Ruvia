@@ -1056,6 +1056,61 @@ TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_result
     EXPECT_EQ(*late_result, 29);
 }
 
+TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
+    payload_counter result_resource;
+    auto [first_slot, second_slot] = [&] {
+        auto& context = ruvia::test::new_test_io_context();
+        ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+        const auto loop = attachment.loop();
+        const auto& worker = loop.worker();
+        ruvia::worker_signal release(worker);
+        ruvia::operation_scope operations;
+        operations.bind_worker(worker);
+
+        const auto produce = [&](std::size_t size, char fill) -> ruvia::task<owned_result> {
+            co_await release.wait();
+            co_return owned_result(size, fill, &result_resource);
+        };
+        auto first = loop.submit(operations.attach(produce(1024, 'a'))).take_value();
+        auto second = loop.submit(operations.attach(produce(2048, 'b'))).take_value();
+        context.poll();
+
+        const auto close = [&]() -> ruvia::task<void> {
+            co_await operations.close_and_join();
+        };
+        auto joined = loop.submit(close()).take_value();
+        context.poll();
+        EXPECT_FALSE(joined.ready());
+        EXPECT_FALSE(first.ready());
+        EXPECT_FALSE(second.ready());
+        std::swap(first, second);
+
+        EXPECT_TRUE(worker.post([&release] {
+            release.notify();
+        }).ok());
+        attachment.request_stop();
+        attachment.run();
+        std::move(joined).take_value();
+        return std::pair{std::move(first), std::move(second)};
+    }();
+
+    ASSERT_TRUE(first_slot.ready());
+    ASSERT_TRUE(second_slot.ready());
+    EXPECT_EQ(result_resource.live_allocations(), 2U);
+    {
+        const auto result = std::move(first_slot).take_value();
+        EXPECT_EQ(result.bytes_.size(), 2048U);
+        EXPECT_EQ(result.bytes_.find_first_not_of('b'), std::string::npos);
+    }
+    EXPECT_EQ(result_resource.live_allocations(), 1U);
+    {
+        const auto result = std::move(second_slot).take_value();
+        EXPECT_EQ(result.bytes_.size(), 1024U);
+        EXPECT_EQ(result.bytes_.find_first_not_of('a'), std::string::npos);
+    }
+    EXPECT_EQ(result_resource.live_allocations(), 0U);
+}
+
 TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
     auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::worker_signal release_result(worker);

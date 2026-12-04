@@ -563,6 +563,64 @@ TEST_P(pg_query_live_test, to_char_formats_direct_numeric_values_without_losing_
     });
 }
 
+TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typed_inputs) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto sample = db_expr::column("sample");
+        const auto series = [&sample](const db_expr& function, order_direction direction) {
+            pg_query query;
+            query.select({sample.as("value"), db_expr::call("pg_typeof", {sample}).as("type")})
+                .from_function(function, "sample")
+                .order_by(sample, direction);
+            return query;
+        };
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto ascending = series(
+            db_expr::call("pg_catalog.generate_series", {db_expr::value(wide - 2), db_expr::value(wide)}), order_direction::asc);
+        const auto ascending_rows = co_await db.query(ascending.query());
+        EXPECT_EQ(ascending_rows.size(), 3U);
+        for (std::size_t index = 0; index < std::min(ascending_rows.size(), std::size_t{3}); ++index) {
+            EXPECT_EQ(ascending_rows[index]["value"].as<std::uint64_t>(), wide - 2 + index);
+            EXPECT_EQ(ascending_rows[index]["type"].value(), "numeric");
+        }
+
+        constexpr auto edge = std::int64_t{9007199254740992};
+        const auto descending = series(db_expr::call("generate_series", {db_expr::value(edge + 3), db_expr::value(edge - 1), db_expr::value(-2)}),
+            order_direction::desc);
+        const auto descending_rows = co_await db.query(descending.query());
+        constexpr std::array descending_values{edge + 3, edge + 1, edge - 1};
+        EXPECT_EQ(descending_rows.size(), descending_values.size());
+        for (std::size_t index = 0; index < std::min(descending_rows.size(), descending_values.size()); ++index) {
+            EXPECT_EQ(descending_rows[index]["value"].as<std::int64_t>(), descending_values[index]);
+            EXPECT_EQ(descending_rows[index]["type"].value(), "bigint");
+        }
+
+        const auto typed_step = db_expr::value(2).cast(db_data_type::integer);
+        const auto typed = series(
+            db_expr::call("generate_series", {db_expr::value(1), db_expr::value(3), typed_step}), order_direction::asc);
+        const auto typed_rows = co_await db.query(typed.query());
+        EXPECT_EQ(typed_rows.size(), 2U);
+        if (typed_rows.size() == 2U) {
+            EXPECT_EQ(typed_rows[0]["value"].as<int>(), 1);
+            EXPECT_EQ(typed_rows[1]["value"].as<int>(), 3);
+            EXPECT_EQ(typed_rows[0]["type"].value(), "integer");
+        }
+
+        const auto start = db_expr::value("2024-02-28 00:00:00").cast(db_data_type::timestamp);
+        const auto stop = db_expr::value("2024-02-29 00:00:00").cast(db_data_type::timestamp);
+        const auto day = db_expr::value("1 day").cast(db_data_type::interval);
+        pg_query calendar;
+        calendar.select(sample.cast(db_data_type::date).as("day"))
+            .from_function(db_expr::call("generate_series", {start, stop, day}), "sample")
+            .order_by(sample);
+        const auto dates = co_await db.query(calendar.query());
+        EXPECT_EQ(dates.size(), 2U);
+        if (dates.size() == 2U) {
+            EXPECT_EQ(dates[0]["day"].value(), "2024-02-28");
+            EXPECT_EQ(dates[1]["day"].value(), "2024-02-29");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
