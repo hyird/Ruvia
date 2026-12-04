@@ -1342,6 +1342,8 @@ TEST(Ruvia, http_client_relative_redirect_merges_directory_path_and_replaces_que
             {"/catalog/season/?", "item", "/catalog/season/item"},
             {"/catalog/season/?view=all", "item?", "/catalog/season/item?"},
             {"/catalog/season?view=all", "item?", "/catalog/item?"},
+            // Only literal dot segments in the merged path are removed.
+            {"/catalog/season/index?view=all", ".././caf%C3%A9/drafts/../tea%2Bmilk?next=preview/../summary", "/catalog/caf%C3%A9/tea%2Bmilk?next=preview/../summary"},
         };
         for (const auto& example : cases) {
             SCOPED_TRACE(example.source_);

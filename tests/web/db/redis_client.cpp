@@ -901,6 +901,31 @@ TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_list_rename_preserves_order_and_indices_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto source = "ruvia:list:rename:source"sv;
+        constexpr auto destination = "ruvia:list:rename:destination"sv;
+        constexpr auto binary = "row\0new"sv;
+        (void)co_await redis.del(source, destination);
+
+        (void)co_await redis.rpush(source, "middle");
+        (void)co_await redis.command("LPUSH", source, "inner", "head");
+        (void)co_await redis.command("RPUSH", source, "", "tail");
+        co_await redis.lset(source, -3, binary);
+        (void)co_await redis.rpush(destination, "replaced");
+        co_await redis.rename(source, destination);
+
+        EXPECT_EQ(co_await redis.lrange(destination, 0, -1), (std::vector<std::string>{"head", "inner", std::string(binary), "", "tail"}));
+        const auto from_tail = co_await redis.command("LINDEX", destination, "-3");
+        EXPECT_EQ(from_tail.string(), binary);
+        EXPECT_EQ(co_await redis.lindex(destination, 3), std::optional<std::string>(""));
+        EXPECT_TRUE((co_await redis.command("LINDEX", source, "0")).is_null());
+        (void)co_await redis.del(destination);
+    });
+}
+
 TEST(Ruvia, redis_list_trim_and_length_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

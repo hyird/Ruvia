@@ -1393,6 +1393,66 @@ TEST(Ruvia, ChannelRefillsToCapacityAfterDrain) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
+TEST(Ruvia, ChannelAlternatesMoveOnlyHandoffsAndBackpressure) {
+    using namespace ruvia;
+    using value_type = std::unique_ptr<int>;
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](worker_ref worker) -> task<void> {
+        auto [sender, receiver] = make_channel<value_type>(worker, {.capacity_ = 1});
+        const operation_options bounds{.timeout_ = std::chrono::seconds(1)};
+        const operation_options immediate{.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})};
+        for (const int first : {1, 4}) {
+            SCOPED_TRACE(first);
+            {
+                // Start the receive while empty, before publishing the value on
+                // the same worker. The deadline only bounds failure.
+                std::optional<wait_result<value_type>> received;
+                task_scope scope(worker);
+                scope.spawn([](auto& rx, auto options, auto& result) -> task<void> {
+                    result.emplace(co_await rx.receive(options));
+                }(receiver, bounds, received));
+                EXPECT_FALSE(received.has_value());
+                auto payload = std::make_unique<int>(first);
+                const auto* identity = payload.get();
+                EXPECT_EQ(sender.send(std::move(payload)).status(), channel_send_status::sent);
+                co_await scope.join();
+                EXPECT_EQ(received && received->has_value() ? received->value().get() : nullptr, identity);
+            }
+
+            auto buffered = std::make_unique<int>(first + 1);
+            const auto* buffered_identity = buffered.get();
+            EXPECT_EQ(sender.send(std::move(buffered)).status(), channel_send_status::sent);
+            auto retry = std::make_unique<int>(first + 2);
+            const auto* retry_identity = retry.get();
+            auto full = sender.send(std::move(retry));
+            EXPECT_EQ(full.status(), channel_send_status::full);
+            if (full.rejected() == nullptr) {
+                ADD_FAILURE() << "full send did not return its payload";
+                co_return;
+            }
+
+            // Retry the returned payload while full, then consume the buffered
+            // value to allow that send to proceed.
+            std::optional<channel_send_status> sent;
+            task_scope scope(worker);
+            scope.spawn([](const auto& tx, auto payload, auto options, auto& status) -> task<void> {
+                status = (co_await tx.send_wait(std::move(payload), options)).status();
+            }(sender, std::move(full).take_rejected(), bounds, sent));
+            EXPECT_FALSE(sent.has_value());
+            const auto received = co_await receiver.receive(immediate);
+            EXPECT_EQ(received.has_value() ? received.value().get() : nullptr, buffered_identity);
+            co_await scope.join();
+            EXPECT_EQ(sent, channel_send_status::sent);
+            const auto retried = co_await receiver.receive(immediate);
+            EXPECT_EQ(retried.has_value() ? retried.value().get() : nullptr, retry_identity);
+            EXPECT_EQ((co_await receiver.receive(immediate)).status(), wait_status::timed_out);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, ChannelCloseDrainsAcceptedMoveOnlyValues) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});

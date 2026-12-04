@@ -361,6 +361,42 @@ TEST_P(pg_query_live_test, aggregates_bound_integers_with_postgresql_bitwise_fun
     });
 }
 
+TEST_P(pg_query_live_test, keeps_bound_integers_exact_in_numeric_scalar_functions) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto signed_value = std::int64_t{-9007199254740993};
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        constexpr std::array<std::string_view, 5> rounding{"ceil", "ceiling", "floor", "round", "trunc"};
+        const auto floating = db_expr::call("round", {db_expr::value(2.5)});
+        db_query query;
+        query.select({
+            db_expr::call("abs", {db_expr::value(signed_value)}).as("absolute_signed"),
+            db_expr::call("pg_catalog.abs", {db_expr::value(wide)}).as("absolute_unsigned"),
+            db_expr::call("pg_typeof", {floating}).as("float_type"),
+            db_expr::call("round", {db_expr::value(1.265), db_expr::value(2)}).as("scaled_float"),
+            db_expr::call("trunc", {db_expr::value(wide), db_expr::value(2)}).as("scaled_integer"),
+        });
+        for (const auto function : rounding) {
+            query.add_select(db_expr::call(function, {db_expr::value(signed_value)}).as(function));
+        }
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["absolute_signed"].as<std::int64_t>(), -signed_value);
+                EXPECT_EQ(row["absolute_unsigned"].as<std::uint64_t>(), wide);
+                EXPECT_EQ(row["float_type"].value(), "double precision");
+                EXPECT_EQ(row["scaled_float"].value(), "1.27");
+                EXPECT_EQ(row["scaled_integer"].value(), "18446744073709551615.00");
+                for (const auto function : rounding) {
+                    EXPECT_EQ(row[function].as<std::int64_t>(), signed_value) << function;
+                }
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
@@ -1099,8 +1135,7 @@ TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them
         // An integer jsonb subscript is an array index, never a text key.
         db_expr::binary(payload, op_type::json_get, db_expr::value(0)),
         db_expr::binary(payload, op_type::json_get_text, db_expr::value("key")),
-        // A typed function overload resolves its untyped argument; negation
-        // and GREATEST over bound values have nothing to resolve against.
+        // A bound integer must select the exact abs overload.
         db_expr::call("abs", {db_expr::value(-3)}),
         db_expr::unary(db_unary_operator::negate, db_expr::value(4)),
         db_expr::greatest({db_expr::value(1), db_expr::value(2)}),
@@ -1122,7 +1157,7 @@ TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them
         "SELECT \"json_build_object\"($1::text, $2::int8, $3::text, $4::bool), \"concat\"(\"name\", $5::text, $6::float8), "
         "\"left\"(\"name\", $7::int4), \"pg_catalog\".\"round\"(\"price\", $8::int4), \"date_trunc\"($9, \"created_at\"), "
         "($10 || $11), (\"name\" || $12), (\"created_on\" + $13), ($14::int8 * $15::int8), "
-        "(\"payload\" -> $16::int4), (\"payload\" ->> $17), \"abs\"($18), (- $19::int8), GREATEST($20::int8, $21::int8), "
+        "(\"payload\" -> $16::int4), (\"payload\" ->> $17), \"abs\"($18::int8), (- $19::int8), GREATEST($20::int8, $21::int8), "
         "\"generate_series\"(\"start_at\", $22, $23), \"concat_ws\"($24, $25::int8), ($26 IS TRUE), ($27 AND $28), "
         "($29::int8 IS NULL), ($30 = $31) "
         "FROM \"items\" WHERE (\"ratio\" > $32)");

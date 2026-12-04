@@ -634,6 +634,32 @@ TEST(RuviaHttpPublicApi, cookie_wire_round_trip_preserves_empty_and_quoted_value
     EXPECT_EQ(jar.format_cookie_header("/home", true, now), R"(theme="")");
 }
 
+TEST(RuviaHttpPublicApi, cookie_preference_round_trip_keeps_leap_day_expiry_separate_from_deletion) {
+    using namespace std::chrono;
+    const auto expiry = sys_days{year{2024} / February / 29} + hours{23} + minutes{59} + seconds{58};
+    const auto received = expiry - seconds{2};
+    const ruvia::cookie_options until_leap_day{.expires_ = expiry};
+    const ruvia::cookie_options delete_now{.expires_ = expiry, .max_age_ = seconds{0}};
+
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::http, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "layout=grid; Path=/", received - seconds{1}));
+
+    ruvia::http_response response;
+    response.set_cookie(ruvia::set_cookie_plan("theme", "dark", until_leap_day));
+    response.set_cookie(ruvia::set_cookie_plan("layout", "", delete_now));
+    ASSERT_EQ(response.headers().size(), 2U);
+    for (const std::string_view expected : {"theme=dark; Path=/; Expires=Thu, 29 Feb 2024 23:59:58 GMT", "layout=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"}) {
+        EXPECT_TRUE(std::ranges::any_of(response.headers(), [expected](const auto& field) {
+            return field.value() == expected;
+        })) << expected;
+    }
+
+    jar.apply_response_cookies("/", response, received);
+    EXPECT_EQ(jar.format_cookie_header("/", true, received), "theme=dark");
+    EXPECT_EQ(jar.format_cookie_header("/", true, expiry - milliseconds{1}), "theme=dark");
+    EXPECT_TRUE(jar.format_cookie_header("/", true, expiry).empty());
+}
+
 TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {
     std::uint64_t state_value = 0x5345'5443'4F4F'4B49ULL;
     const auto next_value = [&state_value]() {

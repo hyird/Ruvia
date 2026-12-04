@@ -360,6 +360,32 @@ TEST(RuviaHttpPublicApi, mixed_suffix_and_open_ranges_coalesce_in_request_order)
     EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, payload.size(), "text/plain", "sample"), expected.size());
 }
 
+TEST(RuviaHttpPublicApi, multipart_response_keeps_satisfiable_parts_in_request_order) {
+    std::string payload(512, '.');
+    payload.replace(400, 3, "end");
+    payload.replace(4, 5, "start");
+
+    // The client needs the later part first (RFC 9110 §14.2). The two
+    // satisfiable ranges are too far apart for optional small-gap coalescing.
+    const ruvia::http_header_view headers[]{{"Range", "bytes=400-402, 600-602, 4-8"}};
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto response = ruvia::plan_http_representation_response(request, {.length_ = payload.size()},
+        {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
+    ASSERT_EQ(response.status(), ruvia::http_status::partial_content);
+    const auto* ranges = response.multipart_ranges();
+    ASSERT_NE(ranges, nullptr);
+
+    // RFC 9110 §15.3.7.2 recommends request order for the emitted parts,
+    // skipping unsatisfiable ranges.
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(*ranges, payload.size(), "text/plain", "ordered");
+    constexpr std::string_view expected =
+        "--ordered\r\nContent-Type: text/plain\r\nContent-Range: bytes 400-402/512\r\n\r\nend\r\n"
+        "--ordered\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-8/512\r\n\r\nstart\r\n"
+        "--ordered--\r\n";
+    EXPECT_EQ(materialize_multipart(plan, payload), expected);
+    EXPECT_EQ(plan.content_length(), expected.size());
+}
+
 TEST(Ruvia, multipart_range_plan_serializes_owned_inputs_and_every_segment_exactly) {
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=8-9,0-1", 10);
     std::string media_type = "text/plain; charset=utf-8";

@@ -606,6 +606,78 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_result_modes) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr std::string_view native_select =
+            "SELECT CAST(CASE sample WHEN 1 THEN -9223372036854775808 WHEN 3 THEN 9007199254740993 END AS SIGNED) AS `Signed Choice`, "
+            "CAST(CASE sample WHEN 1 THEN 18446744073709551615 WHEN 2 THEN 9223372036854775809 END AS UNSIGNED) AS `Unsigned Choice` "
+            "FROM (SELECT 1 AS sample UNION ALL SELECT 2 UNION ALL SELECT 3) AS samples ORDER BY sample LIMIT ?";
+        constexpr auto text_select = native_select.substr(0, native_select.rfind(" LIMIT ?"));
+        static constexpr std::array<std::string_view, 2> names{"Signed Choice", "Unsigned Choice"};
+        struct expected_row {
+            std::optional<std::int64_t> signed_value_;
+            std::optional<std::uint64_t> unsigned_value_;
+            std::optional<std::string_view> signed_text_;
+            std::optional<std::string_view> unsigned_text_;
+        };
+        static constexpr std::array<expected_row, 3> expected{{
+            {INT64_MIN, UINT64_MAX, "-9223372036854775808", "18446744073709551615"},
+            {std::nullopt, 9223372036854775809ULL, std::nullopt, "9223372036854775809"},
+            {9007199254740993LL, std::nullopt, "9007199254740993", std::nullopt},
+        }};
+        const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
+            SCOPED_TRACE(index);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& signed_field = row[names[0]];
+            const auto& unsigned_field = row[names[1]];
+            const auto& values = expected[index];
+            const auto signed_type = native ? db_value_type::signed_value : db_value_type::string;
+            const auto unsigned_type = native ? db_value_type::unsigned_value : db_value_type::string;
+            EXPECT_EQ(signed_field.type(), values.signed_value_ ? signed_type : db_value_type::null);
+            EXPECT_EQ(unsigned_field.type(), values.unsigned_value_ ? unsigned_type : db_value_type::null);
+            EXPECT_EQ(signed_field.as<std::int64_t>(), values.signed_value_);
+            EXPECT_EQ(unsigned_field.as<std::uint64_t>(), values.unsigned_value_);
+            EXPECT_EQ(signed_field.value(), values.signed_text_);
+            EXPECT_EQ(unsigned_field.value(), values.unsigned_text_);
+        };
+        const auto check_buffered = [&check_row](const db_rows& rows, bool native) -> void {
+            SCOPED_TRACE(native ? "buffered prepared" : "buffered text");
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                check_row(rows[index], index, native);
+            }
+        };
+        const auto check_stream = [&check_row](db_stream_result stream, bool native) -> task<void> {
+            SCOPED_TRACE(native ? "streamed prepared" : "streamed text");
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << index;
+                    co_return;
+                }
+                check_row(*row, index, native);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        };
+
+        check_buffered(co_await db.query(text_select), false);
+        check_buffered(co_await db.query(native_select, expected.size()), true);
+        co_await check_stream(co_await db.query_stream(text_select), false);
+        co_await check_stream(co_await db.query_stream(native_select, expected.size()), true);
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

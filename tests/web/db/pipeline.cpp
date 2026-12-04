@@ -766,6 +766,66 @@ TEST(Ruvia, db_postgresql_live_native_bit_strings_preserve_width_and_null) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT lsn AS \"WAL Position\" "
+        "FROM (VALUES (0, $1::pg_lsn), (1, '0/0'::pg_lsn), (2, 'ffffffff/ffffffff'::pg_lsn), (3, NULL)) "
+        "AS samples(pos, lsn) ORDER BY pos";
+    constexpr std::array<std::string_view, 1> names{"WAL Position"};
+    constexpr std::array<std::optional<std::string_view>, 4> expected{"A/BCDEF", "0/0", "FFFFFFFF/FFFFFFFF", std::nullopt};
+    constexpr std::string_view input = "0000000a/000bcdef";
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_row = [&](const db_row& row, std::size_t pos) {
+            SCOPED_TRACE(pos);
+            const auto& field = row[names.front()];
+            EXPECT_EQ(field.type(), expected[pos] ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.as<std::string_view>(), expected[pos]);
+        };
+        for (int iteration = 0; iteration < 3; ++iteration) {
+            SCOPED_TRACE(iteration);
+            const auto rows = co_await db.query(sql, input);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t pos = 0; pos < std::min(rows.size(), expected.size()); ++pos) {
+                check_row(rows[pos], pos);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, input);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t pos = 0; pos < expected.size(); ++pos) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (!row) {
+                break;
+            }
+            check_row(*row, pos);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
