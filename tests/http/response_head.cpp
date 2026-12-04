@@ -1619,6 +1619,15 @@ TEST(Ruvia, allow_header_accepts_extension_tokens_and_empty_method_set) {
     EXPECT_EQ(response.header("Allow").value_or(""), std::string_view("GET, custom, !#$%&'*+-.^_`|~"));
     response.allow_methods(0);
     EXPECT_EQ(response.header("Allow"), std::optional(std::string_view{}));
+
+    response.status(ruvia::http_status::method_not_allowed);
+    const auto wire = emit_buffered_head(response);
+    const auto parsed = ruvia::test::parse_wire("GET", wire);
+    const auto* accepted = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->head().status(), ruvia::http_status::method_not_allowed);
+    EXPECT_EQ(accepted->head().unique_header("Allow").status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(accepted->head().header("Allow"), std::optional(std::string_view{}));
 }
 
 TEST(Ruvia, allow_header_preserves_case_sensitive_methods_on_405) {

@@ -72,7 +72,7 @@ struct observed_connection final {
 // A real TCP or TLS origin on the client's own io_context. HTTP/1 requests
 // receive their target as the body; "/hold" waits for release(), "/drain"
 // first reads the complete chunked request content, "/early" answers before
-// reading any content, and "/redirect" answers 302 to redirect_location_. A
+// reading any content, and redirect_source_ answers 302 to redirect_location_. A
 // TLS connection that negotiated h2 is served by the sans-I/O HTTP/2 core, and
 // an HTTP/1 Upgrade request is switched with 101 and echoes its bytes.
 class routing_peer final {
@@ -107,6 +107,7 @@ public:
     std::deque<observed_connection> connections_;
     std::size_t held_{0};
     std::string redirect_location_;
+    std::string_view redirect_source_ = "/redirect";
 #if defined(RUVIA_ENABLE_HTTP2)
     std::deque<ruvia::http_response> http2_responses_;
     std::vector<std::pair<std::string, std::string>> http2_requests_;
@@ -208,7 +209,7 @@ private:
                 observed.content_bytes_ += end;
                 input.erase(0, end);
             }
-            if (target == "/redirect" || target == "/drain-redirect") {
+            if (target == redirect_source_ || target == "/drain-redirect") {
                 if (target == "/drain-redirect") {
                     const auto end = co_await asio::async_read_until(stream, asio::dynamic_buffer(input), "\r\n0\r\n\r\n", asio::use_awaitable);
                     observed.content_bytes_ += end;
@@ -1315,6 +1316,39 @@ TEST(Ruvia, http_client_dns_refresh_concurrency_is_bounded_per_worker) {
         EXPECT_GE(started(), 3U);
     });
     lookups.join();
+}
+
+TEST(Ruvia, http_client_relative_redirect_merges_directory_path_and_replaces_query) {
+    using namespace origin_routing_tests;
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer peer(io, nullptr);
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(peer.port());
+    const ruvia::http_client_config config{.base_url_ = base_url, .request_timeout_ = 5s};
+    run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        struct redirect_case final {
+            std::string_view source_;
+            std::string_view location_;
+            std::string_view target_;
+        };
+        // RFC 3986 §5.2.2–5.2.3: a nonempty relative path uses the base directory,
+        // but takes the reference query, distinguishing absent from defined empty.
+        constexpr redirect_case cases[] = {
+            {"/catalog/season/", "item", "/catalog/season/item"},
+            {"/catalog/season/?", "item", "/catalog/season/item"},
+            {"/catalog/season/?view=all", "item?", "/catalog/season/item?"},
+            {"/catalog/season?view=all", "item?", "/catalog/item?"},
+        };
+        for (const auto& example : cases) {
+            SCOPED_TRACE(example.source_);
+            peer.redirect_source_ = example.source_;
+            peer.redirect_location_ = example.location_;
+            auto response = co_await client.ref().get(example.source_).send();
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), example.target_);
+        }
+    });
 }
 
 TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect) {

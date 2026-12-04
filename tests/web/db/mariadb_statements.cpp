@@ -1408,6 +1408,98 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_reals (id INT PRIMARY KEY, f FLOAT, d DOUBLE)");
+        // MariaDB 11.8 stores both zero signs as positive zero in these columns.
+        const std::array<std::pair<std::optional<float>, std::optional<double>>, 5> expected{{
+            {1.0F, 1.0},
+            {std::nextafter(1.0F, 2.0F), std::nextafter(1.0, 2.0)},
+            {std::nullopt, -1.2345678901234567},
+            {-0.1F, std::nullopt},
+            {0.0F, 0.0},
+        }};
+        const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        constexpr std::string_view insert = "INSERT INTO prepared_reals VALUES (?, ?, ?)";
+        for (std::size_t id = 0; id < expected.size(); ++id) {
+            const auto& [f, d] = expected[id];
+            (void)co_await db.execute(insert, id, f ? db_value(*f) : db_value(nullptr), d ? db_value(*d) : db_value(nullptr));
+        }
+
+        const auto check_real = []<typename real_type>(const db_field& field, std::optional<real_type> expected_value) {
+            if (!expected_value) {
+                EXPECT_EQ(field.type(), db_value_type::null);
+                EXPECT_TRUE(field.is_null());
+                EXPECT_FALSE(field.value());
+                EXPECT_FALSE(field.as<real_type>());
+                return;
+            }
+            EXPECT_EQ(field.type(), db_value_type::double_);
+            const auto value = field.as<real_type>();
+            ASSERT_TRUE(value);
+            EXPECT_EQ(*value, *expected_value);
+            EXPECT_EQ(std::signbit(*value), std::signbit(*expected_value));
+
+            // The field's decimal representation must also round-trip at
+            // the column's own precision rather than collapsing adjacent values.
+            const auto text = field.value();
+            ASSERT_TRUE(text);
+            real_type parsed{};
+            const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), parsed);
+            EXPECT_EQ(error, std::errc{});
+            EXPECT_EQ(end, text->data() + text->size());
+            EXPECT_EQ(parsed, *expected_value);
+            EXPECT_EQ(std::signbit(parsed), std::signbit(*expected_value));
+        };
+        const auto check_row = [&](const db_row& row, std::size_t id) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(row["id"].as<std::size_t>(), id);
+            check_real(row["f"], expected[id].first);
+            check_real(row["d"], expected[id].second);
+        };
+        constexpr std::string_view select = "SELECT id, f, d FROM prepared_reals WHERE id >= ? ORDER BY id";
+        {
+            SCOPED_TRACE("buffered");
+            const auto rows = co_await db.query(select, 0);
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t id = 0; id < std::min(rows.size(), expected.size()); ++id) {
+                check_row(rows[id], id);
+            }
+        }
+        {
+            SCOPED_TRACE("streamed");
+            auto stream = co_await db.query_stream(select, 0);
+            for (std::size_t id = 0; id < expected.size(); ++id) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before real row " << id;
+                    break;
+                }
+                check_row(*row, id);
+            }
+            if (stream.active()) {
+                EXPECT_FALSE(co_await stream.read());
+            }
+        }
+
+        // Read the counter with different SQL so the read itself stays on
+        // COM_QUERY. The inserts and both SELECT modes must execute natively.
+        const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
+        EXPECT_EQ(before.size(), 1U);
+        EXPECT_EQ(after.size(), 1U);
+        if (before.size() == 1 && after.size() == 1) {
+            const auto start = before.front()[1].as<std::size_t>();
+            EXPECT_TRUE(start);
+            if (start) {
+                EXPECT_EQ(after.front()[1].as<std::size_t>(), *start + expected.size() + 2);
+            }
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_and_null) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

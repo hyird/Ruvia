@@ -866,6 +866,28 @@ TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
         const auto absent_range = co_await redis.command("LRANGE", key, "-2", "-1");
         EXPECT_TRUE(absent_range.array().empty());
         EXPECT_TRUE((co_await redis.command("LINDEX", key, "-1")).is_null());
+        EXPECT_EQ(co_await redis.lrem(key, 0, binary), 0);
+    });
+}
+
+TEST(Ruvia, redis_conditional_list_pushes_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:list:conditional-push\0key"sv;
+        constexpr auto binary = "item\0a"sv;
+        constexpr auto neighbor = "item\0b"sv;
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ((co_await redis.command("LPUSHX", key, binary, "")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("RPUSHX", key, "", neighbor)).integer(), 0);
+        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
+
+        (void)co_await redis.rpush(key, "middle");
+        EXPECT_EQ((co_await redis.command("LPUSHX", key, binary, "")).integer(), 3);
+        EXPECT_EQ((co_await redis.command("RPUSHX", key, neighbor, binary)).integer(), 5);
+        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{"", std::string(binary), "middle", std::string(neighbor), std::string(binary)}));
+        (void)co_await redis.del(key);
     });
 }
 

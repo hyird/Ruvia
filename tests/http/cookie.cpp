@@ -833,20 +833,23 @@ TEST(Ruvia, set_cookie_parser_ignores_invalid_later_expires_attribute) {
     EXPECT_TRUE(parsed_value->expires().has_value());
 }
 
-TEST(Ruvia, set_cookie_parser_uses_cookie_date_token_grammar) {
-    const auto hyphenated = ruvia::parse_set_cookie("sid=abc; Expires=Wed, 09-Jun-2021 10:18:14 GMT");
-    EXPECT_TRUE(hyphenated.has_value());
-    if (!hyphenated) {
-        return;
+TEST(Ruvia, set_cookie_parser_accepts_mixed_case_months_and_uses_fixed_two_digit_year_pivot) {
+    using namespace std::chrono;
+    struct date_case final {
+        std::string_view header_;
+        sys_seconds expires_;
+    };
+    constexpr date_case cases[]{
+        {"sid=abc; Expires=Wed, 09-jUn-2021 10:18:14 GMT", sys_days{year{2021} / June / 9} + hours{10} + minutes{18} + seconds{14}},
+        {"sid=abc; Expires=Wednesday, 01-MaY-69 00:00:00 GMT", sys_days{year{2069} / May / 1}},
+        {"sid=abc; Expires=Thursday, 01-JAN-70 00:00:00 GMT", sys_days{year{1970} / January / 1}},
+    };
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.header_);
+        const auto parsed = ruvia::parse_set_cookie(entry.header_);
+        ASSERT_TRUE(parsed);
+        EXPECT_EQ(parsed->expires(), entry.expires_.time_since_epoch().count());
     }
-    EXPECT_TRUE(hyphenated->expires() == ruvia::parse_http_date("Wed, 09 Jun 2021 10:18:14 GMT"));
-
-    const auto short_year = ruvia::parse_set_cookie("sid=abc; Expires=Thursday, 01-Jan-70 00:00:00 GMT");
-    EXPECT_TRUE(short_year.has_value());
-    if (!short_year) {
-        return;
-    }
-    EXPECT_TRUE(short_year->expires() == ruvia::parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"));
 }
 
 TEST(Ruvia, set_cookie_parser_accepts_date_token_suffixes) {

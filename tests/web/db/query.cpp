@@ -187,6 +187,52 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, preserves_types_of_polymorphic_window_values) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto bucket = db_expr::column("bucket", "r");
+        const std::array partitions{bucket};
+        const std::array window_order{db_order_term{id}};
+        const db_window_options window{.partition_by_ = partitions, .order_by_ = window_order};
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto first = db_expr::call("first_value", {db_expr::value(wide)}).over(window);
+        const auto last = db_expr::call("last_value", {db_expr::value(true)}).over(window);
+        const auto second = db_expr::call("nth_value", {db_expr::value(-7), db_expr::value(2)}).over(window);
+        db_query query;
+        query.select({
+                         id.as("row_id"),
+                         first.as("first_value"),
+                         last.as("last_value"),
+                         second.as("second_value"),
+                         db_expr::call("pg_typeof", {first}).as("first_type"),
+                         db_expr::call("pg_typeof", {last}).as("last_type"),
+                         db_expr::call("pg_typeof", {second}).as("second_type"),
+                     })
+            .from("query_live_rows", "r")
+            .where(bucket == 2)
+            .order_by(id);
+        const auto rows = co_await db.query(query);
+        expect_row_ids(rows, {4, 5, 6});
+        if (rows.size() != 3) {
+            co_return;
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            SCOPED_TRACE(i);
+            const auto& row = rows[i];
+            EXPECT_EQ(row["first_type"].value(), "numeric");
+            EXPECT_EQ(row["last_type"].value(), "boolean");
+            EXPECT_EQ(row["second_type"].value(), "bigint");
+            EXPECT_EQ(row["first_value"].as<std::uint64_t>(), wide);
+            EXPECT_EQ(row["last_value"].as<bool>(), true);
+            if (i == 0) {
+                EXPECT_TRUE(row["second_value"].is_null());
+            } else {
+                EXPECT_EQ(row["second_value"].as<std::int64_t>(), -7);
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
     exercise([](db_executor& db) -> task<void> {
         (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_samples (row_id BIGINT NOT NULL, amount BIGINT, accepted BOOLEAN)");
