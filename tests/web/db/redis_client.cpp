@@ -932,6 +932,177 @@ TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redi
     });
 }
 
+TEST(Ruvia, redis_stream_group_history_and_acknowledgement_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto stream = "ruvia:stream:group-history"sv;
+        constexpr auto group = "readers"sv;
+        constexpr auto consumer = "alice"sv;
+        constexpr auto field = "field\0\r\n\xff"sv;
+        constexpr auto value = "value\0\r\n\xff"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(stream);
+        (void)co_await redis.command("XADD", stream, "1-0", "", "", field, value);
+        (void)co_await redis.command("XADD", stream, "2-0", "body", "to be deleted");
+        (void)co_await redis.command("XADD", stream, "3-0", "body", "without acknowledgement");
+        (void)co_await redis.command("XGROUP", "CREATE", stream, group, "0-0");
+
+        const auto expect_entries = [stream](const std::optional<std::vector<ruvia::redis_stream_read_result>>& result, std::initializer_list<std::string_view> ids) {
+            ASSERT_TRUE(result);
+            ASSERT_EQ(result->size(), 1U);
+            EXPECT_EQ(result->front().stream(), stream);
+            const auto entries = result->front().entries();
+            ASSERT_EQ(entries.size(), ids.size());
+            std::size_t index = 0;
+            for (const auto id : ids) {
+                EXPECT_EQ(entries[index].id(), id);
+                ++index;
+            }
+        };
+        const auto expect_first_entry = [&](const std::optional<std::vector<ruvia::redis_stream_read_result>>& result) {
+            ASSERT_NO_FATAL_FAILURE(expect_entries(result, {"1-0"}));
+            const auto fields = result->front().entries().front().fields();
+            ASSERT_EQ(fields.size(), 2U);
+            EXPECT_TRUE(fields[0].key().empty());
+            EXPECT_TRUE(fields[0].value().empty());
+            EXPECT_EQ(fields[1].key(), field);
+            EXPECT_EQ(fields[1].value(), value);
+        };
+        const std::array undelivered{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = ">"}};
+        const std::array from_start{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = "0-0"}};
+        const std::array after_first{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = "1-0"}};
+        const ruvia::redis_xread_group_options no_ack{.acknowledgement_ = ruvia::redis_xread_group_acknowledgement_policy::no_ack};
+
+        expect_first_entry(co_await redis.xread_group(group, consumer, undelivered, {.count_ = 1}));
+        expect_entries(co_await redis.xread_group(group, "bob", from_start), {});
+        expect_entries(co_await redis.xread_group(group, consumer, after_first), {});
+        expect_first_entry(co_await redis.xread_group(group, consumer, from_start));
+        expect_entries(co_await redis.xread_group(group, consumer, undelivered, {.count_ = 1}), {"2-0"});
+
+        const auto deleted = co_await redis.command("XDEL", stream, "2-0");
+        EXPECT_EQ(deleted.integer(), 1);
+        const auto expect_deleted_payload = [stream](const ruvia::redis_value& raw) {
+            ASSERT_EQ(raw.array().size(), 1U);
+            const auto source = raw.array().front().array();
+            ASSERT_EQ(source.size(), 2U);
+            EXPECT_EQ(source[0].string(), stream);
+            ASSERT_EQ(source[1].array().size(), 1U);
+            const auto entry = source[1].array().front().array();
+            ASSERT_EQ(entry.size(), 2U);
+            EXPECT_EQ(entry[0].string(), "2-0");
+            EXPECT_TRUE(entry[1].is_null());
+        };
+        expect_deleted_payload(co_await redis.command("XREADGROUP", "GROUP", group, consumer, "STREAMS", stream, "1-0"));
+        const auto expect_deleted_entry = [&](const std::optional<std::vector<ruvia::redis_stream_read_result>>& result) {
+            ASSERT_NO_FATAL_FAILURE(expect_entries(result, {"2-0"}));
+            EXPECT_TRUE(result->front().entries().front().fields().empty());
+        };
+        expect_deleted_entry(co_await redis.xread_group(group, consumer, after_first, no_ack));
+        expect_entries(co_await redis.xread_group(group, consumer, undelivered, no_ack), {"3-0"});
+        EXPECT_FALSE((co_await redis.xread_group(group, consumer, undelivered)).has_value());
+
+        // NOACK skips new entries but does not remove an existing pending record.
+        const auto acknowledged = co_await redis.command("XACK", stream, group, "1-0", "2-0", "3-0", "4-0");
+        EXPECT_EQ(acknowledged.integer(), 2);
+        const auto repeated_ack = co_await redis.command("XACK", stream, group, "1-0", "2-0");
+        EXPECT_EQ(repeated_ack.integer(), 0);
+        expect_entries(co_await redis.xread_group(group, consumer, from_start), {});
+        EXPECT_EQ(co_await redis.del(stream), 1);
+    });
+}
+
+TEST(Ruvia, redis_stream_pending_and_claim_replies_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto stream = "ruvia:stream:group-claims"sv;
+        constexpr auto group = "readers"sv;
+        constexpr auto alice = "alice"sv;
+        constexpr auto bob = "bob"sv;
+        constexpr auto payload = "body\0\r\n\xff"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(stream);
+        (void)co_await redis.command("XADD", stream, "1-0", "", payload);
+        (void)co_await redis.command("XADD", stream, "2-0", "body", "");
+        (void)co_await redis.command("XADD", stream, "3-0", "body", "undelivered");
+        (void)co_await redis.command("XGROUP", "CREATE", stream, group, "0-0");
+        const std::array undelivered{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = ">"}};
+        (void)co_await redis.xread_group(group, alice, undelivered, {.count_ = 2});
+
+        const auto expect_pending_summary = [alice](const ruvia::redis_value& reply) {
+            const auto summary = reply.array();
+            ASSERT_EQ(summary.size(), 4U);
+            EXPECT_EQ(summary[0].integer(), 2);
+            EXPECT_EQ(summary[1].string(), "1-0");
+            EXPECT_EQ(summary[2].string(), "2-0");
+            ASSERT_EQ(summary[3].array().size(), 1U);
+            const auto owner = summary[3].array().front().array();
+            ASSERT_EQ(owner.size(), 2U);
+            EXPECT_EQ(owner[0].string(), alice);
+            EXPECT_EQ(owner[1].string(), "2");
+        };
+        const auto expect_pending_entry = [](const ruvia::redis_value& reply, std::string_view owner, std::int64_t deliveries) {
+            ASSERT_EQ(reply.array().size(), 1U);
+            const auto entry = reply.array().front().array();
+            ASSERT_EQ(entry.size(), 4U);
+            EXPECT_EQ(entry[0].string(), "1-0");
+            EXPECT_EQ(entry[1].string(), owner);
+            EXPECT_TRUE(entry[2].is_integer());
+            EXPECT_EQ(entry[3].integer(), deliveries);
+        };
+        expect_pending_summary(co_await redis.command("XPENDING", stream, group));
+        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "1-0", "1-0", "1", alice), alice, 1);
+
+        const auto expect_claimed_entry = [payload](const ruvia::redis_value& reply) {
+            ASSERT_EQ(reply.array().size(), 1U);
+            const auto entry = reply.array().front().array();
+            ASSERT_EQ(entry.size(), 2U);
+            EXPECT_EQ(entry[0].string(), "1-0");
+            const auto fields = entry[1].array();
+            ASSERT_EQ(fields.size(), 2U);
+            EXPECT_EQ(fields[0].string(), "");
+            EXPECT_EQ(fields[1].string(), payload);
+        };
+        expect_claimed_entry(co_await redis.command("XCLAIM", stream, group, bob, "0", "1-0", "3-0"));
+        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "-", "+", "10", bob), bob, 2);
+        const auto expect_id_only = [](const ruvia::redis_value& reply) {
+            ASSERT_EQ(reply.array().size(), 1U);
+            EXPECT_EQ(reply.array().front().string(), "1-0");
+        };
+        expect_id_only(co_await redis.command("XCLAIM", stream, group, alice, "0", "1-0", "JUSTID"));
+        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "1-0", "1-0", "1", alice), alice, 2);
+
+        const auto deleted = co_await redis.command("XDEL", stream, "2-0");
+        EXPECT_EQ(deleted.integer(), 1);
+        const auto expect_auto_claim = [&](const ruvia::redis_value& reply) {
+            const auto claim = reply.array();
+            ASSERT_EQ(claim.size(), 3U);
+            EXPECT_EQ(claim[0].string(), "0-0");
+            expect_id_only(claim[1]);
+            ASSERT_EQ(claim[2].array().size(), 1U);
+            EXPECT_EQ(claim[2].array().front().string(), "2-0");
+        };
+        expect_auto_claim(co_await redis.command("XAUTOCLAIM", stream, group, bob, "0", "0-0", "COUNT", "10", "JUSTID"));
+        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "-", "+", "10", bob), bob, 2);
+        const auto acknowledged = co_await redis.command("XACK", stream, group, "1-0", "2-0");
+        EXPECT_EQ(acknowledged.integer(), 1);
+
+        const auto expect_empty_summary = [](const ruvia::redis_value& reply) {
+            const auto summary = reply.array();
+            ASSERT_EQ(summary.size(), 4U);
+            EXPECT_EQ(summary[0].integer(), 0);
+            EXPECT_TRUE(summary[1].is_null());
+            EXPECT_TRUE(summary[2].is_null());
+            EXPECT_TRUE(summary[3].is_null());
+        };
+        expect_empty_summary(co_await redis.command("XPENDING", stream, group));
+        const auto pending_range = co_await redis.command("XPENDING", stream, group, "-", "+", "10");
+        EXPECT_TRUE(pending_range.array().empty());
+        const auto unclaimable = co_await redis.command("XCLAIM", stream, group, bob, "0", "1-0");
+        EXPECT_TRUE(unclaimable.array().empty());
+        EXPECT_EQ(co_await redis.del(stream), 1);
+    });
+}
+
 TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_empty) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -1055,15 +1055,42 @@ TEST(Ruvia, db_postgresql_live_cursor_positions_and_reuse) {
         }
 
         // Reuse the same name and FETCH text with a different cursor row shape.
-        co_await transaction.declare_cursor(name, "SELECT 'new shape'::text AS label, true AS flag");
+        constexpr std::array refreshed_columns{std::string_view("label"), std::string_view("flag")};
+        const auto expect_empty_fetch = [](const db_rows& rows, std::span<const std::string_view> columns) {
+            EXPECT_TRUE(rows.empty());
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), columns));
+        };
+        co_await transaction.declare_cursor(name,
+            "SELECT label, flag FROM (VALUES (1, ''::text, true), (2, NULL::text, false)) AS v(i, label, flag) ORDER BY i",
+            std::span<const db_value>{}, true);
+        expect_empty_fetch(co_await transaction.fetch_cursor(name, 0), refreshed_columns);
         const auto changed = co_await transaction.fetch_cursor(name, 2);
-        EXPECT_EQ(changed.size(), 1U);
-        if (!changed.empty()) {
-            EXPECT_EQ(changed.front()["label"].as<std::string_view>(), "new shape");
-            EXPECT_EQ(changed.front()["flag"].as<bool>(), true);
+        EXPECT_TRUE(std::ranges::equal(changed.column_names(), refreshed_columns));
+        EXPECT_EQ(changed.size(), 2U);
+        if (changed.size() == 2) {
+            EXPECT_FALSE(changed[0]["label"].is_null());
+            EXPECT_EQ(changed[0]["label"].value(), std::string_view{});
+            EXPECT_EQ(changed[0]["flag"].as<bool>(), true);
+            EXPECT_TRUE(changed[1]["label"].is_null());
+            EXPECT_EQ(changed[1]["label"].value(), std::nullopt);
+            EXPECT_EQ(changed[1]["flag"].as<bool>(), false);
         }
-        const auto exhausted = co_await transaction.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
-        EXPECT_EQ(exhausted.affected_rows(), 0U);
+
+        // Fetching exactly the remaining rows leaves the cursor on the last row.
+        const auto last = co_await transaction.fetch_cursor(name, 0);
+        EXPECT_EQ(last.size(), 1U);
+        if (last.size() == 1) {
+            EXPECT_TRUE(last.front()["label"].is_null());
+            EXPECT_EQ(last.front()["flag"].as<bool>(), false);
+        }
+        expect_empty_fetch(co_await transaction.fetch_cursor(name), refreshed_columns);
+        expect_empty_fetch(co_await transaction.fetch_cursor(name, 0), refreshed_columns);
+        co_await transaction.close_cursor(name);
+
+        // The same transaction can re-declare the closed cursor over an empty query.
+        constexpr std::array empty_columns{std::string_view("empty_value")};
+        co_await transaction.declare_cursor(name, "SELECT NULL::integer AS empty_value WHERE false");
+        expect_empty_fetch(co_await transaction.fetch_cursor(name), empty_columns);
         co_await transaction.close_cursor(name);
         co_await transaction.commit();
 

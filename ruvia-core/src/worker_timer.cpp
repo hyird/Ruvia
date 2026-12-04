@@ -291,10 +291,15 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
         bool post_remote = false;
         {
             std::lock_guard lock(mutex_);
-            if (timers_stopping_.load(std::memory_order_acquire) || !context_attached_) {
+            if (!context_attached_) {
                 return;
             }
             if (!io_context_.get_executor().running_in_this_thread()) {
+                // The native context runner can still retire a peer from a
+                // shutdown callback, just like run_context()'s worker thread.
+                if (timers_stopping_.load(std::memory_order_acquire)) {
+                    return;
+                }
                 ++defer_count_;
                 post_remote = true;
             }

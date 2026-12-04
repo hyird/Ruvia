@@ -107,6 +107,10 @@ public:
     std::deque<observed_connection> connections_;
     std::size_t held_{0};
     std::string redirect_location_;
+#if defined(RUVIA_ENABLE_HTTP2)
+    std::deque<ruvia::http_response> http2_responses_;
+    std::vector<std::pair<std::string, std::string>> http2_requests_;
+#endif
     // Sent as Alt-Svc with every HTTP/1 200 response when not empty.
     std::string alt_svc_;
     std::vector<std::string> extra_alt_svc_headers_;
@@ -256,8 +260,16 @@ private:
                     const auto built = request->build_request();
                     observed.authorities_.emplace_back(built.authority());
                     ruvia::http_response response;
-                    const auto submitted = connection.submit_response_head(request->stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
+                    http2_requests_.emplace_back(built.method(), built.target());
+                    if (!http2_responses_.empty()) {
+                        response = std::move(http2_responses_.front());
+                        http2_responses_.pop_front();
+                    }
+                    const auto plan = ruvia::plan_buffered_http_response_write(built.known_method(), response);
+                    const auto stream_id = request->stream_id();
+                    const auto submitted = connection.submit_response_head(stream_id, response, plan);
+                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+                        (plan.send_body() && connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete)) {
                         throw std::runtime_error("HTTP/2 response rejected");
                     }
                 }
@@ -521,6 +533,75 @@ TEST(Ruvia, http_client_request_versions_override_the_alias_offer) {
     ASSERT_EQ(peer.connections_.size(), 2U);
     EXPECT_EQ(peer.connections_[0].selected_alpn_, "h2");
     EXPECT_EQ(peer.connections_[1].offered_alpn_, std::string_view("\x08http/1.1"));
+}
+
+TEST(Ruvia, http_client_http2_head_redirects_keep_query_and_empty_fragment) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("origin.example");
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer peer(io, &identity.context_);
+    const auto base_url = "https://origin.example:" + std::to_string(peer.port());
+    ruvia::http_client_config config{.base_url_ = base_url, .dial_host_ = "127.0.0.1"};
+    config.versions_ = ruvia::http_client_versions{.http1_ = false};
+    config.request_timeout_ = 5s;
+    config.tls_.ca_file_ = identity.ca_file_;
+
+    struct redirect_step final {
+        std::string_view target_;
+        std::string_view fragment_;
+        ruvia::http_status_code status_;
+        std::string_view location_;
+    };
+    constexpr redirect_step steps[]{
+        {"/redirect/start?old=1", "", ruvia::http_status::see_other, "next?value=a%2Fb?c&empty=#section"},
+        {"/redirect/next?value=a%2Fb?c&empty=", "#section", ruvia::http_status::temporary_redirect, "#"},
+        {"/redirect/next?value=a%2Fb?c&empty=", "#", ruvia::http_status::temporary_redirect, "?value=landed%2Fok&empty="},
+        {"/redirect/next?value=landed%2Fok&empty=", "#", ruvia::http_status::ok, ""},
+    };
+    for (const auto& step : steps) {
+        auto& response = peer.http2_responses_.emplace_back();
+        response.status(step.status_);
+        if (step.location_.empty()) {
+            response.body("landed");
+        } else {
+            response.header("location", step.location_);
+        }
+    }
+
+    std::size_t hops = 0;
+    run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto request = client.ref().head(steps[0].target_);
+        request.on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
+            const auto from = hops++;
+            const auto to = from + 1;
+            EXPECT_LT(to, std::size(steps));
+            if (to >= std::size(steps)) {
+                return false;
+            }
+            SCOPED_TRACE(from);
+            EXPECT_FALSE(hop.cross_origin());
+            EXPECT_EQ(hop.status(), steps[from].status_);
+            EXPECT_EQ(hop.source_target(), steps[from].target_);
+            EXPECT_EQ(hop.target(), steps[to].target_);
+            EXPECT_EQ(hop.source_url(), base_url + std::string(steps[from].target_) + std::string(steps[from].fragment_));
+            EXPECT_EQ(hop.target_url(), base_url + std::string(steps[to].target_) + std::string(steps[to].fragment_));
+            return true;
+        });
+        auto response = co_await std::move(request).send();
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_EQ(response.header("content-length"), "6");
+        EXPECT_TRUE((co_await response.collect_body()).empty());
+    });
+
+    EXPECT_EQ(hops, std::size(steps) - 1);
+    ASSERT_EQ(peer.http2_requests_.size(), std::size(steps));
+    for (std::size_t index = 0; index < std::size(steps); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_EQ(peer.http2_requests_[index].first, "HEAD");
+        EXPECT_EQ(peer.http2_requests_[index].second, steps[index].target_);
+    }
 }
 
 TEST(Ruvia, http_client_cross_origin_redirect_inherits_destination_versions) {

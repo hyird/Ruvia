@@ -1388,7 +1388,140 @@ TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
     EXPECT_EQ(order, "AB");
 }
 
+TEST(Ruvia, timer_due_callback_replaces_token_cancelled_peer) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    ruvia::worker_timer_registration trigger;
+    ruvia::worker_timer_registration replaced;
+    ruvia::worker_timer_registration survivor;
+
+    asio::post(context, [&] {
+        const auto due = clock_type::time_point::min() + std::chrono::seconds(1);
+        ASSERT_TRUE(trigger.schedule(worker, due, [&, due](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'A';
+            ASSERT_NO_THROW(replaced.cancellation().cancel());
+            replaced.cancel();
+            asio::post(context, [&] {
+                order += '|';
+            });
+            ASSERT_TRUE(replaced.schedule(worker, due - std::chrono::seconds(1), [&](status_type replacement_status) {
+                EXPECT_EQ(replacement_status, status_type::expired);
+                order += 'C';
+            }));
+        }));
+        ASSERT_TRUE(replaced.schedule(worker, due, [](status_type) {
+            ADD_FAILURE() << "reset did not withdraw the queued cancellation";
+        }));
+        ASSERT_TRUE(survivor.schedule(worker, due, [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'B';
+        }));
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(5);
+    while (order.size() < 4 && context.run_one_until(watchdog) != 0) {
+    }
+    attachment.request_stop();
+    context.restart();
+    context.run();
+    EXPECT_EQ(order, "AB|C");
+}
+
+TEST(Ruvia, timer_shutdown_listener_can_quietly_retire_a_peer) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    ruvia::worker_ref replacement_worker;
+    std::optional<status_type> shutdown_status;
+    std::optional<status_type> replacement_status;
+    struct listener_type final {
+        ruvia::worker_timer_registration timer_;
+        ruvia::worker_timer_cancellation stale_;
+        std::weak_ptr<int> capture_;
+    };
+    listener_type first;
+    listener_type second;
+
+    asio::post(context, [&] {
+        const auto arm = [&](listener_type& listener, listener_type& peer) {
+            auto capture = std::make_shared<int>(0);
+            listener.capture_ = capture;
+            ASSERT_TRUE(listener.timer_.schedule(worker, clock_type::time_point::max(), [&, capture = std::move(capture)](status_type status) {
+                EXPECT_TRUE(worker.is_current());
+                EXPECT_FALSE(shutdown_status.has_value());
+                shutdown_status = status;
+                EXPECT_FALSE(peer.capture_.expired());
+                peer.timer_.cancel();
+                EXPECT_TRUE(peer.capture_.expired());
+            }));
+            listener.stale_ = listener.timer_.cancellation();
+        };
+        arm(first, second);
+        arm(second, first);
+    });
+    context.poll();
+    attachment.request_stop();
+    // Drive the borrowed context natively, without installing Ruvia worker identity.
+    context.run_for(std::chrono::seconds(5));
+    ASSERT_FALSE(worker.valid());
+    EXPECT_EQ(shutdown_status, status_type::cancelled);
+    EXPECT_THROW(static_cast<void>(first.timer_.cancellation()), std::logic_error);
+    EXPECT_THROW(static_cast<void>(second.timer_.cancellation()), std::logic_error);
+
+    context.restart();
+    ruvia::event_loop_attachment replacement(context);
+    const auto replacement_loop = replacement.loop();
+    replacement_worker = replacement_loop.worker();
+    asio::post(context, [&] {
+        ASSERT_TRUE(first.timer_.schedule(replacement_worker, clock_type::time_point::min(), [&](status_type status) {
+            replacement_status = status;
+            replacement.request_stop();
+        }));
+        first.stale_.cancel();
+        second.stale_.cancel();
+    });
+    context.run_for(std::chrono::seconds(5));
+    EXPECT_EQ(replacement_status, status_type::expired);
+    replacement.request_stop();
+    context.restart();
+    context.run();
+}
+
 namespace ruvia::test {
+
+task<void> verify_sleep_rounds_up(event_loop_attachment& attachment, const worker_ref& worker) {
+    using namespace std::chrono;
+    constexpr auto requested = microseconds(1500);
+    constexpr auto rounded = milliseconds(2);
+    worker_timer_registration watchdog;
+    const auto stop = [&attachment](worker_timer_status) {
+        attachment.request_stop();
+    };
+    if (!watchdog.schedule(worker, steady_clock::now() + seconds(5), stop)) {
+        ADD_FAILURE() << "could not arm the sleep watchdog";
+        co_return;
+    }
+
+    constexpr auto origin = steady_clock::time_point{};
+    EXPECT_EQ(operation_timeout(requested).deadline_from(origin), origin + rounded);
+
+    const auto started = steady_clock::now();
+    const auto status = co_await sleep_for(worker, requested);
+    const auto elapsed = steady_clock::now() - started;
+    EXPECT_EQ(status, sleep_status::elapsed);
+    EXPECT_GE(elapsed, rounded);
+}
 
 task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker) {
     auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
@@ -1433,6 +1566,13 @@ task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker
 }
 
 }  // namespace ruvia::test
+
+TEST(Ruvia, timer_sleep_rounds_fractional_milliseconds_up) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::verify_sleep_rounds_up(attachment, loop.worker()));
+}
 
 TEST(Ruvia, WaitTimeoutsResumeAfterTimerTurn) {
     asio::io_context io_context;

@@ -1107,6 +1107,60 @@ TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeat
     expect_report(plan, {}, {"z_create", "a_seed", "b_extend", "c_finalize"});
 }
 
+TEST_P(migration_live_test, preserves_successful_ddl_before_a_rejected_migration) {
+    using namespace ruvia;
+    reset_tables("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
+    std::array plan{
+        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE ruvia_test_lifecycle_items (id INT PRIMARY KEY, amount INT NOT NULL)"}},
+        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (1, 10)"}},
+        db_migration{{.id_ = "z_add_total", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ADD COLUMN total INT NOT NULL DEFAULT 20"}},
+        db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ADD COLUMN total INT"}},
+        db_migration{{.id_ = "b_append", .sql_ = "INSERT INTO ruvia_test_lifecycle_items (id, amount) VALUES (2, 40)"}},
+    };
+    const auto expect_rows = [&](std::initializer_list<std::array<int, 3>> expected) {
+        use_database([&](db_executor& db) -> task<void> {
+            const auto rows = co_await db.query("SELECT id, amount, total FROM ruvia_test_lifecycle_items ORDER BY id");
+            EXPECT_EQ(rows.size(), expected.size());
+            if (rows.size() == expected.size()) {
+                std::size_t index = 0;
+                for (const auto& values : expected) {
+                    const auto& row = rows[index++];
+                    for (std::size_t column = 0; column < values.size(); ++column) {
+                        EXPECT_EQ(row[column].as<int>(), values[column]);
+                    }
+                }
+            }
+        });
+    };
+
+    const auto baseline = std::span(plan).first(2);
+    expect_report(baseline, {"z_create", "a_seed"}, {});
+    expect_report(baseline, {}, {"z_create", "a_seed"});
+    expect_amounts({10});
+
+    try {
+        (void)migrate(plan);
+        FAIL() << "Adding a duplicate column unexpectedly succeeded";
+    } catch (const db_error& error) {
+        EXPECT_EQ(error.code(), backend_error_code::command_failed);
+        EXPECT_EQ(error.driver(), GetParam());
+        const bool maria = GetParam() == db_driver::mariadb;
+        EXPECT_EQ(error.sql_state(), maria ? "42S21" : "42701");
+        if (maria) {
+            EXPECT_EQ(error.native_code(), 1060);
+        }
+    }
+    // The successful ADD COLUMN and its record survive. The rejected DDL
+    // has no record, and the following INSERT must not have run.
+    expect_rows({{1, 10, 20}});
+    expect_report(std::span(plan).first(3), {}, {"z_create", "a_seed", "z_add_total"});
+
+    plan[3] = db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ALTER COLUMN total SET DEFAULT 30"}};
+    expect_report(plan, {"a_set_default", "b_append"}, {"z_create", "a_seed", "z_add_total"});
+    expect_report(plan, {}, {"z_create", "a_seed", "z_add_total", "a_set_default", "b_append"});
+    expect_rows({{1, 10, 20}, {2, 40, 30}});
+}
+
 struct migration_gate_sql final {
     std::string_view acquire_;
     std::string_view migration_;

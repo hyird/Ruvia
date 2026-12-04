@@ -1749,6 +1749,51 @@ TEST(Ruvia, http_capsule_retention_skips_dropped_capsules_beyond_the_length_limi
     }
 }
 
+TEST(Ruvia, http_capsule_datagram_reader_skips_extensions_and_honors_fin) {
+    // RFC 9297 sections 3.2 and 5.4: GREASE value "pad", DATAGRAM "one",
+    // two adjacent empty GREASE capsules, then an optional DATAGRAM "two".
+    constexpr char stream[] = "\x17\x03pad\x00\x03one\x40\x40\x00\x40\x69\x00\x00\x03two";
+    const auto wire = ruvia::as_bytes(std::string_view(stream, sizeof(stream) - 1));
+    const auto prefix = wire.first(3);  // Ends inside "pad", without FIN.
+    constexpr auto retention = ruvia::http_capsule_retention::datagrams;
+    for (const bool fin_on_datagram : {false, true}) {
+        SCOPED_TRACE(fin_on_datagram);
+        const auto suffix = wire.subspan(prefix.size(), wire.size() - prefix.size() - (fin_on_datagram ? 0 : 5));
+        ruvia::http_capsule_decoder decoder;
+        capture captured;
+        const auto collect = [&](ruvia::http_capsule_event event) {
+            EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
+            capsule(&captured, event);
+        };
+
+        const auto partial = decoder.feed_one(prefix, false, collect, retention);
+        ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
+        EXPECT_EQ(partial.consumed_bytes(), prefix.size());
+
+        const auto first = decoder.feed_one(suffix, true, collect, retention);
+        ASSERT_TRUE(first.holds<ruvia::http_capsule_boundary>());
+        ASSERT_EQ(first.consumed_bytes(), std::size_t{7});  // Rest of "pad" and DATAGRAM "one".
+        EXPECT_EQ(captured.body_, "one");
+        EXPECT_EQ(captured.ends_, std::size_t{1});
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);  // FIN still belongs to the suffix.
+
+        const auto tail = suffix.subspan(first.consumed_bytes());
+        const auto last = decoder.feed_one(tail, true, collect, retention);
+        EXPECT_EQ(last.consumed_bytes(), tail.size());
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+        if (fin_on_datagram) {
+            EXPECT_TRUE(last.holds<ruvia::http_capsule_boundary>());
+            EXPECT_EQ(captured.body_, "onetwo");
+            EXPECT_EQ(captured.ends_, std::size_t{2});
+        } else {
+            EXPECT_TRUE(last.holds<ruvia::decode_complete>());
+            EXPECT_EQ(captured.body_, "one");
+            EXPECT_EQ(captured.ends_, std::size_t{1});
+        }
+        EXPECT_TRUE(decoder.feed_one({}, false, collect, retention).holds<ruvia::decode_complete>());
+    }
+}
+
 TEST(Ruvia, http_udp_capsule_delivers_fragmented_empty_datagram_in_order) {
     // A GREASE capsule, "up", then half of the empty packet's two-byte Context ID 0.
     constexpr char first[] = "\x17\x00\x00\x03\x00up\x00\x02\x40";

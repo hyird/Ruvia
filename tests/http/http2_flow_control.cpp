@@ -135,6 +135,29 @@ ruvia::http_submit_status submit_buffered_response(ruvia::http2_connection& serv
     }
     return ruvia::http_submit_status::accepted;
 }
+
+void take_upload_data(ruvia::http2_connection& server, ruvia::http_stream_id id, std::string_view bytes, ruvia::http2_end_stream fin, std::optional<ruvia::http_received_data_credit>& credit) {
+    while (!bytes.empty()) {
+        auto event = server.next_event();
+        ASSERT_TRUE(event && event->data());
+        auto* chunk = event->data();
+        EXPECT_EQ(chunk->stream_id(), id);
+        ASSERT_FALSE(chunk->bytes().empty());
+        ASSERT_TRUE(bytes.starts_with(chunk->bytes()));
+        bytes.remove_prefix(chunk->bytes().size());
+        auto chunk_credit = std::move(*chunk).take_credit();
+        if (credit) {
+            credit->merge(std::move(chunk_credit));
+        } else {
+            credit.emplace(std::move(chunk_credit));
+        }
+    }
+    if (fin == ruvia::http2_end_stream::end_stream) {
+        const auto end = server.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), id);
+    }
+}
 }  // namespace
 
 TEST(Ruvia, http2_public_server_release_before_message_end_keeps_terminal_event) {
@@ -1892,26 +1915,18 @@ TEST(Ruvia, http2_public_returned_credit_restores_stream_and_connection_windows_
     ASSERT_EQ(second_prefix.consumed_bytes_, stream_window - 1);
     const auto prefixes = ruvia::test::drain_output(client);
     ASSERT_EQ(server.feed(prefixes), ruvia::http2_feed_status::accepted);
-    std::array<std::optional<ruvia::http_received_data_credit>, 4> credits;
-    for (std::size_t i = 0; i < credits.size(); ++i) {
-        auto event = server.next_event();
-        ASSERT_TRUE(event && event->data());
-        EXPECT_EQ(event->data()->stream_id(), i < 2 ? first_id : second_id);
-        const std::string_view body = i < 2 ? first_body : second_body;
-        EXPECT_EQ(event->data()->bytes(), body.substr(0, i == 3 ? frame_size - 1 : frame_size));
-        credits[i].emplace(std::move(*event->data()).take_credit());
-    }
+    std::optional<ruvia::http_received_data_credit> first_credit;
+    std::optional<ruvia::http_received_data_credit> second_credit;
+    ASSERT_NO_FATAL_FAILURE(take_upload_data(server, first_id, std::string_view(first_body).substr(0, first_prefix.consumed_bytes_), ruvia::http2_end_stream::keep_open, first_credit));
+    ASSERT_NO_FATAL_FAILURE(take_upload_data(server, second_id, std::string_view(second_body).substr(0, second_prefix.consumed_bytes_), ruvia::http2_end_stream::keep_open, second_credit));
     ASSERT_FALSE(server.next_event());
 
-    // Returning only one frame crosses the stream threshold but leaves the
-    // connection window exhausted. Both caller-owned suffixes must still wait.
-    credits[0].reset();
-    const auto stream_credit = ruvia::test::drain_output(server);
-    ASSERT_EQ(client.feed(stream_credit), ruvia::http2_feed_status::accepted);
-    const auto window = client.send_window_state(first_id);
-    ASSERT_TRUE(window);
-    EXPECT_EQ(window->stream_window_, static_cast<std::int32_t>(frame_size));
-    EXPECT_EQ(window->connection_window_, 0);
+    const auto first_blocked = client.send_window_state(first_id);
+    const auto second_blocked = client.send_window_state(second_id);
+    ASSERT_TRUE(first_blocked && second_blocked);
+    EXPECT_EQ(first_blocked->connection_window_, 0);
+    EXPECT_EQ(first_blocked->stream_window_, 0);
+    EXPECT_EQ(second_blocked->stream_window_, 1);
     const auto first_suffix = std::string_view(first_body).substr(first_prefix.consumed_bytes_);
     const auto second_suffix = std::string_view(second_body).substr(second_prefix.consumed_bytes_);
     for (const auto& [id, suffix] : {std::pair{first_id, first_suffix}, std::pair{second_id, second_suffix}}) {
@@ -1921,11 +1936,20 @@ TEST(Ruvia, http2_public_returned_credit_restores_stream_and_connection_windows_
     }
     EXPECT_FALSE(client.wants_write());
 
-    // Returning more credit on the first stream opens the shared window and
-    // permits the second stream to spend its one remaining byte immediately.
-    credits[1].reset();
-    const auto connection_credit = ruvia::test::drain_output(server);
-    ASSERT_EQ(client.feed(connection_credit), ruvia::http2_feed_status::accepted);
+    // Consuming only the first upload makes shared capacity available to both
+    // senders, but must not replenish the second upload's own stream window.
+    first_credit.reset();
+    const auto returned_credit = ruvia::test::drain_output(server);
+    ASSERT_EQ(client.feed(returned_credit), ruvia::http2_feed_status::accepted);
+    const auto first_ready = client.send_window_state(first_id);
+    const auto second_ready = client.send_window_state(second_id);
+    ASSERT_TRUE(first_ready && second_ready);
+    EXPECT_GT(first_ready->stream_window_, 0);
+    EXPECT_LE(first_ready->stream_window_, static_cast<std::int32_t>(stream_window));
+    EXPECT_EQ(second_ready->stream_window_, second_blocked->stream_window_);
+    EXPECT_EQ(second_ready->connection_window_, first_ready->connection_window_);
+    EXPECT_GE(first_ready->connection_window_, 2);
+    EXPECT_LE(first_ready->connection_window_, static_cast<std::int32_t>(stream_window));
     for (const auto& [id, suffix] : {std::pair{second_id, second_suffix}, std::pair{first_id, first_suffix}}) {
         const auto resumed = submit(id, suffix);
         EXPECT_EQ(resumed.status_, ruvia::http_data_submit_status::complete);
@@ -1943,6 +1967,129 @@ TEST(Ruvia, http2_public_returned_credit_restores_stream_and_connection_windows_
         EXPECT_EQ(end->message_end()->stream_id(), id);
     }
     EXPECT_FALSE(server.next_event());
+}
+
+TEST(Ruvia, http2_public_credit_survives_receiving_fin_and_closing_stream) {
+    constexpr std::uint32_t connection_capacity = 65535;
+    constexpr std::size_t prefix_size = 48 * 1024;
+    constexpr std::size_t tail_size = 8 * 1024;
+    const std::string first_prefix(prefix_size, 'a');
+    const std::string first_tail(tail_size, 'z');
+    const std::string second_prefix(connection_capacity - prefix_size - tail_size, 'b');
+    constexpr std::string_view second_tail = "!";
+    constexpr auto keep_open = ruvia::http2_end_stream::keep_open;
+    constexpr auto fin = ruvia::http2_end_stream::end_stream;
+
+    for (const bool close_before_prefix_release : {false, true}) {
+        SCOPED_TRACE(close_before_prefix_release);
+        auto client = ruvia::http2_connection::client({.initial_window_size_ = connection_capacity});
+        auto server = ruvia::http2_connection::server({.initial_window_size_ = connection_capacity});
+        const auto settings = ruvia::test::drain_output(server);
+        ASSERT_EQ(client.feed(settings), ruvia::http2_feed_status::accepted);
+        const auto open_upload = [&](std::size_t size) {
+            return client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(size)});
+        };
+        const auto first = open_upload(first_prefix.size() + first_tail.size());
+        const auto second = open_upload(second_prefix.size() + second_tail.size());
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(first));
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(second));
+        const auto first_id = std::get<ruvia::http_stream_id>(first);
+        const auto second_id = std::get<ruvia::http_stream_id>(second);
+        const auto requests = ruvia::test::drain_output(client);
+        ASSERT_EQ(server.feed(requests), ruvia::http2_feed_status::accepted);
+        for (const auto id : {first_id, second_id}) {
+            const auto head = server.next_event();
+            ASSERT_TRUE(head && head->request_head());
+            EXPECT_EQ(head->request_head()->stream_id(), id);
+        }
+        ASSERT_FALSE(server.next_event());
+
+        std::optional<ruvia::http_received_data_credit> first_prefix_credit;
+        std::optional<ruvia::http_received_data_credit> first_tail_credit;
+        std::optional<ruvia::http_received_data_credit> second_credit;
+        const auto deliver = [&](ruvia::http_stream_id id, std::string_view bytes, ruvia::http2_end_stream end, std::optional<ruvia::http_received_data_credit>& credit) {
+            const auto data = client.submit_data(id, bytes, end, bytes.size());
+            ASSERT_EQ(data.status_, ruvia::http_data_submit_status::complete);
+            ASSERT_EQ(data.consumed_bytes_, bytes.size());
+            const auto wire = ruvia::test::drain_output(client);
+            ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+            ASSERT_NO_FATAL_FAILURE(take_upload_data(server, id, bytes, end, credit));
+            ASSERT_FALSE(server.next_event());
+        };
+        ASSERT_NO_FATAL_FAILURE(deliver(first_id, first_prefix, keep_open, first_prefix_credit));
+        ASSERT_NO_FATAL_FAILURE(deliver(second_id, second_prefix, keep_open, second_credit));
+        ASSERT_NO_FATAL_FAILURE(deliver(first_id, first_tail, fin, first_tail_credit));
+
+        const auto close_first = [&] {
+            const ruvia::http_response response;
+            ASSERT_EQ(submit_buffered_response(server, first_id, response), ruvia::http_submit_status::accepted);
+            const auto wire = ruvia::test::drain_output(server);
+            ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+            const auto head = client.next_event();
+            ASSERT_TRUE(head && head->response_head());
+            EXPECT_EQ(head->response_head()->stream_id(), first_id);
+            const auto end = client.next_event();
+            ASSERT_TRUE(end && end->message_end());
+            EXPECT_EQ(end->message_end()->stream_id(), first_id);
+            EXPECT_FALSE(client.send_window_state(first_id));
+        };
+
+        const auto while_held = ruvia::test::drain_output(server);
+        ASSERT_EQ(client.feed(while_held), ruvia::http2_feed_status::accepted);
+        // END_STREAM does not return held credit. The second upload has
+        // stream space but no shared capacity.
+        const auto blocked = client.send_window_state(second_id);
+        ASSERT_TRUE(blocked);
+        EXPECT_EQ(blocked->connection_window_, 0);
+        EXPECT_EQ(blocked->stream_window_, static_cast<std::int32_t>(connection_capacity - second_prefix.size()));
+        const auto attempt = client.submit_data(second_id, second_tail, fin, second_tail.size());
+        EXPECT_EQ(attempt.status_, ruvia::http_data_submit_status::backpressured);
+        EXPECT_EQ(attempt.consumed_bytes_, 0u);
+
+        auto before_release = blocked;
+        std::size_t released_bytes = 0;
+        if (close_before_prefix_release) {
+            // Make the large prefix the last token on a fully closed stream.
+            first_tail_credit.reset();
+            released_bytes = tail_size;
+            ASSERT_NO_FATAL_FAILURE(close_first());
+            before_release = client.send_window_state(second_id);
+            ASSERT_TRUE(before_release);
+            EXPECT_LE(before_release->connection_window_, static_cast<std::int32_t>(released_bytes));
+            EXPECT_EQ(before_release->stream_window_, blocked->stream_window_);
+        }
+
+        // After FIN, returning the prefix must restore shared capacity even if
+        // both halves have closed. The grant cannot include any held data.
+        first_prefix_credit.reset();
+        released_bytes += prefix_size;
+        const auto returned_prefix = ruvia::test::drain_output(server);
+        ASSERT_EQ(client.feed(returned_prefix), ruvia::http2_feed_status::accepted);
+        const auto ready = client.send_window_state(second_id);
+        ASSERT_TRUE(ready);
+        EXPECT_GT(ready->connection_window_, before_release->connection_window_);
+        EXPECT_LE(ready->connection_window_, static_cast<std::int32_t>(released_bytes));
+        EXPECT_EQ(ready->stream_window_, blocked->stream_window_);
+        ASSERT_NO_FATAL_FAILURE(deliver(second_id, second_tail, fin, second_credit));
+        if (!close_before_prefix_release) {
+            ASSERT_NO_FATAL_FAILURE(close_first());
+            const auto while_tail_held = client.send_window_state(second_id);
+            ASSERT_TRUE(while_tail_held);
+            EXPECT_LE(while_tail_held->connection_window_, static_cast<std::int32_t>(released_bytes - second_tail.size()));
+            first_tail_credit.reset();
+            released_bytes += tail_size;
+        }
+
+        const auto returned_tail = ruvia::test::drain_output(server);
+        ASSERT_EQ(client.feed(returned_tail), ruvia::http2_feed_status::accepted);
+        const auto after_tail = client.send_window_state(second_id);
+        ASSERT_TRUE(after_tail);
+        EXPECT_GE(after_tail->connection_window_, ready->connection_window_ - 1);
+        EXPECT_LE(after_tail->connection_window_, static_cast<std::int32_t>(released_bytes - second_tail.size()));
+        EXPECT_EQ(after_tail->stream_window_, ready->stream_window_ - 1);
+        EXPECT_FALSE(client.connection_error());
+        EXPECT_FALSE(server.connection_error());
+    }
 }
 
 TEST(Ruvia, http2_public_accepts_empty_end_stream_without_stream_credit) {

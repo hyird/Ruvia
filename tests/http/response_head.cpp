@@ -1576,6 +1576,17 @@ TEST(Ruvia, allow_header_accepts_extension_tokens_and_empty_method_set) {
     EXPECT_EQ(response.header("Allow"), std::optional(std::string_view{}));
 }
 
+TEST(Ruvia, allow_header_preserves_case_sensitive_methods_on_405) {
+    auto response = make_response();
+    response.status(ruvia::http_status::method_not_allowed);
+    const std::array extension_methods{std::string_view("get"), std::string_view("PROPFIND"), std::string_view("PropFind")};
+    response.allow_methods(method_bit(http_known_method::get), extension_methods);
+
+    const auto wire = emit_buffered_head(response);
+    EXPECT_TRUE(wire.starts_with("HTTP/1.1 405 "));
+    EXPECT_NE(wire.find("\r\nAllow: GET, get, PROPFIND, PropFind\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, response_cookie_plan_and_raw_headers_share_replacement_semantics) {
     ruvia::http_response response;
     response.header("Set-Cookie", "first=one");

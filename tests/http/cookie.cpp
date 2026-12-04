@@ -937,6 +937,55 @@ TEST(RuviaHttpPublicApi, cookie_jar_uses_last_valid_expiry_attributes) {
     EXPECT_TRUE(jar.format_cookie_header("/", true, now + seconds{3}).empty());
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_falls_back_to_cookie_date_when_max_age_is_invalid) {
+    using namespace std::chrono;
+    const auto deadline = sys_days{year{2024} / June / 9} + hours{10} + minutes{18} + seconds{14};
+    const auto now = deadline - milliseconds{1750};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=value; Max-Age=+1; Expires=10:18:14clock [09th]/jUnE/2024year GMT", now));
+    EXPECT_EQ(jar.format_cookie_header("/", true, deadline - milliseconds{1}), "sid=value");
+    EXPECT_TRUE(jar.format_cookie_header("/", true, deadline).empty());
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_applies_max_age_over_expires_on_update) {
+    using namespace std::chrono;
+    const auto start = sys_days{year{2024} / January / 1} + milliseconds{250};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=original; Expires=Mon, 01 Jan 2024 00:01:00 GMT", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "lang=en", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "theme=light", start));
+
+    const std::array updates{
+        ruvia::http_header_view("Set-Cookie", "sid=renewed; Max-Age=002; Expires=Mon, 01 Jan 2024 00:01:00 GMT"),
+        ruvia::http_header_view("Set-Cookie", "lang=; Expires=Mon, 01 Jan 2024 00:01:00 GMT; Max-Age=0"),
+        ruvia::http_header_view("Set-Cookie", "theme=; Max-Age=-1; Expires=Mon, 01 Jan 2024 00:01:00 GMT"),
+    };
+    const auto received = start + seconds{3};
+    jar.apply_response_cookies("/", updates, received);
+    const auto deadline = received + seconds{2};
+    EXPECT_EQ(jar.format_cookie_header("/", true, deadline - milliseconds{1}), "sid=renewed");
+    EXPECT_TRUE(jar.format_cookie_header("/", true, deadline).empty());
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_replaces_live_and_expired_cookies_with_session_cookies) {
+    using namespace std::chrono;
+    const auto start = sys_days{year{2024} / January / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=persistent; Expires=Mon, 01 Jan 2024 00:00:02 GMT", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "lang=en; Expires=Mon, 01 Jan 2024 00:00:04 GMT", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "theme=light", start + seconds{1}));
+
+    const std::array updates{
+        ruvia::http_header_view("Set-Cookie", "sid=session"),
+        ruvia::http_header_view("Set-Cookie", "lang=fr; Expires=Fri, 30 Feb 2024 00:00:00 GMT; Max-Age=-"),
+    };
+    const auto received = start + seconds{2};
+    jar.apply_response_cookies("/", updates, received);
+    // Only the still-live cookie keeps its creation order after replacement.
+    EXPECT_EQ(jar.format_cookie_header("/", true, received), "lang=fr; theme=light; sid=session");
+    EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{4}), "lang=fr; theme=light; sid=session");
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_replaces_expiry_without_resetting_creation_order) {
     using namespace std::chrono;
     const auto now = sys_days{year{2024} / 1 / 1};
