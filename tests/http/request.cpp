@@ -935,6 +935,16 @@ TEST(Ruvia, http_content_type_empty_slots_do_not_relax_nonempty_parameter_syntax
     }
 }
 
+TEST(Ruvia, http_content_type_preserves_repeatable_calendar_parameters) {
+    constexpr std::string_view content_type = R"(text/calendar;component=VEVENT;Component="VTODO";optinfo=accepted;optinfo=declined)";
+    EXPECT_TRUE(ruvia::is_valid_http_content_type_field_value(content_type));
+    ruvia::http_response response;
+    response.header("Content-Type", content_type);
+    EXPECT_EQ(response.header("Content-Type"), content_type);
+    EXPECT_FALSE(ruvia::is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY"));
+    EXPECT_FALSE(ruvia::is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
+}
+
 namespace {
 
 std::string format_date(std::time_t time) {
@@ -1321,6 +1331,36 @@ TEST(Ruvia, http_accept_match_uses_the_offered_media_parameter_case_rules) {
     ruvia::http_accept_match unrelated;
     unrelated.update_media_type("application/x-custom;type=ENTRY", "application/x-custom;type=entry");
     EXPECT_EQ(unrelated.quality(), 0);
+}
+
+TEST(Ruvia, http_accept_match_calendar_parameters_compare_registered_values) {
+    constexpr std::string_view field = R"(text/calendar;method="REQUEST";q=0.9, text/*;q=0.3)";
+    ruvia::http_accept_match request;
+    request.update_media_type(field, "text/calendar;method=request");
+    EXPECT_EQ(request.quality(), 900);
+    ruvia::http_accept_match reply;
+    reply.update_media_type(field, "text/calendar;method=REPLY");
+    EXPECT_EQ(reply.quality(), 300);
+}
+
+TEST(Ruvia, http_accept_match_calendar_ranges_match_all_repeated_values) {
+    constexpr std::string_view field = R"(text/*;component=vevent;Component="vtodo";q=0.8, text/*;component=vtodo;q=0.5, text/*;q=0.3)";
+    const auto range = ruvia::parse_http_media_range(R"(text/*;component=vevent;Component="vtodo";q=0.8)");
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->parameter_count_, 2U);
+    ruvia::http_accept_match both;
+    both.update_media_type(field, "text/calendar;component=VTODO;component=VEVENT");
+    EXPECT_EQ(both.quality(), 800);
+    ruvia::http_accept_match task;
+    task.update_media_type(field, "text/calendar;component=VTODO");
+    EXPECT_EQ(task.quality(), 500);
+    ruvia::http_accept_match event;
+    event.update_media_type(field, "text/calendar;component=VEVENT");
+    EXPECT_EQ(event.quality(), 300);
+
+    ruvia::http_accept_match status;
+    status.update_media_type(R"(text/calendar;optinfo="declined";q=0.7)", "text/calendar;optinfo=accepted;optinfo=declined");
+    EXPECT_EQ(status.quality(), 700);
 }
 
 TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {

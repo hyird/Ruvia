@@ -777,6 +777,29 @@ ruvia::task<void> verify_send_wait_expires_before_capacity_is_released(ruvia::wo
     }
 }
 
+ruvia::task<void> verify_receive_expires_before_new_publication(ruvia::worker_ref worker_value) {
+    using value_type = std::unique_ptr<int>;
+    auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 1});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    std::optional<ruvia::wait_status> expired;
+    ruvia::task_scope scope(worker_value);
+    scope.spawn([](ruvia::channel_receiver<value_type>& rx, auto stop_at, auto& status) -> ruvia::task<void> {
+        status = (co_await rx.receive({.timeout_ = ruvia::operation_timeout(stop_at)})).status();
+    }(receiver, deadline, expired));
+    EXPECT_FALSE(expired.has_value());
+
+    // Publish on this worker after the bound, before its timer can run.
+    std::this_thread::sleep_until(deadline);
+    EXPECT_EQ(sender.send(std::make_unique<int>(42)).status(), ruvia::channel_send_status::sent);
+    sender.close();
+    co_await scope.join();
+
+    EXPECT_EQ(expired, ruvia::wait_status::timed_out);
+    const auto received = co_await receiver.receive();
+    EXPECT_EQ(received.has_value() && received.value() ? *received.value() : -1, 42);
+    EXPECT_EQ((co_await receiver.receive()).status(), ruvia::wait_status::closed);
+}
+
 ruvia::task<void> verify_send_wait_survives_payload_move_failure(ruvia::worker_ref worker_value) {
     auto [sender, receiver] = ruvia::make_channel<throwing_move>(worker_value, {.capacity_ = 1});
     auto operation = sender.send_wait(throwing_move(42));
@@ -1031,6 +1054,13 @@ TEST(Ruvia, ChannelSendWaitExpiresBeforeCapacityIsReleased) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_expires_before_capacity_is_released(loop.worker()));
 }
 
+TEST(Ruvia, ChannelReceiveExpiresBeforeNewPublication) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_receive_expires_before_new_publication(loop.worker()));
+}
+
 TEST(Ruvia, ChannelSendWaitKeepsChannelAfterFailedMove) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
@@ -1046,6 +1076,53 @@ TEST(Ruvia, ChannelSendWaitObservesWorkerStop) {
     bool success = false;
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_observes_worker_stop(attachment, worker_value, success));
     EXPECT_TRUE(success);
+}
+
+TEST(Ruvia, ChannelSendWaitRejectsWhenAwaitingWorkerStops) {
+    using value_type = std::unique_ptr<int>;
+    using ruvia::channel_send_status;
+    asio::io_context receiving_context;
+    asio::io_context sending_context;
+    ruvia::event_loop_attachment receiving_attachment(receiving_context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment sending_attachment(sending_context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    const auto receiving = receiving_attachment.loop();
+    const auto sending = sending_attachment.loop();
+    auto [sender, receiver] = ruvia::make_channel<value_type>(receiving.worker(), {.capacity_ = 1});
+    ASSERT_TRUE(sender.send(std::make_unique<int>(1)).accepted());
+
+    auto produced = sending.submit([](ruvia::channel_sender<value_type> tx) -> ruvia::task<void> {
+        for (const int value : {2, 3}) {
+            const auto outcome = co_await tx.send_wait(std::make_unique<int>(value));
+            EXPECT_EQ(outcome.status(), channel_send_status::worker_stopping);
+            const auto* rejected = outcome.rejected();
+            EXPECT_EQ(rejected != nullptr && *rejected ? **rejected : -1, value);
+        }
+    }(sender))
+                        .take_value();
+    sending_context.poll();
+    EXPECT_FALSE(produced.ready());
+    sending_attachment.request_stop();
+
+    const auto read_one = [](ruvia::channel_receiver<value_type>& rx) -> ruvia::task<ruvia::wait_result<value_type>> {
+        co_return co_await rx.receive();
+    };
+    // Free a slot while the producer's shutdown control has not stopped its
+    // timers yet. The already waiting send must not claim it, and neither may
+    // the new send that starts when the producer resumes on its stopped worker.
+    auto buffered = receiving.submit(read_one(receiver)).take_value();
+    receiving_context.poll();
+    const auto first = std::move(buffered).take_value();
+    EXPECT_EQ(first.has_value() && first.value() ? *first.value() : -1, 1);
+    sending_attachment.run();
+    std::move(produced).take_value();
+
+    // Closing the still-live receiver's channel must not reveal a late send.
+    sender.close();
+    auto remaining = receiving.submit(read_one(receiver)).take_value();
+    receiving_context.poll();
+    EXPECT_EQ(std::move(remaining).take_value().status(), ruvia::wait_status::closed);
+    receiving_attachment.request_stop();
+    receiving_attachment.run();
 }
 
 TEST(Ruvia, ChannelSendWaitResumesOnTheAwaitingWorker) {

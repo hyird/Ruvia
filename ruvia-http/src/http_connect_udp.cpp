@@ -177,7 +177,10 @@ std::variant<http_connect_udp_target, http_connect_udp_error> parse_http_connect
     if (raw_host.find(':') != std::string_view::npos) {
         return http_connect_udp_error::invalid_target;
     }
-    const auto port = parse_integer<std::uint16_t>(path.substr(slash + 1));
+    // RFC 9298 section 3.1: decode both extracted URI-template variables.
+    std::string decoded_port_storage;
+    const auto decoded_port = decode_url_component(path.substr(slash + 1), decoded_port_storage);
+    const auto port = decoded_port ? parse_integer<std::uint16_t>(*decoded_port) : std::nullopt;
     if (!port || *port == 0) {
         return http_connect_udp_error::invalid_target;
     }

@@ -87,7 +87,15 @@ bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::st
 }
 
 std::string_view http_cookie_jar::request_path_only(std::string_view target) noexcept {
-    return target.substr(0, target.find_first_of("?#"));
+    const auto path_or_absolute_uri = target.substr(0, target.find_first_of("?#"));
+    if (!path_or_absolute_uri.empty() && path_or_absolute_uri.front() != '/') {
+        // RFC 6265 section 5.1.4: absolute-form contributes only its URI path.
+        detail::request_target_view parsed;
+        if (detail::parse_request_target(http_known_method::get, path_or_absolute_uri, parsed, http_request_target_policy::proxy_preserve_utf8)) {
+            return parsed.path_;
+        }
+    }
+    return path_or_absolute_uri;
 }
 
 std::string_view http_cookie_jar::default_cookie_path(std::string_view target) noexcept {

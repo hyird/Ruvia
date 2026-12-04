@@ -575,17 +575,36 @@ TEST(Ruvia, http3_received_data_credit_returns_once_when_released) {
     ruvia::test::http3_peers peers({.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink});
     ASSERT_TRUE(peers.bind());
     ASSERT_TRUE(peers.client_.submit_request_head(0, ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming()}) == ruvia::http_submit_status::accepted);
-    std::vector<ruvia::http_received_data_credit> credits;
+    std::vector<ruvia::http_stream_data_event> chunks;
+    bool ended = false;
     for (const std::string_view chunk : {"abc", "de"}) {
         ASSERT_EQ(peers.client_.submit_data(0, chunk).consumed_bytes_, chunk.size());
         ASSERT_TRUE(peers.to_server([&](ruvia::http3_event& event) {
             if (auto* data = event.data()) {
-                credits.push_back(std::move(*data).take_credit());
-                // A taken credit leaves none behind in the event.
-                EXPECT_FALSE(std::move(*data).take_credit().valid());
+                chunks.push_back(std::move(*data));
+            } else if (event.message_end()) {
+                ended = true;
             }
         }));
     }
+    EXPECT_FALSE(ended);
+    ASSERT_EQ(peers.client_.finish_request(0), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_server([&](ruvia::http3_event& event) {
+        if (const auto* end = event.message_end()) {
+            EXPECT_EQ(end->stream_id(), 0u);
+            EXPECT_TRUE(end->trailers().empty());
+            ended = true;
+        }
+    }));
+    EXPECT_TRUE(ended);
+    std::vector<ruvia::http_received_data_credit> credits;
+    std::string body;
+    for (auto& chunk : chunks) {
+        body.append(chunk.bytes());
+        credits.push_back(std::move(chunk).take_credit());
+        EXPECT_FALSE(std::move(chunk).take_credit().valid());
+    }
+    EXPECT_EQ(body, "abcde");
     ASSERT_EQ(credits.size(), std::size_t{2});
     EXPECT_TRUE(sink.returned_.empty());
     credits[0].merge(std::move(credits[1]));
@@ -2264,6 +2283,57 @@ TEST(Ruvia, http3_interim_response_precedes_final_head) {
     EXPECT_TRUE(client.headers_[1].status_ && client.headers_[1].status_->value() == 200);
     EXPECT_TRUE(client.headers_[1].field("content-length") == std::string_view("4"));
     EXPECT_EQ(client.data(0), std::string("page"));
+}
+
+TEST(Ruvia, http3_interim_response_is_closed_after_peer_stops_response) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log request;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    ASSERT_EQ(peers.client_.shutdown_stream_read(0), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.shutdown_stream_write(0, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    const auto peer_stop = peers.server_.next_event();
+    ASSERT_TRUE(peer_stop);
+    ASSERT_NE(peer_stop->transport_action(), nullptr);
+    EXPECT_EQ(peer_stop->transport_action()->action(), ruvia::http3_transport_action::stop_sending);
+    EXPECT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::closed);
+
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, request));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 4)));
+    ruvia::test::http3_event_log response;
+    ASSERT_TRUE(peers.to_client(response));
+    EXPECT_EQ(response.sequence_, "HE");
+    ASSERT_EQ(response.headers_.size(), 1u);
+    EXPECT_EQ(response.headers_.front().stream_id_, 4u);
+    EXPECT_NE(response.end(4), nullptr);
+}
+
+TEST(Ruvia, http3_early_complete_response_survives_stop_sending_for_request) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log request;
+    ASSERT_TRUE(peers.send_request(0, ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming(6)}, false, request));
+    ASSERT_EQ(peers.client_.submit_data(0, "abc").consumed_bytes_, 3u);
+    ASSERT_TRUE(peers.to_server(request));
+    EXPECT_EQ(request.sequence_, "HD");
+    EXPECT_EQ(request.data(0), "abc");
+    ASSERT_EQ(peers.server_.shutdown_stream_read(0), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.shutdown_stream_write(0, ruvia::http3_error_code::no_error), ruvia::http3_transport_status::accepted);
+
+    ruvia::test::http3_event_log response;
+    while (auto event = peers.client_.next_event()) {
+        response(*event);
+    }
+    EXPECT_EQ(response.sequence_, "T");
+    ruvia::http_response head;
+    head.status(ruvia::http_status::no_content);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, head, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, head))));
+    ASSERT_TRUE(peers.to_client(response));
+    EXPECT_EQ(response.sequence_, "THE");
+    ASSERT_EQ(response.headers_.size(), 1u);
+    EXPECT_TRUE(response.headers_.front().status_ && response.headers_.front().status_->value() == 204);
+    EXPECT_TRUE(response.headers_.front().stream_ended_);
+    EXPECT_NE(response.end(0), nullptr);
 }
 
 // submit_data() holds at most max_stream_output_bytes_ unacknowledged DATA per

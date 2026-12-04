@@ -2010,7 +2010,7 @@ TEST(Ruvia, web_request_decodes_content_coding_stacks_in_reverse_order) {
 // coded body before any part reaches the handler, advertising only identity
 // (RFC 9110 §15.5.16); a malformed Content-Encoding field is a 400.
 TEST(Ruvia, streamed_multipart_reader_refuses_content_coded_bodies) {
-    constexpr std::string_view body = "--lazy\r\nContent-Disposition: form-data; name=field\r\n\r\nvalue\r\n--lazy--\r\n";
+    constexpr std::string_view body = "--lazy\r\nContent-Disposition: form-data (part roles; field); name (attribute) = field\r\n\r\nvalue\r\n--lazy--\r\n";
     const auto exchange = [](std::string_view coding_field, std::string_view payload) {
         const std::string head =
             "POST /server-multipart-reader HTTP/1.1\r\nHost: localhost\r\n"

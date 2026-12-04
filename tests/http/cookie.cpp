@@ -841,3 +841,42 @@ TEST(Ruvia, cookie_jar_expires_preserves_subsecond_clock_boundaries) {
     EXPECT_EQ(jar.format_cookie_header("/", true, limit - tick), "sid=value");
     EXPECT_TRUE(jar.format_cookie_header("/", true, limit).empty());
 }
+
+TEST(RuviaHttpPublicApi, cookie_jar_uses_the_path_of_an_absolute_request_target) {
+    const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("https://shop.example.test/cart/checkout?next=/orders/view", "sid=cart; Path=/; Path=relative", now));
+    EXPECT_EQ(jar.format_cookie_header("/cart?next=/orders/view", true, now), "sid=cart");
+    EXPECT_EQ(jar.format_cookie_header("https://shop.example.test/cart/receipt", true, now), "sid=cart");
+    EXPECT_TRUE(jar.format_cookie_header("/cartoon", true, now).empty());
+    EXPECT_TRUE(jar.format_cookie_header("/orders/view", true, now).empty());
+
+    ASSERT_TRUE(jar.apply_set_cookie("https://shop.example.test?next=/cart/checkout", "theme=light", now));
+    EXPECT_EQ(jar.format_cookie_header("https://shop.example.test?next=/cart/checkout", true, now), "theme=light");
+    EXPECT_EQ(jar.format_cookie_header("/orders/view", true, now), "theme=light");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_uses_last_valid_expiry_attributes) {
+    using namespace std::chrono;
+    const auto now = sys_days{year{2024} / 6 / 9} + hours{10} + minutes{18} + seconds{12};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "dated=1; Expires=Sun, 09 Jun 2024 10:18:13 GMT; Expires=Sunday, 09-Jun-24 10:18:14 GMT; Expires=invalid", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "aged=1; Max-Age=1; Max-Age=3; Max-Age=+2; Expires=Thu, 01 Jan 1970 00:00:00 GMT", now));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{1}), "dated=1; aged=1");
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{2}), "aged=1");
+    EXPECT_TRUE(jar.format_cookie_header("/", true, now + seconds{3}).empty());
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_replaces_expiry_without_resetting_creation_order) {
+    using namespace std::chrono;
+    const auto now = sys_days{year{2024} / 1 / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=persistent; Max-Age=2", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "theme=light", now + seconds{1}));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=session; Domain=shop.example.test", now + seconds{1}));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{2}), "sid=session; theme=light");
+
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=persistent-again; Max-Age=2", now + seconds{2}));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{3}), "sid=persistent-again; theme=light");
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{4}), "theme=light");
+}

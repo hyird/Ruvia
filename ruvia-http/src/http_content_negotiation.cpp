@@ -40,6 +40,13 @@ struct http_media_type_parts final {
     }
 };
 
+// RFC 5545 section 8.1 explicitly permits repeating these parameters.
+// A standalone media range may cover text/calendar via either wildcard.
+[[nodiscard]] inline bool http_media_parameter_can_repeat(std::string_view name, const http_media_type_parts& parts) noexcept {
+    return (http_ascii_equals_ignore_case(name, "component") || http_ascii_equals_ignore_case(name, "optinfo")) &&
+        (parts.equals("text", "calendar") || parts.equals("text", "*") || parts.type_ == "*");
+}
+
 // Both values have already passed parameter syntax validation. Compare their
 // decoded bytes without materializing quoted strings.
 [[nodiscard]] inline bool http_media_parameter_value_equals(std::string_view left, std::string_view right, bool ascii_case_insensitive = false) noexcept {
@@ -125,18 +132,18 @@ struct http_media_type_parameters final {
         return true;
     }
 
-    [[nodiscard]] std::optional<std::string_view> find(std::string_view name) const noexcept {
-        for (std::size_t i = 0; i < size_; ++i) {
+    [[nodiscard]] std::size_t find(std::string_view name, std::size_t start = 0) const noexcept {
+        for (std::size_t i = start; i < size_; ++i) {
             if (http_ascii_equals_ignore_case(values_[i].name(), name)) {
-                return values_[i].value();
+                return i;
             }
         }
-        return std::nullopt;
+        return size_;
     }
 
     // A quality output selects Accept semantics: q is parsed as a weight,
     // including an invalid weight's zero quality, rather than a media parameter.
-    [[nodiscard]] bool parse(std::string_view value, int* quality = nullptr, bool reject_invalid_quality = false) noexcept {
+    [[nodiscard]] bool parse(std::string_view value, const http_media_type_parts& parts, int* quality = nullptr, bool reject_invalid_quality = false) noexcept {
         size_ = 0;
         if (quality != nullptr) {
             *quality = 1000;
@@ -154,7 +161,7 @@ struct http_media_type_parameters final {
             if (!is_valid_http_header_name(name) || parameter_value.empty() || parameter_value != http_trim_ows(parameter_value)) {
                 return false;
             }
-            if (find(name).has_value()) {
+            if (find(name) != size_ && !http_media_parameter_can_repeat(name, parts)) {
                 return false;
             }
             if (quality != nullptr && http_ascii_equals_ignore_case(name, "q")) {
@@ -172,16 +179,31 @@ struct http_media_type_parameters final {
     }
 
     [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts) const noexcept {
-        const auto parameter_value = find(name);
-        if (!parameter_value.has_value()) {
+        auto index = find(name);
+        if (index == size_) {
             return false;
         }
         // Parameter value semantics depend on the offered media type. See RFC
-        // 3676 section 4, RFC 5023 section 12.1 and RFC 2387 section 3.1.
+        // 3676 section 4, RFC 5023 section 12.1, RFC 2387 section 3.1, RFC 5545
+        // section 8.1 and RFC 6047 section 2.4.
         const bool ascii_case_insensitive = http_ascii_equals_ignore_case(name, "charset") ||
             ((http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp")) && parts.equals("text", "plain")) ||
-            (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related")));
-        return http_media_parameter_value_equals(*parameter_value, value, ascii_case_insensitive);
+            (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
+            ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
+        const auto matches_value = [&](std::size_t i) noexcept {
+            return http_media_parameter_value_equals(values_[i].value(), value, ascii_case_insensitive);
+        };
+        if (matches_value(index)) {
+            return true;
+        }
+        if (http_media_parameter_can_repeat(name, parts)) {
+            while ((index = find(name, index + 1)) != size_) {
+                if (matches_value(index)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 };
 
@@ -209,7 +231,7 @@ template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type_parts(value_type&&, bool, http_media_type_parts&) = delete;
 
 [[nodiscard]] inline bool http_parse_media_type(std::string_view value, http_media_type_parts& parts, http_media_type_parameters& parameters) noexcept {
-    return http_parse_media_type_parts(value, false, parts) && parameters.parse(value);
+    return http_parse_media_type_parts(value, false, parts) && parameters.parse(value, parts);
 }
 
 template <http_temporary_owning_char_string value_type>
@@ -279,7 +301,7 @@ void http_accumulate_token_acceptance(std::string_view accept, std::string_view 
         return -1;
     }
     http_media_type_parameters parameters;
-    if (!parameters.parse(range, &quality)) {
+    if (!parameters.parse(range, offered_parts, &quality)) {
         return -1;
     }
     parameter_count = 0;
@@ -346,10 +368,10 @@ std::optional<http_media_range> parse_http_media_range(borrowed_text value) noex
     detail::http_media_type_parts parts;
     detail::http_media_type_parameters parameters;
     int quality = 1000;
-    if (!detail::http_parse_media_type_parts(value.view(), true, parts) || !parameters.parse(value.view(), &quality, true)) {
+    if (!detail::http_parse_media_type_parts(value.view(), true, parts) || !parameters.parse(value.view(), parts, &quality, true)) {
         return std::nullopt;
     }
-    const bool has_quality = parameters.find("q").has_value();
+    const bool has_quality = parameters.find("q") != parameters.size_;
     return http_media_range{parts.type_, parts.subtype_, quality, parameters.size_ - static_cast<std::size_t>(has_quality)};
 }
 

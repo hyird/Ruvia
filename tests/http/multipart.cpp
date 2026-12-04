@@ -765,9 +765,13 @@ TEST(Ruvia, multipart_part_fields_unfold_mime_continuations) {
     }
 }
 
-TEST(Ruvia, multipart_part_content_type_allows_mime_spacing_and_comments) {
+TEST(Ruvia, multipart_part_structured_fields_allow_mime_comments) {
     constexpr std::string_view content_type = R"mime(text (payload; ignored) / plain; charset (nested (comment \))) = "utf-8"; profile="(literal;value)")mime";
-    std::string wire = "--abc\r\nContent-Disposition: form-data; name=note\r\nContent-Type: ";
+    std::string wire =
+        "--abc\r\n"
+        "Content-Disposition: (start) form-data (separator; comment); name (attribute) = \"note\";\r\n"
+        " filename = \"hello (;world).txt\" (end)\r\n"
+        "Content-Type: ";
     wire.append(content_type);
     wire.append("\r\n\r\nhello\r\n--abc--\r\n");
 
@@ -775,6 +779,8 @@ TEST(Ruvia, multipart_part_content_type_allows_mime_spacing_and_comments) {
     const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
     ASSERT_NE(parts, nullptr);
     ASSERT_EQ(parts->size(), 1U);
+    EXPECT_EQ(parts->front().name(), "note");
+    EXPECT_EQ(parts->front().filename(), "hello (;world).txt");
     EXPECT_EQ(parts->front().content_type(), content_type);
     EXPECT_EQ(parts->front().body(), "hello");
 
@@ -785,6 +791,8 @@ TEST(Ruvia, multipart_part_content_type_allows_mime_spacing_and_comments) {
         for (;;) {
             const auto result = parser.poll();
             if (const auto* part = result.get_if<ruvia::multipart_stream_part>()) {
+                EXPECT_EQ(part->name(), "note");
+                EXPECT_EQ(part->filename(), "hello (;world).txt");
                 EXPECT_EQ(part->content_type(), content_type);
                 body.append(part->body());
                 continue;
@@ -995,6 +1003,19 @@ TEST(Ruvia, http_connect_udp_default_template_roundtrip_and_target_rejection) {
     EXPECT_TRUE((ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001:db8::42/443/").index() != 0));
     EXPECT_TRUE((ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/host/65536/").index() != 0));
 }
+TEST(Ruvia, http_connect_udp_default_template_decodes_port_digits_before_validation) {
+    const auto target = ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_connect_udp_target>(target));
+    EXPECT_EQ(std::get<0>(target).host_, "2001:db8::42");
+    EXPECT_EQ(std::get<0>(target).port_, 443);
+
+    for (const auto path : {"/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/"}) {
+        const auto rejected = ruvia::parse_http_connect_udp_path(path);
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_connect_udp_error>(rejected));
+        EXPECT_EQ(std::get<ruvia::http_connect_udp_error>(rejected), ruvia::http_connect_udp_error::invalid_target);
+    }
+}
+
 TEST(Ruvia, http_connect_udp_default_template_requires_target_segments) {
     constexpr std::string_view prefix = "/.well-known/masque/udp/";
     for (std::size_t size = 0; size <= prefix.size(); ++size) {

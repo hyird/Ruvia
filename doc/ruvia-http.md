@@ -3693,6 +3693,8 @@ using multipart_body_parse_result = std::variant<std::vector<multipart_part>, mu
 | `middle`（2） | 中间块。 |
 | `last`（3） | 最后一块（part 结束）。 |
 
+- **Part 首部语法**：`Content-Type` 和 `Content-Disposition` 接受词法单元之间的 MIME 注释（RFC 2183 §2）；引号内的括号和分号仍是参数内容。
+
 | `multipart_parse_error` | 含义 |
 | --- | --- |
 | `incomplete_body`（0） | 已调用 `finish_input()`（或一次性解析到达输入末尾）时仍处于等待分隔符、part 首部或 part 正文的状态，即收尾分隔符之前输入结束。 |
@@ -5752,7 +5754,7 @@ public:
 };
 ```
 
-容器对视图参数复制存储，对右值 `std::string&&`（构造函数的 `host` 与 `set_cookie` 的 `name` / `value`）零复制接管；可拷贝、可移动，内部无同步，同一实例的并发调用需由调用方串行化。`request_target` 为 origin-form 请求目标（路径加可选查询）。
+容器对视图参数复制存储，对右值 `std::string&&`（构造函数的 `host` 与 `set_cookie` 的 `name` / `value`）零复制接管；可拷贝、可移动，内部无同步，同一实例的并发调用需由调用方串行化。`request_target` 可为 origin-form 或 `http(s)` absolute-form；绝对 URI 的方案和主机不改变 jar 绑定的源站。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -5767,7 +5769,7 @@ public:
 | `clear()` | 删除全部条目（含配置 Cookie） |
 | `cookie_domain_matches(host, domain)` | RFC 6265 §5.1.3：`domain` 为空、或与 `host` 大小写不敏感相等时为真；`host` 为 IP 字面量时只允许相等；否则要求 `host` 是 `domain` 在标签边界上的 DNS 子域。不内置公共后缀列表 |
 | `cookie_path_matches(request_path, cookie_path)` | RFC 6265 §5.1.4：Cookie 路径为空或 `/` 时匹配任何以 `/` 开头的路径；否则要求请求路径以 Cookie 路径开头，且二者相等、Cookie 路径以 `/` 结尾、或请求路径在该前缀之后紧接 `/` |
-| `request_path_only(target)` | 截去第一个 `?` 或 `#` 及之后的部分；视图借用 `target` |
+| `request_path_only(target)` | 由绝对 URI 提取路径；普通路径截去第一个 `?` 或 `#` 及之后的部分；视图借用 `target` 或静态字面量 |
 | `default_cookie_path(target)` | RFC 6265 §5.1.4 default-path：路径为空、不以 `/` 开头或只有一个 `/` 时为 `"/"`，否则为最后一个 `/` 之前的部分（不含该 `/`）；视图借用 `target` 或静态字面量 |
 
 `request_path_only()` 与 `default_cookie_path()` 在编译期拒绝临时拥有型字符串和字符初始化列表。
@@ -5912,9 +5914,10 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 ```
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
-- `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许 RFC 9110 的空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，参数名不得重复；非空参数超过 64 个时无效。
+- `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
 - **权重原语**：`parse_http_quality_value` 严格解析单项 qvalue（无首尾空白），返回千分制 `0..1000`，非法与合法零权重可区分。
 - **媒体范围原语**：`http_media_range` 暴露借用的 `type_`、`subtype_`、`quality_`（默认 1000）与 `parameter_count_`；`parse_http_media_range` 直接支持 `*/*`、`type/*`，复用有界参数解析，无需修改输入来提取权重。
+- **日历协商**：`text/calendar` 的 `method`（RFC 6047 §2.4）与 `component` 值按 ASCII 忽略大小写。Accept 中的每项参数约束都须匹配。
 
 #### 9.7.2 `Accept` 匹配
 
@@ -10367,7 +10370,7 @@ namespace ruvia {
 | 函数 | 语义 |
 | --- | --- |
 | `format_http_connect_udp_path(target)` | 按 RFC 9298 默认 URI 模板生成 `/.well-known/masque/udp/{host}/{port}/`：主机中所有非 unreserved 字节百分号编码（IPv6 的 `:` 编码为 `%3A`），端口为十进制。主机非法或端口为 0 返回 `invalid_target`；分配失败抛异常 |
-| `parse_http_connect_udp_path(path)` | 逆操作：前缀、两段与结尾 `/` 不符返回 `invalid_path`；主机段含未转义 `:`、端口非 `1..65535` 十进制、解码后主机非法返回 `invalid_target`；成功返回拥有型目标 |
+| `parse_http_connect_udp_path(path)` | 逆操作：先验证前缀、两段与结尾 `/`，再百分号解码主机和端口（RFC 9298 §3.1）；主机段含未转义 `:`、解码后主机非法或端口不是 `1..65535` 的十进制值返回 `invalid_target`；成功返回拥有型目标 |
 | `validate_http_connect_udp_request(version, request, target_policy)` | 接收方检查。HTTP/1.1：方法 `GET`，`Upgrade` 含 `connect-udp`、`Connection` 含 `upgrade`，有 `Host`；HTTP/2、HTTP/3：方法 `CONNECT`、`protocol_` 为 `connect-udp`、`scheme_` 为 `http` / `https`，不带连接专用字段。两者都要求非空 `authority_`（HTTP/1.1 为 Host，且与 Host 一致）与按 `target_policy` 校验的 origin-form `target_`；HTTP/1.0 拒绝。`connect-udp` token 本身选择 Capsule Protocol，因此 `Capsule-Protocol` 可选，非 Boolean、`?0` 或重复的字段按缺失处理（RFC 9297 §3.4）。失败返回 `invalid_request` |
 | `validate_http_connect_udp_request_to_send(version, request, target_policy)` | 本端发出的请求：接收方规则之外，必须恰好一个 `Capsule-Protocol: ?1`（RFC 9297 §3.4 的 SHOULD，对 Ruvia 发送方强制），否则 `invalid_capsule_protocol` |
 | `validate_http_connect_udp_response(version, status, headers)` | 客户端校验响应：HTTP/1.1 须为 `101` 且带 `Upgrade` / `Connection: Upgrade`；HTTP/2、HTTP/3 须为 2xx 且不是 204/205/206（RFC 9297 §3.2 视为畸形），不带 `Upgrade` / `Connection` 或连接专用字段；HTTP/1.0 拒绝。失败返回 `invalid_response` |

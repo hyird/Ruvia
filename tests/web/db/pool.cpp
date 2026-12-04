@@ -658,6 +658,34 @@ TEST(Ruvia, db_migrator_validates_before_opening_connection) {
     EXPECT_TRUE(rejected);
 }
 
+TEST(Ruvia, db_migrator_distinguishes_sql_trivia_from_migration_text) {
+    using namespace ruvia;
+    for (const auto driver : database_drivers) {
+        auto config = db_config{.driver_ = driver};
+        const auto validation_error = [&](std::string_view sql) {
+            const std::array migrations{db_migration{{.id_ = "001", .sql_ = std::string(sql)}}};
+            stop_source stop;
+            stop.request_stop();
+            try {
+                (void)db_migrator::run(config, migrations, {}, {.stop_token_ = stop.token()});
+                ADD_FAILURE() << "migration unexpectedly ran despite a pre-requested stop";
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what());
+            } catch (const db_error& error) {
+                EXPECT_TRUE(error.code() == backend_error_code::cancelled);
+            }
+            return std::string();
+        };
+        EXPECT_EQ(validation_error(" \t\f\v; /* ordinary comment */;\r\n"), std::string("database migration SQL must not be empty"));
+        EXPECT_EQ(validation_error("CREATE TABLE t (a INT);\f\v /* ordinary comment */"), std::string());
+        const auto empty_comment_error = driver == db_driver::mariadb ? std::string() : std::string("database migration SQL must not be empty");
+        EXPECT_EQ(validation_error("/*!40101 CREATE TABLE t (a INT) */;"), empty_comment_error);
+        EXPECT_EQ(validation_error("/*M!100000 CREATE TABLE t (a INT) */;"), empty_comment_error);
+        const auto second_statement_error = driver == db_driver::mariadb ? std::string("database migration must contain exactly one SQL statement") : std::string();
+        EXPECT_EQ(validation_error("CREATE TABLE a (v INT); /*M!100000 CREATE TABLE b (v INT) */"), second_statement_error);
+    }
+}
+
 #ifdef RUVIA_ENABLE_MARIADB
 TEST(Ruvia, db_migrator_treats_mariadb_double_dash_at_end_of_sql_as_comment) {
     // The cold run is never started: only validation can reject the list.

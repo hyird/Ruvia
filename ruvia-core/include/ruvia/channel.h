@@ -167,6 +167,7 @@ struct channel_state final {
         --reserved_;
         auto rejection = check_open_locked();
         if (!rejection) {
+            wait_slot_.complete_ended_wait();
             if (wait_slot_.occupied()) {
                 wait_slot_.complete(wait_result<node*>::from_value(slot));
                 // A direct handoff never occupied the queue.
@@ -392,8 +393,8 @@ public:
             complete_ready({*rejection, nullptr});
             return true;
         }
-        if (const auto ended = bounds_.ended()) {
-            complete_ready({send_status(*ended), nullptr});
+        if (const auto ended = check_wait_ended()) {
+            complete_ready({*ended, nullptr});
             return true;
         }
         if (auto* slot = state.reserve_node()) {
@@ -502,6 +503,16 @@ private:
         }
     }
 
+    [[nodiscard]] std::optional<channel_send_status> check_wait_ended() const noexcept {
+        if (const auto ended = bounds_.ended()) {
+            return send_status(*ended);
+        }
+        if (!worker_.accepting()) {
+            return channel_send_status::worker_stopping;
+        }
+        return std::nullopt;
+    }
+
     void complete_ready(outcome_type outcome) noexcept {
         (void)completion_.complete(std::move(outcome));
     }
@@ -555,11 +566,11 @@ void channel_state<t_type>::grant_send_waiters() noexcept {
         if (!std::holds_alternative<channel_open>(lifecycle_)) {
             return;
         }
-        // The sender's timer or stop callback may not have run yet. An
-        // expired or cancelled wait cannot claim newly available capacity.
-        if (const auto ended = waiter->bounds_.ended()) {
+        // The sender's timer, stop callback, or worker shutdown may still
+        // be pending. An ended wait cannot claim newly available capacity.
+        if (const auto ended = waiter->check_wait_ended()) {
             (void)send_waiters_.remove(*waiter);
-            waiter->complete_locked({waiter->send_status(*ended), nullptr});
+            waiter->complete_locked({*ended, nullptr});
             continue;
         }
         auto* slot = reserve_node();

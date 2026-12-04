@@ -98,13 +98,17 @@ namespace {
     return client_ascii_equals_ignore_case(left, right);
 }
 
+[[nodiscard]] constexpr bool is_migration_sql_whitespace(char ch) noexcept {
+    return is_sql_whitespace(ch) || ch == '\f' || ch == '\v';
+}
+
 // A migration is one statement. Both backends enforce that anyway -- libpq's
 // extended protocol rejects multiple commands outright and the MariaDB
 // connection never enables CLIENT_MULTI_STATEMENTS -- but they report it as a
 // backend syntax error pointing at the second statement, which reads like the
 // SQL is wrong rather than the packaging. A trailing separator is accepted by
 // both, so only a separator with statement text after it is refused.
-[[nodiscard]] std::size_t skip_migration_trailing_comment(std::string_view sql, std::size_t index, db_driver driver) noexcept {
+[[nodiscard]] std::size_t skip_migration_comment(std::string_view sql, std::size_t index, db_driver driver) noexcept {
     if (index >= sql.size()) {
         return index;
     }
@@ -115,15 +119,24 @@ namespace {
         return skip_sql_line_comment(sql, index + 2, driver == db_driver::postgresql);
     }
     if (sql[index] == '/' && index + 1 < sql.size() && sql[index + 1] == '*') {
-        return driver == db_driver::postgresql ? skip_postgresql_block_comment(sql, index) : skip_sql_block_comment(sql, index);
+        if (driver == db_driver::postgresql) {
+            return skip_postgresql_block_comment(sql, index);
+        }
+        // Executable comments contribute SQL tokens, not trivia. MariaDB
+        // does not allow statement delimiters within these comments.
+        const auto body = sql.substr(index + 2);
+        if (body.starts_with('!') || body.starts_with("M!")) {
+            return index;
+        }
+        return skip_sql_block_comment(sql, index);
     }
     return index;
 }
 
 [[nodiscard]] bool has_trailing_sql_only(std::string_view sql, std::size_t after, db_driver driver) noexcept {
     for (auto index = after; index < sql.size();) {
-        if (!is_sql_whitespace(sql[index])) {
-            const auto next_value = skip_migration_trailing_comment(sql, index, driver);
+        if (!is_migration_sql_whitespace(sql[index])) {
+            const auto next_value = skip_migration_comment(sql, index, driver);
             if (next_value == index) {
                 return false;
             }
@@ -137,11 +150,11 @@ namespace {
 
 [[nodiscard]] bool has_migration_statement_text(std::string_view sql, db_driver driver) noexcept {
     for (auto index = std::size_t{0}; index < sql.size();) {
-        if (is_sql_whitespace(sql[index]) || sql[index] == ';') {
+        if (is_migration_sql_whitespace(sql[index]) || sql[index] == ';') {
             ++index;
             continue;
         }
-        const auto next_value = skip_migration_trailing_comment(sql, index, driver);
+        const auto next_value = skip_migration_comment(sql, index, driver);
         if (next_value != index) {
             index = next_value;
             continue;

@@ -100,6 +100,16 @@ public:
         }
     }
 
+    // Before delivering a new value, recognize bounds that have already
+    // ended even if their timer or stop callback has not reached the slot.
+    void complete_ended_wait() noexcept {
+        if (waiter_ != nullptr) {
+            if (const auto ended = waiter_->bounds_.ended()) {
+                complete(*ended);
+            }
+        }
+    }
+
 private:
     friend awaiter_type;
 

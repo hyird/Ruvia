@@ -615,6 +615,9 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
     if (impl_->role_ != http_connection_role::server || stream == nullptr) {
         return stream == nullptr ? http_submit_status::closed : http_submit_status::invalid_state;
     }
+    if (stream->write_aborted_) {
+        return http_submit_status::closed;
+    }
     if (!stream->received_head_ || stream->head_submitted()) {
         return http_submit_status::invalid_state;
     }

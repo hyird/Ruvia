@@ -73,7 +73,7 @@ namespace ruvia::detail {
     return is_http_quoted_string(value);
 }
 
-[[nodiscard]] inline bool http_parse_mime_parameter(std::string_view parameter, std::string_view& name, std::string_view& value, bool strict_equals = true) noexcept {
+[[nodiscard]] inline bool http_parse_mime_parameter(std::string_view parameter, std::string_view& name, std::string_view& value) noexcept {
     const auto equals = parameter.find('=');
     if (parameter.empty() || equals == std::string_view::npos) {
         return false;
@@ -83,14 +83,12 @@ namespace ruvia::detail {
     const auto raw_value = parameter.substr(equals + 1);
     name = http_trim_ows(raw_name);
     value = http_trim_ows(raw_value);
-    // Top-level HTTP media-type parameters forbid OWS around '=' (RFC 9110
-    // section 5.6.6). MIME body-part structured fields retain RFC 822's
-    // separator whitespace and opt out while sharing the remaining checks.
-    return (!strict_equals || (name.size() == raw_name.size() && value.size() == raw_value.size())) && !name.empty() && std::ranges::all_of(name, http_mime_token_char) && http_valid_mime_parameter_value(value);
+    // Top-level HTTP parameters forbid OWS around '=' (RFC 9110 §5.6.6).
+    return name.size() == raw_name.size() && value.size() == raw_value.size() && !name.empty() && std::ranges::all_of(name, http_mime_token_char) && http_valid_mime_parameter_value(value);
 }
 
 template <http_temporary_owning_char_string parameter_type>
-bool http_parse_mime_parameter(parameter_type&&, std::string_view&, std::string_view&, bool = true) = delete;
+bool http_parse_mime_parameter(parameter_type&&, std::string_view&, std::string_view&) = delete;
 
 class http_mime_parameter_names final {
 public:
@@ -114,7 +112,7 @@ private:
     std::size_t size_ = 0;
 };
 
-// MIME part Content-Type allows RFC 822 whitespace and comments between
+// MIME structured part fields allow RFC 822 spacing and comments between
 // lexical tokens. The enclosing HTTP Content-Type uses different syntax.
 [[nodiscard]] bool http_consume_mime_spacing(std::string_view& input) noexcept {
     while (!input.empty()) {
@@ -155,49 +153,57 @@ private:
     return token;
 }
 
-[[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept {
-    const auto consume_separator = [&value](char separator) noexcept {
-        if (!http_consume_mime_spacing(value) || value.empty() || value.front() != separator) {
+[[nodiscard]] bool http_consume_mime_separator(std::string_view& input, char separator) noexcept {
+    if (input.empty() || input.front() != separator) {
+        return false;
+    }
+    input.remove_prefix(1);
+    return http_consume_mime_spacing(input);
+}
+
+template <typename visitor_type>
+[[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit) noexcept {
+    http_mime_parameter_names parameter_names;
+    while (http_consume_mime_spacing(input)) {
+        if (input.empty()) {
+            return true;
+        }
+        if (!http_consume_mime_separator(input, ';')) {
             return false;
         }
-        value.remove_prefix(1);
-        return http_consume_mime_spacing(value);
-    };
+        const auto name = http_consume_mime_token(input);
+        if (name.empty() || !parameter_names.record(name) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
+            return false;
+        }
+        std::string_view value;
+        if (input.starts_with('"')) {
+            const auto quoted_bytes = http_quoted_string_size(input);
+            if (quoted_bytes == 0) {
+                return false;
+            }
+            value = input.substr(0, quoted_bytes);
+            input.remove_prefix(quoted_bytes);
+        } else {
+            value = http_consume_mime_token(input);
+            if (value.empty()) {
+                return false;
+            }
+        }
+        visit(name, value);
+    }
+    return false;
+}
+
+[[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept {
     if (!http_consume_mime_spacing(value)) {
         return false;
     }
     const auto type = http_consume_mime_token(value);
-    if (type.empty() || type == "*" || !consume_separator('/')) {
+    if (type.empty() || type == "*" || !http_consume_mime_spacing(value) || !http_consume_mime_separator(value, '/')) {
         return false;
     }
     const auto subtype = http_consume_mime_token(value);
-    if (subtype.empty() || subtype == "*") {
-        return false;
-    }
-
-    http_mime_parameter_names parameter_names;
-    while (http_consume_mime_spacing(value)) {
-        if (value.empty()) {
-            return true;
-        }
-        if (!consume_separator(';')) {
-            return false;
-        }
-        const auto name = http_consume_mime_token(value);
-        if (name.empty() || !parameter_names.record(name) || !consume_separator('=')) {
-            return false;
-        }
-        if (value.starts_with('"')) {
-            const auto quoted_bytes = http_quoted_string_size(value);
-            if (quoted_bytes == 0) {
-                return false;
-            }
-            value.remove_prefix(quoted_bytes);
-        } else if (http_consume_mime_token(value).empty()) {
-            return false;
-        }
-    }
-    return false;
+    return !subtype.empty() && subtype != "*" && http_visit_mime_parameters(value, [](std::string_view, std::string_view) noexcept {});
 }
 
 // The multipart state machine: find the next delimiter, read one part's header
@@ -389,10 +395,6 @@ struct http_multipart_delimiter_result final {
     return http_find_multipart_delimiter_from_cursor(input, boundary, input_finished, at_body_start, 0, search_cursor, padding_cursor);
 }
 
-[[nodiscard]] inline bool http_is_form_data_disposition(std::string_view disposition) noexcept {
-    return http_ascii_equals_ignore_case(http_header_token_before_parameters(disposition), "form-data");
-}
-
 struct http_multipart_part_headers final {
     std::string_view name_;
     std::string_view filename_;
@@ -448,7 +450,7 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
         remaining_headers.remove_prefix(line_end + 2);
     }
 
-    if (!disposition || !http_is_form_data_disposition(*disposition)) {
+    if (!disposition || !http_consume_mime_spacing(*disposition) || !http_ascii_equals_ignore_case(http_consume_mime_token(*disposition), "form-data")) {
         return multipart_parse_error::invalid_content_disposition;
     }
 
@@ -456,13 +458,7 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
     // quoted-string); the parser decodes quoted-pairs only when it must own them.
     std::optional<std::string_view> name;
     std::optional<std::string_view> filename;
-    http_mime_parameter_names parameter_names;
-    const bool valid = http_all_parameters(*disposition, [&](std::string_view parameter) noexcept {
-        std::string_view key;
-        std::string_view value;
-        if (!http_parse_mime_parameter(parameter, key, value, false) || !parameter_names.record(key)) {
-            return false;
-        }
+    const bool valid = http_visit_mime_parameters(*disposition, [&](std::string_view key, std::string_view value) noexcept {
         // RFC 7578 section 4.2 forbids senders to use filename*; recipients get no
         // reject rule, so it falls through with the other unknown parameters.
         if (http_ascii_equals_ignore_case(key, "name")) {
@@ -470,7 +466,6 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
         } else if (http_ascii_equals_ignore_case(key, "filename")) {
             filename = value;
         }
-        return true;
     });
     if (!valid) {
         return multipart_parse_error::invalid_content_disposition;
