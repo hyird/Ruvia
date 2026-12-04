@@ -465,8 +465,8 @@ flowchart LR
 
 | 声明 | 契约 |
 | --- | --- |
-| `operation_scope() noexcept = default;`、`~operation_scope();` | 析构等同 `close()` |
-| `void close() noexcept;` | 封闭作用域并提前销毁仍处于冷态的协程体（保留引用计数帧前缀直至外部 `task<T>` 析构）；若仍有已启动未完成的绑定操作则 `std::terminate()` |
+| `operation_scope() noexcept = default;`、`~operation_scope();` | 构造空作用域；析构自动关闭，但不得在冷帧清理尚未退役时析构。 |
+| `void close() noexcept;` | 封闭作用域并提前销毁仍处于冷态的协程体（帧前缀保留至外部 `task<T>` 析构）。冷帧清理可重入 `close()`；作用域必须存活到该帧退役。若仍有已启动未完成的绑定操作则 `std::terminate()`。 |
 | `void seal() noexcept;` | 封闭新准入并丢弃冷帧，允许已启动操作继续运行，能力链接保持有效直到它们结束 |
 | `[[nodiscard]] join_operation close_and_join() & noexcept;` | 单次调用（右值 `&& = delete`）：`seal()` 后挂起等待全部已启动操作与能力清理退役（支持清理回调重入）；在非绑定 Worker 上 `co_await` 抛 `std::logic_error` |
 | `[[nodiscard]] bool active() const noexcept;`、`[[nodiscard]] bool has_pending_operations() const noexcept;` | 是否仍活跃 / 是否有挂接操作 |

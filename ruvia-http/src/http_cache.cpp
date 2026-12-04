@@ -1009,13 +1009,27 @@ void replace_stored_304_fields(editable_http_headers stored_headers, const line_
         }
     }
     for (const auto& line : replacements) {
-        // The first line of a name restores the field; later lines join it
-        // unless the field is single-valued.
-        if (line.repeated_ && !is_single_valued_304_field(line.name_)) {
-            stored_headers.append(line.name_, line.value_);
-        } else {
-            stored_headers.set(line.name_, line.value_);
+        auto value = line.value_;
+        if (http_ascii_equals_ignore_case(line.name_, "Age")) {
+            // RFC 9111 §5.1: retain only the first member of the Age field.
+            if (line.repeated_) {
+                continue;
+            }
+            value = http_trim_ows(value.substr(0, value.find(',')));
+            if (!parse_http_age(value).has_value()) {
+                continue;
+            }
+        } else if (line.repeated_) {
+            // RFC 9111 §4.2.1: use the first Expires value, not the last.
+            if (http_ascii_equals_ignore_case(line.name_, "Expires")) {
+                continue;
+            }
+            if (!is_single_valued_304_field(line.name_)) {
+                stored_headers.append(line.name_, value);
+                continue;
+            }
         }
+        stored_headers.set(line.name_, value);
     }
 }
 

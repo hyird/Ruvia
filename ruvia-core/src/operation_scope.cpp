@@ -72,20 +72,20 @@ bool operation_scope::join_operation::await_suspend(std::coroutine_handle<> cont
 }
 
 void operation_scope::close() noexcept {
-    if (expiring_capabilities_) {
-        return;
-    }
+    close_scope(false);
+}
+
+void operation_scope::close_scope(bool destroying) noexcept {
     if (head_ == nullptr && capability_head_ == nullptr && join_continuation_ == nullptr) {
         active_ = false;
         return;
     }
     for (auto* operation = head_; operation != nullptr; operation = operation->next_) {
-        if (operation->phase_ == detail::task_frame_header::scope_phase::running || operation->phase_ == detail::task_frame_header::scope_phase::completing || (active_ && operation->phase_ == detail::task_frame_header::scope_phase::retiring)) {
+        if (operation->phase_ == detail::task_frame_header::scope_phase::running || operation->phase_ == detail::task_frame_header::scope_phase::completing || (destroying && operation->phase_ == detail::task_frame_header::scope_phase::retiring)) {
             std::terminate();
         }
     }
-    // An inactive scope already has a drain owner. Reentrant cold-frame
-    // cleanup may observe its retiring entries, but never unfinished work.
+    // Cold-frame cleanup may close the scope, but must keep it alive through retirement.
     if (!active_) {
         return;
     }
@@ -93,7 +93,7 @@ void operation_scope::close() noexcept {
 }
 
 void operation_scope::seal() noexcept {
-    if (expiring_capabilities_ || !active_) {
+    if (!active_) {
         return;
     }
     expire_for_join();
@@ -124,11 +124,9 @@ void operation_scope::expire_for_join() noexcept {
 }
 
 void operation_scope::expire_capabilities() noexcept {
-    expiring_capabilities_ = true;
     while (capability_head_ != nullptr) {
         capability_head_->expire();
     }
-    expiring_capabilities_ = false;
 }
 
 void operation_scope::finish_retirement_if_idle() noexcept {

@@ -536,6 +536,22 @@ TEST(Ruvia, context_request_negotiate_picks_the_client_preferred_media_type) {
     });
 }
 
+TEST(Ruvia, context_request_negotiate_applies_a_late_media_range_to_only_its_variant) {
+    std::vector<http_header_view> headers(9, http_header_view{"Accept", "text/*;q=0.9"});
+    headers.emplace_back("aCcEpT", "text/plain;q=0;format=flowed");
+    headers.emplace_back("Accept", "application/json;q=0.6");
+    auto request = make_request("/", headers);
+
+    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        constexpr auto field = ruvia::context_request::negotiable_field::media_type;
+        const auto request_view = context_value.request();
+        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
+        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed", "application/json"}), "application/json");
+        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed"}), std::nullopt);
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_negotiate_reports_no_acceptable_representation) {
     auto request = make_request("/", {http_header_view{"Accept", "image/png"}});
 

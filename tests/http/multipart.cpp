@@ -692,38 +692,43 @@ TEST(Ruvia, multipart_rejects_boundary_line_that_is_not_a_delimiter) {
 }
 
 TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files) {
-    constexpr std::string_view wire =
-        "--form notes for readers\r\n"
+    std::string storage =
+        "--form:files notes for readers\r\n"
         "The files follow.\r\n"
-        "--forms are listed below\r\n"
-        "--form \t\r\n"
-        "Content-Disposition: FoRm-DaTa; Filename=\"report\\\"final.txt\"; Name=files\r\n"
+        "--form:files2 are listed below\r\n"
+        "--form:files \t\r\n"
+        "Content-Disposition: FoRm-DaTa; Filename=\"report\\\"final.txt\"; Name=\"file\\;list\"\r\n"
         "Content-Type: text/plain\r\n\r\n"
         "first file ends with a line break\r\n\r\n"
-        "--form\r\n"
-        "Content-Disposition: form-data; name=\"files\"; filename=\"\"\r\n\r\n\r\n"
-        "--form\r\n"
-        "Content-Disposition: form-data; name=files\r\n\r\n"
+        "--form:files\r\n"
+        "Content-Disposition: form-data; name=\"file;list\"; filename=\"\"\r\n\r\n\r\n"
+        "--form:files\r\n"
+        "Content-Disposition: form-data; name=\"file;list\"\r\n\r\n"
         "last file has no filename\r\n"
-        "--form--\r\n"
-        "--form\r\n"
+        "--form:files--\r\n"
+        "--form:files\r\n"
         "This epilogue is not another part.\r\n";
-    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
+    const std::string_view wire = storage;
+    auto boundary = ruvia::parse_multipart_boundary(std::string(R"(multipart/form-data; boundary="form\:files")"));
+    const auto* boundary_value = std::get_if<ruvia::multipart_boundary>(&boundary);
+    ASSERT_NE(boundary_value, nullptr);
+    const ruvia::multipart_parse_options options{.boundary_ = *boundary_value};
     constexpr std::array<std::string_view, 3> filenames{R"(report"final.txt)", "", ""};
     constexpr std::array<std::string_view, 3> bodies{"first file ends with a line break\r\n", "", "last file has no filename"};
     constexpr std::array<bool, 3> has_filenames{true, true, false};
 
-    const auto parsed = ruvia::parse_multipart_body(wire, options);
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    auto parsed = ruvia::parse_multipart_body(wire, options);
+    auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
     ASSERT_NE(parts, nullptr);
     ASSERT_EQ(parts->size(), bodies.size());
     for (std::size_t index = 0; index < bodies.size(); ++index) {
-        EXPECT_EQ((*parts)[index].name(), "files");
+        EXPECT_EQ((*parts)[index].name(), "file;list");
         EXPECT_EQ((*parts)[index].has_filename(), has_filenames[index]);
         EXPECT_EQ((*parts)[index].filename(), filenames[index]);
         EXPECT_EQ((*parts)[index].body(), bodies[index]);
     }
 
+    std::string receive_buffer(wire.size(), '\0');
     for (std::size_t split = 1; split < wire.size(); ++split) {
         SCOPED_TRACE(split);
         ruvia::multipart_parser parser(options);
@@ -734,7 +739,10 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
             if (done) {
                 break;
             }
-            parser.feed(chunk);
+            // Simulate an I/O buffer being reused as soon as feed() returns.
+            std::ranges::copy(chunk, receive_buffer.begin());
+            parser.feed(std::string_view(receive_buffer).substr(0, chunk.size()));
+            std::ranges::fill(receive_buffer, '\0');
             for (;;) {
                 const auto result = parser.poll();
                 const auto* part = result.get_if<ruvia::multipart_stream_part>();
@@ -744,7 +752,7 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
                     break;
                 }
                 ASSERT_LT(index, bodies.size());
-                EXPECT_EQ(part->name(), "files");
+                EXPECT_EQ(part->name(), "file;list");
                 EXPECT_EQ(part->has_filename(), has_filenames[index]);
                 EXPECT_EQ(part->filename(), filenames[index]);
                 received.append(part->body());
@@ -758,6 +766,12 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
         EXPECT_TRUE(done);
         EXPECT_EQ(index, bodies.size());
     }
+
+    // Unlike the part body, both escaped parameter values belong to the part.
+    const auto escaped_part = std::move(parts->front());
+    std::ranges::fill(storage, '#');
+    EXPECT_EQ(escaped_part.name(), "file;list");
+    EXPECT_EQ(escaped_part.filename(), filenames.front());
 }
 
 TEST(Ruvia, multipart_parser_state_and_reset_parse_two_bodies_in_a_row) {

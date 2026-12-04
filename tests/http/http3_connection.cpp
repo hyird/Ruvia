@@ -1330,6 +1330,45 @@ TEST(Ruvia, http3_origin_drain_waits_for_queued_control_output) {
     ASSERT_EQ(peers.server_.acknowledge_output(server_control_stream, committed_bytes), ruvia::http3_transport_status::accepted);
 }
 
+TEST(Ruvia, http3_push_credit_preserves_following_request_priority_update) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    server.clear();
+
+    // Credit starts at zero and increases across the QUIC varint boundary.
+    // The server need not use the credit to accept it (RFC 9114 §7.2.7).
+    std::string control;
+    ruvia::test::append_http3_wire_frame(control, 0x0d, std::string_view("\0", 1));
+    std::string credit;
+    ruvia::test::append_quic_varint(credit, 64);
+    ruvia::test::append_http3_wire_frame(control, 0x0d, credit);
+    const auto split = control.size() - 1;
+    std::string priority;
+    ruvia::test::append_quic_varint(priority, 0);
+    priority.append("u=1, i");
+    ruvia::test::append_http3_wire_frame(control, 0xf0700, priority);
+    const std::string_view wire(control);
+    ASSERT_EQ(ruvia::test::receive_http3_wire(peers.server_, 2, wire.substr(0, split), false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(ruvia::test::receive_http3_wire(peers.server_, 2, wire.substr(split), false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(server.sequence_.empty());
+    const auto updated = peers.server_.stream_priority(0);
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(updated->urgency_.value(), 1);
+    EXPECT_TRUE(updated->incremental_);
+
+    ASSERT_TRUE(peers.send_request(4, {.authority_ = "example.test", .target_ = "/next"}, true, server));
+    ASSERT_EQ(server.headers_.size(), 1U);
+    EXPECT_EQ(server.headers_[0].stream_id_, 4U);
+    EXPECT_EQ(server.headers_[0].field(":path"), "/next");
+    EXPECT_TRUE(server.ended(4));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 4)));
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_TRUE(client.ended(4));
+}
+
 TEST(Ruvia, http3_priority_headers_and_priority_update_frames_reprioritize_streams) {
     ruvia::test::http3_peers peers;
     EXPECT_TRUE(peers.bind());

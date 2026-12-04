@@ -47,7 +47,7 @@ class operation_scope final {
 public:
     operation_scope() noexcept = default;
     ~operation_scope() {
-        close();
+        close_scope(true);
     }
 
     operation_scope(const operation_scope&) = delete;
@@ -113,6 +113,7 @@ private:
     struct drain_guard;
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
+    void close_scope(bool destroying) noexcept;
     void retire_cold_operations() noexcept;
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
@@ -125,7 +126,6 @@ private:
     const worker_ref* worker_{nullptr};
     std::coroutine_handle<> join_continuation_{};
     bool active_{true};
-    bool expiring_capabilities_{false};
     bool join_started_{false};
     bool join_complete_{false};
 };

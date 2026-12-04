@@ -1281,7 +1281,7 @@ std::optional<http_submit_status> http2_engine::local_request_admission_error() 
     if (!started_) {
         std::terminate();
     }
-    if (local_connection_state_.fatal_failure() != nullptr || peer_goaway_.has_value() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
+    if (local_connection_state_.fatal_failure() != nullptr || draining() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
         return http_submit_status::closed;
     }
     if (active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
@@ -1291,7 +1291,7 @@ std::optional<http_submit_status> http2_engine::local_request_admission_error() 
 }
 
 std::size_t http2_engine::available_local_request_streams(std::size_t local_limit) const noexcept {
-    if (draining() || local_request_admission_error().has_value()) {
+    if (local_request_admission_error().has_value()) {
         return 0;
     }
     auto limit = (std::min)(local_limit, static_cast<std::size_t>(local_settings_.max_concurrent_streams_));

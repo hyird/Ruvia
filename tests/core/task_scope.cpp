@@ -78,7 +78,7 @@ ruvia::task<void> observe_join(ruvia::task_scope::join_operation join, bool& com
     completed = true;
 }
 
-ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_scope>& primary, const bool& deferred_turn, bool& completed_after_node_release) {
+ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_scope>& primary, const bool& deferred_turn, bool& completed_after_node_release, ruvia::worker_signal& done) {
     bool caught = false;
     try {
         co_await primary->join();
@@ -87,27 +87,27 @@ ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_scope>& 
     }
     completed_after_node_release = caught && primary->size() == 0 && deferred_turn;
     primary.reset();
+    done.notify();
 }
 
 ruvia::task<void> verify_stop_callback_reentrant_join_waits_for_finish(ruvia::worker_ref worker_value, bool& success) {
     std::optional<ruvia::task_scope> primary(std::in_place, worker_value);
     ruvia::task_scope observer(worker_value);
+    ruvia::worker_signal done(worker_value);
     bool active_during_stop_callback = false;
     bool deferred_turn = false;
     bool completed_after_node_release = false;
     ruvia::stop_registration registration;
     primary->token().register_callback(registration, [&] {
         active_during_stop_callback = primary.has_value() && primary->size() == 1;
-        observer.spawn(join_and_destroy_on_failure(primary, deferred_turn, completed_after_node_release));
+        observer.spawn(join_and_destroy_on_failure(primary, deferred_turn, completed_after_node_release, done));
         // Work deferred before the join becomes ready must run before it resumes.
         EXPECT_TRUE(worker_value.defer_completion([&deferred_turn] {
             deferred_turn = true;
         }));
     });
     primary->spawn(fail());
-    while (primary.has_value()) {
-        static_cast<void>(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(1)));
-    }
+    co_await done.wait();
     co_await observer.join();
     success = active_during_stop_callback && completed_after_node_release && !primary.has_value();
 }
@@ -175,6 +175,39 @@ ruvia::task<void> verify_failure_cancels_sibling(ruvia::worker_ref worker) {
     EXPECT_TRUE(stopped);
     EXPECT_TRUE(children.empty());
     EXPECT_TRUE(children.stop_requested());
+}
+
+ruvia::task<void> verify_stop_callback_starts_child(ruvia::worker_ref worker) {
+    ruvia::task_scope children(worker);
+    ruvia::worker_signal wake(worker);
+    bool suspended_child_saw_stop = false;
+    bool immediate_child_saw_stop = false;
+    auto wait_for_callback = [](ruvia::worker_signal& signal, ruvia::stop_token token, bool& saw_stop) -> ruvia::task<void> {
+        co_await signal.wait();
+        saw_stop = token.stop_requested();
+    };
+    auto fail_immediately = [](ruvia::stop_token token, bool& saw_stop) -> ruvia::task<void> {
+        saw_stop = token.stop_requested();
+        co_await fail();
+    };
+    children.spawn(wait_for_callback(wake, children.token(), suspended_child_saw_stop));
+    auto registration = children.token().register_callback([&] {
+        wake.notify();
+        children.spawn(fail_immediately(children.token(), immediate_child_saw_stop));
+    });
+
+    children.request_stop();
+    EXPECT_TRUE(immediate_child_saw_stop);
+    EXPECT_FALSE(suspended_child_saw_stop);
+    EXPECT_EQ(children.size(), 2U);
+    try {
+        co_await children.join();
+        ADD_FAILURE() << "join did not propagate the child failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "child failed");
+    }
+    EXPECT_TRUE(suspended_child_saw_stop);
+    EXPECT_TRUE(children.empty());
 }
 
 ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
@@ -546,4 +579,11 @@ TEST(Ruvia, TaskScopeFailureCancelsAndJoinsSuspendedSibling) {
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_failure_cancels_sibling(loop.worker()));
+}
+
+TEST(Ruvia, TaskScopeStopCallbackCanStartAnImmediatelyFailingChild) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_stop_callback_starts_child(loop.worker()));
 }

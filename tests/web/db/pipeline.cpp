@@ -425,6 +425,146 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array octets{
+        std::byte{0x00}, std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}, std::byte{0x55}, std::byte{0x76}, std::byte{0x77},
+        std::byte{0x88}, std::byte{0x99}, std::byte{0xaa}, std::byte{0xbb}, std::byte{0xcc}, std::byte{0xdd}, std::byte{0xee}, std::byte{0xff}
+    };
+    constexpr uuid known{octets};
+    constexpr uuid nil{};
+    constexpr std::string_view canonical = "00112233-4455-7677-8899-aabbccddeeff";
+    constexpr std::string_view nil_text = "00000000-0000-0000-0000-000000000000";
+    constexpr std::string_view alternate = "{00112233-4455-7677-8899-AABBCCDDEEFF}";
+    constexpr std::array<std::string_view, 6> names{"id", "wire", "ip", "subnet", "mac", "mac8"};
+    constexpr std::array<std::array<std::optional<std::string_view>, 4>, 3> networks{{
+        {"127.0.0.42", "127.0.0.0/24", "08:00:2b:01:02:03", "08:00:2b:ff:fe:01:02:03"},
+        {"2001:db8::cafe/64", "2001:db8::/48", "fe:dc:ba:98:76:54", "fe:dc:ba:98:76:54:32:10"},
+        {},
+    }};
+    constexpr std::string_view select =
+        "WITH samples(pos, id, ip, subnet, mac, mac8) AS (VALUES "
+        "(1, $1::uuid, '127.0.0.42'::inet, '127.0.0.0/24'::cidr, '08-00-2B-01-02-03'::macaddr, '08-00-2B-01-02-03'::macaddr8), "
+        "(2, $2::uuid, '2001:0DB8:0:0:0:0:0:CAFE/64', '2001:0DB8:0:0::/48', 'FE:DC:BA:98:76:54', 'FE:DC:BA:98:76:54:32:10'), "
+        "(3, NULL, NULL, NULL, NULL, NULL)) "
+        "SELECT id, uuid_send(id) AS wire, ip, subnet, mac, mac8 FROM samples WHERE $3::integer <> 0 ORDER BY pos * $3";
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.is_null(), !expected);
+            EXPECT_EQ(field.value(), expected);
+            const auto raw = field.bytes();
+            ASSERT_EQ(raw.has_value(), expected.has_value());
+            if (expected) {
+                EXPECT_TRUE(std::ranges::equal(*raw, as_bytes(*expected)));
+            }
+        };
+        const auto check_row = [&](const db_row& row, std::size_t network, std::optional<uuid> expected, std::optional<std::string_view> text) {
+            SCOPED_TRACE(network);
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            check_text(row["id"], text);
+            const auto mapped = row["id"].as<uuid>();
+            EXPECT_EQ(mapped, expected);
+            const auto& wire = row["wire"];
+            EXPECT_EQ(wire.type(), expected ? db_value_type::bytes : db_value_type::null);
+            const auto raw = wire.bytes();
+            ASSERT_EQ(raw.has_value(), expected.has_value());
+            if (expected) {
+                EXPECT_TRUE(std::ranges::equal(*raw, expected->bytes()));
+            }
+            for (std::size_t column = 0; column < networks[network].size(); ++column) {
+                const auto& field = row[names[column + 2]];
+                const auto address = networks[network][column];
+                check_text(field, address);
+                EXPECT_EQ(field.as<std::string>(), address);
+            }
+        };
+
+        (void)co_await db.execute("SET bytea_output = 'hex'");
+        const auto original = co_await db.query(select, known, nil, 1);
+        EXPECT_TRUE(std::ranges::equal(original.column_names(), names));
+        EXPECT_EQ(original.size(), 3U);
+        if (original.size() != 3) {
+            co_return;
+        }
+        check_row(original[0], 0, known, canonical);
+        check_row(original[1], 1, nil, nil_text);
+        check_row(original[2], 2, std::nullopt, std::nullopt);
+
+        (void)co_await db.execute("SET bytea_output = 'escape'");
+        for (const int order : {1, -1}) {
+            const db_value first = order == 1 ? db_value(nil) : db_value(nullptr);
+            const db_value second = order == 1 ? db_value(known) : db_value(alternate);
+            const auto rows = co_await db.query(select, first, second, order);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), 3U);
+            if (rows.size() == 3) {
+                if (order == 1) {
+                    check_row(rows[0], 0, nil, nil_text);
+                } else {
+                    check_row(rows[2], 0, std::nullopt, std::nullopt);
+                }
+                check_row(rows[1], 1, known, canonical);
+                check_row(rows[order == 1 ? 2 : 0], 2, std::nullopt, std::nullopt);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(select, nullptr, alternate, -1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        auto row = co_await stream.read();
+        if (!row) {
+            ADD_FAILURE() << "Missing first streamed row";
+            co_return;
+        }
+        check_row(*row, 2, std::nullopt, std::nullopt);
+        row = co_await stream.read();
+        if (!row) {
+            ADD_FAILURE() << "Missing second streamed row";
+            co_return;
+        }
+        check_row(*row, 1, known, canonical);
+        const auto owned_id = (*row)["id"].as<uuid>();
+        const auto owned_wire = (*row)["wire"].as<bytes>();
+        const auto owned_address = (*row)["ip"].as<std::string>();
+        row = co_await stream.read();
+        if (!row) {
+            ADD_FAILURE() << "Missing third streamed row";
+            co_return;
+        }
+        check_row(*row, 0, std::nullopt, std::nullopt);
+        EXPECT_FALSE(co_await stream.read());
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        EXPECT_EQ(owned_id, known);
+        EXPECT_TRUE(owned_wire && std::ranges::equal(owned_wire->view(), octets));
+        EXPECT_EQ(owned_address, networks[1][0]);
+
+        const auto empty = co_await db.query(select, nil, known, 0);
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        check_row(original[0], 0, known, canonical);
+        check_row(original[1], 1, nil, nil_text);
+    });
+}
+
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {
     using namespace ruvia;
     using pipeline_test::peer_type;

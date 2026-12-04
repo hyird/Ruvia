@@ -69,6 +69,8 @@ RUVIA_REDIS_ENTITY(test_redis_unsigned_pk_user, "upk_users", RUVIA_REDIS_COLUMN(
 
 RUVIA_REDIS_ENTITY(test_redis_signed_pk_user, "spk_users", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string));
 
+RUVIA_REDIS_ENTITY(redis_search_page_row, "search-page", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double));
+
 class redis_test_worker final {
 public:
     explicit redis_test_worker(asio::io_context& io_context) :
@@ -567,6 +569,93 @@ TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
         }
         EXPECT_EQ((co_await repository.delete_by_id(id)).affected_entities(), 1U);
         EXPECT_EQ((co_await repository.update_by_id(id, changes)).affected_entities(), 0U);
+        co_await repository.drop_index();
+    });
+}
+
+TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
+    const auto mapping = ruvia::redis_search_mapping::create<redis_search_page_row>({
+        .indexes_ = {
+            {.column_ = "role", .kind_ = redis_index_kind::tag, .sortable_ = true},
+            {.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true},
+        },
+    });
+    with_live_redis_repository([&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto role = redis_search_page_row::column<"role">();
+        constexpr auto score = redis_search_page_row::column<"score">();
+        const auto id_of = [](const redis_search_page_row& row) {
+            return row.get<"id">().view();
+        };
+        const auto executor = connected.redis();
+        const auto repository = executor.repository<redis_search_page_row>(mapping);
+        co_await repository.create_index();
+
+        constexpr std::array<std::string_view, 5> ids{"z", "a", "b", "c", "d"};
+        constexpr std::string_view old_name = "Original name retained in the first search result";
+        constexpr std::string_view new_name = "Updated name returned by the next search query";
+        for (const auto id : ids) {
+            redis_search_page_row row;
+            row.set<"id">(id).set<"name">(old_name).set<"score">(id == ids.front() ? 1.0 : 2.0);
+            if (id != ids[2]) {
+                row.set<"role">(id == ids[1] ? "" : "Editor");
+            }
+            EXPECT_EQ((co_await repository.insert(row)).affected_entities(), 1U);
+        }
+
+        for (const auto& order : {score.asc(), score.desc(), role.asc(), role.desc()}) {
+            const auto all = co_await repository.find({.order_ = order, .limit_ = ids.size()});
+            EXPECT_TRUE(std::ranges::is_permutation(all, ids, {}, id_of));
+            for (std::size_t offset = 0; offset < ids.size(); offset += 2) {
+                const auto [page, count] = co_await repository.find_and_count({.order_ = order, .offset_ = offset, .limit_ = 2});
+                const auto size = (std::min)(ids.size() - offset, std::size_t{2});
+                EXPECT_EQ(count, ids.size());
+                EXPECT_EQ(page.size(), size);
+                if (all.size() == ids.size()) {
+                    EXPECT_TRUE(std::ranges::equal(page, all.rows().subspan(offset, size), {}, id_of, id_of)) << "offset " << offset;
+                }
+            }
+        }
+
+        const auto [empty_roles, empty_count] = co_await repository.find_and_count({.where_ = role == "", .order_ = role.asc(), .limit_ = 1});
+        EXPECT_EQ(empty_count, 1U);
+        EXPECT_EQ(empty_roles.size(), 1U);
+        if (!empty_roles.empty()) {
+            const auto& row = empty_roles.front();
+            EXPECT_EQ(row.get<"id">().view(), ids[1]);
+            EXPECT_TRUE(row.has_value<"role">() && row.get<"role">().empty());
+        }
+        const auto [null_roles, null_count] = co_await repository.find_and_count({.where_ = role.is_null(), .limit_ = 1});
+        EXPECT_EQ(null_count, 1U);
+        EXPECT_EQ(null_roles.size(), 1U);
+        if (!null_roles.empty()) {
+            const auto& row = null_roles.front();
+            EXPECT_EQ(row.get<"id">().view(), ids[2]);
+            EXPECT_TRUE(row.is_null<"role">());
+        }
+        EXPECT_EQ(co_await repository.count({.where_ = score == 2.0}), 4U);
+
+        // Native HSET updates the indexed NUMERIC value and an unindexed
+        // projection in the existing entity hash, without the ORM write script.
+        EXPECT_EQ(co_await executor.hset("ruvia:orm:7365617263682d70616765:a", "score", "3.5", "name", new_name), 0);
+        EXPECT_EQ(co_await repository.count({.where_ = score == 2.0}), 3U);
+        EXPECT_EQ(co_await repository.count({.where_ = score == 3.5}), 1U);
+        const auto first = co_await repository.find_first({.order_ = score.desc()});
+        EXPECT_TRUE(first.has_value());
+        if (first) {
+            EXPECT_EQ(first->get<"id">().view(), ids[1]);
+            EXPECT_EQ(first->get<"name">(), new_name);
+            EXPECT_EQ(first->get<"score">(), 3.5);
+            EXPECT_TRUE(first->has_value<"role">() && first->get<"role">().empty());
+        }
+        // Later writes must not change an already materialized projection.
+        if (!empty_roles.empty()) {
+            EXPECT_EQ(empty_roles.front().get<"name">(), old_name);
+            EXPECT_EQ(empty_roles.front().get<"score">(), 2.0);
+        }
+
+        for (const auto id : ids) {
+            EXPECT_EQ((co_await repository.delete_by_id(id)).affected_entities(), 1U);
+        }
         co_await repository.drop_index();
     });
 }

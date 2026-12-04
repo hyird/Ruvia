@@ -634,6 +634,27 @@ TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
     EXPECT_EQ(expired, 1);
 }
 
+TEST(Ruvia, scoped_operation_dropping_cold_frame_can_close_scope) {
+    ruvia::operation_scope scope;
+    payload_counter resource;
+    int retired = 0;
+    int expired = 0;
+    bool premature_expiry = false;
+    std::size_t bytes_at_expire = std::numeric_limits<std::size_t>::max();
+    test_scoped_capability capability(scope, expired, &resource, &bytes_at_expire);
+    auto sibling = scope.attach(ruvia::test::scoped_operation_tests::cold_with_reentrant_close(ruvia::test::scoped_operation_tests::closing_frame_input(tracked_payload(1024, 'a', &resource), scope, retired, expired, premature_expiry)));
+    {
+        auto dropped = scope.attach(ruvia::test::scoped_operation_tests::cold_with_reentrant_close(ruvia::test::scoped_operation_tests::closing_frame_input(tracked_payload(1024, 'b', &resource), scope, retired, expired, premature_expiry)));
+    }
+    EXPECT_FALSE(scope.active());
+    EXPECT_FALSE(scope.has_pending_operations());
+    EXPECT_FALSE(sibling.valid());
+    EXPECT_EQ(retired, 2);
+    EXPECT_EQ(expired, 1);
+    EXPECT_FALSE(premature_expiry);
+    EXPECT_EQ(bytes_at_expire, 0U);
+}
+
 TEST(Ruvia, scoped_operation_scope_close_allows_retiring_frame_to_drop_its_task) {
     ruvia::operation_scope scope;
     payload_counter resource;

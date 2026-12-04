@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1004,6 +1005,115 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
                 EXPECT_EQ(after.front()[1].as<unsigned int>(), *start + 12);  // Both modes for each of the six queries.
             }
         }
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_nul_payloads (id INT PRIMARY KEY, "
+            "body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, payload BLOB)");
+
+        // Both widths share more than the initial stream buffer, with a NUL
+        // before that boundary and distinct suffixes after it.
+        const auto prefix = std::string(255, 'p') + '\0' + "suffix:";
+        const auto text = prefix + "\xC3\xA9";
+        const auto binary = prefix + '\xff';
+        const auto wide_text = prefix + std::string(36 * 1024, 't') + '\0' + "end";
+        const auto wide_binary = prefix + std::string(36 * 1024, '\xff') + '\0';
+        struct payload_row final {
+            std::optional<std::string_view> text_;
+            std::optional<std::string_view> binary_;
+        };
+        constexpr std::string_view empty;
+        const std::array payloads{
+            payload_row{text, binary},
+            payload_row{wide_text, wide_binary},
+            payload_row{empty, empty},
+            payload_row{empty, empty},
+            payload_row{std::nullopt, binary},
+            payload_row{text, std::nullopt},
+        };
+        const auto as_bytes = [](std::string_view value) {
+            return std::as_bytes(std::span(value));
+        };
+        constexpr std::string_view insert = "INSERT INTO prepared_nul_payloads VALUES (?, ?, ?)";
+        for (std::size_t id = 0; id < payloads.size(); ++id) {
+            const auto& [body, blob] = payloads[id];
+            (void)co_await db.execute(insert, id, body ? db_value(*body) : db_value(nullptr), blob ? db_value(as_bytes(*blob)) : db_value(nullptr));
+        }
+
+        constexpr std::array<std::string_view, 3> names{"row_key", "body_alias", "payload_alias"};
+        const auto check_row = [&](const db_row& row, std::size_t id) {
+            SCOPED_TRACE(id);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            EXPECT_EQ(row["row_key"].as<std::size_t>(), id);
+            const auto& expected = payloads[id];
+            EXPECT_EQ(row["body_alias"].type(), expected.text_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(row["body_alias"].value(), expected.text_);
+            const auto& blob = row["payload_alias"];
+            EXPECT_EQ(blob.type(), expected.binary_ ? db_value_type::bytes : db_value_type::null);
+            const auto raw = blob.bytes();
+            if (expected.binary_) {
+                EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*expected.binary_)));
+            } else {
+                EXPECT_FALSE(raw);
+            }
+        };
+        constexpr std::string_view select =
+            "SELECT id AS row_key, body AS body_alias, payload AS payload_alias "
+            "FROM prepared_nul_payloads WHERE id >= ? AND id < ? ORDER BY id";
+
+        const auto buffered = co_await db.query(select, std::size_t{0}, payloads.size());
+        EXPECT_TRUE(std::ranges::equal(buffered.column_names(), names));
+        EXPECT_EQ(buffered.size(), payloads.size());
+        for (std::size_t id = 0; id < std::min(buffered.size(), payloads.size()); ++id) {
+            check_row(buffered[id], id);
+        }
+
+        auto streamed = co_await db.query_stream(select, std::size_t{0}, payloads.size());
+        EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
+        for (std::size_t id = 0; id < payloads.size(); ++id) {
+            const auto row = co_await streamed.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before row " << id;
+                break;
+            }
+            check_row(*row, id);
+        }
+        if (streamed.active()) {
+            EXPECT_FALSE(co_await streamed.read());
+        }
+        EXPECT_FALSE(streamed.active());
+        EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
+
+        auto partial = co_await db.query_stream(select, std::size_t{1}, payloads.size());
+        if (const auto row = co_await partial.read()) {
+            check_row(*row, 1);
+        } else {
+            ADD_FAILURE() << "Missing wide row before early close";
+        }
+        co_await partial.close();
+        EXPECT_FALSE(partial.active());
+        EXPECT_TRUE(std::ranges::equal(partial.column_names(), names));
+
+        // The same session must still have its temporary table and the
+        // same prepared query must return two non-NULL zero-length values.
+        const auto narrow = co_await db.query(select, std::size_t{2}, std::size_t{4});
+        EXPECT_EQ(narrow.size(), 2U);
+        for (std::size_t i = 0; i < std::min(narrow.size(), std::size_t{2}); ++i) {
+            check_row(narrow[i], 2 + i);
+        }
+        if (buffered.size() > 1) {
+            check_row(buffered[1], 1);
+        }
+        const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_close', 'Com_stmt_execute', 'Com_stmt_prepare')");
+        // Both streams close their handles, while both buffered SELECTs
+        // reuse one. The INSERT has three different parameter type signatures.
+        EXPECT_EQ(mariadb_statement_test::values(status),
+            (std::vector<std::optional<std::string>>{"Com_stmt_close", "2", "Com_stmt_execute", std::to_string(payloads.size() + 4), "Com_stmt_prepare", "6"}));
     });
 }
 
