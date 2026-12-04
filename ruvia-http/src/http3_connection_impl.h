@@ -166,7 +166,7 @@ public:
         detail::http3_received_data_ledger* ledger_;
     };
 
-    impl(http_connection_role role, const http3_connection_options& options);
+    impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit);
     ~impl();
     impl(const impl&) = delete;
     impl& operator=(const impl&) = delete;

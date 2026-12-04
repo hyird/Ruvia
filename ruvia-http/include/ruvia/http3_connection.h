@@ -505,6 +505,7 @@ public:
     // anything is published; the core owns the framing fields. A head that
     // leaves the stream open installs a pull source that submit_data() and
     // the finishing calls resume without retaining caller views.
+    // closed: the connection failed or is draining.
     // invalid_state: not a client, not a client bidirectional stream, or a
     // head was already submitted on it. invalid_message: the request cannot
     // be sent as HTTP/3. Extended CONNECT returns peer_settings_pending
@@ -658,7 +659,7 @@ private:
     [[nodiscard]] bool events_pending() const noexcept;
     void rethrow_if_failed();
     class impl;
-    explicit http3_connection(http_connection_role role, const http3_connection_options& options);
+    http3_connection(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit);
     std::unique_ptr<impl> impl_;
 };
 

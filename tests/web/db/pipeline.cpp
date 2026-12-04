@@ -565,6 +565,161 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array<std::string_view, 3> names{"span", "clock", "zoned"};
+    struct style_sample final {
+        std::string_view name_;
+        std::array<std::string_view, 8> finite_;
+    };
+    constexpr std::array styles{
+        style_sample{
+            "postgres",
+            {
+                "1 year 2 mons 3 days 04:05:06.123456",
+                "-1 years -2 mons -3 days -04:05:06.123456",
+                "-1 years -2 mons +3 days -04:05:06.000001",
+                "1 year 2 mons -3 days +04:05:06.000001",
+                "00:00:00",
+                "00:00:01.235",
+                "-00:00:00.000001",
+                "49:00:00.000001",
+            },
+        },
+        style_sample{
+            "postgres_verbose",
+            {
+                "@ 1 year 2 mons 3 days 4 hours 5 mins 6.123456 secs",
+                "@ 1 year 2 mons 3 days 4 hours 5 mins 6.123456 secs ago",
+                "@ 1 year 2 mons -3 days 4 hours 5 mins 6.000001 secs ago",
+                "@ 1 year 2 mons -3 days 4 hours 5 mins 6.000001 secs",
+                "@ 0",
+                "@ 1.235 secs",
+                "@ 0.000001 secs ago",
+                "@ 49 hours 0.000001 secs",
+            },
+        },
+        style_sample{
+            "sql_standard",
+            {
+                "+1-2 +3 +4:05:06.123456",
+                "-1-2 -3 -4:05:06.123456",
+                "-1-2 +3 -4:05:06.000001",
+                "+1-2 -3 +4:05:06.000001",
+                "0",
+                "0:00:01.235",
+                "-0:00:00.000001",
+                "49:00:00.000001",
+            },
+        },
+        style_sample{
+            "iso_8601",
+            {
+                "P1Y2M3DT4H5M6.123456S",
+                "P-1Y-2M-3DT-4H-5M-6.123456S",
+                "P-1Y-2M3DT-4H-5M-6.000001S",
+                "P1Y2M-3DT4H5M6.000001S",
+                "PT0S",
+                "PT1.235S",
+                "PT-0.000001S",
+                "PT49H0.000001S",
+            },
+        },
+    };
+    constexpr std::array<std::array<std::string_view, 2>, 3> clocks{{
+        {"24:00:00", "24:00:00-03:30"},
+        {"23:59:59.999999", "23:59:59.999999-15:59:59"},
+        {"00:00:00.000001", "00:00:00.000001+05:30:45"},
+    }};
+    constexpr std::array<std::string_view, 2> infinities{"infinity", "-infinity"};
+    constexpr std::string_view select =
+        "WITH samples(pos, span, clock, zoned) AS (VALUES "
+        "(0, '1 year 2 mons 3 days 04:05:06.123456'::interval, '23:59:59.999999'::time(3), '24:00:00-03:30'::timetz), "
+        "(1, '-1 year -2 mons -3 days -04:05:06.123456'::interval, '23:59:59.999999'::time, '23:59:59.999999-15:59:59'::timetz), "
+        "(2, '-1 year -2 mons +3 days -04:05:06.000001'::interval, '00:00:00.000001'::time, '00:00:00.000001+05:30:45'::timetz), "
+        "(3, '+1 year +2 mons -3 days +04:05:06.000001'::interval, NULL, NULL), "
+        "(4, '0'::interval, NULL, NULL), (5, '1.234567 seconds'::interval(3), NULL, NULL), "
+        "(6, '-0.000001 seconds'::interval, NULL, NULL), (7, '49:00:00.000001'::interval, NULL, NULL), "
+        "(8, $1::interval, NULL, NULL), (9, $2::interval, NULL, NULL), (10, NULL, NULL, NULL)) "
+        "SELECT span, clock, zoned FROM samples ORDER BY pos * $3::integer";
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
+        const bool has_infinite_interval = version.front()["version"].as<int>().value() >= 170000;
+        const db_value positive = has_infinite_interval ? db_value(infinities[0]) : db_value(nullptr);
+        const db_value negative = has_infinite_interval ? db_value(infinities[1]) : db_value(nullptr);
+        const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.is_null(), !expected);
+            EXPECT_EQ(field.value(), expected);
+            EXPECT_EQ(field.as<std::string>(), expected);
+            const auto raw = field.bytes();
+            ASSERT_EQ(raw.has_value(), expected.has_value());
+            if (expected) {
+                EXPECT_TRUE(std::ranges::equal(*raw, as_bytes(*expected)));
+            }
+        };
+        for (const auto& style : styles) {
+            SCOPED_TRACE(style.name_);
+            (void)co_await db.query("SELECT set_config('IntervalStyle', $1, false)", style.name_);
+            const auto check_row = [&](const db_row& row, std::size_t pos) {
+                SCOPED_TRACE(pos);
+                EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+                std::optional<std::string_view> span;
+                if (pos < style.finite_.size()) {
+                    span = style.finite_[pos];
+                } else if (const auto index = pos - style.finite_.size(); has_infinite_interval && index < infinities.size()) {
+                    span = infinities[index];
+                }
+                check_text(row["span"], span);
+                check_text(row["clock"], pos < clocks.size() ? std::optional{clocks[pos][0]} : std::nullopt);
+                check_text(row["zoned"], pos < clocks.size() ? std::optional{clocks[pos][1]} : std::nullopt);
+            };
+            const auto row_count = style.finite_.size() + infinities.size() + 1;
+            const auto rows = co_await db.query(select, positive, negative, 1);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), row_count);
+            if (rows.size() == row_count) {
+                for (std::size_t pos = 0; pos < row_count; ++pos) {
+                    check_row(rows[pos], pos);
+                }
+            }
+
+            auto stream = co_await db.query_stream(select, positive, negative, -1);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t pos = row_count; pos > 0; --pos) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Missing streamed temporal row " << pos - 1;
+                    co_return;
+                }
+                check_row(*row, pos - 1);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {
     using namespace ruvia;
     using pipeline_test::peer_type;

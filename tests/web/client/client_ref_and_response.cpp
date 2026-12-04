@@ -348,6 +348,89 @@ TEST(Ruvia, http_client_response_and_body_moved_from_throw_logic_error) {
     }
 }
 
+// RFC 9110 §§10.2.2, 15.4: automatic following is optional. The client
+// leaves non-followed responses readable and resolves absolute Locations
+// independently of the path and query of the original request.
+TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_absolute_paths) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    constexpr std::string_view source_target = "/start?old=1";
+    struct redirect_case final {
+        std::uint16_t status_;
+        std::optional<std::string_view> location_suffix_;
+        std::string_view response_body_;
+        std::string_view next_target_;
+    };
+    constexpr redirect_case cases[]{
+        {300, "/preferred", "text/plain /preferred\ntext/html /alternate\n", {}},
+        {305, "/preferred", "Use Proxy", {}},
+        {306, "/preferred", "Reserved", {}},
+        {399, "/preferred", "Unrecognized redirect", {}},
+        {308, std::nullopt, "The resource has moved to /preferred.", {}},
+        {308, "", "", "/"},
+        {308, "?", "", "/?"},
+        {308, "?sort=name%2Fid&empty=", "", "/?sort=name%2Fid&empty="},
+    };
+    const auto exchange = [&](std::string_view target, std::string_view response) -> asio::awaitable<void> {
+        auto socket = co_await peer.async_accept(asio::use_awaitable);
+        std::string request;
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_EQ(std::string_view(request).substr(0, request.find("\r\n")), "GET " + std::string(target) + " HTTP/1.1");
+        co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
+    };
+    const auto serve = [&]() -> asio::awaitable<void> {
+        for (const auto& test : cases) {
+            std::string response = "HTTP/1.1 " + std::to_string(test.status_) + " \r\n";
+            if (test.location_suffix_) {
+                response.append("Location: ").append(base_url).append(*test.location_suffix_).append("\r\n");
+            }
+            response.append("Content-Length: ").append(std::to_string(test.response_body_.size())).append("\r\nConnection: close\r\n\r\n").append(test.response_body_);
+            co_await exchange(source_target, response);
+            if (!test.next_target_.empty()) {
+                co_await exchange(test.next_target_, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded");
+            }
+        }
+    };
+    std::exception_ptr peer_failure;
+    asio::co_spawn(io, serve(), [&](std::exception_ptr error) {
+        peer_failure = error;
+    });
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            for (const auto& test : cases) {
+                SCOPED_TRACE(test.status_);
+                SCOPED_TRACE(test.next_target_);
+                auto response = co_await client.ref().get(source_target).send();
+                const auto body = co_await response.collect_body();
+                if (test.next_target_.empty()) {
+                    EXPECT_EQ(response.received_status().value(), test.status_);
+                    const auto location = test.location_suffix_ ? std::optional(base_url + std::string(*test.location_suffix_)) : std::nullopt;
+                    EXPECT_EQ(response.header("location"), location);
+                    EXPECT_EQ(body.text(), test.response_body_);
+                } else {
+                    EXPECT_TRUE(response.status() == ruvia::http_status::ok);
+                    EXPECT_EQ(body.text(), "landed");
+                }
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        peer.close();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+    if (peer_failure) {
+        std::rethrow_exception(peer_failure);
+    }
+}
+
 RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, ruvia::string, RUVIA_MIN_BYTES(5, "body too short")));
 RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, ruvia::string));
 

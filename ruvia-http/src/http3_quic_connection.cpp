@@ -178,7 +178,7 @@ public:
         max_pending_datagram_bytes_(options.max_pending_datagram_bytes_),
         memory_table_(detail::make_c_library_mem_table<ngtcp2_mem>(memory_)),
         http3_options_(resolve_http3_options(options, return_received_data_credit, this)),
-        http3_(role == http_connection_role::client ? http3_connection::client(http3_options_) : http3_connection::server(http3_options_)) {
+        http3_(role, http3_options_, options.initial_max_streams_bidi_) {
         ngtcp2_ccerr_default(&close_error_);
         const bool server = role == http_connection_role::server;
         if (options.max_udp_payload_size_ == 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.empty()) || options.active_connection_id_limit_ < 2) {
@@ -610,7 +610,7 @@ bool http3_quic_connection::http3_started() const noexcept {
 }
 
 std::optional<http_stream_id> http3_quic_connection::open_request_stream() {
-    if (impl_->role_ != http_connection_role::client || !impl_->http3_started_ || impl_->state_ != impl::close_state::open || ngtcp2_conn_get_streams_bidi_left2(impl_->connection_) == 0) {
+    if (impl_->role_ != http_connection_role::client || !impl_->http3_started_ || impl_->state_ != impl::close_state::open || impl_->http3_.draining() || ngtcp2_conn_get_streams_bidi_left2(impl_->connection_) == 0) {
         return std::nullopt;
     }
     std::int64_t stream_id = -1;

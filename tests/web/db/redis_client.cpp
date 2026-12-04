@@ -490,6 +490,76 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
     });
 }
 
+TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:bitmap:range";
+        constexpr std::string_view expected_bytes("\x01\x81\0\x80", 4);
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ((co_await redis.command("GETBIT", key, "7")).integer(), 0);
+        EXPECT_FALSE(co_await redis.exists(key));
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "7", "1")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "1")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "15", "1")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "24", "1")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "0")).integer(), 1);
+        EXPECT_EQ((co_await redis.command("GETBIT", key, "8")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("GETBIT", key, "7")).integer(), 1);
+        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "1")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("GETBIT", key, "32")).integer(), 0);
+
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key)).integer(), 4);
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1")).integer(), 3);
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1", "BYTE")).integer(), 3);
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1", "BIT")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "7", "8", "BIT")).integer(), 2);
+        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "-8", "-8", "BIT")).integer(), 1);
+        const auto bytes = co_await redis.command("GET", key);
+        EXPECT_EQ(bytes.string(), expected_bytes);
+        (void)co_await redis.del(key);
+    });
+}
+
+TEST(Ruvia, redis_bitfield_signed_values_and_overflow_slots_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using ruvia::redis_value;
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:bitmap:fields";
+        constexpr std::string_view expected_bytes("\0\0\x80", 3);
+        (void)co_await redis.del(key);
+
+        auto transaction = redis.transaction();
+        // A failed increment leaves both the field and its position in the reply intact.
+        transaction.command("BITFIELD", key, "SET", "i8", "7", "-1", "SET", "i8", "#2", "127", "OVERFLOW", "FAIL", "INCRBY", "i8", "#2", "1", "GET", "i8", "#2", "INCRBY", "i8", "7", "-128", "GET", "i8", "7", "INCRBY", "i8", "7", "1", "OVERFLOW", "WRAP", "INCRBY", "i8", "#2", "1");
+        transaction.command("BITFIELD_RO", key, "GET", "i64", "16", "GET", "i8", "#3").strlen(key).get(key);
+        const auto [writes, reads, length, bytes] = co_await std::move(transaction).exec_as<redis_value, redis_value, std::int64_t, std::optional<std::string>>();
+        (void)co_await redis.del(key);
+
+        const auto slots = writes.array();
+        constexpr std::array<std::optional<std::int64_t>, 8> expected_slots{0, 0, std::nullopt, 127, std::nullopt, -1, 0, -128};
+        EXPECT_EQ(slots.size(), expected_slots.size());
+        for (std::size_t index = 0; index < slots.size() && index < expected_slots.size(); ++index) {
+            SCOPED_TRACE(index);
+            if (expected_slots[index]) {
+                EXPECT_EQ(slots[index].integer(), *expected_slots[index]);
+            } else {
+                EXPECT_TRUE(slots[index].is_null());
+            }
+        }
+
+        // The signed read pads its tail with zeros without extending the key.
+        const auto fields = reads.array();
+        EXPECT_EQ(fields.size(), 2);
+        if (fields.size() == 2) {
+            EXPECT_EQ(fields[0].integer(), (std::numeric_limits<std::int64_t>::min)());
+            EXPECT_EQ(fields[1].integer(), 0);
+        }
+        EXPECT_EQ(length, 3);
+        EXPECT_EQ(bytes, std::optional<std::string>(expected_bytes));
+    });
+}
+
 TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -457,6 +457,133 @@ TEST(Ruvia, stop_group_propagates_nested_sources) {
     EXPECT_EQ(calls, 1);
 }
 
+TEST(Ruvia, stop_group_replacement_observes_stop_requested_during_unsubscribe_on_worker) {
+    asio::io_context context;
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    ruvia::stop_source upstream;
+    ruvia::stop_source inner_alternate;
+    ruvia::stop_source outer_alternate;
+    ruvia::stop_group inner{upstream.token(), inner_alternate.token()};
+    ruvia::stop_group outer{inner.token(), outer_alternate.token()};
+    const auto precursor = inner.token();
+    const auto token = outer.token();
+
+    struct stop_on_retirement final {
+        ruvia::stop_source& upstream_;
+
+        ~stop_on_retirement() {
+            upstream_.request_stop();
+        }
+    };
+
+    const auto posted = worker.post([&] {
+        int subscriber_calls = 0;
+        auto subscriber = token.register_callback([&] {
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_TRUE(upstream.stop_requested());
+            EXPECT_TRUE(precursor.stop_requested());
+            EXPECT_TRUE(token.stop_requested());
+            EXPECT_FALSE(inner_alternate.stop_requested());
+            EXPECT_FALSE(outer_alternate.stop_requested());
+            ++subscriber_calls;
+        });
+        int replacement_calls = 0;
+        ruvia::stop_registration registration;
+        auto retirement = std::make_unique<stop_on_retirement>(upstream);
+        token.register_callback(registration, [retirement = std::move(retirement)] {
+            ADD_FAILURE() << "unsubscribe must remove the old callback before retiring its captures";
+        });
+
+        // Retiring the old callback cancels the entire chain before the new
+        // callback is registered. The new callback must run before this returns.
+        token.register_callback(registration, [&] {
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_EQ(subscriber_calls, 1);
+            ++replacement_calls;
+        });
+        EXPECT_FALSE(subscriber.registered());
+        EXPECT_FALSE(registration.registered());
+        EXPECT_EQ(replacement_calls, 1);
+
+        inner_alternate.request_stop();
+        outer_alternate.request_stop();
+        EXPECT_EQ(subscriber_calls, 1);
+        EXPECT_EQ(replacement_calls, 1);
+        attachment.request_stop();
+    });
+    ASSERT_TRUE(posted.accepted());
+    attachment.run();
+}
+
+TEST(Ruvia, stop_group_worker_can_replace_pending_subscriber_during_foreign_stop) {
+    asio::io_context context;
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    ruvia::stop_source upstream;
+    ruvia::stop_source alternate;
+    ruvia::stop_group group{upstream.token(), alternate.token()};
+    const auto token = group.token();
+
+    std::barrier callback_entered(2);
+    std::barrier finish_callback(2);
+    std::optional<std::size_t> running;
+    std::array<int, 2> original_calls{};
+    std::array<ruvia::stop_registration, 2> subscribers;
+    const auto subscribe = [&](std::size_t index) {
+        token.register_callback(subscribers[index], [&, index] {
+            ++original_calls[index];
+            // Either subscriber may run first. Pause that one, not a
+            // particular position in the cancellation list.
+            if (!running) {
+                running = index;
+                callback_entered.arrive_and_wait();
+                finish_callback.arrive_and_wait();
+            }
+        });
+    };
+    subscribe(0);
+    subscribe(1);
+
+    int replacement_calls = 0;
+    const auto posted = worker.post([&] {
+        callback_entered.arrive_and_wait();
+        if (running) {
+            EXPECT_TRUE(upstream.stop_requested());
+            EXPECT_TRUE(token.stop_requested());
+            EXPECT_FALSE(subscribers[*running].registered());
+            auto& pending = subscribers[1 - *running];
+            pending.reset();
+            token.register_callback(pending, [&] {
+                EXPECT_TRUE(worker.is_current());
+                ++replacement_calls;
+            });
+            EXPECT_EQ(replacement_calls, 1);
+            EXPECT_FALSE(pending.registered());
+        }
+        finish_callback.arrive_and_wait();
+        attachment.request_stop();
+    });
+    ASSERT_TRUE(posted.accepted());
+    std::thread stopper([&] {
+        upstream.request_stop();
+        if (!running) {
+            callback_entered.arrive_and_drop();
+            finish_callback.arrive_and_drop();
+        }
+    });
+    attachment.run();
+    stopper.join();
+
+    alternate.request_stop();
+    ASSERT_TRUE(running.has_value());
+    EXPECT_EQ(original_calls[*running], 1);
+    EXPECT_EQ(original_calls[1 - *running], 0);
+    EXPECT_EQ(replacement_calls, 1);
+}
+
 TEST(Ruvia, stop_group_callback_can_rebind_registration_to_another_group) {
     ruvia::stop_source first;
     ruvia::stop_source second;

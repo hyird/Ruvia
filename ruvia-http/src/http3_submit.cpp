@@ -366,6 +366,9 @@ http_submit_status http3_connection::submit_request_head(http_stream_id stream_i
     if (impl_->role_ != http_connection_role::client || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
+    if (draining()) {
+        return http_submit_status::closed;
+    }
     const auto kind = request.kind();
     if (kind == http_request_head_kind::regular) {
         return impl_->submit_regular_request(*native_id, request);

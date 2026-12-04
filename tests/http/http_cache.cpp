@@ -261,6 +261,33 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_selects_first_valid_targeted_fie
     EXPECT_EQ(selected.control_.max_age(), std::optional<std::uint64_t>(600));
 }
 
+TEST(RuviaHttpPublicApi, targeted_cache_control_combines_only_the_selected_fields) {
+    const std::array<ruvia::borrowed_text, 2> targets{"Partner-Cache-Control", "CDN-Cache-Control"};
+    std::array headers{
+        ruvia::http_header_view{"CDN-Cache-Control", "s-maxage=120, proxy-revalidate"},
+        ruvia::http_header_view{"Partner-Cache-Control", R"(max-age=60, mode=Edge;profile="a,b")"},
+        ruvia::http_header_view{"Cache-Control", "max-age=20, immutable"},
+        ruvia::http_header_view{"partner-cache-control", "max-age=45, must-revalidate"},
+    };
+    const auto selected = ruvia::resolve_targeted_cache_control(headers, targets);
+    EXPECT_TRUE(selected.targeted_);
+    EXPECT_EQ(selected.selected_header_, "Partner-Cache-Control");
+    EXPECT_EQ(selected.control_.max_age(), 45U);
+    EXPECT_TRUE(selected.control_.must_revalidate());
+    EXPECT_FALSE(selected.control_.s_maxage().has_value());
+    EXPECT_FALSE(selected.control_.proxy_revalidate());
+    EXPECT_FALSE(selected.control_.immutable());
+
+    // A nonempty dictionary still wins even if all its directives are unknown.
+    headers[1] = {"Partner-Cache-Control", R"(mode=Edge;profile="a,b")"};
+    headers[3] = {"partner-cache-control", "experimental=?1"};
+    const auto extension_only = ruvia::resolve_targeted_cache_control(headers, targets);
+    EXPECT_TRUE(extension_only.targeted_);
+    EXPECT_EQ(extension_only.selected_header_, "Partner-Cache-Control");
+    EXPECT_FALSE(extension_only.control_.max_age().has_value());
+    EXPECT_FALSE(extension_only.control_.s_maxage().has_value());
+}
+
 TEST(RuviaHttpPublicApi, cache_control_field_qualified_private_and_no_cache_strip_named_fields) {
     // RFC 9111 §5.2.2.7 private="field" and §5.2.2.3 no-cache="field".
     const auto field_priv = ruvia::parse_cache_control("public, max-age=120, private=\"Set-Cookie, X-User-Secret\", no-cache=\"X-Auth-State\"");

@@ -870,12 +870,25 @@ TEST(Ruvia, http3_server_receiving_client_goaway_queues_final_goaway_and_stops_a
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, server_events));
     EXPECT_TRUE(server_events.ended(0));
 
+    ruvia::http_response response;
+    response.body("hello");
+    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, response, plan)));
+    ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
+    ruvia::test::http3_event_log client_events;
+    ASSERT_TRUE(peers.to_client(client_events));
+    ASSERT_EQ(client_events.sequence_, "HD");
+    EXPECT_EQ(client_events.data(0), "he");
+
     // Client initiates graceful drain (GOAWAY push_id=0).
     ASSERT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::accepted);
     EXPECT_TRUE(peers.client_.local_draining());
     EXPECT_TRUE(peers.client_.drain_final());
+    // No new requests once local drain begins, even before the server replies.
+    ASSERT_EQ(peers.client_.submit_request_head(4, get_request_head), ruvia::http_submit_status::closed);
     ASSERT_TRUE(peers.to_server(server_events));
     EXPECT_EQ(server_events.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{0}));
+    EXPECT_FALSE(server_events.names_message(4));
 
     EXPECT_FALSE(peers.server_.local_draining());
     EXPECT_TRUE(peers.server_.peer_draining());
@@ -883,14 +896,23 @@ TEST(Ruvia, http3_server_receiving_client_goaway_queues_final_goaway_and_stops_a
     EXPECT_FALSE(peers.server_.drained());
 
     // Server automatically queued its directional final GOAWAY(4) without round-trip.
-    ruvia::test::http3_event_log client_events;
     ASSERT_TRUE(peers.to_client(client_events));
     ASSERT_EQ(client_events.goaways_.size(), std::size_t{1});
     EXPECT_EQ(client_events.goaways_[0], std::optional<ruvia::http_stream_id>(4));
 
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 0)));
+    ASSERT_EQ(peers.server_.submit_data(0, "llo").consumed_bytes_, 3U);
+    ASSERT_TRUE(peers.to_client(client_events));
+    EXPECT_EQ(client_events.data(0), "hello");
+    EXPECT_FALSE(client_events.ended(0));
+    ASSERT_EQ(peers.server_.finish_stream(0), ruvia::http_finish_status::accepted);
     ASSERT_TRUE(peers.to_client(client_events));
     EXPECT_TRUE(client_events.ended(0));
+    EXPECT_EQ(client_events.sequence_, "HDGDE");
+    EXPECT_TRUE(client_events.unprocessed_.empty());
+    EXPECT_FALSE(peers.client_.drained());
+    ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(peers.client_.drained());
+    EXPECT_EQ(peers.client_.submit_request_head(4, get_request_head), ruvia::http_submit_status::closed);
     ASSERT_EQ(peers.server_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
     while (peers.server_.next_event()) {
     }
@@ -1025,6 +1047,58 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_as_unprocessed) {
     }
     EXPECT_TRUE(client.closes_.empty());
     EXPECT_TRUE(peers.client_.drained());
+}
+
+TEST(Ruvia, http3_decreasing_peer_goaway_keeps_response_open_without_readmitting_requests) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    ASSERT_EQ(peers.client_.submit_request_head(4, get_request_head), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
+
+    ruvia::http_response response;
+    response.body("hello");
+    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, response, plan)));
+    ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HD");
+
+    // Feed legal finite GOAWAYs on the established server control stream.
+    // IDs 4 and 8 are in transit; only stream 0 has received a response.
+    for (const auto cutoff : {16U, 8U, 4U}) {
+        std::string payload;
+        ruvia::test::append_quic_varint(payload, cutoff);
+        std::string frame;
+        ruvia::test::append_http3_wire_frame(frame, 0x7, payload);
+        ASSERT_EQ(ruvia::test::receive_http3_wire(peers.client_, 3, frame, false, peers.timestamp_, client).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_TRUE(peers.client_.peer_draining());
+        EXPECT_FALSE(peers.client_.local_draining());
+        // Even below the first cutoff, stream 12 cannot open after GOAWAY.
+        EXPECT_EQ(peers.client_.submit_request_head(12, get_request_head), ruvia::http_submit_status::closed);
+    }
+    EXPECT_EQ(client.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{16, 8, 4}));
+    EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{8, 4}));
+    EXPECT_FALSE(client.ended(0));
+    for (const auto id : {8U, 4U}) {
+        EXPECT_TRUE(has_local_cancel(client, id, ruvia::http3_transport_action::stop_sending));
+        EXPECT_TRUE(has_local_cancel(client, id, ruvia::http3_transport_action::reset_stream));
+        ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    }
+
+    ASSERT_EQ(peers.server_.submit_data(0, "llo").consumed_bytes_, 3U);
+    ASSERT_EQ(peers.server_.finish_stream(0), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.data(0), "hello");
+    ASSERT_EQ(client.ends_.size(), 1U);
+    EXPECT_TRUE(client.ended(0));
+    EXPECT_EQ(client.transport_actions_.size(), 4U);
+    EXPECT_TRUE(client.closes_.empty());
+    ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(peers.client_.drained());
+    EXPECT_EQ(peers.client_.submit_request_head(12, get_request_head), ruvia::http_submit_status::closed);
 }
 
 // RFC 9114 §4.1.1: H3_REQUEST_REJECTED before the final response head means

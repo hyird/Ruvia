@@ -371,6 +371,63 @@ TEST(Ruvia, http1_response_head_validates_trailer_field_names) {
     }));
 }
 
+TEST(Ruvia, http1_partial_response_round_trips_digest_trailers_separately_from_headers) {
+    // RFC 9530 Appendix B.3: the range content and full representation have
+    // different digests. The SHA-512 header covers the same range as the
+    // SHA-256 trailer, but remains available in the head independently.
+    constexpr std::string_view content = "\"world\"}\n";
+    constexpr std::string_view content_sha512 = "sha-512=:LjiUF7XppOtGZfy5jRBXQiTTfXDN7/vwKQUi130tWGaJG4rTF27+eUIcPxZ9CSqa0SlwONCI3UNKulgXFR5r7w==:";
+    constexpr std::string_view content_sha256 = "sha-256=:jjcgBDWNAtbYUXI37CVG3gRuGOAjaaDRGpIUFsdyepQ=:";
+    constexpr std::string_view repr_sha256 = "sha-256=:RK/0qy18MlBSVnWgjwz6lZEWjP/lF5HF9bvEF8FabDg=:";
+    constexpr std::string_view declaration = "Repr-Digest, Content-Digest";
+    constexpr std::string_view next = "HTTP/1.1 204 No Content\r\n\r\n";
+
+    http_response response;
+    response.status(ruvia::http_status::partial_content);
+    response.header("Content-Type", "application/json");
+    response.content_range(10, content.size(), 19);
+    response.header("Content-Digest", content_sha512);
+    response.header("Trailer", declaration);
+    std::string wire = emit_chunked_stream_head(response);
+    const auto head_size = wire.size();
+    const std::array trailers{ruvia::http_header_view{"Repr-Digest", repr_sha256}, ruvia::http_header_view{"Content-Digest", content_sha256}};
+    ruvia::append_http1_chunk(wire, content);
+    ruvia::append_http1_final_chunk(wire, ruvia::validate_http_response_trailers(trailers));
+    wire.append(next);
+
+    const std::array request_headers{ruvia::http_header_view{"Range", "bytes=10-18"}, ruvia::http_header_view{"TE", "trailers"}, ruvia::http_header_view{"Connection", "TE"}};
+    const auto parsed = ruvia::test::parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, request_headers);
+    const auto* accepted = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(accepted, nullptr);
+    ASSERT_EQ(parsed.consumed_bytes(), head_size);
+    EXPECT_EQ(accepted->head().status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(accepted->head().header("Trailer"), declaration);
+    EXPECT_EQ(accepted->head().header("Content-Range"), "bytes 10-18/19");
+    const auto* framing = accepted->plan().framing();
+    ASSERT_NE(framing, nullptr);
+    ASSERT_EQ(framing->kind(), ruvia::http1_framing_kind::chunked);
+
+    ruvia::http1_body_decoder decoder(*framing, {.trailer_message_ = ruvia::http1_trailer_message::response});
+    auto available = std::string_view(wire).substr(head_size);
+    const auto body = decoder.decode(available, {});
+    const auto* output = body.get_if<ruvia::decode_output>();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bytes(), content);
+    available.remove_prefix(body.consumed_bytes());
+    const auto end = decoder.decode(available, {});
+    const auto* terminal = end.get_if<ruvia::http1_body_trailers>();
+    ASSERT_NE(terminal, nullptr);
+    const auto fields = terminal->fields();
+    ASSERT_EQ(fields.size(), 2U);
+    EXPECT_EQ(fields[0].name(), "repr-digest");
+    EXPECT_EQ(fields[0].value(), repr_sha256);
+    EXPECT_EQ(fields[1].name(), "content-digest");
+    EXPECT_EQ(fields[1].value(), content_sha256);
+    EXPECT_EQ(available.substr(end.consumed_bytes()), next);
+    EXPECT_EQ(accepted->head().header("Content-Digest"), content_sha512);
+    EXPECT_FALSE(accepted->head().header("Repr-Digest").has_value());
+}
+
 TEST(Ruvia, response_headers_validate_representation_metadata_on_insertion) {
     for (const auto invalid : {ruvia::http_header_view{"Content-Type", "text plain"}, ruvia::http_header_view{"Content-Encoding", "gzip;q=1"}, ruvia::http_header_view{"Trailer", "Content-Length"}}) {
         http_response response;
@@ -1072,6 +1129,60 @@ TEST(Ruvia, http1_body_decoder_decodes_a_server_request_body_from_its_plan_frami
     const auto replayed = decoder.decode(available, {});
     EXPECT_TRUE(replayed.holds<ruvia::decode_complete>());
     EXPECT_EQ(replayed.consumed_bytes(), std::size_t{0});
+}
+
+TEST(Ruvia, http1_request_publishes_digest_trailer_lines_in_received_order) {
+    constexpr std::string_view sha256 = "sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:";
+    constexpr std::string_view sha512 = "sha-512=:MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==:";
+    constexpr std::string_view next = "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    std::string wire =
+        "PUT /item HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "Content-Type: text/plain\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Trailer: Content-Digest, Repr-Digest\r\n\r\n"
+        "b\r\nhello world\r\n"
+        "0\r\n";
+    wire.append("Content-Digest: ").append(sha512).append("\r\n");
+    wire.append("Repr-Digest: ").append(sha256).append("\r\n");
+    wire.append("content-digest: ").append(sha256).append("\r\n\r\n");
+    wire.append(next);
+
+    ruvia::http1_server_request_parser parser;
+    const auto parsed = parser.parse(wire);
+    ASSERT_TRUE(parsed.holds<ruvia::decode_complete>());
+    const auto& framing = parser.body_plan().framing();
+    ASSERT_EQ(framing.kind(), ruvia::http1_framing_kind::chunked);
+    EXPECT_EQ(parser.request().header("Trailer"), "Content-Digest, Repr-Digest");
+    ruvia::http1_body_decoder decoder(framing);
+    auto available = std::string_view(wire).substr(parsed.consumed_bytes());
+    const auto body = decoder.decode(available, {});
+    const auto* output = body.get_if<ruvia::decode_output>();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bytes(), "hello world");
+    available.remove_prefix(body.consumed_bytes());
+
+    // Withhold the final LF: late metadata must not be published until the
+    // trailer section is complete, and must not consume the next request.
+    const auto partial = decoder.decode(available.substr(0, available.size() - next.size() - 1), {});
+    ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
+    available.remove_prefix(partial.consumed_bytes());
+    const auto end = decoder.decode(available, {});
+    const auto* terminal = end.get_if<ruvia::http1_body_trailers>();
+    ASSERT_NE(terminal, nullptr);
+    ruvia::http_request_trailers received;
+    ASSERT_EQ(received.append_received(terminal->fields()), ruvia::http_request_trailer_status::accepted);
+    const auto fields = received.fields();
+    ASSERT_EQ(fields.size(), 3U);
+    EXPECT_EQ(fields[0].name(), "content-digest");
+    EXPECT_EQ(fields[0].value(), sha512);
+    EXPECT_EQ(fields[1].name(), "repr-digest");
+    EXPECT_EQ(fields[1].value(), sha256);
+    EXPECT_EQ(fields[2].name(), "content-digest");
+    EXPECT_EQ(fields[2].value(), sha256);
+    EXPECT_EQ(available.substr(end.consumed_bytes()), next);
+    EXPECT_FALSE(parser.request().header("Content-Digest").has_value());
+    EXPECT_FALSE(parser.request().header("Repr-Digest").has_value());
 }
 
 TEST(Ruvia, response_commit_headers_leaves_staged_response_independent) {

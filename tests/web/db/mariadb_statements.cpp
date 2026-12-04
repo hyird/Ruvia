@@ -683,6 +683,54 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_failure) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_savepoint_rows ("
+            "id BIGINT UNSIGNED PRIMARY KEY, payload VARCHAR(32) NOT NULL CHECK (CHAR_LENGTH(payload) > 0)) ENGINE=InnoDB");
+        constexpr fixed_string insert = "INSERT INTO prepared_savepoint_rows VALUES (?, ?)";
+        constexpr std::string_view select = "SELECT id, payload FROM prepared_savepoint_rows ORDER BY id";
+        constexpr auto scratch_id = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto retry_id = scratch_id - 1;
+
+        auto transaction = co_await db.begin_transaction();
+        (void)co_await transaction.execute<insert>(std::uint64_t{1}, std::string_view("original"));
+        co_await transaction.savepoint("batch");
+        (void)co_await transaction.execute<insert>(std::uint64_t{2}, std::string_view("staged"));
+        try {
+            co_await transaction.in_savepoint("attempt", [&]() -> task<void> {
+                (void)co_await transaction.execute<insert>(scratch_id, std::string_view("discarded"));
+                (void)co_await transaction.execute<insert>(retry_id, std::string_view{});
+            });
+            ADD_FAILURE() << "MariaDB accepted a row violating the CHECK constraint";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            EXPECT_EQ(error.native_code(), 4025);
+            EXPECT_EQ(error.sql_state(), "23000");
+        }
+
+        const auto recovered = co_await transaction.query(select);
+        EXPECT_EQ(mariadb_statement_test::values(recovered), (std::vector<std::optional<std::string>>{"1", "original", "2", "staged"}));
+
+        // The failed scope rolls back its writes without discarding the outer savepoint.
+        co_await transaction.rollback_to_savepoint("batch");
+        EXPECT_EQ((co_await transaction.execute<insert>(retry_id, std::string_view("retried"))).affected_rows(), 1U);
+        co_await transaction.release_savepoint("batch");
+        co_await transaction.commit();
+
+        // The temporary table proves the pool returned the same connection.
+        // The counters show both savepoints were released and the prepared handle stayed cached.
+        EXPECT_EQ((co_await db.execute<insert>(scratch_id, std::string_view("pooled"))).affected_rows(), 1U);
+        const auto status = co_await db.query(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_release_savepoint', 'Com_stmt_execute', 'Com_stmt_prepare')");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_release_savepoint", "2", "Com_stmt_execute", "6", "Com_stmt_prepare", "1"}));
+        const auto committed = co_await db.query(select);
+        EXPECT_EQ(mariadb_statement_test::values(committed), (std::vector<std::optional<std::string>>{"1", "original", std::to_string(retry_id), "retried", std::to_string(scratch_id), "pooled"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

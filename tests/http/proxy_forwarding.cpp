@@ -226,13 +226,12 @@ TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pair
     }
 }
 
-TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_request_protocol) {
+TEST(RuviaHttpPublicApi, proxy_appends_via_in_received_protocol_order_across_hops) {
     ruvia::http1_server_request_parser incoming;
     const auto received = incoming.parse(
         "GET / HTTP/1.0\r\n"
         "Host: example.test\r\n"
-        R"(Via: example/1 edge.test:8080 (edge, east (build \) 7)), 2 regional)"
-        "\r\n"
+        "Via: example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional\r\n"
         "via: 1.1 ingress.test\r\n"
         "\r\n");
     ASSERT_TRUE(received.holds<ruvia::decode_complete>());
@@ -246,18 +245,37 @@ TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_request_protocol) {
             fields.push_back(field);
         }
     }
-    fields.emplace_back("Via", "1.0 relay");
+    fields.emplace_back("Via", "1.0 relay_a");
 
     std::array<char, 1024> output;
     const auto forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test"}),
         {.headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded}, output);
     const auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&forwarded);
     ASSERT_NE(prepared, nullptr);
+    ruvia::http1_server_request_parser next_hop;
+    ASSERT_TRUE(next_hop.parse(prepared->head()).holds<ruvia::decode_complete>());
+    ASSERT_EQ(next_hop.request().protocol_version(), ruvia::http_protocol_version::http11);
+    const auto received_via = via_lines(next_hop.request().headers());
+    EXPECT_EQ(received_via,
+        (std::vector<std::string_view>{"example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional", "1.1 ingress.test", "1.0 relay_a"}));
+
+    // Combine field lines, not list members: the commas inside comments
+    // belong to the original entry and the two new hops remain distinct.
+    std::string combined;
+    for (const auto line : received_via) {
+        combined.append(line).append(", ");
+    }
+    combined.append("1.1 relay_b");
+    const std::array combined_fields{ruvia::http_header_view{"Via", combined}};
+    std::array<char, 1024> next_output;
+    const auto next_forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test"}),
+        {.headers_ = combined_fields, .field_source_ = ruvia::http_request_field_source::forwarded}, next_output);
+    const auto* next_prepared = std::get_if<ruvia::prepared_http1_client_request>(&next_forwarded);
+    ASSERT_NE(next_prepared, nullptr);
     ruvia::http1_server_request_parser origin;
-    ASSERT_TRUE(origin.parse(prepared->head()).holds<ruvia::decode_complete>());
-    EXPECT_EQ(origin.request().protocol_version(), ruvia::http_protocol_version::http11);
+    ASSERT_TRUE(origin.parse(next_prepared->head()).holds<ruvia::decode_complete>());
     EXPECT_EQ(via_lines(origin.request().headers()),
-        (std::vector<std::string_view>{R"(example/1 edge.test:8080 (edge, east (build \) 7)), 2 regional)", "1.1 ingress.test", "1.0 relay"}));
+        (std::vector<std::string_view>{"example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional, 1.1 ingress.test, 1.0 relay_a, 1.1 relay_b"}));
 }
 
 TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
@@ -269,7 +287,8 @@ TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
     ruvia::http1_client_response_parser upstream(std::move(*prepared).take_exchange_state());
     const auto incoming = upstream.parse(
         "HTTP/1.0 204 No Content\r\n"
-        "Via: 1.1 origin-side.test (build, 7)\r\n"
+        // Preserve the bracketed IPv6 form allowed by RFC 7230's Via grammar.
+        "Via: 1.1 [2001:db8::7]:8080 (build, 7)\r\n"
         "via: 1.0 ingress.test\r\n"
         "\r\n");
     const auto* parsed = incoming.get_if<ruvia::http1_parsed_client_response_head>();
@@ -299,7 +318,7 @@ TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
     ASSERT_NE(accepted, nullptr);
     EXPECT_EQ(accepted->head().protocol_version(), ruvia::http_protocol_version::http11);
     EXPECT_EQ(via_lines(accepted->head().headers()),
-        (std::vector<std::string_view>{"1.1 origin-side.test (build, 7)", "1.0 ingress.test", "1.0 relay"}));
+        (std::vector<std::string_view>{"1.1 [2001:db8::7]:8080 (build, 7)", "1.0 ingress.test", "1.0 relay"}));
 }
 
 TEST(RuviaHttpPublicApi, proxy_can_combine_regular_end_to_end_list_fields) {

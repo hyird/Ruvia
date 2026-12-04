@@ -33,7 +33,7 @@ std::size_t http3_stream_output::byte_size() const noexcept {
     return total;
 }
 
-http3_connection::impl::impl(http_connection_role role, const http3_connection_options& options) :
+http3_connection::impl::impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit) :
     role_(role),
     memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(memory_)),
     max_field_section_size_(options.max_field_section_size_),
@@ -107,7 +107,7 @@ http3_connection::impl::impl(http_connection_role role, const http3_connection_o
     }
     nghttp3_conn_set_max_concurrent_streams(connection_, options.max_concurrent_streams_);
     if (role == http_connection_role::server) {
-        nghttp3_conn_set_max_client_streams_bidi(connection_, options.max_concurrent_streams_);
+        nghttp3_conn_set_max_client_streams_bidi(connection_, initial_client_stream_limit);
     }
 }
 
@@ -189,15 +189,15 @@ void http3_connection::impl::reset_drained_events(bool preserve_packet_events) n
     }
 }
 
-http3_connection::http3_connection(http_connection_role role, const http3_connection_options& options) :
-    impl_(std::make_unique<impl>(role, options)) {}
+http3_connection::http3_connection(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit) :
+    impl_(std::make_unique<impl>(role, options, initial_client_stream_limit)) {}
 
 http3_connection http3_connection::client(http3_connection_options options) {
-    return http3_connection(http_connection_role::client, options);
+    return http3_connection(http_connection_role::client, options, 0);
 }
 
 http3_connection http3_connection::server(http3_connection_options options) {
-    return http3_connection(http_connection_role::server, options);
+    return http3_connection(http_connection_role::server, options, options.max_concurrent_streams_);
 }
 
 http3_connection::~http3_connection() = default;

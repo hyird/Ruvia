@@ -199,6 +199,7 @@ public:
 
     [[nodiscard]] http3_quic_status start_http3();
     [[nodiscard]] bool http3_started() const noexcept;
+    // Returns no stream while HTTP/3 is draining, even with available QUIC credit.
     [[nodiscard]] std::optional<http_stream_id> open_request_stream();
 
     [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_peer_settings settings);

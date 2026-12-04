@@ -9113,6 +9113,8 @@ public:
 | `submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source)` | RFC 9220 `:protocol websocket` 的 extended CONNECT：先写入协商产生的 `Sec-WebSocket-*` 请求字段，再追加应用首部 `headers`；与 `http2_connection::submit_websocket_request_head()` 同名、共用同一字段合成。返回值规则同 `submit_request_head()`。最终响应头用 `validate_extended_connect_websocket_client_response()`（见 [`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。 |
 | `finish_request(stream_id, trailers)` | 客户端结束请求内容；`trailers` 非空时发送 trailer 字段节，字段必须是发送方可放入请求 trailer 的合法字段（RFC 9110 §6.5.1）且在字段节上限内。内容未开启时抛 `std::logic_error`。 |
 
+客户端发起排空或收到对端 GOAWAY 后，新请求头提交返回 `closed`；已有请求仍按 GOAWAY 的截止流 ID 处理（RFC 9114 §5.2）。
+
 正文提交（两种角色）：
 
 | 成员 | 说明 |
@@ -9311,6 +9313,7 @@ while (auto event = connection.next_event()) {
 
 - **`http3_quic_connection_options`**：持有 `configure_crypto_callbacks_`、`owner_callbacks_`、`quic_cid` 形态的 `source_connection_id_` / `destination_connection_id_` / `original_destination_connection_id_` / `retry_source_connection_id_`、`borrowed_bytes retry_token_`、`stateless_reset_token_`、`disable_active_migration_`、`http3_quic_path initial_path_`、`version_`、`initial_timestamp_`、`std::chrono::nanoseconds` 形态的 `handshake_timeout_` / `idle_timeout_`、流控与流数上限、`max_udp_payload_size_`、`max_pending_datagram_bytes_`、`callback_context_` 与内部 `http3_` 选项。
 - **`class http3_quic_connection final`**：`client(options)` / `server(options)` 工厂构造，仅可移动（`noexcept`）；提供 `role()`、`native()`（左值借用 `ngtcp2_conn*` 供 QUIC-TLS 适配器绑定）、`callback_context()`、`set_tls_session(void*)`、`handshake_completed()`、`after_retry()`、`stateless_reset_received()`、`start_http3()` / `http3_started()` / `open_request_stream()`、0-RTT `start_early_http3(byte_view, http3_peer_settings)` / `reject_early_data()` / `early_data_rejected()` / `encode_early_transport_parameters(mutable_byte_view)`、路径与 I/O `current_path() -> http3_quic_path` / `migrate(path, timestamp)` / `submit_datagram(stream_id, byte_view)` / `max_datagram_payload_size(stream_id)` / `receive_datagram(path, ecn, byte_view, timestamp)` / `next_datagram(capacity, timestamp, output)` / `expire_timers(timestamp)` / `expiry()`、终止 `reset_stream` / `reset_send_stream` / `stop_receiving` / `close` / `closed()` / `close_period() -> std::chrono::nanoseconds`、以及 `next_event()`、`http3()`、`application_error()`、`transport_error()`。
+- **请求流额度**：QUIC 的 `initial_max_streams_bidi_` 可以为零，独立于 `http3_.max_concurrent_streams_`；服务端从实际传输授权初始化累计额度，后续按 QUIC 通知递增。客户端进入排空后，`open_request_stream()` 返回 `std::nullopt`，不消耗新流号。
 - **无状态包解复用与响应原语**：
   - `decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept -> quic_packet_version_cid`（`status_` 为 `ok` / `version_negotiation` / `invalid`，`dcid_` / `scid_` 借用 `packet`）。
   - `decode_quic_initial_packet(byte_view packet RUVIA_LIFETIMEBOUND) noexcept -> std::optional<quic_initial_packet_header>`（校验服务端接入所需的客户端 Initial 包，产出 `version_`、`quic_cid dcid_` / `scid_` 与借用 `token_`）。
