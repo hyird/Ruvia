@@ -940,6 +940,67 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
     });
 }
 
+TEST(Ruvia, http2_client_keeps_relative_content_location_on_the_post_response) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::string_view content_location = "current.txt?format=plain";
+    constexpr std::string_view refreshed_body = "weekly report\n";
+
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        origin.stop_accepting();
+        const auto refresh = co_await peer.next_request();
+        const auto built = refresh.build_request();
+        EXPECT_EQ(built.known_method(), ruvia::http_known_method::post);
+        EXPECT_EQ(built.target(), "/reports/weekly/refresh");
+
+        ruvia::http_response response;
+        response.header("Content-Location", content_location);
+        response.header("Content-Type", "text/plain");
+        response.header("ETag", "\"weekly-v2\"");
+        response.body(refreshed_body);
+        auto& connection = peer.connection();
+        const auto submitted = connection.submit_response_head(refresh.stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
+        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+            connection.submit_data(refresh.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, refreshed_body.size()).status_ != ruvia::http_data_submit_status::complete) {
+            throw std::runtime_error("scripted HTTP/2 report response rejected");
+        }
+
+        auto index = co_await peer.next_request();
+        const auto next = index.build_request();
+        EXPECT_EQ(next.known_method(), ruvia::http_known_method::get);
+        // Content-Location identifies the representation, not a redirect.
+        EXPECT_EQ(next.target(), "/reports/index");
+        peer.respond(std::move(index), "report index");
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto refreshed = co_await client.ref().post("/reports/weekly/refresh").send();
+            EXPECT_EQ(refreshed.protocol_version(), ruvia::http_protocol_version::http2);
+            EXPECT_EQ(refreshed.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response_text(co_await refreshed.collect_body()), refreshed_body);
+
+            auto index = co_await client.ref().get("/reports/index").send();
+            EXPECT_TRUE(index.connection_info().reused_);
+            EXPECT_EQ(index.connection_info().id_, refreshed.connection_info().id_);
+            EXPECT_EQ(index.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response_text(co_await index.collect_body()), "report index");
+            EXPECT_FALSE(index.header("content-location").has_value());
+            EXPECT_FALSE(index.header("etag").has_value());
+            EXPECT_EQ(refreshed.header("content-location"), content_location);
+            EXPECT_EQ(refreshed.header("content-type"), "text/plain");
+            EXPECT_EQ(refreshed.header("etag"), "\"weekly-v2\"");
+        });
+    });
+}
+
 namespace ruvia::http_client_test::http_client_pool_test {
 
 void expect_continue_upload(bool accept_upload) {

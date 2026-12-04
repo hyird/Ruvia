@@ -1541,11 +1541,12 @@ TEST(Ruvia, redis_sorted_set_weighted_combine_against_live_redis) {
         const auto redis = connected.redis();
         constexpr auto left = "ruvia:sorted:combine:left";
         constexpr auto right = "ruvia:sorted:combine:right";
+        constexpr auto third = "ruvia:sorted:combine:third";
         constexpr auto missing = "ruvia:sorted:combine:missing";
         constexpr std::string_view embedded_nul("a\0", 2);
         constexpr std::string_view high_byte("a\x80", 2);
 
-        (void)co_await redis.del(left, right, missing);
+        (void)co_await redis.del(left, right, third, missing);
         EXPECT_EQ(co_await redis.zadd(left, 2, embedded_nul), 1);
         EXPECT_EQ(co_await redis.zadd(left, 3, high_byte), 1);
         EXPECT_EQ(co_await redis.zadd(left, 1.25, "a"), 1);
@@ -1584,7 +1585,13 @@ TEST(Ruvia, redis_sorted_set_weighted_combine_against_live_redis) {
         }
         expect_scored(co_await redis.command("ZINTER", "2", left, missing, "WITHSCORES"), {});
         expect_scored(co_await redis.command("ZUNION", "1", missing, "WITHSCORES"), {});
-        (void)co_await redis.del(left, right);
+
+        EXPECT_EQ(co_await redis.zadd(third, 0.5, embedded_nul), 1);
+        EXPECT_EQ(co_await redis.zadd(third, 1.25, "third-only"), 1);
+        // Distinct weights exercise key-to-weight order, including a member in all three sets.
+        expect_scored(co_await redis.command("ZUNION", "3", left, right, third, "WEIGHTS", "0.5", "1.5", "4", "AGGREGATE", "SUM", "WITHSCORES"),
+            {{"", -4.5}, {"a", 0.625}, {"third-only", 5}, {embedded_nul, 9}, {high_byte, 16.5}});
+        (void)co_await redis.del(left, right, third);
     });
 }
 

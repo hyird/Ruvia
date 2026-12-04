@@ -1643,6 +1643,54 @@ TEST(Ruvia, http_client_informational_responses_ignore_framing_fields) {
     }
 }
 
+TEST(Ruvia, http_client_informational_chain_preserves_final_head_metadata_and_next_response) {
+    constexpr std::string_view processing = "HTTP/1.1 102 Processing\r\n\r\n";
+    constexpr std::string_view hints = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n";
+    // The length describes what GET would send, not bytes after the HEAD response.
+    constexpr std::string_view final_head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 12\r\n\r\n";
+    std::string wire(processing);
+    wire.append(hints).append(final_head).append(following_get_response);
+    std::string_view remaining(wire);
+    auto parser = exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), {.method_ = "HEAD"});
+
+    const auto first = parser.parse(remaining);
+    const auto* first_head = first.get_if<http1_parsed_client_response_head>();
+    ASSERT_NE(first_head, nullptr);
+    EXPECT_EQ(first_head->head().status(), ruvia::http_status::processing);
+    EXPECT_TRUE(first_head->plan().informational());
+    ASSERT_EQ(first.consumed_bytes(), processing.size());
+    remaining.remove_prefix(first.consumed_bytes());
+
+    const auto second = parser.parse(remaining);
+    const auto* second_head = second.get_if<http1_parsed_client_response_head>();
+    ASSERT_NE(second_head, nullptr);
+    EXPECT_EQ(second_head->head().status(), ruvia::http_status::early_hints);
+    EXPECT_TRUE(second_head->plan().informational());
+    EXPECT_EQ(second_head->head().header("Link"), "</style.css>; rel=preload; as=style");
+    ASSERT_EQ(second.consumed_bytes(), hints.size());
+    remaining.remove_prefix(second.consumed_bytes());
+
+    ASSERT_TRUE(parser.parse(remaining.substr(0, final_head.size() - 1)).holds<ruvia::decode_need_input>());
+    const auto final_response = parser.parse(remaining);
+    const auto* parsed = final_response.get_if<http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(parsed->head().status(), ruvia::http_status::ok);
+    EXPECT_EQ(parsed->head().content_length(), std::uint64_t{12});
+    EXPECT_EQ(parsed->head().header("Content-Type"), "text/html; charset=utf-8");
+    EXPECT_FALSE(parsed->head().header("Link").has_value());
+    ASSERT_TRUE(has_framing(parsed->plan(), ruvia::http1_framing_kind::no_content));
+    ASSERT_EQ(final_response.consumed_bytes(), final_head.size());
+    remaining.remove_prefix(final_response.consumed_bytes());
+
+    std::array<char, 4> scratch{};
+    client_body_decoder decoder(parsed->plan());
+    const auto body = decoder.decode(remaining, scratch);
+    ASSERT_TRUE(body.holds<ruvia::decode_complete>());
+    ASSERT_EQ(body.consumed_bytes(), std::size_t{0});
+    expect_following_get_response(remaining);
+}
+
 TEST(Ruvia, http_client_long_informational_sequence_preserves_continue_and_final_boundary) {
     ruvia::http_request_head_view request;
     request.method_ = "POST";

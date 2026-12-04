@@ -436,6 +436,38 @@ TEST_P(pg_query_live_test, keeps_bound_integers_exact_in_numeric_scalar_function
     });
 }
 
+TEST_P(pg_query_live_test, preserves_integer_precision_in_power_and_pow) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const db_type_definition integer_decimal{.data_type_ = db_data_type::numeric, .precision_ = 38, .scale_ = 0};
+        const auto power = db_expr::call("pg_catalog.power", {db_expr::value(wide), db_expr::value(1)});
+        const auto pow = db_expr::call("pow", {db_expr::value(3), db_expr::value(40)});
+        const auto mixed = db_expr::call("power", {db_expr::value(2.0), db_expr::value(5)});
+        const auto typed = db_expr::call("pow", {db_expr::value(2).cast(db_data_type::double_), db_expr::value(5)});
+        db_query query;
+        query.select({
+            power.cast(integer_decimal).as("exact_base"),
+            pow.cast(integer_decimal).as("exact_power"),
+            mixed.as("mixed_value"),
+            db_expr::call("pg_typeof", {mixed}).as("mixed_type"),
+            db_expr::call("pg_typeof", {typed}).as("explicit_type"),
+        });
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["exact_base"].value(), "18446744073709551615");
+                EXPECT_EQ(row["exact_power"].value(), "12157665459056928801");
+                EXPECT_EQ(row["mixed_value"].as<double>(), 32.0);
+                EXPECT_EQ(row["mixed_type"].value(), "double precision");
+                EXPECT_EQ(row["explicit_type"].value(), "double precision");
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();

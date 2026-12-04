@@ -826,6 +826,75 @@ TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_nulls) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT snap AS \"MVCC Snapshot\", pg_snapshot_xmax(snap) AS \"Upper XID\" "
+        "FROM (VALUES (0, $1::pg_snapshot), (1, NULL), (2, $2::pg_snapshot)) AS samples(pos, snap) ORDER BY pos";
+    constexpr std::array<std::string_view, 2> names{"MVCC Snapshot", "Upper XID"};
+    struct snapshot_sample final {
+        std::string_view input_;
+        std::string_view canonical_;
+        std::uint64_t xmax_;
+    };
+    constexpr snapshot_sample active{"04294967300:04294967310:04294967300,04294967307", "4294967300:4294967310:4294967300,4294967307", 4294967310ULL};
+    constexpr snapshot_sample idle{"240:240:", "240:240:", 240};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check_row = [&](const db_row& row, const snapshot_sample* expected) {
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& snapshot = row[names[0]];
+            EXPECT_EQ(snapshot.type(), expected ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(snapshot.as<std::string_view>(), expected ? std::optional{expected->canonical_} : std::nullopt);
+            EXPECT_EQ(row[names[1]].as<std::uint64_t>(), expected ? std::optional{expected->xmax_} : std::nullopt);
+        };
+        for (const bool reversed : {false, false, true}) {
+            const auto& first = reversed ? idle : active;
+            const auto& last = reversed ? active : idle;
+            const auto rows = co_await db.query(sql, first.input_, last.input_);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), 3U);
+            if (rows.size() == 3) {
+                check_row(rows[0], &first);
+                check_row(rows[1], nullptr);
+                check_row(rows[2], &last);
+            }
+        }
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, active.input_, idle.input_);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (const auto* expected : std::array<const snapshot_sample*, 3>{&active, nullptr, &idle}) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (!row) {
+                co_return;
+            }
+            check_row(*row, expected);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_native_jsonb_arrays_keep_canonical_text_and_nulls) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

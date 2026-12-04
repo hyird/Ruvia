@@ -660,6 +660,47 @@ TEST(RuviaHttpPublicApi, cookie_preference_round_trip_keeps_leap_day_expiry_sepa
     EXPECT_TRUE(jar.format_cookie_header("/", true, expiry).empty());
 }
 
+TEST(RuviaHttpPublicApi, cookie_preference_round_trip_uses_positive_max_age_over_past_expires) {
+    using namespace std::chrono;
+    const auto past = sys_days{year{2024} / January / 1} - seconds{1};
+    const auto received_at = past + milliseconds{1250};
+    constexpr auto max_age = seconds{2};
+    const auto deadline = received_at + max_age;
+    constexpr std::string_view target = "/preferences";
+
+    ruvia::http_response response;
+    const ruvia::cookie_options options{.expires_ = past, .max_age_ = max_age};
+    response.set_cookie(ruvia::set_cookie_plan("theme", "dark", options));
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
+    ruvia::http_response_head_buffer wire;
+    const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
+    ASSERT_FALSE(std::holds_alternative<ruvia::http_response_head_error>(written));
+
+    std::array<char, 256> request_buffer;
+    auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "shop.example.test"}), {.target_ = target}, request_buffer);
+    auto* request = std::get_if<ruvia::prepared_http1_client_request>(&prepared);
+    ASSERT_NE(request, nullptr);
+    ruvia::http1_client_response_parser parser(std::move(*request).take_exchange_state());
+    const auto parsed = parser.parse(wire.view());
+    const auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(received->head().headers(), [](const auto& field) {
+        if (!ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie")) {
+            return false;
+        }
+        const auto value = field.value();
+        return value.find("; Max-Age=2") != std::string_view::npos && value.find("; Expires=Sun, 31 Dec 2023 23:59:59 GMT") != std::string_view::npos;
+    }));
+
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::http, "shop.example.test");
+    jar.apply_response_cookies(target, received->head(), received_at);
+    EXPECT_EQ(jar.format_cookie_header(target, true, received_at), "theme=dark");
+    EXPECT_EQ(jar.format_cookie_header(target, true, deadline - milliseconds{1}), "theme=dark");
+    EXPECT_TRUE(jar.format_cookie_header(target, true, deadline).empty());
+}
+
 TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {
     std::uint64_t state_value = 0x5345'5443'4F4F'4B49ULL;
     const auto next_value = [&state_value]() {

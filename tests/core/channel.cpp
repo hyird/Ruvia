@@ -1393,6 +1393,55 @@ TEST(Ruvia, ChannelRefillsToCapacityAfterDrain) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
+TEST(Ruvia, ChannelPendingReceiveSurvivesReceiverMoveUntilRetirement) {
+    using namespace ruvia;
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](worker_ref worker) -> task<void> {
+        const auto receive_one = [](channel_receiver<int>::receive_operation operation, std::optional<wait_result<int>>& result) -> task<void> {
+            result.emplace(co_await std::move(operation));
+        };
+        const operation_options immediate{.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})};
+        const operation_options bounds{.timeout_ = std::chrono::seconds(1)};
+        channel_sender<int> sender;
+        std::optional<channel_receiver<int>> receiver;
+        {
+            std::optional<wait_result<int>> received;
+            task_scope scope(worker);
+            {
+                auto [original_sender, original_receiver] = make_channel<int>(worker, {.capacity_ = 2});
+                EXPECT_TRUE(original_sender.send(1).accepted());
+                EXPECT_TRUE(original_sender.send(2).accepted());
+                for (const int expected : {1, 2}) {
+                    const auto buffered = co_await original_receiver.receive(immediate);
+                    EXPECT_EQ(buffered.has_value() ? buffered.value() : -1, expected);
+                }
+                scope.spawn(receive_one(original_receiver.receive(bounds), received));
+                EXPECT_FALSE(received);
+                sender = original_sender;
+                receiver.emplace(std::move(original_receiver));
+            }
+            // Destroying the moved-from receiver must leave the active wait intact.
+            EXPECT_TRUE(sender.send(3).accepted());
+            co_await scope.join();
+            EXPECT_EQ(received && received->has_value() ? received->value() : -1, 3);
+        }
+
+        std::optional<wait_result<int>> retired;
+        task_scope scope(worker);
+        scope.spawn(receive_one(receiver->receive(bounds), retired));
+        EXPECT_FALSE(retired);
+        receiver.reset();
+        co_await scope.join();
+        EXPECT_TRUE(retired && retired->status() == wait_status::closed);
+        const auto rejected = sender.send(4);
+        EXPECT_EQ(rejected.status(), channel_send_status::closed);
+        EXPECT_EQ(rejected.rejected() ? *rejected.rejected() : -1, 4);
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, ChannelAlternatesMoveOnlyHandoffsAndBackpressure) {
     using namespace ruvia;
     using value_type = std::unique_ptr<int>;

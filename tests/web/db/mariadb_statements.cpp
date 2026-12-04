@@ -1889,6 +1889,48 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
     });
 }
 
+TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_text_scalars (id INT PRIMARY KEY, "
+            "preferred VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, "
+            "alternate VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)");
+        (void)co_await db.execute(
+            "INSERT INTO native_text_scalars VALUES "
+            "(1, '\xC3\xA9\xE6\xBC\xA2\xF0\x9F\x8C\x8D!', 'ignored'), "
+            "(2, '', 'ignored'), (3, NULL, 'x\xC3\xA9z'), (4, NULL, NULL)");
+
+        constexpr std::string_view select =
+            "SELECT SUBSTRING(COALESCE(preferred, alternate), 2, 2) AS `Selected Text` "
+            "FROM native_text_scalars ORDER BY id";
+        static constexpr std::array<std::string_view, 1> names{"Selected Text"};
+        static constexpr std::array<std::optional<std::string_view>, 4> expected{
+            "\xE6\xBC\xA2\xF0\x9F\x8C\x8D",
+            "",
+            "\xC3\xA9z",
+            std::nullopt,
+        };
+        const auto check = [](const db_rows& rows) -> void {
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                SCOPED_TRACE(i);
+                const auto& field = rows[i][names.front()];
+                EXPECT_EQ(field.type(), expected[i] ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.value(), expected[i]);
+            }
+        };
+
+        // The first use runs as text; the second executes the prepared statement.
+        check(co_await db.query(select));
+        check(co_await db.query(select));
+        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "1"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

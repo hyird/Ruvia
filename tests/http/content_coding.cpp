@@ -1195,7 +1195,7 @@ TEST(RuviaHttpPublicApi, weighted_response_coding_publishes_the_selected_represe
     const auto parsed_request = parse_http1_request_message(
         "GET /notes HTTP/1.1\r\nHost: example.test\r\n"
         "Accept-Encoding: gzip;q=0.73, br;q=0.9\r\n"
-        "accept-encoding: zstd;q=0.729, identity;q=0.2, deflate;q=0.731\r\n\r\n");
+        "accept-encoding: zstd;q=0.729, identity;q=0.2, DeFlAtE;q=0.731\r\n\r\n");
     ASSERT_TRUE(parsed_request.complete());
     const auto& request = parsed_request.state_.request();
 
@@ -2394,6 +2394,26 @@ TEST(Ruvia, request_body_failures_own_cross_runtime_http_errors) {
     const auto incomplete = ruvia::make_http_protocol_error(ruvia::http_request_body_failure::incomplete);
     EXPECT_EQ(incomplete.status(), ruvia::http_status::bad_request);
     EXPECT_EQ(std::string_view(incomplete.what()), std::string_view("incomplete request body"));
+}
+
+TEST(RuviaHttpPublicApi, request_body_decodes_mixed_case_deflate_content_encoding) {
+    constexpr std::string_view plain = "Release notes for today.\n";
+    const auto compressed = zlib_deflate_compress(plain);
+    ASSERT_FALSE(compressed.empty());
+    std::string wire =
+        "POST /notes HTTP/1.1\r\nHost: example.test\r\n"
+        "cOnTeNt-EnCoDiNg: DeFlAtE\r\nContent-Length: ";
+    wire.append(std::to_string(compressed.size())).append("\r\n\r\n").append(compressed);
+    const auto parsed = parse_http1_request_message(wire);
+    ASSERT_TRUE(parsed.complete());
+
+    const auto coding = ruvia::parse_http_request_content_coding(parsed.state_.request());
+    ASSERT_EQ(coding.invalid(), nullptr);
+    ASSERT_EQ(coding.unsupported(), nullptr);
+    const auto decoded_body = decode_http_content(coding.codings(), parsed.body_, {.max_decoded_bytes_ = decoded_body_limit});
+    const auto* body = std::get_if<std::string>(&decoded_body);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(*body, plain);
 }
 
 TEST(Ruvia, request_body_gzip_round_trip) {
