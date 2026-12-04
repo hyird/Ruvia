@@ -56,11 +56,6 @@ struct timer_slot final {
     move_only_function<void(worker_timer_status)> completion_;
 };
 
-// Min-heap order: earliest deadline first, ties broken by registration order.
-[[nodiscard]] inline bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) noexcept {
-    return left.deadline_ < right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ < right.sequence_);
-}
-
 // The worker whose run_context() is executing on this thread, or nullptr. A
 // plain thread-local read: worker-affine paths use it to skip the dispatcher
 // mutex once they know they run on their own worker.
@@ -238,6 +233,20 @@ private:
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
     [[nodiscard]] bool has_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
+    [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept {
+        return entry.deadline_ <= timer_round_deadline_ && entry.sequence_ < timer_round_sequence_limit_;
+    }
+    [[nodiscard]] bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept {
+        // A callback can add overdue timers ahead of the next eligible one.
+        // Without rewriting deadlines, keep this round's expirations first.
+        if (dispatching_timers_) {
+            const bool left_due = timer_due_this_round(left);
+            if (left_due != timer_due_this_round(right)) {
+                return left_due;
+            }
+        }
+        return left.deadline_ < right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ < right.sequence_);
+    }
     void sift_timer_up(std::size_t index) noexcept;
     void sift_timer_down(std::size_t index) noexcept;
     void erase_timer_heap_entry(std::size_t slot_index) noexcept;
@@ -293,6 +302,7 @@ private:
     bool timer_armed_{false};
     bool dispatching_timers_{false};
     std::chrono::steady_clock::time_point timer_round_deadline_{};
+    std::uint64_t timer_round_sequence_limit_{0};
     std::atomic_bool timers_stopping_{false};
 };
 #ifdef _MSC_VER

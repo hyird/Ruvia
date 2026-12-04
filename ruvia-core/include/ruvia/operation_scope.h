@@ -116,7 +116,7 @@ private:
     void retire_cold_operations() noexcept;
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
-    void resume_joiner() noexcept;
+    void finish_retirement_if_idle() noexcept;
     void link(detail::task_frame_header& operation) noexcept;
     void unlink(detail::task_frame_header& operation) noexcept;
 

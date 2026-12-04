@@ -505,58 +505,6 @@ template <typename source_type>
     return rows;
 }
 
-task<void> remove_keys(std::shared_ptr<db_query_cache_store> store, std::vector<std::string> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
-    const linked_operation_options linked(caller_options, shutdown, request_stop);
-    const operation_options& options = linked.options();
-    scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline_value(options.timeout_);
-    if (keys.empty()) {
-        co_return;
-    }
-    std::optional<task<void>> deletion;
-    try {
-        deletion.emplace(store->remove(std::move(keys), remaining_cache_options(options, deadline_value)));
-    } catch (...) {
-        handle_cache_store_error(std::current_exception(), deadline_value, false);
-    }
-    // The store task owns the keys; release any leftover source before awaiting I/O.
-    std::vector<std::string>().swap(keys);
-    if (deletion) {
-        try {
-            co_await std::move(*deletion);
-        } catch (...) {
-            handle_cache_store_error(std::current_exception(), deadline_value, false);
-        }
-        if (deadline_value.expired()) {
-            throw_db_cache_timeout();
-        }
-    }
-}
-
-task<void> clear_keys(std::shared_ptr<db_query_cache_store> store, std::string prefix, request_io_metrics* io_metrics, operation_options caller_options, stop_token shutdown, stop_token request_stop) {
-    const linked_operation_options linked(caller_options, shutdown, request_stop);
-    const operation_options& options = linked.options();
-    scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline_value(options.timeout_);
-    std::optional<task<void>> clear_task;
-    try {
-        clear_task.emplace(store->clear_prefix(std::move(prefix), remaining_cache_options(options, deadline_value)));
-    } catch (...) {
-        handle_cache_store_error(std::current_exception(), deadline_value, false);
-    }
-    std::string().swap(prefix);
-    if (clear_task) {
-        try {
-            co_await std::move(*clear_task);
-        } catch (...) {
-            handle_cache_store_error(std::current_exception(), deadline_value, false);
-        }
-        if (deadline_value.expired()) {
-            throw_db_cache_timeout();
-        }
-    }
-}
-
 #ifdef RUVIA_ENABLE_REDIS
 task<void> completed_void_task() {
     co_return;
@@ -613,6 +561,26 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
     } while (cursor);
 }
 
+[[nodiscard]] std::string redis_prefix_pattern(std::string prefix) {
+    constexpr std::string_view metacharacters = "*?[]\\";
+    const auto first = prefix.find_first_of(metacharacters);
+    if (first == std::string::npos) {
+        prefix.push_back('*');
+        return prefix;
+    }
+    std::string pattern;
+    pattern.reserve(prefix.size() + 2);
+    pattern.append(prefix, 0, first);
+    for (const char ch : std::string_view(prefix).substr(first)) {
+        if (metacharacters.find(ch) != std::string_view::npos) {
+            pattern.push_back('\\');
+        }
+        pattern.push_back(ch);
+    }
+    pattern.push_back('*');
+    return pattern;
+}
+
 class redis_query_cache_store final : public db_query_cache_store {
 public:
     explicit redis_query_cache_store(const redis_executor& redis) :
@@ -638,8 +606,7 @@ public:
     }
 
     task<void> clear_prefix(std::string prefix, operation_options options) override {
-        prefix.push_back('*');
-        return clear_redis_pattern(redis_, std::move(prefix), std::move(options));
+        return clear_redis_pattern(redis_, redis_prefix_pattern(std::move(prefix)), std::move(options));
     }
 
     bool accepts_entry_size(std::size_t encoded_bytes) const noexcept override {
@@ -681,24 +648,20 @@ public:
     fill_lead(const fill_lead&) = delete;
     fill_lead& operator=(const fill_lead&) = delete;
     ~fill_lead() {
-        finish();
+        state_.unlist_fill(*fill_);
+        fill_->done_.request_stop();
+        if (fill_->write_done_) {
+            fill_->write_done_->request_stop();
+        }
     }
 
     [[nodiscard]] fill& get() const noexcept {
         return *fill_;
     }
-    void finish() noexcept {
-        if (!finished_) {
-            finished_ = true;
-            state_.unlist_fill(*fill_);
-            fill_->done_.request_stop();
-        }
-    }
 
 private:
     db_query_cache_state& state_;
     fill_pointer fill_;
-    bool finished_{false};
 };
 
 void db_query_cache_state::close_now() noexcept {
@@ -712,28 +675,29 @@ void db_query_cache_state::require_open() const {
     }
 }
 
+void db_query_cache_state::require_running(const stop_token& stop) const {
+    if (stop.stop_requested()) {
+        require_open();
+        throw db_error(backend_error_code::cancelled, std::nullopt, "database query cache operation cancelled");
+    }
+}
+
+void db_query_cache_state::check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const {
+    require_running(stop);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    // Cut short before the fill signalled: the worker is stopping.
+    if (status == sleep_status::stop_requested && !signal.stop_requested()) {
+        throw db_error(backend_error_code::closing, std::nullopt, "database query cache is closing");
+    }
+}
+
 void db_query_cache_state::unlist_fill(const fill& ended) noexcept {
     const auto it = fills_.find(ended.key_);
     if (it != fills_.end() && it->second.get() == &ended) {
         fills_.erase(it);
     }
-}
-
-void db_query_cache_state::unlist_fills(std::span<const std::string> keys) noexcept {
-    for (const auto& key : keys) {
-        const auto it = fills_.find(key);
-        if (it != fills_.end()) {
-            it->second->invalidated_ = true;
-            fills_.erase(it);
-        }
-    }
-}
-
-void db_query_cache_state::unlist_all_fills() noexcept {
-    for (const auto& [_, listed] : fills_) {
-        listed->invalidated_ = true;
-    }
-    fills_.clear();
 }
 
 std::optional<std::string> db_query_cache_state::key(const db_query& query, const db_statement& statement, db_driver driver) {
@@ -761,6 +725,7 @@ task<db_rows> db_query_cache_state::wrap(std::optional<std::chrono::milliseconds
 task<db_rows> db_query_cache_state::query(std::string key, std::chrono::milliseconds duration, db_cache_query database, operation_options caller_options, operation_deadline deadline) {
     const linked_operation_options linked(caller_options, stop_.token());
     const operation_options& options = linked.options();
+    require_running(options.stop_token_);
     const auto started = std::chrono::steady_clock::now();
     for (;;) {
         std::optional<std::string> bytes_value;
@@ -769,6 +734,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         } catch (...) {
             handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
+        require_running(options.stop_token_);
         if (bytes_value.has_value()) {
             if (auto rows = decode_cached_rows(std::move(*bytes_value), deadline, ignore_errors_)) {
                 co_return std::move(*rows);
@@ -780,26 +746,14 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         }
         const auto joined = running->second;
         joined->awaited_ = true;
-        sleep_status woken{};
-        {
-            stop_group wake{options.stop_token_, joined->done_.token()};
-            woken = co_await sleep_until(worker_, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
-        }
-        if (options.stop_token_.stop_requested()) {
-            require_open();
-            throw db_error(backend_error_code::cancelled, std::nullopt, "database query cache operation cancelled");
-        }
-        if (joined->result_ != nullptr) {
+        const auto& signal = joined->invalidated_ ? joined->completion() : joined->done_;
+        const stop_group wake{options.stop_token_, signal.token()};
+        const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
+        check_wait(woken, signal, options.stop_token_, deadline);
+        if (!joined->invalidated_ && joined->result_ != nullptr) {
             if (auto rows = decode_cached_rows(*joined->result_, deadline, ignore_errors_)) {
                 co_return std::move(*rows);
             }
-        }
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        // Cut short with the fill still running: the worker is stopping.
-        if (woken == sleep_status::stop_requested && !joined->done_.stop_requested()) {
-            throw db_error(backend_error_code::closing, std::nullopt, "database query cache is closing");
         }
     }
 
@@ -810,6 +764,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         throw_db_cache_timeout();
     }
     auto rows = co_await std::move(database)(db_remaining_options(options, deadline));
+    require_running(options.stop_token_);
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
@@ -823,18 +778,18 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     const auto total_bytes = encoded_db_cache_rows_size(rows);
     // An entry whose reply would exceed the store's limit would fail every hit;
     // like Pingora's ResponseTooLarge, the result stays valid but is not cached.
-    const bool fits = store_->accepts_entry_size(total_bytes);
-    if ((!store || !fits) && !publish_waiters) {
+    const bool write_to_store = store && store_->accepts_entry_size(total_bytes);
+    if (!write_to_store && !publish_waiters) {
         co_return rows;
     }
     std::string encoded_bytes;
     write_encoded_db_cache_rows(rows, total_bytes, encoded_bytes);
     std::string waiter_bytes;
-    if (publish_waiters && store && fits) {
+    if (publish_waiters && write_to_store) {
         waiter_bytes = encoded_bytes;
     }
     std::optional<task<void>> write;
-    if (store && fits) {
+    if (write_to_store) {
         try {
             // The store task owns key and value before returning the cold operation.
             write.emplace(store_->set(std::move(key), std::move(encoded_bytes), duration - elapsed, remaining_cache_options(options, deadline)));
@@ -842,26 +797,91 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
             handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
     }
-    // Waiters take the result from memory; neither the key nor the serialized
-    // rows are retained here while the write waits on IO.
+    // Waiters can read the result without waiting for the cache write.
     if (publish_waiters) {
-        filled.result_.reset(new shared_cache_bytes(store && fits ? std::move(waiter_bytes) : std::move(encoded_bytes)));
+        filled.result_.reset(new shared_cache_bytes(write_to_store ? std::move(waiter_bytes) : std::move(encoded_bytes)));
     }
     std::string().swap(waiter_bytes);
     std::string().swap(encoded_bytes);
     std::string().swap(key);
-    lead.finish();
     if (write.has_value()) {
+        filled.writing_ = true;
+        if (filled.result_) {
+            filled.write_done_.emplace();
+            filled.done_.request_stop();
+        }
         try {
             co_await std::move(*write);
         } catch (...) {
             handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
+        require_running(options.stop_token_);
         if (deadline.expired()) {
             throw_db_cache_timeout();
         }
     }
     co_return rows;
+}
+
+task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token request_stop) {
+    const linked_operation_options linked(caller_options, stop_.token(), request_stop);
+    const operation_options& options = linked.options();
+    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
+    const operation_deadline deadline(options.timeout_);
+    if (keys && keys->empty()) {
+        co_return;
+    }
+    require_running(options.stop_token_);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    {
+        std::vector<fill_pointer> writes;
+        const auto invalidate_fill = [&writes](const fill_pointer& listed) {
+            if (listed->writing_) {
+                writes.push_back(listed);
+            }
+            listed->invalidated_ = true;
+            return !listed->writing_;
+        };
+        if (keys) {
+            for (const auto& key : *keys) {
+                const auto it = fills_.find(key);
+                if (it != fills_.end() && invalidate_fill(it->second)) {
+                    fills_.erase(it);
+                }
+            }
+        } else {
+            std::erase_if(fills_, [&](const auto& item) {
+                return invalidate_fill(item.second);
+            });
+        }
+        // Database reads still in flight cannot start writing. Writes already
+        // in flight must settle before deletion or they could recreate a key.
+        for (const auto& writer : writes) {
+            const auto& signal = writer->completion();
+            if (!signal.stop_requested()) {
+                const stop_group wake{options.stop_token_, signal.token()};
+                const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
+                check_wait(woken, signal, options.stop_token_, deadline);
+            }
+        }
+    }
+    require_running(options.stop_token_);
+    try {
+        auto remaining = remaining_cache_options(options, deadline);
+        if (keys) {
+            co_await store_->remove(std::move(*keys), std::move(remaining));
+        } else {
+            co_await store_->clear_prefix(prefix_, std::move(remaining));
+        }
+    } catch (...) {
+        handle_cache_store_error(std::current_exception(), deadline, false);
+    }
+    require_running(options.stop_token_);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
 }
 
 // A cache id names every result shape a repository builder derived from it.
@@ -877,14 +897,12 @@ task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, r
     for (const auto id : ids) {
         append_db_cache_id_keys(keys, prefix_, id);
     }
-    unlist_fills(keys);
-    return remove_keys(store_, std::move(keys), tracks_redis_io_metrics_ ? io_metrics : nullptr, std::move(options), stop_.token(), std::move(request_stop));
+    return invalidate(std::move(keys), io_metrics, std::move(options), std::move(request_stop));
 }
 
 task<void> db_query_cache_state::clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     require_open();
-    unlist_all_fills();
-    return clear_keys(store_, prefix_, tracks_redis_io_metrics_ ? io_metrics : nullptr, std::move(options), stop_.token(), std::move(request_stop));
+    return invalidate(std::nullopt, io_metrics, std::move(options), std::move(request_stop));
 }
 }  // namespace ruvia::detail
 

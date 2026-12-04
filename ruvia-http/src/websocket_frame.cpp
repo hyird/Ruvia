@@ -65,6 +65,11 @@ void websocket_inbound_assembler::release_completed(websocket_receive_storage& s
     }
 }
 
+void websocket_inbound_assembler::discard(websocket_receive_storage& storage) noexcept {
+    state_.template emplace<websocket_inbound_idle>();
+    release_completed(storage);
+}
+
 websocket_inbound_result websocket_inbound_assembler::accept(const websocket_frame_view& frame, protocol_byte_limit message_limit, websocket_receive_storage& storage) {
     if (is_websocket_control_frame_kind(frame.kind())) {
         const auto opcode = static_cast<websocket_opcode>(frame.kind());

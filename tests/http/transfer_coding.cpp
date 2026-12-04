@@ -530,7 +530,7 @@ TEST(Ruvia, transfer_coding_decoder_rebinds_caller_storage_between_steps) {
     EXPECT_EQ(decoded, plain);
 }
 
-// RFC 9112 section 7.2: only gzip and deflate are transfer codings.
+// The transfer decoder only implements gzip and deflate.
 TEST(Ruvia, transfer_coding_decoder_rejects_non_transfer_codings) {
     for (const auto coding : {http_content_coding::identity, http_content_coding::brotli, http_content_coding::zstd, static_cast<http_content_coding>(255)}) {
         EXPECT_THROW(http_transfer_coding_stack_decoder(std::array{coding}, protocol_byte_limit::unlimited()), std::invalid_argument);

@@ -192,10 +192,11 @@ struct blocking_payload final {
 
 template <typename t_type>
 struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
-    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value) :
+    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, bool join_started) :
         one_shot_state<blocking_payload<t_type>>(std::move(worker_value)),
         deadline_(deadline),
-        stop_token_(std::move(stop_token_value)) {}
+        stop_token_(std::move(stop_token_value)),
+        join_started_(join_started) {}
 
     [[nodiscard]] bool try_start() noexcept {
         auto lock = this->lock_state();
@@ -209,7 +210,7 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
         }
         // Check the same bounds as the wait, even if the worker has not
         // dispatched the timer or resumed the caller yet.
-        if (stop_token_.stop_requested() || deadline_.expired()) {
+        if (wait_ended()) {
             return false;
         }
         started_ = true;
@@ -225,9 +226,18 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
         return {.timeout_ = deadline_.timeout(), .stop_token_ = stop_token_};
     }
 
+    [[nodiscard]] bool should_publish_result() const noexcept {
+        return join_started_ || !wait_ended();
+    }
+
 private:
+    [[nodiscard]] bool wait_ended() const noexcept {
+        return stop_token_.stop_requested() || deadline_.expired();
+    }
+
     const operation_deadline deadline_;
     const stop_token stop_token_;
+    const bool join_started_;
     bool started_{false};
 };
 
@@ -249,7 +259,7 @@ public:
         if (state_ == nullptr) {
             return;
         }
-        answer(blocking_payload<t_type>(std::in_place_index<2>, blocking_status::pool_stopped));
+        publish(blocking_payload<t_type>(std::in_place_index<2>, blocking_status::pool_stopped));
     }
 
     [[nodiscard]] bool try_start() noexcept {
@@ -261,6 +271,18 @@ public:
     }
 
     void answer(blocking_payload<t_type>&& payload_value) {
+        // The worker might not have dispatched its deadline yet. Leave an
+        // expired or cancelled wait to report its own reason; only a joined
+        // offload still needs the result after its callable was claimed.
+        if (!state_->should_publish_result()) {
+            state_.reset();
+            return;
+        }
+        publish(std::move(payload_value));
+    }
+
+private:
+    void publish(blocking_payload<t_type>&& payload_value) {
         const auto completion = one_shot_access::completion<blocking_payload<t_type>>(std::move(state_));
         try {
             (void)completion.complete(std::move(payload_value));
@@ -271,7 +293,6 @@ public:
         }
     }
 
-private:
     std::shared_ptr<blocking_offload_state<t_type>> state_;
 };
 
@@ -477,7 +498,7 @@ template <blocking_callable fn_type>
     // the caller did not ask for.
     std::shared_ptr<blocking_offload_state<result_type>> state;
     try {
-        state = make_worker_wait_state<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value));
+        state = make_worker_wait_state<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started);
     } catch (const std::runtime_error&) {
         co_return outcome_type::from_status(blocking_status::worker_stopping);
     }

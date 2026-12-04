@@ -127,26 +127,32 @@ private:
             key_(key) {}
 
         std::string key_;
-        // Requested once the fill ends, with or without a result.
+        // Signals the published result, or completion without one.
         stop_source done_;
         shared_cache_bytes_ptr result_;
+        // A pending store can outlive the result already published to readers.
+        std::optional<stop_source> write_done_;
+        bool writing_{false};
         // A waiter joined, so the leader publishes its result in memory.
         bool awaited_{false};
         // Set when remove() or clear() invalidated this key while in flight.
         bool invalidated_{false};
+
+        [[nodiscard]] const stop_source& completion() const noexcept {
+            return write_done_ ? *write_done_ : done_;
+        }
     };
     using fill_pointer = std::shared_ptr<fill>;
     class fill_lead;
 
     void require_open() const;
+    void require_running(const stop_token& stop) const;
+    void check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const;
     task<db_rows> query(std::string key, std::chrono::milliseconds duration, db_cache_query database, operation_options options, operation_deadline deadline);
     // Ends the fill if it is still the one listed for its key. Later misses
     // of that key no longer join it.
     void unlist_fill(const fill& ended) noexcept;
-    // After remove() or clear(), a fill that started before must not answer
-    // callers that arrive after: they read the database themselves.
-    void unlist_fills(std::span<const std::string> keys) noexcept;
-    void unlist_all_fills() noexcept;
+    [[nodiscard]] task<void> invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
     bool closed_{false};
     stop_source stop_;

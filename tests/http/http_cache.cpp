@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <span>
@@ -28,6 +29,17 @@ TEST(RuviaHttpPublicApi, cache_age_uses_only_the_first_received_member) {
         const std::array<ruvia::http_header_view, 2> headers{{{"aGe", first}, {"Age", "99"}}};
         EXPECT_EQ(ruvia::compute_http_cache_age(headers, 100, 102, 105), expected) << first;
     }
+}
+
+TEST(RuviaHttpPublicApi, cache_freshness_accepts_mixed_case_http_dates) {
+    constexpr std::time_t origin_time{784111777};
+    const auto current_age = [](std::string_view date) {
+        const std::array headers{ruvia::http_header_view{"Date", date}, ruvia::http_header_view{"Age", "5"}};
+        return ruvia::compute_http_cache_age(headers, origin_time + 14, origin_time + 15, origin_time + 19);
+    };
+    EXPECT_EQ(current_age("sun, 06 nOv 1994 08:49:37 gmt"), 19U);
+    EXPECT_EQ(current_age("SUN NOV  6 08:49:37 1994"), 19U);
+    EXPECT_EQ(current_age("Sun, 06 Nov 1994 08:49:37 PST"), 10U);
 }
 
 TEST(RuviaHttpPublicApi, rfc9111_shared_cache_primitives) {
@@ -581,6 +593,29 @@ TEST(RuviaHttpPublicApi, cache_date_validators_use_exact_match_and_sixty_second_
     EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, no_validator));
     ruvia::http_response unvalidated;
     EXPECT_TRUE(ruvia::merge_http_304_response_headers(unvalidated, no_validator));
+}
+
+TEST(RuviaHttpPublicApi, cache_revalidation_matches_mixed_case_last_modified_dates) {
+    ruvia::http_response cached;
+    cached.header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT");
+    cached.header("Date", "SUN, 06 NOV 1994 08:50:37 GMT");
+    cached.header("Cache-Control", "max-age=30");
+    const std::array not_modified{
+        ruvia::http_header_view{"Last-Modified", "sun, 06 nov 1994 08:49:37 gmt"},
+        ruvia::http_header_view{"Cache-Control", "max-age=120"},
+    };
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, not_modified), ruvia::http_cache_validator_match::strong);
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, not_modified));
+    EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 120U);
+}
+
+TEST(RuviaHttpPublicApi, cache_etag_weakening_accepts_field_boundary_whitespace) {
+    std::vector<ruvia::http_header> cached{{"ETag", "\t\"v1\"\t "}};
+    const std::array validating{ruvia::http_header_view{"ETag", "\"v1\""}};
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, validating), ruvia::http_cache_validator_match::strong);
+    ASSERT_TRUE(ruvia::weaken_http_cache_etag(cached));
+    EXPECT_EQ(ruvia::find_unique_http_header(cached, "ETag").value_, "W/\"v1\"");
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, validating), ruvia::http_cache_validator_match::none);
 }
 
 TEST(RuviaHttpPublicApi, cache_validators_compare_multiline_coding_stacks_without_reordering) {

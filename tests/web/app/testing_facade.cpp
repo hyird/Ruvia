@@ -730,6 +730,21 @@ TEST(Ruvia, testing_facade_rejects_invalid_request_headers) {
     EXPECT_TRUE(app.dispatch(ruvia::test_request::get("/t/hello").header("X-Big", oversized_header_value)).status() == ruvia::http_status::request_header_fields_too_large);
 }
 
+TEST(Ruvia, testing_facade_rejects_unsupported_expectation_before_dispatch) {
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+
+    auto request = ruvia::test_request::post("/t/echo").json(R"({"value":"ready"})").header("Expect", "100-continue");
+    const auto accepted = app.dispatch(request);
+    ASSERT_EQ(accepted.status(), ruvia::http_status::ok);
+    EXPECT_EQ(accepted.body(), "ready");
+
+    request.header("eXpEcT", "preferred-report");
+    const auto rejected = app.dispatch(request);
+    EXPECT_EQ(rejected.status(), ruvia::http_status::expectation_failed);
+    EXPECT_NE(rejected.body().find("unsupported_expectation"), std::string_view::npos);
+}
+
 TEST(Ruvia, testing_facade_runs_model_bodies_with_media_type_split) {
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();

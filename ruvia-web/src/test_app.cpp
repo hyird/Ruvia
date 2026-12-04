@@ -19,12 +19,14 @@
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
 #include "ruvia/env.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/stop_token.h"
@@ -177,8 +179,12 @@ struct test_app::impl_type final {
     [[nodiscard]] task<dispatch_response> execute_request(const test_request& request) {
         const auto request_start = std::chrono::steady_clock::now();
         detail::inline_http_header_views<16> active_headers(request.headers_.size() + (!request.cookies_.empty() ? 1U : 0U));
+        http_request_expectations expectations;
         for (const auto& [name, value] : request.headers_) {
             active_headers.push_back(http_header_view(name, value));
+            if (http_ascii_equals_ignore_case(name, "Expect")) {
+                expectations.update(value);
+            }
         }
         if (!request.cookies_.empty()) {
             active_headers.push_back(http_header_view("Cookie", request.cookies_));
@@ -215,12 +221,16 @@ struct test_app::impl_type final {
             const auto rejection = detail::http_request_rejection::error(*parse_error);
             response = co_await detail::respond_http_request_rejection(routes_value, parsed_value, rejection, services);
         } else {
+            // The body is already available, so there is no interim 100 to send.
+            // Unsupported expectations still reject the request before dispatch.
+            const auto expectation = expectations.server_plan(http_request_content_indication::no_content, http_unsupported_expectation_policy::reject);
             // These borrowed arguments must remain in the coroutine frame across
             // suspension. MSVC cannot tail-transfer this call with braced temporaries.
             const detail::http_request_admission_input input{
                 .request_ = parsed_value,
                 .resolution_ = resolution,
                 .coding_ = http_response_coding_selection_for(parsed_value),
+                .expectation_ = &expectation,
                 .start_ = request_start,
                 .pinned_arrival_ = request.arrival_,
             };

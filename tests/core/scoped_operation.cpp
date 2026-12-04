@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <future>
@@ -19,10 +20,12 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::scoped_operation_tests {
@@ -736,6 +739,50 @@ TEST(Ruvia, scoped_operation_cooperative_cancellation_releases_frame_before_expi
     EXPECT_EQ(resource.live_allocations(), 0U);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finishes) {
+    auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::operation_scope scope;
+        scope.bind_worker(worker);
+        int expired_count = 0;
+        bool lease_active = false;
+        bool lease_at_expire = true;
+        test_scoped_capability capability(scope, expired_count, nullptr, nullptr, &lease_active, &lease_at_expire);
+        ruvia::worker_signal signal(worker);
+        ruvia::stop_source stop;
+        auto last_status = ruvia::sleep_status::elapsed;
+        ruvia::task_scope first(worker);
+        ruvia::task_scope last(worker);
+        first.spawn(scope.attach([](ruvia::worker_signal& completion) -> ruvia::task<void> {
+            co_await completion.wait();
+        }(signal)));
+        last.spawn(scope.attach([](const ruvia::worker_ref& target, ruvia::stop_token token, frame_lease lease, ruvia::sleep_status& status) -> ruvia::task<void> {
+            static_cast<void>(lease);
+            status = co_await ruvia::sleep_for(target, std::chrono::hours(1), std::move(token));
+        }(worker, stop.token(), frame_lease(lease_active), last_status)));
+
+        scope.seal();
+        EXPECT_NO_THROW(capability.use());
+        signal.notify();
+        co_await first.join();
+        EXPECT_NO_THROW(capability.use());
+
+        stop.request_stop();
+        co_await last.join();
+        EXPECT_EQ(last_status, ruvia::sleep_status::stop_requested);
+        EXPECT_EQ(expired_count, 1);
+        EXPECT_FALSE(lease_at_expire);
+        EXPECT_THROW(capability.use(), std::logic_error);
+
+        scope.close();
+        EXPECT_EQ(expired_count, 1);
+    };
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
 TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {

@@ -45,8 +45,8 @@ enum class http_content_coding : std::uint8_t {
 // Transfer-Encoding stack is rejected.
 inline constexpr std::size_t max_content_codings = 8;
 
-// RFC 9112 section 7.2: only gzip and deflate (x-gzip folds into gzip) are
-// registered compression transfer codings; brotli and zstd are content codings only.
+// Of the compression transfer codings defined in RFC 9112 section 7.2,
+// this library supports gzip (including x-gzip) and deflate, but not compress.
 [[nodiscard]] constexpr bool is_http_transfer_coding(http_content_coding coding) noexcept {
     return coding == http_content_coding::gzip || coding == http_content_coding::deflate;
 }

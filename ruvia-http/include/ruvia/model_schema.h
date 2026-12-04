@@ -1985,42 +1985,30 @@ template <std::size_t lo, std::size_t hi, typename model_type, typename visitor_
     } else if constexpr (hi - lo == 2) {
         return target == lo ? visitor(model_access::slot<lo>(model)) : visitor(model_access::slot<lo + 1>(model));
     } else if constexpr (hi - lo <= 8) {
+        const auto visit_slot = [&]<std::size_t offset>() -> bool {
+            if constexpr (offset < hi - lo) {
+                return visitor(model_access::slot<lo + offset>(model));
+            } else {
+                return false;
+            }
+        };
         switch (target - lo) {
             case 0:
-                return visitor(model_access::slot<lo>(model));
+                return visit_slot.template operator()<0>();
             case 1:
-                return visitor(model_access::slot<lo + 1>(model));
+                return visit_slot.template operator()<1>();
             case 2:
-                return visitor(model_access::slot<lo + 2>(model));
+                return visit_slot.template operator()<2>();
             case 3:
-                if constexpr (hi - lo > 3) {
-                    return visitor(model_access::slot<lo + 3>(model));
-                }
-                break;
+                return visit_slot.template operator()<3>();
             case 4:
-                if constexpr (hi - lo > 4) {
-                    return visitor(model_access::slot<lo + 4>(model));
-                }
-                break;
+                return visit_slot.template operator()<4>();
             case 5:
-                if constexpr (hi - lo > 5) {
-                    return visitor(model_access::slot<lo + 5>(model));
-                }
-                break;
+                return visit_slot.template operator()<5>();
             case 6:
-                if constexpr (hi - lo > 6) {
-                    return visitor(model_access::slot<lo + 6>(model));
-                }
-                break;
+                return visit_slot.template operator()<6>();
             default:
-                if constexpr (hi - lo > 7) {
-                    return visitor(model_access::slot<lo + 7>(model));
-                } else {
-                    return false;
-                }
-        }
-        if constexpr (hi - lo < 8) {
-            return false;
+                return visit_slot.template operator()<7>();
         }
     } else {
         constexpr std::size_t mid = lo + (hi - lo) / 2;

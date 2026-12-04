@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -434,6 +435,14 @@ void retain_http_client_binary_response_head(http_client_response_state& state_v
         : http_client_response_framing::stream;
 }
 
+#ifdef RUVIA_ENABLE_HTTP3
+void http_client_response_state::note_alt_svc_request_start() noexcept {
+    if (route_ != nullptr && pool_->can_observe_alt_svc(*route_)) {
+        alt_svc_request_time_ = std::time(nullptr);
+    }
+}
+#endif
+
 void publish_http_client_final_head(http_client_response_state& state_value, client_request_policy& policy, const http_client_final_head& head, bool notify_head) {
     if (state_value.upload_ && !state_value.upload_->output_.ended_) {
         const auto status = head.status_.status();
@@ -455,7 +464,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     }
 #ifdef RUVIA_ENABLE_HTTP3
     if (state_value.route_ != nullptr && state_value.pool_ != nullptr) {
-        state_value.pool_->observe_alt_svc(*state_value.route_, state_value.headers_);
+        state_value.pool_->observe_alt_svc(*state_value.route_, state_value.headers_, state_value.alt_svc_request_time_);
     }
 #endif
     auto* const tunnel = state_value.tunnel_ ? &*state_value.tunnel_ : nullptr;

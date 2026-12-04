@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -38,10 +39,12 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -149,8 +152,45 @@ void close_idle_connection(http3_client_connection& connection) noexcept {
 // How long an alternative service that failed to connect stays unused.
 constexpr std::chrono::minutes alternative_service_retry_delay{5};
 
-// RFC 7838 field members: commas and semicolons inside quoted strings do not
-// delimit members. Unsupported ALPN identifiers are skipped, never downgraded.
+// Borrow the usual unescaped authority. Only a quoted-pair needs decoded storage.
+[[nodiscard]] std::string_view alt_svc_authority_text(std::string_view field, std::string& decoded) {
+    if (field.find('\\') == std::string_view::npos) {
+        return is_http_quoted_string(field) ? field.substr(1, field.size() - 2) : std::string_view{};
+    }
+    http_quoted_string_cursor cursor(field);
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        decoded.push_back(static_cast<char>(byte));
+    }
+    return cursor.closed() && cursor.consumed() == field.size() ? std::string_view(decoded) : std::string_view{};
+}
+
+[[nodiscard]] std::optional<std::uint64_t> parse_alt_svc_max_age(std::string_view field) noexcept {
+    if (!field.starts_with('"')) {
+        return parse_saturating_decimal(field);
+    }
+    http_quoted_string_cursor cursor(field);
+    unsigned char byte = 0;
+    if (!cursor.next(byte)) {
+        return std::nullopt;
+    }
+    std::uint64_t age = 0;
+    do {
+        if (byte < '0' || byte > '9') {
+            return std::nullopt;
+        }
+        age = accumulate_decimal_digit(age, static_cast<unsigned>(byte - '0'));
+    } while (cursor.next(byte));
+    return cursor.closed() && cursor.consumed() == field.size() ? std::optional(age) : std::nullopt;
+}
+
+[[nodiscard]] std::string_view alt_svc_dial_host(std::string_view advertised_host, std::string_view origin_dial_host) noexcept {
+    if (advertised_host.empty()) {
+        return origin_dial_host;
+    }
+    // A URI IP literal retains brackets in Alt-Used, not when dialing.
+    return advertised_host.starts_with('[') ? advertised_host.substr(1, advertised_host.size() - 2) : advertised_host;
+}
 #endif
 }  // namespace
 
@@ -1490,12 +1530,18 @@ void http_client_pool::release_response_data(http_client_response_state& state_v
 #endif
 }
 
-void http_client_pool::observe_alt_svc(const http_client_route& route, const http_header_range_view& fields) {
+#ifdef RUVIA_ENABLE_HTTP3
+bool http_client_pool::can_observe_alt_svc(const http_client_route& route) const noexcept {
+    return config_.scheme_ == http_scheme::https && (config_.versions_.http3_ || route.versions_.http3_) && (route.versions_.http1_ || route.versions_.http2_);
+}
+#endif
+
+void http_client_pool::observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time) {
 #ifdef RUVIA_ENABLE_HTTP3
     // Only TLS-authenticated responses, for requests that may use HTTP/3 beside
     // a TCP version, advertise alternatives. Entries are keyed by the actual
     // route, so an alias without a fixed origin learns them per destination.
-    if (config_.scheme_ != http_scheme::https || (!config_.versions_.http3_ && !route.versions_.http3_) || (!route.versions_.http1_ && !route.versions_.http2_)) {
+    if (!can_observe_alt_svc(route)) {
         return;
     }
     const auto names_route = [&route](const alternative_service& service) noexcept {
@@ -1504,6 +1550,8 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
     // The route's failed alternatives stay unavailable across a re-advertisement.
     std::vector<alternative_service> previous;
     bool first = true;
+    std::optional<std::uint64_t> response_age;
+    std::chrono::steady_clock::time_point observed_at;
     for (const auto& field : fields) {
         if (!http_ascii_equals_ignore_case(field.name(), "alt-svc")) {
             continue;
@@ -1542,18 +1590,14 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             if (equals == std::string_view::npos || http_trim_ows(authority.substr(0, equals)) != "h3") {
                 return true;
             }
-            authority = http_trim_ows(authority.substr(equals + 1));
-            if (authority.size() < 4 || authority.front() != '"' || authority.back() != '"') {
+            std::string decoded;
+            authority = alt_svc_authority_text(http_trim_ows(authority.substr(equals + 1)), decoded);
+            if (authority.empty()) {
                 return true;
             }
-            authority.remove_prefix(1);
-            authority.remove_suffix(1);
-            if (authority.find_first_of("\\\" \t\r\n/@?#") != std::string_view::npos) {
-                return true;
-            }
-            std::string_view host;
+            std::string_view advertised_host;
             std::uint16_t port = 0;
-            if (!authority.empty() && authority.front() == ':') {
+            if (authority.front() == ':') {
                 const auto port_text = authority.substr(1);
                 unsigned parsed_port = 0;
                 const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), parsed_port);
@@ -1561,23 +1605,16 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
                     return true;
                 }
                 port = static_cast<std::uint16_t>(parsed_port);
-                host = route.dial_host_;
             } else {
                 const auto parsed_authority = parse_http_authority(authority);
                 if (!parsed_authority || parsed_authority->port_kind() != http_authority_port_kind::value || parsed_authority->port()->value() == 0) {
                     return true;
                 }
                 port = parsed_authority->port()->value();
-                host = parsed_authority->host();
-                if (!host.empty() && host.front() == '[' && host.back() == ']') {
-                    host.remove_prefix(1);
-                    host.remove_suffix(1);
-                }
-                if (host.empty()) {
-                    host = route.dial_host_;
-                }
+                advertised_host = parsed_authority->host();
             }
-            if (host.size() > 253) {
+            const auto dial_host = alt_svc_dial_host(advertised_host, route.dial_host_);
+            if (dial_host.size() > 253) {
                 return true;
             }
             std::uint64_t age = 86400;
@@ -1600,31 +1637,35 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
                     break;
                 }
                 age_seen = true;
-                auto digits = http_trim_ows(parameter.substr(separator + 1));
-                if (digits.size() >= 2 && digits.front() == '"' && digits.back() == '"') {
-                    digits.remove_prefix(1);
-                    digits.remove_suffix(1);
-                }
-                if (digits.empty()) {
+                const auto seconds = parse_alt_svc_max_age(http_trim_ows(parameter.substr(separator + 1)));
+                if (!seconds) {
                     valid = false;
                     break;
                 }
-                const auto number = std::from_chars(digits.data(), digits.data() + digits.size(), age);
-                if (number.ec != std::errc{} || number.ptr != digits.data() + digits.size()) {
-                    valid = false;
-                    break;
-                }
+                age = *seconds;
             }
             if (!valid || age == 0) {
                 return true;
             }
-            const auto expires = deadline_after(std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(age));
+            if (!response_age) {
+                observed_at = std::chrono::steady_clock::now();
+                response_age = 0;
+                // Only response fields carry a message age; ALTSVC frames do not.
+                if (request_time) {
+                    const auto received = std::time(nullptr);
+                    response_age = compute_http_cache_age(fields, *request_time, received, received);
+                }
+            }
+            if (age <= *response_age) {
+                return true;
+            }
+            const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(age - *response_age));
             if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
                 alternative_services_.erase(std::ranges::min_element(alternative_services_, {}, &alternative_service::used_));
             }
-            alternative_service entry{.route_host_ = std::string(route.dial_host_), .route_port_ = route.dial_port_, .server_name_ = std::string(route.server_name_), .host_ = std::string(host), .port_ = port, .expires_ = expires, .used_ = ++alternative_clock_};
+            alternative_service entry{.route_host_ = std::string(route.dial_host_), .route_port_ = route.dial_port_, .server_name_ = std::string(route.server_name_), .host_ = std::string(advertised_host), .port_ = port, .expires_ = expires, .used_ = ++alternative_clock_};
             for (const auto& failed : previous) {
-                if (failed.port_ == port && http_ascii_equals_ignore_case(failed.host_, host)) {
+                if (failed.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
                     entry.broken_until_ = failed.broken_until_;
                 }
             }
@@ -1635,6 +1676,7 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
 #else
     (void)route;
     (void)fields;
+    (void)request_time;
 #endif
 }
 
@@ -1657,6 +1699,8 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
     // the Alt-Svc cache across suspension. Only an advertised endpoint needs
     // its own snapshot; TLS always verifies the route's server name.
     std::string alternative_host;
+    std::string alt_used_with_port;
+    std::string_view alt_used;
     std::string_view host;
     std::uint16_t port = 0;
     if (required) {
@@ -1676,8 +1720,21 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         }
         alternative->used_ = ++alternative_clock_;
         alternative_host.assign(alternative->host_);
-        host = alternative_host;
+        host = alt_svc_dial_host(alternative_host, route.dial_host_);
         port = alternative->port_;
+        const auto advertised_host = alternative_host.empty() ? route.origin_.host() : std::string_view(alternative_host);
+        if (std::ranges::none_of(request.headers(), [](const http_header& field) {
+            return http_ascii_equals_ignore_case(field.name(), "alt-used");
+        })) {
+            if (port == 443) {
+                alt_used = advertised_host;
+            } else {
+                alt_used_with_port.reserve(advertised_host.size() + 6);
+                alt_used_with_port.append(advertised_host).push_back(':');
+                append_decimal(alt_used_with_port, port);
+                alt_used = alt_used_with_port;
+            }
+        }
     }
     const bool fresh = request.options_.fresh_connection_;
     http3_client_connection* selected = nullptr;
@@ -1717,12 +1774,12 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
             pool_.release_connection(connection_);
         }
     } use{*this, *selected, fresh};
-    const auto used = co_await selected->execute(request, !required, timeout, acquire_timeout, stop, state);
+    const auto used = co_await selected->execute(request, !required, alt_used, timeout, acquire_timeout, stop, state);
     if (!used) {
         // RFC 7838 section 2.4: the request falls back to TCP, and the failed
         // alternative is not tried again for a while.
         for (auto& service : alternative_services_) {
-            if (service.port_ == port && http_ascii_equals_ignore_case(service.host_, host) && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
+            if (service.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(service.host_, route.dial_host_), host) && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
                 service.broken_until_ = deadline_after(alternative_service_retry_delay);
             }
         }

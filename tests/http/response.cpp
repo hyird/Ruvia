@@ -99,6 +99,7 @@ TEST(Ruvia, representation_response_plan_resolves_supported_range_outcomes) {
     const auto empty = ruvia::plan_http_representation_response(partial_req, {}, options);
     EXPECT_TRUE(empty.range_unsatisfiable() != nullptr);
     EXPECT_EQ(empty.status(), ruvia::http_status::range_not_satisfiable);
+    EXPECT_EQ(planned_status("GET", "Range", "bytes=-1", {}, options), ruvia::http_status::ok);
     const auto disabled = ruvia::plan_http_representation_response(partial_req, representation);
     EXPECT_TRUE(disabled.full() != nullptr);
 

@@ -225,12 +225,6 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     if (timers_stopping_.load(std::memory_order_acquire)) {
         return false;
     }
-    // New due entries belong to the next dispatch round. Place them after all
-    // entries due at this round's snapshot, even if their requested deadline
-    // is earlier, so the sequence gate cannot hide other pending expirations.
-    if (dispatching_timers_) {
-        deadline_value = std::max(deadline_value, timer_round_deadline_);
-    }
 
     std::size_t slot_index = free_timer_slot_;
     if (slot_index == no_timer_slot) {
@@ -509,11 +503,10 @@ void worker_dispatcher::fire_timers() {
     // schedules a deadline already in the past (a periodic timer whose work
     // outlasts its interval) waits for the re-armed wait, so I/O, deferred work,
     // and stop controls run between rounds instead of starving behind them.
-    const auto now = std::chrono::steady_clock::now();
-    timer_round_deadline_ = now;
-    const auto sequence_limit = next_timer_sequence_;
+    timer_round_deadline_ = std::chrono::steady_clock::now();
+    timer_round_sequence_limit_ = next_timer_sequence_;
     try {
-        while (!timers_.empty() && timers_.front().deadline_ <= now && timers_.front().sequence_ < sequence_limit) {
+        while (!timers_.empty() && timer_due_this_round(timers_.front())) {
             const auto slot_index = timers_.front().slot_;
             erase_timer_heap_entry(slot_index);
             const bool active = timer_slots_[slot_index].active_generation_.load(std::memory_order_acquire) != 0;
@@ -528,6 +521,13 @@ void worker_dispatcher::fire_timers() {
     // Restore the queue before propagating a user callback failure. An external
     // io_context owner may catch it and continue running the remaining timers.
     dispatching_timers_ = false;
+    if (failure && next_timer_sequence_ != timer_round_sequence_limit_) {
+        // A callback exception can leave both the old and new due entries
+        // in the heap. Restore deadline order now that the round ended.
+        for (auto parent = timers_.size() / 2; parent != 0;) {
+            sift_timer_down(--parent);
+        }
+    }
     try {
         arm_timer();
     } catch (...) {

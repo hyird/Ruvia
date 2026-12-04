@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -289,7 +290,10 @@ public:
     void release_response_data(http_client_response_state& state_value) noexcept;
     // TLS-authenticated responses of `route` update its entries in this pool's
     // bounded Alt-Svc cache.
-    void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields);
+    void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
+#ifdef RUVIA_ENABLE_HTTP3
+    [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
+#endif
     [[nodiscard]] static task<void> migrate_http3(std::shared_ptr<http_client_pool> self, std::string local_address, std::uint16_t port, operation_options options, stop_token host_stop);
 #ifdef RUVIA_ENABLE_HTTP3
     // `operation` follows the client's per-operation contract: an interrupted
@@ -449,6 +453,7 @@ private:
         std::string route_host_;
         std::uint16_t route_port_;
         std::string server_name_;
+        // The advertised URI host (with any brackets); empty if inherited.
         std::string host_;
         std::uint16_t port_;
         std::chrono::steady_clock::time_point expires_;

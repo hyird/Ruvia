@@ -121,22 +121,30 @@ namespace {
 // IMF-fixdate day names (RFC 9110 section 5.6.7), indexed by tm_wday.
 constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
-[[nodiscard]] int month_index(std::string_view value) noexcept {
+[[nodiscard]] bool http_date_text_equals(std::string_view left, std::string_view right, bool ignore_case) noexcept {
+    return ignore_case ? http_ascii_equals_ignore_case(left, right) : left == right;
+}
+
+[[nodiscard]] int month_index(std::string_view value, bool ignore_case) noexcept {
     for (std::size_t i = 0; i < detail::http_month_names.size(); ++i) {
-        if (value == detail::http_month_names[i]) {
+        if (http_date_text_equals(detail::http_month_names[i], value, ignore_case)) {
             return static_cast<int>(i) + 1;
         }
     }
     return 0;
 }
 
-[[nodiscard]] bool is_short_weekday(std::string_view value) noexcept {
-    return std::ranges::find(http_weekday_names, value) != http_weekday_names.end();
+[[nodiscard]] bool is_short_weekday(std::string_view value, bool ignore_case) noexcept {
+    return std::ranges::any_of(http_weekday_names, [value, ignore_case](std::string_view weekday) {
+        return http_date_text_equals(weekday, value, ignore_case);
+    });
 }
 
-[[nodiscard]] bool is_long_weekday(std::string_view value) noexcept {
+[[nodiscard]] bool is_long_weekday(std::string_view value, bool ignore_case) noexcept {
     constexpr std::array<std::string_view, 7> weekdays{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
-    return std::ranges::find(weekdays, value) != weekdays.end();
+    return std::ranges::any_of(weekdays, [value, ignore_case](std::string_view weekday) {
+        return http_date_text_equals(weekday, value, ignore_case);
+    });
 }
 
 [[nodiscard]] std::optional<int> parse_fixed_digits(std::string_view value) noexcept {
@@ -153,12 +161,12 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return parsed_value;
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_imf_fixdate(std::string_view value) noexcept {
-    if (value.size() != http_imf_fixdate_size || !is_short_weekday(value.substr(0, 3)) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || value.substr(26, 3) != "GMT") {
+[[nodiscard]] std::optional<std::time_t> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
+    if (value.size() != http_imf_fixdate_size || !is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     const auto day = parse_fixed_digits(value.substr(5, 2));
-    const auto month = month_index(value.substr(8, 3));
+    const auto month = month_index(value.substr(8, 3), ignore_case);
     const auto year = parse_fixed_digits(value.substr(12, 4));
     const auto hour = parse_fixed_digits(value.substr(17, 2));
     const auto minute = parse_fixed_digits(value.substr(20, 2));
@@ -169,11 +177,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return detail::http_civil_to_time_t(*year, month, *day, *hour, *minute, *second);
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_asctime_date(std::string_view value) noexcept {
-    if (value.size() != 24 || value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3))) {
+[[nodiscard]] std::optional<std::time_t> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
+    if (value.size() != 24 || value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
         return std::nullopt;
     }
-    const auto month = month_index(value.substr(4, 3));
+    const auto month = month_index(value.substr(4, 3), ignore_case);
     auto day_field = value.substr(8, 2);
     if (day_field.front() == ' ') {
         day_field.remove_prefix(1);
@@ -202,17 +210,17 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return year;
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value) noexcept {
+[[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case) noexcept {
     const auto comma = value.find(", ");
-    if (comma == std::string_view::npos || !is_long_weekday(value.substr(0, comma))) {
+    if (comma == std::string_view::npos || !is_long_weekday(value.substr(0, comma), ignore_case)) {
         return std::nullopt;
     }
     const auto body = value.substr(comma + 2);
-    if (body.size() != 22 || body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || body.substr(19, 3) != "GMT") {
+    if (body.size() != 22 || body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || !http_date_text_equals(body.substr(19, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     const auto day = parse_fixed_digits(body.substr(0, 2));
-    const auto month = month_index(body.substr(3, 3));
+    const auto month = month_index(body.substr(3, 3), ignore_case);
     const auto short_year = parse_fixed_digits(body.substr(7, 2));
     const auto hour = parse_fixed_digits(body.substr(10, 2));
     const auto minute = parse_fixed_digits(body.substr(13, 2));
@@ -238,6 +246,17 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         year -= 100;
     }
     return detail::http_civil_to_time_t(year, month, *day, *hour, *minute, *second);
+}
+
+[[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case) noexcept {
+    value = http_trim_ows(value);
+    if (const auto imf = parse_imf_fixdate(value, ignore_case)) {
+        return imf;
+    }
+    if (const auto rfc850 = parse_rfc850_date(value, ignore_case)) {
+        return rfc850;
+    }
+    return parse_asctime_date(value, ignore_case);
 }
 
 }  // namespace
@@ -290,14 +309,11 @@ std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::tim
 }
 
 std::optional<std::time_t> parse_http_date(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    if (const auto imf = parse_imf_fixdate(value)) {
-        return imf;
-    }
-    if (const auto rfc850 = parse_rfc850_date(value)) {
-        return rfc850;
-    }
-    return parse_asctime_date(value);
+    return parse_http_date_impl(value, false);
+}
+
+std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value) noexcept {
+    return parse_http_date_impl(value, true);
 }
 
 namespace {

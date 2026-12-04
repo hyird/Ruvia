@@ -738,6 +738,8 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；键视图在删除命令取得自有参数后即可释放（`std::initializer_list<std::string_view>` 重载已删除） |
 | `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
+- **失效时机**：`remove()` 和 `clear()` 返回的任务在执行时才生效。成功返回前，本 Worker 已禁止旧查询向失效条目写入，并等待已开始的相关缓存写入结束后再删除；其他 Worker 或进程各自执行填充。
+
 #### 4.2.11 `db_statement_runner`
 
 `class db_statement_runner final`：轻量、非模板的语句执行句柄，由 ORM 单参 [`db_repository<entity_type>`](#api-db-repository-h) 及读写 Builder 跨池化执行器、事务与事务选项视图统一共享（消除对执行器类型的二次模板展开）。

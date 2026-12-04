@@ -172,7 +172,7 @@ void task_frame_header::retire_scoped_owner() noexcept {
             auto* scope = scope_;
             scope->unlink(*this);
             // Resuming the joiner may retire the scope owner; keep dec_ref independent.
-            scope->resume_joiner();
+            scope->finish_retirement_if_idle();
         }
         dec_ref();
         return;
@@ -180,7 +180,7 @@ void task_frame_header::retire_scoped_owner() noexcept {
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
-        scope->resume_joiner();
+        scope->finish_retirement_if_idle();
     }
     dec_ref();
 }

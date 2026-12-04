@@ -13,10 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "http_date_parts.h"
 #include "http_field_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
-#include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_representation.h"
@@ -833,7 +833,7 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
     bool age_seen = false;
     for (const auto field : response_headers) {
         if (!date_value.has_value() && http_ascii_equals_ignore_case(field.name(), "Date")) {
-            date_value = parse_http_date(field.value());
+            date_value = detail::parse_http_cache_date(field.value());
         } else if (!age_seen && http_ascii_equals_ignore_case(field.name(), "Age")) {
             age_seen = true;
             age_value = parse_http_age(field.value());
@@ -1010,12 +1010,12 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         return http_cache_validator_match::none;
     }
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto modified = parse_http_date(cached.modified_.value_);
-        const auto validated = parse_http_date(validating.modified_.value_);
+        const auto modified = detail::parse_http_cache_date(cached.modified_.value_);
+        const auto validated = detail::parse_http_cache_date(validating.modified_.value_);
         if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }
-        const auto date = cached.date_.status_ == unique_lookup_status::found ? parse_http_date(cached.date_.value_) : std::nullopt;
+        const auto date = cached.date_.status_ == unique_lookup_status::found ? detail::parse_http_cache_date(cached.date_.value_) : std::nullopt;
         const bool strong = date && *date >= *modified && static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(*modified) >= 60;
         return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
     }
@@ -1024,16 +1024,20 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
 
 bool weaken_http_cache_etag(editable_http_headers headers) {
     const auto etag = find_unique_http_header(headers.headers(), "ETag");
-    if (etag.status_ == unique_lookup_status::repeated || (etag.status_ == unique_lookup_status::found && !is_valid_http_entity_tag(etag.value_))) {
+    if (etag.status_ != unique_lookup_status::found) {
+        return etag.status_ == unique_lookup_status::absent;
+    }
+    const auto value = http_trim_ows(etag.value_);
+    if (!is_valid_http_entity_tag(value)) {
         return false;
     }
-    if (etag.status_ == unique_lookup_status::found && is_strong_http_entity_tag(etag.value_)) {
-        if (etag.value_.size() <= 254U) {
+    if (!value.starts_with("W/")) {
+        if (value.size() <= 254U) {
             std::array<char, 256> weak_buffer{'W', '/'};
-            std::copy(etag.value_.begin(), etag.value_.end(), weak_buffer.data() + 2);
-            headers.set("ETag", std::string_view(weak_buffer.data(), etag.value_.size() + 2U));
+            std::copy(value.begin(), value.end(), weak_buffer.data() + 2);
+            headers.set("ETag", std::string_view(weak_buffer.data(), value.size() + 2U));
         } else {
-            const auto weak = weaken_http_etag(etag.value_);
+            const auto weak = weaken_http_etag(value);
             headers.set("ETag", weak);
         }
     }

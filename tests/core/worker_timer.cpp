@@ -573,9 +573,10 @@ bool timer_callback_failure_preserves_remaining_operations() {
     const auto loop_for_worker_value = attachment.loop();
     const auto worker_value = loop_for_worker_value.worker();
     ruvia::worker_timer_registration failing_timer;
+    ruvia::worker_timer_registration added_during_failure;
     ruvia::worker_timer_registration remaining_timer;
     ruvia::worker_timer_registration cancelled_timer;
-    bool remaining_expired = false;
+    std::string expiration_order;
     bool rescheduled_expired = false;
     bool cancellation_observed = false;
     std::weak_ptr<int> failed_capture;
@@ -586,13 +587,20 @@ bool timer_callback_failure_preserves_remaining_operations() {
         const auto deadline = std::chrono::steady_clock::now();
         auto owned = std::make_shared<int>(1);
         failed_capture = owned;
-        static_cast<void>(failing_timer.schedule(worker_value, deadline, [owned = std::move(owned)](ruvia::worker_timer_status) {
+        static_cast<void>(failing_timer.schedule(worker_value, deadline, [&, deadline, owned = std::move(owned)](ruvia::worker_timer_status) {
+            static_cast<void>(added_during_failure.schedule(worker_value, deadline - std::chrono::milliseconds(1), [&](ruvia::worker_timer_status outcome) {
+                if (outcome == ruvia::worker_timer_status::expired) {
+                    expiration_order += 'N';
+                }
+            }));
             throw std::runtime_error("timer completion failure");
         }));
         owned = std::make_shared<int>(2);
         completed_capture = owned;
-        static_cast<void>(remaining_timer.schedule(worker_value, deadline, [owned = std::move(owned), &remaining_expired](ruvia::worker_timer_status outcome) {
-            remaining_expired = outcome == ruvia::worker_timer_status::expired;
+        static_cast<void>(remaining_timer.schedule(worker_value, deadline, [owned = std::move(owned), &expiration_order](ruvia::worker_timer_status outcome) {
+            if (outcome == ruvia::worker_timer_status::expired) {
+                expiration_order += 'R';
+            }
         }));
         owned = std::make_shared<int>(3);
         cancelled_capture = owned;
@@ -614,7 +622,7 @@ bool timer_callback_failure_preserves_remaining_operations() {
         }));
     });
     io_context.run_for(std::chrono::milliseconds(20));
-    const bool success = failure_observed && remaining_expired && rescheduled_expired && cancellation_observed && failed_capture.expired() && completed_capture.expired() && cancelled_capture.expired();
+    const bool success = failure_observed && expiration_order == "NR" && rescheduled_expired && cancellation_observed && failed_capture.expired() && completed_capture.expired() && cancelled_capture.expired();
     attachment.request_stop();
     io_context.restart();
     attachment.run();
@@ -1055,6 +1063,42 @@ TEST(Ruvia, TimerSelfReschedulingYieldsToOtherHandlers) {
 }
 TEST(Ruvia, TimerSelfReschedulingPreservesOtherExpirations) {
     EXPECT_TRUE(self_rescheduling_due_timer_preserves_other_expirations());
+}
+
+TEST(Ruvia, TimerRescheduledDeadlinesKeepTheirOrderAcrossTimerRounds) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    ruvia::worker_timer_registration triggering;
+    ruvia::worker_timer_registration pending;
+    ruvia::worker_timer_registration rescheduled_later;
+    ruvia::worker_timer_registration rescheduled_earlier;
+    std::string order;
+    const auto record = [&order](char value) {
+        return [&order, value](ruvia::worker_timer_status status) {
+            if (status == ruvia::worker_timer_status::expired) {
+                order += value;
+            }
+        };
+    };
+    asio::post(context, [&] {
+        const auto deadline = std::chrono::steady_clock::now();
+        EXPECT_TRUE(triggering.schedule(worker, deadline, [&, deadline](ruvia::worker_timer_status status) {
+            if (status == ruvia::worker_timer_status::expired) {
+                order += 'A';
+                EXPECT_TRUE(rescheduled_later.schedule(worker, deadline - std::chrono::milliseconds(1), record('D')));
+                EXPECT_TRUE(rescheduled_earlier.schedule(worker, deadline - std::chrono::milliseconds(2), record('C')));
+            }
+        }));
+        EXPECT_TRUE(pending.schedule(worker, deadline, record('B')));
+    });
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (order.size() < 4 && context.run_one_until(limit) != 0) {
+    }
+    EXPECT_EQ(order, "ABCD");
+    attachment.request_stop();
+    attachment.run();
 }
 
 namespace ruvia::test {

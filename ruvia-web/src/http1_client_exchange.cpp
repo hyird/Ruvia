@@ -265,6 +265,9 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     const auto* known = prepared->content().known_length_content();
     const auto immediate_bytes = known != nullptr && !prepared->continue_gated() ? known->bytes().value_or(std::string_view{}) : std::string_view{};
     const bool immediate_content = !immediate_bytes.empty();
+#ifdef RUVIA_ENABLE_HTTP3
+    state_value.note_alt_svc_request_start();
+#endif
     if (!immediate_content) {
         // Streaming/continue-gated content sends its head before the upload.
         co_await write(single_part(prepared->head()), timeout);

@@ -545,6 +545,8 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto base_url = std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port()));
     auto config = local_http_client_config(base_url);
+    // Reserve the blocking queue for credential preparation, not DNS.
+    config.dial_host_ = "127.0.0.1";
     config.tls_.ca_file_ = invalid_ca ? identity.ca_file_.parent_path() / "absent-preparation-ca.pem" : identity.ca_file_;
     config.connection_limits_.max_open_ = 2;
     config.request_timeout_ = std::chrono::seconds(2);

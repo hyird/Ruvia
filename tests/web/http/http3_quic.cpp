@@ -1049,6 +1049,7 @@ public:
     RUVIA_GET("/resumption/advertise", advertise);
     RUVIA_GET("/resumption/reprioritize", reprioritize);
     RUVIA_GET("/resumption/route", route);
+    RUVIA_POST("/resumption/route", route_upload);
     RUVIA_ROUTES_END
 
     // What the origin saw of an outbound request route: TLS server name,
@@ -1059,7 +1060,19 @@ public:
         result.append("|").append(context.request().authority()).append("|");
         result.append(std::to_string(context.connection().connection_id())).append("|");
         result.append(context.early_data() ? "early" : "one-rtt");
-        co_return context.text(std::move(result));
+        auto response = context.text(std::move(result));
+        if (const auto alt_used = context.request().header("alt-used")) {
+            response.header("x-received-alt-used", *alt_used);
+        }
+        if (const auto advertised = context.request().header("x-advertise-alternative")) {
+            response.header("alt-svc", *advertised);
+        }
+        co_return response;
+    }
+
+    ruvia::task<ruvia::http_response> route_upload(ruvia::context& context) {
+        (void)co_await context.request().body_text();
+        co_return co_await route(context);
     }
 
     ruvia::task<ruvia::http_response> safe(ruvia::context& context) {
@@ -1712,9 +1725,10 @@ ruvia::task<void> exercise_route_tickets(ruvia::event_loop loop, ruvia::http_cli
 }
 
 // Alt-Svc is learned and used per route (dial host, dial port, server name).
-ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_client_config config, std::uint16_t tcp_port) {
+ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_client_config config, std::uint16_t tcp_port, std::uint16_t udp_port) {
     const std::string base_url("https://localhost:" + std::string(std::to_string(tcp_port)));
     config.base_url_ = base_url;
+    config.dial_host_ = "127.0.0.1";
     config.versions_ = ruvia::http_client_versions{.http3_ = true};
     config.http3_.enable_early_data_ = false;
     config.idle_timeout_ = 10s;
@@ -1725,23 +1739,65 @@ ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_cli
         const auto authority = [tcp_port](std::string_view host) {
             return std::string(host).append(":").append(std::to_string(tcp_port));
         };
-        const auto fetch = [&](std::string_view host) -> ruvia::task<std::pair<ruvia::http_protocol_version, std::string>> {
-            auto response = co_await client.get("/resumption/route").configure(route_options(authority(host))).send();
+        const auto fetch = [&](std::string_view host, bool use_alternative, std::optional<std::string_view> caller_alt_used = std::nullopt) -> ruvia::task<std::pair<ruvia::http_protocol_version, std::string>> {
+            auto request = client.get("/resumption/route").configure(route_options(authority(host)));
+            if (caller_alt_used) {
+                request.header("Alt-Used", *caller_alt_used);
+            }
+            auto response = co_await std::move(request).send();
             EXPECT_TRUE(response.ok());
+            const auto alt_used = response.header("x-received-alt-used");
+            if (caller_alt_used) {
+                EXPECT_EQ(alt_used, caller_alt_used);
+            } else if (use_alternative) {
+                EXPECT_EQ(alt_used, std::string(host) + ":" + std::to_string(udp_port));
+            } else {
+                EXPECT_FALSE(alt_used);
+            }
             const auto body = co_await response.collect_body();
             co_return std::pair{response.protocol_version(), std::string(body.text())};
         };
-        const auto learned = co_await fetch("a.localhost");
+        const auto learned = co_await fetch("a.localhost", false);
         EXPECT_TRUE(learned.first != ruvia::http_protocol_version::http3);
-        const auto upgraded = co_await fetch("a.localhost");
+        const auto upgraded = co_await fetch("a.localhost", true);
         EXPECT_TRUE(upgraded.first == ruvia::http_protocol_version::http3);
-        EXPECT_TRUE(upgraded.second.starts_with("a.localhost|"));
+        EXPECT_TRUE(upgraded.second.starts_with("a.localhost|" + authority("a.localhost") + "|"));
+        const auto caller_supplied = co_await fetch("a.localhost", true, "caller.example:8443");
+        EXPECT_EQ(caller_supplied.first, ruvia::http_protocol_version::http3);
         // Another route has not learned the alternative yet.
-        const auto other = co_await fetch("b.localhost");
+        const auto other = co_await fetch("b.localhost", false);
         EXPECT_TRUE(other.first != ruvia::http_protocol_version::http3);
-        const auto other_upgraded = co_await fetch("b.localhost");
+        const auto other_upgraded = co_await fetch("b.localhost", true);
         EXPECT_TRUE(other_upgraded.first == ruvia::http_protocol_version::http3);
+        // An HTTP/3-only request connects directly, even when it reuses the
+        // same QUIC endpoint as an earlier request that used Alt-Svc.
+        auto direct_options = route_options("a.localhost:443");
+        direct_options.versions_ = ruvia::http_client_versions{.http1_ = false, .http2_ = false, .http3_ = true};
+        direct_options.dial_port_ = ruvia::port_number(udp_port);
+        auto direct = co_await client.get("/resumption/route").configure(std::move(direct_options)).send();
+        EXPECT_EQ(direct.protocol_version(), ruvia::http_protocol_version::http3);
+        EXPECT_FALSE(direct.header("x-received-alt-used"));
+        const auto direct_body = co_await direct.collect_body();
+        EXPECT_TRUE(direct_body.text().starts_with("a.localhost|a.localhost|"));
         EXPECT_TRUE(other_upgraded.second.starts_with("b.localhost|"));
+
+        // Protocol alone can distinguish the advertised service. The TCP
+        // override lets the test advertise HTTP/3 at the same logical authority.
+        const auto same_authority = "c.localhost:" + std::to_string(udp_port);
+        const auto same_endpoint = [&] {
+            auto options = route_options(same_authority);
+            options.dial_port_ = ruvia::port_number(tcp_port);
+            return options;
+        };
+        auto announced = co_await client.get("/resumption/route").configure(same_endpoint()).send();
+        EXPECT_NE(announced.protocol_version(), ruvia::http_protocol_version::http3);
+        EXPECT_FALSE(announced.header("x-received-alt-used"));
+        (void)co_await announced.collect_body();
+        auto same = co_await client.get("/resumption/route").configure(same_endpoint()).send();
+        EXPECT_EQ(same.protocol_version(), ruvia::http_protocol_version::http3);
+        EXPECT_EQ(same.header("x-received-alt-used"), same_authority);
+        (void)co_await same.collect_body();
+
         // Refreshing either route must preserve the other's advertisement.
         for (const std::string_view host : {"a.localhost", "b.localhost"}) {
             auto options = route_options(authority(host));
@@ -1750,11 +1806,28 @@ ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_cli
             EXPECT_NE(refreshed.protocol_version(), ruvia::http_protocol_version::http3);
             (void)co_await refreshed.collect_body();
             for (const std::string_view retained_host : {"a.localhost", "b.localhost"}) {
-                const auto retained = co_await fetch(retained_host);
+                const auto retained = co_await fetch(retained_host, true);
                 EXPECT_EQ(retained.first, ruvia::http_protocol_version::http3);
                 EXPECT_TRUE(retained.second.starts_with(retained_host));
             }
         }
+
+        // An explicit advertised host identifies the alternative for uploads
+        // as well as for requests without a body.
+        const auto explicit_endpoint = "localhost:" + std::to_string(udp_port);
+        auto tcp_options = route_options(authority("a.localhost"));
+        tcp_options.versions_ = ruvia::http_client_versions{.http2_ = false, .http3_ = false};
+        auto advertisement = co_await client.get("/resumption/route").configure(std::move(tcp_options)).header("x-advertise-alternative", "h3=\"" + explicit_endpoint + '"').send();
+        EXPECT_EQ(advertisement.protocol_version(), ruvia::http_protocol_version::http11);
+        (void)co_await advertisement.collect_body();
+        auto upload = co_await client.post("/resumption/route").configure(route_options(authority("a.localhost"))).upload();
+        co_await upload.body().write(std::string_view("streamed"));
+        co_await upload.body().finish();
+        auto uploaded = co_await upload.response();
+        EXPECT_EQ(uploaded.protocol_version(), ruvia::http_protocol_version::http3);
+        EXPECT_EQ(uploaded.header("x-received-alt-used"), explicit_endpoint);
+        const auto uploaded_body = co_await uploaded.collect_body();
+        EXPECT_TRUE(uploaded_body.text().starts_with("a.localhost|" + authority("a.localhost") + "|"));
     } catch (...) {
         failure = std::current_exception();
     }
@@ -1772,7 +1845,7 @@ TEST(Ruvia, http3_outbound_alt_svc_is_learned_and_used_per_route) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
-        loops.loop(0).submit(http3_resumption_test::exercise_route_alt_svc(loops.loop(0), server.outbound_config(), server.enabled_tcp_port())).take_value().take_value();
+        loops.loop(0).submit(http3_resumption_test::exercise_route_alt_svc(loops.loop(0), server.outbound_config(), server.enabled_tcp_port(), server.enabled_endpoint().port())).take_value().take_value();
     } catch (...) {
         loops.request_stop();
         loops.join();

@@ -479,6 +479,10 @@ TEST(Ruvia, static_file_range_serving_status_and_content_range) {
     const auto empty = serve_file("empty.txt", "bytes=0-0");
     EXPECT_EQ(empty.first, ruvia::http_status::range_not_satisfiable);
     EXPECT_EQ(empty.second, std::string("bytes */0"));
+
+    const auto empty_suffix = serve_file("empty.txt", "bytes=-1");
+    EXPECT_EQ(empty_suffix.first, ruvia::http_status::ok);
+    EXPECT_TRUE(empty_suffix.second.empty());
 }
 
 TEST(Ruvia, static_file_takes_decoded_path_and_stays_traversal_safe) {

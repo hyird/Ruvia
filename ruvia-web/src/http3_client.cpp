@@ -1756,7 +1756,7 @@ void http3_client_connection::release_data(http_client_response_state& response)
     }
 }
 
-task<bool> http3_client_connection::execute(const http_client_request_storage& request, bool fallback, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response) {
+task<bool> http3_client_connection::execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response) {
     const std::string_view host = route_.host_;
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/1 Upgrade is unavailable over HTTP/3");
@@ -1890,10 +1890,11 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             self.capture_connection_info(response, reused);
             item.early_ = !self.quic_->handshake_completed();
             client_prepared_request_scratch scratch;
-            const auto prepared = self.pool_.policy().prepare_request(request, scratch);
+            const auto prepared = self.pool_.policy().prepare_request(request, scratch, alt_used);
             try {
                 self.submit_request_head(item, request, prepared);
                 response.request_written_ = true;
+                response.note_alt_svc_request_start();
                 co_await self.flush_stream(item);
                 if (!request.body().empty()) {
                     (void)co_await self.send_body(item, request.body());

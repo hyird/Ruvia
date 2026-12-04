@@ -245,9 +245,9 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
     return (!request.is_tunnel() || request.is_upgrade()) && request.route().alias_origin_;
 }
 
-http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch) {
+http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     const auto& input_headers = request.headers();
-    const auto max_prepared_headers = input_headers.size() + 2;
+    const auto max_prepared_headers = input_headers.size() + 2 + !alt_used.empty();
     http_header_view* prepared_begin = scratch.inline_headers_.data();
     if (max_prepared_headers > scratch.inline_headers_.size()) {
         scratch.overflow_headers_.resize(max_prepared_headers);
@@ -324,6 +324,9 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     }
     if (!cookie_header_view.empty()) {
         prepared_begin[index++] = http_header_view{"cookie", cookie_header_view};
+    }
+    if (!alt_used.empty()) {
+        prepared_begin[index++] = http_header_view{"alt-used", alt_used};
     }
     http_request_head_view result;
     result.method_ = request.method();

@@ -232,9 +232,9 @@ struct client_prepared_request_scratch final {
 class client_request_policy final {
 public:
     explicit client_request_policy(const http_client_config_storage& config);
-    // The complete view borrows the request, policy text and both scratch buffers;
-    // keep their owners alive through protocol serialization.
-    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch);
+    // The complete view borrows the request, policy text, scratch and any
+    // automatic Alt-Used value; keep these alive through serialization.
+    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
     // Stored and configured cookies belong to the fixed origin: false for a
     // request whose authority override or tunnel authority names another
     // host or port. Requires a resolved request route.

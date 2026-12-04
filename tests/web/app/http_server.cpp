@@ -698,11 +698,13 @@ using namespace request_stream_files_test;
 TEST(Ruvia, independent_request_stream_submits_complete_file_and_multipart_responses) {
     const ruvia::test::scoped_temp_directory directory("ruvia-request-stream-file");
     const auto path = directory.path() / "file.bin";
+    const auto empty_path = directory.path() / "empty.bin";
     const auto bytes = representation();
     write_file(path, bytes);
+    write_file(empty_path, "");
     with_server([&](ruvia::request_stream& stream) -> ruvia::task<void> {
         const ruvia::response_options metadata{.headers_ = metadata_headers};
-        auto caller_path = path;
+        auto caller_path = stream.request().path() == "/empty" ? empty_path : path;
         std::string type = "application/octet-stream";
         auto pending = stream.file({.path_ = caller_path, .content_type_ = type}, metadata);
         caller_path = directory.path() / "missing";
@@ -719,6 +721,10 @@ TEST(Ruvia, independent_request_stream_submits_complete_file_and_multipart_respo
         EXPECT_FALSE(stream.stream().committed());
     }, [&](ruvia::http_client& client, ruvia::http_server&) -> ruvia::task<void> {
         co_await expect_file_responses(client, bytes, "/file");
+        auto empty = co_await client.ref().get("/empty").header("range", "bytes=-1").send();
+        EXPECT_EQ(empty.status(), ruvia::http_status::ok);
+        EXPECT_FALSE(empty.header("content-range").has_value());
+        EXPECT_TRUE((co_await empty.collect_body()).empty());
     });
 }
 

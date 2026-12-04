@@ -1600,6 +1600,26 @@ ruvia::task<void> check_read_timeout(ruvia::redis_client& client) {
     co_await client.shutdown();
 }
 
+ruvia::task<void> check_expired_read_rejects_buffered_confirmation(ruvia::redis_client& client) {
+    co_await client.connect();
+    auto subscription = client.redis().with_options({.timeout_ = std::chrono::seconds(2)}).subscription();
+    // The peer writes both confirmations in one response to this command.
+    co_await subscription.subscribe("first", "second");
+    const auto first = co_await subscription.read();
+    EXPECT_TRUE(first && first->confirmation() && first->confirmation()->name() == "first");
+
+    bool timed_out = false;
+    try {
+        const auto deadline = std::chrono::steady_clock::now();
+        (void)co_await subscription.read({.timeout_ = ruvia::operation_timeout(deadline)});
+    } catch (const ruvia::redis_error& error) {
+        timed_out = error.code() == ruvia::backend_error_code::timeout;
+    }
+    EXPECT_TRUE(timed_out);
+    EXPECT_FALSE((co_await subscription.read()).has_value());
+    co_await client.shutdown();
+}
+
 // A read's own operation: an already-stopped token leaves the subscription
 // open, while a timeout or stop request of a waiting read closes it and fails
 // that read rather than ending the stream.
@@ -1862,6 +1882,16 @@ TEST(Ruvia, redis_subscription_read_honors_the_operation_timeout) {
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_read_timeout(client)).take_value().take_value();
+    pool.request_stop();
+    pool.join();
+}
+
+TEST(Ruvia, redis_subscription_expired_read_rejects_a_buffered_confirmation) {
+    pubsub_peer peer;
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::redis_client client(pool.loop(0), peer.config());
+    pool.start();
+    pool.loop(0).submit(check_expired_read_rejects_buffered_confirmation(client)).take_value().take_value();
     pool.request_stop();
     pool.join();
 }

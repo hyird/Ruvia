@@ -258,8 +258,12 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             if (!suffix) {
                 return http_byte_range_set{};
             }
-            if (*suffix == 0 || representation_length == 0) {
+            if (*suffix == 0) {
                 continue;
+            }
+            if (representation_length == 0) {
+                // RFC 9110 §14.1.2: the suffix is satisfiable, but has no octets to send as a range.
+                return http_byte_range_set{};
             }
             const auto length = (std::min)(*suffix, representation_length);
             if (!add_range(representation_length - length, length)) {

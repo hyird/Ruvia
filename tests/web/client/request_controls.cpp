@@ -44,6 +44,7 @@
 
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace http_client_request_controls_test {

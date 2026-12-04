@@ -22,13 +22,13 @@ struct operation_scope::drain_guard final {
         auto* scope = sentinel_.scope_;
         // Keep the drain registered while capability callbacks run: a join
         // started by one of them must not publish retirement prematurely.
-        if (scope->head_ == &sentinel_ && sentinel_.next_ == nullptr && scope->join_continuation_ == nullptr) {
+        if (scope->head_ == &sentinel_ && sentinel_.next_ == nullptr) {
             scope->expire_capabilities();
         }
         sentinel_.phase_ = detail::task_frame_header::scope_phase::expired;
         scope->unlink(sentinel_);
         // The joiner may retire this scope's owner once resumed. No further scope access.
-        scope->resume_joiner();
+        scope->finish_retirement_if_idle();
     }
 
     detail::task_frame_header sentinel_{0};
@@ -57,7 +57,6 @@ bool operation_scope::join_operation::await_ready() {
     scope_->join_started_ = true;
     scope_->expire_for_join();
     if (scope_->head_ == nullptr) {
-        scope_->expire_capabilities();
         scope_->join_complete_ = true;
         return true;
     }
@@ -132,13 +131,21 @@ void operation_scope::expire_capabilities() noexcept {
     expiring_capabilities_ = false;
 }
 
-void operation_scope::resume_joiner() noexcept {
-    if (head_ != nullptr || join_continuation_ == nullptr) {
+void operation_scope::finish_retirement_if_idle() noexcept {
+    if (head_ != nullptr || active_) {
+        return;
+    }
+    if (capability_head_ != nullptr) {
+        // Keep retirement visible until the last capability callback returns,
+        // including when one of them starts the first join.
+        drain_guard drain(*this);
+        return;
+    }
+    if (join_continuation_ == nullptr) {
         return;
     }
     auto continuation = std::exchange(join_continuation_, {});
     const auto* bound_worker = worker_;
-    expire_capabilities();
     join_complete_ = true;
     const auto resume = [continuation] {
         continuation.resume();
@@ -353,7 +360,7 @@ void task_frame_header::finish_completion() noexcept {
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
-        scope->resume_joiner();
+        scope->finish_retirement_if_idle();
     }
     dec_ref();
 }
@@ -371,7 +378,7 @@ void task_frame_header::retire_from_scope() noexcept {
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
-        scope->resume_joiner();
+        scope->finish_retirement_if_idle();
     }
     dec_ref();
 }

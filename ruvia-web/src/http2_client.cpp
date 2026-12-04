@@ -1070,6 +1070,9 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
                 : connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .protocol_ = borrowed_text(request.tunnel_protocol()), .scheme_ = scheme, .authority_ = borrowed_text(request.tunnel_authority()), .target_ = source_value.target_, .headers_ = headers, .field_source_ = request.options_.field_source_});
             if (const auto* accepted = std::get_if<http_stream_id>(&submitted)) {
                 state_value.request_written_ = true;
+#ifdef RUVIA_ENABLE_HTTP3
+                state_value.note_alt_svc_request_start();
+#endif
                 stream.stream_id_ = *accepted;
                 stream.input_mark_ = http2_.input_reads();
                 state_value.stream_id_ = stream.stream_id_;

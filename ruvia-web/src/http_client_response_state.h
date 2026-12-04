@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -746,6 +747,9 @@ public:
         informational_budget_ = {};
         informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
     }
+#ifdef RUVIA_ENABLE_HTTP3
+    void note_alt_svc_request_start() noexcept;
+#endif
     void release_consumed_body_prefix();
     void promote_pending_body();
     [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept {
@@ -843,6 +847,9 @@ public:
     std::optional<std::uint64_t> content_length_;
     http_client_connection_info connection_info_;
     bool request_written_{false};
+#ifdef RUVIA_ENABLE_HTTP3
+    std::optional<std::time_t> alt_svc_request_time_;
+#endif
     std::optional<timeout_duration> effective_connect_timeout_;
     std::optional<timeout_duration> effective_read_timeout_;
     std::optional<timeout_duration> effective_write_timeout_;

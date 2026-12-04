@@ -1910,10 +1910,10 @@ TEST(Ruvia, byte_range_set_ignores_malformed_and_over_limit_sets) {
 TEST(Ruvia, byte_range_set_empty_representation_validates_syntax_before_unsatisfiable) {
     EXPECT_TRUE(is_unsatisfiable_range("bytes=0-0", 0));
     EXPECT_TRUE(is_unsatisfiable_range("bytes=0-99", 0));
-    EXPECT_TRUE(is_unsatisfiable_range("bytes=-5", 0));
-    EXPECT_TRUE(is_unsatisfiable_range("bytes=-1", 0));
     EXPECT_TRUE(is_unsatisfiable_range("BYTES=0-", 0));
 
+    EXPECT_TRUE(is_ignored_range("bytes=-5", 0));
+    EXPECT_TRUE(is_ignored_range("bytes=-1", 0));
     EXPECT_TRUE(is_ignored_range("bytes=abc", 0));
     EXPECT_TRUE(is_ignored_range("bytes=5-2", 0));
     EXPECT_TRUE(is_ignored_range("bytes=", 0));

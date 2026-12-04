@@ -1943,6 +1943,41 @@ struct receive_budget final {
 };
 }  // namespace
 
+TEST(Ruvia, ws_peer_close_discards_unfinished_message_in_both_roles) {
+    for (const auto receive_role : {websocket_connection_role::server, websocket_connection_role::client}) {
+        const bool receive_as_client = receive_role == websocket_connection_role::client;
+        receive_budget budget{.limit_ = 128 * 1024};
+        websocket_connection receiver({.role_ = receive_role, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+        websocket_connection sender({.role_ = receive_as_client ? websocket_connection_role::server : websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+        const std::string fragment(32 * 1024, 'f');
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::text, fragment, {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(receiver.feed(drain(sender)), websocket_feed_status::accepted);
+        EXPECT_FALSE(receiver.next_event());
+        EXPECT_TRUE(receiver.message_pending());
+        EXPECT_GE(budget.held_, fragment.size());
+
+        ASSERT_EQ(sender.submit_close(websocket_close_status::normal_closure, "done"), websocket_close_submit_status::accepted);
+        ASSERT_EQ(receiver.feed(drain(sender)), websocket_feed_status::accepted);
+        const auto closed = receiver.next_event();
+        ASSERT_TRUE(closed && closed->close());
+        EXPECT_EQ(closed->close()->close_code(), 1000);
+        EXPECT_EQ(closed->close()->reason(), "done");
+        EXPECT_FALSE(receiver.message_pending());
+        EXPECT_EQ(budget.held_, 0U);
+
+        ASSERT_EQ(sender.feed(drain(receiver)), websocket_feed_status::accepted);
+        const auto echoed = sender.next_event();
+        ASSERT_TRUE(echoed && echoed->close());
+        EXPECT_EQ(receiver.liveness_mode(), receive_as_client ? websocket_liveness_mode::awaiting_peer_eof : websocket_liveness_mode::inactive);
+        if (receive_as_client) {
+            EXPECT_FALSE(receiver.next_event());
+            EXPECT_FALSE(receiver.message_pending());
+            receiver.notify_transport_eof();
+        }
+        EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    }
+}
+
 TEST(Ruvia, ws_receive_storage_budget_bounds_reassembly_and_reports_pending_input) {
     mask_source mask;
     http_io_buffer sender_input;

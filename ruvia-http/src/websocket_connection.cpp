@@ -464,13 +464,13 @@ websocket_feed_status websocket_connection::feed(std::string_view input) & {
 std::optional<websocket_event> websocket_connection::next_event() & {
     using close_phase_type = impl_type::close_phase_type;
     try {
-        impl_->assembler_.release_completed(impl_->receive_storage_);
         // The last delivered message expires now. Its size is peer-controlled up
         // to the message limit, so only a bounded buffer stays for the next one.
         http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
         impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
         impl_->needed_input_bytes_ = 0;
         if (impl_->close_phase_ == close_phase_type::final_output_queued || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
+            impl_->assembler_.discard(impl_->receive_storage_);
             return websocket_event::make_transport_end();
         }
         if (impl_->close_phase_ == close_phase_type::handshake_output_queued) {
@@ -482,6 +482,8 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             impl_->input_->clear_retaining_small(websocket_retained_buffer_bytes);
             return std::nullopt;
         }
+
+        impl_->assembler_.release_completed(impl_->receive_storage_);
 
         const auto protocol_failure_event = [this](websocket_protocol_failure failure) {
             const auto close_code = websocket_protocol_failure_close_code(failure);
@@ -535,6 +537,8 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                     impl_->receive_peer_close();
                     impl_->record_termination(websocket_termination::local_close);
                 }
+                // No continuation can complete a message after the peer Close.
+                impl_->assembler_.discard(impl_->receive_storage_);
                 return websocket_event::close(code, reason);
             }
 
@@ -592,7 +596,9 @@ std::size_t websocket_connection::needed_input_bytes() const noexcept {
 }
 
 bool websocket_connection::message_pending() const noexcept {
-    return impl_->assembler_.fragmented() || impl_->pending_input_bytes() != 0;
+    const auto liveness = impl_->liveness_mode();
+    return (liveness == websocket_liveness_mode::open || liveness == websocket_liveness_mode::awaiting_peer_close) &&
+        (impl_->assembler_.fragmented() || impl_->pending_input_bytes() != 0);
 }
 
 websocket_output_plan websocket_connection::output_plan() const& noexcept {

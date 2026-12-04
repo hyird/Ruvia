@@ -132,6 +132,9 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
             // The previous event's views end here; its storage returns to the
             // pool before the next reply is allocated.
             current_reply_ = redis_types_access::null_value();
+            if (timeout_value.expired()) {
+                throw redis_error(backend_error_code::timeout, "redis subscription read timed out");
+            }
             auto buffered = connection_.try_read_buffered_reply();
             if (!buffered) {
                 break;

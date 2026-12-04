@@ -163,6 +163,7 @@ public:
     websocket_inbound_assembler() = default;
 
     void release_completed(websocket_receive_storage& storage) noexcept;
+    void discard(websocket_receive_storage& storage) noexcept;
 
     [[nodiscard]] bool fragmented() const noexcept {
         return std::holds_alternative<websocket_inbound_fragmented>(state_);

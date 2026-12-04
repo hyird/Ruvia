@@ -1335,6 +1335,44 @@ TEST(Ruvia, blocking_pool_joined_cancellation_after_claim_waits_for_callable) {
     EXPECT_EQ(std::move(result).take_value(), 99);
 }
 
+TEST(Ruvia, blocking_pool_late_result_honors_deadline_unless_joined) {
+    for (const bool joined : {false, true}) {
+        SCOPED_TRACE(joined ? "run_blocking_joined" : "run_blocking");
+        std::binary_semaphore sentinel{0};
+        offload_test_driver driver;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        const ruvia::operation_options options{.timeout_ = ruvia::operation_timeout(deadline)};
+        auto call = [&driver] {
+            return driver.hold_pool_thread() ? 42 : -1;
+        };
+        const auto& worker = driver.loop_.worker();
+        auto root = driver.loop_.submit(joined ? ruvia::run_blocking_joined(worker, call, options) : ruvia::run_blocking(worker, call, options)).take_value();
+        driver.context_.poll();
+        ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+        ASSERT_FALSE(root.ready());
+        ASSERT_EQ(driver.pool_.post([&sentinel] {
+            sentinel.release();
+        }),
+            post_status::accepted);
+
+        // Keep the worker paused until the pool has tried to publish its
+        // result after the deadline, so the deadline handler cannot race it.
+        std::this_thread::sleep_until(deadline);
+        driver.release_pool();
+        ASSERT_TRUE(sentinel.try_acquire_for(offload_test_wait));
+        ASSERT_TRUE(driver.drive_until([&root] {
+            return root.ready();
+        }));
+        auto result = std::move(root).take_value();
+        if (joined) {
+            ASSERT_EQ(result.status(), blocking_status::completed);
+            EXPECT_EQ(std::move(result).take_value(), 42);
+        } else {
+            EXPECT_EQ(result.status(), blocking_status::timed_out);
+        }
+    }
+}
+
 TEST(Ruvia, event_loop_pool_join_joins_owned_blocking_pool_only) {
     // Owned blocking pool: event_loop_pool::join() must wait for running pool
     // tasks to complete rather than letting ~blocking_pool() detach them.
