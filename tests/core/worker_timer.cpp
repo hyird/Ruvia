@@ -1113,6 +1113,49 @@ TEST(Ruvia, TimerRescheduledDeadlinesKeepTheirOrderAcrossTimerRounds) {
     attachment.run();
 }
 
+TEST(Ruvia, timer_expiration_follows_distinct_deadlines) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    ruvia::worker_timer_registration first;
+    ruvia::worker_timer_registration second;
+    ruvia::worker_timer_registration third;
+    ruvia::worker_timer_registration fourth;
+
+    const auto record = [&](char label, clock_type::time_point deadline) {
+        return [&, label, deadline](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_GE(clock_type::now(), deadline);
+            order += label;
+        };
+    };
+    asio::post(context, [&] {
+        const auto now = clock_type::now();
+        const auto a = now - std::chrono::seconds(2);
+        const auto b = now - std::chrono::seconds(1);
+        const auto c = now + std::chrono::milliseconds(10);
+        const auto d = now + std::chrono::milliseconds(20);
+        ASSERT_TRUE(fourth.schedule(worker, d, record('D', d)));
+        ASSERT_TRUE(second.schedule(worker, b, record('B', b)));
+        ASSERT_TRUE(third.schedule(worker, c, record('C', c)));
+        ASSERT_TRUE(first.schedule(worker, a, record('A', a)));
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+    while (order.size() < 4 && context.run_one_until(watchdog) != 0) {
+    }
+    EXPECT_EQ(order, "ABCD");
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+}
+
 TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;

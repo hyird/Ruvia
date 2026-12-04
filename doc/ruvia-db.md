@@ -982,7 +982,7 @@ ins.insert_into("users", {"email", "name"})
 | | `custom_name_` | `borrowed_text` | `{}` | 自定义类型名（如 PostgreSQL 枚举） |
 | | `length_` | `std::size_t` | `0` | 长度（`char_` / `varchar`） |
 | | `precision_` | `unsigned` | `0` | 精度（`numeric`） |
-| | `scale_` | `unsigned` | `0` | 小数位 |
+| | `scale_` | `unsigned` | `0` | 小数位；PostgreSQL 15 及更新版本允许大于精度（如 `NUMERIC(3,5)`），适用于列声明、表达式转换与表函数的返回列 |
 | | `array_` | `bool` | `false` | 数组类型 |
 | `db_window_boundary` | `kind_` | `db_frame_boundary` | `db_frame_boundary::current_row` | 边界种类 |
 | | `offset_` | `query_row_count` | `{}` | `preceding` / `following` 的偏移 |
@@ -1296,7 +1296,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 - **批次规则**：PostgreSQL 一个批次编译为一条原子 `DO` 语句（单个 `id`）；非事务操作必须是批次唯一操作，否则 `compile` 抛 `std::invalid_argument`。MariaDB DDL 隐式提交，每条生成语句得到稳定编号的 id。`id` 为空抛 `std::invalid_argument`。
 - **实体建表**：`create_table<Entity>()` 从实体描述生成列、主键与拥有方外键 / 一对一唯一约束，`create_relation_tables<Entity>()` 生成多对多关系表（实体声明见 [`db_entity.h`](#api-db-entity-h)）。约束名使用去掉 schema 前缀的表名：`<表>_pkey`、`<表>_<关系>_fkey`、`<表>_<关系>_key`；关系表为 `<表>_owner_fkey`、`<表>_inverse_fkey`、`<表>_pkey`。实体列的 `default_expression`、`create_date` / `update_date`（`now()`）、`version`（`1`）、`identity_` 自动成为默认值或标识列；`db_entity_table_options` 可补充默认值、生成列表达式与额外约束（含实体 `enum_name` 列时须为 PostgreSQL 方言）。
 - **标识符长度**：自动生成的约束名在超出方言长度限制时缩短并保留区分后缀；显式名称不改写。
-- **列类型**：MariaDB 单精度声明为 `FLOAT`，`DECIMAL` 小数位最多 38；PostgreSQL 15 及更新版本可声明小数位大于精度的 `NUMERIC`。
+- **列类型**：MariaDB 单精度声明为 `FLOAT`，`DECIMAL` 小数位最多 38；PostgreSQL 的 `NUMERIC` 见 [`db_type_definition`](#443-选项与值结构)。
 
 ```cpp
 #include "ruvia/db_schema.h"

@@ -262,6 +262,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"ntile", 0, 0b1},
     pg_function_parameter_casts{"num_nonnulls", pg_every_argument, 0},
     pg_function_parameter_casts{"num_nulls", pg_every_argument, 0},
+    pg_function_parameter_casts{"pg_typeof", 0b1, 0},
     pg_function_parameter_casts{"repeat", 0, 0b10},
     pg_function_parameter_casts{"right", 0, 0b10},
     pg_function_parameter_casts{"round", 0, 0b10},

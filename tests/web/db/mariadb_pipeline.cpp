@@ -606,6 +606,64 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMPORARY TABLE model_years (id INT PRIMARY KEY, model_year YEAR)");
+        (void)co_await db.execute("INSERT INTO model_years VALUES (1, 0), (2, 1901), (3, 2155), (4, NULL)");
+
+        // COALESCE preserves the server's YEAR type and removes ZEROFILL.
+        constexpr std::string_view text_select =
+            "SELECT model_year AS stored_year, COALESCE(model_year, NULL) AS selected_year FROM model_years WHERE id >= 1 ORDER BY id";
+        constexpr std::string_view native_select =
+            "SELECT model_year AS stored_year, COALESCE(model_year, NULL) AS selected_year FROM model_years WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 2> names{"stored_year", "selected_year"};
+        constexpr std::array<std::optional<std::uint16_t>, 4> years{0, 1901, 2155, std::nullopt};
+        constexpr std::array<std::optional<std::string_view>, 4> padded{"0000", "1901", "2155", std::nullopt};
+        constexpr std::array<std::optional<std::string_view>, 4> unpadded{"0", "1901", "2155", std::nullopt};
+        const auto check_row = [&](const db_row& row, std::size_t index, bool native) {
+            SCOPED_TRACE(index);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& stored = row["stored_year"];
+            const auto& selected = row["selected_year"];
+            EXPECT_EQ(stored.type(), years[index] ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(selected.type(), years[index] ? (native ? db_value_type::unsigned_value : db_value_type::string) : db_value_type::null);
+            EXPECT_EQ(stored.value(), padded[index]);
+            EXPECT_EQ(selected.value(), unpadded[index]);
+            EXPECT_EQ(stored.as<std::uint16_t>(), years[index]);
+            EXPECT_EQ(selected.as<std::uint16_t>(), years[index]);
+        };
+        const auto check_buffered = [&](const db_rows& rows, bool native) {
+            ASSERT_EQ(rows.size(), years.size());
+            for (std::size_t index = 0; index < years.size(); ++index) {
+                check_row(rows[index], index, native);
+            }
+        };
+
+        check_buffered(co_await db.query(text_select), false);
+        check_buffered(co_await db.query(native_select, 1), true);
+        auto stream = co_await db.query_stream(native_select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < years.size(); ++index) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before YEAR row " << index;
+                co_return;
+            }
+            check_row(*row, index, true);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

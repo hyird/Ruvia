@@ -870,6 +870,39 @@ TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_list_trim_and_length_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:list:trim\0key"sv;
+        constexpr auto binary = "row\0x"sv;
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ(co_await redis.llen(key), 0);
+        (void)co_await redis.command("RPUSH", key, "head", binary, "", "middle", "tail");
+        EXPECT_EQ(co_await redis.llen(key), 5);
+
+        co_await redis.ltrim(key, -4, -2);
+        EXPECT_EQ(co_await redis.llen(key), 3);
+        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(binary), "", "middle"}));
+
+        co_await redis.ltrim(key, 1, 1);
+        EXPECT_EQ(co_await redis.llen(key), 1);
+        EXPECT_EQ(co_await redis.lindex(key, 0), std::optional<std::string>(""));
+        EXPECT_EQ(co_await redis.lindex(key, 1), std::nullopt);
+
+        co_await redis.ltrim(key, 1, 0);
+        EXPECT_EQ(co_await redis.llen(key), 0);
+        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
+        EXPECT_EQ(co_await redis.lindex(key, 0), std::nullopt);
+        EXPECT_TRUE((co_await redis.lrange(key, 0, -1)).empty());
+
+        co_await redis.ltrim(key, -2, 0);
+        EXPECT_EQ(co_await redis.llen(key), 0);
+        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
+    });
+}
+
 TEST(Ruvia, redis_conditional_list_pushes_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

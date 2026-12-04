@@ -11,20 +11,22 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_response_body.h"
 #include "ruvia/http_response_headers.h"
 
 #if defined(RUVIA_ENABLE_HTTP2)
-#include <variant>
-
 #include "ruvia/http2_connection.h"
-#include "ruvia/http_response.h"
-#include "ruvia/http_response_body.h"
 #endif
 
 namespace {
@@ -372,6 +374,54 @@ TEST(RuviaHttpPublicApi, http1_client_preserves_content_language_list_lines_in_w
     const auto* head = parsed.get_if<ruvia::http1_parsed_client_response_head>();
     ASSERT_NE(head, nullptr);
     expect_localized_response_fields(head->head());
+}
+
+TEST(RuviaHttpPublicApi, http1_replaces_content_language_without_losing_cache_variant_metadata) {
+    ruvia::http_response response;
+    response.body("Bonjour / Hello");
+    response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
+    response.header("Cache-Control", "public, max-age=120");
+    response.header("Vary", "Accept-Language");
+    ruvia::editable_http_headers headers(response);
+    headers.set("Content-Language", "de");
+    headers.append("content-language", "it");
+    headers.set("CONTENT-LANGUAGE", "fr-CA");
+    headers.append("Content-Language", "en-GB, en-US");
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    ruvia::http_response_head_buffer wire;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan))));
+    wire.append(response.body());
+    const auto parsed = ruvia::test::parse_wire("GET", wire.view());
+    const auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+    const auto fields = received->head().headers();
+
+    std::vector<std::string_view> languages;
+    for (const auto& field : fields) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Content-Language")) {
+            languages.push_back(field.value());
+        }
+    }
+    EXPECT_EQ(languages, (std::vector<std::string_view>{"fr-CA", "en-GB, en-US"}));
+    const auto cache_control = ruvia::parse_cache_control(fields);
+    EXPECT_TRUE(cache_control.is_public());
+    EXPECT_EQ(cache_control.max_age(), 120U);
+
+    const auto vary = ruvia::parse_http_vary(fields);
+    const std::array original{
+        ruvia::http_header_view{"Accept-Language", "fr-CA"},
+        ruvia::http_header_view{"Accept-Language", "en-GB;q=0.8"},
+    };
+    const std::array equivalent{ruvia::http_header_view{"Accept-Language", "fr-CA,en-GB;q=0.8"}};
+    const std::array different{ruvia::http_header_view{"Accept-Language", "fr-CA,en-GB;q=0.5"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, equivalent));
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, equivalent));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, different));
+    EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, different));
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)

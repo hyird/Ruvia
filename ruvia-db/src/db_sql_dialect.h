@@ -276,11 +276,10 @@ inline void append_db_type_name(std::string& output, db_data_type type, std::str
     if ((precision != 0 || scale != 0) && type != db_data_type::numeric) {
         throw std::invalid_argument("precision and scale require NUMERIC");
     }
-    const bool pg_schema_column = usage == db_sql_type_usage::schema_column && policy.supports_pg_extensions_;
     const bool maria_schema_column = usage == db_sql_type_usage::schema_column && !policy.supports_pg_extensions_;
-    // PostgreSQL 15+ permits a positive scale larger than the precision.
+    // PostgreSQL 15+ permits a positive scale larger than the precision in any NUMERIC type declaration.
     // MariaDB limits DECIMAL scale separately from its precision limit.
-    const auto max_scale = pg_schema_column && precision != 0 ? policy.max_numeric_precision_ : precision;
+    const auto max_scale = policy.supports_pg_extensions_ && precision != 0 ? policy.max_numeric_precision_ : precision;
     if (precision > policy.max_numeric_precision_ || scale > max_scale || (maria_schema_column && scale > 38U)) {
         throw std::invalid_argument("invalid database numeric precision or scale");
     }

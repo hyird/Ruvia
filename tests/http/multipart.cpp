@@ -319,6 +319,93 @@ TEST(Ruvia, multipart_same_name_files_remain_distinct_in_wire_order) {
     EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
+TEST(Ruvia, multipart_preserves_nested_payload_and_typed_empty_part) {
+    // RFC 7578 §4.3: older senders may group files in a nested multipart/mixed
+    // part. The outer parser must return the nested entity as a single payload.
+    constexpr std::string_view nested =
+        "--inner\r\n"
+        "Content-Disposition: attachment; filename=one.txt\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "first\r\n"
+        "--inner\r\n"
+        "Content-Disposition: attachment; filename=two.txt\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "second\r\n"
+        "--inner--\r\n";
+    std::string body =
+        "--outer\r\n"
+        "Content-Disposition: form-data; name=files\r\n"
+        "Content-Type: multipart/mixed; boundary=inner\r\n\r\n";
+    body.append(nested);
+    body +=
+        "\r\n--outer\r\n"
+        "Content-Disposition: form-data; name=note\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        "\r\n--outer\r\n"
+        "Content-Disposition: form-data; name=label\r\n\r\n"
+        "example\r\n"
+        "--outer--\r\n";
+    constexpr std::array<std::string_view, 3> names{"files", "note", "label"};
+    constexpr std::array<std::string_view, 3> types{"multipart/mixed; boundary=inner", "text/plain; charset=UTF-8", ""};
+    constexpr std::array<std::string_view, 3> bodies{nested, "", "example"};
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("outer")};
+
+    const auto buffered = ruvia::parse_multipart_body(body, options);
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), names.size());
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        EXPECT_EQ((*parts)[index].name(), names[index]);
+        EXPECT_EQ((*parts)[index].content_type(), types[index]);
+        EXPECT_FALSE((*parts)[index].has_filename());
+        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+    }
+
+    for (const std::size_t step : {std::size_t{1}, std::size_t{13}}) {
+        SCOPED_TRACE(step);
+        ruvia::multipart_parser parser(options);
+        std::array<std::string, names.size()> streamed;
+        std::size_t index = 0;
+        bool complete = false;
+        const std::string_view wire = body;
+        for (std::size_t offset = 0; offset < wire.size(); offset += step) {
+            ASSERT_FALSE(complete);
+            parser.feed(wire.substr(offset, step));
+            if (wire.size() - offset <= step) {
+                parser.finish_input();
+            }
+            for (;;) {
+                const auto result = parser.poll();
+                if (result.holds<ruvia::decode_need_input>()) {
+                    break;
+                }
+                if (result.holds<ruvia::decode_complete>()) {
+                    complete = true;
+                    break;
+                }
+                const auto* part = result.get_if<ruvia::multipart_stream_part>();
+                ASSERT_NE(part, nullptr);
+                ASSERT_LT(index, names.size());
+                EXPECT_EQ(part->name(), names[index]);
+                EXPECT_EQ(part->content_type(), types[index]);
+                EXPECT_FALSE(part->has_filename());
+                streamed[index].append(part->body());
+                if (index == 1) {
+                    EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
+                }
+                if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                    ++index;
+                }
+            }
+        }
+        EXPECT_TRUE(complete);
+        EXPECT_EQ(index, names.size());
+        for (std::size_t part = 0; part < names.size(); ++part) {
+            EXPECT_EQ(streamed[part], bodies[part]);
+        }
+    }
+}
+
 TEST(Ruvia, multipart_part_header_rejects_ambiguous_disposition_parameters) {
     for (const std::string_view invalid :
         {"Content-Disposition: form-data; name=\"unterminated", "Content-Disposition: form-data; name=unquoted value", "Content-Disposition: form-data; name=field; name=shadow", "Content-Disposition: form-data; name=field; filename=a; filename=b", "Content-Disposition: form-data; name=field; x=one; X=two", "Content-Disposition: form-data; name=field; broken",

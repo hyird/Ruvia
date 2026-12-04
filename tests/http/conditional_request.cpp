@@ -109,6 +109,38 @@ TEST(RuviaHttpPublicApi, conditional_dates_compare_all_http_date_formats) {
     }
 }
 
+TEST(RuviaHttpPublicApi, conditional_dates_compare_across_posix_time_boundaries) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr std::pair<const char*, std::int64_t> dates[]{
+        {"Wed, 31 Dec 1969 23:59:59 GMT", -1},
+        {"Thu, 01 Jan 1970 00:00:00 GMT", 0},
+        {"Tue, 19 Jan 2038 03:14:08 GMT", 2'147'483'648},
+    };
+
+    for (const auto& [date, seconds] : dates) {
+        if (!std::in_range<std::time_t>(seconds)) {
+            continue;
+        }
+
+        const std::array modified_headers{http_header_view{"If-Modified-Since", date}};
+        const std::array unmodified_headers{http_header_view{"If-Unmodified-Since", date}};
+        const auto head = ruvia::make_http_request("HEAD", "/", modified_headers, {});
+        const auto put = ruvia::make_http_request("PUT", "/", unmodified_headers, {});
+
+        for (const auto offset : {-1, 0, 1}) {
+            const auto last_modified = seconds + offset;
+            if (!std::in_range<std::time_t>(last_modified)) {
+                continue;
+            }
+            SCOPED_TRACE(::testing::Message() << date << ", Last-Modified: " << last_modified);
+            const ruvia::http_selected_representation_metadata representation{.length_ = 10, .last_modified_ = static_cast<std::time_t>(last_modified)};
+            EXPECT_EQ(ruvia::plan_http_representation_response(head, representation).status(), offset <= 0 ? http_status::not_modified : http_status::ok);
+            EXPECT_EQ(ruvia::plan_http_representation_response(put, representation).status(), offset <= 0 ? http_status::ok : http_status::precondition_failed);
+        }
+    }
+}
+
 TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight) {
     using ruvia::http_header_view;
     constexpr auto leap_second = "Sat, 31 Dec 2016 23:59:60 GMT";

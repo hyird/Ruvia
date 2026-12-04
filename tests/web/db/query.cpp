@@ -233,6 +233,27 @@ TEST_P(pg_query_live_test, preserves_types_of_polymorphic_window_values) {
     });
 }
 
+TEST_P(pg_query_live_test, resolves_bound_values_for_pg_typeof) {
+    exercise([](db_executor& db) -> task<void> {
+        db_query query;
+        query.select({
+            db_expr::call("pg_catalog.pg_typeof", {db_expr::value((std::numeric_limits<std::uint64_t>::max)())}).as("unsigned_type"),
+            db_expr::call("pg_typeof", {db_expr::value(-7)}).as("signed_type"),
+            db_expr::call("pg_typeof", {db_expr::value(true)}).as("bool_type"),
+            db_expr::call("pg_typeof", {db_expr::value("reading")}).as("text_type"),
+        });
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["unsigned_type"].value(), "numeric");
+            EXPECT_EQ(row["signed_type"].value(), "bigint");
+            EXPECT_EQ(row["bool_type"].value(), "boolean");
+            EXPECT_EQ(row["text_type"].value(), "text");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
     exercise([](db_executor& db) -> task<void> {
         (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_samples (row_id BIGINT NOT NULL, amount BIGINT, accepted BOOLEAN)");

@@ -212,6 +212,69 @@ TEST(Ruvia, http_client_replaces_a_keep_alive_connection_the_peer_closed_while_i
     EXPECT_EQ(connections, 2U);
 }
 
+TEST(Ruvia, http1_client_reuses_connection_after_buffering_redirect_with_empty_fragment) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket socket(io);
+    // Transparent content decoding makes the redirect body fully buffered
+    // before the policy runs, regardless of where the socket reads split.
+    const auto encoded = ruvia::test::gzip_compress("moved");
+    ASSERT_FALSE(encoded.empty());
+    const auto redirect = "HTTP/1.1 302 Found\r\nLocation: /landed?view=brief#\r\nContent-Encoding: gzip\r\nContent-Length: " + std::to_string(encoded.size()) + "\r\n\r\n" + encoded;
+    origin.watch(socket.lowest_layer());
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+        origin.stop_accepting();
+        constexpr std::array request_lines{
+            std::string_view("GET /start HTTP/1.1\r\n"),
+            std::string_view("GET /middle HTTP/1.1\r\n"),
+            std::string_view("GET /landed?view=brief HTTP/1.1\r\n"),
+        };
+        const std::array replies{
+            std::string_view("HTTP/1.1 302 Found\r\nLocation: /middle#section\r\nContent-Length: 0\r\n\r\n"),
+            std::string_view(redirect),
+            std::string_view("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded"),
+        };
+        std::string input;
+        for (std::size_t index = 0; index < request_lines.size(); ++index) {
+            const auto size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with(request_lines[index]));
+            input.erase(0, size);
+            co_await asio::async_write(socket, asio::buffer(replies[index]), asio::use_awaitable);
+        }
+    };
+    origin.start(serve());
+
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+    ruvia::task_scope requests(worker.handle_);
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto request = client.ref().get("/start");
+            std::size_t hops = 0;
+            request.on_redirect([&](const ruvia::http_client_redirect_hop& hop, ruvia::stop_token stop) -> ruvia::task<bool> {
+                EXPECT_FALSE(hop.cross_origin());
+                if (++hops == 2) {
+                    const auto delay = co_await ruvia::sleep_for(worker.handle_, std::chrono::milliseconds(1), stop);
+                    EXPECT_EQ(hop.source_url(), url + "/middle#section");
+                    EXPECT_EQ(hop.target_url(), url + "/landed?view=brief#");
+                    EXPECT_EQ(hop.target(), "/landed?view=brief");
+                    co_return delay == ruvia::sleep_status::elapsed;
+                }
+                co_return true;
+            });
+            auto response = co_await std::move(request).send();
+            EXPECT_EQ(hops, 2U);
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_TRUE(response.connection_info().reused_);
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), "landed");
+        });
+    });
+}
+
 TEST(Ruvia, http_client_retries_only_idempotent_requests_after_a_reused_connection_fails_before_its_response) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

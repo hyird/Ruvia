@@ -440,6 +440,79 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_numeric_casts_preserve_unsigned_values_and_scale) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array<std::string_view, 2> names{"Unsigned units", "Rounded share"};
+    struct sample final {
+        std::uint64_t units_;
+        std::string_view share_;
+        std::string_view rounded_;
+    };
+    constexpr std::array samples{
+        sample{9007199254740993ULL, "0.001234", "0.00123"},
+        sample{9223372036854775809ULL, "-0.005555", "-0.00556"},
+        sample{18446744073709551614ULL, "0", "0.00000"},
+    };
+    const auto statement_for = [&](const sample& input) {
+        db_query query;
+        query.select({
+            db_expr::value(input.units_).cast({.data_type_ = db_data_type::numeric, .precision_ = 20}).as(names[0]),
+            db_expr::value(decimal(input.share_)).cast({.data_type_ = db_data_type::numeric, .precision_ = 3, .scale_ = 5}).as(names[1]),
+        });
+        return query.compile(db_driver::postgresql);
+    };
+    const auto check_row = [&](const db_row& row, const sample& expected) {
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_EQ(row[names[0]].as<std::uint64_t>(), expected.units_);
+        EXPECT_EQ(row[0].value(), std::to_string(expected.units_));
+        EXPECT_EQ(row[1].value(), expected.rounded_);
+        const auto share = row[names[1]].as<decimal>();
+        ASSERT_TRUE(share);
+        EXPECT_EQ(share->to_string(), expected.rounded_);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        for (const auto& input : samples) {
+            const auto statement = statement_for(input);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                check_row(rows.front(), input);
+            }
+        }
+
+        const auto statement = statement_for(samples[1]);
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", statement.sql());
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<int>().value_or(0), 2);
+        }
+        auto stream = co_await db.query_stream(statement.sql(), statement.params());
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_row(*row, samples[1]);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
@@ -720,6 +793,76 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_and_date_arrays_follow_each_exec
             EXPECT_THROW((void)decode_db_field<amounts_array>(row[names[0]]), conversion_error);
             EXPECT_EQ(decode_db_field<std::optional<dates_array>>(row[names[1]]), std::nullopt);
         }
+    });
+}
+
+TEST(Ruvia, db_postgresql_live_prepared_geometric_values_keep_native_text) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        R"sql(SELECT route AS "Route path", boxes AS "Bounding boxes" FROM (VALUES
+            (0, ' [ ( 1.25, -2 ), ( 3, 4.5 ) ] '::path, '[-1:0][4:5]={{"(1,2),(3,4)";NULL};{NULL;"(-3,-4),(-1,-2)"}}'::box[]),
+            (1, NULL::path, NULL::box[]),
+            (2, '((0,0),(1,0),(0,1))'::path, ARRAY[]::box[])
+        ) AS routes(id, route, boxes) WHERE id >= $1 ORDER BY id)sql";
+    constexpr std::array<std::string_view, 2> names{"Route path", "Bounding boxes"};
+    constexpr std::array<std::array<std::optional<std::string_view>, names.size()>, 3> samples{{
+        {"[(1.25,-2),(3,4.5)]", "[-1:0][4:5]={{(3,4),(1,2);NULL};{NULL;(-1,-2),(-3,-4)}}"},
+        {std::nullopt, std::nullopt},
+        {"((0,0),(1,0),(0,1))", "{}"},
+    }};
+    const auto check_row = [&](const db_row& row, std::size_t index) {
+        SCOPED_TRACE(index);
+        ASSERT_EQ(row.size(), names.size());
+        for (std::size_t column = 0; column < names.size(); ++column) {
+            const auto expected = samples[index][column];
+            EXPECT_EQ(row[column].is_null(), !expected) << names[column];
+            if (expected) {
+                EXPECT_EQ(row[column].type(), db_value_type::string) << names[column];
+            }
+            EXPECT_EQ(row[names[column]].as<std::string_view>(), expected) << names[column];
+        }
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        for (const std::size_t start : {1U, 2U, 0U}) {
+            const auto rows = co_await db.query(sql, start);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), samples.size() - start);
+            for (std::size_t index = start; index < samples.size() && index - start < rows.size(); ++index) {
+                check_row(rows[index - start], index);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<int>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, std::size_t{0});
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row);
+            if (!row) {
+                break;
+            }
+            check_row(*row, index);
+        }
+        EXPECT_FALSE(co_await stream.read());
     });
 }
 
