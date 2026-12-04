@@ -364,6 +364,9 @@ constexpr std::string_view encoded_representation(gzip_payload, sizeof(gzip_payl
 constexpr std::string_view encoded_digest = "sha-256=:vrPTezhk1SNaYbv/eicOBAg1JASM7q2s0DjKtLdm2NQ=:";
 constexpr std::string_view encoded_legacy_digest = "SHA-256=vrPTezhk1SNaYbv/eicOBAg1JASM7q2s0DjKtLdm2NQ=";
 constexpr std::string_view encoded_md5 = "HhL8I7WaIvCzFkAtiU6fQQ==";
+constexpr std::string_view empty_digest = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+constexpr std::string_view fixed_body_digest = "sha-256=:VPiUCoFfCUKgvDF/OlQ/2xYeKSju0kRhCCAu+E5gGwg=:";
+constexpr std::string_view streamed_body_digest = "sha-256=:2oP2PhpHMANxLBj1r8WnkEQiGUPRCDx8WnrHI22F6NI=:";
 
 struct redirect_destinations final {
     std::string source_{};
@@ -464,12 +467,12 @@ public:
             }
             co_return;
         }
-        const std::array headers{ruvia::http_header_view{"x-stream-source", "retained"}, ruvia::http_header_view{"Content-Type", "application/octet-stream"}, ruvia::http_header_view{"Date", "Thu, 01 Jan 1970 00:00:00 GMT"}, ruvia::http_header_view{"Link", "</first>; rel=preload"}, ruvia::http_header_view{"Link", "</second>; rel=preload"}};
+        const std::array headers{ruvia::http_header_view{"x-stream-source", "retained"}, ruvia::http_header_view{"Content-Type", "application/octet-stream"}, ruvia::http_header_view{"Date", "Thu, 01 Jan 1970 00:00:00 GMT"}, ruvia::http_header_view{"Link", "</first>; rel=preload"}, ruvia::http_header_view{"Link", "</second>; rel=preload"}, ruvia::http_header_view{"Trailer", "Content-Digest, ETag, Repr-Digest, X-Finished"}};
         auto& output = c.stream({.status_ = ruvia::http_status::created, .headers_ = headers});
         if (co_await output.commit() == ruvia::stream_commit_result::body) {
             co_await output.write("first");
             co_await output.write("second");
-            const std::array trailers{ruvia::http_header_view{"x-finished", "yes"}};
+            const std::array trailers{ruvia::http_header_view{"Content-Digest", streamed_body_digest}, ruvia::http_header_view{"ETag", "\"stream-v1\""}, ruvia::http_header_view{"Repr-Digest", streamed_body_digest}, ruvia::http_header_view{"X-Finished", "yes"}};
             co_await output.finish(trailers);
         }
     }
@@ -489,6 +492,10 @@ public:
         }
         auto response = c.text(std::string(65553, 'x'));
         response.header("etag", "\"identity-v1\"");
+        if (mode.empty() || mode == "partial" || mode == "all" || mode == "head") {
+            response.header("Content-Digest", c.request().known_method() == ruvia::http_known_method::head ? empty_digest : fixed_body_digest);
+            response.header("Repr-Digest", fixed_body_digest);
+        }
         if (mode == "204") {
             response.status(ruvia::http_status::no_content);
         } else if (mode == "205") {
@@ -503,7 +510,7 @@ public:
     ruvia::task<void> pipe_fixed(ruvia::context& c) {
         const auto mode = c.request().query("mode").value_or("");
         auto origin = c.http_client("source");
-        const auto target = (mode == "decoded-trailer" || mode == "raw-trailer") ? "/fluent/stream-source" : "/fluent/framed-source";
+        const auto target = (mode == "decoded-trailer" || mode == "raw-trailer" || mode == "all-trailers") ? "/fluent/stream-source" : "/fluent/framed-source";
         auto request = mode == "head" ? origin.head(target) : origin.get(target);
         if (mode == "raw" || mode == "raw-trailer") {
             request.configure({.decode_content_ = false});
@@ -531,7 +538,7 @@ public:
             consumed += first ? first->size() : 0;
             const auto second = co_await response.body().read();
             consumed += second ? second->size() : 0;
-        } else if (mode == "all") {
+        } else if (mode == "all" || mode == "all-trailers") {
             const auto body = co_await response.collect_body();
             consumed = body.size();
         }
@@ -747,6 +754,9 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                 const auto contents = co_await piped.collect_body();
                 EXPECT_EQ(contents.text(), "firstsecond");
                 EXPECT_TRUE(piped.trailer("x-finished") == "yes");
+                EXPECT_EQ(piped.trailer("Content-Digest"), fluent_client_tests::streamed_body_digest);
+                EXPECT_EQ(piped.trailer("Repr-Digest"), fluent_client_tests::streamed_body_digest);
+                EXPECT_EQ(piped.trailer("ETag"), "\"stream-v1\"");
                 auto bounded = co_await origin.get("/fluent/pipe-bounded").send();
                 EXPECT_TRUE(bounded.status() == ruvia::http_status::created);
                 EXPECT_TRUE(bounded.header("x-stream-source") == "retained");
@@ -777,6 +787,16 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                     EXPECT_EQ(piped.framing(), ruvia::http_client_response_framing::fixed_length);
                     if (mode == std::string_view("")) {
                         EXPECT_EQ(piped.header("etag"), "\"identity-v1\"");
+                        EXPECT_EQ(piped.header("Content-Digest"), fluent_client_tests::fixed_body_digest);
+                        EXPECT_EQ(piped.header("Repr-Digest"), fluent_client_tests::fixed_body_digest);
+                    } else {
+                        EXPECT_FALSE(piped.header("ETag")) << mode;
+                        EXPECT_FALSE(piped.header("Repr-Digest")) << mode;
+                        if (mode == std::string_view("head")) {
+                            EXPECT_EQ(piped.header("Content-Digest"), fluent_client_tests::empty_digest);
+                        } else {
+                            EXPECT_FALSE(piped.header("Content-Digest")) << mode;
+                        }
                     }
                     EXPECT_FALSE(piped.header("transfer-encoding"));
                     const auto body = co_await piped.collect_body();
@@ -819,9 +839,26 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                 EXPECT_EQ(piped.trailer("Repr-Digest"), fluent_client_tests::encoded_digest);
             }
             {
+                auto piped = co_await origin.get("/fluent/pipe-fixed").query("mode", "all-trailers").send();
+                EXPECT_EQ(piped.header("Trailer"), "X-Finished");
+                EXPECT_EQ(piped.header("x-consumed"), "11");
+                EXPECT_TRUE((co_await piped.collect_body()).empty());
+                EXPECT_FALSE(piped.trailer("Content-Digest"));
+                EXPECT_FALSE(piped.trailer("Repr-Digest"));
+                EXPECT_FALSE(piped.trailer("ETag"));
+                EXPECT_EQ(piped.trailer("X-Finished"), "yes");
+            }
+            {
                 auto head = co_await origin.head("/fluent/pipe-fixed").send();
                 EXPECT_EQ(head.content_length(), 65553U);
+                EXPECT_FALSE(head.header("Content-Digest"));
+                EXPECT_EQ(head.header("Repr-Digest"), fluent_client_tests::fixed_body_digest);
+                EXPECT_EQ(head.header("ETag"), "\"identity-v1\"");
                 EXPECT_TRUE((co_await head.collect_body()).empty());
+                auto head_to_head = co_await origin.head("/fluent/pipe-fixed").query("mode", "head").send();
+                EXPECT_EQ(head_to_head.header("Content-Digest"), fluent_client_tests::empty_digest);
+                EXPECT_EQ(head_to_head.header("Repr-Digest"), fluent_client_tests::fixed_body_digest);
+                EXPECT_EQ(head_to_head.header("ETag"), "\"identity-v1\"");
             }
 
             {

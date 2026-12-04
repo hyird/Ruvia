@@ -22,7 +22,6 @@
 #include "http_uri_syntax.h"
 #include "http_wire_writer.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 
@@ -164,7 +163,7 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
         if (!std::in_range<std::time_t>(seconds)) {
             throw std::invalid_argument("cookie Expires is not representable");
         }
-        const auto date = format_http_date(static_cast<std::time_t>(seconds));
+        const auto date = detail::format_cookie_expires(static_cast<std::time_t>(seconds));
         if (!date) {
             throw std::invalid_argument("cookie Expires is not representable");
         }

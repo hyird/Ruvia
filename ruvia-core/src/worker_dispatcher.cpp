@@ -719,10 +719,10 @@ bool worker_dispatcher::is_current() const noexcept {
     return context_attached_ && io_context_.get_executor().running_in_this_thread();
 }
 
-void worker_dispatcher::enable_external_runner() {
-    if (!external_runner_.exchange(true, std::memory_order_acq_rel)) {
-        register_external_runner(shared_from_this());
-    }
+void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler) {
+    queue_failure_handler_ = std::move(queue_failure_handler);
+    external_runner_.store(true, std::memory_order_release);
+    register_external_runner(shared_from_this());
 }
 
 bool worker_dispatcher::accepting() const noexcept {
@@ -816,6 +816,13 @@ void worker_dispatcher::drain() {
                 failure_callbacks = take_idle_callbacks_locked();
             }
             notify_waiters(failure_callbacks);
+            // Attached loops report failures from their own queued callbacks
+            // even when the host drives Asio directly. An owned runtime still
+            // observes the exception through run_context().
+            if (queue_failure_handler_) {
+                queue_failure_handler_(std::current_exception());
+                return;
+            }
             throw;
         }
         node.task_ = nullptr;

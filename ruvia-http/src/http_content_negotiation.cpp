@@ -31,6 +31,12 @@
 
 namespace ruvia::detail {
 
+namespace {
+
+[[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept;
+
+}  // namespace
+
 struct http_media_type_parts final {
     std::string_view type_;
     std::string_view subtype_;
@@ -184,9 +190,10 @@ struct http_media_type_parameters final {
             return false;
         }
         // Parameter value semantics depend on the offered media type. See RFC
-        // 3676 section 4, RFC 5023 section 12.1, RFC 2387 section 3.1, RFC 5545
-        // section 8.1 and RFC 6047 section 2.4.
-        const bool ascii_case_insensitive = http_ascii_equals_ignore_case(name, "charset") ||
+        // 2978 section 2.3, RFC 3676 section 4, RFC 5023 section 12.1, RFC 2387
+        // section 3.1, RFC 5545 section 8.1 and RFC 6047 section 2.4.
+        const bool charset = http_ascii_equals_ignore_case(name, "charset");
+        const bool ascii_case_insensitive = charset ||
             ((http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp")) && parts.equals("text", "plain")) ||
             (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
             ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
@@ -195,6 +202,10 @@ struct http_media_type_parameters final {
         };
         if (matches_value(index)) {
             return true;
+        }
+        if (charset) {
+            const auto mib = http_media_charset_mib(value);
+            return mib != 0 && mib == http_media_charset_mib(values_[index].value());
         }
         if (http_media_parameter_can_repeat(name, parts)) {
             while ((index = find(name, index + 1)) != size_) {
@@ -258,18 +269,56 @@ enum class http_accept_token_match : int {
 struct http_charset_entry final {
     std::string_view label_;
     std::uint16_t mib_;
+    bool parameter_only_{false};
 };
 
 constexpr http_charset_entry http_charset_registry[] = {
 #include "http_charset_registry.inc"
 };
 
-[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label) noexcept {
+[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
     const auto folded_less = [](std::string_view left, std::string_view right) noexcept {
         return std::ranges::lexicographical_compare(left, right, {}, http_ascii_to_lower, http_ascii_to_lower);
     };
     const auto entry = std::ranges::lower_bound(http_charset_registry, label, folded_less, &http_charset_entry::label_);
-    return entry != std::ranges::end(http_charset_registry) && http_ascii_equals_ignore_case(entry->label_, label) ? entry->mib_ : 0;
+    if (entry == std::ranges::end(http_charset_registry) || (!allow_parameter_only && entry->parameter_only_) || !http_ascii_equals_ignore_case(entry->label_, label)) {
+        return 0;
+    }
+    return entry->mib_;
+}
+
+constexpr auto http_max_charset_label_size = [] {
+    std::size_t size = 0;
+    for (const auto& entry : http_charset_registry) {
+        size = std::max(size, entry.label_.size());
+    }
+    return size;
+}();
+
+// The media parameter has already passed syntax validation. Borrow as much as
+// possible; only quoted-pair escapes require decoding into temporary storage.
+[[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept {
+    if (value.front() != '"') {
+        return http_charset_mib(value);
+    }
+    const auto label = value.substr(1, value.size() - 2);
+    if (label.size() > 2 * http_max_charset_label_size) {
+        return 0;
+    }
+    if (label.find('\\') == std::string_view::npos) {
+        return http_charset_mib(label, true);
+    }
+    std::array<char, http_max_charset_label_size> decoded;
+    std::size_t size = 0;
+    http_quoted_string_cursor cursor(value);
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        if (size == decoded.size()) {
+            return 0;
+        }
+        decoded[size++] = static_cast<char>(byte);
+    }
+    return http_charset_mib(std::string_view(decoded.data(), size), true);
 }
 
 // RFC 4647 section 3.3.1 basic filtering: a language range matches a tag that

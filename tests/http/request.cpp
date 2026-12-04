@@ -963,21 +963,23 @@ TEST(Ruvia, http_format_date_known_vectors) {
     EXPECT_EQ(format_date(345600), std::string("Mon, 05 Jan 1970 00:00:00 GMT"));
     EXPECT_EQ(format_date(432000), std::string("Tue, 06 Jan 1970 00:00:00 GMT"));
     EXPECT_EQ(format_date(518400), std::string("Wed, 07 Jan 1970 00:00:00 GMT"));
+    EXPECT_EQ(format_date(946684799), std::string("Fri, 31 Dec 1999 23:59:59 GMT"));
+    EXPECT_EQ(format_date(946684800), std::string("Sat, 01 Jan 2000 00:00:00 GMT"));
 }
 
 TEST(Ruvia, http_format_date_round_trips_through_public_parser) {
-    for (const auto time : std::array<std::int64_t, 5>{-315619200, -1, 0, 784111777, 253402300799}) {
+    for (const auto time : std::array<std::int64_t, 6>{-2208988800, -315619200, -1, 0, 784111777, 253402300799}) {
         if (!std::in_range<std::time_t>(time)) {
             continue;
         }
         const auto parsed = ruvia::parse_http_date(format_date(static_cast<std::time_t>(time)));
-        EXPECT_TRUE(parsed.has_value());
+        ASSERT_TRUE(parsed.has_value());
         EXPECT_EQ(static_cast<std::int64_t>(*parsed), time);
     }
 }
 
 TEST(Ruvia, http_date_conversion_rejects_unrepresentable_years) {
-    for (const auto time : {std::int64_t{-62167219201LL}, std::int64_t{253402300800LL}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
+    for (const auto time : {std::int64_t{-62167219201LL}, std::int64_t{-2208988801LL}, std::int64_t{253402300800LL}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
         if (!std::in_range<std::time_t>(time)) {
             continue;
         }
@@ -985,6 +987,9 @@ TEST(Ruvia, http_date_conversion_rejects_unrepresentable_years) {
     }
     EXPECT_EQ(format_date(-315619200), std::string("Fri, 01 Jan 1960 00:00:00 GMT"));
     EXPECT_EQ(format_date(-1), std::string("Wed, 31 Dec 1969 23:59:59 GMT"));
+    if (std::in_range<std::time_t>(-2208988800LL)) {
+        EXPECT_EQ(format_date(static_cast<std::time_t>(-2208988800LL)), std::string("Mon, 01 Jan 1900 00:00:00 GMT"));
+    }
     if (std::in_range<std::time_t>(253402300799LL)) {
         EXPECT_EQ(format_date(static_cast<std::time_t>(253402300799LL)), std::string("Fri, 31 Dec 9999 23:59:59 GMT"));
     }
@@ -1332,6 +1337,30 @@ TEST(Ruvia, http_accept_match_uses_the_offered_media_parameter_case_rules) {
     ruvia::http_accept_match unrelated;
     unrelated.update_media_type("application/x-custom;type=ENTRY", "application/x-custom;type=entry");
     EXPECT_EQ(unrelated.quality(), 0);
+}
+
+TEST(Ruvia, http_accept_match_media_charset_uses_registered_aliases) {
+    struct media_case final {
+        std::string_view field_;
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr media_case cases[] = {
+        {"text/plain;charset=LaTiN1;q=0.3", "text/plain;charset=ISO-8859-1", 300},
+        {"text/plain;charset=latin1;q=0", R"(text/plain;charset="ISO_8859-1:1987")", 0},
+        {R"(text/plain;charset="ISO_8859-1\:1987";q=0.3)", "text/plain;charset=ISO-8859-1", 300},
+        {"text/plain;charset=latin1;q=0.3", "text/plain;charset=windows-1252", 800},
+        {"text/plain;charset=x-example;q=0.3", R"(text/plain;charset="X-Example")", 300},
+        {"text/plain;charset=x-example;q=0.3", "text/plain;charset=x-other", 800},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.field_);
+        SCOPED_TRACE(item.offered_);
+        ruvia::http_accept_match match;
+        match.update_media_type("text/plain;q=0.8", item.offered_);
+        match.update_media_type(item.field_, item.offered_);
+        EXPECT_EQ(match.quality(), item.quality_);
+    }
 }
 
 TEST(Ruvia, http_accept_match_calendar_parameters_compare_registered_values) {
@@ -2022,11 +2051,11 @@ TEST(Ruvia, byte_range_set_rejects_out_of_range_index) {
     }));
 }
 
-TEST(Ruvia, parse_http_date_imf_fixdate) {
-    // RFC 7231 example: Sun, 06 Nov 1994 08:49:37 GMT.
-    const auto t = ruvia::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT");
-    EXPECT_TRUE(t.has_value());
-    EXPECT_EQ(static_cast<long long>(*t), 784111777LL);
+TEST(Ruvia, parse_http_date_imf_fixdate_and_asctime) {
+    // RFC 9110 example with both day-of-month widths allowed by asctime.
+    for (const auto wire : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sun Nov 06 08:49:37 1994"}) {
+        EXPECT_EQ(ruvia::parse_http_date(wire), std::time_t{784111777}) << wire;
+    }
     EXPECT_TRUE(!ruvia::parse_http_date("not a date").has_value());
 }
 

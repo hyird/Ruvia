@@ -17,15 +17,20 @@
 
 namespace ruvia::detail {
 
-// UTC calendar fields for an HTTP-date, or no value outside years 0000-9999
-// (the four-digit IMF-fixdate year). Civil conversion is independent of the C
-// runtime's date range and locale; in particular, Windows gmtime_s cannot
-// represent pre-1970 UTC timestamps. The range check runs before calendar
-// conversion so huge time_t values cannot overflow it.
-[[nodiscard]] std::optional<std::tm> http_utc_tm(std::time_t time) noexcept {
+namespace {
+
+[[nodiscard]] constexpr auto utc_year_start(int year) noexcept {
     using namespace std::chrono;
-    constexpr auto first = duration_cast<seconds>(sys_days{year{0} / January / 1}.time_since_epoch()).count();
-    constexpr auto end = duration_cast<seconds>(sys_days{year{10000} / January / 1}.time_since_epoch()).count();
+    return duration_cast<seconds>(sys_days{std::chrono::year{year} / January / 1}.time_since_epoch()).count();
+}
+
+// Civil conversion is independent of the C runtime's date range and locale;
+// in particular, Windows gmtime_s cannot represent pre-1970 UTC timestamps.
+// Check the range before calendar conversion so huge time_t values cannot
+// overflow it.
+[[nodiscard]] std::optional<std::tm> http_utc_tm(std::time_t time, std::chrono::seconds::rep first) noexcept {
+    using namespace std::chrono;
+    constexpr auto end = utc_year_start(10000);
     if (std::cmp_less(time, first) || std::cmp_greater_equal(time, end)) {
         return std::nullopt;
     }
@@ -43,6 +48,8 @@ namespace ruvia::detail {
     utc.tm_sec = static_cast<int>(clock.seconds().count());
     return utc;
 }
+
+}  // namespace
 
 std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, int hour, int minute, int second) noexcept {
     if (year < static_cast<int>((std::chrono::year::min)()) || year > static_cast<int>((std::chrono::year::max)()) || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) {
@@ -219,7 +226,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (now == std::time_t{-1}) {
         return std::nullopt;
     }
-    const auto current_utc = detail::http_utc_tm(now);
+    const auto current_utc = detail::http_utc_tm(now, detail::utc_year_start(0));
     if (!current_utc) {
         return std::nullopt;
     }
@@ -231,6 +238,12 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     const std::array reference_fields{current_utc->tm_mon + 1, current_utc->tm_mday, current_utc->tm_hour, current_utc->tm_min, current_utc->tm_sec};
     if (year > upper_year || (year == upper_year && date_fields > reference_fields)) {
         year -= 100;
+    }
+    // A year ending in 00 can represent February 29 only every 400 years.
+    // If the selected century has no leap day, use the most recent one
+    // that can represent this timestamp.
+    if (*short_year == 0 && month == 2 && *day == 29) {
+        year -= year % 400;
     }
     return detail::http_civil_to_time_t(year, month, *day, *hour, *minute, *second);
 }
@@ -246,13 +259,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return parse_asctime_date(value, ignore_case);
 }
 
-}  // namespace
-
 // Allocation-free wire value; an unrepresentable date must not be truncated or
 // substituted with a different timestamp. Fixed English names are independent
 // of the process locale, as required by RFC 9110 section 5.6.7.
-std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
-    const auto utc = detail::http_utc_tm(value);
+[[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_utc_wire_date(std::time_t value, std::chrono::seconds::rep first) noexcept {
+    const auto utc = detail::http_utc_tm(value, first);
     if (!utc) {
         return std::nullopt;
     }
@@ -293,6 +304,18 @@ std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::tim
     out[i++] = 'M';
     out[i++] = 'T';
     return output;
+}
+
+}  // namespace
+
+std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
+    // RFC 9110 section 5.6.7 imports the year semantics of RFC 5322
+    // section 3.3, which restricts years to 1900 or later.
+    return format_utc_wire_date(value, detail::utc_year_start(1900));
+}
+
+std::optional<std::array<char, http_imf_fixdate_size>> detail::format_cookie_expires(std::time_t value) noexcept {
+    return format_utc_wire_date(value, detail::utc_year_start(1601));
 }
 
 std::optional<std::time_t> parse_http_date(std::string_view value) noexcept {

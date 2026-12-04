@@ -351,9 +351,7 @@ attached_context::attached_context(asio::io_context& io_context, std::size_t que
     dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, pool)),
     worker_(worker_dispatcher::make_ref(dispatcher_)),
     stop_(*dispatcher_),
-    failure_(std::move(failure)) {
-    dispatcher_->enable_external_runner();
-}
+    failure_(std::move(failure)) {}
 
 attached_context::~attached_context() {
     dispatcher_->detach_context();
@@ -483,6 +481,14 @@ event_loop_state::event_loop_state(asio::io_context& external_context, std::size
 
 void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
     auto& attached = *std::get_if<attached_context>(&context_ownership_);
+    const auto report_failure = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
+        if (const auto state = weak.lock()) {
+            state->report_attached_failure(std::move(failure));
+        } else {
+            report_unhandled_failure("attached event loop failure after retirement", std::move(failure));
+        }
+    };
+    failure_sink_ = report_failure;
     attached.stop_.configure({
         // Only stop() requests this chain, so its gate is already sealing.
         // Joining it keeps the chain from finalizing before the gate drains.
@@ -498,6 +504,12 @@ void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
     },
     });
     attached.claim_.retain(self);
+    try {
+        dispatcher_.enable_external_runner(report_failure);
+    } catch (...) {
+        attached.claim_.release(this);
+        throw;
+    }
 }
 
 void event_loop_state::shutdown_external_context() noexcept {
@@ -771,16 +783,6 @@ event_loop_stop_registration event_loop::register_stop_callback(move_only_functi
 
 event_loop_attachment::event_loop_attachment(asio::io_context& io_context, event_loop_attachment_options options) {
     auto state_value = std::make_shared<detail::event_loop_state>(io_context, options.queue_capacity_, resolve_blocking_pool(options.blocking_pool_), std::move(options.failure_));
-    const std::weak_ptr<detail::event_loop_state> weak_state = state_value;
-    // root_task uses this sink directly; it must not call event_loop_state::route_failure,
-    // which would route back through this same sink.
-    state_value->failure_sink_ = [weak_state](std::exception_ptr failure) {
-        if (const auto locked_state = weak_state.lock()) {
-            locked_state->report_attached_failure(std::move(failure));
-        } else {
-            report_unhandled_failure("attached event loop failure after retirement", std::move(failure));
-        }
-    };
     state_value->install_shutdown_registration();
     state_value->attach(state_value);
     state_ = std::move(state_value);

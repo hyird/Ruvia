@@ -50,24 +50,55 @@ detail::http_client_response_state& require_response_body_state(detail::http_cli
     return *state_value;
 }
 
-[[nodiscard]] bool digest_of_original_bytes(std::string_view name, bool decoded) noexcept {
-    // Both content and representation digests cover the coded bytes (RFC 9530
-    // §§2–3, §6.5). A forwarder cannot reuse them for its decoded output.
-    return decoded &&
-        (http_ascii_equals_ignore_case(name, "Content-Digest") || http_ascii_equals_ignore_case(name, "Repr-Digest") ||
-            http_ascii_equals_ignore_case(name, "Content-MD5") || http_ascii_equals_ignore_case(name, "Digest"));
+enum class forwarded_body_change : std::uint8_t {
+    unchanged,
+    decoded,
+    shortened,
+    content_suppressed,
+    representation_missing,
+};
+
+[[nodiscard]] forwarded_body_change forwarded_body_changes(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output) noexcept {
+    if (state.consumed_body_bytes_ != 0) {
+        return forwarded_body_change::shortened;
+    }
+    if (state.body_decoded_) {
+        return forwarded_body_change::decoded;
+    }
+    const bool upstream_head = state.request_method_ == http_known_method::head;
+    const bool downstream_head = output.request_method_ == http_known_method::head;
+    if (upstream_head != downstream_head && state.content_length_ != 0 &&
+        plan_http_response_body(http_known_method::get, state.status_.status()).status_allows_body()) {
+        return downstream_head ? forwarded_body_change::content_suppressed : forwarded_body_change::representation_missing;
+    }
+    return forwarded_body_change::unchanged;
+}
+
+[[nodiscard]] bool describes_original_bytes(std::string_view name, forwarded_body_change change) noexcept {
+    if (change == forwarded_body_change::unchanged) {
+        return false;
+    }
+    // HEAD may send no content while retaining the selected representation
+    // (RFC 9530 §§2–3, Appendix B.2).
+    if (change != forwarded_body_change::representation_missing &&
+        (http_ascii_equals_ignore_case(name, "Content-Digest") || http_ascii_equals_ignore_case(name, "Content-MD5"))) {
+        return true;
+    }
+    return change != forwarded_body_change::content_suppressed &&
+        (http_ascii_equals_ignore_case(name, "Repr-Digest") || http_ascii_equals_ignore_case(name, "Digest") ||
+            (change != forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "ETag")));
 }
 
 // Trailer names describe the outgoing trailer section. Reannounce only the
 // names that can survive forwarding, leaving the writer to drop the field
 // when the selected framing cannot carry trailers (RFC 9110 §6.6.2, §7.6.1).
-void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, bool decoded, bool& announced) {
+void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, forwarded_body_change change, bool& announced) {
     std::string_view prefix;
     std::string filtered;
     bool gap = false;
     bool valid = true;
     http_visit_comma_separated_quoted_field_items(value, [&](std::string_view name) {
-        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || digest_of_original_bytes(name, decoded)) {
+        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || describes_original_bytes(name, change)) {
             gap = !prefix.empty();
         } else if (!is_valid_http_header_name(name)) {
             valid = false;
@@ -89,7 +120,7 @@ void announce_forwarded_trailers(http_response_headers& headers, std::string_vie
     }
 }
 
-void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output) {
+void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output, forwarded_body_change change) {
     const auto status = state.status_.status();
     const auto body_plan = plan_http_response_body(output.request_method_, status);
     if (state.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
@@ -123,11 +154,11 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         }
         if (http_ascii_equals_ignore_case(name, "trailer")) {
             if (!nominated.contains(name)) {
-                announce_forwarded_trailers(staged, field->value(), nominated, state.body_decoded_, announced_trailers);
+                announce_forwarded_trailers(staged, field->value(), nominated, change, announced_trailers);
             }
             continue;
         }
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !digest_of_original_bytes(name, state.body_decoded_)) {
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !describes_original_bytes(name, change)) {
             const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
                 return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
             });
@@ -135,7 +166,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             const auto value = field->value();
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).
-            if (state.body_decoded_ && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
+            if (change == forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
                 staged.header(name, weaken_http_etag(value), {.mode_ = mode});
             } else {
                 staged.header(name, value, {.mode_ = mode});
@@ -171,19 +202,20 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
 }
 
 // Keep borrowed nomination storage out of the forwarding coroutine frame.
-std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state, std::string& weak_etag) {
+std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state, forwarded_body_change change, std::string& weak_etag) {
     std::vector<http_header_view> trailers;
     trailers.reserve(state.trailers_.size());
     const auto nominated = parse_http_connection_nominated_fields(state.headers_);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
-    const auto etag = state.body_decoded_ ? find_unique_http_header(state.trailers_, "etag") : http_unique_field_lookup{};
+    const bool decoded = change == forwarded_body_change::decoded;
+    const auto etag = decoded ? find_unique_http_header(state.trailers_, "etag") : http_unique_field_lookup{};
     for (const auto& field : state.trailers_) {
-        if (is_http_hop_by_hop_trailer_field(field.name(), nominated) || digest_of_original_bytes(field.name(), state.body_decoded_)) {
+        if (is_http_hop_by_hop_trailer_field(field.name(), nominated) || describes_original_bytes(field.name(), change)) {
             continue;
         }
-        if (state.body_decoded_ && http_ascii_equals_ignore_case(field.name(), "etag")) {
+        if (decoded && http_ascii_equals_ignore_case(field.name(), "etag")) {
             // One scratch string owns the singleton tag until finish() copies it.
             if (etag.status_ != unique_lookup_status::found) {
                 continue;
@@ -215,11 +247,15 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
     auto activity = claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     const operation_steps steps(operation);
     const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
+    auto change = forwarded_body_change::unchanged;
     if (output.forwarded_) {
         state_value.throw_if_read_interrupted();
         state_value.release_consumed_body_prefix();
+        // Capture application consumption before any downstream writes advance
+        // the shared cursor. The trailers use the same decision as the head.
+        change = forwarded_body_changes(state_value, *output.forwarded_);
         auto prepare = [&] {
-            prepare_forwarded_response_head(state_value, *output.forwarded_);
+            prepare_forwarded_response_head(state_value, *output.forwarded_, change);
         };
         try {
             if (co_await streaming_access::commit_prepared(output.writer_, function_ref<void()>(prepare), state_value.downstream_step(steps)) == stream_commit_result::completed) {
@@ -249,7 +285,7 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
             state_value.discard_response_body();
             if (output.forwarded_) {
                 std::string weak_etag;
-                const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value, weak_etag);
+                const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value, change, weak_etag);
                 try {
                     co_await output.writer_.finish(trailers, state_value.downstream_step(steps));
                 } catch (...) {

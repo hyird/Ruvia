@@ -75,6 +75,64 @@ TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     EXPECT_EQ(runs, 2u);
 }
 
+TEST(Ruvia, worker_queue_failure_reaches_attached_loop_and_retires_remaining_work) {
+    for (const bool run_with_attachment : {false, true}) {
+        SCOPED_TRACE(run_with_attachment);
+        asio::io_context context;
+        unsigned reports = 0;
+        std::exception_ptr reported;
+        ruvia::event_loop_attachment_options options{
+            .queue_capacity_ = 3,
+            .blocking_pool_ = nullptr,
+            .failure_ = [&](std::exception_ptr failure) {
+            ++reports;
+            reported = std::move(failure);
+        },
+        };
+        auto attachment = ruvia::event_loop_attachment(context, std::move(options));
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        std::array<unsigned, 4> calls{};
+        auto owned = std::make_shared<unsigned>(2);
+        const std::weak_ptr<unsigned> retained = owned;
+        const auto first = worker.post([&] {
+            ++calls[0];
+        });
+        EXPECT_EQ(first, ruvia::post_status::accepted);
+        const auto failing = worker.post([&, owned] {
+            ++calls[1];
+            const auto nested = worker.post([&, owned] {
+                ++calls[*owned + 1];
+            });
+            EXPECT_EQ(nested, ruvia::post_status::accepted);
+            throw std::range_error("application callback failed");
+        });
+        EXPECT_EQ(failing, ruvia::post_status::accepted);
+        const auto pending = worker.post([&, owned = std::move(owned)] {
+            ++calls[*owned];
+        });
+        EXPECT_EQ(pending, ruvia::post_status::accepted);
+
+        bool unrelated_ran = false;
+        asio::post(context, [&] {
+            unrelated_ran = true;
+        });
+        if (run_with_attachment) {
+            ASSERT_NO_THROW(attachment.run());
+        } else {
+            ASSERT_NO_THROW(context.run());
+        }
+
+        EXPECT_EQ((std::array<unsigned, 4>{1, 1, 0, 0}), calls);
+        EXPECT_TRUE(retained.expired());
+        EXPECT_TRUE(unrelated_ran);
+        EXPECT_FALSE(worker.valid());
+        EXPECT_EQ(reports, 1u);
+        ASSERT_NE(reported, nullptr);
+        EXPECT_THROW(std::rethrow_exception(reported), std::range_error);
+    }
+}
+
 TEST(Ruvia, worker_cancellation_registration_retires_before_slot_reuse) {
     struct owner final {
         std::uint64_t identity_{};

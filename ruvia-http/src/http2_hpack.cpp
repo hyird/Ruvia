@@ -254,7 +254,8 @@ private:
         if (result != 0) {
             throw std::runtime_error("nghttp2 failed to create an HPACK deflater");
         }
-        if (suppress_initial_zero_update && max_dynamic_table_bytes < 4096) {
+        // Stateless fields can be appended mid-block, where a size update is not allowed.
+        if (suppress_initial_zero_update) {
             std::array<std::uint8_t, 8> announcement{};
             if (nghttp2_hd_deflate_hd2(deflater, announcement.data(), announcement.size(), nullptr, 0) < 0) {
                 nghttp2_hd_deflate_del(deflater);
@@ -290,7 +291,7 @@ hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, bool
 }
 
 hpack_encoder::hpack_encoder(hpack_table_size max_dynamic_table_bytes) :
-    impl_(std::make_unique<detail::hpack_encoder>(max_dynamic_table_bytes.value(), max_dynamic_table_bytes.value() == 0)) {}
+    impl_(std::make_unique<detail::hpack_encoder>(max_dynamic_table_bytes.value())) {}
 hpack_encoder::~hpack_encoder() = default;
 hpack_encoder::hpack_encoder(hpack_encoder&&) noexcept = default;
 hpack_encoder& hpack_encoder::operator=(hpack_encoder&&) noexcept = default;

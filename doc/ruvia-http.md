@@ -1640,8 +1640,8 @@ inline constexpr std::size_t http_imf_fixdate_size = 29;
 | 符号 | 语义 |
 | --- | --- |
 | `http_imf_fixdate_size` | `29`：IMF-fixdate 的线上宽度，例如 `Sun, 06 Nov 1994 08:49:37 GMT`。 |
-| `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；结果是恰好 29 字节、不含结尾 NUL 的定长数组。时间戳无法表示（年份不在 `0000..9999`）时返回 `std::nullopt`。不依赖 C 运行库的时区设置。 |
-| `parse_http_date(value)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。RFC 850 取不晚于当前时间加 50 年的最晚匹配日期，跨世纪同样适用。格式错误返回 `std::nullopt`。 |
+| `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；返回恰好 29 字节且不含结尾 NUL 的定长数组。发送端年份限 `1900..9999`，超界返回 `std::nullopt`；不依赖 C 运行库的时区设置。 |
+| `parse_http_date(value)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。RFC 850 取不晚于当前时间加 50 年的最晚有效匹配日期，跨世纪时按公历闰年校验。格式错误返回 `std::nullopt`。 |
 
 ---
 
@@ -5951,7 +5951,7 @@ public:
 `http_accept_match` 累积一个候选表示跨多行 `Accept*` 字段的匹配结果，等价于逗号连接后的字段，但不分配也不复制。默认构造为“无匹配”。对每个候选表示使用一个独立对象，对该字段的每一行调用一次 `update_*`。
 
 - 更具体的匹配覆盖较不具体的匹配，包括 `q=0` 排除；同等具体度取最高质量，与字段顺序无关。
-- `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。媒体范围允许空参数槽，它们不影响具体度与质量；非空参数约束候选类型，即使位于 `q` 之后。参数名大小写不敏感；参数值比较：`charset`，以及仅在 `text/plain` 上的 `format`、`delsp` 忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)），其他参数值区分大小写，带引号值按解码后的字节比较。媒体范围或候选类型的非空参数（含 `q`）超过 64 个时无效且永不匹配；非法 `q` 视为 `0`。
+- `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名），`text/plain` 的 `format`、`delsp` 忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）；其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
 - `update_token(field, offered, mode)`：令牌字段只允许可选的 `q` 权重，未知或额外参数使该成员不可接受（质量 `0`）。`language_prefix` 模式取最长的匹配范围。
 - `matched()`：存在具体度不小于通配且质量大于 0 的匹配。
 - `quality()`：未匹配时为 `0`，否则为 HTTP qvalue 的千分制值（`1` 到 `1000`）。
@@ -8582,6 +8582,7 @@ public:
 
 - `encode_header(output, name, value)`：把一个字段的表示追加到 `output`。
 - `encode_status(output, status)`：追加 `:status` 伪首部（[`http_status_code`](#api-http-status-h)）。
+- 以零容量创建或重置实例时，首个字段块即使为空也发送容量更新（RFC 7541 §4.2）；静态辅助函数只追加单个字段，不发送容量更新。
 - 名称与值可以借用 `output` 自身；别名输入会在追加可能使其失效前被复制。分配失败时 `output` 已有字节不变（异常传播）。
 
 ### 11.6 `"ruvia/http2_observation.h"`

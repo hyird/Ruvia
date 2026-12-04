@@ -479,6 +479,71 @@ TEST(RuviaHpackInterop, rfc7541_huffman_blocks_share_table_after_rejection) {
     EXPECT_EQ(decoded, first_request);
 }
 
+TEST(RuviaHpackInterop, rfc7541_initial_zero_table_size_is_announced_in_empty_block) {
+    using namespace std::string_view_literals;
+    using fields = std::vector<std::pair<std::string, std::string>>;
+
+    ruvia::hpack_encoder encoder(0);
+    ruvia::hpack_decoder decoder;
+    decoder.set_max_dynamic_table_size(0);
+    fields decoded;
+    const auto collect = [&](std::string_view name, std::string_view value) {
+        decoded.emplace_back(name, value);
+        return true;
+    };
+
+    std::string block;
+    encoder.encode_headers(block, {});
+    ASSERT_EQ(block, "\x20"sv);
+    ASSERT_EQ(decoder.decode(block, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_TRUE(decoded.empty());
+
+    block.clear();
+    encoder.encode_field(block, ":method", "GET");
+    ruvia::hpack_encoder::encode_header(block, "x-label", "spring");
+    ASSERT_EQ(decoder.decode(block, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, (fields{{":method", "GET"}, {"x-label", "spring"}}));
+}
+
+TEST(RuviaHpackInterop, rfc7541_zero_then_restored_table_size_announces_both_updates) {
+    using namespace std::string_view_literals;
+    using fields = std::vector<std::pair<std::string, std::string>>;
+
+    constexpr std::array<ruvia::http_header_view, 1> headers{{{"x-label", "spring"}}};
+    const fields expected{{"x-label", "spring"}};
+    ruvia::hpack_encoder encoder(128);
+    ruvia::hpack_decoder decoder;
+    decoder.set_max_dynamic_table_size(128);
+    fields decoded;
+    const auto collect = [&](std::string_view name, std::string_view value) {
+        decoded.emplace_back(name, value);
+        return true;
+    };
+
+    std::string block;
+    encoder.encode_headers(block, headers);
+    ASSERT_EQ(decoder.decode(block, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, expected);
+
+    encoder.set_max_dynamic_table_size(0);
+    decoder.set_max_dynamic_table_size(0);
+    encoder.set_max_dynamic_table_size(128);
+    decoder.set_max_dynamic_table_size(128);
+    block.clear();
+    decoded.clear();
+    encoder.encode_headers(block, headers);
+    // RFC 7541 §4.2 requires both the smallest and the final size, in that order.
+    ASSERT_TRUE(block.starts_with("\x20\x3f\x61"sv));
+    ASSERT_EQ(decoder.decode(block, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, expected);
+
+    block.clear();
+    decoded.clear();
+    encoder.encode_headers(block, headers);
+    ASSERT_EQ(decoder.decode(block, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, expected);
+}
+
 TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settings) {
     ruvia::hpack_encoder encoder(4096);
     std::string block;

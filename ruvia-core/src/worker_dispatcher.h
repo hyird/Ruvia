@@ -155,7 +155,9 @@ public:
         return timers_stopping_.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool is_current() const noexcept;
-    void enable_external_runner();
+    // Publish the fully attached worker and its failure route before native
+    // Asio handlers can discover it through worker_ref::current().
+    void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler);
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] worker_id_type id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept {
@@ -281,6 +283,7 @@ private:
     std::atomic_bool accepting_{true};
     std::atomic_bool context_attached_{true};
     std::atomic_bool external_runner_{false};
+    move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler_;
     bool drain_scheduled_{false};
     bool abandon_drain_{false};
     std::thread::id shutdown_notification_thread_{};
