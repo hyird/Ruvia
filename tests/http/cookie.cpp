@@ -19,6 +19,7 @@
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
 namespace {
@@ -560,6 +561,27 @@ TEST(RuviaHttpPublicApi, cookie_jar_preserves_configured_values_that_share_the_n
     EXPECT_EQ(jar.format_cookie_header("/shop/checkout", false, now), "dark-theme=dark; locale=locale");
 }
 
+TEST(RuviaHttpPublicApi, cookie_round_trip_preserves_quotes_delimiters_and_name_case) {
+    const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
+    const ruvia::cookie_options options{.path_ = "/account"};
+    ruvia::http_response response;
+    response.set_cookie(ruvia::set_cookie_plan("ID", R"("=Ab%2F==")", options));
+    response.set_cookie(ruvia::set_cookie_plan("empty", "", options));
+    response.set_cookie(ruvia::set_cookie_plan("id", R"("")", options));
+
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    jar.apply_response_cookies("/account/checkout", response, now);
+    const auto cookie_header = jar.format_cookie_header("/account/receipt", true, now);
+    EXPECT_EQ(cookie_header, R"(ID="=Ab%2F=="; empty=; id="")");
+
+    const ruvia::http_header_view headers[]{{"Cookie", cookie_header}};
+    const auto request = ruvia::make_http_request("GET", "/account/receipt", headers, {});
+    EXPECT_EQ(request.cookie("ID"), R"("=Ab%2F==")");
+    EXPECT_EQ(request.cookie("empty"), std::string_view{});
+    EXPECT_EQ(request.cookie("id"), R"("")");
+    EXPECT_FALSE(request.cookie("Id").has_value());
+}
+
 TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {
     std::uint64_t state_value = 0x5345'5443'4F4F'4B49ULL;
     const auto next_value = [&state_value]() {
@@ -995,4 +1017,20 @@ TEST(RuviaHttpPublicApi, cookie_jar_selects_case_sensitive_paths_and_replaces_on
 
     ASSERT_TRUE(jar.apply_set_cookie("/Cart/checkout", "sid=; Path=/Cart; Domain=EXAMPLE.TEST; Expires=Thu, 01 Jan 1970 00:00:00 GMT", now));
     EXPECT_EQ(jar.format_cookie_header("/Cart/lines", true, now), "sid=slash; sid=updated; sid=root");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_orders_equal_paths_by_original_session_cookie_creation) {
+    using namespace std::chrono;
+    const auto start = sys_days{year{2024} / 1 / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/Account/checkout", "theme=dark", start + seconds{1}));
+    ASSERT_TRUE(jar.apply_set_cookie("/Account/checkout", "sid=original", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/Account/checkout", "layout=grid", start + seconds{1}));
+    // The default path ends in '/' here; the query has no effect on it.
+    ASSERT_TRUE(jar.apply_set_cookie("/Account//checkout?next=/Other/view", "view=detail; Path=", start + seconds{2}));
+
+    const auto now = start + seconds{3};
+    ASSERT_TRUE(jar.apply_set_cookie("/Account/checkout", "sid=updated; Path=/Account", now));
+    EXPECT_EQ(jar.format_cookie_header("/Account?next=/Other/view", true, now), "sid=updated; theme=dark; layout=grid");
+    EXPECT_EQ(jar.format_cookie_header("/Account/receipt", true, now), "view=detail; sid=updated; theme=dark; layout=grid");
 }

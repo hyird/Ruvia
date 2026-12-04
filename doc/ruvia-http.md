@@ -5000,7 +5000,7 @@ public:
 | `empty()` | 既非通配也没有字段名 |
 | `field_names()` / `take_field_names() &&` | 排序后的小写字段名；`field_names()` 借用 `*this` 至下一次 `update` / `update_headers` / `reset` 或对象销毁，右值重载 `= delete`；`take_field_names() &&` 移出列表并清空通配标记 |
 | `parse_http_vary(...)` | 构造并 `update` / `update_headers` 一次的便捷函数 |
-| `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序生成 `name:1:value`（存在）或 `name:0`（缺失），每行以 `\n` 结尾。多行以 `", "` 连接；去除值首尾 OWS，折叠未加引号的连续 SP/HTAB。`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language` 的逗号和分号统一为分隔符后一个空格，引号内的字节和列表顺序保持不变（RFC 9111 §4.1） |
+| `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序生成 `name:1:value`（存在）或 `name:0`（缺失），每行以 `\n` 结尾。多行以 `", "` 连接，去除值首尾 OWS。`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language` 的逗号和分号统一为分隔符后一个空格；引号内的字节和列表顺序保持不变。其余字段保留值内部的字节，不推断空白是否有语义（RFC 9111 §4.1） |
 | `http_vary_requests_match(vary, a, b)` | 两个请求的缓存键均存在且相等时返回 `true`；通配时恒为 `false` |
 
 #### 9.1.8 `Age` 计算

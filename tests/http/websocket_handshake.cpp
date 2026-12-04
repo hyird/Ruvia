@@ -29,6 +29,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_frame.h"
 
 namespace {
 
@@ -1037,6 +1038,58 @@ std::string drain(websocket_connection& connection) {
     }
     return bytes_value;
 }
+
+std::string window_probe_prefix(std::size_t size) {
+    std::string prefix(size, '\0');
+    std::uint64_t random = 0x9e3779b97f4a7c15ULL;
+    for (auto& byte : prefix) {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        byte = static_cast<char>(random);
+    }
+    return prefix;
+}
+
+void expect_eight_bit_window_output(websocket_connection& sender, bool masked) {
+    // A wider-window deflater can encode the repeated block by referring
+    // back 1024 bytes. A peer retaining just 256 bytes must still decode it.
+    const auto prefix = window_probe_prefix(1024);
+    auto payload = prefix + prefix;
+    // Still compressible with a Huffman-only sender, which may otherwise
+    // elect to send the whole message uncompressed.
+    payload.append(1024, 'x');
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+    http_io_buffer input;
+    input.append(drain(sender));
+    std::size_t pending = 0;
+    const auto parsed = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), true, masked);
+    const auto* frame = parsed.frame();
+    ASSERT_TRUE(frame && frame->compressed());
+
+    std::string compressed(frame->payload());
+    compressed.append("\0\0\xff\xff", 4);
+    std::string decoded(payload.size() + 1, '\0');
+    z_stream stream{};
+    ASSERT_EQ(inflateInit2(&stream, -8), Z_OK);
+    stream.next_in = reinterpret_cast<Bytef*>(compressed.data());
+    stream.avail_in = static_cast<uInt>(compressed.size());
+    // A large output chunk lets zlib refer to earlier bytes of that chunk
+    // without consulting its 256-byte history. Give it one byte at a time.
+    std::size_t produced = 0;
+    int status = Z_OK;
+    while (produced < decoded.size() && status == Z_OK) {
+        stream.next_out = reinterpret_cast<Bytef*>(decoded.data() + produced);
+        stream.avail_out = 1;
+        status = inflate(&stream, Z_NO_FLUSH);
+        produced += 1 - stream.avail_out;
+    }
+    const auto remaining = stream.avail_in;
+    EXPECT_EQ(inflateEnd(&stream), Z_OK);
+    EXPECT_TRUE(status == Z_OK || status == Z_BUF_ERROR);
+    EXPECT_EQ(remaining, 0U);
+    EXPECT_EQ(std::string_view(decoded).substr(0, produced), payload);
+}
 }  // namespace
 
 TEST(Ruvia, ws_public_close_code_rejects_wide_and_reserved_values_before_narrowing) {
@@ -1173,6 +1226,83 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages)
             transfer_fragments(server, client, text);
             transfer_fragments(client, server, text);
         }
+    }
+}
+
+TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_client_bound) {
+    websocket_deflate_codecs shared;
+    for (const bool no_takeover : {false, true}) {
+        SCOPED_TRACE(no_takeover);
+        const client_handshake offer({}, {}, {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}});
+        std::array<char, 2048> request_buffer{};
+        const auto prepared = offer.prepare(http_origin_view::https({.host_ = "example.com"}), "/", request_buffer);
+        const auto* prepared_request = std::get_if<prepared_http1_client_request>(&prepared);
+        ASSERT_NE(prepared_request, nullptr);
+        EXPECT_NE(prepared_request->head().find("server_max_window_bits=8; client_max_window_bits\r\n"), std::string_view::npos);
+
+        const auto request = parse_request(prepared_request->head());
+        const auto handshake = prepare_http1_websocket_handshake(request, {.deflate_ = {.context_takeover_ = true}});
+        std::string wire_response;
+        handshake.for_each_response_part([&](std::string_view part) {
+            wire_response.append(part);
+        });
+        EXPECT_NE(wire_response.find("server_max_window_bits=8\r\n"), std::string::npos);
+        EXPECT_EQ(wire_response.find("client_max_window_bits"), std::string::npos);
+        const auto response = offer.parse(wire_response);
+        const auto accepted = offer.validate(response);
+        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
+        ASSERT_NE(selected, nullptr);
+        ASSERT_EQ(selected->compression_,
+            (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}));
+
+        server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
+        expect_eight_bit_window_output(server.protocol_, false);
+
+        // With no client bound in the response, the opposite direction may
+        // retain a dictionary larger than 16 KiB between messages.
+        client_endpoint client(selected->compression_);
+        const auto probe = window_probe_prefix(1024);
+        auto seed = probe;
+        seed.append(20000 - seed.size(), 'x');
+        for (const auto& payload : {std::string_view(seed), std::string_view(probe)}) {
+            ASSERT_EQ(client.protocol_.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+            const auto wire = drain(client.protocol_);
+            if (payload.size() == probe.size()) {
+                // This incompressible block can only shrink by referring to
+                // the first message, at a distance of 20,000 bytes.
+                ASSERT_LT(wire.size(), 128U);
+            }
+            ASSERT_EQ(server.protocol_.feed(wire), websocket_feed_status::accepted);
+            const auto event = server.protocol_.next_event();
+            ASSERT_TRUE(event && event->message());
+            EXPECT_EQ(event->message()->payload(), payload);
+        }
+    }
+}
+
+TEST(Ruvia, ws_rfc7692_client_uses_minimum_send_window_with_maximum_server_window) {
+    struct window_selection final {
+        std::optional<int> offered_client_window_;
+        std::string_view response_;
+    };
+    const std::array selections{
+        window_selection{std::nullopt, "permessage-deflate; server_max_window_bits=15; client_max_window_bits=8"},
+        window_selection{15, "permessage-deflate; server_max_window_bits=15; client_max_window_bits=8"},
+        window_selection{8, "permessage-deflate; server_max_window_bits=15; client_max_window_bits=15"},
+        window_selection{8, "permessage-deflate; server_max_window_bits=15"}
+    };
+    for (const auto& [offered_client_window, response] : selections) {
+        SCOPED_TRACE(response);
+        const websocket_client_negotiation negotiation({.deflate_ = {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false, .client_max_window_bits_ = offered_client_window}}});
+        const std::array fields{http_header("sec-websocket-extensions", response)};
+        const auto accepted = negotiation.validate_fields(fields);
+        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
+        ASSERT_NE(selected, nullptr);
+        ASSERT_EQ(selected->compression_.server_max_window_bits_, 15);
+        ASSERT_EQ(selected->compression_.client_max_window_bits_, 8);
+
+        client_endpoint client(selected->compression_);
+        expect_eight_bit_window_output(client.protocol_, true);
     }
 }
 
@@ -2129,46 +2259,45 @@ TEST(Ruvia, ws_server_borrowed_frame_owns_compressed_output) {
     EXPECT_TRUE(protocol.output_plan().borrowed_bytes().data() == payload_value.data());
 }
 
-TEST(Ruvia, ws_public_eight_bit_receive_window_accepts_zlib_nine_bit_deflater_streams) {
-    // zlib has no 8-bit raw deflate window, so a zlib peer that negotiated
-    // window 8 compresses with window 9. Its deflater still never refers back
-    // more than 250 bytes, which the 256-byte inflate window covers. The
-    // inflater consults that window only for history produced by earlier
-    // output passes, so the incompressible prefix ends just past the 8 KiB
-    // inflate pass and the 300-byte repeat refers back across that boundary.
-    std::string message(8192 + 10, '\0');
-    std::uint64_t random = 0x9e3779b97f4a7c15ULL;
-    for (auto& byte : message) {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
-        byte = static_cast<char>(random);
-    }
-    message += message.substr(message.size() - 300, 300);
-    z_stream stream{};
-    EXPECT_TRUE(deflateInit2(&stream, 6, Z_DEFLATED, -9, 8, Z_DEFAULT_STRATEGY) == Z_OK);
-    std::string compressed(message.size() + 256, '\0');
-    stream.next_in = reinterpret_cast<Bytef*>(message.data());
-    stream.avail_in = static_cast<uInt>(message.size());
-    stream.next_out = reinterpret_cast<Bytef*>(compressed.data());
-    stream.avail_out = static_cast<uInt>(compressed.size());
-    EXPECT_TRUE(deflate(&stream, Z_SYNC_FLUSH) == Z_OK);
-    compressed.resize(compressed.size() - stream.avail_out);
-    deflateEnd(&stream);
-    EXPECT_TRUE(compressed.size() >= 4 && compressed.size() < 65536);
-    compressed.resize(compressed.size() - 4);
+TEST(Ruvia, ws_public_receive_windows_accept_legal_zlib_back_references) {
+    for (const int window : {8, 15}) {
+        SCOPED_TRACE(window);
+        // zlib's 9-bit deflater emits no distances larger than 250, making
+        // it interoperable with an 8-bit receiver. For 15 bits, use a
+        // distance beyond what 14 bits can represent. Both repeats cross
+        // the receiver's output-buffer boundary.
+        const auto prefix = window_probe_prefix(window == 8 ? 8192 : 24576);
+        const std::size_t distance = window == 8 ? 240 : 20000;
+        auto message = prefix;
+        message.append(prefix, prefix.size() - distance, 240);
+        z_stream stream{};
+        ASSERT_EQ(deflateInit2(&stream, 6, Z_DEFLATED, -(std::max)(window, 9), 8, Z_DEFAULT_STRATEGY), Z_OK);
+        std::string compressed(message.size() + 256, '\0');
+        stream.next_in = reinterpret_cast<Bytef*>(message.data());
+        stream.avail_in = static_cast<uInt>(message.size());
+        stream.next_out = reinterpret_cast<Bytef*>(compressed.data());
+        stream.avail_out = static_cast<uInt>(compressed.size());
+        const auto status = deflate(&stream, Z_SYNC_FLUSH);
+        const auto compressed_size = compressed.size() - stream.avail_out;
+        deflateEnd(&stream);
+        ASSERT_EQ(status, Z_OK);
+        ASSERT_GE(compressed_size, 4U);
+        // Ensure the peer actually used the repeated block, rather than
+        // emitting all literals and making the window bound immaterial.
+        ASSERT_LT(compressed_size, prefix.size() + 120);
+        compressed.resize(compressed_size - 4);
 
-    for (const bool no_takeover : {false, true}) {
-        mask_source mask;
-        http_io_buffer input;
-        websocket_connection receiver(input, {.compression_ = (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover, .server_max_window_bits_ = 8}), .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
-        std::string wire("\xc2\x7e", 2);
-        wire.push_back(static_cast<char>(compressed.size() >> 8));
-        wire.push_back(static_cast<char>(compressed.size() & 0xff));
-        wire += compressed;
-        input.append(wire);
-        const auto event = receiver.next_event();
-        EXPECT_TRUE(event && event->message() && event->message()->payload() == message);
+        for (const bool no_takeover : {false, true}) {
+            SCOPED_TRACE(no_takeover);
+            client_endpoint client({.enabled_ = true, .server_no_context_takeover_ = no_takeover, .server_max_window_bits_ = window});
+            websocket_frame_header_bytes header;
+            const auto header_size = encode_websocket_frame_header(header, static_cast<std::uint8_t>(websocket_opcode::binary), true, compressed.size(), true);
+            client.input_.append(as_chars(std::span(header).first(header_size)));
+            client.input_.append(compressed);
+            const auto event = client.protocol_.next_event();
+            ASSERT_TRUE(event && event->message());
+            EXPECT_EQ(event->message()->payload(), message);
+        }
     }
 }
 

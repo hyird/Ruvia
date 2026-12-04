@@ -1832,6 +1832,49 @@ TEST(Ruvia, http_capsule_datagram_retention_is_decided_when_the_context_id_compl
     }
 }
 
+TEST(Ruvia, http_capsule_push_skips_unknown_values_and_streams_a_partial_datagram) {
+    using namespace std::string_view_literals;
+    using enum ruvia::http_capsule_retention;
+    // A GREASE capsule has a seven-byte value. Its type and length use non-minimal widths.
+    constexpr auto first =
+        "\x40\x17\x80\0\0\x07"
+        "abc"sv;
+    // Finish skipping, then read the wide DATAGRAM header and the first payload byte.
+    constexpr auto second =
+        "defg"
+        "\xc0\0\0\0\0\0\0\0\x40\x03"
+        "x"sv;
+    // Finish the DATAGRAM, then skip a final nonempty GREASE capsule at FIN.
+    constexpr auto last =
+        "yz"
+        "\x40\x36\x40\x02"
+        "ok"sv;
+    ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = 3});
+    capture captured;
+    const auto collect = [&](ruvia::http_capsule_event event) {
+        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
+        capsule(&captured, event);
+    };
+
+    const auto skipped = decoder.feed(ruvia::as_bytes(first), false, [](ruvia::http_capsule_event) {
+        ADD_FAILURE() << "Skipped capsule emitted an event";
+    }, datagrams);
+    ASSERT_TRUE(skipped.holds<ruvia::decode_need_input>());
+    EXPECT_EQ(skipped.consumed_bytes(), first.size());
+
+    const auto partial = decoder.feed(ruvia::as_bytes(second), false, collect, datagrams);
+    ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
+    EXPECT_EQ(partial.consumed_bytes(), second.size());
+    EXPECT_EQ(captured.body_, "x");
+    EXPECT_EQ(captured.ends_, 0u);
+
+    const auto complete = decoder.feed(ruvia::as_bytes(last), true, collect, datagrams);
+    ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
+    EXPECT_EQ(complete.consumed_bytes(), last.size());
+    EXPECT_EQ(captured.body_, "xyz");
+    EXPECT_EQ(captured.ends_, 1u);
+}
+
 TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
     // RFC 9297 section 1.1 permits non-minimal integer encodings. The small
     // fixture values fit in one byte, so construct the wider forms explicitly.
@@ -1860,6 +1903,11 @@ TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
                 append_capsule(0x17, std::string_view("\0\x01\0", 3));
                 append_capsule(0, context);
                 const auto empty_end = wire.size();
+                std::string unknown_context;
+                append_varint(unknown_context, 2, context_tag);
+                // An unknown context bypasses the kept-value limit by one byte.
+                unknown_context.append(payload.size() + 1, 'u');
+                append_capsule(0, unknown_context);
                 append_capsule(0, context + payload);
                 const auto payload_end = wire.size();
                 append_capsule(0x36, "");
@@ -1867,7 +1915,7 @@ TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
                 const auto bytes = ruvia::as_bytes(wire);
                 for (std::size_t split = 0; split <= bytes.size(); ++split) {
                     SCOPED_TRACE(::testing::Message() << type_tag << ',' << length_tag << ',' << context_tag << " split " << split);
-                    ruvia::http_capsule_decoder decoder;
+                    ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = context.size() + payload.size()});
                     const ruvia::http_datagram_session session;
                     std::string value;
                     std::vector<std::string> received;

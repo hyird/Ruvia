@@ -1291,6 +1291,103 @@ TEST(Ruvia, timer_cancel_notification_does_not_retire_replacement) {
     EXPECT_EQ(replacement_notifications, 1);
 }
 
+TEST(Ruvia, TimerExpirationRearmsRetiredPeerAndNotifiesDueSibling) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    int notifications = 0;
+    ruvia::worker_timer_registration peer;
+    ruvia::worker_timer_registration trigger;
+    ruvia::worker_timer_registration sibling;
+    ruvia::worker_timer_registration survivor;
+    ruvia::worker_timer_cancellation retired_peer;
+    const auto due = clock_type::time_point::min();
+
+    asio::post(context, [&] {
+        ASSERT_TRUE(peer.schedule(worker, due, [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'A';
+        }));
+        retired_peer = peer.cancellation();
+        ASSERT_TRUE(trigger.schedule(worker, due + std::chrono::milliseconds(1), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'B';
+            sibling.cancel_and_notify();
+            ASSERT_TRUE(peer.schedule(worker, due, [&](status_type replacement_status) {
+                EXPECT_EQ(replacement_status, status_type::expired);
+                order += 'D';
+            }));
+            retired_peer.cancel();
+            EXPECT_EQ(notifications, 0);
+        }));
+        ASSERT_TRUE(sibling.schedule(worker, due + std::chrono::milliseconds(2), [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            ++notifications;
+        }));
+        ASSERT_TRUE(survivor.schedule(worker, due + std::chrono::milliseconds(3), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'C';
+        }));
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+    while ((order.size() < 4 || notifications == 0) && context.run_one_until(watchdog) != 0) {
+    }
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+    EXPECT_EQ(order, "ABCD");
+    EXPECT_EQ(notifications, 1);
+}
+
+TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::weak_ptr<int> sibling_capture;
+    std::string order;
+    ruvia::worker_timer_registration owner;
+    ruvia::worker_timer_registration survivor;
+
+    asio::post(context, [&] {
+        const auto due = clock_type::time_point::min();
+        auto sibling = std::make_unique<ruvia::worker_timer_registration>();
+        auto capture = std::make_shared<int>(0);
+        sibling_capture = capture;
+        ASSERT_TRUE(sibling->schedule(worker, due + std::chrono::milliseconds(1), [capture = std::move(capture)](status_type) {
+            ADD_FAILURE() << "destroying a registration delivered its completion";
+        }));
+        ASSERT_TRUE(owner.schedule(worker, due, [&, sibling = std::move(sibling)](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            EXPECT_NO_THROW(static_cast<void>(sibling->cancellation()));
+            order += 'A';
+        }));
+        ASSERT_TRUE(survivor.schedule(worker, due + std::chrono::milliseconds(2), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            EXPECT_TRUE(sibling_capture.expired());
+            order += 'B';
+        }));
+    });
+
+    const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+    while (order.size() < 2 && context.run_one_until(watchdog) != 0) {
+    }
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+    EXPECT_EQ(order, "AB");
+}
+
 namespace ruvia::test {
 
 task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker) {

@@ -196,6 +196,22 @@ TEST(RuviaHttpPublicApi, vary_accept_fields_match_optional_whitespace_around_sep
     EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, joined));
 }
 
+TEST(RuviaHttpPublicApi, vary_preserves_internal_whitespace_for_extension_fields) {
+    const auto vary = ruvia::parse_http_vary("X-Label");
+    const std::array original{ruvia::http_header_view{"X-Label", "red  rose"}};
+    const std::array same_label{ruvia::http_header_view{"x-label", "\t red  rose \t"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, same_label));
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, same_label));
+
+    for (const auto label : {"red rose", "red\trose"}) {
+        const std::array other_label{ruvia::http_header_view{"X-Label", label}};
+        EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, other_label));
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, other_label));
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_names_sort_folded_ascii_and_own_only_distinct_names) {
     ruvia::http_vary_spec vary;
     {

@@ -227,6 +227,61 @@ TEST_P(maria_query_live_test, pages_grouped_unicode_values_by_shadowing_projecti
     });
 }
 
+RUVIA_DB_ENTITY(labeled_query_row, "query_live_labels",
+    db_column<"id", std::int64_t>,
+    db_column<"label", std::string, db_column_options{.nullable_ = true}>,
+    db_column<"priority", std::int64_t, db_column_options{.nullable_ = true}>)
+
+TEST_P(maria_query_live_test, pages_collated_typed_left_join_keys_with_nulls) {
+    exercise([](db_executor& db) -> task<void> {
+        (void)co_await db.execute("INSERT INTO query_live_rows VALUES (7,2,NULL,NULL), (8,2,NULL,NULL)");
+        (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_labels (id BIGINT PRIMARY KEY, label VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, priority BIGINT)");
+        (void)co_await db.execute("INSERT INTO query_live_labels VALUES (2,NULL,10), (3,'Élan',2), (4,'eLan',NULL), (5,'Äpfel',2), (6,'zèbre',2), (7,'elan',10), (8,'ELAN',2)");
+
+        const auto id = db_expr::column("id", "r");
+        const auto joined_id = labeled_query_row::column<"id">("l");
+        const auto label = labeled_query_row::column<"label">("l").to_expr();
+        const auto priority = labeled_query_row::column<"priority">("l").to_expr();
+        const auto collated = label.collate("utf8mb4_unicode_ci");
+        db_query query;
+        query.select({id.as("row_id"), joined_id.as("label_id"), collated.as("sort_label"), priority})
+            .from("query_live_rows", "r")
+            .join(db_join_type::left, labeled_query_row::table_name(), joined_id == id, "l")
+            .where(id > 0)
+            .order_by(label)
+            .add_order_by(id);
+        expect_row_ids(co_await db.query(query), {1, 2, 8, 4, 7, 6, 5, 3});
+
+        // The four spellings of Élan tie under the override; the nullable
+        // numeric key and then the unique ID determine their order across pages.
+        query.order_by(collated, order_direction::asc, db_nulls_order::last)
+            .add_order_by(priority, order_direction::desc, db_nulls_order::first)
+            .add_order_by(id, order_direction::desc)
+            .limit(3);
+        expect_row_ids(co_await db.query(query), {5, 4, 7});
+        query.offset(3);
+        expect_row_ids(co_await db.query(query), {8, 3, 6});
+        query.offset(6);
+        const auto tail = co_await db.query(query);
+        expect_row_ids(tail, {1, 2});
+        if (tail.size() == 2) {
+            EXPECT_TRUE(tail[0]["label_id"].is_null());
+            EXPECT_TRUE(tail[0]["sort_label"].is_null());
+            EXPECT_TRUE(tail[0]["priority"].is_null());
+            EXPECT_EQ(tail[1]["label_id"].as<std::int64_t>(), 2);
+            EXPECT_TRUE(tail[1]["sort_label"].is_null());
+            EXPECT_EQ(tail[1]["priority"].as<std::int64_t>(), 10);
+        }
+
+        query.order_by(db_expr::column("sort_label"), order_direction::desc, db_nulls_order::first)
+            .add_order_by(priority, order_direction::asc, db_nulls_order::last)
+            .add_order_by(id)
+            .limit(std::nullopt)
+            .offset(std::nullopt);
+        expect_row_ids(co_await db.query(query), {2, 1, 6, 3, 8, 7, 4, 5});
+    });
+}
+
 INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
 #endif
 

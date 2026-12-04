@@ -193,6 +193,53 @@ TEST(RuviaHttpPublicApi, suffix_and_open_ended_ranges_emit_single_range_wire_met
     EXPECT_EQ(whole[0].length(), payload.size());
 }
 
+TEST(RuviaHttpPublicApi, oversized_suffix_uses_the_entire_maximum_length_representation) {
+    constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=-18446744073709551616", length);
+    ASSERT_EQ(ranges.size(), 1U);
+    EXPECT_EQ(ranges[0].offset(), 0U);
+    EXPECT_EQ(ranges[0].length(), length);
+    EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, length), length);
+
+    const ruvia::http_byte_range_slicer slicer(ranges, length);
+    EXPECT_EQ(slicer.content_length(), length);
+    EXPECT_EQ(slicer.content_range(), "bytes 0-18446744073709551614/18446744073709551615");
+}
+
+TEST(RuviaHttpPublicApi, oversized_closed_range_end_clamps_before_slicing_at_the_maximum_offset) {
+    constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=18446744073709551612-184467440737095516160", length);
+    ASSERT_EQ(ranges.size(), 1U);
+    EXPECT_EQ(ranges[0].offset(), length - 3);
+    EXPECT_EQ(ranges[0].length(), 3U);
+
+    ruvia::http_byte_range_slicer slicer(ranges, length);
+    std::string body;
+    slicer.write(length - 3, "xy", body);
+    slicer.write("z", body);
+    slicer.finish(body);
+    EXPECT_EQ(slicer.current_offset(), length);
+    EXPECT_EQ(slicer.content_length(), body.size());
+    EXPECT_EQ(slicer.content_range(), "bytes 18446744073709551612-18446744073709551614/18446744073709551615");
+    EXPECT_EQ(body, "xyz");
+}
+
+TEST(RuviaHttpPublicApi, ordered_closed_ranges_beyond_the_maximum_offset_are_unsatisfiable_not_invalid) {
+    constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
+    constexpr ruvia::http_byte_range_options options{.max_ranges_ = 1};
+    for (const auto spec : {"18446744073709551615-18446744073709551616", "00018446744073709551616-18446744073709551617", "18446744073709551616-00018446744073709551616"}) {
+        SCOPED_TRACE(spec);
+        const auto field = std::string("bytes=") + spec;
+        const auto beyond_end = ruvia::resolve_http_byte_range_set(field, length, options);
+        EXPECT_TRUE(beyond_end.unsatisfiable());
+
+        const auto mixed = ruvia::resolve_http_byte_range_set(field + ",-1", length, options);
+        ASSERT_EQ(mixed.size(), 1U);
+        EXPECT_EQ(mixed[0].offset(), length - 1);
+        EXPECT_EQ(mixed[0].length(), 1U);
+    }
+}
+
 TEST(Ruvia, multipart_range_plan_owns_rfc_framing_and_reports_exact_length) {
     auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-2,7-9", 10);
     std::string media_type = "text/plain";

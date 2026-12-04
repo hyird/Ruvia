@@ -609,6 +609,9 @@ public:
         }
         for (;;) {
             if (pos_ < current_slice_.size()) {
+                if (!fold_separators_) {
+                    return current_slice_[pos_++];
+                }
                 const char ch = current_slice_[pos_];
                 if (in_quotes_) {
                     if (escaped_) {
@@ -650,8 +653,8 @@ public:
 private:
     // RFC 9111 §4.1: elide syntax-only OWS. The Accept family permits
     // OWS on both sides of commas and semicolons (RFC 9110 §12.5).
-    [[nodiscard]] bool folds_separator(char ch) const noexcept {
-        return fold_separators_ && (ch == ',' || ch == ';');
+    [[nodiscard]] static bool folds_separator(char ch) noexcept {
+        return ch == ',' || ch == ';';
     }
 
     void skip_ows() noexcept {

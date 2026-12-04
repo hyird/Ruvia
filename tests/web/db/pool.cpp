@@ -608,6 +608,82 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_reset_on_the_same_connection) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connection) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
+    if (!port_text) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view text(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, text.data() + text.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(2)});
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        const auto backend = co_await db.query("SELECT pg_backend_pid() AS pid");
+        const auto pid = backend.front()["pid"].as<int>().value();
+        (void)co_await db.execute("CREATE TEMP TABLE ruvia_savepoint_items (id integer PRIMARY KEY)");
+        constexpr std::string_view insert = "INSERT INTO ruvia_savepoint_items VALUES ($1)";
+        constexpr std::string_view select = "SELECT id, pg_backend_pid() AS pid FROM ruvia_savepoint_items ORDER BY id";
+        constexpr std::string_view stage = "Stage \"Quoted";
+        const auto expect_rows = [pid](const db_rows& rows, std::initializer_list<int> ids) {
+            ASSERT_EQ(rows.size(), ids.size());
+            auto id = ids.begin();
+            for (const auto& row : rows) {
+                EXPECT_EQ(row["id"].as<int>(), *id++);
+                EXPECT_EQ(row["pid"].as<int>(), pid);
+            }
+        };
+
+        auto transaction = co_await db.begin_transaction();
+        (void)co_await transaction.execute(insert, 1);
+        co_await transaction.savepoint(stage);
+        (void)co_await transaction.execute(insert, 2);
+        co_await transaction.savepoint(stage);
+        (void)co_await transaction.execute(insert, 3);
+        co_await transaction.savepoint("child");
+        (void)co_await transaction.execute(insert, 4);
+
+        // Rollback targets the inner name, erases its child, and leaves the target reusable.
+        co_await transaction.rollback_to_savepoint(stage);
+        expect_rows(co_await transaction.query(select), {1, 2});
+        (void)co_await transaction.execute(insert, 5);
+        co_await transaction.rollback_to_savepoint(stage);
+        expect_rows(co_await transaction.query(select), {1, 2});
+
+        co_await transaction.savepoint("child");
+        (void)co_await transaction.execute(insert, 6);
+        co_await transaction.release_savepoint(stage);
+        expect_rows(co_await transaction.query(select), {1, 2, 6});
+
+        // The outer savepoint must still be available when the next statement fails.
+        try {
+            (void)co_await transaction.execute(insert, 1);
+            ADD_FAILURE() << "PostgreSQL accepted a duplicate primary key";
+        } catch (const db_error& failure) {
+            EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+            EXPECT_EQ(failure.sql_state(), "23505");
+        }
+        EXPECT_TRUE(transaction.active());
+        co_await transaction.rollback_to_savepoint(stage);
+        expect_rows(co_await transaction.query(select), {1});
+        (void)co_await transaction.execute(insert, 7);
+        co_await transaction.release_savepoint(stage);
+        (void)co_await transaction.execute(insert, 8);
+        co_await transaction.commit();
+        EXPECT_FALSE(transaction.active());
+
+        auto fresh = co_await db.begin_transaction();
+        expect_rows(co_await fresh.query(select), {1, 7, 8});
+        co_await fresh.commit();
+    });
+}
+
 TEST(Ruvia, db_pool_shutdown_wakes_waiters_while_all_connections_are_leased) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;

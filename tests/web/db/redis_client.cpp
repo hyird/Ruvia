@@ -268,7 +268,17 @@ void with_live_redis_commands(exercise_type exercise) {
     config.blocking_pool_size_per_worker_ = 1;
     config.command_timeout_ = std::chrono::seconds(1);
     ruvia::redis_client client(worker.loop(), config);
-    ruvia::test::drive_backend_client(worker, client, exercise);
+    if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::redis_client&>) {
+        ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+            ruvia::redis_client peer(worker.loop(), config);
+            auto exercise_with_peer = [&](ruvia::redis_client& connected_peer) {
+                return exercise(connected, connected_peer);
+            };
+            co_await ruvia::test::exercise_backend_client(peer, exercise_with_peer);
+        });
+    } else {
+        ruvia::test::drive_backend_client(worker, client, exercise);
+    }
 }
 
 TEST(Ruvia, redis_list_commands_against_live_redis) {
@@ -590,6 +600,52 @@ TEST(Ruvia, redis_hash_transaction_replies_convert_stored_numbers) {
     });
 }
 
+TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
+    with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
+        using optional_string = std::optional<std::string>;
+        constexpr std::string_view key = "ruvia:transaction:conditional";
+        constexpr std::string_view marker = "ruvia:transaction:marker";
+        const auto redis = connected.redis();
+        const auto peer = connected_peer.redis();
+        (void)co_await redis.del(key, marker);
+        const auto stats_before = co_await peer.info("stats");
+
+        // Sequence the competing write between the read and EXEC without
+        // leaving connection-local WATCH state in the pool.
+        EXPECT_EQ(co_await redis.get(key), std::nullopt);
+        EXPECT_TRUE((co_await peer.set(key, "peer")).applied());
+        auto transaction = redis.transaction();
+        transaction.set(key, "stale", {.condition_ = ruvia::redis_set_condition::if_absent}).get(key).get(marker).set(marker, "").get(marker);
+        const auto [skipped, current, missing, stored, empty] = co_await std::move(transaction).exec_as<ruvia::redis_set_result, optional_string, optional_string, ruvia::redis_set_result, optional_string>();
+        EXPECT_FALSE(skipped.applied());
+        EXPECT_EQ(current, optional_string("peer"));
+        EXPECT_EQ(missing, std::nullopt);
+        EXPECT_TRUE(stored.applied());
+        EXPECT_EQ(empty, optional_string(""));
+        EXPECT_EQ(co_await peer.get(marker), optional_string(""));
+
+        EXPECT_TRUE((co_await peer.set(key, "next")).applied());
+        const auto reused = co_await redis.transaction().get(key).get(marker).exec_each<optional_string>();
+        EXPECT_EQ(reused, (std::vector<optional_string>{"next", ""}));
+        EXPECT_EQ(co_await redis.del(key, marker), 2);
+
+        // The live fixture uses an isolated server with two one-connection
+        // pools, so a reconnect would advance this server-side counter.
+        const auto connections_received = [](std::string_view stats) {
+            constexpr std::string_view field = "\r\ntotal_connections_received:";
+            const auto label = stats.find(field);
+            if (label == std::string_view::npos) {
+                return std::string_view{};
+            }
+            const auto value = label + field.size();
+            return stats.substr(value, stats.find('\r', value) - value);
+        };
+        const auto stats_after = co_await peer.info("stats");
+        EXPECT_FALSE(connections_received(stats_before).empty());
+        EXPECT_EQ(connections_received(stats_after), connections_received(stats_before));
+    });
+}
+
 // Stops `user` only if the request cancellation never arrived, so a request
 // token detached by with_options() fails the expectation instead of hanging.
 ruvia::task<void> stop_unless_done(const ruvia::worker_ref& worker, ruvia::stop_source& user, ruvia::stop_token done) {
@@ -754,7 +810,13 @@ TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
         {
             auto pipeline = handle.pipeline();
             auto transaction = handle.transaction();
-            for (auto word : {"WATCH", "UNWATCH", "MULTI", "EXEC", "SYNC", "PSYNC", "REPLCONF", "BLPOP", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"}) {
+            for (auto args : {std::initializer_list<std::string_view>{"wAtCh", "key"}, {"uNwAtCh"}, {"MULTI"}, {"EXEC"}}) {
+                const std::span<const std::string_view> command(args.begin(), args.size());
+                EXPECT_THROW((void)handle.command(command), std::invalid_argument);
+                EXPECT_THROW(pipeline.command(command), std::invalid_argument);
+                EXPECT_THROW(transaction.command(command), std::invalid_argument);
+            }
+            for (auto word : {"SYNC", "PSYNC", "REPLCONF", "BLPOP", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"}) {
                 EXPECT_TRUE(throws_invalid_argument([&] {
                     pipeline.command(word, "key");
                 }));
