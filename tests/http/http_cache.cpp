@@ -868,6 +868,33 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_age_and_stale_windows) {
     EXPECT_EQ(ruvia::compute_http_cache_age(response, sent, received, received + 3), 22U);
 }
 
+TEST(RuviaHttpPublicApi, private_field_stripping_preserves_date_based_expiry) {
+    constexpr std::time_t origin_time{784111777};
+    constexpr auto sent = origin_time + 11;
+    constexpr auto received = origin_time + 14;
+    constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    constexpr std::string_view expires = "Sun, 06 Nov 1994 08:50:07 GMT";
+    ruvia::http_response response;
+    response.header("Date", date);
+    response.header("Expires", expires);
+    response.header("Age", "5");
+    response.header("Cache-Control", R"(private="Set-Cookie")");
+    response.header("Set-Cookie", "sid=123");
+
+    ASSERT_TRUE(ruvia::strip_http_cache_private_headers(response, ruvia::parse_cache_control(response)));
+    EXPECT_FALSE(response.header("Set-Cookie").has_value());
+    EXPECT_EQ(response.header("Date"), date);
+    ASSERT_EQ(response.header("Expires"), expires);
+    EXPECT_EQ(response.header("Age"), "5");
+
+    const auto expiry_time = ruvia::parse_http_date(*response.header("Expires"));
+    ASSERT_EQ(expiry_time, origin_time + 30);
+    const auto lifetime = static_cast<std::uint64_t>(*expiry_time - origin_time);
+    // Apparent age at receipt (14 s) wins over upstream Age plus delay (8 s).
+    EXPECT_EQ(ruvia::compute_http_cache_age(response, sent, received, *expiry_time - 1), lifetime - 1);
+    EXPECT_EQ(ruvia::compute_http_cache_age(response, sent, received, *expiry_time), lifetime);
+}
+
 TEST(RuviaHttpPublicApi, private_field_protection_rejects_without_partial_stripping) {
     ruvia::http_response response;
     response.header("X-Secret", "secret");

@@ -1030,6 +1030,77 @@ TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_generated_identity_aliases_keep_native_integer_values) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array<std::string_view, 3> names{"Small ID", "Standard ID", "Wide ID"};
+    constexpr std::string_view insert =
+        R"(INSERT INTO identity_alias_samples (sample) VALUES ($1) RETURNING small_id AS "Small ID", standard_id AS "Standard ID", wide_id AS "Wide ID")";
+    constexpr std::string_view select =
+        R"(SELECT small_id AS "Small ID", standard_id AS "Standard ID", wide_id AS "Wide ID" FROM identity_alias_samples WHERE sample = $1)";
+    constexpr std::array<std::string_view, 3> samples{"first", "second", "third"};
+    const auto check_row = [&](const db_row& row, std::size_t offset) {
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_EQ(row[names[0]].as<std::int16_t>(), static_cast<std::int16_t>(30000 + offset));
+        EXPECT_EQ(row[names[1]].as<std::int32_t>(), static_cast<std::int32_t>(70000 + offset));
+        const auto wide_id = std::int64_t{9007199254740993} + static_cast<std::int64_t>(offset);
+        EXPECT_EQ(row[names[2]].as<std::int64_t>(), wide_id);
+        EXPECT_EQ(row[2].value(), std::to_string(wide_id));
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMP TABLE identity_alias_samples ("
+            "sample text PRIMARY KEY, "
+            "small_id smallint GENERATED ALWAYS AS IDENTITY (START WITH 30000), "
+            "standard_id integer GENERATED ALWAYS AS IDENTITY (START WITH 70000), "
+            "wide_id bigint GENERATED ALWAYS AS IDENTITY (START WITH 9007199254740993))");
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto returned = co_await db.query(insert, samples[i]);
+            EXPECT_TRUE(std::ranges::equal(returned.column_names(), names));
+            EXPECT_EQ(returned.size(), 1U);
+            if (!returned.empty()) {
+                check_row(returned.front(), i);
+            }
+        }
+        for (std::size_t i = samples.size(); i > 0; --i) {
+            const auto selected = co_await db.query(select, samples[i - 1]);
+            EXPECT_TRUE(std::ranges::equal(selected.column_names(), names));
+            EXPECT_EQ(selected.size(), 1U);
+            if (!selected.empty()) {
+                check_row(selected.front(), i - 1);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(select, samples.back());
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_row(*row, samples.size() - 1);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
     using namespace ruvia;
     using namespace std::string_view_literals;

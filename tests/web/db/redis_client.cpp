@@ -2046,10 +2046,10 @@ TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_li
         EXPECT_FALSE(has_missing_field);
         EXPECT_EQ(count, 3);
 
-        const auto removed = co_await redis.command("HDEL", key, "", "", "missing");
-        EXPECT_EQ(removed.integer(), 1);
-        EXPECT_EQ(co_await redis.hdel(key, ""), 0);
-        EXPECT_EQ(co_await redis.hdel(key, "blank"), 1);
+        const auto removed = co_await redis.command("HDEL", key, "missing", "", "", "blank", "missing", "blank");
+        EXPECT_EQ(removed.integer(), 2);
+        const auto repeated = co_await redis.command("HDEL", key, "missing", "", "blank", "missing");
+        EXPECT_EQ(repeated.integer(), 0);
         EXPECT_EQ(co_await redis.hlen(key), 1);
         EXPECT_EQ(co_await redis.hmget(key, "", "keeper", "blank", "keeper"), (hash_values{std::nullopt, "untouched", std::nullopt, "untouched"}));
         EXPECT_EQ(co_await redis.hdel(key, "keeper"), 1);

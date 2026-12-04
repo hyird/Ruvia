@@ -150,6 +150,33 @@ TEST(Ruvia, TaskResultConstructionAndExtractionPreserveExceptions) {
     std::move(root).take_value();
 }
 
+TEST(Ruvia, WorkerRootThrowingExtractionReleasesCompletedResult) {
+    task_result_source source;
+    std::exception_ptr reported;
+    asio::io_context context;
+    event_loop_attachment attachment(context, {.blocking_pool_ = nullptr, .failure_ = [&](std::exception_ptr failure) {
+        reported = std::move(failure);
+    }});
+    const auto loop = attachment.loop();
+    auto root = loop.submit(make_task_result(source)).take_value();
+    EXPECT_FALSE(root.ready());
+
+    context.poll();
+    ASSERT_TRUE(root.ready());
+    ASSERT_EQ(source.live_, 1);
+
+    // Only the consumer's move throws, after the worker has delivered the result.
+    source.fail_move_ = true;
+    EXPECT_THROW(static_cast<void>(std::move(root).take_value()), std::runtime_error);
+    EXPECT_FALSE(root.valid());
+    EXPECT_EQ(source.live_, 0);
+    EXPECT_TRUE(loop.worker().accepting());
+
+    attachment.request_stop();
+    attachment.run();
+    EXPECT_EQ(reported, nullptr);
+}
+
 struct root_assignment_result final {
     explicit root_assignment_result(int value, std::function<void()>* on_retire = nullptr, std::unique_ptr<root_task<root_assignment_result>> child = {}) noexcept :
         value_(value),

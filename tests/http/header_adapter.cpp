@@ -365,6 +365,59 @@ TEST(RuviaHttpPublicApi, transferred_header_block_keeps_list_and_cookie_lines_in
     EXPECT_EQ(destination.header("X-Legacy"), "a\tb-opaque-\xE9");
 }
 
+TEST(RuviaHttpPublicApi, http1_round_trips_separate_set_cookie_lines_in_order) {
+    // RFC 9110 §5.3: Set-Cookie is not a comma-separated list field.
+    constexpr std::array<std::string_view, 2> preferences{
+        "theme=dark; Expires=Wed, 09 Jun 2027 10:18:14 GMT",
+        "density=compact",
+    };
+    ruvia::http_response response;
+    ruvia::editable_http_headers fields(response);
+    fields.append("Set-Cookie", preferences[0]);
+    fields.append("X-Preferences", "display");
+    fields.append("set-cookie", preferences[1]);
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    ruvia::http_response_head_buffer wire;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan))));
+
+    // Check the serialized field lines independently of the client parser.
+    std::vector<std::string_view> wire_values;
+    auto remaining = wire.view();
+    while (true) {
+        const auto end = remaining.find("\r\n");
+        ASSERT_NE(end, std::string_view::npos);
+        if (end == 0) {
+            break;
+        }
+        const auto line = remaining.substr(0, end);
+        const auto colon = line.find(':');
+        if (colon != std::string_view::npos && ruvia::http_ascii_equals_ignore_case(line.substr(0, colon), "Set-Cookie")) {
+            auto value = line.substr(colon + 1);
+            const auto start = value.find_first_not_of(" \t");
+            ASSERT_NE(start, std::string_view::npos);
+            wire_values.push_back(value.substr(start, value.find_last_not_of(" \t") - start + 1));
+        }
+        remaining.remove_prefix(end + 2);
+    }
+    EXPECT_TRUE(std::ranges::equal(wire_values, preferences));
+
+    const auto parsed = ruvia::test::parse_wire("GET", wire.view());
+    const auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+    const auto& head = received->head();
+    std::vector<std::string_view> parsed_values;
+    for (const auto& field : head.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie")) {
+            parsed_values.push_back(field.value());
+        }
+    }
+    EXPECT_TRUE(std::ranges::equal(parsed_values, preferences));
+    EXPECT_EQ(head.header("sEt-CoOkIe"), preferences.front());
+    EXPECT_EQ(head.unique_header("SET-COOKIE").status_, ruvia::unique_lookup_status::repeated);
+}
+
 TEST(RuviaHttpPublicApi, http1_client_preserves_content_language_list_lines_in_wire_order) {
     const auto parsed = ruvia::test::parse_wire("HEAD",
         "HTTP/1.1 200 OK\r\n"

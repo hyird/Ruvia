@@ -874,6 +874,57 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
     });
 }
 
+TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_result_modes) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        // Select truncation explicitly by leaving TIME_ROUND_FRACTIONAL out.
+        (void)co_await db.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'");
+        (void)co_await db.execute("CREATE TEMPORARY TABLE second_precision (id INT PRIMARY KEY, recorded TIMESTAMP(0) NOT NULL)");
+        (void)co_await db.execute("INSERT INTO second_precision VALUES (1, '2024-04-18 12:34:59.999999')");
+
+        constexpr std::string_view text_select = "SELECT recorded FROM second_precision WHERE id = 1";
+        constexpr std::string_view native_select = "SELECT recorded FROM second_precision WHERE id = ?";
+        constexpr auto stored = sys_days{year{2024} / April / 18} + hours(12) + minutes(34) + seconds(59);
+        const auto check_row = [&](const db_row& row) {
+            const auto& field = row["recorded"];
+            EXPECT_EQ(field.type(), db_value_type::string);
+            EXPECT_EQ(field.value(), "2024-04-18 12:34:59");
+            EXPECT_EQ(field.as<ruvia::utc_seconds>(), stored);
+        };
+        const auto check_buffered = [&](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 1U);
+            check_row(rows.front());
+        };
+        {
+            SCOPED_TRACE("buffered text");
+            check_buffered(co_await db.query(text_select));
+        }
+        {
+            SCOPED_TRACE("buffered prepared");
+            check_buffered(co_await db.query(native_select, 1));
+        }
+        for (const bool prepared : {false, true}) {
+            SCOPED_TRACE(prepared ? "streamed prepared" : "streamed text");
+            auto stream = prepared ? co_await db.query_stream(native_select, 1) : co_await db.query_stream(text_select);
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row);
+            if (row) {
+                check_row(*row);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepared_stream_results) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

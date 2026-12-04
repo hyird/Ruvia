@@ -187,6 +187,49 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, types_bound_inputs_for_any_value_and_json_aggregate_variants) {
+    bool supported = false;
+    exercise([&](db_executor& db) -> task<void> {
+        const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
+        supported = version.front()["version"].as<int>().value() >= 160000;
+        if (!supported) {
+            co_return;
+        }
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto arbitrary = db_expr::aggregate("pg_catalog.any_value", {db_expr::value(wide)});
+        constexpr std::array<std::string_view, 6> object_variants{
+            "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
+            "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict"
+        };
+        db_query query;
+        query.select({
+            arbitrary.as("arbitrary"),
+            db_expr::call("pg_typeof", {arbitrary}).as("arbitrary_type"),
+            db_expr::aggregate("json_agg_strict", {db_expr::value(-7)}).as("signed_array"),
+            db_expr::aggregate("jsonb_agg_strict", {db_expr::value(false)}).as("boolean_array"),
+        });
+        for (const auto function : object_variants) {
+            const auto object = db_expr::aggregate(function, {db_expr::value("metric"), db_expr::value(7)});
+            query.add_select(pg_expr::json_get(object, "metric").as(function));
+        }
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["arbitrary"].as<std::uint64_t>(), wide);
+            EXPECT_EQ(row["arbitrary_type"].value(), "numeric");
+            EXPECT_EQ(row["signed_array"].value(), "[-7]");
+            EXPECT_EQ(row["boolean_array"].value(), "[false]");
+            for (const auto function : object_variants) {
+                EXPECT_EQ(row[function].value(), "7") << function;
+            }
+        }
+    });
+    if (!supported) {
+        GTEST_SKIP() << "These aggregate variants require PostgreSQL 16";
+    }
+}
+
 TEST_P(pg_query_live_test, resolves_bound_sort_values_for_polymorphic_ordered_aggregates) {
     exercise([](db_executor& db) -> task<void> {
         const auto score = db_expr::column("score", "r");

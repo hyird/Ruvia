@@ -98,6 +98,18 @@ TEST(Ruvia, http_priority_ignores_valid_extensions_without_losing_later_members)
     EXPECT_FALSE(defaults->request_priority().incremental_);
 }
 
+TEST(Ruvia, http_priority_extension_keys_do_not_shadow_explicit_defaults) {
+    constexpr std::array headers{
+        ruvia::http_header_view{"Priority", "i=?0;source=origin, i.preview;mode=thumbnail"},
+        ruvia::http_header_view{"priority", "u=3;source=origin, u.fine=2;weight=0.5"},
+    };
+    const auto parsed = ruvia::parse_http_priority(headers);
+    const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->urgency_, 3);
+    EXPECT_EQ(fields->incremental_, false);
+}
+
 TEST(Ruvia, http_priority_roundtrip_preserves_explicit_and_omitted_defaults) {
     struct priority_case {
         std::string_view input_;

@@ -1486,6 +1486,8 @@ auto migrations = schema.compile("0002_metrics");
 | `ilike(target, pattern)` / `not_ilike(target, pattern)` / `regex(target, pattern)` / `iregex(target, pattern)` | `ILIKE` / `NOT ILIKE` / `~` / `~*`（返回 `db_predicate`） |
 | `render(const db_expr& expression)` | 以 PostgreSQL 内联字面量渲染单个表达式 |
 
+PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_agg_strict`、`jsonb_agg_strict`，以及 `json_object_agg` / `jsonb_object_agg` 的 `_strict`、`_unique` 和 `_unique_strict` 变体。直接绑定的实参按值类别定型，无需手写类型转换。
+
 #### 4.6.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。

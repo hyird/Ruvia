@@ -875,6 +875,71 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
     });
 }
 
+TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_representation) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::string_view target = "/guide";
+    constexpr std::string_view representation = "HTTP/2 guide\n";
+    constexpr std::string_view content_type = "text/plain";
+    constexpr std::string_view etag = "\"guide-v1\"";
+    const auto length = std::to_string(representation.size());
+
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        origin.stop_accepting();
+        ruvia::http_response response;
+        response.header("Content-Type", content_type);
+        response.header("ETag", etag);
+        response.body(representation);
+        for (const auto method : {ruvia::http_known_method::head, ruvia::http_known_method::get}) {
+            const auto request = co_await peer.next_request();
+            const auto built = request.build_request();
+            EXPECT_EQ(built.known_method(), method);
+            EXPECT_EQ(built.target(), target);
+            auto& connection = peer.connection();
+            // For HEAD only the fields are sent, but Content-Length still
+            // describes the selected representation (RFC 9110 §8.6).
+            const auto submitted = connection.submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(method, response));
+            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+                (method == ruvia::http_known_method::get &&
+                    connection.submit_data(request.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, representation.size()).status_ != ruvia::http_data_submit_status::complete)) {
+                throw std::runtime_error("scripted HTTP/2 guide response rejected");
+            }
+        }
+        co_await peer.read_until_end();
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto head = co_await client.ref().head(target).send();
+            EXPECT_EQ(head.framing(), ruvia::http_client_response_framing::none);
+            EXPECT_TRUE(head.body().complete());
+
+            // Do not read or discard HEAD before opening GET on this session.
+            auto get = co_await client.ref().get(target).send();
+            EXPECT_TRUE(get.connection_info().reused_);
+            EXPECT_EQ(get.connection_info().id_, head.connection_info().id_);
+            EXPECT_EQ(get.framing(), ruvia::http_client_response_framing::stream);
+            EXPECT_EQ(response_text(co_await get.collect_body()), representation);
+            EXPECT_FALSE((co_await head.body().read()).has_value());
+
+            for (const auto* response : {&head, &get}) {
+                EXPECT_EQ(response->protocol_version(), ruvia::http_protocol_version::http2);
+                EXPECT_EQ(response->status(), ruvia::http_status::ok);
+                EXPECT_EQ(response->content_length(), representation.size());
+                EXPECT_EQ(response->header("Content-Length"), length);
+                EXPECT_EQ(response->header("Content-Type"), content_type);
+                EXPECT_EQ(response->header("ETag"), etag);
+            }
+        });
+    });
+}
+
 namespace ruvia::http_client_test::http_client_pool_test {
 
 void expect_continue_upload(bool accept_upload) {
