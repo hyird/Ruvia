@@ -107,6 +107,11 @@ http_submit_status http3_connection::impl::submit_head(std::int64_t stream_id, c
     if ((request && role_ != http_connection_role::client) || (!request && role_ != http_connection_role::server)) {
         return http_submit_status::invalid_state;
     }
+    // Response heads contain exactly one pseudo-field (:status). Match the
+    // inbound limit on regular fields after adding generated metadata.
+    if (!request && field_count > max_http_header_fields + 1) {
+        return http_submit_status::invalid_message;
+    }
     auto position = streams_.find(stream_id);
     bool inserted = false;
     if (position == streams_.end()) {
@@ -159,7 +164,7 @@ std::optional<http_response_head_error> http3_connection::impl::response_head_ad
 }
 
 http_response_head_error http3_connection::impl::head_error_from(http_submit_status status) noexcept {
-    return status == http_submit_status::invalid_state ? http_response_head_error::invalid_message : http_response_head_error::closed;
+    return status == http_submit_status::invalid_state || status == http_submit_status::invalid_message ? http_response_head_error::invalid_message : http_response_head_error::closed;
 }
 
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
@@ -632,7 +637,7 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
         return http_submit_status::invalid_state;
     }
     impl::field_release_guard guard{impl_->fields_};
-    if (!detail::append_http_binary_interim_response_fields(impl_->fields_, response, impl_->outbound_field_limit())) {
+    if (response.headers().size() > max_http_header_fields || !detail::append_http_binary_interim_response_fields(impl_->fields_, response, impl_->outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
     const auto nv = impl_->fields_.nv();

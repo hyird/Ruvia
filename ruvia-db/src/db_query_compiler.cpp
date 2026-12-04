@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,6 +16,7 @@
 #include "db_sql_dialect.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_sql_scan.h"
 
 namespace ruvia::detail {
 namespace {
@@ -875,6 +877,54 @@ private:
             expr(s, index, depth, aliases, cast);
         });
     }
+    [[nodiscard]] static std::uint64_t maria_order_ordinal(const db_query_node& order) {
+        if (order.kind_ == db_node_kind::value) {
+            switch (order.value_.type()) {
+                case db_value_type::signed_value: {
+                    const auto value = order.value_.signed_value();
+                    return value > 0 ? static_cast<std::uint64_t>(value) : 0;
+                }
+                case db_value_type::unsigned_value:
+                    return order.value_.unsigned_value();
+                case db_value_type::bool_:
+                    return order.value_.bool_value() ? 1 : 0;
+                default:
+                    return 0;
+            }
+        }
+        if (order.kind_ != db_node_kind::sql || !order.named_.empty()) {
+            return 0;
+        }
+        // Raw ORDER BY may spell an ordinal as a parenthesized integer.
+        // Do not infer ordinals from SQL expressions or quoted identifiers.
+        std::string_view text = order.text_;
+        const auto skip_space = [&] {
+            while (!text.empty() && is_sql_whitespace(text.front())) {
+                text.remove_prefix(1);
+            }
+        };
+        std::size_t parentheses = 0;
+        skip_space();
+        while (!text.empty() && (text.front() == '(' || text.front() == '+')) {
+            parentheses += text.front() == '(' ? 1U : 0U;
+            text.remove_prefix(1);
+            skip_space();
+        }
+        std::uint64_t value = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{}) {
+            return 0;
+        }
+        text.remove_prefix(static_cast<std::size_t>(end - text.data()));
+        skip_space();
+        while (parentheses != 0 && text.starts_with(')')) {
+            --parentheses;
+            text.remove_prefix(1);
+            skip_space();
+        }
+        return parentheses == 0 && text.empty() ? value : 0;
+    }
+
     [[nodiscard]] static std::size_t maria_null_order_key(const db_query_storage& s, std::size_t index) {
         const auto& order = s.nodes_[index];
         if (order.kind_ == db_node_kind::column && order.qualifier_.empty()) {
@@ -882,6 +932,22 @@ private:
                 const auto& node = s.nodes_[projection];
                 if ((node.kind_ == db_node_kind::alias || node.kind_ == db_node_kind::column) && client_ascii_equals_ignore_case(node.text_, order.text_)) {
                     return node.kind_ == db_node_kind::alias ? node.left_ : projection;
+                }
+            }
+        }
+        auto ordinal = maria_order_ordinal(order);
+        if (ordinal != 0 && s.kind_ == db_query_kind::select) {
+            if (s.projections_.empty()) {
+                throw std::invalid_argument("explicit NULL ordering by position requires explicit SELECT columns through that position");
+            }
+            for (const auto projection : s.projections_) {
+                const auto& node = s.nodes_[projection];
+                const auto key = node.kind_ == db_node_kind::alias ? node.left_ : projection;
+                if (s.nodes_[key].kind_ == db_node_kind::star) {
+                    throw std::invalid_argument("explicit NULL ordering by position requires explicit SELECT columns through that position");
+                }
+                if (--ordinal == 0) {
+                    return key;
                 }
             }
         }
@@ -893,8 +959,9 @@ private:
             const bool ascending = term.direction_ == order_direction::asc;
             const bool nulls_first = term.nulls_ == db_nulls_order::first;
             if (!output_.pg() && term.nulls_ != db_nulls_order::default_ && nulls_first != ascending) {
-                // A bare ORDER BY name prefers SELECT outputs. In the
-                // synthetic IS NULL expression a same-named input wins.
+                // A bare ORDER BY name or position can refer to a SELECT
+                // output. Inside IS NULL, a name can bind to a same-named
+                // input instead, and a position is just the integer itself.
                 output_.sql_ += '(';
                 expr(s, query_order ? maria_null_order_key(s, term.expression_) : term.expression_, depth);
                 output_.sql_ += " IS NULL)";

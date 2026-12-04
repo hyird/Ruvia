@@ -2206,6 +2206,43 @@ TEST(Ruvia, http3_buffered_response_head_maps_status_fields_and_content_length) 
     EXPECT_TRUE(client.ended(0));
 }
 
+TEST(Ruvia, http3_response_field_count_includes_generated_regular_fields) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log request;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+
+    std::array<ruvia::http_header_view, ruvia::max_http_header_fields + 1> hints;
+    hints.fill({"link", "</style.css>; rel=preload; as=style"});
+    const auto all_hints = std::span<const ruvia::http_header_view>(hints);
+    EXPECT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints)), ruvia::http_submit_status::invalid_message);
+    ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints.first(ruvia::max_http_header_fields))), ruvia::http_submit_status::accepted);
+
+    ruvia::http_response response;
+    response.body("hello");
+    for (std::size_t i = 0; i < ruvia::max_http_header_fields - 2; ++i) {
+        response.header("X-Extra", "value", {.mode_ = ruvia::http_response_header_mode::append});
+    }
+    response.header("X-Overflow", "one extra regular field");
+    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    ASSERT_TRUE(rejected_with(peers.server_.submit_response_head(0, response, plan), ruvia::http_response_head_error::invalid_message));
+    response.remove_header("X-Overflow");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, response, plan)));
+    ASSERT_EQ(peers.server_.submit_data(0, response.body()).status_, ruvia::http_data_submit_status::complete);
+    ASSERT_EQ(peers.server_.finish_stream(0), ruvia::http_finish_status::accepted);
+
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), 2U);
+    ASSERT_TRUE(client.headers_[0].status_.has_value());
+    EXPECT_EQ(client.headers_[0].status_->status(), ruvia::http_status::early_hints);
+    EXPECT_EQ(client.headers_[0].fields_.size(), ruvia::max_http_header_fields);
+    EXPECT_EQ(client.headers_[1].fields_.size(), ruvia::max_http_header_fields);
+    EXPECT_EQ(client.headers_[1].field("content-length"), "5");
+    EXPECT_EQ(client.data(0), "hello");
+    EXPECT_TRUE(client.ended(0));
+}
+
 TEST(Ruvia, http3_field_sections_keep_interleaved_names_and_values_after_submission) {
     for (const std::size_t extra_fields : {std::size_t{0}, std::size_t{34}}) {
         SCOPED_TRACE(extra_fields);

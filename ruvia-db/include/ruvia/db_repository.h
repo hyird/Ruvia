@@ -1918,6 +1918,31 @@ private:
             auto builder = insert_builder(entities);
             const auto driver = runner_.query_driver();
             detail::require_uniform_set_columns<entity_type>(entities, {});
+            if (driver == db_driver::postgresql) {
+                constexpr auto& columns = detail::db_entity_columns<entity_type>;
+                constexpr auto keep = [] {
+                    const auto& columns = detail::db_entity_columns<entity_type>;
+                    const auto key = std::ranges::find_if(columns, [](const auto& column) {
+                        return column.primary_key_ && column.writable_;
+                    });
+                    return key != columns.end() ? key : std::ranges::find(columns, true, &detail::db_column_info::writable_);
+                }();
+                if constexpr (keep != columns.end()) {
+                    const auto inserted = std::span(builder.inserted_columns_).first(builder.inserted_column_count_);
+                    if (std::ranges::none_of(columns, [inserted](const auto& column) {
+                        return column.conflict_updatable_ && std::ranges::find(inserted, column.name_) != inserted.end();
+                    })) {
+                        // DO NOTHING would omit existing rows from RETURNING. Keep the
+                        // stored value without stamping lifecycle columns.
+                        constexpr auto target = std::apply([](auto... key) {
+                            return std::array{borrowed_text(key)...};
+                        }, keys);
+                        const db_assignment assignment[]{{keep->name_, db_expr::column(keep->name_, builder.qualifier())}};
+                        builder.query_.on_conflict({.conflict_target_ = target, .update_set_ = assignment});
+                        return builder;
+                    }
+                }
+            }
             builder.on_conflict({.any_unique_key_ = driver != db_driver::postgresql});
             return builder;
         }

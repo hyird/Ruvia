@@ -20,6 +20,7 @@
 #include "backend_client_fixture.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_schema.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
@@ -698,6 +699,86 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
             EXPECT_EQ(row[1].as<float>(), 0.125F);
         } else {
             ADD_FAILURE() << "Prepared BIT/FLOAT query returned " << typed.size() << " rows";
+        }
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        db_schema schema({.driver_ = db_driver::mariadb});
+        schema.create_table({
+            .name_ = "prepared_numeric_pages",
+            .columns_ = {
+                {.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}},
+                {.name_ = "amount", .type_ = {.data_type_ = db_data_type::numeric, .precision_ = 65, .scale_ = 38}, .nullable_ = true},
+                {.name_ = "weight", .type_ = {.data_type_ = db_data_type::double_}, .nullable_ = true},
+            },
+            .temporary_ = true,
+        });
+        const auto migrations = schema.compile("prepared_numeric_pages");
+        (void)co_await db.execute(migrations.front().sql());
+        constexpr std::string_view insert = "INSERT INTO prepared_numeric_pages VALUES (?, ?, ?)";
+        constexpr std::int64_t wide_id = 9007199254740993;
+        constexpr std::string_view lower = "9007199254740992.00000000000000000000000000000000000001";
+        constexpr std::string_view upper = "9007199254740992.00000000000000000000000000000000000002";
+        (void)co_await db.execute(insert, wide_id, lower, 1.25);
+        (void)co_await db.execute(insert, 7, nullptr, 2.5);
+        (void)co_await db.execute(insert, 8, upper, nullptr);
+        (void)co_await db.execute(insert, 3, std::string_view("1"), -3.125);
+
+        const auto id = db_expr::column("id");
+        const auto amount = db_expr::case_when({{id > 0, db_expr::column("amount")}});
+        db_query query;
+        query.select({id.as("row_id"), amount.as("3"), db_expr::column("weight")})
+            .from("prepared_numeric_pages")
+            .where(id >= 3)
+            .limit(2);
+
+        const auto check_ascending = [&](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 2U);
+            EXPECT_EQ(rows[0]["row_id"].as<std::int64_t>(), wide_id);
+            EXPECT_EQ(rows[0]["3"].value(), lower);
+            EXPECT_EQ(rows[0]["weight"].as<double>(), 1.25);
+            EXPECT_EQ(rows[1]["row_id"].as<std::int64_t>(), 8);
+            EXPECT_EQ(rows[1]["3"].value(), upper);
+            EXPECT_TRUE(rows[1]["weight"].is_null());
+        };
+        const auto check_descending = [&](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 2U);
+            EXPECT_EQ(rows[0]["row_id"].as<std::int64_t>(), 7);
+            EXPECT_TRUE(rows[0]["3"].is_null());
+            EXPECT_EQ(rows[0]["weight"].as<double>(), 2.5);
+            EXPECT_EQ(rows[1]["row_id"].as<std::int64_t>(), 8);
+            EXPECT_EQ(rows[1]["3"].value(), upper);
+        };
+        // The alias "3" names projection two, not the third projection.
+        const std::array orders{db_expr::column("3"), db_expr::raw_sql(" (+02) "), db_expr::value(2), db_expr::value(std::uint64_t{2})};
+        for (std::size_t i = 0; i < orders.size(); ++i) {
+            SCOPED_TRACE(i);
+            query.order_by(orders[i], order_direction::asc, db_nulls_order::last).offset(1);
+            check_ascending(co_await db.query(query));
+            query.order_by(orders[i], order_direction::desc, db_nulls_order::first).offset(0);
+            check_descending(co_await db.query(query));
+        }
+        // A bound double is a scalar constant, not a positional sort key.
+        query.order_by(db_expr::value(2.0), order_direction::asc, db_nulls_order::last).add_order_by(id).offset(1);
+        const auto scalar_order = co_await db.query(query);
+        EXPECT_EQ(scalar_order.size(), 2U);
+        if (scalar_order.size() == 2U) {
+            EXPECT_EQ(scalar_order[0]["row_id"].as<std::int64_t>(), 7);
+            EXPECT_EQ(scalar_order[1]["row_id"].as<std::int64_t>(), 8);
+        }
+
+        db_query wildcard;
+        wildcard.select({db_expr::star()}).from("prepared_numeric_pages").order_by(db_expr::value(2), order_direction::asc, db_nulls_order::last);
+        EXPECT_THROW((void)wildcard.compile(db_driver::mariadb), std::invalid_argument);
+        wildcard.order_by(db_expr::value(2), order_direction::asc, db_nulls_order::first).limit(1);
+        const auto native_null_order = co_await db.query(wildcard);
+        EXPECT_EQ(native_null_order.size(), 1U);
+        if (!native_null_order.empty()) {
+            EXPECT_EQ(native_null_order[0]["id"].as<std::int64_t>(), 7);
         }
     });
 }

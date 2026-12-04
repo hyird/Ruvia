@@ -9121,6 +9121,8 @@ public:
 
 响应提交（服务端，RFC 9114 §4.1–§4.3）：
 
+每个响应头最多包含 `max_http_header_fields` 个常规字段；自动生成的 Date、Content-Length 或协商字段计入，`:status` 不计入。超限返回 `invalid_message`，不提交响应头。
+
 | 成员 | 说明 |
 | --- | --- |
 | `submit_response_head(stream_id, response, write_plan)` | 提交最终头：`:status`、小写名称的响应字段（§4.2）、响应缺 Date 时生成 Date、计划推导的 Content-Length；连接专属字段被拒绝。计划需要发送内容时流保持开启，`submit_data()` 总量必须等于计划长度后才能 `finish_stream()`。成功返回计划，失败返回 `http_response_head_error`。 |

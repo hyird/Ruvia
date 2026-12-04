@@ -1000,7 +1000,7 @@ ins.insert_into("users", {"email", "name"})
 | | `tables_` | `borrowed_span<borrowed_text>` | `{}` | `OF` 目标（未限定的 FROM 名或别名） |
 | `db_order_term` | `expression_` | `db_expr` | `{}` | 排序表达式 |
 | | `direction_` | `order_direction` | `order_direction::asc` | 方向 |
-| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST`；按排序表达式的值判定，引用投影别名时按投影值判定 |
+| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST`；按排序表达式的值判定，引用投影别名或位置时按投影值判定。MariaDB 需要反转原生 NULL 顺序时，按位置排序须显式列出该位置及之前的投影 |
 | `db_window_options` | `partition_by_` | `borrowed_span<db_expr>` | `{}` | `PARTITION BY` |
 | | `order_by_` | `borrowed_span<db_order_term>` | `{}` | `ORDER BY` |
 | | `frame_` | `std::optional<db_window_frame_options>` | `{}` | 帧子句 |
@@ -2094,8 +2094,8 @@ auto changed = co_await w.get_first<employee_summary>();
 
 | 声明 | 说明 |
 | --- | --- |
-| `task<entity_type> save(const entity_type& entity) const` | `INSERT ... RETURNING` 全部列并回填；实体全部主键已设且非 null 时追加冲突更新（PostgreSQL 冲突目标为主键，MariaDB 为 `ON DUPLICATE KEY`）；返回行数不为 1 抛 `conversion_error(unexpected_row_count)` |
-| `task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const` | 批量 `save`；冲突更新分支要求每个自动更新列在所有实体中同时设置或同时未设置，否则 `std::invalid_argument` |
+| `task<entity_type> save(const entity_type& entity) const` | `INSERT ... RETURNING` 全部列并回填；实体全部主键已设且非 null 时追加冲突更新（PostgreSQL 冲突目标为主键，MariaDB 为 `ON DUPLICATE KEY`）。PostgreSQL 没有可更新的非键列时仍返回已存在的行，执行冲突更新但不生成生命周期盖章。返回行数不为 1 抛 `conversion_error(unexpected_row_count)` |
+| `task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const` | 批量 `save`，冲突行为同单行。冲突更新分支要求每个自动更新列在所有实体中同时设置或同时未设置，否则抛 `std::invalid_argument` |
 | `task<db_exec_result> insert(const entity_type& entity) const` | `INSERT`：可写且已设置的列；unset 写 `DEFAULT`，null 写 `NULL` |
 | `task<db_exec_result> insert(std::span<const entity_type> entities) const` | 多行 `INSERT`；列为任一实体设置过的可写列并集，缺失字段补 `DEFAULT` |
 | `task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const` | `INSERT ... ON CONFLICT`；PostgreSQL 有更新动作且未给冲突目标时默认主键；默认 `SET` 为已插入的非主键、非自增可写列 |
