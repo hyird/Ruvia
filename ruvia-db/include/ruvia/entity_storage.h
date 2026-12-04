@@ -130,23 +130,42 @@ enum class text_scalar_parse_error {
 
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_db_timestamp(std::string_view text) noexcept {
-    if (text.size() < 19 || (text[10] != 'T' && text[10] != 't' && text[10] != ' ') || text[13] != ':' || text[16] != ':') {
+    // PostgreSQL applies the session offset before rendering ISO timestamptz.
+    // The local year can cross either end of the four-digit UTC year range.
+    const bool before_common_era = text.ends_with(" BC");
+    if (before_common_era) {
+        text.remove_suffix(3);
+    }
+    const bool expanded_year = text.starts_with("10000-");
+    const bool postgresql_era = expanded_year || before_common_era;
+    const std::size_t year_size = expanded_year ? 5 : 4;
+    const auto clock_start = year_size + 7;
+    if (text.size() < clock_start + 8 || text[year_size] != '-' || text[year_size + 3] != '-' ||
+        (text[clock_start - 1] != ' ' && (postgresql_era || (text[clock_start - 1] != 'T' && text[clock_start - 1] != 't'))) ||
+        text[clock_start + 2] != ':' || text[clock_start + 5] != ':') {
         return std::nullopt;
     }
-    const auto ymd = try_parse_civil_date(text.substr(0, 10));
-    if (!ymd) {
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (!parse_fixed_digits(text, 0, year_size, year) || !parse_fixed_digits(text, year_size + 1, 2, month) ||
+        !parse_fixed_digits(text, year_size + 4, 2, day) || (before_common_era && (year == 0 || expanded_year))) {
+        return std::nullopt;
+    }
+    const civil_date ymd{std::chrono::year{before_common_era ? 1 - year : year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
+    if (!ymd.ok()) {
         return std::nullopt;
     }
     int hh = 0;
     int mm = 0;
     int ss = 0;
-    if (!parse_fixed_digits(text, 11, 2, hh) || !parse_fixed_digits(text, 14, 2, mm) || !parse_fixed_digits(text, 17, 2, ss)) {
+    if (!parse_fixed_digits(text, clock_start, 2, hh) || !parse_fixed_digits(text, clock_start + 3, 2, mm) || !parse_fixed_digits(text, clock_start + 6, 2, ss)) {
         return std::nullopt;
     }
     if (hh > 23 || mm > 59 || ss > 59) {
         return std::nullopt;
     }
-    std::size_t pos = 19;
+    auto pos = clock_start + 8;
     std::int64_t subsecond_micros = 0;
     if (pos < text.size() && text[pos] == '.') {
         ++pos;
@@ -164,6 +183,9 @@ template <typename duration_type>
         while (frac_digits++ < 6) {
             subsecond_micros *= 10;
         }
+    }
+    if (postgresql_era && (pos == text.size() || (text[pos] != '+' && text[pos] != '-'))) {
+        return std::nullopt;
     }
     int tz_offset_seconds = 0;
     if (pos < text.size()) {
@@ -203,9 +225,16 @@ template <typename duration_type>
     if (pos != text.size()) {
         return std::nullopt;
     }
-    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*ymd});
+    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{ymd});
     const auto offset_seconds = static_cast<std::int64_t>(hh) * 3600 + static_cast<std::int64_t>(mm) * 60 + static_cast<std::int64_t>(ss - tz_offset_seconds);
     const auto total_micros = day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
+    if (postgresql_era) {
+        constexpr auto utc_begin = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
+        constexpr auto utc_end = std::chrono::sys_days{std::chrono::year{10000} / 1 / 1};
+        if (total_micros < utc_begin || total_micros >= utc_end) {
+            return std::nullopt;
+        }
+    }
     return std::chrono::floor<duration_type>(total_micros);
 }
 

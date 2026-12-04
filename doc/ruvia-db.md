@@ -535,7 +535,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `bool is_null() const noexcept` | 是否 `NULL` |
 | `template <typename t_type> std::optional<t_type> as() const&` | 转换为 `bool`、整数、浮点、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_*`、`RUVIA_ENUM` 或原始借用 `std::string_view` / `byte_view`（`RUVIA_LIFETIMEBOUND`）；内联标量形态直接做受检数值转换而不经文本往返；`NULL` 为 `std::nullopt`，转换失败抛 [`conversion_error`](#api-entity-storage-h)（`const&& = delete`） |
 
-PostgreSQL 的 `timestamptz` 保留结果原文；转换为 `utc_*` 时，历史时区偏移中的秒也参与换算。
+PostgreSQL 的 ISO `timestamptz` 保留结果原文；转换为 `utc_*` 时，历史时区偏移中的秒也参与换算。会话时区可将日期显示为 `BC` 或五位年份 `10000`，只要换算后的 UTC 年份仍在 `0000..9999` 内即可转换。
 
 **`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`http_header.h`](ruvia-http.md#api-http-header-h)。
 
@@ -2484,10 +2484,10 @@ co_await client.shutdown();
 
 | 声明 | 说明 |
 | --- | --- |
-| `static redis_block_wait for_duration(timeout_duration duration)` | 有限等待；正的小数毫秒向上取整，超出毫秒范围饱和；非正时长抛 `std::invalid_argument` |
+| `static redis_block_wait for_duration(timeout_duration duration)` | 有限等待；正的小数毫秒向上取整，超出毫秒范围饱和；非正时长抛 `std::invalid_argument`。发送时有限等待最多为 `INT64_MAX / 2` 毫秒，为 Redis 计算绝对截止时间预留空间 |
 | `static redis_block_wait indefinitely() noexcept` | 无限等待（线上为 `0`）；使用时句柄须有有限超时或可停止令牌 |
 | `bool infinite() const noexcept` | 是否无限等待 |
-| `std::optional<std::chrono::milliseconds> duration() const noexcept` | 规范化的线上毫秒时长；`std::nullopt` 表示无限 |
+| `std::optional<std::chrono::milliseconds> duration() const noexcept` | 取整后的毫秒时长，尚未应用发送上限；`std::nullopt` 表示无限 |
 
 **`redis_stream_read_view`** —— `xread` / `xread_group` 的一个流及起始 ID。
 

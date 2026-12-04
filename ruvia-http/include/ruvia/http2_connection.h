@@ -603,10 +603,10 @@ public:
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     // Server push (RFC 9113 section 8.4): `request` is a regular GET or HEAD
     // head with an authority and no content.
-    // Returns stream_limit without sending PUSH_PROMISE when the open pushed streams
-    // already reach the peer's SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 section
-    // 8.4), including when it is 0. Reserved promises do not count (section 5.1.2);
-    // a response head that later finds no slot gets peer_stream_limit_reached.
+    // stream_limit means the local promise capacity is exhausted. A reserved
+    // stream does not consume the peer's SETTINGS_MAX_CONCURRENT_STREAMS
+    // quota (section 5.1.2); the first response HEADERS, including interim,
+    // needs a slot under that quota.
     // Commits a promise and returns the standalone server request head used to
     // produce its response. Cancel an unanswered promise with submit_reset().
     [[nodiscard]] std::variant<http2_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);

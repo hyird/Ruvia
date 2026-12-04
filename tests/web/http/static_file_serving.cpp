@@ -1065,6 +1065,60 @@ TEST(Ruvia, static_file_clamps_future_last_modified_and_rejects_it_for_if_range)
     }
 }
 
+TEST(Ruvia, file_last_modified_does_not_exceed_explicit_response_date) {
+    using ruvia::http_header_view;
+    const ruvia::test::scoped_temp_directory directory("ruvia_file_explicit_date");
+    const auto& root_path = directory.path();
+    const auto path = root_path / "data.txt";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "contents";
+    }
+    ruvia::static_root_options options;
+    options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
+    ruvia::static_root root(root_path, std::move(options));
+
+    struct date_case final {
+        std::string_view wire_date_;
+        std::string_view cap_;
+        std::string_view later_;
+        std::string_view earlier_;
+    };
+    constexpr date_case cases[] = {
+        {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT", "Sat, 05 Nov 1994 08:49:37 GMT"},
+        {"Sat, 31 Dec 2016 23:59:60 GMT", "Sat, 31 Dec 2016 23:59:59 GMT", "Sun, 01 Jan 2017 00:00:00 GMT", "Sat, 31 Dec 2016 23:59:58 GMT"},
+    };
+    for (const auto& dates : cases) {
+        SCOPED_TRACE(dates.wire_date_);
+        for (const bool snapshot : {false, true}) {
+            SCOPED_TRACE(snapshot);
+            for (const auto supplied : {std::string_view{}, dates.later_, dates.earlier_}) {
+                SCOPED_TRACE(supplied);
+                const std::array headers{http_header_view{"Date", dates.wire_date_}, http_header_view{"Last-Modified", supplied}};
+                const auto head = ruvia::response_options{.headers_ = std::span(headers).first(supplied.empty() ? 1 : 2)};
+                const auto effective = supplied == dates.earlier_ ? supplied : dates.cap_;
+                const auto serve = [&](std::string_view condition) {
+                    static_file_test_request request;
+                    request.set_method("GET");
+                    if (!condition.empty()) {
+                        request.add_header(http_header_view{condition, effective});
+                    }
+                    return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<ruvia::http_status_code> {
+                        const auto response = snapshot ? co_await context_value.static_file(root, {.relative_path_ = "data.txt"}, head) : co_await context_value.file({.path_ = path}, head);
+                        EXPECT_EQ(response.header("Date"), dates.wire_date_);
+                        if (response.status() == ruvia::http_status::ok) {
+                            EXPECT_EQ(response.header("Last-Modified"), effective);
+                        }
+                        co_return response.status();
+                    });
+                };
+                EXPECT_EQ(serve(""), ruvia::http_status::ok);
+                EXPECT_EQ(serve("If-Modified-Since"), ruvia::http_status::not_modified);
+            }
+        }
+    }
+}
+
 TEST(Ruvia, static_file_without_response_validators_still_enforces_preconditions) {
     namespace fs = std::filesystem;
     using ruvia::http_header_view;

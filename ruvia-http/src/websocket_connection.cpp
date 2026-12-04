@@ -30,6 +30,12 @@ enum class websocket_payload_storage : std::uint8_t {
     borrow,
 };
 
+// RFC 6455 §7.4.1 uses 1010 only for a client reporting an extension that
+// was not negotiated; a server can fail the opening handshake instead.
+[[nodiscard]] constexpr bool can_send_websocket_close_code(websocket_connection_role role, std::uint16_t code) noexcept {
+    return role != websocket_connection_role::server || code != 1010;
+}
+
 [[nodiscard]] constexpr websocket_termination websocket_failure_termination(websocket_protocol_failure failure) noexcept {
     switch (failure) {
         case websocket_protocol_failure::protocol_error:
@@ -563,7 +569,9 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                     impl_->record_termination(impl_->close_phase_ == close_phase_type::open ? websocket_termination::peer_close : websocket_termination::local_close);
                     impl_->close_phase_ = close_phase_type::transport_end_ready;
                 } else if (impl_->close_phase_ == close_phase_type::open) {
-                    impl_->append_frame(websocket_opcode::close, payload_value);
+                    // Echo when the status is also valid for our role.
+                    const auto reply = can_send_websocket_close_code(impl_->role_, code) ? payload_value : std::string_view{};
+                    impl_->append_frame(websocket_opcode::close, reply);
                     impl_->close_phase_ = impl_->handshake_complete_phase();
                     impl_->record_termination(websocket_termination::peer_close);
                 } else {
@@ -743,11 +751,7 @@ websocket_close_submit_status websocket_connection::submit_close(websocket_close
     if (impl_->close_phase_ != close_phase_type::open || impl_->eof_received_) {
         return websocket_close_submit_status::already_closing;
     }
-    // RFC 6455 §7.4.1 reserves 1010 for a client reporting extensions that
-    // were absent from the server handshake. This core emits server frames;
-    // a server must reject that mismatch during the opening handshake rather
-    // than initiate a Close frame with the client-only status code.
-    if (impl_->role_ == websocket_connection_role::server && code.value() == 1010) {
+    if (!can_send_websocket_close_code(impl_->role_, code.value())) {
         return websocket_close_submit_status::invalid_code;
     }
     const auto payload_value = encode_websocket_close_payload(code, reason);

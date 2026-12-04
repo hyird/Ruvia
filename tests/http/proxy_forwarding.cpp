@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -12,13 +13,17 @@
 #include <vector>
 
 #include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
+#include "ruvia/http1_server_response.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 
 namespace {
 template <typename source_type>
@@ -30,6 +35,16 @@ static_assert(!parses_connection_fields<std::string>);
 static_assert(parses_connection_fields<std::vector<ruvia::http_header>&>);
 static_assert(!parses_connection_fields<std::vector<ruvia::http_header>>);
 static_assert(!parses_connection_fields<std::initializer_list<ruvia::http_header_view>>);
+
+std::vector<std::string_view> via_lines(const ruvia::http_header_range_view& headers) {
+    std::vector<std::string_view> result;
+    for (const auto field : headers) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Via")) {
+            result.push_back(field.value());
+        }
+    }
+    return result;
+}
 }  // namespace
 
 TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
@@ -208,5 +223,112 @@ TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pair
         ASSERT_TRUE(resolved);
         EXPECT_EQ(resolved->address().to_string(), address);
         EXPECT_EQ(resolved->scheme(), ruvia::http_scheme::https);
+    }
+}
+
+TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_request_protocol) {
+    ruvia::http1_server_request_parser incoming;
+    const auto received = incoming.parse(
+        "GET / HTTP/1.0\r\n"
+        "Host: example.test\r\n"
+        R"(Via: example/1 edge.test:8080 (edge, east (build \) 7)), 2 regional)"
+        "\r\n"
+        "via: 1.1 ingress.test\r\n"
+        "\r\n");
+    ASSERT_TRUE(received.holds<ruvia::decode_complete>());
+    ASSERT_EQ(incoming.request().protocol_version(), ruvia::http_protocol_version::http10);
+
+    // The caller knows the receiving intermediary's pseudonym and appends a
+    // field using the inbound protocol, not the next leg's HTTP/1.1 version.
+    std::vector<ruvia::http_header_view> fields;
+    for (const auto field : incoming.request().headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Via")) {
+            fields.push_back(field);
+        }
+    }
+    fields.emplace_back("Via", "1.0 relay");
+
+    std::array<char, 1024> output;
+    const auto forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test"}),
+        {.headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded}, output);
+    const auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&forwarded);
+    ASSERT_NE(prepared, nullptr);
+    ruvia::http1_server_request_parser origin;
+    ASSERT_TRUE(origin.parse(prepared->head()).holds<ruvia::decode_complete>());
+    EXPECT_EQ(origin.request().protocol_version(), ruvia::http_protocol_version::http11);
+    EXPECT_EQ(via_lines(origin.request().headers()),
+        (std::vector<std::string_view>{R"(example/1 edge.test:8080 (edge, east (build \) 7)), 2 regional)", "1.1 ingress.test", "1.0 relay"}));
+}
+
+TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
+    const auto peer = ruvia::http_origin_view::http({.host_ = "example.test"});
+    std::array<char, 256> output;
+    auto request = ruvia::prepare_http1_client_request(peer, {}, output);
+    auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&request);
+    ASSERT_NE(prepared, nullptr);
+    ruvia::http1_client_response_parser upstream(std::move(*prepared).take_exchange_state());
+    const auto incoming = upstream.parse(
+        "HTTP/1.0 204 No Content\r\n"
+        "Via: 1.1 origin-side.test (build, 7)\r\n"
+        "via: 1.0 ingress.test\r\n"
+        "\r\n");
+    const auto* parsed = incoming.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    ASSERT_EQ(parsed->head().protocol_version(), ruvia::http_protocol_version::http10);
+
+    ruvia::http_response response;
+    response.status(parsed->head().status());
+    ruvia::editable_http_headers fields(response);
+    for (const auto& field : parsed->head().headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Via")) {
+            fields.append(field.name(), field.value());
+        }
+    }
+    fields.append("Via", "1.0 relay");
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response), connection);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, plan)));
+
+    auto client_request = ruvia::prepare_http1_client_request(peer, {}, output);
+    auto* client_prepared = std::get_if<ruvia::prepared_http1_client_request>(&client_request);
+    ASSERT_NE(client_prepared, nullptr);
+    ruvia::http1_client_response_parser client(std::move(*client_prepared).take_exchange_state());
+    const auto forwarded = client.parse(head.view());
+    const auto* accepted = forwarded.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->head().protocol_version(), ruvia::http_protocol_version::http11);
+    EXPECT_EQ(via_lines(accepted->head().headers()),
+        (std::vector<std::string_view>{"1.1 origin-side.test (build, 7)", "1.0 ingress.test", "1.0 relay"}));
+}
+
+TEST(RuviaHttpPublicApi, proxy_can_combine_regular_end_to_end_list_fields) {
+    constexpr std::array split{
+        ruvia::http_header_view{"Accept-Encoding", "gzip;q=0.4, identity;q=0.2"},
+        ruvia::http_header_view{"Cache-Control", "max-age=60"},
+        ruvia::http_header_view{"accept-encoding", "br;q=0.9"},
+        ruvia::http_header_view{"cache-control", "min-fresh=15, no-transform"},
+    };
+    constexpr std::array combined{
+        ruvia::http_header_view{"Accept-Encoding", "gzip;q=0.4, identity;q=0.2, br;q=0.9"},
+        ruvia::http_header_view{"Cache-Control", "max-age=60, min-fresh=15, no-transform"},
+    };
+    for (const auto fields : {std::span<const ruvia::http_header_view>(split), std::span<const ruvia::http_header_view>(combined)}) {
+        SCOPED_TRACE(fields.size());
+        std::array<char, 1024> output;
+        const auto forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test"}),
+            {.headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded}, output);
+        const auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&forwarded);
+        ASSERT_NE(prepared, nullptr);
+        ruvia::http1_server_request_parser origin;
+        ASSERT_TRUE(origin.parse(prepared->head()).holds<ruvia::decode_complete>());
+        const auto coding = ruvia::http_response_coding_selection_for(origin.request());
+        ASSERT_TRUE(coding.acceptable());
+        EXPECT_EQ(coding.coding(), ruvia::http_content_coding::brotli);
+        EXPECT_TRUE(coding.select(ruvia::http_response_coding_candidates::identity_only()).acceptable());
+        const auto cache = ruvia::parse_cache_control(origin.request().headers());
+        EXPECT_EQ(cache.max_age(), 60U);
+        EXPECT_EQ(cache.min_fresh(), 15U);
+        EXPECT_TRUE(cache.no_transform());
     }
 }

@@ -123,8 +123,8 @@ std::optional<http_response_head_error> http2_engine::response_head_admission_er
     if (role_ != http_connection_role::server || !http2_remote_final_head_decoded(*stream) || stream->local_send().head_pending() == nullptr || (status.is_successful() && stream->tunnel().pending() != nullptr)) {
         return http_response_head_error::invalid_state;
     }
-    // RFC 9113 §8.4: a pushed response needs a slot under the client's
-    // SETTINGS_MAX_CONCURRENT_STREAMS.
+    // RFC 9113 §5.1.2 and §8.4.2: the first HEADERS (even interim) opens
+    // a reserved push and counts against the client's concurrency limit.
     if (stream->push_reservation() == http2_push_reservation::local && active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
         return http_response_head_error::peer_stream_limit_reached;
     }
@@ -705,12 +705,6 @@ std::variant<http2_request_head_event, http2_push_submit_error> http2_engine::su
     }
     if (peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
         return http2_push_submit_error::push_disabled;
-    }
-    // RFC 9113 §8.4: the client's SETTINGS_MAX_CONCURRENT_STREAMS bounds pushed
-    // responses. When no pushed stream could open now the promise is not made.
-    // Reserved promises do not count (§5.1.2); their response head waits for a slot.
-    if (active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
-        return http2_push_submit_error::stream_limit;
     }
     // A promise is a regular GET or HEAD request with an authority and no
     // content (RFC 9113 §8.4).

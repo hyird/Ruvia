@@ -544,27 +544,27 @@ ruvia::task<void> cold_with_reentrant_input(reentrant_frame_input input) {
     co_return;
 }
 
-struct sibling_drop_input final {
-    sibling_drop_input(payload_counter& resource, std::unique_ptr<ruvia::task<void>>& sibling) :
+struct task_drop_input final {
+    task_drop_input(payload_counter& resource, std::unique_ptr<ruvia::task<void>>& target) :
         payload_(1024, 's', &resource),
-        sibling_(&sibling) {}
-    sibling_drop_input(const sibling_drop_input&) = delete;
-    sibling_drop_input& operator=(const sibling_drop_input&) = delete;
-    sibling_drop_input(sibling_drop_input&& other) noexcept :
+        target_(&target) {}
+    task_drop_input(const task_drop_input&) = delete;
+    task_drop_input& operator=(const task_drop_input&) = delete;
+    task_drop_input(task_drop_input&& other) noexcept :
         payload_(std::move(other.payload_)),
-        sibling_(std::exchange(other.sibling_, nullptr)) {}
-    sibling_drop_input& operator=(sibling_drop_input&&) = delete;
-    ~sibling_drop_input() {
-        if (sibling_ != nullptr) {
-            sibling_->reset();
+        target_(std::exchange(other.target_, nullptr)) {}
+    task_drop_input& operator=(task_drop_input&&) = delete;
+    ~task_drop_input() {
+        if (target_ != nullptr) {
+            target_->reset();
         }
     }
 
     tracked_payload payload_;
-    std::unique_ptr<ruvia::task<void>>* sibling_;
+    std::unique_ptr<ruvia::task<void>>* target_;
 };
 
-ruvia::task<void> cold_with_sibling_drop(sibling_drop_input input) {
+ruvia::task<void> cold_with_task_drop(task_drop_input input) {
     if (input.payload_.empty()) {
         throw std::runtime_error("payload unexpectedly empty");
     }
@@ -632,6 +632,23 @@ TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
     scope.close();
     EXPECT_EQ(retired, 2);
     EXPECT_EQ(expired, 1);
+}
+
+TEST(Ruvia, scoped_operation_scope_close_allows_retiring_frame_to_drop_its_task) {
+    ruvia::operation_scope scope;
+    payload_counter resource;
+    int expired = 0;
+    std::size_t bytes_at_expire = std::numeric_limits<std::size_t>::max();
+    test_scoped_capability capability(scope, expired, &resource, &bytes_at_expire);
+    std::unique_ptr<ruvia::task<void>> operation;
+    operation = std::make_unique<ruvia::task<void>>(scope.attach(cold_with_task_drop(task_drop_input(resource, operation))));
+
+    scope.close();
+
+    EXPECT_EQ(operation, nullptr);
+    EXPECT_FALSE(scope.has_pending_operations());
+    EXPECT_EQ(expired, 1);
+    EXPECT_EQ(bytes_at_expire, 0U);
 }
 
 TEST(Ruvia, scoped_operation_close_and_join_releases_frame_before_expiring_capabilities) {
@@ -1153,7 +1170,7 @@ TEST(Ruvia, scoped_operation_join_rescans_after_frame_cleanup_drops_a_sibling) {
     test_scoped_capability capability(scope, expired_count, &resource, &bytes_at_expire);
     auto sibling = std::make_unique<ruvia::task<void>>(scope.attach(cold_with_payload(tracked_payload(1024, 'p', &resource))));
     const auto sibling_allocations = resource.live_allocations();
-    auto operation = scope.attach(cold_with_sibling_drop(sibling_drop_input(resource, sibling)));
+    auto operation = scope.attach(cold_with_task_drop(task_drop_input(resource, sibling)));
     EXPECT_EQ(resource.live_allocations(), 2 * sibling_allocations);
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);

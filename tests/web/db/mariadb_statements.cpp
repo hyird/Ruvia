@@ -869,6 +869,98 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_values) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view accent = "\xC3\xA9";
+        constexpr std::string_view latin1_accent = "\xE9";
+        const std::string wide = std::string(64, 'x') + "\xE6\xBC\xA2" + std::string(64, 'y') + "\xF0\x9F\x8C\x8D" + std::string(128, 'z');
+        constexpr std::array raw{std::byte{0}, std::byte{0xff}, std::byte{0x80}, std::byte{0}};
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_text (id INT PRIMARY KEY, "
+            "txt TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, "
+            "legacy VARCHAR(8) CHARACTER SET latin1 COLLATE latin1_bin, payload VARBINARY(8))");
+        constexpr std::string_view insert = "INSERT INTO prepared_text VALUES (?, ?, ?, ?)";
+        (void)co_await db.execute(insert, 0, wide, accent, byte_view(raw));
+        (void)co_await db.execute(insert, 1, std::string_view{}, std::string_view{}, byte_view{});
+        (void)co_await db.execute(insert, 2, nullptr, nullptr, nullptr);
+        (void)co_await db.execute(insert, 3, accent, accent, byte_view(raw));
+        constexpr std::string_view status = "SHOW SESSION STATUS LIKE 'Com_stmt_execute'";
+        const auto before = co_await db.query(status);
+
+        // A binary collation still denotes text, unlike VARBINARY. The
+        // long UTF-8 value also exceeds the stream's initial column buffer.
+        constexpr std::string_view select = "SELECT id, txt, legacy, payload FROM prepared_text WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 4> names{"id", "txt", "legacy", "payload"};
+        const auto check = [&](const db_row& row, int id, std::string_view expected_legacy, std::string_view expected_accent) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(row["id"].as<int>(), id);
+            if (id == 2) {
+                for (const auto name : {"txt", "legacy", "payload"}) {
+                    EXPECT_TRUE(row[name].is_null()) << name;
+                    EXPECT_FALSE(row[name].value()) << name;
+                    EXPECT_FALSE(row[name].bytes()) << name;
+                }
+                return;
+            }
+            EXPECT_EQ(row["txt"].type(), db_value_type::string);
+            const auto text = id == 0 ? std::string_view(wide) : expected_accent;
+            EXPECT_EQ(row["txt"].value(), id == 1 ? std::string_view{} : text);
+            EXPECT_EQ(row["legacy"].type(), db_value_type::string);
+            EXPECT_EQ(row["legacy"].value(), id == 1 ? std::string_view{} : expected_legacy);
+            EXPECT_EQ(row["payload"].type(), db_value_type::bytes);
+            const auto bytes = row["payload"].bytes();
+            EXPECT_TRUE(bytes && std::ranges::equal(*bytes, id == 1 ? byte_view{} : byte_view(raw)));
+        };
+        const auto check_results = [&](int first, std::string_view expected_legacy, std::string_view expected_accent) -> task<void> {
+            SCOPED_TRACE(first);
+            const auto rows = co_await db.query(select, first);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), static_cast<std::size_t>(4 - first));
+            for (std::size_t index = 0; index < rows.size(); ++index) {
+                check(rows[index], first + static_cast<int>(index), expected_legacy, expected_accent);
+            }
+            auto stream = co_await db.query_stream(select, first);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (int id = first; id < 4; ++id) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << id;
+                    break;
+                }
+                check(*row, id, expected_legacy, expected_accent);
+            }
+            if (stream.active()) {
+                EXPECT_FALSE(co_await stream.read());
+            }
+            EXPECT_FALSE(stream.active());
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        };
+        (void)co_await db.execute("SET character_set_results = utf8mb4");
+        co_await check_results(0, accent, accent);
+        co_await check_results(4, accent, accent);
+        co_await check_results(1, accent, accent);
+        (void)co_await db.execute("SET collation_connection = utf8mb4_bin, character_set_results = NULL");
+        co_await check_results(0, latin1_accent, accent);
+        (void)co_await db.execute("SET character_set_results = latin1");
+        co_await check_results(1, latin1_accent, latin1_accent);
+        (void)co_await db.execute("SET character_set_results = utf8mb4");
+        co_await check_results(0, accent, accent);
+
+        const auto after = co_await db.query(status);
+        EXPECT_EQ(before.size(), std::size_t{1});
+        EXPECT_EQ(after.size(), std::size_t{1});
+        if (before.size() == 1 && after.size() == 1) {
+            const auto start = before.front()[1].as<unsigned int>();
+            EXPECT_TRUE(start);
+            if (start) {
+                EXPECT_EQ(after.front()[1].as<unsigned int>(), *start + 12);  // Both modes for each of the six queries.
+            }
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strings) {
     using namespace ruvia;
     using namespace mariadb_statement_test;

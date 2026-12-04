@@ -263,16 +263,29 @@ struct file_validators final {
 
 [[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
     file_validators validators;
-    // RFC 9110 §8.8.2.1: use the same clamped timestamp on the wire and
-    // in date preconditions, including caller-supplied file metadata.
-    const auto response_seconds = std::time(nullptr);
+    // RFC 9110 §8.8.2.1: cap the advertised validator and the one used
+    // for preconditions at the response's actual Date when supplied.
+    std::optional<std::time_t> response_seconds;
+    if (const auto date = head.header("Date")) {
+        response_seconds = parse_http_date(*date);
+        // time_t maps a leap second to the following midnight. The previous
+        // representable second is the latest Last-Modified not after it.
+        if (response_seconds && !http_date_not_modified(*date, *response_seconds)) {
+            --*response_seconds;
+        }
+    }
+    if (!response_seconds) {
+        if (const auto now = std::time(nullptr); now != std::time_t{-1}) {
+            response_seconds = now;
+        }
+    }
     const auto supplied_last_modified = head.header("Last-Modified");
     if (supplied_last_modified) {
         validators.modified_seconds_ = parse_http_date(*supplied_last_modified);
-        if (response_seconds != std::time_t{-1} && validators.modified_seconds_ && *validators.modified_seconds_ > response_seconds) {
-            if (const auto date = format_http_date(response_seconds)) {
+        if (validators.modified_seconds_ && response_seconds && *validators.modified_seconds_ > *response_seconds) {
+            if (const auto date = format_http_date(*response_seconds)) {
                 head.header("Last-Modified", std::string_view(date->data(), date->size()));
-                validators.modified_seconds_ = response_seconds;
+                validators.modified_seconds_ = *response_seconds;
             }
         }
     }
@@ -289,11 +302,11 @@ struct file_validators final {
         validators.etag_ = validators.generated_etag_;
     }
 
-    if (supplied_last_modified || response_seconds == std::time_t{-1}) {
+    if (supplied_last_modified || !response_seconds) {
         return validators;
     }
-    const bool last_modified_is_actual = source_value.modified_seconds_ <= response_seconds;
-    const auto modified_seconds = last_modified_is_actual ? source_value.modified_seconds_ : response_seconds;
+    const bool last_modified_is_actual = source_value.modified_seconds_ <= *response_seconds;
+    const auto modified_seconds = last_modified_is_actual ? source_value.modified_seconds_ : *response_seconds;
     if (last_modified_is_actual && !source_value.precomputed_last_modified_.empty()) {
         validators.generated_last_modified_ = source_value.precomputed_last_modified_;
     } else if (const auto date = format_http_date(modified_seconds)) {

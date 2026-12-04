@@ -159,7 +159,13 @@ void task_frame_header::destroy_coroutine_frame() noexcept {
 
 void task_frame_header::retire_scoped_owner() noexcept {
     if (phase_ == scope_phase::running || phase_ == scope_phase::completing || phase_ == scope_phase::retiring) [[unlikely]] {
-        terminate_contract_violation();
+        if (phase_ != scope_phase::retiring || scope_ == nullptr || !scope_->on_bound_worker()) {
+            terminate_contract_violation();
+        }
+        // Scope-driven retirement pins the header and owns unlinking. Frame
+        // cleanup may drop the now-invalid handle without interrupting it.
+        dec_ref();
+        return;
     }
     if (phase_ == scope_phase::cold) {
         if (!scope_->on_bound_worker()) [[unlikely]] {

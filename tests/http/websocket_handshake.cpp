@@ -1092,6 +1092,34 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
     EXPECT_TRUE(closed && closed->close() && closed->close()->reason() == reason);
 }
 
+TEST(Ruvia, ws_server_acknowledges_client_extension_close_without_echoing_client_only_code) {
+    mask_source masks;
+    http_io_buffer client_input;
+    auto client_side = client(client_input, masks);
+    websocket_connection server;
+
+    // A client can report a required extension the server did not negotiate.
+    ASSERT_EQ(client_side.submit_close(websocket_close_code(1010), "permessage-deflate"), websocket_close_submit_status::accepted);
+    ASSERT_EQ(server.feed(drain(client_side)), websocket_feed_status::accepted);
+    const auto request = server.next_event();
+    ASSERT_TRUE(request && request->close());
+    EXPECT_EQ(request->close()->close_code(), 1010);
+    EXPECT_EQ(request->close()->reason(), "permessage-deflate");
+
+    // The server must acknowledge Close but does not use the client-only code.
+    ASSERT_EQ(server.output_plan().bytes(), std::string_view("\x88\x00", 2));
+    EXPECT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    ASSERT_EQ(client_side.feed(drain(server)), websocket_feed_status::accepted);
+    server.commit_transport_end();
+    const auto reply = client_side.next_event();
+    ASSERT_TRUE(reply && reply->close());
+    EXPECT_EQ(reply->close()->close_code(), 1005);
+    EXPECT_TRUE(reply->close()->reason().empty());
+    EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
+    client_side.notify_transport_eof();
+    EXPECT_EQ(client_side.output_plan().disposition(), websocket_transport_disposition::end_transport);
+}
+
 TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages) {
     websocket_deflate_codecs shared;
     for (int server_window = 8; server_window <= 15; ++server_window) {
@@ -1611,6 +1639,85 @@ TEST(Ruvia, ws_public_submit_frame_sends_fragments_and_whole_messages) {
             "cd");
     const auto binary = receiver.next_event();
     EXPECT_TRUE(binary && binary->message() && binary->message()->payload() == "z");
+}
+
+TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) {
+    for (const bool masked : {false, true}) {
+        SCOPED_TRACE(masked);
+        mask_source masks;
+        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_connection server;
+        auto& sender = masked ? client_side : server;
+        auto& receiver = masked ? server : client_side;
+        const auto transfer = [&](unsigned first_byte, std::size_t payload_size) {
+            const auto wire = drain(sender);
+            ASSERT_EQ(wire.size(), 2U + (masked ? 4U : 0U) + payload_size);
+            EXPECT_EQ(static_cast<unsigned char>(wire[0]), first_byte);
+            EXPECT_EQ(static_cast<unsigned char>(wire[1]), (masked ? 0x80U : 0U) | payload_size);
+            // A masked empty frame still needs all four mask-key bytes.
+            ASSERT_EQ(receiver.feed(std::string_view(wire).substr(0, wire.size() - 1)), websocket_feed_status::accepted);
+            EXPECT_FALSE(receiver.next_event());
+            ASSERT_EQ(receiver.feed(std::string_view(wire).substr(wire.size() - 1)), websocket_feed_status::accepted);
+        };
+
+        for (const auto opcode : {websocket_opcode::text, websocket_opcode::binary}) {
+            ASSERT_EQ(sender.submit_frame(opcode, std::string_view{}), websocket_frame_submit_status::accepted);
+            ASSERT_NO_FATAL_FAILURE(transfer(0x80U | static_cast<unsigned>(opcode), 0));
+            const auto empty = receiver.next_event();
+            ASSERT_TRUE(empty && empty->message());
+            EXPECT_EQ(empty->message()->opcode(), opcode);
+            EXPECT_TRUE(empty->message()->payload().empty());
+        }
+
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::text, std::string_view{}, {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x01, 0));
+        EXPECT_FALSE(receiver.next_event());
+        EXPECT_TRUE(receiver.message_pending());
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::text, std::string_view{}), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x80, 0));
+        const auto empty = receiver.next_event();
+        ASSERT_TRUE(empty && empty->message());
+        EXPECT_TRUE(empty->message()->text());
+        EXPECT_TRUE(empty->message()->payload().empty());
+        EXPECT_FALSE(receiver.message_pending());
+
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::text, "\xF0", {.final_ = false}), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x01, 1));
+        EXPECT_FALSE(receiver.next_event());
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::ping, "p"), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x89, 1));
+        const auto ping = receiver.next_event();
+        ASSERT_TRUE(ping && ping->ping());
+        EXPECT_EQ(ping->ping()->payload(), "p");
+        EXPECT_TRUE(receiver.message_pending());
+        const auto pong_wire = drain(receiver);
+        ASSERT_GE(pong_wire.size(), 2U);
+        EXPECT_EQ(static_cast<unsigned char>(pong_wire[1]), masked ? 0x01U : 0x81U);
+        ASSERT_EQ(sender.feed(pong_wire), websocket_feed_status::accepted);
+        const auto pong = sender.next_event();
+        ASSERT_TRUE(pong && pong->pong());
+        EXPECT_EQ(pong->pong()->payload(), "p");
+
+        for (const auto part : {std::string_view("\x9F"), std::string_view{}, std::string_view("\x99")}) {
+            ASSERT_EQ(sender.submit_frame(websocket_opcode::text, part, {.final_ = false}), websocket_frame_submit_status::accepted);
+            ASSERT_NO_FATAL_FAILURE(transfer(0x00, part.size()));
+            EXPECT_FALSE(receiver.next_event());
+        }
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::pong, "q"), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x8A, 1));
+        const auto unsolicited = receiver.next_event();
+        ASSERT_TRUE(unsolicited && unsolicited->pong());
+        EXPECT_EQ(unsolicited->pong()->payload(), "q");
+        EXPECT_EQ(receiver.output_plan().size(), 0U);
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::text, "\x82"), websocket_frame_submit_status::accepted);
+        ASSERT_NO_FATAL_FAILURE(transfer(0x80, 1));
+        const auto text = receiver.next_event();
+        ASSERT_TRUE(text && text->message());
+        EXPECT_TRUE(text->message()->text());
+        EXPECT_EQ(text->message()->payload(), "\xF0\x9F\x99\x82");
+        EXPECT_FALSE(receiver.message_pending());
+        EXPECT_FALSE(receiver.next_event());
+    }
 }
 
 TEST(Ruvia, ws_public_client_rejects_masked_server_and_oversized_message) {

@@ -1645,9 +1645,8 @@ TEST(Ruvia, http2_locally_synthesized_push_has_no_received_pseudo_header_order) 
     }
 }
 
-TEST(Ruvia, http2_request_path_rejects_empty_and_defers_scheme_validation_to_finish) {
-    // RFC 9113 §8.3.1: :path must be non-empty on wire; non-http(s) schemes
-    // accept non-origin-form :path in finish_request_head.
+TEST(Ruvia, http2_non_http_request_path_accepts_opaque_and_empty_values) {
+    // RFC 9113 §8.3.1: non-HTTP(S) schemes can use non-origin-form or empty :path.
     {
         auto server = ruvia::http2_connection::server();
         std::string block;
@@ -1663,17 +1662,20 @@ TEST(Ruvia, http2_request_path_rejects_empty_and_defers_scheme_validation_to_fin
         EXPECT_EQ(head->request_view().path_, "opaque-path");
     }
     {
+        ruvia::test::output_relay relay;
+        auto client = ruvia::http2_connection::client();
         auto server = ruvia::http2_connection::server();
-        std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "custom");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-        ruvia::hpack_encoder::encode_header(block, ":path", "");
-        auto wire = opening_wire();
-        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
-        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
-        EXPECT_FALSE(take_request_head(server).has_value());
-        EXPECT_TRUE(server.stream_aborted(1));
+        relay.transfer(client, server);
+        relay.transfer(server, client);
+        relay.transfer(client, server);
+        const auto submitted = client.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        relay.transfer(client, server);
+        const auto head = take_request_head(server);
+        ASSERT_TRUE(head.has_value());
+        const auto request = head->build_request();
+        EXPECT_TRUE(request.path().empty());
+        EXPECT_EQ(request.authority(), "example.test");
     }
 }
 

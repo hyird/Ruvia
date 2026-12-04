@@ -1,5 +1,6 @@
 #include "ruvia/redis_executor.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -340,16 +341,23 @@ void require_positive_redis_ttl(duration_type ttl, const char* message) {
     return detail::make_owned_redis_command(std::span<const std::string_view>(args.data(), count));
 }
 
+[[nodiscard]] std::optional<std::chrono::milliseconds> redis_block_wire_delay(redis_block_wait wait) noexcept {
+    if (const auto duration = wait.duration(); duration.has_value()) {
+        // Redis adds its wall-clock epoch milliseconds to the relative wait.
+        // Reserve half the signed range for that clock, without assuming it
+        // agrees with the client's; zero must remain reserved for infinity.
+        constexpr std::chrono::milliseconds limit{(std::numeric_limits<std::int64_t>::max)() / 2};
+        return std::min(*duration, limit);
+    }
+    return std::nullopt;
+}
+
 // The server-side wait starts when the command is written, so the reply
 // deadline is armed at write time: slot acquisition and a lazy connect must not
 // consume the block window. The grace covers the reply's network latency.
 [[nodiscard]] std::optional<timeout_duration> redis_block_reply_timeout(const operation_options& options, redis_block_wait wait) {
-    if (const auto duration = wait.duration(); duration.has_value()) {
-        constexpr auto grace = std::chrono::seconds(1);
-        if (*duration > std::chrono::milliseconds::max() - grace) {
-            return std::chrono::milliseconds::max();
-        }
-        return *duration + grace;
+    if (const auto duration = redis_block_wire_delay(wait); duration.has_value()) {
+        return *duration + std::chrono::seconds(1);
     }
     detail::require_bounded_redis_wait(options, "infinite redis block requires a stop_token or finite operation timeout");
     return std::nullopt;
@@ -1222,7 +1230,7 @@ redis_owned_command redis_blocking_pop_args(std::string_view command, std::span<
     // Seconds with millisecond precision: digits, '.', three fraction digits.
     std::array<char, max_decimal_size + 4> timeout_scratch{};
     std::string_view timeout_text = "0";
-    if (const auto duration = wait.duration(); duration.has_value()) {
+    if (const auto duration = redis_block_wire_delay(wait); duration.has_value()) {
         const auto milliseconds = duration->count();
         const auto seconds_text = format_decimal(std::span<char, max_decimal_size>(timeout_scratch.data(), max_decimal_size), milliseconds / 1000);
         auto len = seconds_text.size();
@@ -1259,11 +1267,10 @@ redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> str
         count_text = format_decimal(count_scratch, options.count_->value());
     }
     std::array<char, max_decimal_size> block_scratch{};
-    std::string_view block_text = "0";
+    std::string_view block_text;
     if (options.block_.has_value()) {
-        if (const auto duration = options.block_->duration(); duration.has_value()) {
-            block_text = format_decimal(block_scratch, static_cast<std::int64_t>(duration->count()));
-        }
+        const auto delay = redis_block_wire_delay(*options.block_).value_or(std::chrono::milliseconds::zero());
+        block_text = format_decimal(block_scratch, static_cast<std::int64_t>(delay.count()));
     }
     return encode_redis_command([&](const auto& emit) {
         emit("XREAD");
@@ -1304,11 +1311,10 @@ redis_owned_command redis_xread_group_args(std::string_view group, std::string_v
         count_text = format_decimal(count_scratch, options.count_->value());
     }
     std::array<char, max_decimal_size> block_scratch{};
-    std::string_view block_text = "0";
+    std::string_view block_text;
     if (options.block_.has_value()) {
-        if (const auto duration = options.block_->duration(); duration.has_value()) {
-            block_text = format_decimal(block_scratch, static_cast<std::int64_t>(duration->count()));
-        }
+        const auto delay = redis_block_wire_delay(*options.block_).value_or(std::chrono::milliseconds::zero());
+        block_text = format_decimal(block_scratch, static_cast<std::int64_t>(delay.count()));
     }
     return encode_redis_command([&](const auto& emit) {
         emit("XREADGROUP");

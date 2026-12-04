@@ -141,6 +141,9 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     const utc_microseconds modern = sys_days(year{2024} / 2 / 29) + microseconds{123456};
     const utc_microseconds historical = sys_days(year{1900} / 1 / 1) + microseconds{123456};
+    const utc_microseconds before_epoch = utc_microseconds{} - microseconds{1};
+    const utc_microseconds first_ad = sys_days(year{1} / 1 / 1) + microseconds{123456};
+    const utc_microseconds last_four_digit = sys_days(year{9999} / 12 / 31) + days{1} - microseconds{1};
     constexpr std::string_view text = "\\x00805cff \xc3\xa9";
     std::vector<std::byte> binary(130, std::byte{0xff});
     binary[0] = std::byte{0};
@@ -148,16 +151,35 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
     binary[2] = std::byte{0x5c};
     constexpr auto big = std::numeric_limits<std::uint64_t>::max();
     const decimal exact("-1234567890.123456789");
-    constexpr std::string_view sql = "SELECT $1::text::timestamp AS plain, $1::text::timestamptz AS zoned, $2::numeric AS big, $3::float8 AS real, $4::text AS text, $5 AS binary, NULL::bytea AS missing, ''::bytea AS empty, $6::numeric AS exact";
+    constexpr std::string_view sql = "SELECT $1::timestamp AS plain, $2::timestamptz AS zoned, $3::date AS day, $4::numeric AS big, $5::float8 AS real, $6::text AS text, $7 AS binary, NULL::bytea AS missing, ''::bytea AS empty, $8::numeric AS exact";
+
+    struct temporal_case final {
+        utc_microseconds timestamp_;
+        civil_date date_;
+        std::string_view zoned_text_;
+    };
+    const std::array kolkata{
+        temporal_case{modern, year{2024} / 2 / 29, "2024-02-29 05:30:00.123456+05:30"},
+        temporal_case{historical, year{1900} / 1 / 1, "1900-01-01 05:21:10.123456+05:21:10"},
+        temporal_case{before_epoch, year{1969} / 12 / 31, "1970-01-01 05:29:59.999999+05:30"},
+        temporal_case{last_four_digit, year{9999} / 12 / 31, "10000-01-01 05:29:59.999999+05:30"},
+    };
+    const temporal_case st_johns{first_ad, year{1} / 1 / 1, "0001-12-31 20:29:08.123456-03:30:52 BC"};
 
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = seconds(5)});
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET bytea_output = 'hex'");
         (void)co_await db.execute("SET TIME ZONE 'Asia/Kolkata'");
-        const auto check = [&](const db_row& row, utc_microseconds expected) {
-            EXPECT_EQ(row["plain"].as<utc_microseconds>(), expected);
-            EXPECT_EQ(row["zoned"].as<utc_microseconds>(), expected);
+        const auto check = [&](const db_row& row, const temporal_case& expected) {
+            EXPECT_EQ(row["day"].as<civil_date>(), expected.date_);
+            EXPECT_EQ(row["plain"].as<utc_microseconds>(), expected.timestamp_);
+            EXPECT_EQ(row["plain"].as<utc_milliseconds>(), floor<milliseconds>(expected.timestamp_));
+            EXPECT_EQ(row["plain"].as<ruvia::utc_seconds>(), floor<seconds>(expected.timestamp_));
+            EXPECT_EQ(row["zoned"].value(), expected.zoned_text_);
+            EXPECT_EQ(row["zoned"].as<utc_microseconds>(), expected.timestamp_);
+            EXPECT_EQ(row["zoned"].as<utc_milliseconds>(), floor<milliseconds>(expected.timestamp_));
+            EXPECT_EQ(row["zoned"].as<ruvia::utc_seconds>(), floor<seconds>(expected.timestamp_));
             EXPECT_EQ(row["big"].as<std::uint64_t>(), big);
             EXPECT_EQ(row["real"].as<double>(), -1.25);
             EXPECT_EQ(row["exact"].as<decimal>(), exact);
@@ -171,24 +193,43 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
             const auto empty = row["empty"].bytes();
             EXPECT_TRUE(empty && empty->empty());
         };
-        // One connection: unprepared, prepared, then a cache hit.
-        for (const auto expected : {modern, historical, historical}) {
-            const auto rows = co_await db.query(sql, expected, big, -1.25, text, byte_view(binary), exact);
+        for (const auto& expected : kolkata) {
+            const auto rows = co_await db.query(sql, expected.timestamp_, expected.timestamp_, expected.date_, big, -1.25, text, byte_view(binary), exact);
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 check(rows.front(), expected);
             }
         }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
 
         (void)co_await db.execute("SET TIME ZONE 'America/St_Johns'");
         (void)co_await db.execute("SET bytea_output = 'escape'");
-        auto stream = co_await db.query_stream(sql, historical, big, -1.25, text, byte_view(binary), exact);
+        const auto st_johns_rows = co_await db.query(sql, st_johns.timestamp_, st_johns.timestamp_, st_johns.date_, big, -1.25, text, byte_view(binary), exact);
+        EXPECT_EQ(st_johns_rows.size(), 1U);
+        if (!st_johns_rows.empty()) {
+            check(st_johns_rows.front(), st_johns);
+        }
+
+        auto stream = co_await db.query_stream(sql, st_johns.timestamp_, st_johns.timestamp_, st_johns.date_, big, -1.25, text, byte_view(binary), exact);
         const auto row = co_await stream.read();
         EXPECT_TRUE(row);
         if (row) {
-            check(*row, historical);
+            check(*row, st_johns);
         }
         EXPECT_FALSE(co_await stream.read());
+
+        const auto era_rows = co_await db.query("SELECT TIMESTAMPTZ '0001-02-29 12:00:00+00 BC' AS leap, TIMESTAMPTZ '0002-01-02 00:00:00+00 BC' AS past, TIMESTAMPTZ '10000-01-02 00:00:00+00' AS future");
+        EXPECT_EQ(era_rows.size(), 1U);
+        if (!era_rows.empty()) {
+            const auto& era = era_rows.front();
+            EXPECT_EQ(era["leap"].as<utc_microseconds>(), sys_days{year{0} / 2 / 29} + hours{12});
+            EXPECT_THROW((void)era["past"].as<utc_microseconds>(), conversion_error);
+            EXPECT_THROW((void)era["future"].as<utc_microseconds>(), conversion_error);
+        }
     });
 }
 

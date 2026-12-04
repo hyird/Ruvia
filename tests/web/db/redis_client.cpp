@@ -2,10 +2,12 @@
 
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <initializer_list>
 #include <istream>
@@ -241,6 +243,175 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
         co_await expect_cancelled(cancelled.xread(streams, {.block_ = huge_wait}));
         co_await expect_cancelled(cancelled.xread_group("workers", "consumer", streams, {.block_ = huge_wait}));
         co_await expect_cancelled(cancelled.command("BLPOP", "queue", "0"));
+    });
+}
+
+template <typename exercise_type>
+void with_live_redis_commands(exercise_type exercise) {
+    const auto* port_text = std::getenv("RUVIA_REDIS_COMMANDS_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    ruvia::redis_config config;
+    config.port_ = port;
+    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
+    config.pool_size_per_worker_ = 1;
+    config.blocking_pool_size_per_worker_ = 1;
+    config.command_timeout_ = std::chrono::seconds(1);
+    ruvia::redis_client client(worker.loop(), config);
+    ruvia::test::drive_backend_client(worker, client, exercise);
+}
+
+TEST(Ruvia, redis_list_commands_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view other = "ruvia:list:other";
+        constexpr std::string_view queue = "ruvia:list:queue";
+        constexpr std::string_view traffic = "ruvia:list:traffic";
+        constexpr std::string_view missing = "ruvia:list:missing";
+        constexpr std::string_view binary("a\0b", 3);
+        const std::optional<std::string> empty("");
+        const auto wait = ruvia::redis_block_wait::for_duration(25ms);
+        const auto indefinite = ruvia::redis_block_wait::indefinitely();
+        (void)co_await redis.del("", other, queue, traffic, missing);
+
+        EXPECT_EQ(co_await redis.rpush("", binary), 1);
+        EXPECT_EQ(co_await redis.lpush("", std::string_view{}), 2);
+        EXPECT_EQ(co_await redis.lrange("", 0, -1), (std::vector<std::string>{"", std::string(binary)}));
+        EXPECT_EQ(co_await redis.lpop(""), empty);
+        EXPECT_EQ(co_await redis.rpop(""), std::optional<std::string>(binary));
+        EXPECT_FALSE((co_await redis.lpop("")).has_value());
+        EXPECT_EQ(co_await redis.lpush("", "tail"), 1);
+        EXPECT_EQ(co_await redis.rpush("", ""), 2);
+        EXPECT_EQ(co_await redis.rpop(""), empty);
+        EXPECT_EQ(co_await redis.lpop(""), std::optional<std::string>("tail"));
+        EXPECT_FALSE((co_await redis.rpop("")).has_value());
+
+        // Redis scans the supplied keys left to right even for BRPOP; only
+        // the end of the chosen list changes.
+        EXPECT_EQ(co_await redis.rpush(other, "other-left"), 1);
+        EXPECT_EQ(co_await redis.rpush(other, ""), 2);
+        EXPECT_EQ(co_await redis.rpush("", ""), 1);
+        EXPECT_EQ(co_await redis.rpush("", binary), 2);
+        const std::array<std::string_view, 3> left_keys{missing, "", other};
+        const std::array<std::string_view, 3> right_keys{missing, other, ""};
+        const auto left = co_await redis.blpop(left_keys, wait);
+        EXPECT_TRUE(left && left->key().empty() && left->value().empty());
+        const auto right = co_await redis.brpop(right_keys, wait);
+        EXPECT_TRUE(right && right->key() == other && right->value().empty());
+        const auto left_remaining = co_await redis.blpop(left_keys, wait);
+        EXPECT_TRUE(left_remaining && left_remaining->key().empty() && left_remaining->value() == binary);
+        const auto right_remaining = co_await redis.brpop(left_keys, wait);
+        EXPECT_TRUE(right_remaining && right_remaining->key() == other && right_remaining->value() == "other-left");
+        EXPECT_FALSE((co_await redis.blpop(left_keys, wait)).has_value());
+        EXPECT_FALSE((co_await redis.brpop(right_keys, wait)).has_value());
+
+        // The public finite wait accepts the saturated millisecond duration;
+        // Redis must still accept the command and pop an immediately ready item.
+        const auto saturated_wait = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds::max());
+        const auto bounded = redis.with_options({.timeout_ = 3s});
+        EXPECT_EQ(co_await redis.rpush(queue, binary), 1);
+        const auto saturated_left = co_await bounded.blpop(queue, saturated_wait);
+        EXPECT_TRUE(saturated_left && saturated_left->key() == queue && saturated_left->value() == binary);
+        EXPECT_EQ(co_await redis.lpush(queue, ""), 1);
+        const auto saturated_right = co_await bounded.brpop(queue, saturated_wait);
+        EXPECT_TRUE(saturated_right && saturated_right->key() == queue && saturated_right->value().empty());
+
+        const auto wait_for_blocked_clients = [&](std::string_view field) -> ruvia::task<bool> {
+            const auto deadline = std::chrono::steady_clock::now() + 1s;
+            do {
+                if ((co_await redis.info("clients")).find(field) != std::string::npos) {
+                    co_return true;
+                }
+                (void)co_await ruvia::sleep_for(connected.worker(), 5ms);
+            } while (std::chrono::steady_clock::now() < deadline);
+            co_return false;
+        };
+        constexpr std::string_view blocked = "\r\nblocked_clients:1\r\n";
+        constexpr std::string_view unblocked = "\r\nblocked_clients:0\r\n";
+
+        ruvia::stop_source cancellation;
+        ruvia::task_scope cancelling(connected.worker());
+        const auto cancelled_pop = [&]() -> ruvia::task<void> {
+            std::optional<std::error_code> code;
+            try {
+                (void)co_await redis.with_options({.timeout_ = 3s, .stop_token_ = cancellation.token()}).blpop(queue, indefinite);
+            } catch (const ruvia::redis_error& failure) {
+                code = failure.code();
+            }
+            EXPECT_EQ(code, ruvia::backend_error_code::cancelled);
+        };
+        const auto run_while_blocked = [&]() -> ruvia::task<void> {
+            EXPECT_TRUE(co_await wait_for_blocked_clients(blocked));
+            for (int i = 0; i < 16; ++i) {
+                const auto value = std::to_string(i);
+                EXPECT_EQ(co_await redis.rpush(traffic, value), 1);
+                EXPECT_EQ(co_await redis.lpop(traffic), std::optional<std::string>(value));
+            }
+            cancellation.request_stop();
+        };
+        cancelling.spawn(cancelled_pop());
+        cancelling.spawn(run_while_blocked());
+        co_await cancelling.join();
+        EXPECT_TRUE(co_await wait_for_blocked_clients(unblocked));
+
+        ruvia::task_scope waking(connected.worker());
+        const auto wake_pop = [&]() -> ruvia::task<void> {
+            const auto value = co_await redis.with_options({.timeout_ = 3s}).brpop(queue, indefinite);
+            EXPECT_TRUE(value && value->key() == queue && value->value() == binary);
+        };
+        const auto push_after_block = [&]() -> ruvia::task<void> {
+            EXPECT_TRUE(co_await wait_for_blocked_clients(blocked));
+            EXPECT_EQ(co_await redis.lpush(queue, binary), 1);
+        };
+        waking.spawn(wake_pop());
+        waking.spawn(push_after_block());
+        co_await waking.join();
+        EXPECT_FALSE((co_await redis.rpop(queue)).has_value());
+    });
+}
+
+TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr std::string_view stream = "ruvia:stream:saturated-block";
+        constexpr std::string_view entry_id = "1-0";
+        constexpr std::string_view group = "readers";
+        const auto redis = connected.redis().with_options({.timeout_ = 3s});
+        (void)co_await redis.del(stream);
+        const auto appended = co_await redis.command("XADD", stream, entry_id, "body", "ready");
+        EXPECT_EQ(appended.string(), entry_id);
+        const auto created = co_await redis.command("XGROUP", "CREATE", stream, group, "0-0");
+        EXPECT_EQ(created.string(), "OK");
+
+        const auto expect_ready = [stream, entry_id](const std::optional<std::vector<ruvia::redis_stream_read_result>>& result) {
+            ASSERT_TRUE(result.has_value());
+            ASSERT_EQ(result->size(), std::size_t{1});
+            const auto& messages = result->front();
+            EXPECT_EQ(messages.stream(), stream);
+            ASSERT_EQ(messages.entries().size(), std::size_t{1});
+            EXPECT_EQ(messages.entries().front().id(), entry_id);
+            const auto fields = messages.entries().front().fields();
+            ASSERT_EQ(fields.size(), std::size_t{1});
+            EXPECT_EQ(fields.front().key(), "body");
+            EXPECT_EQ(fields.front().value(), "ready");
+        };
+        const auto wait = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds::max());
+        const std::array from_start{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = "0-0"}};
+        const std::array undelivered{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = ">"}};
+        EXPECT_NO_THROW(expect_ready(co_await redis.xread(from_start, {.block_ = wait})));
+        EXPECT_NO_THROW(expect_ready(co_await redis.xread_group(group, "consumer", undelivered, {.block_ = wait})));
+        EXPECT_EQ(co_await redis.del(stream), 1);
     });
 }
 

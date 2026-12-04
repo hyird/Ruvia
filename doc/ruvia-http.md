@@ -7963,7 +7963,7 @@ enum class http2_push_submit_error : std::uint8_t {
 | --- | --- |
 | `invalid_state` | 无法在此连接或关联流上推送：非服务端、尚未收到对端 SETTINGS、连接已不处于打开状态（如已失败或终止）、已收到对端 GOAWAY，或关联流不存在/已放弃 |
 | `push_disabled` | 对端（客户端）`SETTINGS_ENABLE_PUSH` 为 0 |
-| `stream_limit` | 已打开的推送流达到对端 `SETTINGS_MAX_CONCURRENT_STREAMS`（含为 0），或本端无法再分配承诺流；不发送 PUSH_PROMISE |
+| `stream_limit` | 本端无法再分配承诺流；不发送 PUSH_PROMISE |
 | `invalid_request` | 承诺请求不是带 authority、无内容的常规 GET 或 HEAD |
 
 ### 11.4 `"ruvia/http2_connection.h"`
@@ -8331,6 +8331,7 @@ public:
 
 - `available_request_streams(local_limit)`：某一时刻可用的客户端请求流数，不预留；把 `local_limit` 限制在协议核心与对端 SETTINGS 上限之内；服务端或不可用的客户端连接返回 0。
 - `submit_request_head(request)`：打开请求流，由 HTTP/2 分配并返回流号。`request.kind()`（见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)）选择请求形态（RFC 9113 §8.3、§8.5，RFC 8441）：常规请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；Extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于常规请求。字段在返回前编码并复制，调用方可随即释放输入。成功的提交租给所有者直到其终结事件或 `submit_reset()`。失败分支从不是 `accepted`：服务端为 `invalid_state`；连接不再接纳新请求为 `closed`；无空位为 `peer_stream_limit_reached` / `local_stream_capacity_reached`；对端 SETTINGS 未启用 Extended CONNECT 为 `peer_capability_unavailable`；HTTP/2 无法承载的首部为 `invalid_message`。
+  - 常规请求的非 HTTP(S) URI 可带存在但为空的 `:path`；HTTP(S) 的 `:path` 仍不得为空（RFC 9113 §8.3.1）。
 - `submit_websocket_request_head(negotiation, scheme, authority, target, headers, source)`：RFC 8441 `:protocol websocket` 的 Extended CONNECT，等价于以协商中的 `Sec-WebSocket-*` 请求字段加应用首部调用 `submit_request_head()`，结果相同。最终响应头用 `validate_extended_connect_websocket_client_response()`（[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。
 - `finish_request(stream_id, trailers)`：所有源字节都已被消费后调用；Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；请求内容未打开的流抛 `std::logic_error`。
 - `release_request_content(stream_id)`：在未收到 `100 (Continue)` 时放行以 `Expect: 100-continue` 暂扣的请求内容，返回 `http_request_content_release_status`（见 [`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)）。流式客户端请求中，响应 END_STREAM 只关闭接收半边；即使已收到 `message_end`，也必须结束或显式复位请求发送半边。
@@ -8356,7 +8357,7 @@ DATA 提交（双角色）：
   - 两种最终头提交都以 `invalid_message` 拒绝连接专用字段（RFC 9113 §8.2.2），唯一例外是值恰为 `chunked` 的 `Transfer-Encoding`（忽略 OWS 与 ASCII 大小写）：它是 HTTP/1 也会替换的分帧提示，HTTP/2 写入器将其省略。重复的 `Priority` 字段合成一个结构化字段字典，合法的响应参数覆盖对应的请求调度值。
 - `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 返回 `invalid_message`；无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
 - `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（请求内容、响应内容或已建立隧道），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
-- `submit_push_request(associated_stream_id, request)`：服务端推送（RFC 9113 §8.4）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。已打开的推送流达到对端 `SETTINGS_MAX_CONCURRENT_STREAMS`（包括为 0）时返回 `stream_limit` 且不发送 PUSH_PROMISE；预留状态的承诺不计入（§5.1.2），之后其响应头找不到空位时得到 `http_response_head_error::peer_stream_limit_reached`。成功时提交承诺并返回用于产生其响应的独立服务端请求头 `http2_request_head_event`；取消未应答的承诺使用 `submit_reset()`。
+- `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则临时头返回 `peer_capability_unavailable`、最终头返回 `peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 `http2_request_head_event`；取消未应答的承诺使用 `submit_reset()`。
 
 控制帧与通告：
 
@@ -9906,6 +9907,8 @@ public:
 | `close()` | `websocket_close_event` | 收到对端 Close；`close_code()` 为整数状态码，对端未带状态码时为本地哨兵 `1005`（RFC 6455 §7.1.5，§7.4.1 禁止其上网），因此不能未经 `websocket_close_code` 检查直接用于发送；`reason()` 为 UTF-8 原因 |
 | `protocol_error()` | `websocket_protocol_error_event` | 输入违反协议；`close_code()` 为本端已排队发送的 Close 码（`1002`、`1007` 或 `1009`，对应 `termination()`） |
 | `transport_end()` | `websocket_transport_end_event` | 连接已到传输结束阶段（关闭握手完成、EOF 或终止），驱动应按 `output_plan()` 收尾 |
+
+服务端收到客户端专用关闭码 `1010` 时，仍发布其状态码和原因，但自动应答为空 Close，不回显 `1010`（[RFC 6455 §7.4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1)）。
 
 访问器返回的指针借用事件对象，只允许左值调用（右值重载删除）。事件可复制、移动构造，不可赋值。负载与原因视图借用驱动的输入或消息重组存储：下一次 `next_event()`、`feed()` 或向借用输入缓冲追加数据都可能使其失效。
 
