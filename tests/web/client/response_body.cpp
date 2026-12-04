@@ -797,6 +797,74 @@ TEST(Ruvia, http1_buffered_request_exposes_identity_body_before_response_end) {
     }
 }
 
+TEST(Ruvia, http1_client_keeps_encoded_head_metadata_and_reuses_connection) {
+    using ruvia::http_client_test::http_client_pool_test::run_against;
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket socket(io);
+    origin.watch(socket);
+    constexpr std::size_t body_limit = 16;
+    const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "selected representation", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(encoded.has_value());
+    ASSERT_GT(encoded->size(), body_limit);
+    const auto wire_length = std::to_string(encoded->size());
+    // RFC 9110 §§8.6, 9.3.2: these fields describe the selected GET
+    // representation, even though the HEAD response ends at the blank line.
+    const auto head_reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + wire_length + "\r\n\r\n";
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+        origin.stop_accepting();
+        constexpr std::array<std::string_view, 3> request_lines{"GET /before HTTP/1.1\r\n", "HEAD /encoded HTTP/1.1\r\n", "GET /after HTTP/1.1\r\n"};
+        const std::array<std::string_view, 3> replies{
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nbefore",
+            head_reply,
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nafter"
+        };
+        std::string input;
+        for (std::size_t index = 0; index < replies.size(); ++index) {
+            const auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with(request_lines[index])) << input;
+            input.erase(0, head_size);
+            co_await asio::async_write(socket, asio::buffer(replies[index]), asio::use_awaitable);
+        }
+    };
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .decode_content_ = true, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2), .max_response_bytes_ = body_limit});
+    ruvia::task_scope requests(worker.handle_);
+    origin.start(serve());
+    const auto operation = [&]() -> ruvia::task<void> {
+        auto before = co_await client.ref().get("/before").send();
+        const auto before_body = co_await before.collect_body();
+        EXPECT_EQ(before_body.text(), "before");
+        const auto connection_id = before.connection_info().id_;
+
+        auto head = co_await client.ref().head("/encoded").send();
+        EXPECT_EQ(head.status().value(), std::uint16_t{200});
+        EXPECT_EQ(head.protocol_version(), ruvia::http_protocol_version::http11);
+        EXPECT_EQ(head.framing(), ruvia::http_client_response_framing::none);
+        EXPECT_EQ(head.content_length(), std::optional<std::uint64_t>{encoded->size()});
+        EXPECT_EQ(head.header("Content-Length"), std::optional<std::string_view>{wire_length});
+        EXPECT_EQ(head.header("Content-Encoding"), std::optional<std::string_view>{"gzip"});
+        EXPECT_TRUE(head.body().complete());
+        EXPECT_TRUE(head.connection_info().reused_);
+        EXPECT_EQ(head.connection_info().id_, connection_id);
+
+        // The peer sends nothing after the HEAD fields until this GET arrives.
+        // Keep the HEAD response alive without reading or discarding its body.
+        auto after = co_await client.ref().get("/after").send();
+        const auto after_body = co_await after.collect_body();
+        EXPECT_EQ(after_body.text(), "after");
+        EXPECT_TRUE(after.connection_info().reused_);
+        EXPECT_EQ(after.connection_info().id_, connection_id);
+        EXPECT_FALSE((co_await head.body().read()).has_value());
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

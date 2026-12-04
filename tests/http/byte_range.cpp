@@ -10,6 +10,8 @@
 #include <utility>
 
 #include "ruvia/http_range.h"
+#include "ruvia/http_representation.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
 TEST(RuviaHttpPublicApi, strict_byte_ranges_content_range_and_streaming_slicer) {
@@ -445,4 +447,52 @@ TEST(RuviaHttpPublicApi, empty_representations_still_validate_the_entire_range_s
         EXPECT_TRUE(parsed.ignored()) << value;
         EXPECT_FALSE(parsed.unsatisfiable()) << value;
     }
+}
+
+TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exact_wire_lengths) {
+    using namespace std::string_view_literals;
+    constexpr auto payload =
+        "A\0\xff"
+        "B\r\n\x80Z"sv;
+    constexpr auto media_type = "application/octet-stream"sv;
+    constexpr auto boundary = "binary-parts"sv;
+    constexpr ruvia::http_selected_representation_metadata representation{.length_ = payload.size()};
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+
+    const ruvia::http_header_view single_headers[]{{"Range", "bytes=1-2"}};
+    const auto single_request = ruvia::make_http_request("GET", "/", single_headers, {});
+    const auto single_plan = ruvia::plan_http_representation_response(single_request, representation, options);
+    ASSERT_EQ(single_plan.status(), ruvia::http_status::partial_content);
+    ASSERT_NE(single_plan.partial(), nullptr);
+    ruvia::http_byte_range_slicer single({single_plan.partial(), 1}, representation.length_, media_type);
+    std::string single_body;
+    single.write(payload.substr(0, 2), single_body);
+    single.write(payload.substr(2), single_body);
+    single.finish(single_body);
+    EXPECT_EQ(single.content_type(), media_type);
+    EXPECT_EQ(single.content_range(), "bytes 1-2/8");
+    EXPECT_EQ(single_body, "\0\xff"sv);
+    EXPECT_EQ(single.content_length(), single_body.size());
+
+    const ruvia::http_header_view multipart_headers[]{{"Range", "bytes=1-2,5-6"}};
+    const auto multipart_request = ruvia::make_http_request("GET", "/", multipart_headers, {});
+    const auto multipart_plan = ruvia::plan_http_representation_response(multipart_request, representation, options);
+    ASSERT_EQ(multipart_plan.status(), ruvia::http_status::partial_content);
+    ASSERT_NE(multipart_plan.multipart_ranges(), nullptr);
+    const auto& ranges = *multipart_plan.multipart_ranges();
+    constexpr auto expected =
+        "--binary-parts\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 1-2/8\r\n\r\n\0\xff\r\n"
+        "--binary-parts\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 5-6/8\r\n\r\n\n\x80\r\n"
+        "--binary-parts--\r\n"sv;
+    ruvia::http_byte_range_slicer multipart(ranges, representation.length_, media_type, boundary);
+    std::string multipart_body;
+    multipart.write(payload.substr(0, 2), multipart_body);
+    multipart.write(payload.substr(2, 4), multipart_body);
+    multipart.write(payload.substr(6), multipart_body);
+    multipart.finish(multipart_body);
+    EXPECT_EQ(multipart.content_type(), "multipart/byteranges; boundary=binary-parts");
+    EXPECT_TRUE(multipart.content_range().empty());
+    EXPECT_EQ(multipart_body, expected);
+    EXPECT_EQ(multipart.content_length(), expected.size());
+    EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, representation.length_, media_type, boundary), expected.size());
 }

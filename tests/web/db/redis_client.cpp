@@ -916,6 +916,62 @@ TEST(Ruvia, redis_sorted_set_weighted_combine_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_sorted_set_pops_preserve_direction_and_remaining_members_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:sorted:pop:\0set"sv;
+        constexpr auto missing = "ruvia:sorted:pop:\0missing"sv;
+        constexpr auto low = "lowest\0member"sv;
+        constexpr auto high = "highest\0member"sv;
+        constexpr auto tied_low = "tie\0"sv;
+        constexpr auto tied_middle = "tie\0middle"sv;
+        constexpr auto tied_high = "tie\x80"sv;
+        constexpr auto score_edge = 9007199254740992.0;
+
+        (void)co_await redis.del(key, missing);
+        EXPECT_EQ(co_await redis.zadd(key, score_edge, high), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_high), 1);
+        EXPECT_EQ(co_await redis.zadd(key, -score_edge, low), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_low), 1);
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_middle), 1);
+
+        const auto expect_pair = [](std::span<const ruvia::redis_value> pair, std::string_view member, double score) {
+            ASSERT_EQ(pair.size(), 2);
+            EXPECT_EQ(pair[0].as<std::string_view>(), std::optional(member));
+            EXPECT_EQ(pair[1].as<double>(), std::optional(score));
+        };
+        const auto expect_pop = [&](const ruvia::redis_value& reply, std::string_view first, double first_score, std::string_view second) {
+            ASSERT_TRUE(reply.is_array());
+            const auto items = reply.array();
+            ASSERT_EQ(items.size(), 4);
+            expect_pair(items.first(2), first, first_score);
+            expect_pair(items.last(2), second, 0.25);
+        };
+        expect_pop(co_await redis.command("ZPOPMIN", key, "2"), low, -score_edge, tied_low);
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{std::string(tied_middle), std::string(tied_high), std::string(high)}));
+        expect_pop(co_await redis.command("ZPOPMAX", key, "2"), high, score_edge, tied_high);
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{std::string(tied_middle)}));
+
+        const auto expect_last = [&](const ruvia::redis_value& reply) {
+            ASSERT_TRUE(reply.is_array());
+            const auto result = reply.array();
+            ASSERT_EQ(result.size(), 2);
+            EXPECT_EQ(result[0].as<std::string_view>(), std::optional(key));
+            ASSERT_TRUE(result[1].is_array());
+            const auto members = result[1].array();
+            ASSERT_EQ(members.size(), 1);
+            ASSERT_TRUE(members[0].is_array());
+            expect_pair(members[0].array(), tied_middle, 0.25);
+        };
+        expect_last(co_await redis.command("ZMPOP", "2", missing, key, "MIN", "COUNT", "9223372036854775807"));
+        EXPECT_FALSE(co_await redis.exists(key));
+        const auto empty = co_await redis.command("ZMPOP", "2", missing, key, "MAX", "COUNT", "1");
+        EXPECT_TRUE(empty.is_null());
+        EXPECT_EQ(empty.as<std::string_view>(), std::nullopt);
+    });
+}
+
 TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

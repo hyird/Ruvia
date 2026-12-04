@@ -184,12 +184,6 @@ TEST(Ruvia, http1_client_request_preparation_owns_request_target_forms_and_host)
         EXPECT_TRUE(extension_prepared->head().starts_with("PROPFIND /dav HTTP/1.1\r\nHost: example.test:8443\r\n"));
     }
 
-    http_request_head_view options;
-    options.method_ = "OPTIONS";
-    options.target_ = "*";
-    prepared_fixture options_fixture(http_origin_view::http({.host_ = "example.test"}), options);
-    EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(options_fixture.result_));
-
     http_request_head_view invalid_asterisk;
     invalid_asterisk.method_ = "GET";
     invalid_asterisk.target_ = "*";
@@ -442,9 +436,35 @@ TEST(Ruvia, http1_client_request_preparation_rejects_invalid_wire_policy) {
     }
 }
 
+// RFC 9112 sections 3.2.1, 3.2.2 and 3.2.4: the server-wide
+// and resource-specific targets stay distinct, with the same Host authority
+// (RFC 9110 sections 7.1 and 7.2) whether sent directly or via a proxy.
+TEST(Ruvia, http1_client_request_preparation_distinguishes_options_target_scope) {
+    const auto origin = http_origin_view::http({.host_ = "[::1]", .port_ = 8001});
+    constexpr http1_client_request_wire_policy proxy{.target_form_ = ruvia::http1_request_target_form::absolute};
+    struct wire_case final {
+        std::string_view target_;
+        http1_client_request_wire_policy policy_;
+        std::string_view expected_;
+    };
+    constexpr std::array cases{
+        wire_case{"*", {}, "OPTIONS * HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"},
+        wire_case{"/items?q=red%20fox", {}, "OPTIONS /items?q=red%20fox HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"},
+        wire_case{"*", proxy, "OPTIONS http://[::1]:8001 HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"},
+        wire_case{"/items?q=red%20fox", proxy, "OPTIONS http://[::1]:8001/items?q=red%20fox HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.expected_);
+        const prepared_fixture fixture(origin, {.method_ = "OPTIONS", .target_ = test_case.target_}, test_case.policy_);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&fixture.result_);
+        ASSERT_TRUE(prepared != nullptr);
+        EXPECT_EQ(prepared->head(), test_case.expected_);
+    }
+}
+
 // RFC 9112 section 3.2.2: a request through a forward proxy names its origin
 // in absolute-form, and the generated Host carries the same authority
-// (section 3.2). OPTIONS * keeps only the authority (section 3.2.4).
+// (section 3.2).
 TEST(Ruvia, http1_client_request_preparation_emits_absolute_form_for_a_forward_proxy) {
     const http1_client_request_wire_policy absolute{.target_form_ = ruvia::http1_request_target_form::absolute};
     const auto head_of = [](const auto& fixture_value) {
@@ -468,12 +488,6 @@ TEST(Ruvia, http1_client_request_preparation_emits_absolute_form_for_a_forward_p
     EXPECT_EQ(received.state_.request().target_form(), ruvia::http_request_target_form::absolute);
     EXPECT_EQ(received.state_.request().authority(), "[::1]:8443");
     EXPECT_EQ(received.state_.request().path(), "/items");
-
-    http_request_head_view options;
-    options.method_ = "OPTIONS";
-    options.target_ = "*";
-    const prepared_fixture asterisk(http_origin_view::http({.host_ = "example.test", .port_ = 8001}), options, absolute);
-    EXPECT_EQ(head_of(asterisk), "OPTIONS http://example.test:8001 HTTP/1.1\r\nHost: example.test:8001\r\n\r\n");
 
     std::array<char, 512> buffer{};
     const auto streaming = prepare_http1_client_request(http_origin_view::https({.host_ = "example.test"}), http_request_head_view{.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::streaming(3)}, buffer, absolute);

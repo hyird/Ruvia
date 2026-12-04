@@ -599,6 +599,55 @@ TEST(RuviaHpackInterop, rfc7541_zero_then_restored_table_size_announces_both_upd
     EXPECT_EQ(decoded, expected);
 }
 
+TEST(RuviaHpackInterop, rfc7541_table_shrinks_to_zero_then_regrows_across_header_lists) {
+    using namespace std::string_view_literals;
+    using fields = std::vector<std::pair<std::string, std::string>>;
+
+    constexpr std::array<ruvia::http_header_view, 2> headers{{
+        {"x-label", "spring"},
+        {"x-region", "west"},
+    }};
+    const fields expected{{"x-label", "spring"}, {"x-region", "west"}};
+    ruvia::hpack_encoder encoder(128);
+    ruvia::hpack_decoder decoder;
+    decoder.set_max_dynamic_table_size(128);
+
+    std::array<fields, 5> decoded;
+    const auto roundtrip = [&](std::size_t index, std::string_view update) {
+        SCOPED_TRACE(index);
+        std::string block;
+        encoder.encode_headers(block, headers);
+        ASSERT_TRUE(block.starts_with(update));
+        ASSERT_GT(block.size(), update.size());
+        EXPECT_NE(static_cast<unsigned char>(block[update.size()]) & 0xe0, 0x20);
+        const auto collect = [&](std::string_view name, std::string_view value) {
+            // Copy while the callback views are valid, even for indexed fields.
+            decoded[index].emplace_back(name, value);
+            return true;
+        };
+        const auto split = update.size() + 1;
+        // The first fragment's storage is gone before the continuation arrives.
+        ASSERT_EQ(decoder.decode(block.substr(0, split), false, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(std::string_view(block).substr(split), true, collect), ruvia::hpack_decode_status::accepted);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(roundtrip(0, "\x3f\x61"sv));  // 128
+    ASSERT_NO_FATAL_FAILURE(roundtrip(1, ""sv));
+    encoder.set_max_dynamic_table_size(0);
+    decoder.set_max_dynamic_table_size(0);
+    ASSERT_NO_FATAL_FAILURE(roundtrip(2, "\x20"sv));  // 0
+    encoder.set_max_dynamic_table_size(64);
+    decoder.set_max_dynamic_table_size(64);
+    ASSERT_NO_FATAL_FAILURE(roundtrip(3, "\x3f\x21"sv));  // 64
+    ASSERT_NO_FATAL_FAILURE(roundtrip(4, ""sv));
+
+    decoder.reset();
+    for (std::size_t index = 0; index < decoded.size(); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_EQ(decoded[index], expected);
+    }
+}
+
 TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settings) {
     ruvia::hpack_encoder encoder(4096);
     std::string block;

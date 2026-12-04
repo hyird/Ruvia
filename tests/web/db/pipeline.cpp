@@ -250,6 +250,85 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
     });
 }
 
+TEST(Ruvia, db_postgresql_live_temporal_infinities_remain_distinct_from_null) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT day::date AS day, plain::timestamp AS plain, zoned::timestamptz AS zoned "
+        "FROM (VALUES (0, $1::text, $1::text, $1::text), (1, NULL, NULL, NULL), "
+        "(2, $2::text, $2::text, $2::text), "
+        "(3, '2024-02-29', '2024-02-29 12:34:56.123456', '2024-02-29 18:04:56.123456+05:30')) "
+        "AS samples(pos, day, plain, zoned) ORDER BY pos";
+    const civil_date date = year{2024} / 2 / 29;
+    const utc_microseconds timestamp = sys_days{date} + hours{12} + minutes{34} + seconds{56} + microseconds{123456};
+    constexpr std::array<std::optional<std::string_view>, 3> specials{"infinity", std::nullopt, "-infinity"};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET TIME ZONE 'UTC'");
+        const auto check_special = []<typename value_type>(const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.is_null(), !expected);
+            EXPECT_EQ(field.as<std::string_view>(), expected);
+            if (expected) {
+                EXPECT_THROW((void)field.as<value_type>(), conversion_error);
+            } else {
+                EXPECT_EQ(field.as<value_type>(), std::nullopt);
+            }
+        };
+        const auto check_row = [&](const db_row& row, std::size_t pos) {
+            SCOPED_TRACE(pos);
+            if (pos < specials.size()) {
+                check_special.template operator()<civil_date>(row["day"], specials[pos]);
+                for (const auto* name : {"plain", "zoned"}) {
+                    SCOPED_TRACE(name);
+                    check_special.template operator()<utc_microseconds>(row[name], specials[pos]);
+                }
+            } else {
+                EXPECT_EQ(row["day"].as<civil_date>(), date);
+                EXPECT_EQ(row["plain"].as<utc_microseconds>(), timestamp);
+                EXPECT_EQ(row["zoned"].as<utc_microseconds>(), timestamp);
+            }
+        };
+
+        const auto row_count = specials.size() + 1;
+        for (int iteration = 0; iteration < 3; ++iteration) {
+            SCOPED_TRACE(iteration);
+            const auto rows = co_await db.query(sql, *specials.front(), *specials.back());
+            EXPECT_EQ(rows.size(), row_count);
+            if (rows.size() == row_count) {
+                for (std::size_t pos = 0; pos < row_count; ++pos) {
+                    check_row(rows[pos], pos);
+                }
+            }
+        }
+
+        auto stream = co_await db.query_stream(sql, *specials.front(), *specials.back());
+        for (std::size_t pos = 0; pos < row_count; ++pos) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (!row) {
+                break;
+            }
+            check_row(*row, pos);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

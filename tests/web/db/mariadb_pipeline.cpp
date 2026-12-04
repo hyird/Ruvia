@@ -294,6 +294,72 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
+        const auto session_id = session.front()["session_id"].as<std::uint64_t>().value();
+        const std::string procedure = "pipeline_out_rows_" + std::to_string(session_id);
+        (void)co_await db.execute("CREATE PROCEDURE " + procedure +
+            "(IN item INT, OUT doubled INT) BEGIN "
+            "IF item > 0 THEN SELECT item AS v, item + 1 AS v; END IF; "
+            "IF item > 1 THEN SELECT item + 2 AS v, item + 3 AS v; END IF; "
+            "SET doubled = 2 * item; END");
+        std::exception_ptr failure;
+        try {
+            // A user variable receives the OUT value without adding a result set.
+            const auto ordinary = co_await db.query("CALL " + procedure + "(?, @doubled)", 1);
+            constexpr std::array<std::string_view, 2> aliases{"v", "v"};
+            EXPECT_TRUE(std::ranges::equal(ordinary.column_names(), aliases));
+            EXPECT_EQ(ordinary.size(), 1U);
+            if (ordinary.size() == 1 && ordinary.column_names().size() == aliases.size()) {
+                EXPECT_EQ(ordinary.front()[0].as<int>(), 1);
+                EXPECT_EQ(ordinary.front()[1].as<int>(), 2);
+            }
+
+            // A bound OUT placeholder returns its own row set. With ordinary
+            // sets as well, the one-result API must reject the complete response.
+            const std::string call = "CALL " + procedure + "(?, ?)";
+            for (const int item : {1, 2}) {
+                SCOPED_TRACE(item);
+                try {
+                    (void)co_await db.query(call, item, nullptr);
+                    ADD_FAILURE() << "CALL returned more than one result set";
+                } catch (const std::invalid_argument& error) {
+                    EXPECT_STREQ(error.what(), "SQL must not return more than one result set");
+                }
+                const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, @doubled AS doubled");
+                EXPECT_EQ(after.front()["session_id"].as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front()["doubled"].as<int>(), 2);
+            }
+
+            // Reuse the same prepared CALL with only the OUT result this time.
+            const auto out = co_await db.query(call, -3, nullptr);
+            constexpr std::array<std::string_view, 1> out_alias{"doubled"};
+            EXPECT_TRUE(std::ranges::equal(out.column_names(), out_alias));
+            EXPECT_EQ(out.size(), 1U);
+            if (out.size() == 1) {
+                EXPECT_EQ(out.front()["doubled"].as<int>(), -6);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP PROCEDURE " + procedure);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiting_query) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

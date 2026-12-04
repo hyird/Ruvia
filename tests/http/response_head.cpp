@@ -523,6 +523,30 @@ TEST(Ruvia, response_head_preserves_explicit_server_and_does_not_duplicate_date)
     EXPECT_EQ(count_occurrences(head, "Date: "), std::size_t{1});  // exactly one Date
 }
 
+TEST(Ruvia, http1_retry_after_preserves_delta_seconds_and_http_date) {
+    http_response response;
+    response.status(ruvia::http_status::service_unavailable);
+    response.header("Date", "Thu, 01 Jan 1970 00:00:00 GMT");
+    constexpr std::pair<std::string_view, std::string_view> retries[]{
+        {"Retry-After", "1"},
+        {"retry-after", "0"},
+        {"RETRY-AFTER", "Thu, 01 Jan 1970 00:02:00 GMT"},
+        {"Retry-After", "1"},
+    };
+    for (const auto& [name, value] : retries) {
+        SCOPED_TRACE(value);
+        response.header(name, value);
+        const auto wire = emit_buffered_head(response);
+        const auto parsed = ruvia::test::parse_wire("GET", wire);
+        const auto* accepted = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+        ASSERT_NE(accepted, nullptr);
+        EXPECT_EQ(accepted->head().status(), ruvia::http_status::service_unavailable);
+        const auto retry = accepted->head().unique_header("Retry-After");
+        EXPECT_EQ(retry.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(retry.value_, value);
+    }
+}
+
 TEST(Ruvia, response_head_suppresses_auto_content_length) {
     // A streaming/chunked writer owns framing itself. The handler's chunked
     // hint is replaced by one canonical chunked field and no Content-Length

@@ -1633,6 +1633,68 @@ task<void> exercise_committed_handoff(const worker_ref& worker, bool& success) {
     success = handoff_deferred && handed_off == wait_status::value && closed == wait_status::closed;
 }
 
+task<void> record_handoff(pool_lease_scheduler& scheduler, stop_token token, std::optional<wait_result<std::size_t>>& result, int* departures = nullptr) {
+    auto acquire = scheduler.acquire({.stop_token_ = std::move(token)});
+    if (departures != nullptr) {
+        acquire.set_on_leave([](void* context) noexcept {
+            ++*static_cast<int*>(context);
+        }, departures);
+    }
+    result.emplace(co_await acquire);
+}
+
+task<void> exercise_handoff_after_cancelling_queue_ends(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    const auto held = scheduler.try_acquire().value();
+    stop_source cancel_ends;
+    stop_source first_stop;
+    stop_source next_stop;
+    std::optional<wait_result<std::size_t>> head;
+    std::optional<wait_result<std::size_t>> first;
+    std::optional<wait_result<std::size_t>> tail;
+    std::optional<wait_result<std::size_t>> next;
+    int departures = 0;
+    task_scope queued(worker);
+    task_scope appended(worker);
+    queued.spawn(record_handoff(scheduler, cancel_ends.token(), head, &departures));
+    queued.spawn(record_handoff(scheduler, first_stop.token(), first));
+    queued.spawn(record_handoff(scheduler, cancel_ends.token(), tail, &departures));
+
+    cancel_ends.request_stop();
+    EXPECT_EQ(departures, 2);
+    EXPECT_FALSE(head.has_value());
+    EXPECT_FALSE(tail.has_value());
+    // Append before either cancelled waiter resumes; neither may still block admission.
+    appended.spawn(record_handoff(scheduler, next_stop.token(), next));
+    scheduler.release(held);
+    EXPECT_FALSE(first.has_value());
+    EXPECT_FALSE(scheduler.try_acquire().has_value());
+    first_stop.request_stop();
+    co_await queued.join();
+
+    EXPECT_EQ(head->status(), wait_status::cancelled);
+    EXPECT_EQ(tail->status(), wait_status::cancelled);
+    EXPECT_FALSE(next.has_value());
+    EXPECT_EQ(first->status(), wait_status::value);
+    if (first->has_value()) {
+        EXPECT_EQ(first->value(), held);
+        scheduler.release(first->value());
+    }
+    next_stop.request_stop();
+    co_await appended.join();
+
+    EXPECT_EQ(next->status(), wait_status::value);
+    if (next->has_value()) {
+        EXPECT_EQ(next->value(), held);
+        scheduler.release(next->value());
+    }
+    const auto reused = scheduler.try_acquire();
+    EXPECT_EQ(reused, held);
+    if (reused) {
+        scheduler.release(*reused);
+    }
+}
+
 task<void> exercise_close_with_outstanding_lease(const worker_ref& worker) {
     pool_lease_scheduler scheduler(1, worker);
     const auto held = scheduler.try_acquire();
@@ -1744,6 +1806,13 @@ TEST(Ruvia, SchedulerOwnsTimeoutForLazyAcquires) {
 
 TEST(Ruvia, SchedulerRetainsWorkerBindingForLazyAcquires) {
     EXPECT_TRUE(test_scheduler_retains_worker_binding_for_lazy_acquires());
+}
+
+TEST(Ruvia, PoolLeaseHandoffDrainsAfterCancellingQueueEnds) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_handoff_after_cancelling_queue_ends(loop.worker()));
 }
 
 TEST(Ruvia, PoolLeaseReleaseSkipsExpiredHeadBeforeTimerDispatch) {
