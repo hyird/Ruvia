@@ -219,6 +219,7 @@ struct pg_function_parameter_casts final {
     std::uint32_t value_category_positions_;
     std::uint32_t int4_positions_;
     pg_parameter_cast numeric_first_{pg_parameter_cast::context};
+    bool type_ordered_value_{false};
 };
 
 constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
@@ -276,10 +277,12 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"make_timestamptz", 0, 0b11111},
     pg_function_parameter_casts{"max", 0, 0, pg_parameter_cast::value_category},
     pg_function_parameter_casts{"min", 0, 0, pg_parameter_cast::value_category},
+    pg_function_parameter_casts{"mode", 0, 0, pg_parameter_cast::context, true},
     pg_function_parameter_casts{"nth_value", 0b1, 0b10},
     pg_function_parameter_casts{"ntile", 0, 0b1},
     pg_function_parameter_casts{"num_nonnulls", pg_every_argument, 0},
     pg_function_parameter_casts{"num_nulls", pg_every_argument, 0},
+    pg_function_parameter_casts{"percentile_disc", 0, 0, pg_parameter_cast::context, true},
     pg_function_parameter_casts{"pg_typeof", 0b1, 0},
     pg_function_parameter_casts{"repeat", 0, 0b10},
     pg_function_parameter_casts{"right", 0, 0b10},
@@ -298,15 +301,17 @@ constexpr std::array pg_function_parameter_cast_table{
 
 static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_function_parameter_casts::name_));
 
-// The cast for argument `position` of `function`, unqualified or in pg_catalog.
-[[nodiscard]] pg_parameter_cast pg_function_parameter_cast(const db_query_storage& storage, const db_query_node& node, std::size_t position) noexcept {
-    auto function = std::string_view(node.text_);
+[[nodiscard]] const pg_function_parameter_casts* find_pg_function_parameter_casts(std::string_view function) noexcept {
     constexpr std::string_view catalog = "pg_catalog.";
     if (function.starts_with(catalog)) {
         function.remove_prefix(catalog.size());
     }
     const auto found = std::ranges::lower_bound(pg_function_parameter_cast_table, function, {}, &pg_function_parameter_casts::name_);
-    if (found != pg_function_parameter_cast_table.end() && found->name_ == function) {
+    return found != pg_function_parameter_cast_table.end() && found->name_ == function ? &*found : nullptr;
+}
+
+[[nodiscard]] pg_parameter_cast pg_function_parameter_cast(const db_query_storage& storage, const db_query_node& node, std::size_t position) noexcept {
+    if (const auto* found = find_pg_function_parameter_casts(node.text_)) {
         position = std::min(position, std::size_t{31});
         if ((found->int4_positions_ >> position) & 1U) {
             return pg_parameter_cast::int4;
@@ -323,7 +328,7 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         }
         // The value and default of lag/lead share a type; the offset does not.
         // Let PostgreSQL use either typed expression to resolve the other.
-        if ((position == 0 || position == 2) && (function == "lag" || function == "lead") &&
+        if ((position == 0 || position == 2) && (found->name_ == "lag" || found->name_ == "lead") &&
             storage.nodes_[node.args_[0]].kind_ == db_node_kind::value &&
             (node.args_.size() < 3 || storage.nodes_[node.args_[2]].kind_ == db_node_kind::value)) {
             return pg_parameter_cast::value_category;
@@ -977,7 +982,7 @@ private:
         return index;
     }
 
-    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth, bool query_order = false) {
+    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth, bool query_order = false, pg_parameter_cast order_value_cast = pg_parameter_cast::context) {
         separated(terms, [&](const auto& term) {
             const bool ascending = term.direction_ == order_direction::asc;
             const bool nulls_first = term.nulls_ == db_nulls_order::first;
@@ -990,7 +995,7 @@ private:
                 output_.sql_ += " IS NULL)";
                 output_.sql_ += nulls_first ? " DESC, " : " ASC, ";
             }
-            expr(s, query_order ? distinct_key(s, term.expression_) : term.expression_, depth);
+            expr(s, query_order ? distinct_key(s, term.expression_) : term.expression_, depth, false, order_value_cast);
             output_.sql_ += ascending ? " ASC" : " DESC";
             if (output_.pg()) {
                 if (term.nulls_ == db_nulls_order::first) {
@@ -1455,13 +1460,19 @@ private:
                 output_.sql_ += ')';
                 break;
             }
-            case db_node_kind::within_group:
+            case db_node_kind::within_group: {
                 output_.require_pg("ordered-set aggregate");
                 child_value(n.left_);
                 output_.sql_ += " WITHIN GROUP (ORDER BY ";
-                orders(s, n.orders_, depth + 1);
+                const auto& function = s.nodes_[n.left_];
+                const auto* casts = function.kind_ == db_node_kind::aggregate || function.kind_ == db_node_kind::function
+                    ? find_pg_function_parameter_casts(function.text_)
+                    : nullptr;
+                // WITHIN GROUP sort values are the aggregate's input arguments.
+                orders(s, n.orders_, depth + 1, false, casts && casts->type_ordered_value_ ? pg_parameter_cast::value_category : pg_parameter_cast::context);
                 output_.sql_ += ')';
                 break;
+            }
             case db_node_kind::extract: {
                 const auto& spec = date_part_sql_specs.at(static_cast<std::size_t>(n.date_part_));
                 if (!spec.pg_feature_.empty()) {

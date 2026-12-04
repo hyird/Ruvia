@@ -1364,7 +1364,7 @@ TEST(Ruvia, http_client_empty_path_redirect_distinguishes_empty_and_absent_query
     const ruvia::http_client_config config{.base_url_ = base_url, .request_timeout_ = 5s};
     peer.redirect_once_ = true;
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        constexpr std::string_view source = "/catalog/season?view=all";
+        constexpr std::string_view source = "/catalog/season?view=all&search=caf%C3%A9%2Btea";
         struct redirect_case final {
             std::string_view location_;
             std::string_view target_;
@@ -1381,8 +1381,10 @@ TEST(Ruvia, http_client_empty_path_redirect_distinguishes_empty_and_absent_query
             peer.redirect_source_ = source;
             peer.redirect_location_ = example.location_;
             std::size_t hops = 0;
-            auto response = co_await client.ref().get(source).on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
+            auto response = co_await client.ref().get("/catalog/season?view=all").query("search", "caf\xc3\xa9+tea").on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
                 ++hops;
+                EXPECT_EQ(hop.source_target(), source);
+                EXPECT_EQ(hop.source_url(), base_url + std::string(source));
                 EXPECT_EQ(hop.target(), example.target_);
                 EXPECT_EQ(hop.target_url(), base_url + std::string(example.target_) + std::string(example.fragment_));
                 return true;

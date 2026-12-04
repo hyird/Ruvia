@@ -187,6 +187,36 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, resolves_bound_sort_values_for_polymorphic_ordered_aggregates) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto score = db_expr::column("score", "r");
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto mode = pg_expr::within_group(db_expr::call("pg_catalog.mode", {}), {db_order_term{db_expr::value(wide)}});
+        const auto percentile = pg_expr::within_group(db_expr::aggregate("percentile_disc", {db_expr::value(0.5)}), {db_order_term{db_expr::value(-7)}});
+        const auto score_mode = pg_expr::within_group(db_expr::aggregate("mode", {}), {db_order_term{score}});
+        db_query query;
+        query.select({
+                         mode.as("bound_mode"),
+                         percentile.as("bound_percentile"),
+                         score_mode.as("score_mode"),
+                         db_expr::call("pg_typeof", {mode}).as("bound_mode_type"),
+                         db_expr::call("pg_typeof", {percentile}).as("bound_percentile_type"),
+                     })
+            .from("query_live_rows", "r")
+            .where(db_expr::column("bucket", "r") == 2);
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["bound_mode"].as<std::uint64_t>(), wide);
+            EXPECT_EQ(row["bound_percentile"].as<std::int64_t>(), -7);
+            EXPECT_EQ(row["score_mode"].as<std::int64_t>(), 2);
+            EXPECT_EQ(row["bound_mode_type"].value(), "numeric");
+            EXPECT_EQ(row["bound_percentile_type"].value(), "bigint");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, preserves_type_context_when_casting_arrays_to_named_types) {
     exercise([](db_executor& db) -> task<void> {
         (void)co_await db.execute("CREATE DOMAIN pg_temp.query_date_list AS date[] CHECK (cardinality(VALUE) = 3)");

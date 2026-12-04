@@ -1738,6 +1738,37 @@ TEST(Ruvia, http_accept_match_vendor_profile_exclusion_overrides_repeated_ranges
     }
 }
 
+TEST(Ruvia, http_accept_match_keeps_json_ld_profile_uris_distinct) {
+    // An escaped slash can belong to a path segment and does not identify
+    // the same profile as a slash separating two segments (RFC 3986 §2.2).
+    const auto parsed = parse_http1_request_message(
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept: application/ld+json;profile=\"https://example.test/profiles/report%2Fsummary\";q=0.4, "
+        "application/ld+json;profile=\"https://example.test/profiles/report/summary\";q=0.7\r\n"
+        "accept: application/ld+json;q=0.9\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+
+    struct media_case final {
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr media_case cases[] = {
+        {R"(application/ld+json;profile="https://example.test/profiles/report%2Fsummary")", 400},
+        {R"(application/ld+json;profile="https://example.test/profiles/report/summary")", 700},
+        {"application/ld+json", 900},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.offered_);
+        ruvia::http_accept_match match;
+        for (const auto& header : parsed.state_.request().headers()) {
+            if (ruvia::http_ascii_equals_ignore_case(header.name(), "Accept")) {
+                match.update_media_type(header.value(), item.offered_);
+            }
+        }
+        EXPECT_EQ(match.quality(), item.quality_);
+    }
+}
+
 TEST(Ruvia, http_accept_match_related_type_compares_the_full_vendor_subtype_without_case) {
     constexpr std::string_view field = R"(multipart/related;TYPE="APPLICATION/VND.API+JSON";q=0.4, multipart/related;type="application/json";q=0.9, multipart/*;q=0.8)";
     ruvia::http_accept_match vendor;

@@ -18,6 +18,7 @@
 #include <asio/bind_executor.hpp>
 #include <asio/deferred.hpp>
 #include <asio/io_context.hpp>
+#include <asio/post.hpp>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
@@ -896,6 +897,56 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     EXPECT_EQ(result_resource.live_allocations(), 0U);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
+    payload_counter frame_resource;
+    payload_counter result_resource;
+    int writes = 0;
+    auto root = [&] {
+        auto& context = ruvia::test::new_test_io_context();
+        ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+        const auto loop = attachment.loop();
+        const auto& worker = loop.worker();
+        ruvia::operation_scope scope;
+        scope.bind_worker(worker);
+        ruvia::worker_signal started(worker);
+        ruvia::worker_signal release(worker);
+
+        auto produce = [&](tracked_payload input) -> ruvia::task<owned_result> {
+            started.notify();
+            co_await release.wait();
+            EXPECT_FALSE(scope.active());
+            EXPECT_EQ(input.size(), 1024U);
+            ++writes;
+            co_return owned_result(2048, 'r', &result_resource);
+        };
+        auto pending = loop.submit(scope.attach(produce(tracked_payload(1024, 'p', &frame_resource)))).take_value();
+        auto close = [&]() -> ruvia::task<void> {
+            co_await started.wait();
+            EXPECT_FALSE(pending.ready());
+            // Post the release so close_and_join seals the running operation first.
+            asio::post(ruvia::asio_executor(worker), [&release] {
+                release.notify();
+            });
+            co_await scope.close_and_join();
+            EXPECT_FALSE(scope.has_pending_operations());
+            EXPECT_EQ(frame_resource.live_allocations(), 0U);
+        };
+        ruvia::test::run_worker_tasks(attachment, close());
+        return pending;
+    }();
+
+    EXPECT_EQ(writes, 1);
+    ASSERT_TRUE(root.ready());
+    {
+        const auto result = std::move(root).take_value();
+        EXPECT_THROW(static_cast<void>(std::move(root).take_value()), std::logic_error);
+        EXPECT_EQ(result_resource.live_allocations(), 1U);
+        EXPECT_EQ(result.bytes_.size(), 2048U);
+        EXPECT_EQ(result.bytes_.find_first_not_of('r'), std::string::npos);
+    }
+    EXPECT_EQ(result_resource.live_allocations(), 0U);
 }
 
 TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {

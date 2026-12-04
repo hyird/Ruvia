@@ -2293,6 +2293,67 @@ TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_r
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_precision) {
+    using namespace std::chrono;
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view query =
+            "SELECT DATE '2024-01-31' + INTERVAL ? MONTH AS billing_date, "
+            "TIMESTAMP '2024-02-29 23:59:59.999998' + INTERVAL ? MICROSECOND AS recorded";
+        const auto check = [](const db_row& row, std::string_view date_text, civil_date date,
+                               std::string_view timestamp_text, utc_microseconds timestamp) {
+            EXPECT_EQ(row["billing_date"].value(), date_text);
+            EXPECT_EQ(row["billing_date"].as<civil_date>(), date);
+            EXPECT_EQ(row["recorded"].value(), timestamp_text);
+            EXPECT_EQ(row["recorded"].as<utc_microseconds>(), timestamp);
+        };
+
+        const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        const auto text = co_await db.query(
+            "SELECT DATE '2024-01-31' + INTERVAL 1 MONTH AS billing_date, "
+            "TIMESTAMP '2024-02-29 23:59:59.999998' + INTERVAL 5 MICROSECOND AS recorded");
+        const auto prepared = co_await db.query(query, 1, 5);
+        const auto march = sys_days{year{2024} / 3 / 1};
+        for (const auto* rows : {&text, &prepared}) {
+            if (rows->size() != 1) {
+                ADD_FAILURE() << "Expected one interval result row, got " << rows->size();
+                continue;
+            }
+            check(rows->front(), "2024-02-29", year{2024} / 2 / 29, "2024-03-01 00:00:00.000003", march + microseconds{3});
+        }
+
+        // Reuse the integer bindings with a negative month and an exact
+        // midnight: DATETIME(6) must still include all six fractional digits.
+        auto stream = co_await db.query_stream(query, -1, 2);
+        if (const auto row = co_await stream.read()) {
+            check(*row, "2023-12-31", year{2023} / 12 / 31, "2024-03-01 00:00:00.000000", march);
+            EXPECT_FALSE(co_await stream.read());
+        } else {
+            ADD_FAILURE() << "Missing streamed interval result";
+        }
+
+        const auto nulls = co_await db.query(query, nullptr, nullptr);
+        if (nulls.size() == 1) {
+            EXPECT_TRUE(nulls.front()["billing_date"].is_null());
+            EXPECT_TRUE(nulls.front()["recorded"].is_null());
+        } else {
+            ADD_FAILURE() << "Missing nullable interval result";
+        }
+        // Different SQL keeps the counter read on COM_QUERY.
+        const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
+        if (before.size() == 1 && after.size() == 1) {
+            const auto count = before.front()["Value"].as<unsigned>();
+            EXPECT_TRUE(count);
+            if (count) {
+                EXPECT_EQ(after.front()["Value"].as<unsigned>(), *count + 3);
+            }
+        } else {
+            ADD_FAILURE() << "Missing MariaDB session statement counter";
+        }
+    });
+}
+
 // Multiple pooled connections on the same worker execute cached prepared
 // statements concurrently in the binary protocol without disabling MYSQL_STMT,
 // and parameterized query_stream() streams binary rows (including columns

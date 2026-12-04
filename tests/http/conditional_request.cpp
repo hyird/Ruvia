@@ -319,6 +319,38 @@ TEST(RuviaHttpPublicApi, weak_current_entity_tag_is_checked_after_if_unmodified_
     EXPECT_EQ(ruvia::plan_http_representation_response(date_overridden, representation).status(), http_status::not_modified);
 }
 
+TEST(RuviaHttpPublicApi, conditional_put_prioritizes_if_match_over_if_unmodified_since) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr ruvia::http_selected_representation_metadata representation{
+        .length_ = 10,
+        .etag_ = R"("current")",
+        .last_modified_ = std::time_t{784111777},
+    };
+    const auto planned_status = [&](std::span<const http_header_view> headers) {
+        const auto request = ruvia::make_http_request("PUT", "/", headers, {});
+        return ruvia::plan_http_representation_response(request, representation, {.normal_status_ = http_status::no_content}).status();
+    };
+
+    constexpr std::array matching_headers{
+        http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"},
+        http_header_view{"If-Match", R"("current")"},
+        http_header_view{"If-None-Match", R"(W/"current")"},
+    };
+    const auto headers = std::span(matching_headers);
+    EXPECT_EQ(planned_status(headers.first<1>()), http_status::precondition_failed);
+    // A matching If-Match suppresses the stale date, but not If-None-Match.
+    EXPECT_EQ(planned_status(headers.first<2>()), http_status::no_content);
+    EXPECT_EQ(planned_status(headers), http_status::precondition_failed);
+
+    constexpr std::array weak_headers{
+        http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"},
+        http_header_view{"If-Match", R"(W/"current")"},
+    };
+    EXPECT_EQ(planned_status(std::span(weak_headers).first<1>()), http_status::no_content);
+    EXPECT_EQ(planned_status(weak_headers), http_status::precondition_failed);
+}
+
 namespace {
 
 template <typename request_type>

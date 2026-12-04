@@ -400,6 +400,73 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_positi
     EXPECT_TRUE(parser.empty());
 }
 
+TEST(RuviaHttpPrimitives, structured_list_parameters_keep_types_and_scope_across_field_lines) {
+    using kind = ruvia::http_structured_item::kind_type;
+    const std::array headers{
+        ruvia::http_header_view{"Example-List", R"sf((?0;flag;data="old";data=:YWI=: "a,b";flag=?0);flag=?1;data="x\"y")sf"},
+        ruvia::http_header_view{"Example-List", "?1;flag=?0;flag;data=::"},
+    };
+    ruvia::http_structured_parser parser{ruvia::http_structured_header_input{headers.begin(), headers.end(), "Example-List"}};
+    using parameter = std::pair<std::string_view, ruvia::http_structured_item>;
+    std::vector<std::vector<parameter>> element_params;
+    std::vector<parameter> list_params;
+    const auto visit_element = [&](const ruvia::http_structured_item& element, auto& list) {
+        if (element_params.empty()) {
+            EXPECT_EQ(element.kind_, kind::boolean);
+            EXPECT_FALSE(element.boolean_);
+        } else {
+            EXPECT_EQ(element.kind_, kind::string);
+            EXPECT_EQ(element.text(), "a,b");
+        }
+        auto& params = element_params.emplace_back();
+        return list.parameters([&params](std::string_view key, const ruvia::http_structured_item& value) {
+            params.emplace_back(key, value);
+        });
+    };
+    const auto visit_list_parameter = [&](std::string_view key, const ruvia::http_structured_item& value) {
+        list_params.emplace_back(key, value);
+    };
+    ASSERT_TRUE(parser.inner_list(visit_element, visit_list_parameter));
+    ASSERT_EQ(element_params.size(), 2u);
+    ASSERT_EQ(element_params[0].size(), 2u);
+    EXPECT_EQ(element_params[0][0].first, "flag");
+    EXPECT_EQ(element_params[0][0].second.kind_, kind::boolean);
+    EXPECT_TRUE(element_params[0][0].second.boolean_);
+    EXPECT_EQ(element_params[0][1].first, "data");
+    EXPECT_EQ(element_params[0][1].second.kind_, kind::byte_sequence);
+    EXPECT_EQ(ruvia::as_chars(element_params[0][1].second.bytes()), "ab");
+    ASSERT_EQ(element_params[1].size(), 1u);
+    EXPECT_EQ(element_params[1][0].first, "flag");
+    EXPECT_EQ(element_params[1][0].second.kind_, kind::boolean);
+    EXPECT_FALSE(element_params[1][0].second.boolean_);
+    ASSERT_EQ(list_params.size(), 2u);
+    EXPECT_EQ(list_params[0].first, "flag");
+    EXPECT_EQ(list_params[0].second.kind_, kind::boolean);
+    EXPECT_TRUE(list_params[0].second.boolean_);
+    EXPECT_EQ(list_params[1].first, "data");
+    EXPECT_EQ(list_params[1].second.kind_, kind::string);
+    EXPECT_EQ(list_params[1].second.unescaped_string(), "x\"y");
+
+    ASSERT_TRUE(parser.consume(','));
+    parser.ows();
+    ruvia::http_structured_item item;
+    ASSERT_TRUE(parser.item(item));
+    EXPECT_EQ(item.kind_, kind::boolean);
+    EXPECT_TRUE(item.boolean_);
+    std::vector<parameter> item_params;
+    ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+        item_params.emplace_back(key, value);
+    }));
+    ASSERT_EQ(item_params.size(), 2u);
+    EXPECT_EQ(item_params[0].first, "flag");
+    EXPECT_EQ(item_params[0].second.kind_, kind::boolean);
+    EXPECT_TRUE(item_params[0].second.boolean_);
+    EXPECT_EQ(item_params[1].first, "data");
+    EXPECT_EQ(item_params[1].second.kind_, kind::byte_sequence);
+    EXPECT_TRUE(item_params[1].second.bytes().empty());
+    EXPECT_TRUE(parser.empty());
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_field_lines) {
     using kind = ruvia::http_structured_item::kind_type;
     const std::array headers{

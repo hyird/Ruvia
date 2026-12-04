@@ -1939,6 +1939,7 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
         EXPECT_THROW((void)redis.hmget(key, std::span<const std::string_view>{}), std::invalid_argument);
         EXPECT_EQ(co_await redis.hget(key, field), std::nullopt);
         EXPECT_TRUE((co_await redis.hget_all(key)).empty());
+        const auto native_missing = co_await redis.command("HGETALL", key);
         EXPECT_EQ(co_await redis.hmget(key, field, ""), (std::vector<std::optional<std::string>>{std::nullopt, std::nullopt}));
 
         const auto insert = [&] {
@@ -1966,6 +1967,7 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
         };
         const auto values = co_await lookup();
         const auto all = co_await redis.hget_all(key);
+        const auto native = co_await redis.command("HGETALL", key);
         EXPECT_EQ(co_await redis.del(key), 1);
 
         EXPECT_EQ(single, std::optional<std::string>(payload));
@@ -1975,7 +1977,25 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
             pairs.emplace(entry.key(), entry.value());
         }
         EXPECT_EQ(all.size(), 3);
-        EXPECT_EQ(pairs, (std::set<std::pair<std::string_view, std::string_view>>{{"", ""}, {field, payload}, {"updated", "last"}}));
+        const std::set<std::pair<std::string_view, std::string_view>> expected{{"", ""}, {field, payload}, {"updated", "last"}};
+        EXPECT_EQ(pairs, expected);
+
+        // RESP2 HGETALL returns an empty array for a missing key and a
+        // flat array of alternating bulk strings for a populated hash.
+        [&] {
+            ASSERT_TRUE(native_missing.is_array());
+            EXPECT_TRUE(native_missing.array().empty());
+            ASSERT_TRUE(native.is_array());
+            const auto entries = native.array();
+            ASSERT_EQ(entries.size(), 2 * expected.size());
+            std::set<std::pair<std::string_view, std::string_view>> native_pairs;
+            for (std::size_t i = 0; i < entries.size(); i += 2) {
+                ASSERT_TRUE(entries[i].is_string());
+                ASSERT_TRUE(entries[i + 1].is_string());
+                native_pairs.emplace(entries[i].string(), entries[i + 1].string());
+            }
+            EXPECT_EQ(native_pairs, expected);
+        }();
     });
 }
 

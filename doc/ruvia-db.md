@@ -1480,7 +1480,7 @@ auto migrations = schema.compile("0002_metrics");
 | `call(std::string_view function, std::span<const db_expr> args, std::span<const pg_named_argument> named)` | 支持 `name => value` 具名参数的函数调用 |
 | `array(argument_list<db_expr>)` / `any(const db_expr&)` / `all(const db_expr&)` / `subscript(const db_expr&, const db_expr& \| std::int64_t)` | `ARRAY[...]`、`ANY(...)`、`ALL(...)`、数组下标；仅由数值绑定或仅由布尔绑定组成的数组保留相应类别，均可含 `NULL`。已有 SQL 类型的元素或显式转换到数组类型（含命名类型和域）时，由 PostgreSQL 定型 |
 | `at_time_zone(const db_expr&, const db_expr& \| std::string_view)` | `AT TIME ZONE` |
-| `ordered_aggregate(function, args, order, distinct = false)` / `filter(aggregate, predicate)` / `within_group(function, order)` / `bool_and(arg)` / `bool_or(arg)` | 聚合内 `ORDER BY`、`FILTER (WHERE ...)`、`WITHIN GROUP (ORDER BY ...)` 与布尔聚合 |
+| `ordered_aggregate(function, args, order, distinct = false)` / `filter(aggregate, predicate)` / `within_group(function, order)` / `bool_and(arg)` / `bool_or(arg)` | 聚合内 `ORDER BY`、`FILTER (WHERE ...)`、`WITHIN GROUP (ORDER BY ...)` 与布尔聚合；`mode` 和 `percentile_disc` 在 `WITHIN GROUP` 中按绑定值类别确定排序输入的类型 |
 | `jsonb_build_object(args)` / `jsonb_build_array(args)` / `jsonb_set(target, path, new_value, create_if_missing = true)` / `jsonb_strip_nulls(target)` / `jsonb_agg(arg, order = {})` | JSONB 构建、修改与聚合函数 |
 | `json_get(target, key \| index)` / `json_get_text(target, key \| index)` / `json_path(target, path)` / `json_path_text(target, path)` / `json_delete(target, key \| index)` / `json_delete_path(target, path)` / `json_concat(lhs, rhs)` | `->` / `->>` / `#>` / `#>>` / `-` / `#-` / `\|\|` |
 | `ilike(target, pattern)` / `not_ilike(target, pattern)` / `regex(target, pattern)` / `iregex(target, pattern)` | `ILIKE` / `NOT ILIKE` / `~` / `~*`（返回 `db_predicate`） |
