@@ -2358,6 +2358,93 @@ TEST(Ruvia, http2_frame_observer_preserves_enabled_origin_and_alternative_servic
     }
 }
 
+TEST(Ruvia, http2_alternative_service_on_an_open_request_survives_peer_graceful_drain) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    constexpr std::string_view authority = "example.test:8443";
+    constexpr std::string_view origin = "https://example.test:8443";
+    constexpr std::string_view field = "h2=\":8000\";\tma=60; persist=1, http%2F1.1=\"alt.example.test:8443\"; ext=\"a, b; c\\\"d\"";
+    const auto other = client.submit_request_head({.authority_ = authority, .target_ = "/other"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(other));
+    relay.transfer(client, server);
+    const auto other_request = take_request_head(server);
+    ASSERT_TRUE(other_request);
+    const auto selected = client.submit_request_head({.authority_ = authority, .target_ = "/selected"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(selected));
+    const auto stream_id = std::get<ruvia::http_stream_id>(selected);
+    relay.transfer(client, server);
+    const auto request = take_request_head(server);
+    ASSERT_TRUE(request && request->stream_id() == stream_id);
+
+    // RFC 7838 sections 3 and 4: the payload preserves the literal field and
+    // only connection-scoped frames carry the serialized origin.
+    ASSERT_EQ(server.submit_alternative_service_advertisement(0, origin, field), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(server.submit_alternative_service_advertisement(0, origin, "clear"), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(server.submit_alternative_service_advertisement(stream_id, {}, field), ruvia::http_submit_status::accepted);
+    ruvia::http_response response;
+    response.status(ruvia::http_status::ok);
+    ASSERT_EQ(server.submit_streaming_response_head(stream_id, std::move(response)).index(), 0u);
+    ASSERT_EQ(server.submit_data(stream_id, "before", ruvia::http2_end_stream::keep_open, 32).status_, ruvia::http_data_submit_status::complete);
+    relay.transfer(server, client);
+
+    const std::array<ruvia::http_stream_id, 3> streams{0, 0, stream_id};
+    const std::array<std::string_view, 3> values{field, "clear", field};
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->alternative_service_advertisement());
+        const auto& advertisement = *event->alternative_service_advertisement();
+        EXPECT_EQ(advertisement.stream_id_, streams[i]);
+        EXPECT_EQ(advertisement.origin_, streams[i] == 0 ? origin : std::string_view{});
+        EXPECT_EQ(advertisement.field_value_, values[i]);
+    }
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head() && head->response_head()->stream_id() == stream_id);
+    {
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->data() && event->data()->stream_id() == stream_id);
+        EXPECT_EQ(event->data()->bytes(), "before");
+    }
+
+    // Peer GOAWAY stops new streams, not frames on this established request.
+    ASSERT_EQ(client.begin_drain(), ruvia::http_submit_status::accepted);
+    relay.transfer(client, server);
+    ASSERT_TRUE(server.drain_final());
+    ASSERT_EQ(server.submit_alternative_service_advertisement(stream_id, {}, "clear"), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(server.submit_data(stream_id, "after", ruvia::http2_end_stream::end_stream, 32).status_, ruvia::http_data_submit_status::complete);
+
+    const auto wire = ruvia::test::drain_output(server);
+    std::size_t clears = 0;
+    std::string body;
+    bool ended = false;
+    for (std::size_t i = 0; i < wire.size(); ++i) {
+        ASSERT_EQ(client.feed(std::string_view(wire).substr(i, 1)), ruvia::http2_feed_status::accepted);
+        while (const auto event = client.next_event()) {
+            if (const auto* advertisement = event->alternative_service_advertisement()) {
+                ++clears;
+                EXPECT_EQ(advertisement->stream_id_, stream_id);
+                EXPECT_TRUE(advertisement->origin_.empty());
+                EXPECT_EQ(advertisement->field_value_, "clear");
+            } else if (const auto* data = event->data()) {
+                EXPECT_EQ(clears, 1u);
+                EXPECT_EQ(data->stream_id(), stream_id);
+                body.append(data->bytes());
+            } else if (const auto* end = event->message_end()) {
+                EXPECT_EQ(end->stream_id(), stream_id);
+                ended = true;
+            }
+        }
+    }
+    EXPECT_EQ(clears, 1u);
+    EXPECT_EQ(body, "after");
+    EXPECT_TRUE(ended);
+    EXPECT_FALSE(client.connection_error());
+}
+
 TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_is_disabled) {
     auto server = ruvia::http2_connection::server({.enable_connect_protocol_ = false});
     (void)ruvia::test::drain_output(server);

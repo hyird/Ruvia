@@ -1015,11 +1015,16 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (validating.modified_.status_ == unique_lookup_status::found) {
         const auto modified = detail::parse_http_cache_date(cached.modified_.value_);
         const auto validated = detail::parse_http_cache_date(validating.modified_.value_);
-        if (!modified || !validated || *modified != *validated || detail::http_date_uses_leap_second(cached.modified_.value_) != detail::http_date_uses_leap_second(validating.modified_.value_)) {
+        const bool modified_at_leap_second = detail::http_date_uses_leap_second(cached.modified_.value_);
+        if (!modified || !validated || *modified != *validated || modified_at_leap_second != detail::http_date_uses_leap_second(validating.modified_.value_)) {
             return http_cache_validator_match::none;
         }
         const auto date = cached.date_.status_ == unique_lookup_status::found ? detail::parse_http_cache_date(cached.date_.value_) : std::nullopt;
-        const bool strong = date && *date >= *modified && static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(*modified) >= 60;
+        // The date parser represents :60 as the next midnight. The encoded
+        // interval from that leap second to a later Date is one second short.
+        const auto minimum_encoded_interval = modified_at_leap_second ? 59U : 60U;
+        const bool strong = date && *date >= *modified &&
+            static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(*modified) >= minimum_encoded_interval;
         return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
     }
     return cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : http_cache_validator_match::none;

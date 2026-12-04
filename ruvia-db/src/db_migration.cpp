@@ -247,11 +247,12 @@ void validate_db_migrator_options(const db_migrator_options& options, db_driver 
     }
 }
 
-[[nodiscard]] std::string build_migration_lock_name(const detail::db_config_storage& config) {
-    constexpr std::string_view prefix = "ruvia:migrations:";
+constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
+
+[[nodiscard]] std::string build_mariadb_migration_lock_name(const detail::db_config_storage& config) {
     std::string name;
-    name.reserve(prefix.size() + (!config.database_.empty() ? config.database_.size() : config.host_.size() + 1 + 10));
-    name.append(prefix);
+    name.reserve(migration_lock_prefix.size() + (!config.database_.empty() ? config.database_.size() : config.host_.size() + 1 + 10));
+    name.append(migration_lock_prefix);
     if (!config.database_.empty()) {
         name.append(config.database_);
     } else {
@@ -382,7 +383,7 @@ public:
         }
         db_migration_report report;
 
-        auto lock_name = build_migration_lock_name(config);
+        const auto mariadb_lock_name = driver == db_driver::mariadb ? build_mariadb_migration_lock_name(config) : std::string();
         const detail::db_definition databases[] = {detail::db_definition{std::string(default_capability_alias), std::move(config)}};
         detail::db_registry registry(asio_context(loop), loop.worker(), databases);
         // One bound for the whole run, connection included: its expiry or stop
@@ -400,7 +401,7 @@ public:
             co_await registry.connect();
             ::ruvia::operation_scope operation_scope;
             auto executor = registry.get(operation_scope, nullptr);
-            co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
+            co_await acquire_lock(executor, driver, mariadb_lock_name, options.lock_timeout_);
             try {
                 co_await apply_migrations(executor, driver, migrations, options, report);
             } catch (...) {
@@ -411,7 +412,7 @@ public:
             // failed statement left; closing it below releases the lock in
             // every case, since both lock flavours end with their session.
             if (failure == nullptr) {
-                co_await release_lock(executor, driver, lock_name);
+                co_await release_lock(executor, driver, mariadb_lock_name);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -436,7 +437,7 @@ private:
     // Serializes concurrent deployers. Both locks are held by the session, so
     // losing the connection releases them -- including the migration's own
     // failure path, which closes it.
-    [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view lock_name, timeout_duration lock_timeout) {
+    [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view mariadb_lock_name, timeout_duration lock_timeout) {
         if (driver == db_driver::mariadb) {
             // Each statement relinquishes its lease. A session that inherits
             // autocommit=0 would be closed by the pool and lose the lock.
@@ -444,7 +445,7 @@ private:
             // Milliseconds are already bounded by int64; rounding after
             // division by 1000 keeps the SQL integer safely in range.
             const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout.value()).count();
-            std::array<db_value, 2> lock_params{db_value{lock_name}, db_value{lock_seconds}};
+            std::array<db_value, 2> lock_params{db_value{mariadb_lock_name}, db_value{lock_seconds}};
             auto lock_result = co_await executor.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
             // GET_LOCK answers 0 on timeout and NULL on error rather than
             // failing the statement, so the wait has to be read out of the row.
@@ -467,17 +468,19 @@ private:
             return executor.execute(timeout_sql);
         }();
         (void)co_await std::move(set_timeout);
-        std::array<db_value, 1> lock_params{db_value{lock_name}};
-        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", std::span<const db_value>(lock_params));
+        // An omitted libpq database can resolve to the same database as an
+        // explicit name. Hash the connected name so both runs take one lock.
+        std::array<db_value, 1> lock_params{db_value{migration_lock_prefix}};
+        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || current_database()::text, 0))", std::span<const db_value>(lock_params));
         (void)co_await executor.execute("RESET lock_timeout");
     }
 
-    [[nodiscard]] static task<void> release_lock(db_executor& executor, db_driver driver, std::string_view lock_name) {
-        std::array<db_value, 1> release_params{db_value{lock_name}};
+    [[nodiscard]] static task<void> release_lock(db_executor& executor, db_driver driver, std::string_view mariadb_lock_name) {
+        std::array<db_value, 1> release_params{db_value{driver == db_driver::mariadb ? mariadb_lock_name : migration_lock_prefix}};
         if (driver == db_driver::mariadb) {
             (void)co_await executor.execute("DO RELEASE_LOCK(?)", std::span<const db_value>(release_params));
         } else {
-            (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", std::span<const db_value>(release_params));
+            (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", std::span<const db_value>(release_params));
         }
     }
 

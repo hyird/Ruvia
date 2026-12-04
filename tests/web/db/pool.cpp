@@ -839,12 +839,11 @@ protected:
         ASSERT_EQ(end, text.data() + text.size());
         ASSERT_NE(port, 0);
         config_.port_ = ruvia::port_number(port);
-        reset_tables();
     }
 
     void TearDown() override {
-        if (config_.port_.has_value()) {
-            reset_tables();
+        if (!drop_sql_.empty()) {
+            reset_tables(drop_sql_);
         }
     }
 
@@ -872,7 +871,6 @@ protected:
         });
     }
 
-private:
     template <typename callback_type>
     void use_database(callback_type&& callback) const {
         using namespace ruvia;
@@ -889,17 +887,22 @@ private:
         });
     }
 
-    void reset_tables() const {
-        use_database([](ruvia::db_executor& db) -> ruvia::task<void> {
-            (void)co_await db.execute("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
+    void reset_tables(std::string_view drop_sql) {
+        drop_sql_ = drop_sql;
+        use_database([&](ruvia::db_executor& db) -> ruvia::task<void> {
+            (void)co_await db.execute(drop_sql);
         });
     }
 
     ruvia::db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .database_ = "ruvia", .command_timeout_ = std::chrono::seconds(2)};
+
+private:
+    std::string_view drop_sql_;
 };
 
 TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeated_startups) {
     using namespace ruvia;
+    reset_tables("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
     const std::array plan{
         db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE ruvia_test_lifecycle_items (id INT PRIMARY KEY, amount INT NOT NULL)"}},
         db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (1, 10)"}},
@@ -931,6 +934,89 @@ TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeat
     EXPECT_THROW((void)migrate(incomplete_plan), std::runtime_error);
     expect_amounts({10, 20, 30});
     expect_report(plan, {}, {"z_create", "a_seed", "b_extend", "c_finalize"});
+}
+
+struct migration_gate_sql final {
+    std::string_view acquire_;
+    std::string_view migration_;
+    std::string_view waiters_;
+};
+
+constexpr migration_gate_sql postgres_migration_gate{
+    "SELECT pg_advisory_lock(86745932)",
+    "DO $$ BEGIN PERFORM pg_advisory_lock(86745932); END $$",
+    "SELECT COUNT(*), COUNT(CASE WHEN query = 'DO $$ BEGIN PERFORM pg_advisory_lock(86745932); END $$' THEN 1 END) "
+    "FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'",
+};
+
+constexpr migration_gate_sql mariadb_migration_gate{
+    "SELECT GET_LOCK('ruvia_test_lifecycle_gate', 5)",
+    "DO GET_LOCK('ruvia_test_lifecycle_gate', 5)",
+    "SELECT COUNT(*), COUNT(CASE WHEN INFO = 'DO GET_LOCK(''ruvia_test_lifecycle_gate'', 5)' THEN 1 END) "
+    "FROM information_schema.PROCESSLIST WHERE DB = DATABASE() AND STATE = 'User lock'",
+};
+
+[[nodiscard]] ruvia::task<std::optional<std::uint64_t>> count_migration_gate_waiters(ruvia::db_executor& db, std::string_view sql, std::uint64_t total) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    do {
+        const auto rows = co_await db.query(sql);
+        if (rows[0][0].as<std::uint64_t>() == total) {
+            co_return rows[0][1].as<std::uint64_t>();
+        }
+        (void)co_await ruvia::sleep_for(db.worker(), std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    co_return std::nullopt;
+}
+
+TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
+    using namespace ruvia;
+    reset_tables("DROP TABLE IF EXISTS ruvia_test_queue_history");
+    const bool postgres = GetParam() == db_driver::postgresql;
+    const auto& sql = postgres ? postgres_migration_gate : mariadb_migration_gate;
+    const std::array plan{db_migration{{.id_ = "take_gate", .sql_ = std::string(sql.migration_)}}};
+    auto first_config = config_;
+    first_config.command_timeout_ = std::chrono::seconds(5);
+    auto second_config = first_config;
+    if (postgres) {
+        // libpq defaults to the username, so both runs reach the same database.
+        second_config.database_.clear();
+    }
+    const auto migrate_plan = [&](const db_config& config) {
+        return db_migrator::run(config, plan, {.table_ = "ruvia_test_queue_history", .lock_timeout_ = std::chrono::seconds(5)}, {.timeout_ = std::chrono::seconds(6)});
+    };
+    const auto acquire_gate = [&](db_executor& db) -> task<void> {
+        const auto rows = co_await db.query(sql.acquire_);
+        if (!postgres) {
+            EXPECT_EQ(rows[0][0].as<bool>(), true);
+        }
+    };
+
+    std::future<db_migration_report> first;
+    std::future<db_migration_report> second;
+    use_database([&](db_executor& db) -> task<void> {
+        co_await acquire_gate(db);
+        first = std::async(std::launch::async, [&] {
+            return migrate_plan(first_config);
+        });
+        EXPECT_EQ(co_await count_migration_gate_waiters(db, sql.waiters_, 1), std::uint64_t{1});
+        second = std::async(std::launch::async, [&] {
+            return migrate_plan(second_config);
+        });
+        // The first waits for this session's gate. The second must wait for
+        // the first's migration lock rather than start executing the plan.
+        EXPECT_EQ(co_await count_migration_gate_waiters(db, sql.waiters_, 2), std::uint64_t{1});
+    });  // Closing the gate session lets the first deployer finish.
+
+    constexpr std::array expected{std::string_view("take_gate")};
+    const auto applied = first.get();
+    EXPECT_TRUE(std::ranges::equal(applied.applied(), expected));
+    EXPECT_TRUE(applied.skipped().empty());
+    const auto skipped = second.get();
+    EXPECT_TRUE(skipped.applied().empty());
+    EXPECT_TRUE(std::ranges::equal(skipped.skipped(), expected));
+    // The first deployer never explicitly unlocked the gate it took. Its
+    // dedicated session ending must make that lock available again.
+    use_database(acquire_gate);
 }
 
 INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), [](const auto& info) {

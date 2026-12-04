@@ -501,7 +501,8 @@ http_submit_status http2_engine::submit_alternative_service_advertisement(std::u
     if (role_ != http_connection_role::server) {
         return http_submit_status::invalid_state;
     }
-    if (local_connection_state_.fatal_failure() != nullptr || peer_goaway_) {
+    // An existing request can still carry ALTSVC during graceful drain (RFC 9113 §6.8).
+    if (local_connection_state_.fatal_failure() != nullptr || (peer_goaway_ && (stream_id == 0 || peer_goaway_->error() != http2_error_code::no_error))) {
         return http_submit_status::closed;
     }
     const auto* stream = stream_id != 0 ? streams_.find(stream_id) : nullptr;

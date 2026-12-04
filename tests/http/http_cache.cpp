@@ -688,6 +688,27 @@ TEST(RuviaHttpPublicApi, cache_revalidation_keeps_leap_second_distinct_from_midn
     }
 }
 
+TEST(RuviaHttpPublicApi, cache_leap_second_counts_toward_validator_strength) {
+    using ruvia::http_cache_validator_match;
+    ruvia::http_response cached;
+    constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";
+    constexpr std::string_view midnight = "Sun, 01 Jan 2017 00:00:00 GMT";
+    const std::array leap_validator{ruvia::http_header_view{"Last-Modified", "Sat Dec 31 23:59:60 2016"}};
+    const std::array midnight_validator{ruvia::http_header_view{"Last-Modified", midnight}};
+
+    cached.header("Last-Modified", leap);
+    cached.header("Date", "Sun, 01 Jan 2017 00:00:58 GMT");
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, leap_validator), http_cache_validator_match::weak);
+    cached.header("Date", "Sun, 01 Jan 2017 00:00:59 GMT");
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, leap_validator), http_cache_validator_match::strong);
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, midnight_validator), http_cache_validator_match::none);
+
+    cached.header("Last-Modified", midnight);
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, midnight_validator), http_cache_validator_match::weak);
+    cached.header("Date", "Sun, 01 Jan 2017 00:01:00 GMT");
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, midnight_validator), http_cache_validator_match::strong);
+}
+
 TEST(RuviaHttpPublicApi, cache_revalidation_matches_mixed_case_last_modified_dates) {
     ruvia::http_response cached;
     cached.header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT");
