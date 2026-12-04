@@ -422,14 +422,14 @@ TEST(Ruvia, static_file_range_serving_status_and_content_range) {
     options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
     static_root root(dir, std::move(options));
 
-    const auto serve_method = [&root](std::string_view method, std::string_view path, std::string_view range) {
+    const auto serve_method = [&root](std::string_view method, std::string_view path, std::string_view range, std::span<const http_header_view> response_fields = {}) {
         static_file_test_request request;
         request.set_method(method);
         if (!range.empty()) {
             request.add_header(http_header_view{"Range", range});
         }
         return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<std::pair<ruvia::http_status_code, std::string>> {
-            const auto response = co_await context_value.static_file(root, {.relative_path_ = path, .content_type_ = "text/plain"});
+            const auto response = co_await context_value.static_file(root, {.relative_path_ = path, .content_type_ = "text/plain"}, {.headers_ = response_fields});
             co_return std::pair<ruvia::http_status_code, std::string>(response.status(), std::string(response.header("Content-Range").value_or("")));
         });
     };
@@ -454,6 +454,18 @@ TEST(Ruvia, static_file_range_serving_status_and_content_range) {
     const auto bad = serve("bytes=1000-2000");
     EXPECT_EQ(bad.first, ruvia::http_status::range_not_satisfiable);
     EXPECT_EQ(bad.second, std::string("bytes */100"));
+
+    // Content-Range is owned by range selection, not caller response metadata.
+    const std::array caller_fields{http_header_view{"Content-Range", "bytes 0-0/9"}};
+    const auto overridden_single = serve_method("GET", "data.txt", "bytes=5-9", caller_fields);
+    EXPECT_EQ(overridden_single.first, ruvia::http_status::partial_content);
+    EXPECT_EQ(overridden_single.second, "bytes 5-9/100");
+    const auto overridden_unsatisfied = serve_method("GET", "data.txt", "bytes=1000-2000", caller_fields);
+    EXPECT_EQ(overridden_unsatisfied.first, ruvia::http_status::range_not_satisfiable);
+    EXPECT_EQ(overridden_unsatisfied.second, "bytes */100");
+    const auto overridden_multi = serve_method("GET", "data.txt", "bytes=0-9,20-29", caller_fields);
+    EXPECT_EQ(overridden_multi.first, ruvia::http_status::partial_content);
+    EXPECT_TRUE(overridden_multi.second.empty());
 
     // An unknown range unit MUST be ignored (RFC 9110 §14.2) -> full 200, not 416.
     const auto unknown_unit = serve("items=0-9");

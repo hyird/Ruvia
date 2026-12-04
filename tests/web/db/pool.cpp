@@ -513,6 +513,101 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
     }
 }
 
+TEST(Ruvia, db_postgresql_live_transaction_modes_reset_on_the_same_connection) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
+    if (!port_text) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view text(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, text.data() + text.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(2)});
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        using isolation = db_transaction_isolation;
+        using access = db_transaction_access_mode;
+        const auto db = connected.db();
+        const auto backend = co_await db.query("SELECT pg_backend_pid() AS pid");
+        const auto pid = backend.front()["pid"].as<int>().value();
+        (void)co_await db.execute("CREATE TEMP TABLE ruvia_transaction_modes (id integer PRIMARY KEY)");
+
+        const auto expect_modes = [pid](db_transaction& transaction, std::string_view isolation_name, std::string_view read_only, std::string_view deferrable) -> task<void> {
+            const auto rows = co_await transaction.query(
+                "SELECT pg_backend_pid() AS pid, current_setting('transaction_isolation') AS isolation, "
+                "current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable");
+            EXPECT_EQ(rows.front()["pid"].as<int>(), pid);
+            EXPECT_EQ(rows.front()["isolation"].as<std::string_view>(), isolation_name);
+            EXPECT_EQ(rows.front()["read_only"].as<std::string_view>(), read_only);
+            EXPECT_EQ(rows.front()["deferrable"].as<std::string_view>(), deferrable);
+        };
+
+        for (const bool custom_defaults : {false, true}) {
+            // Distinct defaults ensure that every explicit option is observable.
+            (void)co_await db.execute(custom_defaults
+                    ? "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY, DEFERRABLE"
+                    : "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE, NOT DEFERRABLE");
+            for (const auto& [level, isolation_name] : std::array{
+                     std::pair{isolation::default_, custom_defaults ? "repeatable read" : "read committed"},
+                     std::pair{isolation::read_uncommitted, "read uncommitted"},
+                     std::pair{isolation::read_committed, "read committed"},
+                     std::pair{isolation::repeatable_read, "repeatable read"},
+                     std::pair{isolation::serializable, "serializable"},
+                 }) {
+                for (const auto mode : {access::default_, access::read_write, access::read_only}) {
+                    SCOPED_TRACE(::testing::Message() << custom_defaults << " / " << isolation_name << " / " << static_cast<unsigned>(mode));
+                    auto transaction = co_await db.begin_transaction({.isolation_ = level, .access_mode_ = mode});
+                    const bool read_only = mode == access::read_only || (mode == access::default_ && custom_defaults);
+                    co_await expect_modes(transaction, isolation_name, read_only ? "on" : "off", custom_defaults ? "on" : "off");
+                    co_await transaction.rollback();
+                }
+            }
+        }
+
+        const auto expect_only_committed_row = [&]() -> task<void> {
+            auto fresh = co_await db.begin_transaction();
+            co_await expect_modes(fresh, "repeatable read", "on", "on");
+            const auto rows = co_await fresh.query("SELECT id FROM ruvia_transaction_modes ORDER BY id");
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front()["id"].as<int>(), 1);
+            }
+            co_await fresh.commit();
+        };
+
+        auto writer = co_await db.begin_transaction({.isolation_ = isolation::read_committed, .access_mode_ = access::read_write});
+        (void)co_await writer.execute("SET TRANSACTION NOT DEFERRABLE");
+        co_await expect_modes(writer, "read committed", "off", "off");
+        (void)co_await writer.execute("INSERT INTO ruvia_transaction_modes VALUES (1)");
+        co_await writer.commit();
+        co_await expect_only_committed_row();
+
+        auto reader = co_await db.begin_transaction({.isolation_ = isolation::serializable, .access_mode_ = access::read_only});
+        co_await expect_modes(reader, "serializable", "on", "on");
+        co_await reader.savepoint("before_write");
+        try {
+            (void)co_await reader.execute("CREATE TABLE ruvia_read_only_probe (id integer)");
+            ADD_FAILURE() << "PostgreSQL allowed a write in a read-only transaction";
+        } catch (const db_error& failure) {
+            EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+            EXPECT_EQ(failure.sql_state(), "25006");
+        }
+        co_await reader.rollback_to_savepoint("before_write");
+        co_await reader.commit();
+
+        auto discard = co_await db.begin_transaction({.isolation_ = isolation::serializable, .access_mode_ = access::read_write});
+        (void)co_await discard.execute("SET TRANSACTION NOT DEFERRABLE");
+        (void)co_await discard.execute("INSERT INTO ruvia_transaction_modes VALUES (2)");
+        co_await discard.rollback();
+
+        co_await expect_only_committed_row();
+    });
+}
+
 TEST(Ruvia, db_pool_shutdown_wakes_waiters_while_all_connections_are_leased) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;

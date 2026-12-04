@@ -415,6 +415,82 @@ TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redi
     });
 }
 
+TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_empty) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using hash_field = std::pair<std::string_view, std::string_view>;
+        constexpr auto key = "ruvia:hash:typed"sv;
+        constexpr auto field = "field\0with a binary suffix\r\n\xff"sv;
+        constexpr auto payload = "value\0with a binary suffix\r\n\xff"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key);
+        EXPECT_THROW((void)redis.hset(key, std::span<const hash_field>{}), std::invalid_argument);
+        EXPECT_THROW((void)redis.hmget(key, std::span<const std::string_view>{}), std::invalid_argument);
+        EXPECT_EQ(co_await redis.hget(key, field), std::nullopt);
+        EXPECT_TRUE((co_await redis.hget_all(key)).empty());
+        EXPECT_EQ(co_await redis.hmget(key, field, ""), (std::vector<std::optional<std::string>>{std::nullopt, std::nullopt}));
+
+        const auto insert = [&] {
+            std::string name(field);
+            std::string value(payload);
+            const std::array<hash_field, 2> fields{{{name, value}, {{}, {}}}};
+            auto pending = redis.hset(key, fields);
+            name.front() = 'x';
+            value.front() = 'x';
+            return pending;
+        };
+        EXPECT_EQ(co_await insert(), 2);
+        EXPECT_EQ(co_await redis.hset(key, "", ""), 0);
+        EXPECT_EQ(co_await redis.hset(key, "", "", "updated", "first", "updated", "last"), 1);
+        EXPECT_EQ(co_await redis.hget(key, ""), std::optional<std::string>(""));
+        EXPECT_EQ(co_await redis.hget(key, "missing"), std::nullopt);
+
+        const auto single = co_await redis.hget(key, field);
+        const auto lookup = [&] {
+            std::string name(field);
+            const std::array<std::string_view, 5> fields{name, "missing", {}, "updated", name};
+            auto pending = redis.hmget(key, fields);
+            name.front() = 'x';
+            return pending;
+        };
+        const auto values = co_await lookup();
+        const auto all = co_await redis.hget_all(key);
+        EXPECT_EQ(co_await redis.del(key), 1);
+
+        EXPECT_EQ(single, std::optional<std::string>(payload));
+        EXPECT_EQ(values, (std::vector<std::optional<std::string>>{std::string(payload), std::nullopt, "", "last", std::string(payload)}));
+        std::set<std::pair<std::string_view, std::string_view>> pairs;
+        for (const auto& entry : all) {
+            pairs.emplace(entry.key(), entry.value());
+        }
+        EXPECT_EQ(all.size(), 3);
+        EXPECT_EQ(pairs, (std::set<std::pair<std::string_view, std::string_view>>{{"", ""}, {field, payload}, {"updated", "last"}}));
+    });
+}
+
+TEST(Ruvia, redis_hash_transaction_replies_convert_stored_numbers) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto key = "ruvia:hash:numeric"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key);
+        auto transaction = redis.transaction();
+        transaction.hset(key, "wide", "9223372036854775808", "fraction", "-12.5", "trailing", "42\0suffix"sv, "empty", "");
+        transaction.hget(key, "wide").hget(key, "fraction").hget(key, "trailing").hget(key, "missing").hget(key, "empty");
+        using ruvia::redis_value;
+        const auto [added, wide, fraction, trailing, missing, empty] = co_await std::move(transaction).exec_as<std::int64_t, redis_value, redis_value, redis_value, redis_value, redis_value>();
+        EXPECT_EQ(co_await redis.del(key), 1);
+        EXPECT_EQ(added, 4);
+        EXPECT_EQ(wide.as<std::uint64_t>(), std::optional<std::uint64_t>(std::uint64_t{1} << 63));
+        EXPECT_EQ(fraction.as<double>(), std::optional<double>(-12.5));
+        EXPECT_EQ(missing.as<std::int64_t>(), std::nullopt);
+        EXPECT_EQ(empty.as<std::string>(), std::optional<std::string>(""));
+        EXPECT_THROW((void)wide.as<std::int64_t>(), ruvia::conversion_error);
+        EXPECT_THROW((void)trailing.as<std::int64_t>(), ruvia::conversion_error);
+        EXPECT_THROW((void)empty.as<std::int64_t>(), ruvia::conversion_error);
+    });
+}
+
 // Stops `user` only if the request cancellation never arrived, so a request
 // token detached by with_options() fails the expectation instead of hanging.
 ruvia::task<void> stop_unless_done(const ruvia::worker_ref& worker, ruvia::stop_source& user, ruvia::stop_token done) {

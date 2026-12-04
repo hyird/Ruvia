@@ -1563,12 +1563,22 @@ TEST(Ruvia, http_connection_advertisement_encoders_honor_exact_payload_budgets) 
     ASSERT_EQ(empty_http2.index(), 0u);
     EXPECT_EQ(std::get<0>(empty_http2).size(), ruvia::http2_frame_header_bytes);
 
-    for (const auto stream_id : {0u, 1u}) {
-        const std::string_view origin = stream_id == 0 ? origins[0] : "";
-        const std::string_view value = "clear";
+    const std::array alt_svc_values{
+        std::pair{0u, std::string_view("clear")},
+        std::pair{1u, std::string_view(R"(h3=":443"; ma=0)")},
+        std::pair{0u, std::string_view(R"(w%3Dx%3Ay#z="alt.example.test:8443", h3="[::1]:8443")")},
+        std::pair{1u, std::string_view(R"(x%25y="\:8443"; ma="3600"; persist=1)")},
+    };
+    for (const auto& [stream_id, value] : alt_svc_values) {
+        const std::string_view origin = stream_id == 0 ? "https://[::1]:8443" : "";
         const auto size = static_cast<std::uint32_t>(2 + origin.size() + value.size());
         const auto result_value = ruvia::encode_http2_alternative_service_frame(stream_id, origin, value, size);
         ASSERT_EQ(result_value.index(), 0u);
+        const auto header = ruvia::parse_http2_frame_header(std::get<0>(result_value));
+        ASSERT_TRUE(header.has_value());
+        EXPECT_EQ(header->type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::alternative_service));
+        EXPECT_EQ(header->stream_id_, stream_id);
+        EXPECT_EQ(header->length_, size);
         const auto decoded = ruvia::decode_http2_alternative_service(stream_id, std::span(std::get<0>(result_value)).subspan(ruvia::http2_frame_header_bytes));
         ASSERT_EQ(decoded.index(), 0u);
         EXPECT_EQ(std::get<0>(decoded).origin_, origin);

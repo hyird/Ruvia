@@ -337,7 +337,7 @@ ruvia::task<std::uint64_t> get(ruvia::http_client& client, std::string_view targ
 }
 
 #if defined(RUVIA_ENABLE_HTTP3)
-void check_alt_svc_candidate(std::string field, std::optional<std::string_view> expected_host, std::optional<std::uint64_t> response_age = std::nullopt, bool clear = false) {
+void check_alt_svc_candidate(std::string field, std::optional<std::string_view> expected_host, std::optional<std::uint64_t> response_age = std::nullopt, std::string_view replacement = {}, std::optional<std::size_t> max_entries = std::nullopt) {
     ruvia::test::tls_identity identity("origin.example");
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
@@ -346,13 +346,19 @@ void check_alt_svc_candidate(std::string field, std::optional<std::string_view> 
     const std::uint16_t alternate_port = peer.port() == 9443 ? 9444 : 9443;
     const auto port_position = field.find("+port+");
     ASSERT_NE(port_position, std::string::npos);
-    field.replace(port_position, 6, std::to_string(alternate_port));
+    const auto port_text = std::to_string(alternate_port);
+    for (auto pos = port_position; pos != std::string::npos; pos = field.find("+port+", pos + port_text.size())) {
+        field.replace(pos, 6, port_text);
+    }
     peer.alt_svc_ = field;
     peer.response_age_ = response_age;
 
     std::vector<std::string> candidates;
     ruvia::http_client_config config{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port()};
     config.versions_ = ruvia::http_client_versions{.http2_ = false, .http3_ = true};
+    if (max_entries) {
+        config.http3_.max_alt_svc_entries_ = *max_entries;
+    }
     config.tls_.ca_file_ = identity.ca_file_;
     config.address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([&](const ruvia::ip_address& address, std::uint16_t port) {
         if (port == alternate_port) {
@@ -366,12 +372,12 @@ void check_alt_svc_candidate(std::string field, std::optional<std::string_view> 
         EXPECT_TRUE(learned.ok());
         EXPECT_EQ(learned.protocol_version(), ruvia::http_protocol_version::http11);
         (void)co_await learned.collect_body();
-        if (clear) {
-            peer.alt_svc_ = "clear";
-            // Receive the invalidation without first attempting the alternative.
-            auto invalidated = co_await client.ref().get("/clear").configure({.versions_ = ruvia::http_client_versions{.http2_ = false, .http3_ = false}}).send();
-            EXPECT_TRUE(invalidated.ok());
-            (void)co_await invalidated.collect_body();
+        if (!replacement.empty()) {
+            peer.alt_svc_ = replacement;
+            // Receive the update without first attempting the alternative.
+            auto updated = co_await client.ref().get("/update").configure({.versions_ = ruvia::http_client_versions{.http2_ = false, .http3_ = false}}).send();
+            EXPECT_TRUE(updated.ok());
+            (void)co_await updated.collect_body();
         }
         peer.alt_svc_.clear();
         auto follow_up = co_await client.ref().get("/follow-up").send();
@@ -671,15 +677,22 @@ TEST(Ruvia, http_client_alt_svc_accepts_quoted_authorities_and_parameters) {
     check_alt_svc_candidate(R"(h3=":+port+"; ma="3\600"; persist=2)", "127.0.0.1");
 }
 
+TEST(Ruvia, http_client_alt_svc_cache_limit_keeps_the_preferred_alternative) {
+    origin_routing_tests::check_alt_svc_candidate(R"(h3=":+port+", h3="127.0.0.2:+port+")", "127.0.0.1", std::nullopt, {}, 1);
+}
+
 TEST(Ruvia, http_client_alt_svc_max_age_counts_response_age) {
     using origin_routing_tests::check_alt_svc_candidate;
     check_alt_svc_candidate(R"(h3=":+port+"; ma=3600)", "127.0.0.1", 120);
     check_alt_svc_candidate(R"(h3=":+port+"; ma=60)", std::nullopt, 120);
     check_alt_svc_candidate(R"(h3=":+port+"; ma=0)", std::nullopt);
+    check_alt_svc_candidate(R"(h3=":+port+")", "127.0.0.1", 23 * 3600);
+    check_alt_svc_candidate(R"(h3=":+port+")", std::nullopt, 25 * 3600);
+    check_alt_svc_candidate(R"(h3=":+port+"; persist=1)", std::nullopt, std::nullopt, R"(h3=":443"; ma=0)");
 }
 
 TEST(Ruvia, http_client_alt_svc_clear_removes_persisted_alternative) {
-    origin_routing_tests::check_alt_svc_candidate(R"(h3=":+port+"; ma=3600; persist=1)", std::nullopt, std::nullopt, true);
+    origin_routing_tests::check_alt_svc_candidate(R"(h3=":+port+"; ma=3600; persist=1)", std::nullopt, std::nullopt, "clear");
 }
 
 TEST(Ruvia, http_client_second_alt_svc_clear_header_evicts_advertised_service) {

@@ -1252,11 +1252,14 @@ constexpr auto offload_test_wait = std::chrono::seconds(5);
 
 struct offload_test_driver final {
     thread_gate gate_;
-    blocking_pool pool_{{.thread_count_ = 1, .queue_capacity_ = 4}};
+    blocking_pool pool_;
     asio::io_context context_;
     ruvia::event_loop_attachment attachment_{context_, {.queue_capacity_ = 8, .blocking_pool_ = &pool_}};
     ruvia::event_loop loop_{attachment_.loop()};
     bool released_{false};
+
+    explicit offload_test_driver(std::size_t queue_capacity = 4) :
+        pool_({.thread_count_ = 1, .queue_capacity_ = queue_capacity}) {}
 
     ~offload_test_driver() {
         release_pool();
@@ -1349,6 +1352,68 @@ TEST(Ruvia, blocking_pool_queued_cancellation_and_timeout_beat_claim) {
 TEST(Ruvia, blocking_pool_joined_queued_cancellation_and_timeout_beat_claim) {
     expect_queued_offload_to_skip(true, blocking_status::cancelled);
     expect_queued_offload_to_skip(true, blocking_status::timed_out);
+}
+
+TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancellation) {
+    std::atomic_bool cancelled_call_ran{false};
+    std::atomic_bool refused_call_ran{false};
+    ruvia::stop_source source;
+    offload_test_driver driver(2);
+    ASSERT_EQ(driver.pool_.post([&] {
+        EXPECT_TRUE(driver.hold_pool_thread());
+    }),
+        post_status::accepted);
+    ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+
+    const auto worker = driver.loop_.worker();
+    auto cancelled = driver.loop_.submit(ruvia::run_blocking(worker, [&] {
+        cancelled_call_ran.store(true, std::memory_order_relaxed);
+    }, {.stop_token_ = source.token()}))
+                         .take_value();
+    auto payload = std::make_unique<int>(42);
+    const auto* const identity = payload.get();
+    auto survivor = driver.loop_.submit(ruvia::run_blocking(worker, [owned = std::move(payload)]() mutable {
+        return std::move(owned);
+    })).take_value();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return driver.pool_.stats().queued_ == 2 || cancelled.ready() || survivor.ready();
+    }));
+    ASSERT_EQ(driver.pool_.stats().queued_, 2U);
+
+    auto refused = driver.loop_.submit(ruvia::run_blocking(worker, [&] {
+        refused_call_ran.store(true, std::memory_order_relaxed);
+    })).take_value();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return refused.ready();
+    }));
+    EXPECT_EQ(std::move(refused).take_value().status(), blocking_status::queue_full);
+    EXPECT_FALSE(survivor.ready());
+
+    source.request_stop();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return cancelled.ready();
+    }));
+    EXPECT_EQ(std::move(cancelled).take_value().status(), blocking_status::cancelled);
+
+    driver.release_pool();
+    ASSERT_TRUE(driver.drive_until([&] {
+        return survivor.ready();
+    }));
+    auto result = std::move(survivor).take_value();
+    ASSERT_EQ(result.status(), blocking_status::completed);
+    const auto value = std::move(result).take_value();
+    ASSERT_EQ(value.get(), identity);
+    EXPECT_EQ(*value, 42);
+
+    driver.pool_.request_stop();
+    driver.pool_.join();
+    EXPECT_FALSE(cancelled_call_ran.load(std::memory_order_relaxed));
+    EXPECT_FALSE(refused_call_ran.load(std::memory_order_relaxed));
+    const auto stats = driver.pool_.stats();
+    EXPECT_EQ(stats.queued_, 0U);
+    EXPECT_EQ(stats.running_, 0U);
+    EXPECT_EQ(stats.rejected_, 1U);
+    EXPECT_EQ(stats.discarded_, 0U);
 }
 
 TEST(Ruvia, blocking_pool_joined_cancellation_after_claim_waits_for_callable) {

@@ -1942,7 +1942,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete` | 拒绝临时 `static_root`（会在任务读取前销毁） |
 
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
-- **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则：单范围可返回 `206`；已编码表示的多范围返回完整表示，不构造 `multipart/byteranges`。
+- **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
 
 #### 7.1.7 `ruvia::context`
 
@@ -3348,7 +3348,7 @@ ruvia::app().http_client({
 
 #### 11.2.7 `class http_client_redirect_hop final`
 
-跟随重定向前传给 `on_redirect` 的逐跳观察。对象不可复制或移动；借用访问器仅接受左值，视图在同步或异步回调完成前有效。若需跨回调保留内容，须在回调内复制。
+跟随重定向前传给 `on_redirect` 的逐跳观察。`source_target()` / `target()` 是不含片段的线上请求目标；`source_url()` / `target_url()` 保留 URL 片段，`Location` 未指定片段时继承上一跳，显式 `#` 以空片段替换（RFC 9110 §10.2.2）。对象不可复制或移动；借用视图只在同步或异步回调完成前有效，需保留时在回调内复制。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -3433,7 +3433,7 @@ ruvia::app().http_client({
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `max_concurrent_streams_` | `std::size_t` | `100` | 每连接并发流 |
-| `max_alt_svc_entries_` | `std::size_t` | `16` | 跨路由 Alt-Svc 缓存条目，最久未用先淘汰；重新通告时移动旧记录并保留失败退避。过期与退避截止时间均使用单调时钟，超出时钟范围时饱和到最大时间点 |
+| `max_alt_svc_entries_` | `std::size_t` | `16` | 跨路由 Alt-Svc 缓存容量。单批通告超出容量时优先保留靠前候选；跨路由最久未用先淘汰。重新通告时移动旧记录并保留失败退避。过期与退避均使用单调时钟，超出时钟范围时饱和到最大时间点 |
 | `enable_early_data_` | `bool` | `false` | 启用 0-RTT；只对无正文、非上传、非隧道的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送，被拒或 `425` 时握手后最多重发一次 |
 | `max_datagram_bytes_` | `std::size_t` | `1350` | 数据报大小上限 |
 | `max_stream_output_bytes_` | `std::size_t` | `256 * 1024` | 每流待确认输出上限 |
@@ -3551,7 +3551,7 @@ ruvia::app().http_client({
 
 - **两种拥有者**：独立 `http_client(event_loop, ...)` 可直接用于其他项目，不要求 `application`、路由或 `context`；应用内用 `application::http_client(config)` 注册，处理器经 `c.http_client()` / `c.http_client(alias)` 借用，独立拥有者经 `ref()` / `ref(alias)` 借用。两者都返回 `http_client_ref` 句柄。
 - **句柄作用域**：请求中的 `http_client_ref` 受请求作用域约束，不能跨请求保存；`with_options(operation_options)` 附加用户取消与更紧期限，但不能替换请求宿主取消。
-- **单次消费构建器**：`http_client_request`、`http_client_connect_request`、`http_client_websocket_request` 的终结方法只接受右值（左值重载 `= delete`）；设置方法保持值类别，具名构建器用 `std::move(builder).send()`。构建器在返回冷任务前拥有全部输入。允许重定向时，各跳共享超出字符串内联容量的不可变缓冲正文；会丢弃正文的重定向不向下一跳传递它，在途驱动仍持有自己的份额。
+- **单次消费构建器**：`http_client_request`、`http_client_connect_request`、`http_client_websocket_request` 的终结方法只接受右值（左值重载 `= delete`）；设置方法保持值类别，具名构建器用 `std::move(builder).send()`。构建器在返回冷任务前拥有全部输入。允许重定向时，各跳共享超出字符串内联容量的不可变缓冲正文；丢弃正文时也移除 `Last-Modified` 等正文相关首部（RFC 9110 §15.4），在途驱动仍持有自己的正文份额。
 - **终结动词**：`send()` 一次 HTTP 交换；`upload()` 流式上传交换；`connect()` 建立 HTTP/1.1 Upgrade 隧道或 WebSocket；`open()` 建立 `CONNECT` / `CONNECT-UDP` 隧道。
 - **线性正文**：`collect_body()`、`json<T>()`、`body()` 消费同一条线性正文流，不缓存可重读副本；收集同时受 `max_bytes`、alias `max_response_bytes_` 与 worker 结果预算约束。
 - **逐次操作期限**：出站流式与会话 I/O 的末参数为 `operation_options operation = {}`（见 [core](ruvia-core.md#api-operation-options-h)），从操作启动起计时，非正超时在调用处抛 `std::invalid_argument`；请求自身期限与宿主取消仍约束整个交换。

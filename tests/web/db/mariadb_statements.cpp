@@ -636,6 +636,52 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
                                           })));
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_affected_rows (id INT PRIMARY KEY, v INT NOT NULL)");
+        (void)co_await db.execute("INSERT INTO prepared_affected_rows VALUES (1, 7), (2, 8)");
+
+        // MariaDB reports changed, not matched, rows without CLIENT_FOUND_ROWS.
+        constexpr std::string_view update = "UPDATE prepared_affected_rows SET v = ? WHERE id >= ?";
+        EXPECT_EQ((co_await db.execute(update, 8, 1)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute(update, 8, 1)).affected_rows(), 0U);
+        EXPECT_EQ((co_await db.execute(update, 8, 3)).affected_rows(), 0U);
+
+        constexpr std::string_view upsert = "INSERT INTO prepared_affected_rows VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)";
+        EXPECT_EQ((co_await db.execute(upsert, 3, 9)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute(upsert, 3, 8)).affected_rows(), 2U);
+        EXPECT_EQ((co_await db.execute(upsert, 3, 8)).affected_rows(), 0U);
+
+        constexpr std::string_view select = "SELECT id, v FROM prepared_affected_rows WHERE id = ?";
+        const auto empty = co_await db.query(select, 4);
+        EXPECT_TRUE(empty.empty());
+        constexpr std::array<std::string_view, 2> names{"id", "v"};
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        for (const auto id : {4, 3}) {
+            SCOPED_TRACE(id);
+            try {
+                (void)co_await db.execute(select, id);
+                ADD_FAILURE() << "execute() accepted a SELECT result set";
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        try {
+            (void)co_await db.query(update, 8, 3);
+            ADD_FAILURE() << "query() accepted an UPDATE without a result set";
+        } catch (const std::invalid_argument&) {
+        }
+
+        // The temporary table also ensures these results came from the same session.
+        EXPECT_EQ((co_await db.execute(update, 10, 3)).affected_rows(), 1U);
+        const auto rows = co_await db.query(select, 3);
+        EXPECT_EQ(mariadb_statement_test::values(rows), (std::vector<std::optional<std::string>>{"3", "10"}));
+        const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "12", "Com_stmt_prepare", "3"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

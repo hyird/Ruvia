@@ -498,9 +498,9 @@ void apply_file_response_state(const http_response& head, const file_response_so
     }
     if (plan.range_unsatisfiable()) {
         http_response response;
-        response.content_range_unsatisfied(source_value.size_);
         add_file_headers(response, source_value, validators, file_header_set::range_unsatisfied);
         apply_file_response_state(head, source_value, response, plan.status());
+        response.content_range_unsatisfied(source_value.size_);
         return response;
     }
     if (const auto* ranges = plan.multipart_ranges()) {
@@ -509,9 +509,9 @@ void apply_file_response_state(const http_response& head, const file_response_so
     if (const auto* range = plan.partial()) {
         http_response response;
         add_file_headers(response, source_value, validators, partial_file_header_set(plan));
-        response.content_range(range->offset_, range->length_, source_value.size_);
         body.set_body(response, source_value.size_, range->offset_, range->length_);
         apply_file_response_state(head, source_value, response, plan.status());
+        response.content_range(range->offset_, range->length_, source_value.size_);
         return response;
     }
     return make_full_file_response(head, source_value, body, validators, plan.status());

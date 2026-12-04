@@ -1302,9 +1302,9 @@ TEST(Ruvia, http2_public_multi_frame_data_is_owned_before_submit_returns) {
     EXPECT_TRUE(!client.wants_write());
 }
 
-// RFC 9113 §6.9: even an empty DATA frame waits for positive connection and
-// stream windows. An empty terminal submission or finish without trailers is
-// backpressured without changing state until both windows open.
+// RFC 9113 §6.9.1 permits sending an empty END_STREAM at zero window.
+// Our nghttp2 sender waits for positive credit; neither submission form may
+// commit the end twice or consume credit while blocked.
 TEST(Ruvia, http2_public_empty_end_stream_waits_for_both_send_windows) {
     for (const bool finish : {false, true}) {
         auto client = ruvia::http2_connection::client();
@@ -1696,6 +1696,122 @@ TEST(Ruvia, http2_public_reduced_initial_window_keeps_debt_until_positive) {
         frames.remove_prefix(ruvia::http2_frame_header_bytes + frame->length_);
     }
     EXPECT_TRUE(frames.empty());
+}
+
+TEST(Ruvia, http2_public_returned_credit_restores_stream_and_connection_windows_independently) {
+    constexpr std::size_t frame_size = ruvia::http2_default_max_frame_size;
+    constexpr std::size_t stream_window = 2 * frame_size;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server({.initial_window_size_ = stream_window});
+    const auto server_settings = ruvia::test::drain_output(server);
+    ASSERT_EQ(client.feed(server_settings), ruvia::http2_feed_status::accepted);
+    const auto open_upload = [&](std::size_t length) {
+        return client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(length)});
+    };
+    const auto first = open_upload(stream_window + 1);
+    const auto second = open_upload(stream_window);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(first));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(second));
+    const auto first_id = std::get<ruvia::http_stream_id>(first);
+    const auto second_id = std::get<ruvia::http_stream_id>(second);
+    const auto request_heads = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(request_heads), ruvia::http2_feed_status::accepted);
+    for (const auto id : {first_id, second_id}) {
+        const auto head = server.next_event();
+        ASSERT_TRUE(head && head->request_head());
+        EXPECT_EQ(head->request_head()->stream_id(), id);
+    }
+    ASSERT_FALSE(server.next_event());
+    const auto settings_ack = ruvia::test::drain_output(server);
+    ASSERT_EQ(client.feed(settings_ack), ruvia::http2_feed_status::accepted);
+
+    std::string first_body(stream_window + 1, 'a');
+    first_body.back() = 'x';
+    std::string second_body(stream_window, 'b');
+    second_body.back() = 'y';
+    const auto submit = [&](ruvia::http_stream_id id, std::string_view bytes) {
+        return client.submit_data(id, bytes, ruvia::http2_end_stream::end_stream, bytes.size());
+    };
+    const auto first_prefix = submit(first_id, first_body);
+    ASSERT_EQ(first_prefix.status_, ruvia::http_data_submit_status::backpressured);
+    ASSERT_EQ(first_prefix.consumed_bytes_, stream_window);
+    const auto second_prefix = submit(second_id, second_body);
+    ASSERT_EQ(second_prefix.status_, ruvia::http_data_submit_status::backpressured);
+    ASSERT_EQ(second_prefix.consumed_bytes_, stream_window - 1);
+    const auto prefixes = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(prefixes), ruvia::http2_feed_status::accepted);
+    std::array<std::optional<ruvia::http_received_data_credit>, 4> credits;
+    for (std::size_t i = 0; i < credits.size(); ++i) {
+        auto event = server.next_event();
+        ASSERT_TRUE(event && event->data());
+        EXPECT_EQ(event->data()->stream_id(), i < 2 ? first_id : second_id);
+        const std::string_view body = i < 2 ? first_body : second_body;
+        EXPECT_EQ(event->data()->bytes(), body.substr(0, i == 3 ? frame_size - 1 : frame_size));
+        credits[i].emplace(std::move(*event->data()).take_credit());
+    }
+    ASSERT_FALSE(server.next_event());
+
+    // Returning only one frame crosses the stream threshold but leaves the
+    // connection window exhausted. Both caller-owned suffixes must still wait.
+    credits[0].reset();
+    const auto stream_credit = ruvia::test::drain_output(server);
+    ASSERT_EQ(client.feed(stream_credit), ruvia::http2_feed_status::accepted);
+    const auto window = client.send_window_state(first_id);
+    ASSERT_TRUE(window);
+    EXPECT_EQ(window->stream_window_, static_cast<std::int32_t>(frame_size));
+    EXPECT_EQ(window->connection_window_, 0);
+    const auto first_suffix = std::string_view(first_body).substr(first_prefix.consumed_bytes_);
+    const auto second_suffix = std::string_view(second_body).substr(second_prefix.consumed_bytes_);
+    for (const auto& [id, suffix] : {std::pair{first_id, first_suffix}, std::pair{second_id, second_suffix}}) {
+        const auto blocked = submit(id, suffix);
+        EXPECT_EQ(blocked.status_, ruvia::http_data_submit_status::backpressured);
+        EXPECT_EQ(blocked.consumed_bytes_, 0u);
+    }
+    EXPECT_FALSE(client.wants_write());
+
+    // Returning more credit on the first stream opens the shared window and
+    // permits the second stream to spend its one remaining byte immediately.
+    credits[1].reset();
+    const auto connection_credit = ruvia::test::drain_output(server);
+    ASSERT_EQ(client.feed(connection_credit), ruvia::http2_feed_status::accepted);
+    for (const auto& [id, suffix] : {std::pair{second_id, second_suffix}, std::pair{first_id, first_suffix}}) {
+        const auto resumed = submit(id, suffix);
+        EXPECT_EQ(resumed.status_, ruvia::http_data_submit_status::complete);
+        EXPECT_EQ(resumed.consumed_bytes_, suffix.size());
+    }
+    const auto suffixes = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(suffixes), ruvia::http2_feed_status::accepted);
+    for (const auto& [id, suffix] : {std::pair{second_id, second_suffix}, std::pair{first_id, first_suffix}}) {
+        const auto chunk = server.next_event();
+        ASSERT_TRUE(chunk && chunk->data());
+        EXPECT_EQ(chunk->data()->stream_id(), id);
+        EXPECT_EQ(chunk->data()->bytes(), suffix);
+        const auto end = server.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), id);
+    }
+    EXPECT_FALSE(server.next_event());
+}
+
+TEST(Ruvia, http2_public_accepts_empty_end_stream_without_stream_credit) {
+    auto server = ruvia::http2_connection::server({.initial_window_size_ = 0});
+    (void)ruvia::test::drain_output(server);
+    auto wire = server_request_wire({}, "POST", {}, false);
+    append_frame(wire, ruvia::http2_frame_type::settings, 0x1, 0, {});
+    ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+    const auto head = server.next_event();
+    ASSERT_TRUE(head && head->request_head());
+    ASSERT_TRUE(head->request_head()->snapshot().body_open_);
+    ASSERT_FALSE(server.next_event());
+
+    // A peer may end a stream without waiting for any WINDOW_UPDATE.
+    std::string end_frame;
+    append_frame(end_frame, ruvia::http2_frame_type::data, 0x1, 1, {});
+    ASSERT_EQ(server.feed(end_frame), ruvia::http2_feed_status::accepted);
+    const auto end = server.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), 1u);
+    EXPECT_FALSE(server.next_event());
 }
 
 TEST(Ruvia, http2_output_observer_can_submit_new_data_without_losing_it) {

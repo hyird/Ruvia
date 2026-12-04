@@ -1549,6 +1549,7 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
     };
     // The route's failed alternatives stay unavailable across a re-advertisement.
     std::vector<alternative_service> previous;
+    std::size_t unrelated = 0;
     bool first = true;
     std::optional<std::uint64_t> response_age;
     std::chrono::steady_clock::time_point observed_at;
@@ -1572,6 +1573,7 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
                 }
             }
             alternative_services_.erase(retained, alternative_services_.end());
+            unrelated = alternative_services_.size();
             first = false;
         }
         auto value = http_trim_ows(field.value());
@@ -1580,6 +1582,9 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             return;
         }
         http_visit_comma_separated_quoted_field_items(value, [&](std::string_view member) {
+            if (unrelated == 0 && alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
+                return false;
+            }
             if (member.empty()) {
                 return true;
             }
@@ -1661,7 +1666,11 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             }
             const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(age - *response_age));
             if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-                alternative_services_.erase(std::ranges::min_element(alternative_services_, {}, &alternative_service::used_));
+                // RFC 7838 §3 lists alternatives in server preference order.
+                // Evict only from the prefix belonging to other routes.
+                const auto unrelated_end = alternative_services_.begin() + static_cast<std::ptrdiff_t>(unrelated);
+                alternative_services_.erase(std::ranges::min_element(alternative_services_.begin(), unrelated_end, {}, &alternative_service::used_));
+                --unrelated;
             }
             alternative_service entry{.route_host_ = std::string(route.dial_host_), .route_port_ = route.dial_port_, .server_name_ = std::string(route.server_name_), .host_ = std::string(advertised_host), .port_ = port, .expires_ = expires, .used_ = ++alternative_clock_};
             for (const auto& failed : previous) {

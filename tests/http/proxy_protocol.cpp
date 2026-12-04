@@ -152,12 +152,14 @@ void expect_every_split_point(std::string_view input, check_type check) {
         SCOPED_TRACE(split);
         proxy_protocol_parser parser;
         const auto first = parser.parse(wire(input.substr(0, split)));
-        EXPECT_EQ(first.consumed_bytes(), split);
+        ASSERT_EQ(first.consumed_bytes(), split);
         if (split < input.size()) {
             ASSERT_TRUE(first.holds<decode_need_input>());
-            const auto second = parser.parse(wire(stream.substr(split)));
-            EXPECT_TRUE(second.holds<decode_complete>());
-            EXPECT_EQ(second.consumed_bytes(), input.size() - split);
+            const auto tail = stream.substr(split);
+            const auto second = parser.parse(wire(tail));
+            ASSERT_TRUE(second.holds<decode_complete>());
+            ASSERT_EQ(second.consumed_bytes(), input.size() - split);
+            EXPECT_EQ(tail.substr(second.consumed_bytes()), http_request_line);
         } else {
             EXPECT_TRUE(first.holds<decode_complete>());
         }
@@ -234,7 +236,8 @@ TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
     const auto packet = header_bytes + "hello";
     const auto result = parser.parse(wire(packet));
     ASSERT_TRUE(result.holds<decode_complete>());
-    EXPECT_EQ(result.consumed_bytes(), header_bytes.size());
+    ASSERT_EQ(result.consumed_bytes(), header_bytes.size());
+    EXPECT_EQ(std::string_view(packet).substr(result.consumed_bytes()), "hello");
     const auto& header = parser.header();
     EXPECT_EQ(header.version(), proxy_protocol_version::v2);
     EXPECT_EQ(header.command(), proxy_protocol_command::proxy);
@@ -247,6 +250,26 @@ TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
     EXPECT_EQ(text(header.tlvs()[0].value_), std::string_view("\x04\x16\x17\xF0", 4));
 }
 
+TEST(Ruvia, proxy_protocol_v2_proxy_inet6_stream_preserves_wide_tlv_across_splits) {
+    std::string metadata(256, '\0');
+    metadata.append("metadata");
+    const auto addresses = address_bytes("2001:db8:fedc:ba98::1234") + address_bytes("2001:db8::2") + port_bytes(65535) + port_bytes(443);
+    const auto input = v2_header(0x21, 0x21, addresses + tlv(0xE0, metadata) + tlv(0x01, "http/1.1"));
+    expect_every_split_point(input, [&metadata](const proxy_protocol_header& header) {
+        EXPECT_EQ(header.version(), proxy_protocol_version::v2);
+        EXPECT_EQ(header.command(), proxy_protocol_command::proxy);
+        EXPECT_EQ(header.transport(), proxy_protocol_transport::stream);
+        EXPECT_EQ(header.source(), endpoint("2001:db8:fedc:ba98::1234", 65535));
+        EXPECT_EQ(header.destination(), endpoint("2001:db8::2", 443));
+        const auto tlvs = header.tlvs();
+        ASSERT_EQ(tlvs.size(), 2U);
+        EXPECT_EQ(tlvs[0].type_, 0xE0);
+        EXPECT_EQ(text(tlvs[0].value_), metadata);
+        EXPECT_EQ(tlvs[1].type_, 0x01);
+        EXPECT_EQ(text(tlvs[1].value_), "http/1.1");
+    });
+}
+
 TEST(Ruvia, proxy_protocol_v2_local_skips_opaque_block_and_preserves_payload) {
     const auto expect_local = [](const proxy_protocol_header& header) {
         EXPECT_EQ(header.version(), proxy_protocol_version::v2);
@@ -257,6 +280,7 @@ TEST(Ruvia, proxy_protocol_v2_local_skips_opaque_block_and_preserves_payload) {
         EXPECT_TRUE(header.tlvs().empty());
     };
     expect_every_split_point(v2_header(0x20, 0x00, ""), expect_local);
+    expect_every_split_point(v2_header(0x20, 0x00, tlv(0x04, std::string(16, '\0'))), expect_local);
     // A sender SHOULD omit addresses for LOCAL, but a receiver MUST skip the
     // announced length and ignore the supplied family/protocol and body.
     expect_every_split_point(v2_header(0x20, 0x11, inet_block() + tlv(0x04, "")), expect_local);

@@ -527,17 +527,18 @@ task<http_client_response> http_client_request::send() && {
 
 namespace {
 
-[[nodiscard]] std::string format_origin_target_url(const http_origin_view& origin, std::string_view target) {
+[[nodiscard]] std::string format_origin_target_url(const http_origin_view& origin, std::string_view target, std::string_view fragment_suffix) {
     const auto authority = format_http_origin_authority(origin);
     const std::string_view scheme_prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
     std::string url;
-    url.reserve(scheme_prefix.size() + authority.size() + target.size());
+    url.reserve(scheme_prefix.size() + authority.size() + target.size() + fragment_suffix.size());
     url.append(scheme_prefix);
     url.append(authority);
     if (!target.empty() && target.front() != '/' && target != "*") {
         url.push_back('/');
     }
     url.append(target);
+    url.append(fragment_suffix);
     return url;
 }
 
@@ -549,6 +550,7 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
     const auto total = initial_deadline.has_value() ? *initial_deadline : operation_deadline(request.client_.options_.timeout_).constrained_by(request.client_.pool_->config().request_timeout_);
     const bool upload_initial_hop = initial_response.has_value();
     std::shared_ptr<const std::string> replay_body;
+    std::string fragment_suffix;
     for (std::size_t redirects = 0;; ++redirects) {
         std::optional<http_client_response> hop_response;
         if (redirects == 0 && initial_response.has_value()) {
@@ -601,11 +603,11 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
         if (redirects == request.max_redirects_) {
             co_return response;
         }
-        const auto status = response.status().value();
-        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
+        const auto status = response.status();
+        if (!is_http_redirect_status(status)) {
             co_return response;
         }
-        const auto action = plan_http_client_redirect_request(request.method_, response.status());
+        const auto action = plan_http_client_redirect_request(request.method_, status);
         const bool drop = action != http_client_redirect_request_action::preserve;
         if (upload_initial_hop && redirects == 0 && !drop) {
             co_return response;
@@ -626,10 +628,19 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
             co_return response;
         }
 
-        if (request.redirect_observer_ || request.async_redirect_observer_) {
-            const auto source_url = format_origin_target_url(current_origin, request.target_);
-            const auto target_url = format_origin_target_url(next->origin(), next->target());
-            const http_client_redirect_hop hop_event(redirects, current_origin, request.target_, source_url, response.connection_info(), response.status(), location, next->origin(), next->target(), target_url, next->cross_origin());
+        const bool cross_origin = next->cross_origin();
+        const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
+        std::string_view location_fragment_suffix;
+        if (has_custom_policy) {
+            // RFC 9110 §10.2.2: inherit only when the fragment component is
+            // missing. Retain the '#' so an explicitly empty fragment replaces it.
+            const auto reference = http_trim_ows(location);
+            if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
+                location_fragment_suffix = reference.substr(hash);
+            }
+            const auto source_url = format_origin_target_url(current_origin, request.target_, fragment_suffix);
+            const auto target_url = format_origin_target_url(next->origin(), next->target(), location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
+            const http_client_redirect_hop hop_event(redirects, current_origin, request.target_, source_url, response.connection_info(), status, location, next->origin(), next->target(), target_url, cross_origin);
             if (request.redirect_observer_) {
                 if (!request.redirect_observer_(hop_event)) {
                     co_return response;
@@ -665,9 +676,8 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
             }
         }
 
-        const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
         auto next_pool = request.client_.pool_owner_;
-        if (next->cross_origin()) {
+        if (cross_origin) {
             if (!has_custom_policy && request.client_.scheme() == http_scheme::https && next->scheme() != http_scheme::https) {
                 co_return response;
             }
@@ -697,9 +707,15 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
             request.method_ = "GET";
         }
         request.target_ = std::move(*next).take_target();
+        if (!location_fragment_suffix.empty()) {
+            fragment_suffix.assign(location_fragment_suffix);
+        }
         std::erase_if(request.headers_, [&](const http_header& field) {
             const auto name = field.name();
-            return http_ascii_equals_ignore_case(name, "host") || (next->cross_origin() && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie"))) || (drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect")));
+            if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie")))) {
+                return true;
+            }
+            return drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "last-modified") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect"));
         });
         if (drop) {
             request.has_body_ = false;
