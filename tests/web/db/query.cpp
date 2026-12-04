@@ -187,6 +187,35 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, infers_arithmetic_and_bitwise_types_next_to_null) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto absent = db_expr::value(nullptr);
+        const auto product = db_expr::binary(absent, db_binary_operator::multiply, db_expr::value((std::numeric_limits<std::uint64_t>::max)()));
+        const auto sum = db_expr::binary(db_expr::value(0.5), db_binary_operator::add, absent);
+        const auto mask = db_expr::binary(db_expr::value(std::uint64_t{5}), db_binary_operator::bit_and, absent);
+        db_query query;
+        query.select({
+            product.as("product"),
+            sum.as("sum"),
+            mask.as("mask"),
+            db_expr::call("pg_typeof", {product}).as("product_type"),
+            db_expr::call("pg_typeof", {sum}).as("sum_type"),
+            db_expr::call("pg_typeof", {mask}).as("mask_type"),
+        });
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_TRUE(row["product"].is_null());
+            EXPECT_TRUE(row["sum"].is_null());
+            EXPECT_TRUE(row["mask"].is_null());
+            EXPECT_EQ(row["product_type"].value(), "numeric");
+            EXPECT_EQ(row["sum_type"].value(), "double precision");
+            EXPECT_EQ(row["mask_type"].value(), "bigint");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, preserves_types_of_polymorphic_window_values) {
     exercise([](db_executor& db) -> task<void> {
         const auto id = db_expr::column("id", "r");

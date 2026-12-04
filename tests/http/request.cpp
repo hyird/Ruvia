@@ -1785,6 +1785,50 @@ TEST(Ruvia, http_accept_match_media_parameters_decide_specificity_across_fields)
     }
 }
 
+TEST(Ruvia, http_accept_match_keeps_parameters_on_both_sides_of_weight_across_wire_fields) {
+    // RFC 9110 §12.5.1 uses the most specific matching range. Senders
+    // SHOULD put q last, but recipients SHOULD recognize it in any position.
+    constexpr std::string_view requests[] = {
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept: text/plain;q=0.9, text/plain;format=flowed;q=0.4\r\n"
+        "accept: text/plain;format=flowed;q=0.2;delsp=yes, text/plain;q=0.6;charset=utf-8\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "accept: text/plain;format=flowed;q=0.2;delsp=yes, text/plain;q=0.6;charset=utf-8\r\n"
+        "Accept: text/plain;q=0.9, text/plain;format=flowed;q=0.4\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept: text/plain;q=0.9, text/plain;format=flowed;q=0.4, "
+        "text/plain;format=flowed;q=0.2;delsp=yes, text/plain;q=0.6;charset=utf-8\r\n\r\n",
+    };
+    struct media_case final {
+        std::string_view offered_;
+        int quality_;
+    };
+    constexpr media_case cases[] = {
+        {"text/plain;charset=utf-8;format=flowed;delsp=yes", 200},
+        {"text/plain;charset=us-ascii;format=flowed;delsp=no", 400},
+        // Ruvia breaks equal-specificity ties by higher q; RFC 9110 does not
+        // require a particular winner between the format and charset ranges.
+        {"text/plain;charset=utf-8;format=flowed;delsp=no", 600},
+        {"text/plain;charset=utf-8;format=fixed", 600},
+        {"text/plain;charset=us-ascii;format=fixed", 900},
+    };
+    for (const auto wire : requests) {
+        SCOPED_TRACE(wire);
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        for (const auto& item : cases) {
+            SCOPED_TRACE(item.offered_);
+            ruvia::http_accept_match match;
+            for (const auto& header : parsed.state_.request().headers()) {
+                if (ruvia::http_ascii_equals_ignore_case(header.name(), "Accept")) {
+                    match.update_media_type(header.value(), item.offered_);
+                }
+            }
+            EXPECT_EQ(match.quality(), item.quality_);
+        }
+    }
+}
+
 TEST(Ruvia, http_accept_match_media_invalid_parameter_suffix_preserves_the_best_match) {
     constexpr std::string_view offered = "text/plain;charset=utf-8;format=flowed";
     for (const std::string_view field : {"text/plain;format=flowed;FORMAT=flowed;q=1", "text/plain;format=flowed;charset=\"unterminated", "text/plain;format=flowed;charset;q=1", "text/plain;format=flowed;unknown=present;q=1"}) {

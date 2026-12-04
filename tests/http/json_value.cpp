@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/model_json.h"
+
 TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extraction) {
     const auto parsed = ruvia::json_object::parse("{\"id\":42,\"name\":\"ruvia\",\"tags\":[\"http\",\"db\"],\"nested\":{\"ok\":true}}");
     ASSERT_TRUE(parsed.has_value());
@@ -92,6 +94,34 @@ TEST(Ruvia, json_value_round_trips_unicode_nested_structure) {
     const auto decoded = written.value().get<ruvia::string>();
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(decoded->view(), original);
+}
+
+TEST(Ruvia, json_value_round_trips_adjacent_surrogate_pairs_and_utf8_keys) {
+    // RFC 8259 §§7–8: escaped surrogate pairs and literal UTF-8 represent the same characters.
+    constexpr std::string_view escaped = R"({"track-\uD834\uDD1E":"intro \ud83d\ude00\uD83D\uDe03 end","track-\ud834\udd22":"encore"})";
+    constexpr std::string_view literal = R"({"track-𝄞":"intro 😀😃 end","track-𝄢":"encore"})";
+    constexpr std::pair<std::string_view, std::string_view> expected[]{
+        {"track-𝄞", "intro 😀😃 end"},
+        {"track-𝄢", "encore"},
+    };
+
+    const auto parsed = ruvia::json_value::parse(escaped);
+    ASSERT_TRUE(parsed.has_value());
+    const auto members = parsed.value().get<ruvia::map<ruvia::string>>();
+    ASSERT_TRUE(members.has_value());
+    const auto written = ruvia::to_json(*members);
+
+    for (const auto wire : {escaped, literal, std::string_view(written)}) {
+        SCOPED_TRACE(wire);
+        const auto object = ruvia::json_object::parse(wire);
+        ASSERT_TRUE(object.has_value());
+        for (const auto& [key, text] : expected) {
+            SCOPED_TRACE(key);
+            const auto value = object.value().get<ruvia::string>(key).take_value();
+            ASSERT_TRUE(value.has_value());
+            EXPECT_EQ(value->view(), text);
+        }
+    }
 }
 
 TEST(Ruvia, json_value_accepts_numeric_boundaries) {

@@ -75,6 +75,60 @@ TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     EXPECT_EQ(runs, 2u);
 }
 
+TEST(Ruvia, worker_queue_charges_factory_admission_and_reuses_it_for_retained_payload) {
+    struct owned_payload final {
+        int value_;
+        unsigned& destructions_;
+
+        ~owned_payload() {
+            ++destructions_;
+        }
+    };
+
+    unsigned destructions = 0;
+    unsigned wraps = 0;
+    bool first_ran = false;
+    int received = 0;
+    asio::io_context context;
+    auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    std::unique_ptr<owned_payload> retained;
+    const auto wrap = [&](std::unique_ptr<owned_payload>&& payload) -> ruvia::move_only_function<void()> {
+        ++wraps;
+        return [&received, payload = std::move(payload)] {
+            ASSERT_NE(payload, nullptr);
+            received = payload->value_;
+        };
+    };
+
+    ASSERT_EQ(worker.post_factory([&]() -> ruvia::move_only_function<void()> {
+        // The only slot is charged even though the first callable is not built yet.
+        auto refused = worker.post_payload(std::make_unique<owned_payload>(17, destructions), wrap);
+        EXPECT_EQ(refused.status(), ruvia::post_status::queue_full);
+        if (refused.rejected() != nullptr) {
+            retained = std::move(refused).take_rejected();
+        }
+        return [&first_ran] {
+            first_ran = true;
+        };
+    }),
+        ruvia::post_status::accepted);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(wraps, 0u);
+    EXPECT_FALSE(first_ran);
+    context.poll();
+    EXPECT_TRUE(first_ran);
+    EXPECT_EQ(destructions, 0u);
+
+    context.restart();
+    ASSERT_EQ(worker.post_payload(std::move(retained), wrap), ruvia::post_status::accepted);
+    context.poll();
+    EXPECT_EQ(wraps, 1u);
+    EXPECT_EQ(received, 17);
+    EXPECT_EQ(destructions, 1u);
+}
+
 TEST(Ruvia, worker_completion_lane_interleaves_reentrant_batches_and_drains_on_stop) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 2});

@@ -54,14 +54,15 @@ struct observed_configuration final {
         retired_.notify();
     }
 };
-// One real persistent connection. An empty reply deliberately leaves a request
-// pending until its client closes the transport.
+// Scripted persistent connections. Each receives the same sequence of replies;
+// an empty reply leaves its request pending until the client closes the transport.
 class peer final {
 public:
-    peer(asio::io_context& io, const worker_ref& worker, std::span<const std::string_view> replies) :
+    peer(asio::io_context& io, const worker_ref& worker, std::span<const std::string_view> replies, std::size_t connection_count = 1) :
         acceptor_(io, {asio::ip::make_address("127.0.0.1"), 0}),
         socket_(io),
         replies_(replies),
+        connection_count_(connection_count),
         received_(worker),
         finished_(worker) {
         asio::co_spawn(io, serve(), [this](std::exception_ptr failure) {
@@ -106,6 +107,12 @@ public:
 
 private:
     asio::awaitable<void> serve() {
+        for (std::size_t connection = 0; connection < connection_count_; ++connection) {
+            co_await serve_connection();
+        }
+    }
+
+    asio::awaitable<void> serve_connection() {
         socket_ = co_await acceptor_.async_accept(asio::use_awaitable);
         std::string input;
         for (const auto reply : replies_) {
@@ -129,6 +136,7 @@ private:
     asio::ip::tcp::acceptor acceptor_;
     asio::ip::tcp::socket socket_;
     std::span<const std::string_view> replies_;
+    std::size_t connection_count_;
     worker_signal received_;
     worker_signal finished_;
     std::exception_ptr failure_;
@@ -249,6 +257,72 @@ TEST(Ruvia, http_client_dynamic_origins_preserve_other_pool_connections_and_cook
         }
         co_await peer.join();
         EXPECT_TRUE(peer.client_closed_);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+}
+
+TEST(Ruvia, http_client_refreshes_selected_origin_idle_limit_and_reuses_the_fallback) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    constexpr std::string_view fallback_reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Origin: fallback\r\n\r\n";
+    constexpr std::array fallback_replies{fallback_reply, fallback_reply};
+    constexpr std::array selected_replies{std::string_view{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Origin: selected\r\n\r\n"}};
+    ruvia::test::dynamic_origin_tests::peer fallback(io, loop.worker(), fallback_replies);
+    // One connection before the refresh, and one per request with idle reuse disabled.
+    ruvia::test::dynamic_origin_tests::peer selected(io, loop.worker(), selected_replies, 3);
+    const auto fallback_url = fallback.url();
+    const auto selected_url = selected.url();
+
+    const auto get = [](ruvia::http_client_ref origin, std::string_view path, std::string_view expected_origin, bool reused) -> ruvia::task<std::uint64_t> {
+        SCOPED_TRACE(path);
+        auto response = co_await origin.get(path).send();
+        EXPECT_TRUE(response.ok());
+        EXPECT_EQ(response.header("X-Origin"), expected_origin);
+        EXPECT_EQ(response.connection_info().reused_, reused);
+        co_return response.connection_info().id_;
+    };
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_client_config config{
+            .alias_ = "fallback",
+            .base_url_ = fallback_url,
+            .connection_limits_ = {.max_idle_http1_ = 1},
+            .request_timeout_ = std::chrono::seconds(2),
+            .versions_ = {.http2_ = false},
+        };
+        ruvia::http_client client(loop, config);
+        std::exception_ptr failure;
+        try {
+            const auto fallback_id = co_await get(client.ref(), "/initial", "fallback", false);
+
+            config.alias_ = "default";
+            config.base_url_ = selected_url;
+            co_await client.upsert(config);
+            const auto selected_id = co_await get(client.ref(), "/selected", "selected", false);
+            EXPECT_EQ(client.ref().stats().idle_connections_, 1U);
+
+            config.connection_limits_.max_idle_http1_ = 0;
+            co_await client.upsert(config);
+            const auto refreshed_id = co_await get(client.ref(), "/refreshed", "selected", false);
+            EXPECT_NE(refreshed_id, selected_id);
+            EXPECT_EQ(client.ref().stats().idle_connections_, 0U);
+            const auto next_id = co_await get(client.ref(), "/no-idle-reuse", "selected", false);
+            EXPECT_NE(next_id, refreshed_id);
+
+            EXPECT_TRUE(client.remove("default"));
+            const auto revisited_id = co_await get(client.ref(), "/revisited", "fallback", true);
+            EXPECT_EQ(revisited_id, fallback_id);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        fallback.abort();
+        selected.abort();
+        co_await fallback.join();
+        co_await selected.join();
         if (failure) {
             std::rethrow_exception(failure);
         }

@@ -730,6 +730,70 @@ TEST(Ruvia, db_mariadb_live_fixed_width_values_match_text_and_native_results) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE enum_set_values ("
+            "id INT PRIMARY KEY, state ENUM('ready', '', 'draft'), tags SET('zulu', 'alpha', 'mike')) "
+            "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+        // The server emits selected members in declaration order, not input or lexical order.
+        (void)co_await db.execute(
+            "INSERT INTO enum_set_values VALUES (1, 'draft', 'mike,zulu,alpha'), (2, NULL, ''), (3, '', NULL)");
+
+        constexpr std::string_view text_select = "SELECT state, tags FROM enum_set_values ORDER BY id";
+        constexpr std::string_view native_select = "SELECT state, tags FROM enum_set_values WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 2> names{"state", "tags"};
+        using row_values = std::array<std::optional<std::string_view>, names.size()>;
+        constexpr std::array expected{row_values{"draft", "zulu,alpha,mike"}, row_values{std::nullopt, ""}, row_values{"", std::nullopt}};
+        const auto check_row = [&](const db_row& row, std::size_t index) {
+            SCOPED_TRACE(index);
+            for (std::size_t column = 0; column < names.size(); ++column) {
+                SCOPED_TRACE(names[column]);
+                const auto& field = row[names[column]];
+                const auto value = expected[index][column];
+                EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.value(), value);
+            }
+        };
+        const auto check_buffered = [&](const db_rows& rows) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                check_row(rows[index], index);
+            }
+        };
+        {
+            SCOPED_TRACE("buffered text");
+            check_buffered(co_await db.query(text_select));
+        }
+        {
+            SCOPED_TRACE("buffered prepared");
+            check_buffered(co_await db.query(native_select, 1));
+        }
+        SCOPED_TRACE("streamed prepared");
+        auto stream = co_await db.query_stream(native_select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before ENUM/SET row " << index;
+                co_return;
+            }
+            check_row(*row, index);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_commit_and_rollback) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

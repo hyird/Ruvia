@@ -1505,10 +1505,10 @@ private:
         auto left_cast = pg_parameter_cast::context;
         auto right_cast = pg_parameter_cast::context;
         if (output_.pg()) {
-            // Preserve the other operand's SQL type. Only arithmetic over two
-            // bare values needs an explicit choice of overload.
+            // Keep types supplied by SQL expressions. With two bare values,
+            // including NULL, the numeric operand can resolve the overload.
             const auto operand_cast = pg_binary_operand_cast(n.binary_);
-            if (operand_cast != pg_parameter_cast::context && is_untyped_value(left) && is_untyped_value(right)) {
+            if (operand_cast != pg_parameter_cast::context && left.kind_ == db_node_kind::value && right.kind_ == db_node_kind::value) {
                 left_cast = pg_operator_operand_cast(left, operand_cast);
                 right_cast = pg_operator_operand_cast(right, operand_cast);
             }

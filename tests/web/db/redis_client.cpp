@@ -1057,6 +1057,35 @@ TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_multi_member_lookup_preserves_order_and_duplicates_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:set:multi-membership"sv;
+        constexpr auto missing = "ruvia:set:multi-membership:missing"sv;
+        constexpr auto binary = "a\0"sv;
+        (void)co_await redis.del(key, missing);
+        EXPECT_EQ(co_await redis.sadd(key, binary), 1);
+        EXPECT_EQ(co_await redis.sadd(key, ""), 1);
+
+        const auto expect_membership = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto members = reply.array();
+            ASSERT_EQ(members.size(), expected.size());
+            auto member = members.begin();
+            for (const auto flag : expected) {
+                ASSERT_TRUE(member->is_integer());
+                EXPECT_EQ(member->integer(), flag);
+                ++member;
+            }
+        };
+        expect_membership(co_await redis.command("SMISMEMBER", key, "a", binary, binary, "absent", "", "a"), {0, 1, 1, 0, 1, 0});
+        expect_membership(co_await redis.command("SMISMEMBER", missing, binary, "", binary), {0, 0, 0});
+
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
