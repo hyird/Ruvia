@@ -157,6 +157,22 @@ TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_helpers) {
     EXPECT_EQ(sse, "event: tick\nid: 42\nretry: 1500\ndata: line1\ndata: line2\n\n");
 }
 
+TEST(RuviaHttpPrimitives, http_quoted_pair_decodes_whitespace_visible_ascii_and_obs_text) {
+    // RFC 9110 §5.6.4: recipients remove the backslash from any quoted-pair,
+    // not just escaped quotes and backslashes.
+    constexpr std::string_view input = "\"a\\\t\\ \\x\\\x80\"; mode=fast";
+    ruvia::http_quoted_string_cursor cursor(input);
+    std::string decoded;
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        decoded.push_back(static_cast<char>(byte));
+    }
+
+    ASSERT_TRUE(cursor.closed());
+    EXPECT_EQ(decoded, "a\t x\x80");
+    EXPECT_EQ(input.substr(cursor.consumed()), "; mode=fast");
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors) {
     const std::string_view input = R"(-12.345;scale=3, :YWJj:;enc="b64", "hello\\world\"!", ("a";x=1 42);listp=?1)";
     ruvia::http_structured_parser parser{ruvia::http_structured_text_input{input}};

@@ -452,6 +452,29 @@ TEST(RuviaHttpPublicApi, qualified_no_cache_counts_decoded_field_names_not_list_
     EXPECT_EQ(cached.header("X-Keep"), "current");
 }
 
+TEST(RuviaHttpPublicApi, qualified_no_cache_reuse_preserves_the_representation_and_its_validator) {
+    constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    ruvia::http_response reused;
+    reused.header("Date", date);
+    reused.header("X-Refresh", "initial");
+    reused.header("ETag", R"("fr-v1")");
+    reused.header("X-Related", "/guide");
+    reused.header("Content-Language", "fr");
+    reused.header("Cache-Control", R"(max-age=60, no-cache="x-refresh, X-RELATED")");
+    reused.body("Bonjour");
+
+    // RFC 9111 §5.2.2.4 allows reuse without validation when the named fields are omitted.
+    ASSERT_TRUE(ruvia::strip_http_cache_no_cache_headers(reused, ruvia::parse_cache_control(reused)));
+    EXPECT_FALSE(reused.header("X-Refresh").has_value());
+    EXPECT_FALSE(reused.header("X-Related").has_value());
+    EXPECT_EQ(reused.header("Date"), date);
+    EXPECT_EQ(reused.header("Content-Language"), "fr");
+    EXPECT_EQ(reused.body(), "Bonjour");
+
+    const std::array validation{ruvia::http_header_view{"ETag", R"("fr-v1")"}};
+    EXPECT_EQ(ruvia::match_http_cache_validators(reused, validation), ruvia::http_cache_validator_match::strong);
+}
+
 TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_place) {
     ruvia::http_response response;
     response.header("Cache-Control", "public, s-maxage=300, max-age=120");
@@ -481,6 +504,27 @@ TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_pla
     EXPECT_TRUE(ruvia::merge_http_304_response_headers(response, not_modified));
     EXPECT_EQ(response.header("ETag"), std::optional<std::string_view>("\"v2\""));
     EXPECT_EQ(response.header("Content-Type"), std::optional<std::string_view>("text/plain"));
+}
+
+TEST(RuviaHttpPublicApi, cache_freshening_updates_content_language_without_changing_body) {
+    ruvia::http_response cached;
+    cached.header("ETag", R"("menu-v1")");
+    cached.header("Content-Language", "en");
+    cached.body("Menu");
+
+    const std::array validation{
+        ruvia::http_header_view{"ETag", R"("menu-v1")"},
+        ruvia::http_header_view{"content-language", "en, fr"},
+    };
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+    EXPECT_EQ(cached.header("Content-Language"), "en, fr");
+    EXPECT_EQ(cached.body(), "Menu");
+
+    // The local 304 sender can still omit this optional representation field.
+    auto outgoing = cached.headers().clone();
+    ruvia::sanitize_http_304_response_headers(outgoing);
+    EXPECT_FALSE(outgoing.header("Content-Language").has_value());
+    EXPECT_EQ(outgoing.header("ETag"), R"("menu-v1")");
 }
 
 TEST(RuviaHttpPublicApi, merge_http_304_response_headers_reads_fields_that_view_part_of_the_cached_block) {

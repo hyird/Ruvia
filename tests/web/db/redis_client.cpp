@@ -1347,6 +1347,49 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
     });
 }
 
+TEST(Ruvia, redis_sorted_set_reverse_score_page_after_updates_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:zset:updated-tie";
+        (void)co_await redis.del(key);
+        const auto added = co_await redis.command("ZADD", key, "0.25", "charlie", "4", "alpha", "-1.25", "bravo", "-2", "lower", "6", "upper");
+        EXPECT_EQ(added.integer(), 5);
+
+        // Move members into the tie from both directions; neither insertion
+        // nor update order should decide their relative ranks.
+        EXPECT_EQ(co_await redis.zadd(key, 0.25, "alpha"), 0);
+        const auto incremented = co_await redis.command("ZINCRBY", key, "1.5", "bravo");
+        EXPECT_EQ(incremented.as<double>(), std::optional(0.25));
+
+        const auto ranked = co_await redis.zrange_with_scores(key, 0, -1);
+        constexpr std::array<std::pair<std::string_view, double>, 5> expected{{
+            {"lower", -2},
+            {"alpha", 0.25},
+            {"bravo", 0.25},
+            {"charlie", 0.25},
+            {"upper", 6},
+        }};
+        EXPECT_EQ(ranked.size(), expected.size());
+        for (std::size_t i = 0; i < ranked.size() && i < expected.size(); ++i) {
+            EXPECT_EQ(ranked[i].value(), expected[i].first);
+            EXPECT_EQ(ranked[i].score(), expected[i].second);
+        }
+
+        // The offset skips "charlie" in the filtered reverse order, not "upper".
+        const auto reply = co_await redis.command("ZRANGE", key, "0.25", "0.25", "BYSCORE", "REV", "LIMIT", "1", "2", "WITHSCORES");
+        EXPECT_TRUE(reply.is_array());
+        const auto page = reply.array();
+        EXPECT_EQ(page.size(), 4);
+        if (page.size() == 4) {
+            EXPECT_EQ(page[0].string(), "bravo");
+            EXPECT_EQ(page[1].as<double>(), std::optional(0.25));
+            EXPECT_EQ(page[2].string(), "alpha");
+            EXPECT_EQ(page[3].as<double>(), std::optional(0.25));
+        }
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_rank_removal_preserves_bytewise_order_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

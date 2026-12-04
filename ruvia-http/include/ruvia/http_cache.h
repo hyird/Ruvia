@@ -327,9 +327,8 @@ struct http_cache_age_input final {
 
 [[nodiscard]] std::uint64_t compute_http_cache_age(const http_header_range_view& response_headers, std::time_t request_time, std::time_t response_time, std::time_t now) noexcept;
 
-// RFC 9110 section 15.4.5 and RFC 9111 section 4.3.4: representation metadata
-// and framing fields that must not be emitted in a 304 Not Modified response or
-// overwrite stored representation headers during 304 cache freshening.
+// Fields excluded by this library when preparing a 304 for sending
+// (RFC 9110 section 15.4.5). This is not the cache freshening filter.
 [[nodiscard]] bool is_http_304_forbidden_header(std::string_view field_name) noexcept;
 
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept;
@@ -351,6 +350,8 @@ enum class http_cache_validator_match : std::uint8_t { none,
 
 // Returns false without mutation when validators, encoding, or Connection
 // syntax do not match. Otherwise atomically replaces eligible stored fields.
+// Content-Language can be updated without changing the stored content
+// (RFC 9111 sections 3.2 and 4.3.4).
 // Inputs may alias wholly or in part. No CDN policy is inferred.
 [[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
 

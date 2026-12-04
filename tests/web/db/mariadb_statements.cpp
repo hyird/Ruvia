@@ -1289,6 +1289,64 @@ TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_r
     });
 }
 
+TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepared_results) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_truth_values (id INT PRIMARY KEY, flag BOOLEAN, signal_value TINYINT(1))");
+        (void)co_await db.execute(
+            "INSERT INTO native_truth_values VALUES (1, TRUE, 1), (2, FALSE, 0), (3, NULL, NULL), (4, TRUE, -2)");
+
+        constexpr std::string_view select =
+            "SELECT flag AS stored_flag, signal_value AS stored_signal, signal_value = TRUE AS equals_true, "
+            "signal_value IS TRUE AS is_truthy FROM native_truth_values ORDER BY id";
+        constexpr std::array<std::string_view, 4> names{"stored_flag", "stored_signal", "equals_true", "is_truthy"};
+        using expected_row = std::array<std::optional<std::int64_t>, names.size()>;
+        constexpr std::array expected{
+            expected_row{1, 1, 1, 1},
+            expected_row{0, 0, 0, 0},
+            expected_row{std::nullopt, std::nullopt, std::nullopt, 0},
+            expected_row{1, -2, 0, 1},
+        };
+        const auto check = [&](const db_rows& rows, bool prepared) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                SCOPED_TRACE(i);
+                for (std::size_t j = 0; j < names.size(); ++j) {
+                    SCOPED_TRACE(names[j]);
+                    const auto& field = rows[i][names[j]];
+                    const auto value = expected[i][j];
+                    EXPECT_EQ(field.as<std::int64_t>(), value);
+                    if (!value) {
+                        EXPECT_TRUE(field.is_null());
+                        EXPECT_FALSE(field.value());
+                        EXPECT_FALSE(field.as<bool>().has_value());
+                        continue;
+                    }
+                    EXPECT_EQ(field.value(), std::to_string(*value));
+                    if (!prepared) {
+                        EXPECT_EQ(field.type(), db_value_type::string);
+                    } else if (j < 2) {
+                        EXPECT_EQ(field.type(), db_value_type::signed_value);
+                    } else {
+                        EXPECT_TRUE(field.type() == db_value_type::signed_value || field.type() == db_value_type::unsigned_value);
+                    }
+                    if (*value == 0 || *value == 1) {
+                        EXPECT_EQ(field.as<bool>(), *value == 1);
+                    } else {
+                        // SQL IS TRUE accepts nonzero integers; C++ boolean conversion accepts only 0 and 1.
+                        EXPECT_THROW((void)field.as<bool>(), conversion_error);
+                    }
+                }
+            }
+        };
+        check(co_await db.query(select), false);
+        check(co_await db.query(select), true);
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

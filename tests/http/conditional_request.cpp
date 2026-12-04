@@ -247,6 +247,28 @@ TEST(RuviaHttpPublicApi, if_range_date_strength_controls_range_only_after_cache_
     EXPECT_EQ(unsatisfiable.status(), ruvia::http_status::range_not_satisfiable);
 }
 
+TEST(RuviaHttpPublicApi, if_unmodified_since_rejects_range_for_newer_representation) {
+    const std::array headers{
+        ruvia::http_header_view{"Range", "bytes=3-5"},
+        ruvia::http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+    };
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+    ruvia::http_selected_representation_metadata representation{.length_ = 10, .last_modified_ = std::time_t{784111777}};
+
+    // Unlike If-Range, If-Unmodified-Since can permit the range without a strong date validator.
+    const auto unchanged = ruvia::plan_http_representation_response(request, representation, options);
+    EXPECT_EQ(unchanged.status(), ruvia::http_status::partial_content);
+    ASSERT_NE(unchanged.partial(), nullptr);
+    EXPECT_EQ(unchanged.partial()->offset_, std::uint64_t{3});
+    EXPECT_EQ(unchanged.partial()->length_, std::uint64_t{3});
+
+    // A newer representation fails the precondition rather than returning partial or full content.
+    ++*representation.last_modified_;
+    const auto changed = ruvia::plan_http_representation_response(request, representation, options);
+    EXPECT_EQ(changed.status(), ruvia::http_status::precondition_failed);
+}
+
 TEST(Ruvia, http_etag_preconditions_fold_repeated_field_lines) {
     using ruvia::http_etag_preconditions;
     using ruvia::http_header_view;

@@ -887,6 +887,8 @@ TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_del
         co_await origin.acceptor().async_accept(persistent, asio::use_awaitable);
         co_await exchange(persistent, "GET /empty HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         co_await exchange(persistent, "GET /no-content HTTP/1.1\r\n", "HTTP/1.1 204 No Content\r\n\r\n");
+        co_await exchange(persistent, "POST /reset HTTP/1.1\r\n", "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n");
+        co_await exchange(persistent, "GET /after-reset HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter");
         co_await exchange(persistent, "GET /until-close HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
         co_await origin.wait_for_release();
         persistent.close();
@@ -906,14 +908,27 @@ TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_del
             EXPECT_EQ(empty.content_length(), std::optional<std::uint64_t>{0});
             EXPECT_TRUE(empty.body().complete());
 
-            // Both responses finish at the head without a body read or a TCP EOF.
-            // Keep their owners alive and require the peer to see the next request.
+            // Keep the empty responses alive and send the next request without
+            // first reading their bodies or waiting for a TCP EOF.
             auto no_content = co_await client.ref().get("/no-content").send();
             EXPECT_EQ(no_content.status(), ruvia::http_status::no_content);
             EXPECT_EQ(no_content.framing(), framing::none);
             EXPECT_FALSE(no_content.content_length());
             EXPECT_TRUE(no_content.body().complete());
             EXPECT_EQ(no_content.connection_info().id_, empty.connection_info().id_);
+
+            auto reset = co_await client.ref().post("/reset").send();
+            EXPECT_EQ(reset.status(), ruvia::http_status::reset_content);
+            EXPECT_EQ(reset.framing(), framing::fixed_length);
+            EXPECT_EQ(reset.content_length(), std::optional<std::uint64_t>{0});
+            EXPECT_TRUE(reset.body().complete());
+            EXPECT_EQ(reset.connection_info().id_, empty.connection_info().id_);
+
+            auto after_reset = co_await client.ref().get("/after-reset").send();
+            EXPECT_TRUE(after_reset.connection_info().reused_);
+            EXPECT_EQ(after_reset.connection_info().id_, reset.connection_info().id_);
+            const auto after_reset_body = co_await after_reset.collect_body();
+            EXPECT_EQ(after_reset_body.text(), "after");
 
             auto until_close = co_await client.ref().get("/until-close").send();
             EXPECT_EQ(until_close.status(), ruvia::http_status::ok);
@@ -925,6 +940,7 @@ TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_del
             origin.release();
             EXPECT_FALSE((co_await empty.body().read()).has_value());
             EXPECT_FALSE((co_await no_content.body().read_text()).has_value());
+            EXPECT_FALSE((co_await reset.body().read()).has_value());
             EXPECT_TRUE((co_await until_close.collect_body(0)).empty());
             EXPECT_TRUE(until_close.body().complete());
             EXPECT_FALSE((co_await until_close.body().read()).has_value());

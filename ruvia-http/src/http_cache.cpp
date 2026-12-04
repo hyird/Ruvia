@@ -892,7 +892,9 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
     return compute_http_cache_age(date_value, age_value, request_time, response_time, now);
 }
 
-bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
+namespace {
+
+[[nodiscard]] bool is_http_304_cache_merge_excluded_header(std::string_view field_name) noexcept {
     switch (field_name.size()) {
         case 6U:
             return http_ascii_equals_ignore_case(field_name, "Digest");
@@ -907,7 +909,7 @@ bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
         case 14U:
             return http_ascii_equals_ignore_case(field_name, "Content-Length") || http_ascii_equals_ignore_case(field_name, "Content-Digest");
         case 16U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Encoding") || http_ascii_equals_ignore_case(field_name, "Content-Language");
+            return http_ascii_equals_ignore_case(field_name, "Content-Encoding");
         case 17U:
             return http_ascii_equals_ignore_case(field_name, "Transfer-Encoding");
         case 19U:
@@ -915,6 +917,12 @@ bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
         default:
             return false;
     }
+}
+
+}  // namespace
+
+bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
+    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language");
 }
 
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept {
@@ -1161,7 +1169,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
         }
     };
     for (const auto field : not_modified_headers) {
-        if (is_valid_http_header_name(field.name()) && is_valid_http_header_value(field.value()) && !is_http_hop_by_hop_or_nominated_field(field.name(), nominated) && !is_http_304_forbidden_header(field.name())) {
+        if (is_valid_http_header_name(field.name()) && is_valid_http_header_value(field.value()) && !is_http_hop_by_hop_or_nominated_field(field.name(), nominated) && !is_http_304_cache_merge_excluded_header(field.name())) {
             append_line(field.name(), field.value());
         }
     }
