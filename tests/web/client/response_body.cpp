@@ -44,6 +44,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http2_connection.h"
@@ -864,6 +865,105 @@ TEST(Ruvia, http1_client_keeps_encoded_head_metadata_and_reuses_connection) {
         co_await run_against(client, origin, requests, operation);
     });
 }
+
+#if defined(RUVIA_ENABLE_HTTP2)
+namespace encoded_revalidation_test {
+constexpr std::string_view representation = "the selected representation for conditional requests";
+constexpr std::string_view etag = "\"gzip-v1\"";
+constexpr std::string_view path = "/client-encoded-revalidation";
+
+const std::string& encoded_representation() {
+    static const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, representation, {.max_encoded_bytes_ = 128}).value();
+    return encoded;
+}
+
+class encoded_revalidation_routes final {
+    RUVIA_ROUTES_BEGIN(encoded_revalidation_routes)
+    RUVIA_GET("/client-encoded-revalidation", retrieve);
+    RUVIA_HEAD("/client-encoded-revalidation", retrieve);
+    RUVIA_ROUTES_END
+
+    ruvia::task<ruvia::http_response> retrieve(ruvia::context& context_value) {
+        ruvia::http_response response;
+        response.header("ETag", etag);
+        response.header("Vary", "Accept-Encoding");
+        response.header("Content-Encoding", "gzip");
+        response.header("Content-Length", std::to_string(encoded_representation().size()));
+        if (context_value.request().header("If-None-Match") == etag) {
+            response.status(ruvia::http_status::not_modified);
+        } else {
+            response.body(encoded_representation());
+        }
+        co_return response;
+    }
+};
+}  // namespace encoded_revalidation_test
+
+TEST(Ruvia, http2_client_keeps_encoded_304_and_head_metadata_on_reused_connection) {
+    using namespace encoded_revalidation_test;
+    auto& io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(io);
+    test_worker worker(io);
+    const auto url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .decode_content_ = true, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http1_ = false}});
+    const auto exchange = [&]() -> ruvia::task<void> {
+        const auto wire_length = std::to_string(encoded_representation().size());
+        auto original = co_await client.ref().get(path).header("Accept-Encoding", "gzip").configure({.decode_content_ = false}).send();
+        EXPECT_EQ(original.status(), ruvia::http_status::ok);
+        EXPECT_EQ(original.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_EQ(original.header("ETag"), etag);
+        EXPECT_EQ(original.header("Content-Length"), wire_length);
+        EXPECT_EQ(original.header("Content-Encoding"), "gzip");
+        const auto original_body = co_await original.collect_body();
+        EXPECT_EQ(original_body.text(), encoded_representation());
+        const auto connection_id = original.connection_info().id_;
+
+        auto revalidated = co_await client.ref().get(path).header("Accept-Encoding", "gzip").header("If-None-Match", etag).send();
+        EXPECT_EQ(revalidated.status(), ruvia::http_status::not_modified);
+        EXPECT_EQ(revalidated.header("ETag"), etag);
+        auto head = co_await client.ref().head(path).header("Accept-Encoding", "gzip").send();
+        EXPECT_EQ(head.status(), ruvia::http_status::ok);
+        // RFC 9110 §§8.6, 9.3.2, 15.4.5: the fields describe the selected
+        // GET representation, not bytes to read or decompress on these streams.
+        for (auto* response : {&revalidated, &head}) {
+            EXPECT_EQ(response->protocol_version(), ruvia::http_protocol_version::http2);
+            EXPECT_EQ(response->framing(), ruvia::http_client_response_framing::none);
+            EXPECT_EQ(response->content_length(), std::optional<std::uint64_t>{encoded_representation().size()});
+            EXPECT_EQ(response->header("Content-Length"), wire_length);
+            EXPECT_EQ(response->header("Content-Encoding"), "gzip");
+            EXPECT_TRUE(response->body().complete());
+            EXPECT_TRUE(response->connection_info().reused_);
+            EXPECT_EQ(response->connection_info().id_, connection_id);
+        }
+
+        // Neither response needs to be read or discarded before a subsequent
+        // GET decodes the same representation on the same connection.
+        auto decoded = co_await client.ref().get(path).header("Accept-Encoding", "gzip").send();
+        EXPECT_EQ(decoded.status(), ruvia::http_status::ok);
+        EXPECT_EQ(decoded.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_TRUE(decoded.connection_info().reused_);
+        EXPECT_EQ(decoded.connection_info().id_, connection_id);
+        EXPECT_FALSE(decoded.header("Content-Encoding"));
+        const auto decoded_body = co_await decoded.collect_body();
+        EXPECT_EQ(decoded_body.text(), representation);
+        EXPECT_FALSE((co_await revalidated.body().read()).has_value());
+        EXPECT_FALSE((co_await head.body().read()).has_value());
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        std::exception_ptr failure;
+        try {
+            co_await exchange();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+    server.finish();
+}
+#endif
 
 TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
     auto& io = ruvia::test::new_test_io_context();

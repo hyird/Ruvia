@@ -2139,6 +2139,44 @@ using namespace ruvia::test;
 
 // HTTP/1 client responses: Content-Encoding and decoding the body.
 
+// RFC 9110 sections 8.4, 14.1.2 and 15.3.7: byte ranges address the
+// encoded representation, not the bytes after removing Content-Encoding.
+TEST(Ruvia, http1_response_body_decoder_preserves_gzip_range_and_following_response) {
+    const auto encoded = gzip_compress("A complete representation encoded with gzip.");
+    constexpr std::size_t range_start = 4;
+    constexpr std::size_t range_length = 8;
+    ASSERT_GT(encoded.size(), range_start + range_length);
+    const auto selection = std::string_view(encoded).substr(range_start, range_length);
+    const std::string content_range = "bytes 4-11/" + std::to_string(encoded.size());
+    const std::array request_headers{ruvia::http_header_view{"Range", "bytes=4-11"}, ruvia::http_header_view{"Accept-Encoding", "gzip"}};
+    std::string wire = "HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: 8\r\nContent-Range: ";
+    wire.append(content_range).append("\r\n\r\n").append(selection).append(following_get_response);
+
+    const auto result = parse_wire("GET", wire, http1_close_policy::allow_reuse, request_headers);
+    const auto* parsed = result.get_if<http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(parsed->head().status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(parsed->head().header("Content-Encoding"), "gzip");
+    EXPECT_EQ(parsed->head().header("Content-Range"), std::string_view(content_range));
+    EXPECT_EQ(parsed->head().content_length(), range_length);
+    EXPECT_EQ(require_known_length(parsed->plan()).content_length(), range_length);
+    EXPECT_EQ(parsed->plan().close_policy(), http1_close_policy::allow_reuse);
+
+    client_body_decoder decoder(parsed->plan());
+    auto available = std::string_view(wire).substr(result.consumed_bytes());
+    std::array<char, 8> scratch{};
+    const auto body = decoder.decode(available, scratch);
+    const auto* output = body.get_if<ruvia::decode_output>();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bytes(), selection);
+    ASSERT_EQ(body.consumed_bytes(), range_length);
+    available.remove_prefix(body.consumed_bytes());
+    const auto complete = decoder.decode(available, scratch);
+    ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
+    EXPECT_EQ(complete.consumed_bytes(), std::size_t{0});
+    expect_following_get_response(available);
+}
+
 TEST(Ruvia, http_client_content_encoding_has_one_authoritative_path) {
     using ruvia::http_content_coding;
 

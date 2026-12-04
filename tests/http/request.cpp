@@ -1225,6 +1225,52 @@ TEST(Ruvia, accept_encoding_quality_unquoted_unchanged) {
     EXPECT_TRUE(!http_accepts_encoding("gzip;q=0", "gzip"));
 }
 
+TEST(Ruvia, request_accept_encoding_distinguishes_empty_and_excluded_identity) {
+    using ruvia::http_content_coding;
+    struct encoding_case final {
+        std::string_view fields_;
+        bool identity_;
+        bool gzip_;
+        bool compress_;
+        bool extension_;
+    };
+    constexpr encoding_case cases[] = {
+        {"", true, true, true, true},
+        {"Accept-Encoding:\r\n", true, false, false, false},
+        {"Accept-Encoding: identity;q=0\r\n", false, false, false, false},
+        {"Accept-Encoding: *;q=0\r\n", false, false, false, false},
+        {"Accept-Encoding: *;q=0.4\r\n", true, true, true, true},
+        {"Accept-Encoding: *;q=0.4\r\naccept-encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0\r\n", false, false, false, true},
+        {"Accept-Encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0, *;q=0.4\r\n", false, false, false, true},
+        {"Accept-Encoding: *;q=0\r\naccept-encoding: identity;q=0.4, X-GZIP;q=0.6, X-COMPRESS;q=0.8\r\n", true, true, true, false},
+        {"Accept-Encoding:\r\naccept-encoding: x-gzip, x-compress\r\n", true, true, true, false},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.fields_);
+        std::string wire = "GET / HTTP/1.1\r\nHost: example.test\r\n";
+        wire.append(item.fields_).append("\r\n");
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& request = parsed.state_.request();
+        const auto selection = ruvia::http_response_coding_selection_for(request);
+
+        // RFC 9110 §12.5.3 defines acceptability; the choice among multiple
+        // acceptable candidates is not asserted here.
+        EXPECT_EQ(selection.identity_accepted(), item.identity_);
+        EXPECT_EQ(selection.accepts(http_content_coding::gzip), item.gzip_);
+        EXPECT_EQ(selection.select(ruvia::http_response_coding_candidates::identity_only()).acceptable(), item.identity_);
+        for (const auto coding : {"gzip", "x-gzip"}) {
+            EXPECT_EQ(ruvia::http_accepts_encoding(request, coding), item.gzip_) << coding;
+            EXPECT_EQ(selection.accepts(coding, request), item.gzip_) << coding;
+        }
+        for (const auto coding : {"compress", "x-compress"}) {
+            EXPECT_EQ(ruvia::http_accepts_encoding(request, coding), item.compress_) << coding;
+            EXPECT_EQ(selection.accepts(coding, request), item.compress_) << coding;
+        }
+        EXPECT_EQ(selection.accepts("example-coding", request), item.extension_);
+    }
+}
+
 TEST(Ruvia, accept_quality_quoted_comma_does_not_split_item) {
     using ruvia::http_accepts_encoding;
     EXPECT_TRUE(!http_accepts_encoding(R"(gzip;note="a,b";q=0)", "gzip"));
@@ -1694,6 +1740,26 @@ TEST(Ruvia, http_accept_match_related_type_compares_the_full_vendor_subtype_with
     ruvia::http_accept_match another_vendor;
     another_vendor.update_media_type(field, R"(multipart/related;type="application/vnd.example+json";boundary=Parts)");
     EXPECT_EQ(another_vendor.quality(), 800);
+}
+
+TEST(Ruvia, http_accept_match_uses_dynamic_multipart_boundary_across_wire_fields) {
+    const auto parsed = parse_http1_request_message(
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept: multipart/mixed;q=0.7\r\n"
+        "accept: multipart/mixed;boundary=\"Report,2026:Part\";q=0\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    for (const bool exact_boundary : {true, false}) {
+        std::string offered = "multipart/mixed;boundary=\"Report,";
+        offered.append(exact_boundary ? R"(2026\:Part")" : R"(2026\:part")");
+        SCOPED_TRACE(offered);
+        ruvia::http_accept_match match;
+        for (const auto& header : parsed.state_.request().headers()) {
+            if (ruvia::http_ascii_equals_ignore_case(header.name(), "Accept")) {
+                match.update_media_type(header.value(), offered);
+            }
+        }
+        EXPECT_EQ(match.quality(), exact_boundary ? 0 : 700);
+    }
 }
 
 TEST(Ruvia, http_accept_match_media_parameters_decide_specificity_across_fields) {

@@ -1600,6 +1600,63 @@ TEST(Ruvia, http2_public_header_list_settings_changes_preserve_request_progress)
     }
 }
 
+TEST(Ruvia, http2_early_hints_keeps_ordered_links_separate_from_final_head) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const auto submitted = client.submit_request_head({.authority_ = "example.test"});
+    const auto* stream_id = std::get_if<ruvia::http_stream_id>(&submitted);
+    ASSERT_NE(stream_id, nullptr);
+    relay.transfer(client, server);
+
+    constexpr std::array hints{
+        ruvia::http_header_view{"Link", R"(</style.css>; rel=preload; title="screen, print")"},
+        ruvia::http_header_view{"X-Hint", "warm"},
+        ruvia::http_header_view{"LINK", "</app.js>; rel=preload"},
+    };
+    ASSERT_EQ(server.submit_interim_response_head(*stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)), ruvia::http_submit_status::accepted);
+    constexpr std::array next_hints{ruvia::http_header_view{"Link", "</font.woff2>; rel=preload; as=font"}};
+    ASSERT_EQ(server.submit_interim_response_head(*stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, next_hints)), ruvia::http_submit_status::accepted);
+    ruvia::http_response response;
+    response.status(ruvia::http_status::no_content);
+    response.header("Link", "</index>; rel=canonical");
+    ASSERT_EQ(submit_buffered_response(server, *stream_id, response), ruvia::http_submit_status::accepted);
+    relay.transfer(server, client);
+
+    const auto hint = client.next_event();
+    ASSERT_TRUE(hint && hint->informational_head());
+    const auto& head = hint->informational_head()->head();
+    EXPECT_EQ(head.status(), ruvia::http_status::early_hints);
+    const auto fields = head.headers();
+    ASSERT_EQ(fields.size(), hints.size());
+    EXPECT_EQ(fields[0].name(), "link");
+    EXPECT_EQ(fields[1].name(), "x-hint");
+    EXPECT_EQ(fields[2].name(), "link");
+    for (std::size_t index = 0; index < hints.size(); ++index) {
+        EXPECT_EQ(fields[index].value(), hints[index].value());
+    }
+
+    const auto next_hint = client.next_event();
+    ASSERT_TRUE(next_hint && next_hint->informational_head());
+    const auto& next_head = next_hint->informational_head()->head();
+    EXPECT_EQ(next_head.status(), ruvia::http_status::early_hints);
+    EXPECT_EQ(next_head.header("link"), next_hints.front().value());
+    EXPECT_FALSE(next_head.header("x-hint"));
+
+    const auto final = client.next_event();
+    ASSERT_TRUE(final && final->response_head());
+    EXPECT_EQ(final->response_head()->head().status(), ruvia::http_status::no_content);
+    EXPECT_EQ(final->response_head()->head().header("link"), "</index>; rel=canonical");
+    EXPECT_FALSE(final->response_head()->head().header("x-hint"));
+    const auto end = client.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), *stream_id);
+}
+
 TEST(Ruvia, http2_public_header_list_budget_includes_request_and_response_pseudo_fields) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client();

@@ -1345,6 +1345,63 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_precision) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view sql =
+            "SELECT amount, amount = 12345678901234567890.12345678 AS exact_match, "
+            "amount = 12345678901234567890.12345679 AS adjacent_match "
+            "FROM (SELECT CAST(? AS DECIMAL(28,8)) AS amount) AS bound";
+
+        struct decimal_case final {
+            std::optional<decimal> input_;
+            std::optional<std::string_view> result_;
+            bool exact_match_ = false;
+            bool adjacent_match_ = false;
+        };
+        const std::array cases{
+            decimal_case{decimal("12345678901234567890.12345678"), "12345678901234567890.12345678", true},
+            decimal_case{decimal(-7), "-7.00000000"},
+            decimal_case{std::nullopt, std::nullopt},
+            decimal_case{decimal("12345678901234567890.12345679"), "12345678901234567890.12345679", false, true},
+            decimal_case{decimal("0.125"), "0.12500000"},
+            decimal_case{decimal("-12345678901234567890.12345678"), "-12345678901234567890.12345678"},
+            decimal_case{std::nullopt, std::nullopt},
+            decimal_case{decimal(0), "0.00000000"},
+        };
+
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            SCOPED_TRACE(i);
+            const auto& expected = cases[i];
+            const auto rows = co_await db.query(sql, expected.input_ ? db_value(*expected.input_) : db_value(nullptr));
+            const auto check = [&] {
+                ASSERT_EQ(rows.size(), 1U);
+                const auto& row = rows.front();
+                EXPECT_EQ(row["amount"].value(), expected.result_);
+                EXPECT_EQ(row["amount"].template as<decimal>(), expected.input_);
+                if (expected.input_) {
+                    EXPECT_EQ(row["amount"].type(), db_value_type::string);
+                    EXPECT_EQ(row["exact_match"].template as<bool>(), expected.exact_match_);
+                    EXPECT_EQ(row["adjacent_match"].template as<bool>(), expected.adjacent_match_);
+                } else {
+                    EXPECT_TRUE(row["amount"].is_null());
+                    EXPECT_TRUE(row["exact_match"].is_null());
+                    EXPECT_TRUE(row["adjacent_match"].is_null());
+                }
+            };
+            check();
+        }
+
+        // Decimal text and SQL NULL have distinct binding signatures, but a
+        // change of decimal length, sign or scale must reuse the same statement.
+        const auto status = co_await db.query(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        EXPECT_EQ(mariadb_statement_test::values(status),
+            (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(cases.size()), "Com_stmt_prepare", "2"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_values) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

@@ -807,6 +807,66 @@ ruvia::task<void> verify_close_or_release_with_pending_receive(ruvia::worker_ref
     EXPECT_EQ(status, explicit_close ? ruvia::wait_status::closed : ruvia::wait_status::cancelled);
 }
 
+ruvia::task<void> verify_buffered_receive_and_send_wait_cancellation(ruvia::worker_ref worker) {
+    using ruvia::channel_send_status;
+    using ruvia::wait_status;
+    for (const bool stop_before_admission : {true, false}) {
+        SCOPED_TRACE(stop_before_admission ? "stop before slot reservation" : "stop after slot reservation");
+        auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 2});
+        if (!sender.send(1).accepted() || !sender.send(2).accepted()) {
+            ADD_FAILURE() << "could not fill the channel";
+            co_return;
+        }
+        ruvia::stop_source receive_stop;
+        receive_stop.request_stop();
+        ruvia::stop_source send_stop;
+        const ruvia::operation_options bounds{.timeout_ = std::chrono::seconds(1)};
+        std::optional<ruvia::channel_send_result<int>> stopped_send;
+        std::optional<channel_send_status> next_send;
+        int next_completions = 0;
+        ruvia::task_scope scope(worker);
+        scope.spawn([](const auto& tx, auto options, auto& outcome) -> ruvia::task<void> {
+            outcome.emplace(co_await tx.send_wait(3, std::move(options)));
+        }(sender, ruvia::operation_options{.timeout_ = bounds.timeout_, .stop_token_ = send_stop.token()}, stopped_send));
+        scope.spawn([](const auto& tx, auto options, auto& status, int& completions) -> ruvia::task<void> {
+            status = (co_await tx.send_wait(4, options)).status();
+            ++completions;
+        }(sender, bounds, next_send, next_completions));
+        EXPECT_FALSE(stopped_send.has_value());
+        EXPECT_FALSE(next_send.has_value());
+
+        if (stop_before_admission) {
+            send_stop.request_stop();
+        }
+        // A buffered value wins over an already stopped receive token. The
+        // released slot admits a waiting sender, but cannot resume it inline.
+        const auto first = co_await receiver.receive({.stop_token_ = receive_stop.token()});
+        EXPECT_EQ(first.has_value() ? first.value() : -1, 1);
+        EXPECT_FALSE(stopped_send.has_value());
+        if (!stop_before_admission) {
+            send_stop.request_stop();
+        }
+        const auto buffered = co_await receiver.receive({.stop_token_ = receive_stop.token()});
+        EXPECT_EQ(buffered.has_value() ? buffered.value() : -1, 2);
+
+        if (!stop_before_admission) {
+            const auto admitted = co_await receiver.receive(bounds);
+            EXPECT_EQ(admitted.has_value() ? admitted.value() : -1, 3);
+        }
+        const auto next = co_await receiver.receive(bounds);
+        EXPECT_EQ(next.has_value() ? next.value() : -1, 4);
+        co_await scope.join();
+
+        EXPECT_TRUE(stopped_send && stopped_send->status() == (stop_before_admission ? channel_send_status::cancelled : channel_send_status::sent));
+        if (stop_before_admission) {
+            EXPECT_EQ(stopped_send && stopped_send->rejected() ? *stopped_send->rejected() : -1, 3);
+        }
+        EXPECT_EQ(next_send, channel_send_status::sent);
+        EXPECT_EQ(next_completions, 1);
+        EXPECT_EQ((co_await receiver.receive({.stop_token_ = receive_stop.token()})).status(), wait_status::cancelled);
+    }
+}
+
 ruvia::task<void> verify_send_wait_expires_before_capacity_is_released(ruvia::worker_ref worker_value) {
     using value_type = std::unique_ptr<int>;
     using ruvia::channel_send_status;
@@ -1300,6 +1360,13 @@ TEST(Ruvia, ChannelPendingReceiveDistinguishesCloseFromLastSenderRelease) {
     ruvia::test::run_worker_tasks(attachment,
         ruvia::test::channel_tests::verify_close_or_release_with_pending_receive(loop.worker(), true),
         ruvia::test::channel_tests::verify_close_or_release_with_pending_receive(loop.worker(), false));
+}
+
+TEST(Ruvia, ChannelBufferedReceiveAndSendWaitCancellation) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_buffered_receive_and_send_wait_cancellation(loop.worker()));
 }
 
 TEST(Ruvia, ChannelSendWaitExpiresBeforeCapacityIsReleased) {

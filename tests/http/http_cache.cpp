@@ -823,6 +823,63 @@ TEST(RuviaHttpPublicApi, cache_freshening_uses_the_validation_response_age) {
     }
 }
 
+TEST(RuviaHttpPublicApi, cache_freshening_uses_epoch_date_and_keeps_stored_freshness_policy) {
+    constexpr std::string_view epoch = "Thu, 01 Jan 1970 00:00:00 GMT";
+    constexpr std::string_view expires = "Thu, 01 Jan 1970 00:01:00 GMT";
+    constexpr std::time_t sent{1};
+    constexpr std::time_t received{3};
+    for (const bool has_age : {false, true}) {
+        SCOPED_TRACE(has_age ? "Age: 0" : "no Age");
+        ruvia::http_response cached;
+        cached.header("ETag", "W/\"v1\"");
+        cached.header("Date", "Wed, 31 Dec 1969 23:58:00 GMT");
+        cached.header("Age", "100");
+        cached.header("Cache-Control", "public, s-maxage=120");
+        cached.header("Expires", expires);
+        const std::array validation{
+            ruvia::http_header_view{"ETag", "W/\"v1\""},
+            ruvia::http_header_view{"Date", epoch},
+            ruvia::http_header_view{"Age", "0"},
+        };
+        const auto headers = std::span(validation).first(validation.size() - (has_age ? 0U : 1U));
+
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, headers));
+        EXPECT_EQ(cached.header("Date"), epoch);
+        EXPECT_EQ(cached.header("Age"), has_age ? std::optional<std::string_view>("0") : std::nullopt);
+        EXPECT_EQ(cached.header("Expires"), expires);
+        const auto control = ruvia::parse_cache_control(cached);
+        EXPECT_TRUE(control.is_public());
+        EXPECT_EQ(control.max_age(), std::nullopt);
+        EXPECT_EQ(control.s_maxage(), 120U);
+        // Epoch is a genuine Date: apparent age is 3, not the response delay of 2.
+        EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, received), 3U);
+        EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, 60), 60U);
+    }
+}
+
+TEST(RuviaHttpPublicApi, cache_freshening_saturates_large_validation_age_across_the_epoch) {
+    constexpr std::string_view near_limit = "18446744073709551608";  // UINT64_MAX - 7
+    constexpr auto limit = (std::numeric_limits<std::uint64_t>::max)();
+    constexpr std::time_t sent{-2};
+    constexpr std::time_t received{1};
+    ruvia::http_response cached;
+    cached.header("ETag", "\"v1\"");
+    cached.header("Age", "70");
+    const std::array validation{
+        ruvia::http_header_view{"ETag", "\"v1\""},
+        ruvia::http_header_view{"Date", "Wed, 31 Dec 1969 23:59:59 GMT"},
+        ruvia::http_header_view{"Age", near_limit},
+    };
+
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, received), limit - 4U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, 4), limit - 1U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, 5), limit);
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, received, 6), limit);
+    // A slower receipt can also saturate the corrected age before any residence time.
+    EXPECT_EQ(ruvia::compute_http_cache_age(cached, sent, 6, 6), limit);
+}
+
 TEST(RuviaHttpPublicApi, cache_freshening_replaces_the_entire_cache_control_list) {
     ruvia::http_response cached;
     cached.body("cached representation");

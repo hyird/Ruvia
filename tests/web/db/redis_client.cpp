@@ -729,6 +729,82 @@ TEST(Ruvia, redis_list_moves_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto left = "ruvia:set:algebra:\0left"sv;
+        constexpr auto right = "ruvia:set:algebra:right"sv;
+        constexpr auto drained = "ruvia:set:algebra:drained"sv;
+        constexpr auto absent = "ruvia:set:algebra:absent"sv;
+        constexpr auto binary = "a\0"sv;
+        constexpr auto high_byte = "a\x80"sv;
+        (void)co_await redis.del(left, right, drained, absent);
+        EXPECT_EQ((co_await redis.command("SADD", left, "", binary, "a")).integer(), 3);
+        EXPECT_EQ((co_await redis.command("SADD", right, "", binary, high_byte)).integer(), 3);
+
+        EXPECT_EQ(co_await redis.sadd(drained, ""), 1);
+        const auto empty_member = co_await redis.command("SRANDMEMBER", drained);
+        EXPECT_EQ(empty_member.as<std::string_view>(), std::optional(""sv));
+        EXPECT_EQ(co_await redis.srand_member(drained), std::optional<std::string>(""));
+        EXPECT_EQ(co_await redis.spop(drained), std::optional<std::string>(""));
+        EXPECT_FALSE(co_await redis.exists(drained));
+        EXPECT_FALSE((co_await redis.spop(drained)).has_value());
+        EXPECT_TRUE((co_await redis.command("SRANDMEMBER", absent)).is_null());
+
+        const auto expect_members = [](const std::vector<std::string>& members, const std::set<std::string_view>& expected) {
+            EXPECT_EQ(members.size(), expected.size());
+            EXPECT_EQ((std::set<std::string_view>{members.begin(), members.end()}), expected);
+        };
+        const auto expect_raw_members = [](const ruvia::redis_value& reply, const std::set<std::string_view>& expected) {
+            ASSERT_TRUE(reply.is_array());
+            const auto members = reply.array();
+            EXPECT_EQ(members.size(), expected.size());
+            std::set<std::string_view> observed;
+            for (const auto& member : members) {
+                ASSERT_TRUE(member.is_string());
+                observed.insert(member.string());
+            }
+            EXPECT_EQ(observed, expected);
+        };
+
+        expect_members(co_await redis.sinter(left, right, left), {"", binary});
+        expect_raw_members(co_await redis.command("SINTER", left, right, left), {"", binary});
+        EXPECT_TRUE((co_await redis.sinter(left, absent)).empty());
+        expect_raw_members(co_await redis.command("SINTER", left, drained), {});
+
+        const std::array union_keys{absent, left, right, left};
+        expect_members(co_await redis.sunion(union_keys), {"", binary, "a", high_byte});
+        expect_raw_members(co_await redis.command("SUNION", absent, left, right, left), {"", binary, "a", high_byte});
+        EXPECT_TRUE((co_await redis.sunion(absent, drained)).empty());
+        expect_raw_members(co_await redis.command("SUNION", absent, drained), {});
+
+        expect_members(co_await redis.sdiff(left, right, right), {"a"});
+        expect_members(co_await redis.sdiff(right, left), {high_byte});
+        expect_members(co_await redis.sdiff(left, absent, drained), {"", binary, "a"});
+        expect_raw_members(co_await redis.command("SDIFF", right, left, left), {high_byte});
+        EXPECT_TRUE((co_await redis.sdiff(left, right, left)).empty());
+        EXPECT_TRUE((co_await redis.sdiff(absent, left)).empty());
+        expect_raw_members(co_await redis.command("SDIFF", drained, left), {});
+
+        // STORE computes the result before replacing a destination that is also an input.
+        EXPECT_EQ((co_await redis.command("SINTERSTORE", right, left, right)).integer(), 2);
+        expect_members(co_await redis.smembers(right), {"", binary});
+        EXPECT_EQ(co_await redis.sadd(right, high_byte), 1);
+        EXPECT_EQ((co_await redis.command("SUNIONSTORE", left, left, right)).integer(), 4);
+        expect_members(co_await redis.smembers(left), {"", binary, "a", high_byte});
+        EXPECT_EQ((co_await redis.command("SDIFFSTORE", right, left, right)).integer(), 1);
+        expect_members(co_await redis.smembers(right), {"a"});
+        EXPECT_EQ((co_await redis.command("SDIFFSTORE", left, left, right)).integer(), 3);
+        expect_members(co_await redis.smembers(left), {"", binary, high_byte});
+        EXPECT_EQ((co_await redis.command("SDIFFSTORE", left, left, left)).integer(), 0);
+        EXPECT_FALSE(co_await redis.exists(left));
+        expect_raw_members(co_await redis.command("SMEMBERS", left), {});
+
+        (void)co_await redis.del(left, right, drained, absent);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

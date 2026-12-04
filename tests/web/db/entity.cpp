@@ -930,6 +930,66 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     }
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_timestamptz_tracks_transaction_local_time_zone) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view text(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, text.data() + text.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = seconds(5)});
+    constexpr std::string_view sql = "SELECT $1::timestamptz AS bound, $2::text::timestamptz AS explicit_offset";
+    constexpr auto modern = sys_days{year{2024} / 2 / 29} + microseconds{123456};
+    constexpr auto before_epoch = utc_microseconds{} - microseconds{1};
+    constexpr std::string_view positive_offset = "2024-02-29 05:30:00.123456+05:30";
+    constexpr std::string_view negative_offset = "1969-12-31 20:29:59.999999-03:30";
+    const auto expect_row = [](const db_rows& rows, utc_microseconds instant, std::string_view local_text) {
+        ASSERT_EQ(rows.size(), 1U);
+        for (const auto column : {"bound", "explicit_offset"}) {
+            const auto& value = rows.front()[column];
+            EXPECT_EQ(value.value(), local_text) << column;
+            EXPECT_EQ(value.as<utc_microseconds>(), instant) << column;
+            EXPECT_EQ(value.as<utc_milliseconds>(), floor<milliseconds>(instant)) << column;
+            EXPECT_EQ(value.as<ruvia::utc_seconds>(), floor<seconds>(instant)) << column;
+        }
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET TIME ZONE 'UTC'");
+        expect_row(co_await db.query(sql, modern, positive_offset), modern, "2024-02-29 00:00:00.123456+00");
+
+        auto east = co_await db.begin_transaction();
+        (void)co_await east.execute("SET LOCAL TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE");
+        expect_row(co_await east.query(sql, modern, positive_offset), modern, positive_offset);
+        expect_row(co_await east.query(sql, before_epoch, negative_offset), before_epoch, "1970-01-01 05:29:59.999999+05:30");
+        co_await east.rollback();
+        expect_row(co_await db.query(sql, before_epoch, negative_offset), before_epoch, "1969-12-31 23:59:59.999999+00");
+
+        auto west = co_await db.begin_transaction();
+        (void)co_await west.execute("SET LOCAL TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE");
+        expect_row(co_await west.query(sql, before_epoch, negative_offset), before_epoch, negative_offset);
+        expect_row(co_await west.query(sql, modern, positive_offset), modern, "2024-02-28 20:30:00.123456-03:30");
+        co_await west.commit();
+        expect_row(co_await db.query(sql, modern, positive_offset), modern, "2024-02-29 00:00:00.123456+00");
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 6);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_read_only_repeatable_read_snapshot_survives_savepoint_release) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_TRANSACTION_PORT");
