@@ -187,7 +187,14 @@ public:
         input_->consume(std::exchange(pending_consume_, 0));
     }
 
+    [[nodiscard]] bool can_read_frames() const noexcept {
+        return close_phase_ == close_phase_type::open || close_phase_ == close_phase_type::local_close_queued || close_phase_ == close_phase_type::awaiting_peer_close;
+    }
+
     [[nodiscard]] websocket_liveness_mode liveness_mode() const noexcept {
+        if (eof_received_) {
+            return websocket_liveness_mode::inactive;
+        }
         switch (close_phase_) {
             case close_phase_type::open:
                 return websocket_liveness_mode::open;
@@ -253,6 +260,10 @@ public:
     }
 
     void fail(std::uint16_t code) {
+        if (eof_received_) {
+            close_phase_ = close_phase_type::transport_end_ready;
+            return;
+        }
         if (close_phase_ == close_phase_type::open) {
             // Every protocol failure code is a valid Close code, so encoding succeeds.
             const auto payload_value = encode_websocket_close_payload(websocket_close_code(code), {});
@@ -290,9 +301,16 @@ public:
         }
     }
 
+    void finish_at_eof() noexcept {
+        if (close_phase_ != close_phase_type::closed) {
+            close_phase_ = close_phase_type::transport_end_ready;
+        }
+        record_termination(websocket_termination::eof);
+    }
+
     // The one submission behind both submit_frame() payload forms.
     [[nodiscard]] websocket_frame_submit_status submit_frame(websocket_opcode opcode, std::string_view payload_value, websocket_frame_options options, websocket_payload_storage storage) {
-        if (close_phase_ != close_phase_type::open) {
+        if (close_phase_ != close_phase_type::open || eof_received_) {
             return websocket_frame_submit_status::not_open;
         }
         if (opcode == websocket_opcode::ping || opcode == websocket_opcode::pong) {
@@ -403,6 +421,8 @@ public:
     // Bytes of the last returned frame, consumed by the next next_event().
     std::size_t pending_consume_{0};
     std::size_t needed_input_bytes_{0};
+    // Buffered bytes already examined by the last poll, which needed input.
+    std::size_t stalled_input_size_{0};
 
     http_io_buffer out_buffer_;
     // An unmasked, uncompressed payload that follows out_buffer_ on the wire
@@ -423,6 +443,7 @@ public:
     void* mask_key_context_{nullptr};
 
     close_phase_type close_phase_{close_phase_type::open};
+    bool eof_received_{false};
     websocket_termination termination_{websocket_termination::none};
     std::uint64_t bytes_received_{0};
     std::uint64_t bytes_sent_{0};
@@ -469,6 +490,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
         impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
         impl_->needed_input_bytes_ = 0;
+        impl_->stalled_input_size_ = 0;
         if (impl_->close_phase_ == close_phase_type::final_output_queued || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
             impl_->assembler_.discard(impl_->receive_storage_);
             return websocket_event::make_transport_end();
@@ -495,6 +517,12 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         for (;;) {
             const auto read = websocket_try_read_frame(*impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, impl_->deflate_.has_value(), impl_->role_ == websocket_connection_role::server);
             if (const auto* need_input = read.need_input()) {
+                if (impl_->eof_received_) {
+                    impl_->finish_at_eof();
+                    impl_->assembler_.discard(impl_->receive_storage_);
+                    return websocket_event::make_transport_end();
+                }
+                impl_->stalled_input_size_ = impl_->pending_input_bytes();
                 impl_->needed_input_bytes_ = need_input->missing_bytes();
                 return std::nullopt;
             }
@@ -514,10 +542,12 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             if (const auto* control = inbound.control_frame()) {
                 const auto payload_value = control->payload();
                 if (control->opcode() == websocket_opcode::ping) {
-                    // RFC 6455 requires Pong until a peer Close has arrived. A Pong
-                    // is a control frame, so it remains legal while a locally
-                    // initiated Close waits for its peer response.
-                    impl_->append_frame(websocket_opcode::pong, payload_value);
+                    // RFC 6455 requires Pong before a peer Close arrives, even
+                    // while a locally initiated Close waits for its reply.
+                    // After transport EOF there is no output to send.
+                    if (!impl_->eof_received_) {
+                        impl_->append_frame(websocket_opcode::pong, payload_value);
+                    }
                     return websocket_event::ping(payload_value);
                 }
                 if (control->opcode() == websocket_opcode::pong) {
@@ -529,7 +559,10 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                     code = detail::read_websocket_uint16(as_bytes(payload_value));
                 }
                 const auto reason = payload_value.size() > 2 ? payload_value.substr(2) : std::string_view{};
-                if (impl_->close_phase_ == close_phase_type::open) {
+                if (impl_->eof_received_) {
+                    impl_->record_termination(impl_->close_phase_ == close_phase_type::open ? websocket_termination::peer_close : websocket_termination::local_close);
+                    impl_->close_phase_ = close_phase_type::transport_end_ready;
+                } else if (impl_->close_phase_ == close_phase_type::open) {
                     impl_->append_frame(websocket_opcode::close, payload_value);
                     impl_->close_phase_ = impl_->handshake_complete_phase();
                     impl_->record_termination(websocket_termination::peer_close);
@@ -596,8 +629,7 @@ std::size_t websocket_connection::needed_input_bytes() const noexcept {
 }
 
 bool websocket_connection::message_pending() const noexcept {
-    const auto liveness = impl_->liveness_mode();
-    return (liveness == websocket_liveness_mode::open || liveness == websocket_liveness_mode::awaiting_peer_close) &&
+    return impl_->can_read_frames() &&
         (impl_->assembler_.fragmented() || impl_->pending_input_bytes() != 0);
 }
 
@@ -606,7 +638,7 @@ websocket_output_plan websocket_connection::output_plan() const& noexcept {
     // EOF/abort may race an async transport write. Keep the backing allocation
     // untouched until destruction, but make discarded bytes unreachable from the
     // protocol driver once transport termination has become authoritative.
-    if (impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
+    if (impl_->eof_received_ || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
         return websocket_output_plan({}, {}, impl_->close_phase_ == close_phase_type::transport_end_ready ? websocket_transport_disposition::end_transport : websocket_transport_disposition::keep_open);
     }
     const auto bytes_value = impl_->out_buffer_.view();
@@ -619,7 +651,7 @@ websocket_output_consume_status websocket_connection::consume_output(std::size_t
     // EOF/abort makes unsent bytes unreachable without clearing their storage:
     // an async write may still borrow it. A zero-byte transport-end write has
     // no output left to consume, regardless of those discarded backing bytes.
-    if (bytes_value == 0 && (impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed)) {
+    if (bytes_value == 0 && (impl_->eof_received_ || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed)) {
         return websocket_output_consume_status::drained;
     }
     const auto owned = impl_->out_buffer_.size();
@@ -656,13 +688,21 @@ void websocket_connection::commit_transport_end() noexcept {
 }
 
 void websocket_connection::notify_transport_eof() noexcept {
-    if (impl_->close_phase_ != impl_type::close_phase_type::closed) {
-        impl_->close_phase_ = impl_type::close_phase_type::transport_end_ready;
+    if (impl_->eof_received_) {
+        return;
     }
-    impl_->record_termination(websocket_termination::eof);
+    impl_->eof_received_ = true;
+    // A transport read can deliver final bytes before the driver polls them.
+    // Give those frames, including a normal Close, precedence over EOF.
+    if (!impl_->can_read_frames() || impl_->pending_input_bytes() <= impl_->stalled_input_size_) {
+        impl_->finish_at_eof();
+    }
 }
 
 websocket_abort_disposition websocket_connection::abort(websocket_termination cause) noexcept {
+    if (impl_->eof_received_) {
+        impl_->record_termination(websocket_termination::eof);
+    }
     impl_->record_termination(cause == websocket_termination::none ? websocket_termination::aborted : cause);
     if (impl_->close_phase_ == impl_type::close_phase_type::closed) {
         return websocket_abort_disposition::no_transport_action;
@@ -700,7 +740,7 @@ websocket_close_submit_status websocket_connection::submit_close(websocket_close
     if (impl_->close_phase_ == close_phase_type::closed) {
         return websocket_close_submit_status::closed;
     }
-    if (impl_->close_phase_ != close_phase_type::open) {
+    if (impl_->close_phase_ != close_phase_type::open || impl_->eof_received_) {
         return websocket_close_submit_status::already_closing;
     }
     // RFC 6455 §7.4.1 reserves 1010 for a client reporting extensions that

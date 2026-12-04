@@ -1029,6 +1029,40 @@ TEST(Ruvia, static_file_clamps_future_last_modified_and_rejects_it_for_if_range)
     // validator. It is therefore weak and cannot authorize stitching a partial
     // response into the client's stored representation.
     EXPECT_EQ(serve(base.second).first, ruvia::http_status::ok);
+
+    constexpr std::string_view supplied_future = "Fri, 31 Dec 9999 23:59:59 GMT";
+    constexpr std::string_view supplied_past = "Sun, 06 Nov 1994 08:49:37 GMT";
+    const auto conditional_date = ruvia::format_http_date(after + 3600);
+    ASSERT_TRUE(conditional_date.has_value());
+    const auto serve_with_override = [&](bool snapshot, std::string_view supplied, bool conditional) {
+        static_file_test_request request;
+        request.set_method("GET");
+        if (conditional) {
+            request.add_header(http_header_view{"If-Modified-Since", std::string_view(conditional_date->data(), conditional_date->size())});
+        }
+        const std::array headers{http_header_view{"Last-Modified", supplied}};
+        const ruvia::response_options head{.headers_ = headers};
+        return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<std::pair<ruvia::http_status_code, std::string>> {
+            const auto response = snapshot ? co_await context_value.static_file(root, {.relative_path_ = "data.txt"}, head) : co_await context_value.file({.path_ = path}, head);
+            co_return std::pair<ruvia::http_status_code, std::string>(response.status(), std::string(response.header("Last-Modified").value_or("")));
+        });
+    };
+    for (const bool snapshot : {false, true}) {
+        SCOPED_TRACE(snapshot);
+        const auto check_before = std::time(nullptr);
+        const auto full = serve_with_override(snapshot, supplied_future, false);
+        const auto not_modified = serve_with_override(snapshot, supplied_future, true);
+        const auto check_after = std::time(nullptr);
+        EXPECT_EQ(full.first, ruvia::http_status::ok);
+        EXPECT_EQ(not_modified.first, ruvia::http_status::not_modified);
+        for (const auto* value : {&full, &not_modified}) {
+            const auto date = ruvia::parse_http_date(value->second);
+            ASSERT_TRUE(date.has_value());
+            EXPECT_GE(*date, check_before);
+            EXPECT_LE(*date, check_after);
+        }
+        EXPECT_EQ(serve_with_override(snapshot, supplied_past, false).second, supplied_past);
+    }
 }
 
 TEST(Ruvia, static_file_without_response_validators_still_enforces_preconditions) {

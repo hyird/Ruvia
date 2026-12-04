@@ -174,26 +174,28 @@ template <typename duration_type>
             ++pos;
             int tz_h = 0;
             int tz_m = 0;
+            int tz_s = 0;
             const auto rem = text.size() - pos;
-            if (rem == 2) {
-                if (!parse_fixed_digits(text, pos, 2, tz_h) || tz_h > 23) {
-                    return std::nullopt;
-                }
-                pos += 2;
-            } else if (rem == 4) {
-                if (!parse_fixed_digits(text, pos, 2, tz_h) || !parse_fixed_digits(text, pos + 2, 2, tz_m) || tz_h > 23 || tz_m > 59) {
-                    return std::nullopt;
-                }
-                pos += 4;
-            } else if (rem == 5 && text[pos + 2] == ':') {
-                if (!parse_fixed_digits(text, pos, 2, tz_h) || !parse_fixed_digits(text, pos + 3, 2, tz_m) || tz_h > 23 || tz_m > 59) {
-                    return std::nullopt;
-                }
-                pos += 5;
-            } else {
+            if (!parse_fixed_digits(text, pos, 2, tz_h) || tz_h > 23) {
                 return std::nullopt;
             }
-            tz_offset_seconds = (tz_h * 3600 + tz_m * 60) * (neg ? -1 : 1);
+            if (rem == 4) {
+                if (!parse_fixed_digits(text, pos + 2, 2, tz_m) || tz_m > 59) {
+                    return std::nullopt;
+                }
+            } else if ((rem == 5 || rem == 8) && text[pos + 2] == ':') {
+                if (!parse_fixed_digits(text, pos + 3, 2, tz_m) || tz_m > 59) {
+                    return std::nullopt;
+                }
+                // PostgreSQL can emit seconds in historical UTC offsets.
+                if (rem == 8 && (text[pos + 5] != ':' || !parse_fixed_digits(text, pos + 6, 2, tz_s) || tz_s > 59)) {
+                    return std::nullopt;
+                }
+            } else if (rem != 2) {
+                return std::nullopt;
+            }
+            pos += rem;
+            tz_offset_seconds = (tz_h * 3600 + tz_m * 60 + tz_s) * (neg ? -1 : 1);
         } else {
             return std::nullopt;
         }

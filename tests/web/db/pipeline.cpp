@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -80,8 +84,17 @@ TEST(Ruvia, db_postgresql_utc_parameters_keep_the_offset_in_buffered_and_streame
     const utc_seconds seconds = std::chrono::sys_days(std::chrono::year{2024} / 2 / 29);
     const db_value timestamp(seconds + std::chrono::microseconds(123456));
     constexpr std::string_view sql = "SELECT $1::timestamptz AS v";
-    const std::string result = "2024-02-29 05:30:00.123456+05:30";
-    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<peer_type::postgres_reply>(4, {.rows_ = {result}}));
+    const std::array results{
+        "2024-02-29 05:00:00.123456+05",
+        "2024-02-29 05:30:00.123456+05:30",
+        "2024-02-29 00:09:21.123456+00:09:21",
+        "2024-02-28 20:29:08.123456-03:30:52",
+    };
+    std::vector<peer_type::postgres_reply> replies;
+    for (const auto* result : results) {
+        replies.push_back({.rows_ = {result}});
+    }
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
     auto& context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
@@ -108,6 +121,75 @@ TEST(Ruvia, db_postgresql_utc_parameters_keep_the_offset_in_buffered_and_streame
         bound_values.insert(bound_values.end(), parse.parameter_values_.begin(), parse.parameter_values_.end());
     }
     EXPECT_EQ(bound_values, std::vector<std::optional<std::string>>(4, "2024-02-29T00:00:00.123456Z"));
+}
+
+TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    const utc_microseconds modern = sys_days(year{2024} / 2 / 29) + microseconds{123456};
+    const utc_microseconds historical = sys_days(year{1900} / 1 / 1) + microseconds{123456};
+    constexpr std::string_view text = "\\x00805cff \xc3\xa9";
+    std::vector<std::byte> binary(130, std::byte{0xff});
+    binary[0] = std::byte{0};
+    binary[1] = std::byte{0x80};
+    binary[2] = std::byte{0x5c};
+    constexpr auto big = std::numeric_limits<std::uint64_t>::max();
+    const decimal exact("-1234567890.123456789");
+    constexpr std::string_view sql = "SELECT $1::text::timestamp AS plain, $1::text::timestamptz AS zoned, $2::numeric AS big, $3::float8 AS real, $4::text AS text, $5 AS binary, NULL::bytea AS missing, ''::bytea AS empty, $6::numeric AS exact";
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        (void)co_await db.execute("SET bytea_output = 'hex'");
+        (void)co_await db.execute("SET TIME ZONE 'Asia/Kolkata'");
+        const auto check = [&](const db_row& row, utc_microseconds expected) {
+            EXPECT_EQ(row["plain"].as<utc_microseconds>(), expected);
+            EXPECT_EQ(row["zoned"].as<utc_microseconds>(), expected);
+            EXPECT_EQ(row["big"].as<std::uint64_t>(), big);
+            EXPECT_EQ(row["real"].as<double>(), -1.25);
+            EXPECT_EQ(row["exact"].as<decimal>(), exact);
+            EXPECT_EQ(row["text"].type(), db_value_type::string);
+            EXPECT_EQ(row["text"].value(), text);
+            EXPECT_EQ(row["binary"].type(), db_value_type::bytes);
+            const auto raw = row["binary"].bytes();
+            EXPECT_TRUE(raw && std::ranges::equal(*raw, binary));
+            EXPECT_TRUE(row["missing"].is_null());
+            EXPECT_EQ(row["empty"].type(), db_value_type::bytes);
+            const auto empty = row["empty"].bytes();
+            EXPECT_TRUE(empty && empty->empty());
+        };
+        // One connection: unprepared, prepared, then a cache hit.
+        for (const auto expected : {modern, historical, historical}) {
+            const auto rows = co_await db.query(sql, expected, big, -1.25, text, byte_view(binary), exact);
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                check(rows.front(), expected);
+            }
+        }
+
+        (void)co_await db.execute("SET TIME ZONE 'America/St_Johns'");
+        (void)co_await db.execute("SET bytea_output = 'escape'");
+        auto stream = co_await db.query_stream(sql, historical, big, -1.25, text, byte_view(binary), exact);
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check(*row, historical);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
 }
 
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {

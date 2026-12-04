@@ -39,18 +39,24 @@ void validate_sse_line_value(std::string_view value, bool is_id) {
     }
 }
 
-// Validate UTF-8 and count SSE data lines in one pass. In an event stream CRLF
-// counts as a single line ending.
-[[nodiscard]] std::size_t validate_and_count_sse_data_lines(std::string_view data) {
-    std::size_t lines = 1;
+struct sse_data_size final {
+    std::size_t lines_;
+    std::size_t content_bytes_;
+};
+
+// Validate UTF-8 and measure SSE data lines in one pass. CR, LF and CRLF
+// separate lines but are not copied into the field values.
+[[nodiscard]] sse_data_size validate_and_measure_sse_data(std::string_view data) {
+    sse_data_size size{1, data.size()};
     for (std::size_t index = 0; index < data.size();) {
         const auto byte = static_cast<unsigned char>(data[index]);
         if (byte == '\r' || byte == '\n') {
-            ++lines;
-            ++index;
+            const auto line_end = index++;
             if (byte == '\r' && index < data.size() && data[index] == '\n') {
                 ++index;
             }
+            ++size.lines_;
+            size.content_bytes_ -= index - line_end;
         } else if (byte < 0x80) {
             ++index;
         } else {
@@ -61,7 +67,7 @@ void validate_sse_line_value(std::string_view value, bool is_id) {
             index += sequence.length_;
         }
     }
-    return lines;
+    return size;
 }
 
 void append_sse_data_lines(std::string_view data, std::string& frame) {
@@ -232,6 +238,9 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
         const auto bytes = rest.substr(0, stop);
         // Enforce the same prefix budget even if the NUL arrives in this call.
         if (phase_ == line_phase::value && (ignored_id ? event_limit_.addition_exceeds(buffered_bytes(), bytes.size()) : !append_value(bytes))) {
+            // The accepted prefix and the first byte beyond the limit count
+            // as consumed, regardless of where the caller split the field.
+            position += event_limit_.read_ceiling() - buffered_bytes() + 1;
             fail();
             return sse_parse_result(position, sse_parse_failure(sse_parse_error::event_limit_exceeded));
         }
@@ -422,7 +431,7 @@ void append_sse_message(std::string& output, const sse_message& message) {
     if (message.retry_.has_value() && message.retry_->count() < 0) {
         throw std::invalid_argument("SSE retry delay must not be negative");
     }
-    const std::size_t data_lines = message.data_.has_value() ? validate_and_count_sse_data_lines(message.data_->view()) : 0;
+    const auto [data_lines, data_bytes] = message.data_.has_value() ? validate_and_measure_sse_data(message.data_->view()) : sse_data_size{};
 
     std::array<char, max_decimal_size> retry_buffer{};
     std::string_view retry_digits{};
@@ -453,7 +462,7 @@ void append_sse_message(std::string& output, const sse_message& message) {
         add_size(1U);
     }
     if (message.data_.has_value()) {
-        add_size(message.data_->size());
+        add_size(data_bytes);
         if (data_lines > (output.max_size() - total_size) / 7U) {
             throw std::length_error("SSE frame exceeds string capacity");
         }

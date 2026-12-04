@@ -19,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "db_pool.h"
 #include "ruvia/binary_text_encoding.h"
@@ -52,32 +53,23 @@ void validate_postgresql_bytes_param(byte_view value) {
     }
 }
 
-[[nodiscard]] std::string decode_postgresql_bytea_field(const char* raw_ptr, std::size_t raw_length) {
-    const std::string_view raw(raw_ptr, raw_length);
+[[nodiscard]] bytes decode_postgresql_bytea_field(std::string_view raw) {
     if (raw.starts_with("\\x")) {
         const auto hex = raw.substr(2);
         if (hex.size() % 2 == 0) {
-            const auto byte_count = hex.size() / 2;
-            if (byte_count <= 64) {
-                std::array<std::byte, 64> scratch;
-                if (decode_hex(hex, mutable_byte_view(scratch.data(), byte_count)).has_value()) {
-                    return std::string(reinterpret_cast<const char*>(scratch.data()), byte_count);
-                }
-            } else {
-                std::string decoded(byte_count, '\0');
-                if (decode_hex(hex, mutable_byte_view(reinterpret_cast<std::byte*>(decoded.data()), decoded.size())).has_value()) {
-                    return decoded;
-                }
+            std::vector<std::byte> decoded(hex.size() / 2);
+            if (decode_hex(hex, decoded).has_value()) {
+                return bytes(std::move(decoded));
             }
         }
     }
     std::size_t unescaped_length = 0;
     std::unique_ptr<unsigned char, decltype(&PQfreemem)> unescaped(
-        PQunescapeBytea(reinterpret_cast<const unsigned char*>(raw_ptr), &unescaped_length), &PQfreemem);
+        PQunescapeBytea(reinterpret_cast<const unsigned char*>(raw.data()), &unescaped_length), &PQfreemem);
     if (!unescaped) {
         throw std::bad_alloc();
     }
-    return std::string(reinterpret_cast<const char*>(unescaped.get()), unescaped_length);
+    return bytes(byte_view(reinterpret_cast<const std::byte*>(unescaped.get()), unescaped_length));
 }
 
 void validate_postgresql_double_param(double value) {
@@ -177,12 +169,12 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
             if (raw_length < 0) {
                 throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative field length");
             }
-            const auto raw_len = static_cast<std::size_t>(raw_length);
+            const std::string_view raw(raw_ptr, static_cast<std::size_t>(raw_length));
             const bool is_text_bytea = field_count <= 64 ? ((inline_bytea_mask >> field) & 1U) != 0 : spilled_bytea_flags[field] != 0;
             if (is_text_bytea) {
-                fields_value.push_back(db_result_access::owned_field(decode_postgresql_bytea_field(raw_ptr, raw_len)));
+                fields_value.push_back(db_result_access::bytes_field(decode_postgresql_bytea_field(raw)));
             } else {
-                fields_value.push_back(db_result_access::borrowed_field(std::string_view(raw_ptr, raw_len)));
+                fields_value.push_back(db_result_access::borrowed_field(raw));
             }
         }
         db_result_access::append_row(output, row_start, field_count);
@@ -199,24 +191,32 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
         column_names.reserve(field_count);
         populate_postgresql_column_names(column_names, result_value, field_count);
     }
-    std::string decoded_bytea;
-    return db_result_access::materialize_stream_row(fields_value, column_names, field_count, [&](std::size_t field) -> std::optional<std::string_view> {
+    fields_value.reserve(field_count);
+    while (fields_value.size() < field_count) {
+        fields_value.push_back(db_result_access::null_field());
+    }
+    while (fields_value.size() > field_count) {
+        fields_value.pop_back();
+    }
+    for (std::size_t field = 0; field < field_count; ++field) {
         const auto field_index = static_cast<int>(field);
         if (PQgetisnull(&result_value, 0, field_index) != 0) {
-            return std::nullopt;
+            db_result_access::assign_stream_field(fields_value[field], std::nullopt);
+            continue;
         }
         const auto* raw_ptr = PQgetvalue(&result_value, 0, field_index);
         const int raw_length = PQgetlength(&result_value, 0, field_index);
         if (raw_length < 0) {
             throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row reported negative field length");
         }
-        const auto raw_len = static_cast<std::size_t>(raw_length);
+        const std::string_view raw(raw_ptr, static_cast<std::size_t>(raw_length));
         if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
-            decoded_bytea = decode_postgresql_bytea_field(raw_ptr, raw_len);
-            return std::string_view(decoded_bytea);
+            fields_value[field] = db_result_access::bytes_field(decode_postgresql_bytea_field(raw));
+        } else {
+            db_result_access::assign_stream_field(fields_value[field], raw);
         }
-        return std::string_view(raw_ptr, raw_len);
-    });
+    }
+    return db_result_access::borrowed_row(fields_value.data(), fields_value.size(), column_names.data(), column_names.size());
 }
 
 [[nodiscard]] bool flush_postgresql(pg_conn& connection) {

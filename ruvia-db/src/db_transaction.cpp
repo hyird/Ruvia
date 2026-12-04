@@ -62,7 +62,7 @@ void db_transaction::lease_type::abort() noexcept {
 }
 
 db_transaction::db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options) :
-    state_(std::make_unique<operation_state_type>(lease_type{client, slot, std::move(options)})) {}
+    state_(std::make_unique<state_type>(*this, lease_type{client, slot, std::move(options)})) {}
 
 db_transaction::db_transaction(db_transaction&& other) noexcept :
     request_link_(std::move(other.request_link_)),
@@ -72,6 +72,9 @@ db_transaction::db_transaction(db_transaction&& other) noexcept :
     registration_(std::move(other.registration_), *this) {
     if (other.option_borrows_ != 0) {
         std::terminate();
+    }
+    if (state_ != nullptr) {
+        state_->owner_ = this;
     }
 }
 
@@ -87,7 +90,7 @@ db_transaction_operations db_transaction::with_options(operation_options options
 }
 
 bool db_transaction::active() const noexcept {
-    return state_ != nullptr && state_->active();
+    return state_ != nullptr && state_->operation_.active();
 }
 
 void db_transaction::bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
@@ -103,7 +106,7 @@ void db_transaction::expire_capability() noexcept {
 
 db_driver db_transaction::query_driver() const {
     registration_.require_active();
-    return detail::db_pool_driver(state_->preparation_payload().client_);
+    return detail::db_pool_driver(state_->operation_.preparation_payload().client_);
 }
 
 // A transaction never uses the shared query cache: its reads may include its
@@ -115,17 +118,17 @@ detail::db_query_backend db_transaction::query_backend(const lease_type& lease) 
 
 task<db_rows> db_transaction::query_task(const db_query& query, operation_options options) {
     registration_.require_active();
-    const auto backend = query_backend(state_->preparation_payload());
+    const auto backend = query_backend(state_->operation_.preparation_payload());
     auto plan = detail::db_query_plan::prepare(query, nullptr, backend);
-    operation_guard_type operation(*state_);
+    operation_guard_type operation(state_->operation_);
     return query_plan_prepared<false>(std::move(plan), backend, std::move(operation), std::move(options), request_stop_);
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_transaction::query_and_count_task(const db_query& query, const db_query& count, operation_options options) {
     registration_.require_active();
-    const auto backend = query_backend(state_->preparation_payload());
+    const auto backend = query_backend(state_->operation_.preparation_payload());
     auto plan = detail::db_query_plan::prepare(query, &count, backend);
-    operation_guard_type operation(*state_);
+    operation_guard_type operation(state_->operation_);
     return query_plan_prepared<true>(std::move(plan), backend, std::move(operation), std::move(options), request_stop_);
 }
 
@@ -198,7 +201,7 @@ void apply_savepoint_transition(std::vector<std::string>& savepoints, std::strin
 
 template <typename result_type, bool exec_statement>
 task<result_type> db_transaction::run_statement(std::string sql, std::vector<db_value> params, operation_options options, savepoint_op sp_op, std::string savepoint_name) {
-    operation_guard_type operation(*state_);
+    operation_guard_type operation(state_->operation_);
     return registration_.attach(statement_task<result_type, exec_statement>(std::move(sql), std::move(params), io_metrics_, std::move(operation), std::move(options), request_stop_, sp_op, std::move(savepoint_name)));
 }
 
@@ -322,12 +325,12 @@ task<db_exec_result> db_transaction::start_execute(std::string sql, std::vector<
 
 task<void> db_transaction::commit(operation_options options) & {
     registration_.require_active();
-    return registration_.attach(finish_task<true>(io_metrics_, operation_guard_type(*state_), std::move(options), request_stop_));
+    return registration_.attach(finish_task<true>(io_metrics_, operation_guard_type(state_->operation_), std::move(options), request_stop_));
 }
 
 task<void> db_transaction::rollback(operation_options options) & {
     registration_.require_active();
-    return registration_.attach(finish_task<false>(io_metrics_, operation_guard_type(*state_), std::move(options), request_stop_));
+    return registration_.attach(finish_task<false>(io_metrics_, operation_guard_type(state_->operation_), std::move(options), request_stop_));
 }
 
 task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
@@ -344,7 +347,7 @@ task<void> db_transaction::release_savepoint(std::string_view name, operation_op
 
 task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op) {
     registration_.require_active();
-    const auto& lease_value = state_->preparation_payload();
+    const auto& lease_value = state_->operation_.preparation_payload();
     const auto driver = detail::db_pool_driver(lease_value.client_);
     detail::validate_db_identifier(name, driver);
     std::string sql;
@@ -452,7 +455,7 @@ task<void> db_transaction::close_cursor(std::string_view name, operation_options
 
 void db_transaction::reset() noexcept {
     if (state_ != nullptr) {
-        state_->reset();
+        state_->operation_.reset();
     }
 }
 

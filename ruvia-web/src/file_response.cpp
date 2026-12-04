@@ -261,8 +261,21 @@ struct file_validators final {
     std::string_view generated_last_modified_;
 };
 
-[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, const http_response& head, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) noexcept {
+[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
     file_validators validators;
+    // RFC 9110 §8.8.2.1: use the same clamped timestamp on the wire and
+    // in date preconditions, including caller-supplied file metadata.
+    const auto response_seconds = std::time(nullptr);
+    const auto supplied_last_modified = head.header("Last-Modified");
+    if (supplied_last_modified) {
+        validators.modified_seconds_ = parse_http_date(*supplied_last_modified);
+        if (response_seconds != std::time_t{-1} && validators.modified_seconds_ && *validators.modified_seconds_ > response_seconds) {
+            if (const auto date = format_http_date(response_seconds)) {
+                head.header("Last-Modified", std::string_view(date->data(), date->size()));
+                validators.modified_seconds_ = response_seconds;
+            }
+        }
+    }
     const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
     if (const auto etag = head.header("ETag")) {
         validators.etag_ = *etag;
@@ -276,15 +289,7 @@ struct file_validators final {
         validators.etag_ = validators.generated_etag_;
     }
 
-    if (const auto last_modified = head.header("Last-Modified")) {
-        validators.modified_seconds_ = parse_http_date(*last_modified);
-        return validators;
-    }
-    // RFC 9110 §8.8.2.1 forbids a Last-Modified later than the response.
-    // Use the same clamped timestamp on the wire and in date preconditions.
-    // Date preconditions still apply when the generated fields are not sent.
-    const auto response_seconds = std::time(nullptr);
-    if (response_seconds == std::time_t{-1}) {
+    if (supplied_last_modified || response_seconds == std::time_t{-1}) {
         return validators;
     }
     const bool last_modified_is_actual = source_value.modified_seconds_ <= response_seconds;
@@ -333,7 +338,7 @@ struct file_validators final {
 // built.
 class file_response_plan final {
 public:
-    file_response_plan(const context& context_value, const file_response_source& source_value, const http_response& head) :
+    file_response_plan(const context& context_value, const file_response_source& source_value, http_response& head) :
         validators_(compute_file_validators(source_value, head, etag_storage_, last_modified_storage_)),
         representation_(plan_file_representation(context_value, source_value, validators_, head)),
         head_(detail::context_access::request(context_value).known_method() == http_known_method::head) {}

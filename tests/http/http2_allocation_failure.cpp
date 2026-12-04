@@ -393,6 +393,27 @@ TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {
     EXPECT_EQ(output, before + "b\r\n--parts\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-5/6\r\n\r\nef\r\n--parts--\r\n");
 }
 
+TEST(Ruvia, sse_append_reuses_storage_that_fits_the_normalized_data_lines) {
+    constexpr std::string_view data_line = "data: \n";
+    std::string output = ": prior block\n\n";
+    std::string expected = output;
+    output.reserve(512);
+    const auto lines = (output.capacity() - output.size() - 1) / data_line.size();
+    std::string data;
+    for (std::size_t index = 1; index < lines; ++index) {
+        data.append("\r\n");
+        expected.append(data_line);
+    }
+    expected.append(data_line);
+    expected.push_back('\n');
+
+    ASSERT_NO_THROW({
+        allocation_scope scope(0);
+        ruvia::append_sse_message(output, {.data_ = data});
+    });
+    EXPECT_EQ(output, expected);
+}
+
 TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_event) {
     auto ignored_id = std::string("id: ") + std::string(128 * 1024, 'x');
     ignored_id.append("\0\n", 2);

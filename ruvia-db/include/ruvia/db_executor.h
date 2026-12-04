@@ -1605,7 +1605,7 @@ public:
         requires std::same_as<std::invoke_result_t<fn_type&>, task<result_type>>
     [[nodiscard]] task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & {
         registration_.require_active();
-        return registration_.attach(run_in_savepoint<fn_type, result_type>(*this, std::string(name), std::move(fn), std::move(options)));
+        return registration_.attach(run_in_savepoint<fn_type, result_type>(*state_, operation_guard_type(state_->operation_), std::string(name), std::move(fn), std::move(options)));
     }
     template <typename fn_type>
     auto in_savepoint(std::string_view, fn_type, operation_options = {}) && = delete;
@@ -1659,7 +1659,16 @@ private:
     using operation_state_type = detail::db_operation_state<lease_type>;
     using operation_guard_type = detail::db_operation_guard<lease_type>;
 
-    using state_owner_type = std::unique_ptr<operation_state_type>;
+    struct state_type final {
+        state_type(db_transaction& owner, lease_type lease) noexcept :
+            owner_(&owner),
+            operation_(std::move(lease)) {}
+
+        db_transaction* owner_;
+        operation_state_type operation_;
+    };
+
+    using state_owner_type = std::unique_ptr<state_type>;
 
     enum class savepoint_op : std::uint8_t {
         none,
@@ -1679,31 +1688,34 @@ private:
     // A command naming one identifier: SAVEPOINT, RELEASE, CLOSE and the like.
     task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none);
     template <typename fn_type, typename result_type>
-    static task<result_type> run_in_savepoint(db_transaction& transaction, std::string name, fn_type fn, operation_options options) {
-        co_await transaction.savepoint(name, options);
+    static task<result_type> run_in_savepoint(state_type& state, operation_guard_type pending, std::string name, fn_type fn, operation_options options) {
+        // Keep the state borrowed across the callback without taking its
+        // operation right: the callback can move the owner and run statements.
+        operation_guard_type borrow(std::move(pending));
+        co_await state.owner_->savepoint(name, options);
         std::exception_ptr failure;
         try {
             if constexpr (std::is_void_v<result_type>) {
                 co_await std::invoke(fn);
-                if (transaction.active()) {
-                    co_await transaction.release_savepoint(name, options);
+                if (state.operation_.active()) {
+                    co_await state.owner_->release_savepoint(name, options);
                 }
                 co_return;
             } else {
                 auto result = co_await std::invoke(fn);
-                if (transaction.active()) {
-                    co_await transaction.release_savepoint(name, options);
+                if (state.operation_.active()) {
+                    co_await state.owner_->release_savepoint(name, options);
                 }
                 co_return result;
             }
         } catch (...) {
             failure = std::current_exception();
         }
-        if (transaction.active()) {
+        if (state.operation_.active()) {
             try {
-                co_await transaction.rollback_to_savepoint(name, options);
-                if (transaction.active()) {
-                    co_await transaction.release_savepoint(name, options);
+                co_await state.owner_->rollback_to_savepoint(name, options);
+                if (state.operation_.active()) {
+                    co_await state.owner_->release_savepoint(name, options);
                 }
             } catch (...) {
             }

@@ -529,11 +529,13 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | 声明 | 说明 |
 | --- | --- |
 | `db_field(db_field&& other) noexcept` / `operator=(db_field&& other) noexcept` | 移动构造与移动赋值（拷贝构造与拷贝赋值 `= delete`） |
-| `db_value_type type() const noexcept` | 当前字段存储形态（`null`、`string`、`signed_value`、`unsigned_value`、`double_`、`bool_`、`bytes`）；MariaDB 二进制结果与 `RUVIAQC` 查询缓存直接保留内联标量形态 |
+| `db_value_type type() const noexcept` | 当前字段存储形态（`null`、`string`、`signed_value`、`unsigned_value`、`double_`、`bool_`、`bytes`）；PostgreSQL `bytea` 在缓冲和流式结果中均为 `bytes`；MariaDB 二进制结果与 `RUVIAQC` 查询缓存保留内联标量形态 |
 | `std::optional<std::string_view> value() const& noexcept RUVIA_LIFETIMEBOUND` | 原始文本视图（标量形态按需延迟格式化缓存）；`NULL` 为 `std::nullopt`；只在行存储存活期间有效（`const&& = delete`） |
 | `std::optional<byte_view> bytes() const& noexcept RUVIA_LIFETIMEBOUND` | 原始二进制字节视图；`NULL` 为 `std::nullopt`；只在行存储存活期间有效（`const&& = delete`） |
 | `bool is_null() const noexcept` | 是否 `NULL` |
 | `template <typename t_type> std::optional<t_type> as() const&` | 转换为 `bool`、整数、浮点、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_*`、`RUVIA_ENUM` 或原始借用 `std::string_view` / `byte_view`（`RUVIA_LIFETIMEBOUND`）；内联标量形态直接做受检数值转换而不经文本往返；`NULL` 为 `std::nullopt`，转换失败抛 [`conversion_error`](#api-entity-storage-h)（`const&& = delete`） |
+
+PostgreSQL 的 `timestamptz` 保留结果原文；转换为 `utc_*` 时，历史时区偏移中的秒也参与换算。
 
 **`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`http_header.h`](ruvia-http.md#api-http-header-h)。
 
@@ -688,7 +690,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 | `task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
 | `task<void> release_savepoint(std::string_view name, operation_options options = {}) &` | 释放保存点 |
 | `task<void> release_savepoint(std::string_view, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
-| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type> task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) &` | 在具名保存点 `name` 内运行 `fn()`（`fn` 返回 `task<result_type>`）：正常完成且事务仍活跃时自动 `release_savepoint`；抛出异常且事务仍活跃时自动 `rollback_to_savepoint` 并释放保存点后重抛（`&& = delete`） |
+| `template <typename fn_type, typename result_type = typename std::invoke_result_t<fn_type&>::value_type> task<result_type> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) &` | 在具名保存点 `name` 内运行 `fn()`（`fn` 返回 `task<result_type>`）。只要事务仍活跃，正常完成后释放保存点；异常时回滚到保存点、释放后重抛。移动事务所有权不改变作用域的收尾行为（`&& = delete`）。 |
 | `task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) &` | 仅 PostgreSQL；事务内 `NOTIFY` |
 | `task<void> notify(std::string_view, std::string_view = {}, operation_options = {}) && = delete` | 禁止在临时事务上操作 |
 | `task<void> advisory_lock(std::int64_t key, operation_options options = {}) &` | 仅 PostgreSQL；事务级咨询锁（阻塞） |
@@ -3130,7 +3132,7 @@ for (;;) {
 - **显式建索引**：获取 repository 从不建索引；`create_index()` 须显式调用（通常启动时一次），已存在时由 Redis 报错。
 - **脚本写入**：`insert` / `upsert` / `update` / 删除由原子 Lua 脚本执行，先发 `EVALSHA`，收到 `NOSCRIPT` 后在同一操作超时与取消边界内以 `EVAL` 正文重试；脚本先校验后写入。
 - **分页**：FT.SEARCH 总是分页；`find()` / `find_and_count()` 未设 `limit_` 时返回 `offset_` 之后 `redis_find_default_limit`（100）条。见 [FT.SEARCH](https://redis.io/docs/latest/commands/ft.search/)。
-- **数值精度**：RediSearch NUMERIC 字段是 double；谓词字面量与写入 NUMERIC 索引列的值必须有限且绝对值不超过 2^53−1（`9007199254740991`），否则抛 `std::invalid_argument`。float 字面量对 float 列保留 float 十进制编码、对其他数值列提升为 double；double 字面量从不窄化。需要 float 舍入时显式转换。
+- **数值精度**：RediSearch NUMERIC 字段是 double；谓词字面量与写入 NUMERIC 索引列的值必须有限且绝对值不超过 2^53−1（`9007199254740991`），否则抛 `std::invalid_argument`。写入和查询都先将 `float` 精确提升为 `double`，不窄化 `double`。升级后须用 ORM 重写旧版写入的 `float` 数值索引列；单独重建索引不会更新 HASH 中的旧数值文本。
 
 #### 6.2.2 使用指引
 

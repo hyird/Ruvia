@@ -1192,7 +1192,14 @@ private:
                 if (entity.template is_null<column_type::name>()) {
                     builder.append_field(field, std::nullopt, false, tag_shadow);
                 } else {
-                    const auto value = detail::encode_redis_scalar(entity.template get<column_type::name>(), scalar_scratch);
+                    const auto& scalar = entity.template get<column_type::name>();
+                    std::string_view value;
+                    if constexpr (value_kind == detail::redis_column_kind::float32) {
+                        // Search parses NUMERIC hash fields as doubles.
+                        value = numeric_index ? detail::encode_redis_number(static_cast<double>(scalar), scalar_scratch) : detail::encode_redis_scalar(scalar, scalar_scratch);
+                    } else {
+                        value = detail::encode_redis_scalar(scalar, scalar_scratch);
+                    }
                     builder.append_field(field, value, numeric_index, tag_shadow);
                 }
             }

@@ -2049,6 +2049,26 @@ TEST(Ruvia, sse_parser_fails_an_event_over_its_limit_and_reset_reuses_it) {
     EXPECT_EQ(parser.state(), ruvia::decoder_state::failed);
 }
 
+TEST(Ruvia, sse_parser_reports_the_same_limit_failure_offset_across_splits) {
+    constexpr std::string_view wire = "data: caf\xc3\xa9 au lait\r\n\r\n";
+    constexpr auto failure_end = std::string_view("data: caf\xc3\xa9 au").size();
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(7)});
+        const auto first = parser.parse(wire.substr(0, split));
+        if (split >= failure_end) {
+            ASSERT_TRUE(first.holds<ruvia::sse_parse_failure>());
+            EXPECT_EQ(first.consumed_bytes(), failure_end);
+        } else {
+            ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
+            ASSERT_EQ(first.consumed_bytes(), split);
+            const auto second = parser.parse(wire.substr(split));
+            ASSERT_TRUE(second.holds<ruvia::sse_parse_failure>());
+            EXPECT_EQ(first.consumed_bytes() + second.consumed_bytes(), failure_end);
+        }
+    }
+}
+
 TEST(Ruvia, sse_parser_bounds_utf8_replacement_in_buffered_fields) {
     ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(4)});
     for (const std::string_view input : {"data: \xFF\xFF\n\n", "data: \377ab\n\n", "event: e\ndata: \xFF\n\n", "event: \xFF\xFF\n", "id: \xFF\xFF\n\n"}) {

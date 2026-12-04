@@ -3847,7 +3847,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `parse(input) &` | 消费输入直到下一个事件完整、流失败或输入耗尽。结果为 `decode_need_input`、`sse_event` 或 `sse_parse_failure`；`consumed_bytes()` 计数：直到完成事件的空行为止（同一块中的 CRLF 计两个字节）、直到导致失败的字段字节为止，或需要更多输入时为全部输入。调用方以未消费后缀再次调用。非 `active` 状态调用抛 `std::logic_error`。右值重载删除：返回的事件借用解析器，临时解析器会立即悬垂。 |
+| `parse(input) &` | 消费输入直到下一个事件完整、流失败或输入耗尽。结果为 `decode_need_input`、`sse_event` 或 `sse_parse_failure`。`consumed_bytes()` 计到完成事件的空行（同块 CRLF 计两字节）；超限时计到首次超限的字节，不受分块位置影响；需要更多输入时为全部输入。调用方以未消费后缀续读。非 `active` 状态调用抛 `std::logic_error`；右值重载删除。 |
 | `finish_input() noexcept` | 流结束：`active` 解析器丢弃未完成事件并进入 `finished`；其他状态无效果。 |
 | `reset() noexcept` | 唯一离开 `finished` / `failed` 的方式：开始新流，保留不超过 4 KiB 的缓冲容量。 |
 | `state()` | `active` / `finished` / `failed`。 |
@@ -10101,7 +10101,7 @@ public:
 | `output_plan()` | 当前待写输出，见 `websocket_output_plan`；只能对左值调用 |
 | `consume_output(bytes)` | 确认传输已写出 `bytes` 字节（先 `bytes()` 后 `borrowed_bytes()`），推进输出游标并计入 `bytes_sent()`；写完全部自有字节时释放超过 16 KiB 保留量的存储。全部输出确认后返回 `drained` 并推进关闭阶段：本端 Close 已排队则进入 `awaiting_peer_close`；最终输出（关闭握手后服务端的输出）写完则进入传输结束（`output_plan().disposition()` 为 `end_transport`）；客户端关闭握手应答写完则进入 `awaiting_peer_eof`。传输结束或已关闭后确认 0 字节返回 `drained`。超出待发总量返回 `out_of_range` 且不变 |
 | `commit_transport_end()` | 驱动已按 `end_transport` 结束传输后调用，连接进入已关闭状态 |
-| `notify_transport_eof()` | 传输读到 EOF：未关闭时进入传输结束阶段，并在尚无原因时记录 `eof` |
+| `notify_transport_eof()` | 报告传输 EOF；`next_event()` 先交付已缓冲的完整事件（含对端 Close），再报告传输结束。没有已确定的结束原因时记录 `eof`。 |
 | `abort(cause)` | 本端中止：记录 `cause`（传 `none` 记为 `aborted`；已有原因保留），返回是否需要中止传输 |
 | `liveness_mode()` / `termination()` | 当前存活阶段与首个结束原因 |
 | `message_pending()` | 有消息输入未完成：分片消息尚未结束，或缓冲中有 `next_event()` 尚未返回的帧字节；驱动以此为单条消息计完成时限 |

@@ -300,6 +300,30 @@ template <typename fn_type>
     return config;
 }
 
+template <typename exercise_type>
+void with_live_redis_repository(exercise_type exercise) {
+    const auto* port_text = std::getenv("RUVIA_REDIS_REPOSITORY_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_REPOSITORY_PORT to an isolated Redis with Search";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& io = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io);
+    ruvia::redis_config config;
+    config.host_ = "127.0.0.1";
+    config.port_ = port;
+    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
+    config.pool_size_per_worker_ = 1;
+    ruvia::redis_client client(worker.loop(), config);
+    ruvia::test::drive_backend_client(worker.attachment(), client, exercise);
+}
+
 // Runs `exercise` against the connected client on the worker thread while the
 // peer answers; a peer failure surfaces after the worker has stopped.
 template <typename exercise_type>
@@ -493,25 +517,6 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
 TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
     using namespace std::chrono_literals;
 
-    const auto* port_text = std::getenv("RUVIA_REDIS_REPOSITORY_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_REDIS_REPOSITORY_PORT to an isolated Redis with Search";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    auto& io = ruvia::test::new_test_io_context();
-    redis_test_worker worker(io);
-    ruvia::redis_config config;
-    config.host_ = "127.0.0.1";
-    config.port_ = port;
-    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-    config.pool_size_per_worker_ = 1;
-    ruvia::redis_client client(worker.loop(), config);
     const auto mapping = ruvia::redis_search_mapping::create<test_redis_user>({
         .indexes_ = {
             {.column_ = "name", .kind_ = redis_index_kind::tag},
@@ -519,7 +524,7 @@ TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
             {.column_ = "score", .kind_ = redis_index_kind::numeric},
         },
     });
-    ruvia::test::drive_backend_client(worker.attachment(), client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+    with_live_redis_repository([&](ruvia::redis_client& connected) -> ruvia::task<void> {
         constexpr std::string_view id = "茶-🍵";
         constexpr std::string_view name = "Étagère 東京";
         constexpr std::string_view next_name = "Récolte 台北";
@@ -1079,6 +1084,35 @@ RUVIA_REDIS_ENTITY(nullable_redis_text, "text_value", RUVIA_REDIS_COLUMN(id, std
 RUVIA_REDIS_ENTITY(numeric_redis_entity, "numeric_input", RUVIA_REDIS_COLUMN(id, std::int32_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, float, ruvia::redis_column_options{.nullable_ = true}));
 
 }  // namespace
+
+TEST(Ruvia, redis_repository_live_float_score_matches_its_exact_widened_value) {
+    with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto mapping = ruvia::redis_search_mapping::create<numeric_redis_entity>({
+            .indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}},
+        });
+        const auto repository = connected.redis().repository<numeric_redis_entity>(mapping);
+        co_await repository.create_index();
+
+        constexpr float score = 0.1F;
+        constexpr double widened = static_cast<double>(score);
+        constexpr auto column = numeric_redis_entity::column<"score">();
+        numeric_redis_entity row;
+        row.set<"id">(1).set<"score">(score);
+        EXPECT_EQ((co_await repository.insert(row)).affected_entities(), 1U);
+        EXPECT_EQ(co_await repository.count({.where_ = column == score}), 1U);
+        EXPECT_EQ(co_await repository.count({.where_ = column < widened}), 0U);
+        EXPECT_EQ(co_await repository.count({.where_ = column == 0.1}), 0U);
+        EXPECT_EQ(co_await repository.count({.where_ = column.between(widened, widened)}), 1U);
+
+        const auto projected = co_await repository.find_first({.where_ = column == widened, .order_ = column.asc()});
+        EXPECT_TRUE(projected.has_value());
+        if (projected) {
+            EXPECT_EQ(projected->get<"score">(), score);
+        }
+        EXPECT_EQ((co_await repository.delete_by_id(1)).affected_entities(), 1U);
+        co_await repository.drop_index();
+    });
+}
 
 TEST(Ruvia, redis_entity_rejects_numeric_overflow_without_changing_identity_or_field_state) {
     numeric_redis_entity value;

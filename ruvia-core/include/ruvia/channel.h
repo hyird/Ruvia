@@ -289,6 +289,8 @@ void channel_state<t_type>::close(bool retire_receiver) {
         drain = retire_receiver && !std::exchange(receiver_closed_, true);
         if (std::holds_alternative<channel_open>(lifecycle_)) {
             lifecycle_.template emplace<channel_closed>();
+            // A close cannot overtake a bound that already ended a pending wait.
+            wait_slot_.complete_ended_wait();
             wait_slot_.complete(wait_status::closed);
             complete_send_waiters(channel_send_status::closed);
         }
@@ -586,7 +588,8 @@ template <typename t_type>
 void channel_state<t_type>::complete_send_waiters(channel_send_status status) noexcept {
     while (auto* waiter = send_waiters_.front()) {
         (void)send_waiters_.remove(*waiter);
-        waiter->complete_locked({status, nullptr});
+        const auto ended = status == channel_send_status::closed ? waiter->bounds_.ended() : std::nullopt;
+        waiter->complete_locked({ended ? waiter->send_status(*ended) : status, nullptr});
     }
 }
 

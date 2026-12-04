@@ -591,7 +591,10 @@ public:
     websocket_output_plan output_plan() const&& = delete;
     [[nodiscard]] websocket_output_consume_status consume_output(std::size_t bytes) noexcept;
     void commit_transport_end() noexcept;
-    // Records eof as the termination unless an earlier cause was recorded.
+    // Stops accepting input and discards unsent output. When buffered input
+    // has not been polled, next_event() processes it before signaling
+    // transport end. Records eof unless an earlier cause, such as a
+    // buffered peer Close, was observed.
     void notify_transport_eof() noexcept;
     // `cause` tells why the driver aborts (none records aborted); an earlier
     // termination cause is kept.

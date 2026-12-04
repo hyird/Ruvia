@@ -271,13 +271,12 @@ void validate_entity_prefix(std::string_view entity_prefix, std::string_view tab
     }
 }
 
-// Bound text shares encode_redis_number with entity writes and never narrows a
-// literal. A float operand keeps float's encoding for a float32 column and is
-// widened for other numeric columns; double operands always keep their width.
+// Search stores and compares NUMERIC values as doubles. Widen float operands
+// before encoding so the decimal round-trips to the exact widened value.
 // The optional exclusive marker '(' precedes the number in the same buffer.
 using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 1>;
 
-[[nodiscard]] std::string_view format_canonical_numeric(redis_numeric_bound_buffer& buffer, const redis_literal& value, redis_column_kind column_kind, bool exclusive = false) {
+[[nodiscard]] std::string_view format_canonical_numeric(redis_numeric_bound_buffer& buffer, const redis_literal& value, bool exclusive = false) {
     const std::span<char, redis_scalar_scratch_size> scratch(buffer.data() + 1, redis_scalar_scratch_size);
     std::string_view number;
     switch (value.kind()) {
@@ -290,9 +289,9 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
             number = encode_redis_number(value.unsigned_value(), scratch);
             break;
         case redis_literal_kind::float32: {
-            const float real = value.float32_value();
+            const double real = value.float32_value();
             require_redis_exact_number(real);
-            number = column_kind == redis_column_kind::float32 ? encode_redis_number(real, scratch) : encode_redis_number(static_cast<double>(real), scratch);
+            number = encode_redis_number(real, scratch);
             break;
         }
         case redis_literal_kind::real: {
@@ -455,7 +454,7 @@ void append_tag_comparison(std::string& output, std::string_view field, const re
     }
 }
 
-void append_numeric_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_column_kind column_kind, redis_binary_operator operation) {
+void append_numeric_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_binary_operator operation) {
     if (value.kind() == redis_literal_kind::null) {
         append_null_comparison(output, field, operation, "unsupported NULL NUMERIC comparison");
         return;
@@ -463,12 +462,12 @@ void append_numeric_comparison(std::string& output, std::string_view field, cons
     redis_numeric_bound_buffer number_buffer;
     switch (operation) {
         case redis_binary_operator::equal: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind);
+            const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, number, number);
             return;
         }
         case redis_binary_operator::not_equal: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind);
+            const auto number = format_canonical_numeric(number_buffer, value);
             output.reserve(output.size() + 23U + field.size() * 2U + number.size() * 2U);
             output.push_back('(');
             append_numeric_range(output, field, "-inf", "+inf");
@@ -478,22 +477,22 @@ void append_numeric_comparison(std::string& output, std::string_view field, cons
             return;
         }
         case redis_binary_operator::less: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind, true);
+            const auto number = format_canonical_numeric(number_buffer, value, true);
             append_numeric_range(output, field, "-inf", number);
             return;
         }
         case redis_binary_operator::less_equal: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind);
+            const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, "-inf", number);
             return;
         }
         case redis_binary_operator::greater: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind, true);
+            const auto number = format_canonical_numeric(number_buffer, value, true);
             append_numeric_range(output, field, number, "+inf");
             return;
         }
         case redis_binary_operator::greater_equal: {
-            const auto number = format_canonical_numeric(number_buffer, value, column_kind);
+            const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, number, "+inf");
             return;
         }
@@ -582,7 +581,7 @@ private:
                 append_tag_comparison(output, field, value, comparison.column_.kind_, node.binary_);
                 return;
             case redis_index_kind::numeric:
-                append_numeric_comparison(output, field, value, comparison.column_.kind_, node.binary_);
+                append_numeric_comparison(output, field, value, node.binary_);
                 return;
             default:
                 break;
@@ -633,7 +632,7 @@ private:
                 append_encoded_tag_term(output, field, raw_tag_value(value, comparison.column_.kind_));
             } else {
                 redis_numeric_bound_buffer number_buffer;
-                const auto number = format_canonical_numeric(number_buffer, value, comparison.column_.kind_);
+                const auto number = format_canonical_numeric(number_buffer, value);
                 append_numeric_range(output, field, number, number);
             }
         }
@@ -656,8 +655,8 @@ private:
         }
         redis_numeric_bound_buffer low_buffer;
         redis_numeric_bound_buffer high_buffer;
-        const auto low = format_canonical_numeric(low_buffer, lower, comparison.column_.kind_);
-        const auto high = format_canonical_numeric(high_buffer, upper, comparison.column_.kind_);
+        const auto low = format_canonical_numeric(low_buffer, lower);
+        const auto high = format_canonical_numeric(high_buffer, upper);
         append_numeric_range(output, field, low, high);
     }
 

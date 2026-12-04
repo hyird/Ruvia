@@ -1497,6 +1497,65 @@ TEST(Ruvia, ws_public_client_waits_for_server_eof_after_initiating_close) {
     EXPECT_TRUE(connection.liveness_mode() == websocket_liveness_mode::inactive);
 }
 
+TEST(Ruvia, ws_public_close_status_and_ping_precede_buffered_eof) {
+    mask_source masks;
+    http_io_buffer input;
+    auto connection = client(input, masks);
+    websocket_connection server;
+
+    ASSERT_EQ(connection.submit_close(websocket_close_status::normal_closure, "done"), websocket_close_submit_status::accepted);
+    ASSERT_EQ(server.feed(drain(connection)), websocket_feed_status::accepted);
+    // Ping and a simultaneous Close with the server's own status and reason.
+    ASSERT_EQ(server.submit_frame(websocket_opcode::ping, "p"), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(server.submit_close(websocket_close_code(4001), "server done"), websocket_close_submit_status::accepted);
+    const auto request = server.next_event();
+    ASSERT_TRUE(request && request->close());
+    const auto wire = drain(server);
+    ASSERT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    server.commit_transport_end();
+
+    // A driver can receive the final bytes and then EOF before polling either event.
+    input.append(std::string_view(wire).substr(0, 1));
+    ASSERT_FALSE(connection.next_event());
+    input.append(std::string_view(wire).substr(1));
+    connection.notify_transport_eof();
+
+    const auto ping = connection.next_event();
+    ASSERT_TRUE(ping && ping->ping());
+    EXPECT_EQ(ping->ping()->payload(), "p");
+    EXPECT_EQ(connection.output_plan().size(), 0U);
+    const auto close = connection.next_event();
+    ASSERT_TRUE(close && close->close());
+    EXPECT_EQ(close->close()->close_code(), 4001);
+    EXPECT_EQ(close->close()->reason(), "server done");
+    EXPECT_EQ(connection.termination(), websocket_termination::local_close);
+    const auto end = connection.next_event();
+    ASSERT_TRUE(end && end->transport_end());
+    EXPECT_EQ(connection.output_plan().disposition(), websocket_transport_disposition::end_transport);
+}
+
+TEST(Ruvia, ws_public_fragmented_message_and_ping_precede_buffered_eof) {
+    mask_source masks;
+    http_io_buffer input;
+    auto connection = client(input, masks);
+    websocket_connection server;
+    ASSERT_EQ(server.submit_frame(websocket_opcode::text, "part ", {.final_ = false}), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(server.submit_frame(websocket_opcode::ping, "p"), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(server.submit_frame(websocket_opcode::text, "two"), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(connection.feed(drain(server)), websocket_feed_status::accepted);
+    connection.notify_transport_eof();
+
+    const auto ping = connection.next_event();
+    ASSERT_TRUE(ping && ping->ping());
+    EXPECT_EQ(ping->ping()->payload(), "p");
+    const auto message = connection.next_event();
+    ASSERT_TRUE(message && message->message());
+    EXPECT_EQ(message->message()->payload(), "part two");
+    const auto end = connection.next_event();
+    ASSERT_TRUE(end && end->transport_end());
+    EXPECT_EQ(connection.termination(), websocket_termination::eof);
+}
+
 // A borrowed payload is a distinct parameter form: it never binds an owning
 // temporary, and a plain string never borrows implicitly.
 static_assert(!std::is_constructible_v<websocket_borrowed_payload, std::string>);

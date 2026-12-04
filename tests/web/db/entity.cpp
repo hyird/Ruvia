@@ -1075,6 +1075,65 @@ TEST(Ruvia, db_mariadb_savepoint_recovery_requires_an_open_server_transaction) {
     }
 }
 
+TEST(Ruvia, db_mariadb_cold_savepoint_scope_follows_a_moved_transaction) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    const peer_type::maria_reply held{.column_ = "", .status_ = 3};
+    peer_type peer({held, held, {.rows_ = {"42"}, .status_ = 3}, held, {.column_ = ""}}, peer_type::after_startup::idle);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        auto transaction = co_await connected.db().begin_transaction();
+        std::optional<db_transaction> moved;
+        auto operation = transaction.in_savepoint("stage", [&moved]() -> task<int> {
+            const auto rows = co_await moved->query("SELECT 42 AS v");
+            co_return rows.front()["v"].as<int>().value();
+        });
+        moved.emplace(std::move(transaction));
+        EXPECT_EQ(co_await std::move(operation), 42);
+        co_await moved->commit();
+    });
+}
+
+TEST(Ruvia, db_mariadb_failing_savepoint_scope_recovers_after_its_callback_moves_the_transaction) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    const peer_type::maria_reply held{.column_ = "", .status_ = 3};
+    const peer_type::maria_reply duplicate{.error_ = "duplicate key", .code_ = 1062, .sql_state_ = "23000"};
+    peer_type peer({held, held, duplicate, {.rows_ = {"1"}, .status_ = 3}, held, held, duplicate, {.column_ = ""}}, peer_type::after_startup::idle);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        auto transaction = co_await connected.db().begin_transaction();
+        std::optional<db_transaction> moved;
+        try {
+            co_await transaction.in_savepoint("stage", [&]() -> task<void> {
+                moved.emplace(std::move(transaction));
+                (void)co_await moved->execute("INSERT INTO records VALUES (1)");
+            });
+            ADD_FAILURE() << "the duplicate insert in the callback should fail";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.native_code(), 1062);
+        }
+        EXPECT_TRUE(moved->active());
+        try {
+            (void)co_await moved->execute("INSERT INTO records VALUES (2)");
+            ADD_FAILURE() << "the duplicate insert outside the savepoint should fail";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.native_code(), 1062);
+        }
+        EXPECT_FALSE(moved->active());
+    });
+}
+
 TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands) {
     using namespace ruvia;
     using namespace std::chrono_literals;
