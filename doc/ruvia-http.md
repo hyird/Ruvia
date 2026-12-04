@@ -3694,11 +3694,12 @@ using multipart_body_parse_result = std::variant<std::vector<multipart_part>, mu
 | `last`（3） | 最后一块（part 结束）。 |
 
 - **Part 首部语法**：`Content-Type` 和 `Content-Disposition` 接受词法单元之间的 MIME 注释（RFC 2183 §2）；引号内的括号和分号仍是参数内容。
+- **前言**：首个合法分隔符之前的行按 MIME 前言忽略（RFC 2046 §5.1.1），包括仅与边界同前缀的行。
 
 | `multipart_parse_error` | 含义 |
 | --- | --- |
 | `incomplete_body`（0） | 已调用 `finish_input()`（或一次性解析到达输入末尾）时仍处于等待分隔符、part 首部或 part 正文的状态，即收尾分隔符之前输入结束。 |
-| `invalid_delimiter` | 首个分隔符查找结果非法，或 part 之后的分隔符行既不是 part 分隔符也不是收尾分隔符。 |
+| `invalid_delimiter` | part 正文中的边界前缀后没有合法的 part 分隔符或收尾分隔符。 |
 | `preamble_too_large` | 首个分隔符之前的前导内容超过 64 KiB。 |
 | `part_headers_too_large` | 单个 part 首部块（含结尾 CRLF CRLF）超过 64 KiB。 |
 | `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，或 `Content-Type` 重复或不是合法媒体类型。 |
@@ -8049,8 +8050,8 @@ using http2_data_output_observer_type = void (*)(void*, http_stream_id, std::siz
 | 值 | 含义 |
 | --- | --- |
 | `open` | 接收半边仍打开 |
-| `ended` | 对端已以 END_STREAM 正常结束发送 |
-| `closed` | 流已关闭、复位或不存在 |
+| `ended` | 对端已以 END_STREAM 正常结束发送，接收状态仍保留（例如还有未归还的 DATA 信用） |
+| `closed` | 接收状态已释放、流已复位或不存在 |
 
 `http2_request_pseudo_header`（请求伪首部，用于记录线上顺序）：
 

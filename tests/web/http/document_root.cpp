@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -17,12 +20,14 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
+#include "ruvia/static_root.h"
 #include "worker_task_fixture.h"
 // A document root shares paths with a guarded wildcard route. This executable
 // owns its application, so the document root cannot leak into other suites.
 
-namespace {
+namespace document_root_test {
 
 namespace fs = std::filesystem;
 
@@ -49,6 +54,25 @@ public:
     }
 };
 
+struct document_root_files final {
+    document_root_files();
+
+    ruvia::test::scoped_temp_directory directory_{"ruvia-document-root"};
+    fs::path public_path_{directory_.path() / "public.txt"};
+    fs::path gzip_path_{directory_.path() / "public.txt.gz"};
+    std::string gzip_;
+    ruvia::static_root index_;
+};
+
+[[nodiscard]] const document_root_files& root_files() {
+    static const document_root_files files;
+    return files;
+}
+
+inline constexpr std::string_view strong_etag = "\"published-file\"";
+inline constexpr std::string_view weak_etag = "W/\"published-file\"";
+inline constexpr std::string_view published_date = "Wed, 01 Jan 2020 00:00:00 GMT";
+
 class document_root_routes final {
     RUVIA_ROUTES_BEGIN(document_root_routes)
     RUVIA_GET("/private/*", private_file, document_root_guard);
@@ -57,6 +81,11 @@ class document_root_routes final {
     RUVIA_METHOD("PROPFIND", "/dav", private_file);
     RUVIA_POST("/encoded/:slug", post_slug);
     RUVIA_GET("/a%20b.txt", get_space_route);
+    RUVIA_GET("/validator-file", validator_file);
+    RUVIA_HEAD("/validator-file", validator_file);
+    RUVIA_GET("/validator-static-file", validator_static_file);
+    RUVIA_HEAD("/validator-static-file", validator_static_file);
+    RUVIA_GET("/gzip-file", gzip_file);
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> private_file(ruvia::context& c) {
@@ -69,6 +98,21 @@ class document_root_routes final {
 
     ruvia::task<ruvia::http_response> get_space_route(ruvia::context& c) {
         co_return c.text("from-route");
+    }
+
+    ruvia::task<ruvia::http_response> validator_file(ruvia::context& c) {
+        constexpr std::array fields{ruvia::http_header_view{"ETag", strong_etag}, ruvia::http_header_view{"Last-Modified", published_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
+        return c.file({.path_ = root_files().public_path_}, {.headers_ = fields});
+    }
+
+    ruvia::task<ruvia::http_response> validator_static_file(ruvia::context& c) {
+        constexpr std::array fields{ruvia::http_header_view{"ETag", weak_etag}, ruvia::http_header_view{"Last-Modified", published_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
+        return c.static_file(root_files().index_, {.relative_path_ = "public.txt"}, {.headers_ = fields});
+    }
+
+    ruvia::task<ruvia::http_response> gzip_file(ruvia::context& c) {
+        constexpr std::array fields{ruvia::http_header_view{"Content-Encoding", "gzip"}};
+        return c.file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = fields});
     }
 };
 
@@ -85,12 +129,40 @@ void populate_document_root(const fs::path& dir) {
     std::ofstream(dir / "a%20b.txt") << "literal-percent";
 }
 
+document_root_files::document_root_files() :
+    index_([this] {
+        populate_document_root(directory_.path());
+        using namespace std::chrono;
+        const auto offset = sys_days{year{2022} / 1 / 1} - floor<seconds>(system_clock::now());
+        fs::last_write_time(public_path_, fs::file_time_type::clock::now() + offset);
+        auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "public", {.max_encoded_bytes_ = 64});
+        if (!encoded.has_value()) {
+            throw std::runtime_error("could not encode gzip fixture");
+        }
+        gzip_ = std::move(*encoded);
+        std::ofstream(gzip_path_, std::ios::binary) << gzip_;
+        return directory_.path();
+    }()) {
+    ruvia::document_root_config config;
+    config.root_ = directory_.path();
+    config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
+    ruvia::app().document_root(std::move(config)).use<document_root_response_stamp>();
+}
+
+[[nodiscard]] ruvia::test::http_server_fixture document_root_server(asio::io_context& io) {
+    // Configure the shared application before the first test starts it.
+    (void)root_files();
+    return ruvia::test::http_server_fixture(io);
+}
+
 // Sends one request on a fresh connection and returns the complete response.
-[[nodiscard]] std::string exchange(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target, std::string_view method = "GET") {
+[[nodiscard]] std::string exchange(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target, std::string_view method = "GET", std::string_view fields = {}) {
     std::string request(method);
     request.append(" ");
     request.append(target);
-    request.append(" HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    request.append(" HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 0\r\n");
+    request.append(fields);
+    request.append("\r\n");
     return ruvia::test::exchange(io, endpoint, request);
 }
 
@@ -98,19 +170,13 @@ void populate_document_root(const fs::path& dir) {
     return response.starts_with("HTTP/1.1 ") && response.substr(9).starts_with(status);
 }
 
-}  // namespace
+}  // namespace document_root_test
+
+using namespace document_root_test;
 
 TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
-    const ruvia::test::scoped_temp_directory directory("ruvia-document-root");
-    const auto& dir = directory.path();
-    populate_document_root(dir);
-    ruvia::document_root_config config;
-    config.root_ = dir;
-    config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    ruvia::app().document_root(std::move(config)).use<document_root_response_stamp>();
-
     auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    auto server = document_root_server(io);
 
     // The document root still answers paths no route claims.
     const auto public_file = exchange(io, server.endpoint(), "/public.txt");
@@ -191,5 +257,80 @@ TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
     const auto literal_percent = exchange(io, server.endpoint(), "/a%2520b.txt", "GET");
     EXPECT_TRUE(has_status(literal_percent, "200"));
     EXPECT_TRUE(literal_percent.ends_with("literal-percent"));
+    server.finish();
+}
+
+TEST(Ruvia, file_conditions_use_published_validators) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto server = document_root_server(io);
+    const auto& endpoint = server.endpoint();
+    constexpr std::string_view range = "Range: bytes=1-2\r\n";
+    for (const bool weak : {false, true}) {
+        const std::string_view target = weak ? "/validator-static-file" : "/validator-file";
+        SCOPED_TRACE(target);
+        const auto etag_line = "\r\nETag: " + std::string(weak ? weak_etag : strong_etag) + "\r\n";
+        const auto head = exchange(io, endpoint, target, "HEAD", range);
+        EXPECT_TRUE(has_status(head, "200"));
+        EXPECT_NE(head.find(etag_line), std::string::npos);
+        EXPECT_NE(head.find("\r\nContent-Type: text/plain; charset=utf-8\r\n"), std::string::npos);
+        EXPECT_NE(head.find("\r\nContent-Length: 6\r\n"), std::string::npos);
+        EXPECT_EQ(head.find("\r\nContent-Range:"), std::string::npos);
+        EXPECT_TRUE(head.ends_with("\r\n\r\n"));
+
+        // A revalidation takes precedence over Range. A strong request tag
+        // also revalidates the weak response tag with the same opaque value.
+        const auto revalidate = "If-None-Match: " + std::string(strong_etag) + "\r\n" + std::string(range);
+        for (const auto method : {"GET", "HEAD"}) {
+            const auto current = exchange(io, endpoint, target, method, revalidate);
+            EXPECT_TRUE(has_status(current, "304"));
+            EXPECT_NE(current.find(etag_line), std::string::npos);
+            EXPECT_NE(current.find("\r\nCache-Control: max-age=120\r\n"), std::string::npos);
+            EXPECT_EQ(current.find("\r\nContent-Range:"), std::string::npos);
+            EXPECT_TRUE(current.ends_with("\r\n\r\n"));
+        }
+
+        const auto modified = exchange(io, endpoint, target, "GET", "If-Modified-Since: " + std::string(published_date) + "\r\n");
+        EXPECT_TRUE(has_status(modified, "304"));
+        const auto unmodified = exchange(io, endpoint, target, "GET", "If-Unmodified-Since: " + std::string(published_date) + "\r\n");
+        EXPECT_TRUE(has_status(unmodified, "200"));
+        EXPECT_TRUE(unmodified.ends_with("\r\n\r\npublic"));
+
+        const auto matched = exchange(io, endpoint, target, "HEAD", "If-Match: " + std::string(strong_etag) + "\r\n");
+        EXPECT_TRUE(has_status(matched, weak ? "412" : "200"));
+        EXPECT_TRUE(matched.ends_with("\r\n\r\n"));
+
+        // The request tag is strong in both cases; a weak current validator
+        // cannot authorize the client to reuse its previously stored bytes.
+        const auto resumed = exchange(io, endpoint, target, "GET", "If-Range: " + std::string(strong_etag) + "\r\n" + std::string(range));
+        if (weak) {
+            EXPECT_TRUE(has_status(resumed, "200"));
+            EXPECT_EQ(resumed.find("\r\nContent-Range:"), std::string::npos);
+            EXPECT_TRUE(resumed.ends_with("\r\n\r\npublic"));
+        } else {
+            EXPECT_TRUE(has_status(resumed, "206"));
+            EXPECT_NE(resumed.find("\r\nContent-Range: bytes 1-2/6\r\n"), std::string::npos);
+            EXPECT_TRUE(resumed.ends_with("\r\n\r\nub"));
+        }
+    }
+    server.finish();
+}
+
+TEST(Ruvia, file_ranges_preserve_declared_content_coding) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto server = document_root_server(io);
+    const auto& endpoint = server.endpoint();
+    const auto& gzip = root_files().gzip_;
+    const auto single = exchange(io, endpoint, "/gzip-file", "GET", "Accept-Encoding: gzip\r\nRange: bytes=0-1\r\n");
+    EXPECT_TRUE(has_status(single, "206"));
+    EXPECT_NE(single.find("\r\nContent-Encoding: gzip\r\n"), std::string::npos);
+    EXPECT_NE(single.find("\r\nContent-Range: bytes 0-1/" + std::to_string(gzip.size()) + "\r\n"), std::string::npos);
+    EXPECT_TRUE(single.ends_with("\r\n\r\n" + gzip.substr(0, 2)));
+
+    const auto multiple = exchange(io, endpoint, "/gzip-file", "GET", "Accept-Encoding: gzip\r\nRange: bytes=0-1,10-11\r\n");
+    EXPECT_TRUE(has_status(multiple, "200"));
+    EXPECT_NE(multiple.find("\r\nContent-Encoding: gzip\r\n"), std::string::npos);
+    EXPECT_NE(multiple.find("\r\nContent-Type: text/plain\r\n"), std::string::npos);
+    EXPECT_EQ(multiple.find("\r\nContent-Range:"), std::string::npos);
+    EXPECT_TRUE(multiple.ends_with("\r\n\r\n" + gzip));
     server.finish();
 }

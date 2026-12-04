@@ -619,7 +619,6 @@ TEST(Ruvia, multipart_rejects_boundary_line_that_is_not_a_delimiter) {
              std::string_view("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nX\r\n--bX\r\nY\r\n--b--\r\n"),
              std::string_view("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nX\r\n--b-x\r\n--b--\r\n"),
              std::string_view("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nX\r\n--b \rY\r\n--b--\r\n"),
-             std::string_view("preamble\r\n--bX\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nX\r\n--b--\r\n"),
          }) {
         const auto parsed = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")});
         const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
@@ -637,6 +636,75 @@ TEST(Ruvia, multipart_rejects_boundary_line_that_is_not_a_delimiter) {
             }
         }
         EXPECT_TRUE(failed);
+    }
+}
+
+TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files) {
+    constexpr std::string_view wire =
+        "--form notes for readers\r\n"
+        "The files follow.\r\n"
+        "--forms are listed below\r\n"
+        "--form \t\r\n"
+        "Content-Disposition: FoRm-DaTa; Filename=\"report\\\"final.txt\"; Name=files\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "first file ends with a line break\r\n\r\n"
+        "--form\r\n"
+        "Content-Disposition: form-data; name=\"files\"; filename=\"\"\r\n\r\n\r\n"
+        "--form\r\n"
+        "Content-Disposition: form-data; name=files\r\n\r\n"
+        "last file has no filename\r\n"
+        "--form--\r\n"
+        "--form\r\n"
+        "This epilogue is not another part.\r\n";
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
+    constexpr std::array<std::string_view, 3> filenames{R"(report"final.txt)", "", ""};
+    constexpr std::array<std::string_view, 3> bodies{"first file ends with a line break\r\n", "", "last file has no filename"};
+    constexpr std::array<bool, 3> has_filenames{true, true, false};
+
+    const auto parsed = ruvia::parse_multipart_body(wire, options);
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), bodies.size());
+    for (std::size_t index = 0; index < bodies.size(); ++index) {
+        EXPECT_EQ((*parts)[index].name(), "files");
+        EXPECT_EQ((*parts)[index].has_filename(), has_filenames[index]);
+        EXPECT_EQ((*parts)[index].filename(), filenames[index]);
+        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+    }
+
+    for (std::size_t split = 1; split < wire.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::multipart_parser parser(options);
+        std::string received;
+        std::size_t index = 0;
+        bool done = false;
+        for (const auto chunk : {wire.substr(0, split), wire.substr(split)}) {
+            if (done) {
+                break;
+            }
+            parser.feed(chunk);
+            for (;;) {
+                const auto result = parser.poll();
+                const auto* part = result.get_if<ruvia::multipart_stream_part>();
+                if (part == nullptr) {
+                    done = result.holds<ruvia::decode_complete>();
+                    ASSERT_TRUE(done || result.holds<ruvia::decode_need_input>());
+                    break;
+                }
+                ASSERT_LT(index, bodies.size());
+                EXPECT_EQ(part->name(), "files");
+                EXPECT_EQ(part->has_filename(), has_filenames[index]);
+                EXPECT_EQ(part->filename(), filenames[index]);
+                received.append(part->body());
+                if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                    EXPECT_EQ(received, bodies[index]);
+                    received.clear();
+                    ++index;
+                }
+            }
+        }
+        EXPECT_TRUE(done);
+        EXPECT_EQ(index, bodies.size());
     }
 }
 

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <bit>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
@@ -420,6 +423,57 @@ TEST(Ruvia, db_row_column_lookup_reports_absent_found_and_repeated) {
     });
 }
 }  // namespace
+#endif
+
+#ifdef RUVIA_ENABLE_MARIADB
+TEST(Ruvia, db_mariadb_float_narrowing_rejects_underflow_but_preserves_zero_and_subnormals) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    constexpr std::uint8_t type_double = 5;
+    constexpr std::array native_values{1e-300, -1e-300, 1e-45, 0.0, -0.0};
+    peer_type::maria_reply prepared{.columns_ = {{.type_ = type_double, .length_ = 22}}};
+    for (const auto value : native_values) {
+        const auto bits = std::bit_cast<std::uint64_t>(value);
+        std::string bytes(sizeof(bits), '\0');
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<char>((bits >> (8 * i)) & 0xff);
+        }
+        prepared.binary_rows_.push_back({std::move(bytes)});
+    }
+    peer_type peer(std::vector<peer_type::maria_reply>{
+                       {.rows_ = {"1e-300", "-1e-300", "1e-45", "0", "-0"}},
+                       std::move(prepared),
+                   },
+        peer_type::after_startup::idle);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    db_client client(attachment.loop(), config);
+    const auto check = [&native_values](const db_rows& rows) {
+        ASSERT_EQ(rows.size(), native_values.size());
+        for (std::size_t i = 0; i < 2; ++i) {
+            try {
+                (void)rows[i][0].as<float>();
+                ADD_FAILURE() << "Nonzero double became zero in float";
+            } catch (const conversion_error& error) {
+                EXPECT_EQ(error.code(), conversion_error::code_type::out_of_range);
+            }
+        }
+        EXPECT_EQ(rows[2][0].as<float>(), std::numeric_limits<float>::denorm_min());
+        for (std::size_t i = 3; i < native_values.size(); ++i) {
+            const auto value = rows[i][0].as<float>();
+            ASSERT_EQ(value, 0.0F);
+            EXPECT_EQ(std::signbit(*value), i == 4);
+        }
+    };
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        check(co_await db.query("SELECT v FROM reals"));
+        check(co_await db.query("SELECT v FROM reals WHERE ? = 1", 1));
+    });
+}
 #endif
 
 TEST(Ruvia, db_transaction_options_support_cold_cancellation_and_reject_invalid_values) {

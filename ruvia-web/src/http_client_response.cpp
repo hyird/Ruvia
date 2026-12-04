@@ -400,6 +400,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
             state_value.buffered_.swap(*decoded_body);
             state_value.offset_ = 0;
             state_value.body_decode_required_ = false;
+            state_value.body_decoded_ = true;
             state_value.content_coding_.reset();
             std::erase_if(state_value.headers_, [](const http_header& field) noexcept {
                 return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");

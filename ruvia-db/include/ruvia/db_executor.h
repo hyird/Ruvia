@@ -561,7 +561,7 @@ public:
                     throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number");
                 }
                 const auto narrowed = static_cast<t_type>(double_val->value_);
-                if (!std::isfinite(narrowed)) {
+                if (!std::isfinite(narrowed) || (narrowed == 0 && double_val->value_ != 0)) {
                     throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
                 }
                 return narrowed;

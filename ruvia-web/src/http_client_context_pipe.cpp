@@ -23,6 +23,7 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_proxy_forwarding.h"
+#include "ruvia/http_representation.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_headers.h"
 #include "ruvia/http_status.h"
@@ -122,7 +123,15 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
                 return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
             });
-            staged.header(name, field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
+            const auto mode = repeated ? http_response_header_mode::append : http_response_header_mode::replace;
+            const auto value = field->value();
+            // Content codings are part of the representation, so the wire
+            // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).
+            if (state.body_decoded_ && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
+                staged.header(name, weaken_http_etag(value), {.mode_ = mode});
+            } else {
+                staged.header(name, value, {.mode_ = mode});
+            }
         }
     }
     std::optional<std::uint64_t> length;
@@ -154,17 +163,30 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
 }
 
 // Keep borrowed nomination storage out of the forwarding coroutine frame.
-std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state) {
+std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state, std::string& weak_etag) {
     std::vector<http_header_view> trailers;
     trailers.reserve(state.trailers_.size());
     const auto nominated = parse_http_connection_nominated_fields(state.headers_);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
+    const auto etag = state.body_decoded_ ? find_unique_http_header(state.trailers_, "etag") : http_unique_field_lookup{};
     for (const auto& field : state.trailers_) {
-        if (!is_http_hop_by_hop_trailer_field(field.name(), nominated)) {
-            trailers.emplace_back(field.name(), field.value());
+        if (is_http_hop_by_hop_trailer_field(field.name(), nominated)) {
+            continue;
         }
+        if (state.body_decoded_ && http_ascii_equals_ignore_case(field.name(), "etag")) {
+            // One scratch string owns the singleton tag until finish() copies it.
+            if (etag.status_ != unique_lookup_status::found) {
+                continue;
+            }
+            if (is_strong_http_entity_tag(http_trim_ows(field.value()))) {
+                weak_etag = weaken_http_etag(field.value());
+                trailers.emplace_back(field.name(), weak_etag);
+                continue;
+            }
+        }
+        trailers.emplace_back(field.name(), field.value());
     }
     return trailers;
 }
@@ -218,7 +240,8 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
             }
             state_value.discard_response_body();
             if (output.forwarded_) {
-                const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value);
+                std::string weak_etag;
+                const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value, weak_etag);
                 try {
                     co_await output.writer_.finish(trailers, state_value.downstream_step(steps));
                 } catch (...) {

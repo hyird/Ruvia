@@ -449,13 +449,17 @@ void worker_dispatcher::stop_timers() noexcept {
         timer_.reset();
     }
 
+    // Invalidate every heap index before moving or invoking a completion:
+    // either operation can cancel a different timer on this worker.
+    for (const auto& entry : timers_) {
+        timer_slots_[entry.slot_].heap_index_ = no_timer_slot;
+    }
     timers_.clear();
     release_drained_timer_heap();
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         if (!timer_slots_[index].occupied_) {
             continue;
         }
-        timer_slots_[index].heap_index_ = no_timer_slot;
         const bool active = timer_slots_[index].active_generation_.load(std::memory_order_acquire) != 0;
         auto completion = release_timer_slot(index);
         try {

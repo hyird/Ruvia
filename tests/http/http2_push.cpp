@@ -228,6 +228,94 @@ TEST(Ruvia, http2_push_disabled_peer_and_client_cancellation) {
     }
 }
 
+TEST(Ruvia, http2_push_survives_parent_completion_and_sibling_cancellation) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({.enable_push_ = true});
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+    const auto parent = client.submit_request_head({.authority_ = "example.test", .target_ = "/page"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(parent));
+    const auto parent_id = std::get<ruvia::http_stream_id>(parent);
+    relay.transfer(client, server);
+    const auto request = server.next_event();
+    const auto request_end = server.next_event();
+    ASSERT_TRUE(request && request->request_head());
+    ASSERT_TRUE(request_end && request_end->message_end());
+
+    const auto canceled = server.submit_push_request(parent_id, {.authority_ = "example.test", .target_ = "/skip.css"});
+    const auto kept = server.submit_push_request(parent_id, {.authority_ = "example.test", .target_ = "/keep.css"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http2_request_head_event>(canceled));
+    ASSERT_TRUE(std::holds_alternative<ruvia::http2_request_head_event>(kept));
+    const auto canceled_id = std::get<ruvia::http2_request_head_event>(canceled).stream_id();
+    const auto kept_id = std::get<ruvia::http2_request_head_event>(kept).stream_id();
+    submit_buffered_response(server, parent_id, ruvia::http_response{});
+    relay.transfer(server, client);
+
+    const auto skipped_promise = client.next_event();
+    ASSERT_TRUE(skipped_promise && skipped_promise->push_promise());
+    EXPECT_EQ(skipped_promise->push_promise()->promised_stream_id_, canceled_id);
+    const auto kept_promise = client.next_event();
+    ASSERT_TRUE(kept_promise && kept_promise->push_promise());
+    EXPECT_EQ(kept_promise->push_promise()->associated_stream_id_, parent_id);
+    EXPECT_EQ(kept_promise->push_promise()->promised_stream_id_, kept_id);
+    EXPECT_EQ(kept_promise->push_promise()->request_.method_, "GET");
+    EXPECT_EQ(kept_promise->push_promise()->request_.target_, "/keep.css");
+    const auto parent_head = client.next_event();
+    ASSERT_TRUE(parent_head && parent_head->response_head());
+    EXPECT_EQ(parent_head->response_head()->stream_id(), parent_id);
+    EXPECT_TRUE(parent_head->response_head()->stream_ended());
+    const auto parent_end = client.next_event();
+    ASSERT_TRUE(parent_end && parent_end->message_end());
+    EXPECT_EQ(parent_end->message_end()->stream_id(), parent_id);
+    EXPECT_EQ(client.stream_receive_status(parent_id), ruvia::http2_stream_receive_status::closed);
+
+    ASSERT_EQ(client.submit_reset(canceled_id, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+    relay.transfer(client, server);
+    const auto canceled_event = server.next_event();
+    ASSERT_TRUE(canceled_event && canceled_event->stream_closed());
+    EXPECT_EQ(canceled_event->stream_closed()->stream_id(), canceled_id);
+    EXPECT_EQ(canceled_event->stream_closed()->source(), ruvia::http_stream_close_source::peer);
+    EXPECT_EQ(canceled_event->stream_closed()->error_as<ruvia::http2_error_code>(), ruvia::http2_error_code::cancel);
+    EXPECT_EQ(client.stream_receive_status(canceled_id), ruvia::http2_stream_receive_status::closed);
+    EXPECT_EQ(server.stream_receive_status(canceled_id), ruvia::http2_stream_receive_status::closed);
+    EXPECT_EQ(client.stream_receive_status(kept_id), ruvia::http2_stream_receive_status::open);
+
+    const auto committed = server.submit_streaming_response_head(kept_id, ruvia::http_response{}, ruvia::http_response_trailer_intent::present);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed));
+    ASSERT_EQ(server.submit_data(kept_id, "a{}", ruvia::http2_end_stream::keep_open, 65535).status_, ruvia::http_data_submit_status::complete);
+    const std::array fields{ruvia::http_header_view{"x-finished", "yes"}};
+    ASSERT_EQ(server.finish_response(kept_id, ruvia::validate_http_response_trailers(fields)), ruvia::http_finish_status::accepted);
+    relay.transfer(server, client);
+
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    EXPECT_EQ(head->response_head()->stream_id(), kept_id);
+    EXPECT_FALSE(head->response_head()->stream_ended());
+    {
+        auto body = client.next_event();
+        ASSERT_TRUE(body && body->data());
+        EXPECT_EQ(body->data()->stream_id(), kept_id);
+        EXPECT_EQ(body->data()->bytes(), "a{}");
+        const auto credit = std::move(*body->data()).take_credit();
+        ASSERT_TRUE(credit.valid());
+        const auto end = client.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), kept_id);
+        const auto trailers = end->message_end()->trailers();
+        ASSERT_EQ(trailers.size(), 1u);
+        EXPECT_EQ(trailers.front().name(), "x-finished");
+        EXPECT_EQ(trailers.front().value(), "yes");
+        EXPECT_EQ(client.stream_receive_status(kept_id), ruvia::http2_stream_receive_status::ended);
+    }
+    EXPECT_EQ(client.stream_receive_status(kept_id), ruvia::http2_stream_receive_status::closed);
+    EXPECT_FALSE(client.next_event());
+    EXPECT_FALSE(server.next_event());
+    EXPECT_FALSE(client.connection_error());
+    EXPECT_FALSE(server.connection_error());
+}
+
 TEST(Ruvia, http2_push_promise_unsafe_method_resets_promised_stream_without_goaway) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client({.enable_push_ = true});

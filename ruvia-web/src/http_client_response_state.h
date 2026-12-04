@@ -894,6 +894,7 @@ public:
     const operation_interrupt* read_operation_{};
     const operation_interrupt* output_operation_{};
     bool body_decode_required_{false};
+    bool body_decoded_{false};
     bool body_decode_blocks_forwarding_{false};
     // Content-Encoding parsed with the final head while decoding is pending.
     std::optional<http_content_coding_field_result> content_coding_{};

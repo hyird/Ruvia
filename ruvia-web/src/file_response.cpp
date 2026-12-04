@@ -251,65 +251,78 @@ struct file_response_source final {
     bool negotiates_encoding_{false};
 };
 
-// The validators one file response sends and evaluates preconditions
-// against. The views borrow the caller's storage or the source's precomputed
-// values.
+// The selected representation's effective validators and the defaults to
+// add to the response. Explicit validators are forwarded with the caller's
+// other headers and are not generated a second time.
 struct file_validators final {
     std::string_view etag_;
-    // Empty when the date is unavailable.
-    std::string_view last_modified_;
-    std::time_t modified_seconds_{0};
+    std::optional<std::time_t> modified_seconds_;
+    std::string_view generated_etag_;
+    std::string_view generated_last_modified_;
 };
 
-[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) noexcept {
+[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, const http_response& head, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) noexcept {
     file_validators validators;
-    // RFC 9110 §8.8.2.1 forbids an origin server from emitting a
-    // Last-Modified value later than the message origination time. Filesystems
-    // can legitimately contain future mtimes (clock skew, archives, or an
-    // explicit timestamp), so use this response's current second for the wire
-    // validator and every date precondition evaluated against it. The clamped
-    // value is not the representation's actual validator and therefore cannot
-    // be a strong If-Range validator (RFC 9110 §13.1.5).
-    const auto response_seconds = std::time(nullptr);
-    const bool has_response_time = response_seconds != std::time_t{-1};
-    const bool last_modified_is_actual = has_response_time && source_value.modified_seconds_ <= response_seconds;
-    validators.modified_seconds_ = last_modified_is_actual ? source_value.modified_seconds_ : response_seconds;
-    if (source_value.response_validators_ == static_response_validator_policy::emit) {
+    const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
+    if (const auto etag = head.header("ETag")) {
+        validators.etag_ = *etag;
+    } else if (emit) {
         if (source_value.precomputed_etag_.empty()) {
             etag_storage = detail::format_static_file_snapshot_etag(source_value.size_, source_value.modified_token_, source_value.identity_);
-            validators.etag_ = std::string_view(etag_storage.data(), etag_storage.size());
+            validators.generated_etag_ = std::string_view(etag_storage.data(), etag_storage.size());
         } else {
-            validators.etag_ = source_value.precomputed_etag_;
+            validators.generated_etag_ = source_value.precomputed_etag_;
         }
+        validators.etag_ = validators.generated_etag_;
     }
-    // Date preconditions also apply when response validators are not emitted.
-    // An unrepresentable date is unavailable, not a truncated wire validator.
-    if (has_response_time) {
-        if (source_value.precomputed_last_modified_.empty() || !last_modified_is_actual) {
-            if (const auto date = format_http_date(validators.modified_seconds_)) {
-                last_modified_storage = *date;
-                validators.last_modified_ = std::string_view(last_modified_storage.data(), last_modified_storage.size());
-            }
-        } else {
-            validators.last_modified_ = source_value.precomputed_last_modified_;
+
+    if (const auto last_modified = head.header("Last-Modified")) {
+        validators.modified_seconds_ = parse_http_date(*last_modified);
+        return validators;
+    }
+    // RFC 9110 §8.8.2.1 forbids a Last-Modified later than the response.
+    // Use the same clamped timestamp on the wire and in date preconditions.
+    // Date preconditions still apply when the generated fields are not sent.
+    const auto response_seconds = std::time(nullptr);
+    if (response_seconds == std::time_t{-1}) {
+        return validators;
+    }
+    const bool last_modified_is_actual = source_value.modified_seconds_ <= response_seconds;
+    const auto modified_seconds = last_modified_is_actual ? source_value.modified_seconds_ : response_seconds;
+    if (last_modified_is_actual && !source_value.precomputed_last_modified_.empty()) {
+        validators.generated_last_modified_ = source_value.precomputed_last_modified_;
+    } else if (const auto date = format_http_date(modified_seconds)) {
+        if (emit) {
+            last_modified_storage = *date;
+            validators.generated_last_modified_ = std::string_view(last_modified_storage.data(), last_modified_storage.size());
         }
+    } else {
+        return validators;
     }
+    validators.modified_seconds_ = modified_seconds;
     return validators;
 }
 
-[[nodiscard]] http_representation_response_plan plan_file_representation(const context& context_value, const file_response_source& source_value, const file_validators& validators, http_status_code normal_status) {
+[[nodiscard]] http_representation_response_plan plan_file_representation(const context& context_value, const file_response_source& source_value, const file_validators& validators, const http_response& head) {
+    bool content_coded = source_value.content_coding_ != http_content_coding::identity;
+    if (!content_coded && head.header("Content-Encoding").has_value()) {
+        const auto coding = parse_http_content_coding_headers(head.headers());
+        // A valid extension coding still changes the byte sequence even if
+        // it is not one of the framework's own codecs.
+        content_coded = !coding.codings().empty() || coding.unsupported() != nullptr;
+    }
     return plan_http_representation_response(detail::context_access::request(context_value),
         http_selected_representation_metadata{
             .length_ = source_value.size_,
             .etag_ = validators.etag_,
-            .last_modified_ = validators.last_modified_.empty() ? std::nullopt : std::optional(validators.modified_seconds_),
-            // Filesystem mtime cannot establish that a representation changed
-            // at most once during the second in its Last-Modified value.
+            .last_modified_ = validators.modified_seconds_,
+            // Neither filesystem metadata nor a supplied date establishes
+            // that the representation changed at most once in that second.
             .strong_date_validator_ = false,
-            .content_coded_ = source_value.content_coding_ != http_content_coding::identity,
+            .content_coded_ = content_coded,
         },
         http_representation_response_options{
-            .normal_status_ = normal_status,
+            .normal_status_ = head.status(),
             .range_policy_ = source_value.range_requests_ == static_range_request_policy::honor ? http_range_request_policy::honor_byte_ranges : http_range_request_policy::ignore,
         });
 }
@@ -320,10 +333,9 @@ struct file_validators final {
 // built.
 class file_response_plan final {
 public:
-    // `normal_status` is the status a full-body answer sends.
-    file_response_plan(const context& context_value, const file_response_source& source_value, http_status_code normal_status) :
-        validators_(compute_file_validators(source_value, etag_storage_, last_modified_storage_)),
-        representation_(plan_file_representation(context_value, source_value, validators_, normal_status)),
+    file_response_plan(const context& context_value, const file_response_source& source_value, const http_response& head) :
+        validators_(compute_file_validators(source_value, head, etag_storage_, last_modified_storage_)),
+        representation_(plan_file_representation(context_value, source_value, validators_, head)),
         head_(detail::context_access::request(context_value).known_method() == http_known_method::head) {}
 
     file_response_plan(const file_response_plan&) = delete;
@@ -391,11 +403,11 @@ void add_file_headers(http_response& response, const file_response_source& sourc
     if (header_set != file_header_set::not_modified && source_value.range_requests_ == static_range_request_policy::honor) {
         response.header("Accept-Ranges", "bytes");
     }
-    if (source_value.response_validators_ == static_response_validator_policy::emit) {
-        response.header("ETag", validators.etag_);
-        if ((full || header_set == file_header_set::range_unsatisfied) && !validators.last_modified_.empty()) {
-            response.header("Last-Modified", validators.last_modified_);
-        }
+    if (!validators.generated_etag_.empty()) {
+        response.header("ETag", validators.generated_etag_);
+    }
+    if ((full || header_set == file_header_set::range_unsatisfied) && !validators.generated_last_modified_.empty()) {
+        response.header("Last-Modified", validators.generated_last_modified_);
     }
 }
 
@@ -523,7 +535,7 @@ void apply_file_response_state(const http_response& head, const file_response_so
         .content_coding_ = http_content_coding::identity,
         .negotiates_encoding_ = false,
     };
-    const file_response_plan planned(context_value, source_value, head.status());
+    const file_response_plan planned(context_value, source_value, head);
     auto body = file_response_body_source::file(file_response_path(std::move(opened.path_), snapshot.identity_, std::move(opened.file_.descriptor_)));
     co_return make_file_response(head, source_value, body, planned);
 }
@@ -554,7 +566,7 @@ void apply_file_response_state(const http_response& head, const file_response_so
         // static_file negotiates the representation by Accept-Encoding.
         .negotiates_encoding_ = true,
     };
-    const file_response_plan planned(context_value, source_value, head.status());
+    const file_response_plan planned(context_value, source_value, head);
 
     // The indexed file is opened beneath its root on the blocking pool. One
     // that cannot be opened is gone or no longer where the index found it,

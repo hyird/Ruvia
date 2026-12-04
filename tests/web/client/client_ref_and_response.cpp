@@ -359,6 +359,9 @@ std::atomic<std::size_t> host_cancel_waiters{};
 std::atomic<std::size_t> host_cancelled_requests{};
 std::atomic<std::size_t> committed_pipe_rejections{};
 
+constexpr char gzip_payload[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x4d\xce\x4f\x49\x4d\x51\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\xde\xa6\x1e\x06\x16\x00\x00\x00";
+constexpr std::string_view encoded_representation(gzip_payload, sizeof(gzip_payload) - 1);
+
 struct redirect_destinations final {
     std::string source_{};
     std::string destination_{};
@@ -447,6 +450,16 @@ public:
     }
 
     ruvia::task<void> stream_source(ruvia::context& c) {
+        if (c.request().query("mode") == "decoded-trailer") {
+            const std::array headers{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Trailer", "ETag"}};
+            auto& output = c.stream({.headers_ = headers});
+            if (co_await output.commit() == ruvia::stream_commit_result::body) {
+                co_await output.write(encoded_representation);
+                const std::array trailers{ruvia::http_header_view{"ETag", "\"gzip-v1\""}};
+                co_await output.finish(trailers);
+            }
+            co_return;
+        }
         const std::array headers{ruvia::http_header_view{"x-stream-source", "retained"}, ruvia::http_header_view{"Content-Type", "application/octet-stream"}, ruvia::http_header_view{"Date", "Thu, 01 Jan 1970 00:00:00 GMT"}, ruvia::http_header_view{"Link", "</first>; rel=preload"}, ruvia::http_header_view{"Link", "</second>; rel=preload"}};
         auto& output = c.stream({.status_ = ruvia::http_status::created, .headers_ = headers});
         if (co_await output.commit() == ruvia::stream_commit_result::body) {
@@ -459,14 +472,15 @@ public:
 
     ruvia::task<ruvia::http_response> framed_source(ruvia::context& c) {
         const auto mode = c.request().query("mode").value_or("");
-        if (mode == "decoded") {
-            static constexpr char encoded[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x4d\xce\x4f\x49\x4d\x51\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\xde\xa6\x1e\x06\x16\x00\x00\x00";
+        if (mode == "decoded" || mode == "raw") {
             ruvia::http_response response;
             response.header("content-encoding", "gzip");
-            response.body(std::string_view(encoded, sizeof(encoded) - 1));
+            response.header("etag", "\"gzip-v1\"");
+            response.body(encoded_representation);
             co_return response;
         }
         auto response = c.text(std::string(65553, 'x'));
+        response.header("etag", "\"identity-v1\"");
         if (mode == "204") {
             response.status(ruvia::http_status::no_content);
         } else if (mode == "205") {
@@ -481,7 +495,11 @@ public:
     ruvia::task<void> pipe_fixed(ruvia::context& c) {
         const auto mode = c.request().query("mode").value_or("");
         auto origin = c.http_client("source");
-        auto request = mode == "head" ? origin.head("/fluent/framed-source") : origin.get("/fluent/framed-source");
+        const auto target = mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source";
+        auto request = mode == "head" ? origin.head(target) : origin.get(target);
+        if (mode == "raw") {
+            request.configure({.decode_content_ = false});
+        }
         request.query("mode", mode);
         auto response = co_await std::move(request).send();
         // Framing must use progress at cold-task start, not construction time.
@@ -735,6 +753,7 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                 if (mode == std::string_view("decoded")) {
                     EXPECT_FALSE(piped.header("content-encoding"));
                     EXPECT_FALSE(piped.header("content-length"));
+                    EXPECT_EQ(piped.header("etag"), "W/\"gzip-v1\"");
                     const auto body = co_await piped.collect_body();
                     EXPECT_EQ(body.text(), "decoded representation");
                 } else if (suppressed) {
@@ -745,6 +764,9 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                     const auto expected = mode == std::string_view("head") ? 0 : 65553 - consumed;
                     EXPECT_EQ(piped.content_length(), expected);
                     EXPECT_EQ(piped.framing(), ruvia::http_client_response_framing::fixed_length);
+                    if (mode == std::string_view("")) {
+                        EXPECT_EQ(piped.header("etag"), "\"identity-v1\"");
+                    }
                     EXPECT_FALSE(piped.header("transfer-encoding"));
                     const auto body = co_await piped.collect_body();
                     EXPECT_EQ(body.text(), std::string(expected, 'x'));
@@ -753,6 +775,21 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                         EXPECT_LT(consumed, 65553U);
                     }
                 }
+            }
+            {
+                auto piped = co_await origin.get("/fluent/pipe-fixed").query("mode", "decoded-trailer").send();
+                EXPECT_FALSE(piped.header("content-encoding"));
+                EXPECT_FALSE(piped.header("etag"));
+                const auto body = co_await piped.collect_body();
+                EXPECT_EQ(body.text(), "decoded representation");
+                EXPECT_EQ(piped.trailer("etag"), "W/\"gzip-v1\"");
+            }
+            {
+                auto piped = co_await origin.get("/fluent/pipe-fixed").configure({.decode_content_ = false}).query("mode", "raw").send();
+                EXPECT_EQ(piped.header("content-encoding"), "gzip");
+                EXPECT_EQ(piped.header("etag"), "\"gzip-v1\"");
+                const auto body = co_await piped.collect_body();
+                EXPECT_EQ(body.text(), fluent_client_tests::encoded_representation);
             }
             {
                 auto head = co_await origin.head("/fluent/pipe-fixed").send();

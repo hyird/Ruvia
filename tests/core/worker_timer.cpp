@@ -1101,6 +1101,76 @@ TEST(Ruvia, TimerRescheduledDeadlinesKeepTheirOrderAcrossTimerRounds) {
     attachment.run();
 }
 
+TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    bool idle_marker_ran = false;
+    int idle_cancellations = 0;
+    std::string order;
+    ruvia::worker_timer_registration idle;
+    ruvia::worker_timer_registration first;
+    ruvia::worker_timer_registration peer;
+    ruvia::worker_timer_registration reused;
+
+    asio::post(context, [&] {
+        EXPECT_TRUE(idle.schedule(worker, clock_type::time_point::max(), [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_EQ(++idle_cancellations, 1);
+        }));
+        asio::post(context, [&] {
+            idle_marker_ran = true;
+        });
+    });
+    context.poll();
+    EXPECT_TRUE(idle_marker_ran);
+    EXPECT_EQ(idle_cancellations, 0);
+
+    const auto record = [&](char label, clock_type::time_point deadline) {
+        return [&, label, deadline](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            EXPECT_GE(clock_type::now(), deadline);
+            EXPECT_TRUE(worker.is_current());
+            order += label;
+        };
+    };
+    asio::post(context, [&] {
+        const auto deadline = clock_type::now() + std::chrono::milliseconds(10);
+        EXPECT_TRUE(first.schedule(worker, deadline, [&, expire = record('A', deadline)](status_type status) {
+            expire(status);
+            asio::post(context, [&] {
+                order += '|';
+            });
+            const auto overdue = clock_type::time_point::min();
+            EXPECT_TRUE(first.schedule(worker, overdue, record('D', overdue)));
+        }));
+        EXPECT_TRUE(reused.schedule(worker, deadline, [](status_type) {
+            ADD_FAILURE() << "quiet cancellation delivered the old completion";
+        }));
+        const auto stale = reused.cancellation();
+        EXPECT_TRUE(peer.schedule(worker, deadline, record('B', deadline)));
+        reused.cancel();
+        EXPECT_TRUE(reused.schedule(worker, deadline, record('C', deadline)));
+        stale.cancel();
+        idle.cancel_and_notify();
+        EXPECT_EQ(idle_cancellations, 0);
+        EXPECT_TRUE(order.empty());
+    });
+    const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+    while ((order.size() < 5 || idle_cancellations == 0) && clock_type::now() < watchdog && context.run_one_until(watchdog) != 0) {
+    }
+    EXPECT_EQ(idle_cancellations, 1);
+    attachment.request_stop();
+    context.restart();
+    attachment.run();
+    EXPECT_EQ(order, "ABC|D");
+}
+
 namespace ruvia::test {
 
 task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker) {
