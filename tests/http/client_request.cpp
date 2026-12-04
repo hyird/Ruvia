@@ -28,6 +28,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_uri.h"
 
 namespace {
 
@@ -1242,6 +1243,7 @@ TEST(Ruvia, http_client_redirect_empty_reference_path_preserves_base_path) {
     }
     check_resolved_target(origin, "/a/../page?old=1", "//example.com", "/");
     check_resolved_target(origin, "/a/../page?old=1", "next", "/next");
+    check_resolved_target(origin, "/page?", "", "/page?");
 }
 
 TEST(Ruvia, http_client_same_origin_redirect_supports_ipvfuture) {
@@ -1303,6 +1305,8 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
         {"/a//.", "/a//"},
         {"g//.", "/b/c/g//"},
         {"/a//../b", "/a/b"},
+        // Only literal dot segments are removed; escaped path data is preserved.
+        {"../spec/./%2e/%2E%2e/a%2Fb?", "/b/spec/%2e/%2E%2e/a%2Fb?"},
     };
 
     for (const auto& example : examples) {
@@ -1366,6 +1370,21 @@ TEST(Ruvia, http_client_redirect_resolution_same_origin_stays_relative) {
     check_resolved_redirect(origin, "/a/b", "http://example.com/x", {http_scheme::http, "example.com", 80, "/x", false});
     // Explicit default port and a case-different host are the same origin.
     check_resolved_redirect(origin, "/a/b", "HTTP://EXAMPLE.COM:80/x", {http_scheme::http, "EXAMPLE.COM", 80, "/x", false});
+}
+
+TEST(Ruvia, http_client_percent_encoded_reg_name_with_empty_query) {
+    constexpr std::string_view location = "http://%62%C3%BcCHER.example?";
+    const auto link = ruvia::parse_http_url(location);
+    ASSERT_TRUE(link);
+    EXPECT_EQ(link->authority().host_kind(), ruvia::http_host_kind::reg_name);
+    EXPECT_EQ(link->authority().host(), "%62%C3%BcCHER.example");
+    ASSERT_TRUE(link->query());
+    EXPECT_TRUE(link->query()->empty());
+    EXPECT_EQ(link->target()[0], "/");
+    EXPECT_EQ(link->target()[1], "?");
+
+    const auto origin = http_origin_view::http({.host_ = "b%c3%bccher.example"});
+    check_resolved_redirect(origin, "/previous?old=1", location, {http_scheme::http, "%62%C3%BcCHER.example", 80, "/?", false});
 }
 
 TEST(Ruvia, http_client_redirect_resolution_transfers_target_storage) {

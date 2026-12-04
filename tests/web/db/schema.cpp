@@ -1,23 +1,30 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "backend_client_fixture.h"
+#include "ruvia/db_executor.h"
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
 #include "ruvia/utf8.h"
+#include "worker_task_fixture.h"
 
 using ruvia::db_data_type;
 using ruvia::db_driver;
@@ -432,6 +439,105 @@ TEST(Ruvia, db_schema_mariadb_computed_columns_reject_table_primary_keys) {
         }));
     }
 }
+
+#ifdef RUVIA_ENABLE_MARIADB
+TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("MIGRATION_MARIA_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set MIGRATION_MARIA_PORT to the isolated MariaDB migration test database port";
+    }
+    const std::string_view port_input(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_input.data(), port_input.data() + port_input.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_input.data() + port_input.size());
+    ASSERT_NE(port, 0);
+
+    const db_config config{.driver_ = db_driver::mariadb, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        constexpr std::string_view table = "schema_live_defaults";
+        constexpr std::string_view initial_label = "O'Brien\\pending";
+        constexpr std::string_view updated_label = "O'Brien\\ready";
+        const auto source = db_expr::column("amount");
+        const auto db = connected.db();
+        (void)co_await db.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,ANSI_QUOTES,NO_BACKSLASH_ESCAPES'");
+        db_schema creation({.driver_ = db_driver::mariadb});
+        creation.create_table({.name_ = table, .columns_ = {
+                                                   {.name_ = "id", .type_ = {.data_type_ = db_data_type::integer}, .primary_key_ = true},
+                                                   {.name_ = "amount", .type_ = {.data_type_ = db_data_type::integer}, .nullable_ = true, .default_value_ = db_expr::value(-3)},
+                                                   {.name_ = "label", .type_ = {.data_type_ = db_data_type::varchar, .length_ = 32}, .nullable_ = true, .default_value_ = db_expr::value(initial_label)},
+                                                   {.name_ = "note", .type_ = {.data_type_ = db_data_type::text}, .nullable_ = true, .default_value_ = db_expr::null()},
+                                                   {.name_ = "enabled", .type_ = {.data_type_ = db_data_type::boolean}, .default_value_ = db_expr::value(true)},
+                                                   {.name_ = "doubled", .type_ = {.data_type_ = db_data_type::integer}, .nullable_ = true, .generated_type_ = db_generated_type::virtual_, .as_expression_ = source * db_expr::value(2)},
+                                               },
+            .temporary_ = true});
+        const auto create = creation.compile("schema_live_create");
+        (void)co_await db.execute(create.front().sql());
+        // BIT is native MariaDB, not a portable db_data_type, but ALTER DEFAULT applies to it.
+        (void)co_await db.execute("ALTER TABLE schema_live_defaults ADD COLUMN flags BIT(5) NOT NULL DEFAULT 3");
+        (void)co_await db.execute("INSERT INTO schema_live_defaults (id, amount) VALUES (1, DEFAULT), (2, NULL)");
+
+        db_schema add_stored({.driver_ = db_driver::mariadb});
+        add_stored.add_column(table, {.name_ = "tripled", .type_ = {.data_type_ = db_data_type::integer}, .nullable_ = true, .generated_type_ = db_generated_type::stored, .as_expression_ = source * db_expr::value(3)});
+        const auto add = add_stored.compile("schema_live_add");
+        (void)co_await db.execute(add.front().sql());
+
+        auto rolled_back = co_await db.begin_transaction();
+        (void)co_await rolled_back.execute("UPDATE schema_live_defaults SET amount = 4 WHERE id = 1");
+        co_await rolled_back.rollback();
+
+        db_schema change_defaults({.driver_ = db_driver::mariadb});
+        change_defaults.set_column_default(table, "amount", db_expr::value(5) + db_expr::value(2));
+        change_defaults.set_column_default(table, "flags", db_expr::value(21));
+        change_defaults.set_column_default(table, "label", db_expr::value(updated_label));
+        const auto changes = change_defaults.compile("schema_live_set_defaults");
+        auto implicit_commit = co_await db.begin_transaction();
+        (void)co_await implicit_commit.execute("UPDATE schema_live_defaults SET label = 'explicit' WHERE id = 2");
+        // ALTER TABLE implicitly commits even for this temporary table.
+        (void)co_await implicit_commit.execute(changes[0].sql());
+        co_await implicit_commit.rollback();
+        (void)co_await db.execute(changes[1].sql());
+        (void)co_await db.execute(changes[2].sql());
+        (void)co_await db.execute("INSERT INTO schema_live_defaults (id) VALUES (3)");
+
+        db_schema drop_defaults({.driver_ = db_driver::mariadb});
+        drop_defaults.drop_column_default(table, "label");
+        const auto drop = drop_defaults.compile("schema_live_drop_default");
+        (void)co_await db.execute(drop.front().sql());
+        (void)co_await db.execute("INSERT INTO schema_live_defaults (id) VALUES (4)");
+
+        const auto rows = co_await db.query("SELECT amount, label, note, enabled, doubled, tripled, flags + 0 AS bits FROM schema_live_defaults ORDER BY id");
+        EXPECT_EQ(rows.size(), 4U);
+        if (rows.size() != 4U) {
+            co_return;
+        }
+        EXPECT_EQ(rows[0]["amount"].as<int>(), -3);
+        EXPECT_EQ(rows[0]["label"].as<std::string_view>(), initial_label);
+        EXPECT_EQ(rows[0]["doubled"].as<int>(), -6);
+        EXPECT_EQ(rows[0]["tripled"].as<int>(), -9);
+        EXPECT_EQ(rows[0]["bits"].as<int>(), 3);
+        EXPECT_TRUE(rows[1]["amount"].is_null());
+        EXPECT_TRUE(rows[1]["doubled"].is_null());
+        EXPECT_TRUE(rows[1]["tripled"].is_null());
+        EXPECT_EQ(rows[1]["label"].as<std::string_view>(), "explicit");
+        EXPECT_EQ(rows[2]["label"].as<std::string_view>(), updated_label);
+        EXPECT_TRUE(rows[3]["label"].is_null());
+        for (const auto index : {2U, 3U}) {
+            EXPECT_EQ(rows[index]["amount"].as<int>(), 7);
+            EXPECT_EQ(rows[index]["doubled"].as<int>(), 14);
+            EXPECT_EQ(rows[index]["tripled"].as<int>(), 21);
+            EXPECT_EQ(rows[index]["bits"].as<int>(), 21);
+        }
+        for (const auto& row : rows) {
+            EXPECT_TRUE(row["note"].is_null());
+            EXPECT_EQ(row["enabled"].as<int>(), 1);
+        }
+    });
+}
+#endif
 
 TEST(Ruvia, db_schema_entity_relations_emit_owning_foreign_keys_and_one_to_one_unique) {
     db_schema schema({.driver_ = db_driver::postgresql});

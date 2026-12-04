@@ -1338,40 +1338,41 @@ TEST(Ruvia, http3_priority_headers_and_priority_update_frames_reprioritize_strea
     EXPECT_TRUE(peers.to_client(client_log));
     EXPECT_TRUE(peers.to_server(server_log));
 
-    constexpr std::array priority_fields{ruvia::http_header_view{"priority", "u=1, i"}};
+    constexpr std::array priority_fields{ruvia::http_header_view{"priority", "u=1"}};
     const ruvia::http_request_head_view prioritized_request_head{.authority_ = "example.test", .target_ = "/resource", .headers_ = priority_fields};
     EXPECT_TRUE(peers.send_request(0, prioritized_request_head, true, server_log));
-    auto initial_priority = peers.server_.stream_priority(0);
-    EXPECT_TRUE(initial_priority.has_value());
-    if (initial_priority) {
-        EXPECT_EQ(initial_priority->urgency_.value(), std::uint8_t{1});
-        EXPECT_TRUE(initial_priority->incremental_);
-    }
+    const auto initial_priority = peers.server_.stream_priority(0);
+    ASSERT_TRUE(initial_priority);
+    EXPECT_EQ(initial_priority->urgency_.value(), 1);
+    EXPECT_FALSE(initial_priority->incremental_);
 
-    EXPECT_TRUE(peers.client_.submit_priority_update(0, {.urgency_ = ruvia::http_priority_urgency(5), .incremental_ = false}) == ruvia::http_submit_status::accepted);
-    EXPECT_TRUE(peers.to_server(server_log));
-    auto updated_priority = peers.server_.stream_priority(0);
-    EXPECT_TRUE(updated_priority.has_value());
-    if (updated_priority) {
-        EXPECT_EQ(updated_priority->urgency_.value(), std::uint8_t{5});
-        EXPECT_TRUE(!updated_priority->incremental_);
-    }
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server_log));
+    const auto default_priority = peers.server_.stream_priority(4);
+    ASSERT_TRUE(default_priority);
+    EXPECT_EQ(default_priority->urgency_.value(), 3);
+    EXPECT_FALSE(default_priority->incremental_);
+
+    ASSERT_EQ(peers.client_.submit_priority_update(0, {.urgency_ = 5, .incremental_ = true}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(server_log));
+    const auto updated_priority = peers.server_.stream_priority(0);
+    ASSERT_TRUE(updated_priority);
+    EXPECT_EQ(updated_priority->urgency_.value(), 5);
+    EXPECT_TRUE(updated_priority->incremental_);
 
     ruvia::http_response response;
-    response.header("Priority", "u=2, i");
+    response.header("Priority", "u=2");
     response.body("prioritized");
     EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(0, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response))));
-    auto overridden = peers.server_.stream_priority(0);
-    EXPECT_TRUE(overridden.has_value());
-    if (overridden) {
-        EXPECT_EQ(overridden->urgency_.value(), std::uint8_t{2});
-        EXPECT_TRUE(overridden->incremental_);
-    }
+    // A response header overrides only its own members, unlike PRIORITY_UPDATE.
+    const auto overridden = peers.server_.stream_priority(0);
+    ASSERT_TRUE(overridden);
+    EXPECT_EQ(overridden->urgency_.value(), 2);
+    EXPECT_TRUE(overridden->incremental_);
     EXPECT_EQ(peers.server_.submit_data(0, response.body()).consumed_bytes_, response.body().size());
     EXPECT_TRUE(peers.server_.finish_stream(0) == ruvia::http_finish_status::accepted);
     EXPECT_TRUE(peers.to_client(client_log));
     ASSERT_EQ(client_log.headers_.size(), std::size_t{1});
-    EXPECT_TRUE(client_log.headers_[0].field("priority") == "u=2, i");
+    EXPECT_EQ(client_log.headers_[0].field("priority"), "u=2");
 }
 
 TEST(Ruvia, http3_priority_updates_reset_defaults_across_stream_id_varint_boundary) {
@@ -1413,6 +1414,98 @@ TEST(Ruvia, http3_priority_updates_reset_defaults_across_stream_id_varint_bounda
     ASSERT_NO_FATAL_FAILURE(update_priority(64, {}));
     check_priority(60, 3, true);
     check_priority(64, 3, false);
+}
+
+TEST(Ruvia, http3_latest_priority_update_beats_a_later_arriving_request_header) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log client_log;
+    ruvia::test::http3_event_log server_log;
+    ASSERT_TRUE(peers.to_client(client_log));
+    ASSERT_TRUE(peers.to_server(server_log));
+
+    constexpr std::array fields{ruvia::http_header_view{"priority", "u=7"}};
+    const ruvia::http_request_head_view request{.authority_ = "example.test", .target_ = "/resource", .headers_ = fields};
+    ASSERT_EQ(peers.client_.submit_request_head(0, request), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.block_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.submit_priority_update(0, {.urgency_ = 1}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.submit_priority_update(0, {.incremental_ = true}), ruvia::http_submit_status::accepted);
+    // Control-stream frames can arrive before any bytes on the request stream.
+    ASSERT_TRUE(ruvia::test::relay_http3(peers.client_, peers.server_, server_log, peers.timestamp_, nullptr, 1));
+    ASSERT_TRUE(server_log.headers_.empty());
+
+    ASSERT_EQ(peers.client_.unblock_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_server(server_log));
+    ASSERT_EQ(server_log.headers_.size(), 1U);
+    EXPECT_EQ(server_log.headers_[0].field("priority"), "u=7");
+    const auto priority = peers.server_.stream_priority(0);
+    ASSERT_TRUE(priority);
+    EXPECT_EQ(priority->urgency_.value(), 3);
+    EXPECT_TRUE(priority->incremental_);
+}
+
+TEST(Ruvia, http3_priority_updates_reschedule_queued_response_data) {
+    struct scheduling_case final {
+        ruvia::http_priority_fields update_;
+        ruvia::http_priority effective_;
+        ruvia::http_stream_id first_stream_;
+        bool interleaved_;
+    };
+    const scheduling_case cases[]{
+        {{}, {3, false}, 4, false},
+        {{.urgency_ = 2}, {2, false}, 0, false},
+        {{.urgency_ = 2, .incremental_ = true}, {2, true}, 0, true},
+    };
+    const std::string first_body(4096, 'a');
+    const std::string second_body(4096, 'b');
+    for (const auto& test : cases) {
+        SCOPED_TRACE(ruvia::format_http_priority(test.update_));
+        ruvia::test::http3_peers peers;
+        ASSERT_TRUE(peers.bind());
+        ruvia::test::http3_event_log client_log;
+        ruvia::test::http3_event_log server_log;
+        ASSERT_TRUE(peers.to_client(client_log));
+        ASSERT_TRUE(peers.to_server(server_log));
+
+        constexpr std::array first_fields{ruvia::http_header_view{"priority", "u=0, i"}};
+        constexpr std::array second_fields{ruvia::http_header_view{"priority", "u=2, i"}};
+        ASSERT_TRUE(peers.send_request(0, {.authority_ = "example.test", .target_ = "/first", .headers_ = first_fields}, true, server_log));
+        ASSERT_TRUE(peers.send_request(4, {.authority_ = "example.test", .target_ = "/second", .headers_ = second_fields}, true, server_log));
+        for (const auto& [id, body] : {std::pair{0, std::string_view(first_body)}, std::pair{4, std::string_view(second_body)}}) {
+            ruvia::http_response response;
+            response.body(body);
+            ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response))));
+            ASSERT_EQ(peers.server_.submit_data(id, response.body()).consumed_bytes_, body.size());
+            ASSERT_EQ(peers.server_.finish_stream(id), ruvia::http_finish_status::accepted);
+        }
+
+        ASSERT_EQ(peers.client_.submit_priority_update(0, test.update_), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.to_server(server_log));
+        const auto updated = peers.server_.stream_priority(0);
+        ASSERT_TRUE(updated);
+        EXPECT_EQ(updated->urgency_, test.effective_.urgency_);
+        EXPECT_EQ(updated->incremental_, test.effective_.incremental_);
+        const auto untouched = peers.server_.stream_priority(4);
+        ASSERT_TRUE(untouched);
+        EXPECT_EQ(untouched->urgency_.value(), 2);
+        EXPECT_TRUE(untouched->incremental_);
+
+        bool interleaved = false;
+        const auto consume = [&](const ruvia::http3_event& event) {
+            if (const auto* data = event.data(); data && data->stream_id() != test.first_stream_ && !client_log.ended(test.first_stream_)) {
+                interleaved = true;
+            }
+            client_log(event);
+        };
+        ASSERT_TRUE(ruvia::test::relay_http3(peers.server_, peers.client_, consume, peers.timestamp_, nullptr, 1024));
+        ASSERT_FALSE(client_log.data_.empty());
+        EXPECT_EQ(client_log.data_.front().first, test.first_stream_);
+        EXPECT_EQ(interleaved, test.interleaved_);
+        EXPECT_EQ(client_log.data(0), first_body);
+        EXPECT_EQ(client_log.data(4), second_body);
+        EXPECT_TRUE(client_log.ended(0));
+        EXPECT_TRUE(client_log.ended(4));
+    }
 }
 
 TEST(Ruvia, http3_request_enforces_declared_content_length) {
@@ -2128,6 +2221,35 @@ TEST(Ruvia, http3_zero_length_request_and_response_deliver_trailers_without_data
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.sequence_, "HE");
     EXPECT_EQ(client.ends_.front().field("content-digest"), empty_digest);
+}
+
+TEST(Ruvia, http3_typed_connect_can_advertise_trailers_for_a_non_2xx_response) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    constexpr std::array fields{ruvia::http_header_view{"TE", "trailers"}};
+    const ruvia::http_request_head_view request{.method_ = "CONNECT", .authority_ = "example.test:443", .headers_ = fields};
+    ruvia::test::http3_event_log server;
+    ASSERT_EQ(peers.client_.submit_request_head(0, request), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    ASSERT_EQ(server.sequence_, "H");
+    EXPECT_EQ(server.headers_.front().field("te"), "trailers");
+
+    constexpr std::string_view digest = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+    constexpr std::array trailers{ruvia::http_header_view{"Content-Digest", digest}};
+    ruvia::http_response response;
+    response.status(ruvia::http_status::forbidden);
+    response.header("Content-Length", "0");
+    response.header("Trailer", "Content-Digest");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(peers.server_.submit_streaming_response_head(0, std::move(response), ruvia::http_response_trailer_intent::present)));
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "H");
+    EXPECT_EQ(client.headers_.front().status_->value(), 403);
+    EXPECT_EQ(client.headers_.front().field("trailer"), "Content-Digest");
+    ASSERT_EQ(peers.server_.finish_response(0, ruvia::validate_http_response_trailers(trailers)), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HE");
+    EXPECT_EQ(client.ends_.front().field("content-digest"), digest);
 }
 
 TEST(Ruvia, http3_connect_rejects_nonzero_content_length_with_open_stream) {

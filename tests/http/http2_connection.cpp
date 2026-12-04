@@ -11,6 +11,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -214,6 +215,15 @@ ruvia::http_submit_status submit_buffered_response(ruvia::http2_connection& serv
         }
     }
     return ruvia::http_submit_status::accepted;
+}
+
+template <typename field_type>
+auto header_field_values(std::span<const field_type> fields, std::string_view name) {
+    return fields | std::views::filter([name](const auto& field) {
+        return field.name() == name;
+    }) | std::views::transform([](const auto& field) {
+        return field.value();
+    });
 }
 
 std::string_view single_header_block(ruvia::borrowed_text wire) {
@@ -911,26 +921,173 @@ TEST(Ruvia, http2_public_retried_data_and_trailers_keep_hpack_state_across_windo
 }
 
 TEST(Ruvia, http2_public_streaming_head_response_ends_at_headers) {
-    auto server = ruvia::http2_connection::server({});
-    (void)ruvia::test::drain_output(server);
-    const auto wire = server_request_wire({}, "HEAD");
-    EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
-    auto request = server.next_event();
-    const auto end = server.next_event();
-    auto* request_head = request ? request->request_head() : nullptr;
-    EXPECT_TRUE(request_head != nullptr);
-    EXPECT_TRUE(end && end->message_end() != nullptr);
-    (void)ruvia::test::drain_output(server);
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    constexpr std::array fields{ruvia::http_header_view{"TE", "Trailers"}};
+    const auto submitted = client.submit_request_head({.method_ = "HEAD", .authority_ = "example.test", .headers_ = fields});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+    relay.transfer(client, server);
+    const auto request = server.next_event();
+    ASSERT_TRUE(request && request->request_head());
+    const auto built = request->request_head()->build_request();
+    EXPECT_EQ(built.header("te"), "Trailers");
+    const auto request_end = server.next_event();
+    ASSERT_TRUE(request_end && request_end->message_end());
 
     ruvia::http_response response;
-    const auto committed = server.submit_streaming_response_head(1, std::move(response), ruvia::http_response_trailer_intent::none);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed));
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed) && std::get<ruvia::http_response_stream_commit_plan>(committed).head_disposition() == ruvia::http_response_stream_head_disposition::message_ended);
-    const auto output = ruvia::test::drain_output(server);
-    const auto frame = ruvia::parse_http2_frame_header(ruvia::as_bytes(output));
-    EXPECT_TRUE(frame && frame->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::headers));
-    EXPECT_TRUE(frame && (frame->flags_ & 0x1U) != 0);
-    EXPECT_TRUE(server.submit_data(1, "", ruvia::http2_end_stream::end_stream, 65535).status_ == ruvia::http_data_submit_status::closed);
+    response.header("Content-Length", "3");
+    response.header("Trailer", "Content-Digest");
+    response.header("Trailer", "ETag", {.mode_ = ruvia::http_response_header_mode::append});
+    const auto committed = server.submit_streaming_response_head(stream_id, std::move(response), ruvia::http_response_trailer_intent::present);
+    const auto* plan = std::get_if<ruvia::http_response_stream_commit_plan>(&committed);
+    ASSERT_NE(plan, nullptr);
+    EXPECT_EQ(plan->head_disposition(), ruvia::http_response_stream_head_disposition::message_ended);
+    relay.transfer(server, client);
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    EXPECT_TRUE(head->response_head()->stream_ended());
+    const auto headers = head->response_head()->head().headers();
+    EXPECT_TRUE(std::ranges::empty(header_field_values(headers, "trailer")));
+    EXPECT_TRUE(std::ranges::equal(header_field_values(headers, "content-length"), std::array<std::string_view, 1>{"3"}));
+    const auto end = client.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), stream_id);
+    EXPECT_EQ(end->message_end()->content_semantics(), ruvia::http_message_content_semantics::metadata_only);
+    EXPECT_TRUE(end->message_end()->trailers().empty());
+    EXPECT_FALSE(client.next_event());
+    EXPECT_EQ(client.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+}
+
+TEST(Ruvia, http2_typed_trailer_lists_complete_both_message_halves) {
+    for (const std::string_view body : {"abc", ""}) {
+        SCOPED_TRACE(body);
+        ruvia::test::output_relay relay;
+        auto client = ruvia::http2_connection::client();
+        auto server = ruvia::http2_connection::server();
+        constexpr std::array request_declarations{std::string_view("Content-Digest, X-Trace"), std::string_view("X-Optional")};
+        constexpr std::array te_values{std::string_view("TrAiLeRs,\ttrailers"), std::string_view("TRAILERS")};
+        constexpr std::array fields{
+            ruvia::http_header_view{"Trailer", request_declarations[0]},
+            ruvia::http_header_view{"trailer", request_declarations[1]},
+            ruvia::http_header_view{"TE", te_values[0]},
+            ruvia::http_header_view{"Te", te_values[1]},
+        };
+        // The second exchange omits TE: the declaration and trailer fields are
+        // independent of whether the client advertises delivery support.
+        const auto request_headers = std::span<const ruvia::http_header_view>(fields).first(body.empty() ? request_declarations.size() : fields.size());
+        const auto submitted = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .headers_ = request_headers, .content_ = ruvia::http_request_content_plan::streaming(ruvia::http_content_length(body.size()))});
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+        relay.transfer(client, server);
+        const auto request = server.next_event();
+        ASSERT_TRUE(request && request->request_head());
+        const auto built = request->request_head()->build_request();
+        EXPECT_TRUE(std::ranges::equal(header_field_values(built.headers(), "trailer"), request_declarations));
+        EXPECT_TRUE(std::ranges::equal(header_field_values(built.headers(), "te"), std::span(te_values).first(body.empty() ? 0 : te_values.size())));
+        EXPECT_FALSE(built.header("content-digest"));
+        EXPECT_FALSE(server.next_event());
+
+        ruvia::http_response response;
+        const std::string_view length = body.empty() ? "0" : "3";
+        response.header("Content-Length", length);
+        response.header("Trailer", "Accept-Ranges, Content-Digest");
+        response.header("Trailer", "ETag", {.mode_ = ruvia::http_response_header_mode::append});
+        const auto committed = server.submit_streaming_response_head(stream_id, std::move(response), ruvia::http_response_trailer_intent::present);
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed));
+        relay.transfer(server, client);
+        const auto head = client.next_event();
+        ASSERT_TRUE(head && head->response_head());
+        EXPECT_FALSE(head->response_head()->stream_ended());
+        const auto headers = head->response_head()->head().headers();
+        EXPECT_TRUE(std::ranges::equal(header_field_values(headers, "trailer"), std::array<std::string_view, 2>{"Accept-Ranges, Content-Digest", "ETag"}));
+        EXPECT_TRUE(std::ranges::empty(header_field_values(headers, "etag")));
+        EXPECT_EQ(built.header("content-length"), length);
+        EXPECT_TRUE(std::ranges::equal(header_field_values(headers, "content-length"), std::array<std::string_view, 1>{length}));
+        EXPECT_FALSE(client.next_event());
+
+        if (!body.empty()) {
+            ASSERT_EQ(client.submit_data(stream_id, body, ruvia::http2_end_stream::keep_open, body.size()).consumed_bytes_, body.size());
+            ASSERT_EQ(server.submit_data(stream_id, body, ruvia::http2_end_stream::keep_open, body.size()).consumed_bytes_, body.size());
+            relay.transfer(client, server);
+            relay.transfer(server, client);
+            const auto upload = server.next_event();
+            const auto download = client.next_event();
+            ASSERT_TRUE(upload && upload->data() && download && download->data());
+            EXPECT_EQ(upload->data()->bytes(), body);
+            EXPECT_EQ(download->data()->bytes(), body);
+        }
+        EXPECT_FALSE(server.next_event());
+        EXPECT_FALSE(client.next_event());
+
+        const std::string_view digest = body.empty() ? "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:" : "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:";
+        const std::array response_trailers{ruvia::http_header_view{"Content-Digest", digest}, ruvia::http_header_view{"ETag", "\"v1\""}};
+        ASSERT_EQ(server.finish_response(stream_id, ruvia::validate_http_response_trailers(response_trailers)), ruvia::http_finish_status::accepted);
+        relay.transfer(server, client);
+        const auto response_end = client.next_event();
+        ASSERT_TRUE(response_end && response_end->message_end());
+        EXPECT_EQ(response_end->message_end()->stream_id(), stream_id);
+        EXPECT_TRUE(std::ranges::equal(header_field_values(response_end->message_end()->trailers(), "content-digest"), std::array{digest}));
+        EXPECT_TRUE(std::ranges::equal(header_field_values(response_end->message_end()->trailers(), "etag"), std::array<std::string_view, 1>{"\"v1\""}));
+        EXPECT_EQ(client.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::ended);
+        EXPECT_FALSE(server.next_event());
+
+        const std::array request_trailers{ruvia::http_header_view{"Content-Digest", digest}, ruvia::http_header_view{"X-Trace", "complete"}};
+        ASSERT_EQ(client.finish_request(stream_id, request_trailers), ruvia::http_finish_status::accepted);
+        relay.transfer(client, server);
+        const auto request_end = server.next_event();
+        ASSERT_TRUE(request_end && request_end->message_end());
+        EXPECT_EQ(request_end->message_end()->stream_id(), stream_id);
+        EXPECT_TRUE(std::ranges::equal(header_field_values(request_end->message_end()->trailers(), "content-digest"), std::array{digest}));
+        EXPECT_TRUE(std::ranges::equal(header_field_values(request_end->message_end()->trailers(), "x-trace"), std::array<std::string_view, 1>{"complete"}));
+        EXPECT_EQ(server.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+        EXPECT_EQ(client.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+        EXPECT_FALSE(server.next_event());
+        EXPECT_FALSE(client.next_event());
+    }
+}
+
+TEST(Ruvia, http2_typed_connect_can_advertise_trailers_for_a_non_2xx_response) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    constexpr std::array fields{ruvia::http_header_view{"TE", "trailers"}};
+    const auto submitted = client.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443", .headers_ = fields});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+    relay.transfer(client, server);
+    const auto request = server.next_event();
+    ASSERT_TRUE(request && request->request_head());
+    const auto built = request->request_head()->build_request();
+    EXPECT_EQ(built.header("te"), "trailers");
+    EXPECT_FALSE(server.next_event());
+
+    constexpr std::string_view digest = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+    constexpr std::array trailers{ruvia::http_header_view{"Content-Digest", digest}};
+    ruvia::http_response response;
+    response.status(ruvia::http_status::forbidden);
+    response.header("Content-Length", "0");
+    response.header("Trailer", "Content-Digest");
+    const auto committed = server.submit_streaming_response_head(stream_id, std::move(response), ruvia::http_response_trailer_intent::present);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(committed));
+    relay.transfer(server, client);
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    EXPECT_EQ(head->response_head()->head().status(), ruvia::http_status::forbidden);
+    EXPECT_TRUE(std::ranges::equal(header_field_values(head->response_head()->head().headers(), "trailer"), std::array<std::string_view, 1>{"Content-Digest"}));
+    EXPECT_FALSE(client.next_event());
+    ASSERT_EQ(server.finish_response(stream_id, ruvia::validate_http_response_trailers(trailers)), ruvia::http_finish_status::accepted);
+    relay.transfer(server, client);
+    const auto end = client.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), stream_id);
+    EXPECT_TRUE(std::ranges::equal(header_field_values(end->message_end()->trailers(), "content-digest"), std::array{digest}));
+    relay.transfer(client, server);
+    EXPECT_EQ(server.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+    EXPECT_EQ(client.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+    EXPECT_FALSE(server.next_event());
+    EXPECT_FALSE(client.next_event());
 }
 
 TEST(Ruvia, http2_public_transformed_coding_ows_preserves_response_framing) {

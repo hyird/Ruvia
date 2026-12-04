@@ -1294,7 +1294,7 @@ flowchart LR
 | `wait_operation wait(operation_options = {}) && = delete;` | 要求具名接收端 |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 等待必须运行的 Worker；被移动的接收端调用时 `std::terminate()` |
 | `const worker_ref& worker() const&& = delete;` | 拒绝从临时接收端借出 |
-| `void close();` | 返回前丢弃未消费值，并关闭当前与之后的等待；丢弃值的析构可重入本接收端或其 completion |
+| `void close();` | 返回前丢弃未消费值，并关闭接收端；待决等待若已取消或到期，保留 `cancelled` 或 `timed_out`，否则返回 `closed`。已提交给等待方的交付不会撤回。丢弃值的析构可重入本接收端或其 completion。 |
 
 **`class one_shot_receiver<T>::wait_operation final`**：冷操作规则见 [2.2](#22-惰性任务与冷操作)；冷丢弃不影响交付。
 

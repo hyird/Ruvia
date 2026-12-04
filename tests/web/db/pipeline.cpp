@@ -312,6 +312,119 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_metadata) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view text = " \xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\n\\x00 ";
+    constexpr std::string_view json = "{ \"word\" : \"\xc3\xa9 e\\u0301 \\uD83D\\uDE00\" }";
+    constexpr std::string_view jsonb = "{\"word\": \"\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\"}";
+    constexpr std::string_view empty_json = "\"\"";
+    std::array<std::byte, 258> payload{std::byte{0x5c}, std::byte{0x78}};
+    for (std::size_t index = 0; index < 256; ++index) {
+        payload[index + 2] = static_cast<std::byte>(index);
+    }
+    constexpr std::array<std::string_view, 4> names{"Text_\xe9\x9b\xaa", "original", "normalized", "payload"};
+    constexpr std::string_view select =
+        "SELECT plain AS \"Text_\xe9\x9b\xaa\", original, normalized, payload "
+        "FROM prepared_documents WHERE id >= $1 ORDER BY id";
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMP TABLE prepared_documents (id integer PRIMARY KEY, plain text, original json, normalized jsonb, payload bytea)");
+        constexpr fixed_string insert = "INSERT INTO prepared_documents VALUES ($1, $2, $3, $4, $5)";
+        EXPECT_EQ((co_await db.execute<insert>(2, std::string_view{}, empty_json, empty_json, byte_view{})).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(1, text, json, json, byte_view(payload))).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(3, nullptr, "null", "null", nullptr)).affected_rows(), 1U);
+        EXPECT_EQ((co_await db.execute<insert>(4, nullptr, nullptr, nullptr, nullptr)).affected_rows(), 1U);
+
+        const std::array<std::optional<std::string_view>, 4> plain{text, std::string_view{}, std::nullopt, std::nullopt};
+        const std::array<std::optional<std::string_view>, 4> original{json, empty_json, "null", std::nullopt};
+        const std::array<std::optional<std::string_view>, 4> normalized{jsonb, empty_json, "null", std::nullopt};
+        const std::array<std::optional<byte_view>, 4> binary{byte_view(payload), byte_view{}, std::nullopt, std::nullopt};
+        const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
+            EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.as<std::string_view>(), expected);
+        };
+        const auto check_row = [&](const db_row& row, std::size_t index) {
+            SCOPED_TRACE(index);
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            check_text(row[names[0]], plain[index]);
+            check_text(row[names[1]], original[index]);
+            check_text(row[names[2]], normalized[index]);
+            const auto& field = row[names[3]];
+            const auto expected = binary[index];
+            EXPECT_EQ(field.type(), expected ? db_value_type::bytes : db_value_type::null);
+            EXPECT_EQ(field.is_null(), !expected);
+            const auto raw = field.bytes();
+            ASSERT_EQ(raw.has_value(), expected.has_value());
+            if (expected) {
+                EXPECT_TRUE(std::ranges::equal(*raw, *expected));
+                EXPECT_EQ(field.value(), as_chars(*expected));
+            } else {
+                EXPECT_EQ(field.value(), std::nullopt);
+            }
+        };
+
+        for (const auto setting : {"SET bytea_output = 'hex'", "SET bytea_output = 'escape'"}) {
+            SCOPED_TRACE(setting);
+            (void)co_await db.execute(setting);
+            const std::array params{db_value(1)};
+            const auto rows = co_await db.query(select, params);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), plain.size());
+            for (std::size_t index = 0; index < (std::min)(rows.size(), plain.size()); ++index) {
+                check_row(rows[index], index);
+            }
+            auto stream = co_await db.query_stream(select, 1);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "No row returned from the populated stream";
+                co_return;
+            }
+            check_row(*row, 0);
+            const auto owned_text = (*row)[names[0]].as<std::string>();
+            const auto owned_bytes = (*row)[names[3]].as<bytes>();
+            for (std::size_t index = 1; index < plain.size(); ++index) {
+                row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Stream ended before row " << index;
+                    co_return;
+                }
+                check_row(*row, index);
+            }
+            EXPECT_FALSE(co_await stream.read());
+            EXPECT_EQ(owned_text, text);
+            EXPECT_TRUE(owned_bytes && std::ranges::equal(owned_bytes->view(), payload));
+        }
+
+        const auto empty = co_await db.query(select, 5);
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        auto empty_stream = co_await db.query_stream(select, 5);
+        EXPECT_TRUE(std::ranges::equal(empty_stream.column_names(), names));
+        EXPECT_FALSE(co_await empty_stream.read());
+        EXPECT_TRUE(std::ranges::equal(empty_stream.column_names(), names));
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {
     using namespace ruvia;
     using pipeline_test::peer_type;

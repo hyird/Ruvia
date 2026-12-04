@@ -406,7 +406,8 @@ private:
             return false;
         }
         const auto kind = classify_http_field(header.name());
-        if ((!allow_trailers && (kind == http_field_kind::trailer || kind == http_field_kind::te)) || (!allow_host && kind == http_field_kind::host)) {
+        // CONNECT has no request trailers, but TE describes the response.
+        if ((!allow_trailers && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host)) {
             return false;
         }
         // Content-Length and Expect belong exclusively to the typed request

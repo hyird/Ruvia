@@ -381,6 +381,105 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:zset:conditional";
+        (void)co_await redis.del(key);
+
+        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "3", "missing")).integer(), 0);
+        EXPECT_FALSE(co_await redis.exists(key));
+        EXPECT_EQ(co_await redis.zadd(key, 8, "steady"), 1);
+        EXPECT_EQ((co_await redis.command("ZADD", key, "NX", "CH", "4", "alpha")).integer(), 1);
+        EXPECT_EQ((co_await redis.command("ZADD", key, "NX", "CH", "7", "alpha")).integer(), 0);
+        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(4));
+
+        // Without CH an update is still applied, but only additions count.
+        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "5", "alpha")).integer(), 0);
+        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(5));
+        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "6", "alpha")).integer(), 1);
+        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "6", "alpha")).integer(), 0);
+        EXPECT_EQ((co_await redis.command("ZADD", key, "GT", "CH", "6", "alpha", "9", "steady", "2", "beta")).integer(), 2);
+        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "LT", "CH", "5", "alpha", "3", "delta")).integer(), 1);
+        EXPECT_FALSE((co_await redis.zscore(key, "delta")).has_value());
+        EXPECT_EQ((co_await redis.command("ZADD", key, "LT", "CH", "3", "delta")).integer(), 1);
+
+        // INCR compares the resulting score, not the delta. A successful zero
+        // and a condition that skips the operation have different reply types.
+        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "LT", "INCR", "1", "alpha")).is_null());
+        const auto zeroed = co_await redis.command("ZADD", key, "XX", "LT", "INCR", "-5", "alpha");
+        EXPECT_TRUE(zeroed.is_string());
+        EXPECT_EQ(zeroed.as<double>(), std::optional<double>(0));
+        EXPECT_TRUE((co_await redis.command("ZADD", key, "NX", "INCR", "1", "alpha")).is_null());
+        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "GT", "INCR", "0", "alpha")).is_null());
+        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "INCR", "0", "missing")).is_null());
+        const auto unchanged = co_await redis.command("ZADD", key, "CH", "INCR", "0", "alpha");
+        EXPECT_TRUE(unchanged.is_string());
+        EXPECT_EQ(unchanged.as<double>(), std::optional<double>(0));
+        const auto inserted = co_await redis.command("ZADD", key, "NX", "CH", "INCR", "0", "zero");
+        EXPECT_TRUE(inserted.is_string());
+        EXPECT_EQ(inserted.as<double>(), std::optional<double>(0));
+        const auto incremented = co_await redis.command("ZADD", key, "XX", "GT", "INCR", "0.5", "alpha");
+        EXPECT_EQ(incremented.as<double>(), std::optional<double>(0.5));
+        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(0.5));
+        EXPECT_EQ(co_await redis.zscore(key, "steady"), std::optional<double>(9));
+        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"zero", "alpha", "beta", "delta", "steady"}));
+        (void)co_await redis.del(key);
+    });
+}
+
+TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:zset:boundaries";
+        constexpr auto infinity = std::numeric_limits<double>::infinity();
+        constexpr auto max_finite = (std::numeric_limits<double>::max)();
+        constexpr auto min_subnormal = std::numeric_limits<double>::denorm_min();
+        constexpr auto integer_edge = 0x1p53;
+        constexpr std::string_view binary("a\0", 2);
+        constexpr std::string_view high_byte("\x80", 1);
+        constexpr std::array<std::pair<std::string_view, double>, 12> expected{{
+            {"first", -infinity},
+            {"smallest", -max_finite},
+            {"negative subnormal", -min_subnormal},
+            {"", 0},
+            {"a", 0},
+            {binary, 0},
+            {high_byte, 0},
+            {"positive subnormal", min_subnormal},
+            {"integer edge", integer_edge},
+            {"next double", integer_edge + 2},
+            {"largest", max_finite},
+            {"last", infinity},
+        }};
+
+        (void)co_await redis.del(key);
+        // Reverse insertion distinguishes bytewise ordering from insertion order.
+        for (auto item = expected.rbegin(); item != expected.rend(); ++item) {
+            EXPECT_EQ(co_await redis.zadd(key, item->second, item->first), 1);
+            EXPECT_EQ(co_await redis.zscore(key, item->first), std::optional<double>(item->second));
+        }
+
+        const auto ranked = co_await redis.zrange_with_scores(key, 0, -1);
+        EXPECT_EQ(ranked.size(), expected.size());
+        for (std::size_t index = 0; index < ranked.size() && index < expected.size(); ++index) {
+            EXPECT_EQ(ranked[index].value(), expected[index].first);
+            EXPECT_EQ(ranked[index].score(), expected[index].second);
+        }
+        EXPECT_EQ(co_await redis.zrange(key, 3, -6), (std::vector<std::string>{"", "a", std::string(binary), std::string(high_byte)}));
+        EXPECT_EQ(co_await redis.zcount(key, -infinity, infinity), static_cast<std::int64_t>(expected.size()));
+        EXPECT_EQ(co_await redis.zcount(key, -max_finite, max_finite), 10);
+        EXPECT_EQ(co_await redis.zcount(key, -infinity, -infinity), 1);
+        EXPECT_EQ(co_await redis.zcount(key, infinity, infinity), 1);
+        EXPECT_EQ(co_await redis.zcount(key, -min_subnormal, min_subnormal), 6);
+        EXPECT_EQ(co_await redis.zcount(key, 0, 0), 4);
+        EXPECT_EQ(co_await redis.zcount(key, min_subnormal, min_subnormal), 1);
+        EXPECT_EQ(co_await redis.zcount(key, integer_edge, integer_edge + 2), 2);
+        EXPECT_EQ(co_await redis.zcount(key, integer_edge + 2, integer_edge), 0);
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

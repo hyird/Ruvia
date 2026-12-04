@@ -303,6 +303,8 @@ public:
                 return;
             }
             state->lifecycle_.template emplace<detail::one_shot_receiver_closed>();
+            // Closing the receiver does not override an already-ended wait.
+            state->wait_slot_.complete_ended_wait();
             state->wait_slot_.complete(wait_status::closed);
         }
         if (discard) {

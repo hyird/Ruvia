@@ -1737,6 +1737,15 @@ using request_body_limits_test::body_lane_observed;
 using request_body_limits_test::exchange_raw_request;
 using request_body_limits_test::exercise_lazy_body_reads;
 
+TEST(Ruvia, http10_ignores_continue_expectation_and_reads_request_body) {
+    constexpr std::string_view head =
+        "POST /server-pipelined-echo HTTP/1.0\r\n"
+        "Host: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n";
+    const auto response = exchange_raw_request(head, "abcd", false, false);
+    EXPECT_TRUE(response.starts_with("HTTP/1.0 200 ") || response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(response.ends_with("\r\n\r\nabcd"));
+}
+
 TEST(Ruvia, web_request_decode_accepts_gzip_content) {
     for (const auto size : {2048, 96 * 1024}) {
         const std::string plain(size, 'x');

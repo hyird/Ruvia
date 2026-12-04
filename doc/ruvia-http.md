@@ -2164,6 +2164,8 @@ struct http_request_head_view final {
 
 `content_` 与 `expectation_` 只属于 `regular` 请求，其他种类不携带请求内容。
 
+HTTP/2 与 HTTP/3 的类型化 CONNECT（含 Extended CONNECT）可以发送 `TE: trailers`，表示愿意接收普通非 2xx 响应的尾部字段；该字段不允许 CONNECT 请求发送 `Trailer` 声明或消息内容，也不改变成功响应的隧道语义（RFC 9110 §§6.5、9.3.6，RFC 9113 §8.2.2，RFC 9114 §4.2）。
+
 ### 5.3 `"ruvia/http_request.h"`
 <a id="api-http-request-h"></a>
 

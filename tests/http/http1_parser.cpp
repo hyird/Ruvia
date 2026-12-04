@@ -1693,6 +1693,17 @@ TEST(Ruvia, http1_request_body_plan_has_one_framing_truth) {
     EXPECT_EQ(compressed_chunked.framing().transfer_codings().size(), std::size_t{1});
 }
 
+TEST(Ruvia, http10_ignores_continue_without_changing_request_body_framing) {
+    const auto message = parse_http1_request_message(
+        "POST / HTTP/1.0\r\nHost: x\r\n"
+        "Expect: 100-Continue\r\nContent-Length: 4\r\n\r\nbody");
+    const auto& body = message.state_.body_plan();
+    EXPECT_EQ(body.framing().kind(), http1_framing_kind::known_length);
+    EXPECT_EQ(body.framing().content_length(), 4U);
+    EXPECT_FALSE(body.expectations().has_continue());
+    EXPECT_EQ(body.expectation_plan(http_unsupported_expectation_policy::reject), ruvia::http_server_expectation_plan::no_action);
+}
+
 TEST(Ruvia, http_authority_host_public_parse_preserves_ip_literal_brackets) {
     EXPECT_EQ(ruvia::parse_http_authority_host("[::1]:8080").value(), std::string_view("[::1]"));
     EXPECT_EQ(ruvia::parse_http_authority_host("example.test:443").value(), std::string_view("example.test"));

@@ -208,6 +208,42 @@ task<void> wait_through_stop(event_loop_attachment& attachment, worker_semaphore
     stopping = (co_await semaphore.acquire()).status() == wait_status::worker_stopping;
 }
 
+task<void> record_acquire(worker_semaphore& semaphore, stop_token token, std::optional<wait_status>& status) {
+    status = (co_await semaphore.acquire({.stop_token_ = std::move(token)})).status();
+}
+
+task<void> exercise_slot_reuse(const worker_ref& worker) {
+    worker_semaphore semaphore(worker, 0);
+    stop_source first_stop;
+    stop_source second_stop;
+    std::optional<wait_status> first;
+    std::optional<wait_status> second;
+    task_scope first_scope(worker);
+    task_scope second_scope(worker);
+
+    first_scope.spawn(record_acquire(semaphore, first_stop.token(), first));
+    first_stop.request_stop();
+    EXPECT_FALSE(first.has_value());
+
+    // Occupy the same slot before the cancelled awaiter resumes and is destroyed.
+    second_scope.spawn(record_acquire(semaphore, second_stop.token(), second));
+    co_await first_scope.join();
+    EXPECT_EQ(first, wait_status::cancelled);
+    EXPECT_FALSE(second.has_value());
+
+    semaphore.release();
+    second_stop.request_stop();
+    EXPECT_FALSE(second.has_value());
+    co_await second_scope.join();
+    EXPECT_EQ(second, wait_status::value);
+
+    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
+    semaphore.release();
+    const auto expired = operation_timeout(std::chrono::steady_clock::time_point::min());
+    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = expired, .stop_token_ = second_stop.token()})).status(), wait_status::value);
+    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = expired})).status(), wait_status::timed_out);
+}
+
 TEST(Ruvia, PublicWorkerWaitBlocksComposeBoundSemaphore) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -222,6 +258,13 @@ TEST(Ruvia, PublicWorkerWaitBlocksComposeBoundSemaphore) {
     EXPECT_TRUE(outcomes.deadline_passed_);
     EXPECT_TRUE(outcomes.cancelled_);
     EXPECT_TRUE(outcomes.released_);
+}
+
+TEST(Ruvia, PublicWorkerWaitSlotReusesBeforeCancelledAwaiterRetires) {
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    run_worker_tasks(attachment, exercise_slot_reuse(loop.worker()));
 }
 
 TEST(Ruvia, PublicWorkerWaitBlocksObserveWorkerStopping) {
@@ -669,9 +712,79 @@ task<void> verify_completion_after_wait_deadline(const worker_ref& worker) {
     co_await scope.join();
 
     EXPECT_EQ(first_wait, wait_status::timed_out);
-    const auto received = co_await receiver.wait(options);
+    stop_source stop;
+    stop.request_stop();
+    const auto received = co_await receiver.wait({.timeout_ = options.timeout_, .stop_token_ = stop.token()});
+    EXPECT_EQ(received.status(), wait_status::value);
     EXPECT_EQ(received.has_value() && received.value() ? *received.value() : -1, 42);
     EXPECT_EQ((co_await receiver.wait(options)).status(), wait_status::closed);
+}
+
+task<void> verify_close_preserves_ended_wait(const worker_ref& worker) {
+    {
+        auto [completion, receiver] = make_one_shot<int>(worker);
+        stop_source stop;
+        auto pending = receiver.wait({.stop_token_ = stop.token()});
+        EXPECT_FALSE(pending.await_ready());
+
+        // Publish the stop before the wait has registered its stop callback.
+        stop.request_stop();
+        receiver.close();
+        EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
+        EXPECT_EQ(pending.await_resume().status(), wait_status::cancelled);
+        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
+    }
+    {
+        auto [completion, receiver] = make_one_shot<int>(worker);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+        std::optional<wait_status> outcome;
+        task_scope scope(worker);
+        scope.spawn([](one_shot_receiver<int>& rx, auto deadline, std::optional<wait_status>& status) -> task<void> {
+            status = (co_await rx.wait({.timeout_ = operation_timeout(deadline)})).status();
+        }(receiver, deadline, outcome));
+
+        // Close on this worker after expiry, before its timer can run.
+        std::this_thread::sleep_until(deadline);
+        receiver.close();
+        co_await scope.join();
+        EXPECT_EQ(outcome, wait_status::timed_out);
+        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
+        EXPECT_EQ(completion.complete(42).status(), one_shot_complete_status::receiver_closed);
+    }
+}
+
+task<void> record_delivery(one_shot_receiver<std::unique_ptr<int>>& receiver, stop_token token, std::unique_ptr<int>& value, std::optional<wait_status>& status) {
+    auto result = co_await receiver.wait({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point::max()), .stop_token_ = std::move(token)});
+    status = result.status();
+    if (result.has_value()) {
+        value = std::move(result).take_value();
+    }
+}
+
+task<void> verify_committed_move_only_delivery(const worker_ref& worker) {
+    auto value = std::make_unique<int>(42);
+    const auto* original = value.get();
+    std::unique_ptr<int> delivered;
+    {
+        auto [completion, receiver] = make_one_shot<std::unique_ptr<int>>(worker);
+        EXPECT_EQ((co_await receiver.wait({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
+
+        stop_source stop;
+        std::optional<wait_status> outcome;
+        task_scope scope(worker);
+        scope.spawn(record_delivery(receiver, stop.token(), delivered, outcome));
+        EXPECT_EQ(completion.complete(std::move(value)).status(), one_shot_complete_status::completed);
+        EXPECT_EQ(value, nullptr);
+        EXPECT_FALSE(outcome.has_value());
+
+        stop.request_stop();
+        receiver.close();
+        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
+        co_await scope.join();
+        EXPECT_EQ(outcome, wait_status::value);
+    }
+    EXPECT_EQ(delivered.get(), original);
+    EXPECT_EQ(delivered ? *delivered : -1, 42);
 }
 
 }  // namespace ruvia::test::one_shot_tests
@@ -984,6 +1097,20 @@ TEST(Ruvia, OneShotWaitExpiresBeforeNewCompletion) {
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_completion_after_wait_deadline(loop.worker()));
+}
+
+TEST(Ruvia, OneShotClosePreservesEndedWait) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_close_preserves_ended_wait(loop.worker()));
+}
+
+TEST(Ruvia, OneShotCommittedMoveOnlyValueSurvivesStopAndCloseBeforeResume) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_committed_move_only_delivery(loop.worker()));
 }
 
 TEST(Ruvia, OneShotCompletionPinsStateDuringReentrantRebinding) {
