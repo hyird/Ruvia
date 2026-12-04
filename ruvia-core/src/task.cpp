@@ -143,28 +143,27 @@ void task_frame_header::on_frame_deallocate() noexcept {
     dec_ref();
 }
 
+void task_frame_header::terminate_contract_violation() noexcept {
+    std::terminate();
+}
+
 void task_frame_header::destroy_coroutine_frame() noexcept {
     if (void* address = std::exchange(coroutine_address_, nullptr)) {
         const auto handle = std::coroutine_handle<>::from_address(address);
         if (!handle.done() && started_) [[unlikely]] {
-            std::terminate();
+            terminate_contract_violation();
         }
         handle.destroy();
     }
 }
 
-void task_frame_header::retire_owner() noexcept {
-    if (phase_ == scope_phase::unscoped) {
-        destroy_coroutine_frame();
-        dec_ref();
-        return;
-    }
+void task_frame_header::retire_scoped_owner() noexcept {
     if (phase_ == scope_phase::running || phase_ == scope_phase::completing || phase_ == scope_phase::retiring) [[unlikely]] {
-        std::terminate();
+        terminate_contract_violation();
     }
     if (phase_ == scope_phase::cold) {
         if (!scope_->on_bound_worker()) [[unlikely]] {
-            std::terminate();
+            terminate_contract_violation();
         }
         phase_ = scope_phase::retiring;
         destroy_coroutine_frame();
@@ -183,6 +182,15 @@ void task_frame_header::retire_owner() noexcept {
         scope->unlink(*this);
         scope->resume_joiner();
     }
+    dec_ref();
+}
+
+void task_frame_header::retire_owner() noexcept {
+    if (phase_ != scope_phase::unscoped) [[unlikely]] {
+        retire_scoped_owner();
+        return;
+    }
+    destroy_coroutine_frame();
     dec_ref();
 }
 

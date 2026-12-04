@@ -145,7 +145,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     // would otherwise share the proxy's single key. Resolved once per request
     // and bound to the services every context of this request is created from.
     const auto* resolved = input.resolution_.resolved();
-    http_request_admission admission(http_response_tail(request, coding_policy, {}, {}, input.start_), services);
+    http_request_admission admission(request, coding_policy, input.start_, services);
     if (services.peer_trusted()) {
         admission.services_.bind_connection_info(services.resolve_connection_info(request));
     }
@@ -165,33 +165,36 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     const auto* endpoint = resolved != nullptr ? &resolved->route().endpoint() : nullptr;
     admission.body_limit_ = http_request_body_limit(input.resolution_, endpoint != nullptr ? endpoint->request_body_mode() : request_body_mode::buffered, policy);
 
-    const auto reject = [&](http_request_rejection rejection) {
+    const auto mark_rejected = [&](http_request_rejection rejection) noexcept {
         admission.endpoint_ = http_request_endpoint::rejection;
-        admission.rejection_ = rejection;
-        return std::move(admission);
+        admission.rejection_ = std::move(rejection);
     };
 
     // Before any expectation, limit or endpoint decision: a request this
     // connection cannot carry is not this server's to evaluate.
     if (policy.verify_target_origin_ && !connection_carries_target(request, services)) {
-        return reject(http_request_rejection::error(http_status::misdirected_request, {}, "misdirected request"));
+        mark_rejected(http_request_rejection::error(http_status::misdirected_request, {}, "misdirected request"));
+        return admission;
     }
 
     // Expect extensions are valid HTTP syntax. The protocol reports the
     // semantic fact; this product implements only 100-continue and chooses the
     // RFC 9110-permitted 417 before reading request content.
     if (input.expectation_ != nullptr && *input.expectation_ == http_server_expectation_plan::reject_unsupported) {
-        return reject(http_request_rejection::error(make_http_unsupported_expectation_error()));
+        mark_rejected(http_request_rejection::error(make_http_unsupported_expectation_error()));
+        return admission;
     }
     if (policy.apply_rate_limit_ && !request_stream) {
         if (const auto rejection = decide_request_rate_limit(admission.services_.rate_limiter(), client_address, input.pinned_arrival_)) {
-            return reject(http_request_rejection::rate_limited(*rejection));
+            mark_rejected(http_request_rejection::rate_limited(*rejection));
+            return admission;
         }
     }
     // Content already in hand (buffered bodies and subrequests) is held
     // to the same ceiling a streaming protocol enforces while reading.
     if (admission.body_limit_.exceeds(request.body_bytes().size())) {
-        return reject(http_request_rejection::error(make_http_protocol_error(http_request_body_failure::too_large)));
+        mark_rejected(http_request_rejection::error(make_http_protocol_error(http_request_body_failure::too_large)));
+        return admission;
     }
     if (endpoint == nullptr) {
         admission.endpoint_ = http_request_endpoint::buffered;
@@ -200,7 +203,8 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     if (const auto* tunnel = endpoint->tunnel()) {
         admission.udp_tunnel_ = tunnel->protocol() == "connect-udp" || (request_stream && (request.protocol() == "connect-udp" || is_http_connect_udp_upgrade_request(request)));
         if (admission.udp_tunnel_ && validate_http_connect_udp_request(request) != http_connect_udp_status::valid) {
-            return reject(http_request_rejection::error(http_status::bad_request, {}, "invalid CONNECT-UDP request head"));
+            mark_rejected(http_request_rejection::error(http_status::bad_request, {}, "invalid CONNECT-UDP request head"));
+            return admission;
         }
         admission.endpoint_ = http_request_endpoint::tunnel;
         return admission;

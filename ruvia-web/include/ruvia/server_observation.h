@@ -56,6 +56,30 @@ public:
 
     constexpr request_io_metrics() noexcept = default;
 
+    constexpr request_io_metrics(const request_io_metrics& other) noexcept :
+        size_(other.size_) {
+        for (std::size_t i = 0; i < size_; ++i) {
+            entries_[i] = other.entries_[i];
+        }
+    }
+
+    constexpr request_io_metrics& operator=(const request_io_metrics& other) noexcept {
+        if (this != &other) {
+            size_ = other.size_;
+            for (std::size_t i = 0; i < size_; ++i) {
+                entries_[i] = other.entries_[i];
+            }
+        }
+        return *this;
+    }
+
+    constexpr request_io_metrics(request_io_metrics&& other) noexcept :
+        request_io_metrics(static_cast<const request_io_metrics&>(other)) {}
+
+    constexpr request_io_metrics& operator=(request_io_metrics&& other) noexcept {
+        return *this = static_cast<const request_io_metrics&>(other);
+    }
+
     constexpr void record(std::string_view category, std::uint64_t duration_micros) noexcept {
         if (category.empty()) {
             return;

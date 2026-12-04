@@ -12,6 +12,14 @@
 #include <utility>
 #include <variant>
 
+#if defined(_MSC_VER)
+#define RUVIA_TASK_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define RUVIA_TASK_NOINLINE __attribute__((noinline))
+#else
+#define RUVIA_TASK_NOINLINE
+#endif
+
 namespace ruvia {
 
 class operation_scope;
@@ -55,7 +63,7 @@ public:
 
     ~task_frame_header() {
         if (scope_ != nullptr || phase_ == scope_phase::running || phase_ == scope_phase::retiring) [[unlikely]] {
-            std::terminate();
+            terminate_contract_violation();
         }
     }
 
@@ -91,17 +99,18 @@ public:
 
     void mark_started() noexcept {
         if (started_) [[unlikely]] {
-            std::terminate();
+            terminate_contract_violation();
         }
         if (phase_ != scope_phase::unscoped) [[unlikely]] {
             if (phase_ != scope_phase::cold) {
-                std::terminate();
+                terminate_contract_violation();
             }
             phase_ = scope_phase::running;
         }
         started_ = true;
     }
 
+    [[noreturn]] static RUVIA_TASK_NOINLINE void terminate_contract_violation() noexcept;
     void bind_scope(operation_scope& scope);
     void prepare_start_slow() const;
     void prepare_completion() noexcept;
@@ -121,6 +130,7 @@ private:
     }
     void dec_ref() noexcept;
     void destroy_coroutine_frame() noexcept;
+    RUVIA_TASK_NOINLINE void retire_scoped_owner() noexcept;
 
     void* coroutine_address_{nullptr};
     operation_scope* scope_{nullptr};
@@ -397,7 +407,7 @@ private:
 
     [[nodiscard]] static detail::task_frame_header* take_header(task& other) noexcept {
         if (other.header_ != nullptr && other.header_->forbids_owner_move()) [[unlikely]] {
-            std::terminate();
+            detail::task_frame_header::terminate_contract_violation();
         }
         return std::exchange(other.header_, nullptr);
     }
@@ -487,24 +497,31 @@ public:
     }
 
     t_type await_resume() {
+        if (task_.header_->scoped()) [[unlikely]] {
+            return await_resume_scoped();
+        }
         if (!task_.header_->started()) [[unlikely]] {
             task_.header_->mark_started();
-        }
-        if (task_.header_->scoped()) [[unlikely]] {
-            task_.prepare_direct_completion();
-            struct complete_guard final {
-                task_awaiter& awaiter_;
-                ~complete_guard() {
-                    awaiter_.task_.finish_direct_completion();
-                }
-            } complete_value{*this};
-            return task_.coroutine().promise().result();
         }
         return task_.coroutine().promise().result();
     }
 
 private:
     friend class task<t_type>;
+
+    RUVIA_TASK_NOINLINE t_type await_resume_scoped() {
+        if (!task_.header_->started()) [[unlikely]] {
+            task_.header_->mark_started();
+        }
+        task_.prepare_direct_completion();
+        struct complete_guard final {
+            task_awaiter& awaiter_;
+            ~complete_guard() {
+                awaiter_.task_.finish_direct_completion();
+            }
+        } complete_value{*this};
+        return task_.coroutine().promise().result();
+    }
 
     explicit task_awaiter(task<t_type>&& task_value) :
         task_(take_ready_to_start(std::move(task_value))) {}
@@ -526,3 +543,5 @@ static_assert(sizeof(task<int>) == sizeof(void*));
 static_assert(sizeof(task<void>) == sizeof(void*));
 
 }  // namespace ruvia
+
+#undef RUVIA_TASK_NOINLINE

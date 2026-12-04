@@ -362,8 +362,8 @@ public:
 private:
     friend http_request_admission admit_http_request(const http_request_admission_input& input, const http_request_admission_policy& policy, const context_services& services);
 
-    http_request_admission(http_response_tail tail, const context_services& services) noexcept :
-        tail_(std::move(tail)),
+    http_request_admission(const http_request& request, http_response_coding_policy coding_policy, std::chrono::steady_clock::time_point start, const context_services& services) noexcept :
+        tail_(request, coding_policy, {}, {}, start),
         services_(services) {
         if (services_.io_metrics() == nullptr) {
             services_.bind_io_metrics(&tail_.io_metrics());
