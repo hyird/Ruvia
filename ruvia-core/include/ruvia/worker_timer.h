@@ -95,6 +95,7 @@ public:
     // for a completion that must run to resume or release its waiter. On the
     // worker's own thread the completion is posted rather than re-entered.
     void cancel_and_notify() noexcept;
+    // Gets a handle to an active timer; throws std::logic_error after it retires.
     [[nodiscard]] worker_timer_cancellation cancellation() const&;
     worker_timer_cancellation cancellation() const&& = delete;
     // Expiry consumes the queue entry without writing through this borrowed

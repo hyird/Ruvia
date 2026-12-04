@@ -877,6 +877,11 @@ TEST(Ruvia, timer_floating_duration_rounds_in_cxx20_constant_expressions) {
     static_assert(ruvia::saturating_duration_cast<milliseconds>((fractional_input::max)()) == (milliseconds::max)());
     static_assert(ruvia::saturating_duration_cast<milliseconds>((fractional_input::min)()) == (milliseconds::min)());
     static_assert(ruvia::saturating_duration_cast<milliseconds>(fractional_input{2.0L}) == milliseconds{2});
+    constexpr fractional_input scaled_nan{std::numeric_limits<long double>::quiet_NaN()};
+    using fine_input = std::chrono::duration<long double, std::micro>;
+    constexpr fine_input fine_nan{std::numeric_limits<long double>::quiet_NaN()};
+    static_assert(ruvia::saturating_duration_cast<milliseconds>(scaled_nan) == milliseconds::zero());
+    static_assert(ruvia::ceil_milliseconds(fine_nan) == milliseconds::zero());
 
     const auto infinity = std::numeric_limits<double>::infinity();
     EXPECT_EQ(ruvia::saturating_duration_cast<milliseconds>(input_type{infinity}), (milliseconds::max)());
@@ -1169,6 +1174,63 @@ TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
     context.restart();
     attachment.run();
     EXPECT_EQ(order, "ABC|D");
+}
+
+TEST(Ruvia, TimerRetiredHandlesAndRearmAcrossClose) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    ruvia::worker_timer_cancellation stale_expiry;
+    ruvia::worker_timer_cancellation stale_cancel;
+    ruvia::worker_timer_registration expired;
+    ruvia::worker_timer_registration cancelled;
+    asio::post(context, [&] {
+        EXPECT_TRUE(cancelled.schedule(worker, clock_type::time_point::max(), [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            order += 'C';
+            EXPECT_THROW(static_cast<void>(cancelled.cancellation()), std::logic_error);
+            EXPECT_TRUE(cancelled.schedule(worker, clock_type::time_point::max(), [&, label = std::make_unique<char>('S')](status_type close_status) {
+                EXPECT_EQ(close_status, status_type::cancelled);
+                EXPECT_TRUE(worker.is_current());
+                order += *label;
+                EXPECT_THROW(static_cast<void>(cancelled.cancellation()), std::logic_error);
+                EXPECT_FALSE(cancelled.schedule(worker, clock_type::now(), [](status_type) {
+                    ADD_FAILURE() << "a timer armed during shutdown was invoked";
+                }));
+                EXPECT_FALSE(cancelled.registered());
+            }));
+            stale_cancel.cancel();
+            attachment.request_stop();
+        }));
+        stale_cancel = cancelled.cancellation();
+        EXPECT_TRUE(expired.schedule(worker, clock_type::now(), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            EXPECT_TRUE(worker.is_current());
+            order += 'E';
+            EXPECT_THROW(static_cast<void>(expired.cancellation()), std::logic_error);
+            EXPECT_TRUE(expired.schedule(worker, clock_type::now(), [&](status_type rearm_status) {
+                EXPECT_EQ(rearm_status, status_type::expired);
+                order += 'R';
+                stale_cancel.cancel();
+                EXPECT_EQ(order, "ER");
+            }));
+            stale_expiry.cancel();
+            EXPECT_EQ(order, "E");
+        }));
+        stale_expiry = expired.cancellation();
+    });
+
+    context.run_for(std::chrono::seconds(1));
+    attachment.request_stop();
+    context.restart();
+    context.run();
+    EXPECT_EQ(order, "ERCS");
 }
 
 namespace ruvia::test {

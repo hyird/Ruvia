@@ -68,7 +68,7 @@ bool worker_timer_registration::registered() const noexcept {
 }
 
 worker_timer_cancellation worker_timer_registration::cancellation() const& {
-    if (dispatcher_ == nullptr || generation_ == 0) {
+    if (!pending()) {
         throw std::logic_error("worker timer registration is not active");
     }
     return worker_timer_cancellation(*dispatcher_, slot_, generation_);

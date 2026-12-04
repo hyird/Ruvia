@@ -468,10 +468,6 @@ void http_accept_match::update_token(std::string_view field, std::string_view of
 
 namespace {
 
-[[nodiscard]] bool is_compress_coding_token(std::string_view token) noexcept {
-    return http_ascii_equals_ignore_case(token, "compress") || http_ascii_equals_ignore_case(token, "x-compress");
-}
-
 [[nodiscard]] int& explicit_quality(http_response_coding_qualities& qualities, http_content_coding coding) noexcept {
     switch (coding) {
         case http_content_coding::gzip:
@@ -502,9 +498,9 @@ void visit_accept_encoding_members(std::string_view accept_encoding, visitor_typ
 
 void http_accepted_encoding_quality::update(std::string_view accept_encoding, std::string_view coding) noexcept {
     const bool gzip_coding = is_http_gzip_coding_token(coding);
-    const bool compress_coding = is_compress_coding_token(coding);
+    const bool compress_coding = detail::is_http_compress_coding_token(coding);
     visit_accept_encoding_members(accept_encoding, [coding, gzip_coding, compress_coding, this](std::string_view token, int weight) noexcept {
-        const bool explicit_match = gzip_coding ? is_http_gzip_coding_token(token) : (compress_coding ? is_compress_coding_token(token) : http_ascii_equals_ignore_case(token, coding));
+        const bool explicit_match = gzip_coding ? is_http_gzip_coding_token(token) : (compress_coding ? detail::is_http_compress_coding_token(token) : http_ascii_equals_ignore_case(token, coding));
         if (explicit_match) {
             explicit_quality_ = std::max(explicit_quality_, weight);
         } else if (token == "*") {
@@ -611,7 +607,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     bool invalid = false;
     const auto remember_extension = [&](std::string_view token) {
         for (const auto& extension : extensions()) {
-            if (http_ascii_equals_ignore_case(extension.token_, token) || (is_compress_coding_token(extension.token_) && is_compress_coding_token(token))) {
+            if (http_ascii_equals_ignore_case(extension.token_, token) || (detail::is_http_compress_coding_token(extension.token_) && detail::is_http_compress_coding_token(token))) {
                 return;
             }
         }
@@ -651,7 +647,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
             field_present = true;
             visit_accept_encoding_members(value, [&](std::string_view token, int weight) noexcept {
                 for (auto& extension : extensions()) {
-                    const bool matches = http_ascii_equals_ignore_case(extension.token_, token) || (is_compress_coding_token(extension.token_) && is_compress_coding_token(token));
+                    const bool matches = http_ascii_equals_ignore_case(extension.token_, token) || (detail::is_http_compress_coding_token(extension.token_) && detail::is_http_compress_coding_token(token));
                     if (matches) {
                         extension.quality_.explicit_quality_ = std::max(extension.quality_.explicit_quality_, weight);
                     } else if (token == "*") {

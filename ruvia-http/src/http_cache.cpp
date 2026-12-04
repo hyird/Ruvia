@@ -15,6 +15,7 @@
 
 #include "http_date_parts.h"
 #include "http_field_text.h"
+#include "http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
@@ -924,9 +925,9 @@ private:
     }
     while (true) {
         const auto left_token = left.next();
-        const auto left_coding = parse_http_content_coding_token(left_token);
-        const auto right_coding = parse_http_content_coding_token(right_token);
-        const bool equal = http_ascii_equals_ignore_case(left_token, right_token) || (left_coding && right_coding && left_coding == right_coding);
+        const bool equal = http_ascii_equals_ignore_case(left_token, right_token) ||
+            (is_http_gzip_coding_token(left_token) && is_http_gzip_coding_token(right_token)) ||
+            (detail::is_http_compress_coding_token(left_token) && detail::is_http_compress_coding_token(right_token));
         if (!left.valid_ || !right.valid_ || !equal) {
             return false;
         }

@@ -39,6 +39,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
@@ -50,6 +51,7 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 namespace security_header_test {
 
@@ -833,6 +835,18 @@ void open_acceptor(tcp::acceptor& acceptor, bool v6) {
     }
 }
 
+[[nodiscard]] std::error_code bind_ipv6_loopback(tcp::acceptor& acceptor) {
+    std::error_code error;
+    acceptor.open(tcp::v6(), error);
+    if (!error) {
+        acceptor.set_option(asio::ip::v6_only(true), error);
+    }
+    if (!error) {
+        acceptor.bind(loopback_endpoint(true, 0), error);
+    }
+    return error;
+}
+
 // The first localhost family is bound but does not listen. The other family
 // answers HTTP, so success requires the client to launch the later family
 // while the first attempt remains unresolved or refused.
@@ -950,7 +964,7 @@ private:
 #if defined(_WIN32)
 TEST(Ruvia, http_client_tries_next_address_family_when_first_is_unavailable) {
 #else
-TEST(Ruvia, http_client_fast_address_failure_immediately_starts_the_next_family) {
+TEST(Ruvia, http_client_fast_address_failure_advances_before_regular_stagger) {
 #endif
     using namespace happy_eyeballs_tests;
     const auto first_is_v6 = localhost_first_is_v6();
@@ -969,7 +983,7 @@ TEST(Ruvia, http_client_fast_address_failure_immediately_starts_the_next_family)
     peer.start();
     // Windows can leave a connect to a bound, non-listening socket pending
     // instead of refusing it immediately. Allow the 250 ms stagger there;
-    // the shorter deadline elsewhere still checks immediate failure handling.
+    // the shorter deadline elsewhere checks that a refusal bypasses the stagger.
 #if defined(_WIN32)
     constexpr auto connect_timeout = 2s;
 #else
@@ -996,6 +1010,127 @@ TEST(Ruvia, http_client_connects_to_an_ipv6_literal) {
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_families) {
+    using namespace happy_eyeballs_tests;
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+
+    auto exercise = [&]() -> ruvia::task<void> {
+        for (const bool first_is_v6 : {false, true}) {
+            SCOPED_TRACE(first_is_v6);
+            tcp::acceptor refused(io);
+            tcp::acceptor same_family(io);
+            tcp::acceptor other_family(io);
+            open_acceptor(refused, first_is_v6);
+            open_acceptor(same_family, first_is_v6);
+            open_acceptor(other_family, !first_is_v6);
+            refused.bind(loopback_endpoint(first_is_v6, 0));  // Reserve the port, but do not listen.
+            same_family.bind(loopback_endpoint(first_is_v6, 0));
+            other_family.bind(loopback_endpoint(!first_is_v6, 0));
+            same_family.listen();
+            other_family.listen();
+
+            const std::array endpoints{refused.local_endpoint(), same_family.local_endpoint(), other_family.local_endpoint()};
+            const auto addresses = tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "localhost", "");
+            ruvia::happy_eyeballs_dialer dialer(worker, ruvia::asio_executor(worker), addresses);
+            const auto started_at = std::chrono::steady_clock::now();
+            const auto result = co_await dialer.connect();
+            EXPECT_GE(std::chrono::steady_clock::now() - started_at, 10ms);
+            EXPECT_FALSE(result.error_);
+            EXPECT_TRUE(result.socket_);
+            if (result.socket_) {
+                EXPECT_EQ(result.socket_->remote_endpoint(), endpoints[2]);
+            }
+
+            same_family.non_blocking(true);
+            tcp::socket unexpected_peer(io);
+            std::error_code ec;
+            same_family.accept(unexpected_peer, ec);
+            EXPECT_TRUE(ec == asio::error::would_block || ec == asio::error::try_again) << ec.message();
+        }
+    };
+
+    tcp::acceptor ipv6_probe(io);
+    if (const auto ec = bind_ipv6_loopback(ipv6_probe)) {
+        GTEST_SKIP() << "IPv6 loopback unavailable: " << ec.message();
+    }
+    ipv6_probe.close();
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
+#if defined(__linux__)
+TEST(Ruvia, happy_eyeballs_closes_the_other_in_flight_socket_before_returning) {
+    using namespace happy_eyeballs_tests;
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    tcp::acceptor ipv6(io);
+    if (const auto ec = bind_ipv6_loopback(ipv6)) {
+        GTEST_SKIP() << "IPv6 loopback unavailable: " << ec.message();
+    }
+    ipv6.listen();
+    tcp::acceptor ipv4(io, loopback_endpoint(false, 0));
+    const std::array endpoints{ipv6.local_endpoint(), ipv4.local_endpoint()};
+    const auto addresses = tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "localhost", "");
+    // Keep both real TCP connections in flight from the dialer's perspective:
+    // dispatch client completions on the same worker only after both peers accept.
+    asio::io_context completions;
+    ruvia::happy_eyeballs_dialer dialer(worker, completions.get_executor(), addresses);
+    std::array peers{tcp::socket(io), tcp::socket(io)};
+
+    auto accept_both = [&]() -> ruvia::task<void> {
+        const std::array listeners{&ipv6, &ipv4};
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (std::size_t index = 0; index != listeners.size(); ++index) {
+            auto& listener = *listeners[index];
+            listener.non_blocking(true);
+            std::error_code error;
+            for (;;) {
+                listener.accept(peers[index], error);
+                if (!error || (error != asio::error::would_block && error != asio::error::try_again) || std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                (void)co_await ruvia::sleep_for(worker, 1ms);
+            }
+            if (error) {
+                ADD_FAILURE() << "could not accept both raced connections: " << error.message();
+                dialer.cancel();
+                break;
+            }
+        }
+        completions.poll();
+    };
+    auto exercise = [&]() -> ruvia::task<void> {
+        const auto result = co_await dialer.connect();
+        EXPECT_FALSE(result.error_);
+        EXPECT_TRUE(result.socket_);
+        if (!result.socket_) {
+            co_return;
+        }
+        const auto winner = result.socket_->remote_endpoint();
+        EXPECT_TRUE(winner == endpoints[0] || winner == endpoints[1]);
+        auto& loser = peers[winner == endpoints[0] ? 1 : 0];
+        loser.non_blocking(true);
+        std::array<char, 1> buffer{};
+        std::error_code error;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            const auto size = loser.read_some(asio::buffer(buffer), error);
+            if ((error != asio::error::would_block && error != asio::error::try_again) || std::chrono::steady_clock::now() >= deadline) {
+                EXPECT_EQ(size, 0u);
+                break;
+            }
+            (void)co_await ruvia::sleep_for(worker, 1ms);
+        }
+        EXPECT_EQ(error, asio::error::eof);
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(), accept_both());
+}
+#endif
 
 namespace resolve_cancellation_tests {
 

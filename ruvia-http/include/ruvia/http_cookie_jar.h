@@ -126,6 +126,7 @@ private:
         std::string path_;
         std::string domain_;
         std::optional<std::chrono::system_clock::time_point> expires_;
+        std::chrono::system_clock::time_point creation_time_{};
         bool secure_{false};
         bool partitioned_{false};
         bool configured_{true};
@@ -145,7 +146,7 @@ private:
     void normalize_host() noexcept;
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);
     [[nodiscard]] std::optional<received_cookie> accept_set_cookie_view(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const;
-    bool store_received_cookie(const received_cookie& cookie);
+    bool store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now);
     void reserve_cookie_slot();
     void discard_expired(std::chrono::system_clock::time_point now);
     [[nodiscard]] static std::size_t entry_storage_bytes(std::string_view name, std::string_view value, std::string_view path, std::string_view domain) noexcept;

@@ -238,7 +238,7 @@ std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cook
     return cookie;
 }
 
-bool http_cookie_jar::store_received_cookie(const received_cookie& cookie) {
+bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now) {
     const auto identity_domain = [this](std::string_view domain) {
         return domain.empty() ? std::string_view(host_) : domain;
     };
@@ -266,11 +266,16 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie) {
     if (match == cookies_.end()) {
         stored_cookie replacement(std::string(cookie.name_), std::string(cookie.value_), std::string(cookie.path_), std::string(cookie.domain_));
         replacement.expires_ = cookie.expires_;
+        replacement.creation_time_ = now;
         replacement.secure_ = cookie.secure_;
         replacement.partitioned_ = cookie.partitioned_;
         replacement.configured_ = false;
-        const auto insertion = std::ranges::find_if(cookies_, [&cookie](const stored_cookie& stored) {
-            return stored.path_.size() < cookie.path_.size();
+        const auto path_size = cookie.path_.size();
+        const auto insertion = std::ranges::find_if(cookies_, [path_size, now](const stored_cookie& stored) {
+            const auto stored_path_size = stored.path_.size();
+            // Configured cookies have no receipt time; ties keep receipt order.
+            return stored_path_size < path_size ||
+                (stored_path_size == path_size && !stored.configured_ && now < stored.creation_time_);
         });
         const auto insertion_index = insertion - cookies_.begin();
         reserve_cookie_slot();
@@ -322,7 +327,7 @@ bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::str
     if (!accepted.has_value()) {
         return false;
     }
-    return store_received_cookie(*accepted);
+    return store_received_cookie(*accepted, now);
 }
 
 void http_cookie_jar::apply_response_cookies(std::string_view request_target, const http_header_range_view& headers, std::chrono::system_clock::time_point now) {
@@ -338,7 +343,7 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
             }
         }
         if (const auto accepted = accept_set_cookie_view(request_target, header.value(), now)) {
-            (void)store_received_cookie(*accepted);
+            (void)store_received_cookie(*accepted, now);
         }
     }
 }

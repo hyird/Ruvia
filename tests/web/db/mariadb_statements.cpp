@@ -165,6 +165,34 @@ inline ruvia::task<void> execute_with(ruvia::db_executor handle, std::string_vie
     }
 }
 
+template <typename run_type>
+void with_live_mariadb(run_type&& run) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    const db_config live_config{
+        .driver_ = db_driver::mariadb,
+        .port_ = port_number(port),
+        .username_ = "ruvia",
+        .password_ = "ruvia",
+        .tls_ = {.mode_ = client_tls_mode::disabled},
+        .database_ = "ruvia",
+    };
+    db_client client(attachment.loop(), live_config);
+    test::drive_backend_client(attachment, client, std::forward<run_type>(run));
+}
+
 }  // namespace mariadb_statement_test
 
 // Parameterized statements prepare and execute in the binary protocol from
@@ -609,35 +637,12 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
 
 TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    auto& context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    const db_config live_config{
-        .driver_ = db_driver::mariadb,
-        .port_ = port_number(port),
-        .username_ = "ruvia",
-        .password_ = "ruvia",
-        .tls_ = {.mode_ = client_tls_mode::disabled},
-        .database_ = "ruvia",
-    };
-    db_client client(attachment.loop(), live_config);
-    const std::string wide_text = std::string(70 * 1024, 'w') + "\xF0\x9F\x8C\x8D";
-    constexpr std::string_view short_text = "\xC3\xA9";
-    std::vector<std::byte> wide_bytes(70 * 1024, std::byte{0xff});
-    wide_bytes.back() = std::byte{0};
-    constexpr std::array short_bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
-
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const std::string wide_text = std::string(70 * 1024, 'w') + "\xF0\x9F\x8C\x8D";
+        constexpr std::string_view short_text = "\xC3\xA9";
+        std::vector<std::byte> wide_bytes(70 * 1024, std::byte{0xff});
+        wide_bytes.back() = std::byte{0};
+        constexpr std::array short_bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
         const auto db = connected.db();
         const auto check = [](const db_row& row, std::string_view expected_text, byte_view expected_bytes, double expected_real) {
             EXPECT_EQ(row[0].type(), db_value_type::string);
@@ -693,6 +698,92 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
             EXPECT_EQ(row[1].as<float>(), 0.125F);
         } else {
             ADD_FAILURE() << "Prepared BIT/FLOAT query returned " << typed.size() << " rows";
+        }
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+
+        // Exercise the same prepared SELECT in both modes with variable-width
+        // columns on either side of the stream's initial result buffer size.
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_payloads ("
+            "id INT PRIMARY KEY, payload BLOB, token VARBINARY(1200), amount DECIMAL(65,38))");
+        constexpr std::array lengths{257U, 0U, 0U, 256U, 1025U, 255U};
+        constexpr std::size_t null_id = 2;
+        constexpr std::array<std::string_view, 2> amounts{
+            "-123456789012345678901234567.00012345678901234567890123456789000000",
+            "0.00000000000000000000000000000000000001",
+        };
+        const auto make_bytes = [](std::size_t length, unsigned int step) {
+            std::vector<std::byte> result(length);
+            for (std::size_t i = 0; i < length; ++i) {
+                result[i] = static_cast<std::byte>((i * step) % 256);
+            }
+            return result;
+        };
+        constexpr std::string_view insert = "INSERT INTO prepared_payloads VALUES (?, ?, ?, ?)";
+        std::array<std::vector<std::byte>, lengths.size()> payloads;
+        std::array<std::vector<std::byte>, lengths.size()> tokens;
+        for (std::size_t id = 0; id < lengths.size(); ++id) {
+            if (id == null_id) {
+                (void)co_await db.execute(insert, id, nullptr, nullptr, nullptr);
+                continue;
+            }
+            payloads[id] = make_bytes(lengths[id], 11);
+            tokens[id] = make_bytes(lengths[id], 13);
+            (void)co_await db.execute(insert, id, byte_view(payloads[id]), byte_view(tokens[id]), amounts[id % amounts.size()]);
+        }
+        constexpr std::array<std::string_view, 4> names{"id", "payload", "token", "amount"};
+        const auto check_payload = [&](const db_row& row, std::size_t id) {
+            SCOPED_TRACE(id);
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            EXPECT_EQ(row["id"].as<std::size_t>(), id);
+            if (id == null_id) {
+                for (const auto name : {"payload", "token", "amount"}) {
+                    EXPECT_TRUE(row[name].is_null()) << name;
+                    EXPECT_FALSE(row[name].value().has_value()) << name;
+                    EXPECT_FALSE(row[name].bytes().has_value()) << name;
+                }
+                return;
+            }
+            EXPECT_EQ(row["payload"].type(), db_value_type::bytes);
+            EXPECT_EQ(row["token"].type(), db_value_type::bytes);
+            const auto payload = row["payload"].bytes();
+            const auto token = row["token"].bytes();
+            EXPECT_TRUE(payload && std::ranges::equal(*payload, payloads[id]));
+            EXPECT_TRUE(token && std::ranges::equal(*token, tokens[id]));
+            EXPECT_EQ(row["amount"].type(), db_value_type::string);
+            EXPECT_EQ(row["amount"].value(), amounts[id % amounts.size()]);
+        };
+        constexpr std::string_view payload_query = "SELECT id, payload, token, amount FROM prepared_payloads WHERE id >= ? ORDER BY id";
+        for (const auto first : {std::size_t{0}, std::size_t{3}, lengths.size(), std::size_t{1}}) {
+            SCOPED_TRACE(first);
+            const auto buffered = co_await db.query(payload_query, first);
+            EXPECT_EQ(buffered.size(), lengths.size() - first);
+            for (std::size_t i = 0; i < std::min(buffered.size(), lengths.size() - first); ++i) {
+                SCOPED_TRACE("buffered");
+                check_payload(buffered[i], first + i);
+            }
+            auto streamed = co_await db.query_stream(payload_query, first);
+            EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
+            for (std::size_t id = first; id < lengths.size(); ++id) {
+                SCOPED_TRACE("streamed");
+                const auto row = co_await streamed.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before row " << id;
+                    break;
+                }
+                check_payload(*row, id);
+            }
+            if (streamed.active()) {
+                EXPECT_FALSE(co_await streamed.read());
+            }
+            EXPECT_FALSE(streamed.active());
+            EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
         }
     });
 }

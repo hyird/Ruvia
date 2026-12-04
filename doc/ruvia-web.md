@@ -4033,7 +4033,7 @@ co_await client.shutdown();
 **定位要点**
 
 - **内联字面量与阻塞池卸载**：`dns_resolver` 对数值 IPv4 / IPv6 字面量在事件循环内零分配同步返回 `dns_resolve_result::literal_`；对域名把系统 `getaddrinfo` 卸载至所属 `worker_ref` 的有界 `blocking_pool`，取消或停机立即唤醒等待方并安全丢弃迟到结果。
-- **RFC 8305 Happy Eyeballs v2**：`address_family_interleaver` 在保持 RFC 6724 顺序的同时无分配交替 IPv6 / IPv4 地址族并去重；`happy_eyeballs_dialer` 以 `happy_eyeballs_attempt_delay`（250 ms）交错发起连接（快速失败立即推进下一候选），首个连接成功后立即关闭并 join 全部其余在途尝试。
+- **RFC 8305 Happy Eyeballs v2**：`address_family_interleaver` 保持 RFC 6724 顺序，无分配地交替 IPv6 / IPv4 并去重。TCP 尝试通常相隔 `happy_eyeballs_attempt_delay`（250 ms）；快速失败可提前下一次，但两次发起至少相隔 10 ms（§5）。首个连接成功后关闭并 join 其余尝试。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |

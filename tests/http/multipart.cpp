@@ -549,6 +549,58 @@ TEST(Ruvia, multipart_part_may_end_at_its_header_block) {
     }
 }
 
+TEST(Ruvia, multipart_preamble_quota_excludes_the_opening_delimiters_crlf) {
+    constexpr std::size_t preamble_limit = 64 * 1024;
+    constexpr std::string_view preamble_line = "Notes for the upload.\r\n";
+    constexpr std::string_view opening = "\r\n--form \t\r\n";
+    std::string preamble;
+    while (preamble.size() + preamble_line.size() < preamble_limit) {
+        preamble += preamble_line;
+    }
+    preamble.resize(preamble_limit, 'p');
+
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
+    for (const auto preamble_bytes : {preamble_limit - 1, preamble_limit}) {
+        for (const std::string_view epilogue : {"", "\r\nEnd of form.\r\n"}) {
+            SCOPED_TRACE(preamble_bytes);
+            SCOPED_TRACE(epilogue);
+            std::string wire = preamble.substr(0, preamble_bytes);
+            // RFC 2046 §5.1.1 separates the preamble from the opening delimiter
+            // with a CRLF. The empty form field is still a real part.
+            wire += opening;
+            wire += "Content-Disposition: form-data; name=field\r\n\r\n\r\n--form--\t ";
+            wire += epilogue;
+            const auto buffered = ruvia::parse_multipart_body(wire, options);
+            const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
+            ASSERT_NE(parts, nullptr);
+            ASSERT_EQ(parts->size(), std::size_t{1});
+            EXPECT_EQ(parts->front().name(), "field");
+            EXPECT_TRUE(parts->front().body().empty());
+
+            const std::string_view input = wire;
+            for (std::size_t opening_bytes = 0; opening_bytes <= opening.size(); ++opening_bytes) {
+                SCOPED_TRACE(opening_bytes);
+                const auto split = preamble_bytes + opening_bytes;
+                ruvia::multipart_parser parser(options);
+                parser.feed(input.substr(0, split));
+                ASSERT_TRUE(parser.poll().holds<ruvia::decode_need_input>());
+                parser.feed(input.substr(split));
+                if (epilogue.empty()) {
+                    ASSERT_TRUE(parser.poll().holds<ruvia::decode_need_input>());
+                    parser.finish_input();
+                }
+                const auto result = parser.poll();
+                const auto* part = result.get_if<ruvia::multipart_stream_part>();
+                ASSERT_NE(part, nullptr);
+                EXPECT_EQ(part->name(), parts->front().name());
+                EXPECT_EQ(part->body(), parts->front().body());
+                EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
+                EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+            }
+        }
+    }
+}
+
 TEST(Ruvia, multipart_preamble_limit_counts_misleading_and_incomplete_marker_bytes) {
     constexpr std::size_t preamble_limit = 64 * 1024;
     for (const std::string_view misleading : {"-x", "--abx\r\n", "-"}) {
@@ -1746,6 +1798,162 @@ TEST(Ruvia, http_datagram_capsule_channel_frames_opaque_payloads_and_obeys_half_
     EXPECT_TRUE(closed.index() == 0 && !std::get<0>(closed).has_value());
     session.close_send();
     EXPECT_TRUE(session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{}).index() != 0);
+}
+
+TEST(Ruvia, http_capsule_datagram_retention_is_decided_when_the_context_id_completes) {
+    using enum ruvia::http_capsule_retention;
+    constexpr std::string_view prefix("\0\x03\x40", 3);
+    constexpr std::string_view suffix("\x02x\x17\0\0\x01\0", 7);
+    for (const auto retention : {all, datagrams}) {
+        ruvia::http_capsule_decoder decoder;
+        capture captured;
+        const auto first = decoder.feed_one(ruvia::as_bytes(prefix), false, capsule, &captured, udp_payloads);
+        ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
+        EXPECT_EQ(first.consumed_bytes(), prefix.size());
+        EXPECT_TRUE(captured.body_.empty());
+
+        // A generic reader keeps the entire DATAGRAM value, including the
+        // Context ID bytes read before this call changed the retention.
+        const auto second = decoder.feed_one(ruvia::as_bytes(suffix), true, capsule, &captured, retention);
+        ASSERT_TRUE(second.holds<ruvia::http_capsule_boundary>());
+        ASSERT_EQ(second.consumed_bytes(), 2u);
+        EXPECT_EQ(captured.body_, std::string_view("\x40\x02x", 3));
+        EXPECT_EQ(captured.ends_, 1u);
+
+        // An ordinary UDP reader skips the following unknown capsule and keeps
+        // the Context ID zero DATAGRAM, even though it carries no UDP bytes.
+        captured.body_.clear();
+        const auto third = decoder.feed_one(ruvia::as_bytes(suffix).subspan(second.consumed_bytes()), true, capsule, &captured, udp_payloads);
+        EXPECT_TRUE(third.holds<ruvia::http_capsule_boundary>());
+        EXPECT_EQ(third.consumed_bytes(), suffix.size() - second.consumed_bytes());
+        EXPECT_EQ(captured.body_, std::string_view("\0", 1));
+        EXPECT_EQ(captured.ends_, 2u);
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    }
+}
+
+TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
+    // RFC 9297 section 1.1 permits non-minimal integer encodings. The small
+    // fixture values fit in one byte, so construct the wider forms explicitly.
+    const auto append_varint = [](std::string& wire, std::size_t value, unsigned tag) {
+        const auto width = std::size_t{1} << tag;
+        if (width == 1) {
+            wire.push_back(static_cast<char>(value));
+        } else {
+            wire.push_back(static_cast<char>(tag << 6));
+            wire.append(width - 2, '\0');
+            wire.push_back(static_cast<char>(value));
+        }
+    };
+    const std::string payload("x\0y", 3);
+    for (unsigned type_tag = 0; type_tag != 4; ++type_tag) {
+        for (unsigned length_tag = 0; length_tag != 4; ++length_tag) {
+            for (unsigned context_tag = 0; context_tag != 4; ++context_tag) {
+                std::string wire;
+                const auto append_capsule = [&](std::size_t type, std::string_view value) {
+                    append_varint(wire, type, type_tag);
+                    append_varint(wire, value.size(), length_tag);
+                    wire.append(value);
+                };
+                std::string context;
+                append_varint(context, 0, context_tag);
+                append_capsule(0x17, std::string_view("\0\x01\0", 3));
+                append_capsule(0, context);
+                const auto empty_end = wire.size();
+                append_capsule(0, context + payload);
+                const auto payload_end = wire.size();
+                append_capsule(0x36, "");
+
+                const auto bytes = ruvia::as_bytes(wire);
+                for (std::size_t split = 0; split <= bytes.size(); ++split) {
+                    SCOPED_TRACE(::testing::Message() << type_tag << ',' << length_tag << ',' << context_tag << " split " << split);
+                    ruvia::http_capsule_decoder decoder;
+                    const ruvia::http_datagram_session session;
+                    std::string value;
+                    std::vector<std::string> received;
+                    const auto collect = [&](ruvia::http_capsule_event event) {
+                        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
+                        value.append(ruvia::as_chars(event.payload_));
+                        if (event.end_capsule_) {
+                            const auto result = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
+                            const auto* packet = std::get_if<std::optional<ruvia::byte_view>>(&result);
+                            ASSERT_TRUE(packet && packet->has_value());
+                            received.emplace_back(ruvia::as_chars(**packet));
+                            value.clear();
+                        }
+                    };
+                    std::size_t offset{};
+                    std::vector<std::size_t> boundaries;
+                    const auto feed_input = [&](ruvia::byte_view part, bool fin) {
+                        do {
+                            const auto step = decoder.feed_one(part, fin, collect, ruvia::http_capsule_retention::udp_payloads);
+                            ASSERT_LE(step.consumed_bytes(), part.size());
+                            ASSERT_TRUE(part.empty() || step.consumed_bytes() != 0);
+                            offset += step.consumed_bytes();
+                            part = part.subspan(step.consumed_bytes());
+                            if (step.holds<ruvia::http_capsule_boundary>()) {
+                                boundaries.push_back(offset);
+                            } else {
+                                ASSERT_TRUE(part.empty());
+                                ASSERT_TRUE(fin ? step.holds<ruvia::decode_complete>() : step.holds<ruvia::decode_need_input>());
+                            }
+                        } while (!part.empty());
+                    };
+                    feed_input(bytes.first(split), false);
+                    feed_input(bytes.subspan(split), true);
+                    EXPECT_EQ(boundaries, (std::vector<std::size_t>{empty_end, payload_end}));
+                    EXPECT_EQ(received, (std::vector<std::string>{"", payload}));
+                    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+                }
+            }
+        }
+    }
+}
+
+TEST(Ruvia, http_udp_capsule_write_plan_roundtrips_across_length_boundaries) {
+    constexpr auto mode = ruvia::http_datagram_mode::connect_udp;
+    constexpr auto retention = ruvia::http_capsule_retention::udp_payloads;
+    const ruvia::http_datagram_session session;
+    // The one-byte Context ID is included in the Capsule Length.
+    for (const std::size_t size : {0, 62, 63, 16382, 16383, 65527}) {
+        SCOPED_TRACE(size);
+        std::string payload(size, '\xff');
+        if (!payload.empty()) {
+            payload[size / 2] = '\0';
+        }
+        const auto planned = session.prepare_datagram(mode, ruvia::as_bytes(payload));
+        const auto* plan = std::get_if<ruvia::http_datagram_write_plan>(&planned);
+        ASSERT_NE(plan, nullptr);
+        const auto prefix = plan->prefix();
+        const auto content = plan->payload();
+        ruvia::http_capsule_decoder decoder;
+        std::string value;
+        const auto collect = [&](ruvia::http_capsule_event event) {
+            value.append(ruvia::as_chars(event.payload_));
+            if (event.end_capsule_) {
+                const auto result = session.receive_datagram(mode, ruvia::as_bytes(value));
+                const auto* packet = std::get_if<std::optional<ruvia::byte_view>>(&result);
+                ASSERT_TRUE(packet && packet->has_value());
+                EXPECT_EQ(ruvia::as_chars(**packet), payload);
+            }
+        };
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            const bool last = i + 1 == prefix.size() && content.empty();
+            const auto step = decoder.feed_one(prefix.subspan(i, 1), last, collect, retention);
+            ASSERT_EQ(step.consumed_bytes(), 1u);
+            ASSERT_TRUE(last ? step.holds<ruvia::http_capsule_boundary>() : step.holds<ruvia::decode_need_input>());
+        }
+        if (!content.empty()) {
+            const auto first = decoder.feed_one(content.first(size / 2), false, collect, retention);
+            ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
+            EXPECT_EQ(first.consumed_bytes(), size / 2);
+            const auto rest = content.subspan(size / 2);
+            const auto last = decoder.feed_one(rest, true, collect, retention);
+            ASSERT_TRUE(last.holds<ruvia::http_capsule_boundary>());
+            EXPECT_EQ(last.consumed_bytes(), rest.size());
+        }
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    }
 }
 
 namespace {

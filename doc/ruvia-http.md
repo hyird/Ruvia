@@ -3700,7 +3700,7 @@ using multipart_body_parse_result = std::variant<std::vector<multipart_part>, mu
 | --- | --- |
 | `incomplete_body`（0） | 已调用 `finish_input()`（或一次性解析到达输入末尾）时仍处于等待分隔符、part 首部或 part 正文的状态，即收尾分隔符之前输入结束。 |
 | `invalid_delimiter` | part 正文中的边界前缀后没有合法的 part 分隔符或收尾分隔符。 |
-| `preamble_too_large` | 首个分隔符之前的前导内容超过 64 KiB。 |
+| `preamble_too_large` | 前导内容超过 64 KiB，不计属于首个分隔符的 CRLF（RFC 2046 §5.1.1）。 |
 | `part_headers_too_large` | 单个 part 首部块（含结尾 CRLF CRLF）超过 64 KiB。 |
 | `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，或 `Content-Type` 重复或不是合法媒体类型。 |
 | `invalid_content_disposition` | `Content-Disposition` 缺失、重复、不是 `form-data`，或其参数语法非法/参数名重复。 |
@@ -5041,7 +5041,7 @@ bool weaken_http_cache_etag(editable_http_headers headers);
 | `is_http_304_forbidden_header(name)` | 大小写不敏感地判断本库 `304` 清洗与缓存合并时排除的字段：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer`。该列表是本库策略，不是 RFC 对所有 `304` 的通用字段禁令。 |
 | `sanitize_http_304_response_headers(headers)` | 删除上述全部字段；不会失败 |
 | `merge_http_304_response_headers(cached, not_modified)` | RFC 9111 §4.3.4 刷新：从 `304` 中筛出名称与值合法、非逐跳、未被 `Connection` 提名（规则见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）且非上表禁止的行；对每个出现的字段名，先删除存储块中全部同名行，再按 `304` 的顺序写回：同名首行替换，后续同名行追加，但 `Date`、`ETag`、`Expires`、`Content-Location`、`Last-Modified` 为单值字段，后出现的行替换先前行。`not_modified_headers` 可以整体或部分借用 `cached_headers` 自身（先复制候选行再改写）。多行改写在 `transact` 中执行：目标为 `http_response` 时全部成功或保持原样。可能抛出 `std::bad_alloc` |
-| `match_http_cache_validators(cached, validating)` | ETag 优先：新强标签须与存储强标签精确匹配，新弱标签按弱比较。否则精确比较 Last-Modified，闰秒与紧接着的下一秒不相等。库以 60 秒间隔作为时钟不同步的安全余量（RFC 9110 §8.8.2.2），并计入 Last-Modified 明示的闰秒。显式 Content-Encoding 须与存储编码栈一致，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
+| `match_http_cache_validators(cached, validating)` | ETag 优先：新强标签须与存储强标签精确匹配，新弱标签按弱比较。否则精确比较 Last-Modified，闰秒与紧接着的下一秒不相等。库以 60 秒间隔作为时钟不同步的安全余量（RFC 9110 §8.8.2.2），并计入 Last-Modified 明示的闰秒。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价（RFC 9110 §8.4.1），缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
 - **304 准入**：`merge_http_304_response_headers` 先检查校验器、编码与 Connection 语法/预算；拒绝返回 `false` 且不修改缓存，成功才执行上述合并并返回 `true`。
@@ -5783,7 +5783,7 @@ public:
 - 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。
 - **过期**：`Max-Age` 优先于 `Expires`。`Max-Age <= 0` 或 `Expires <= now` 删除同一标识的条目（不存在也返回 `true`）。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。两者均缺省时为会话 Cookie。
 - 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替，域比较大小写不敏感。命中时替换值、域、过期时间、`Secure` 与 `Partitioned`；值或域缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
-- 新条目插入在第一个路径更短的条目之前，使输出顺序满足 RFC 6265 §5.4：路径更长者在前，同长度保持插入顺序。
+- **发送顺序（RFC 6265 §5.4）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
 - 容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。容器不会为腾出空间而淘汰未过期的条目，过期条目在吸收或生成首部时惰性淘汰。
 
 ### 9.6 `"ruvia/http_cors.h"`
@@ -10224,7 +10224,7 @@ public:
 | `datagrams` | 只保留 DATAGRAM Capsule（RFC 9297 §3.5） |
 | `udp_payloads` | 只保留携带 RFC 9298 Context ID 0（UDP 负载）的 DATAGRAM；其他 Context ID 为未知并被丢弃。先检查 Context ID 再应用长度上限；短到放不下 Context ID 的 DATAGRAM 仍被保留，以便读取方按畸形拒绝 |
 
-按 RFC 9297 §3.2，接收方静默丢弃并跳过不使用的 Capsule：被丢弃者不回调、不缓冲、不受长度上限约束。某个 Capsule 的保留与否由完成其头部（`udp_payloads` 下还包括 Context ID）的那次 feed 调用的 `retention` 决定。
+按 RFC 9297 §3.2，接收方静默跳过不用的 Capsule；被跳过的负载不回调、不缓冲、不受长度上限约束。通常由完成 Capsule 头部的 `feed()` 决定保留策略；若该次调用选择 `udp_payloads` 而 Context ID 尚未读完，则以补齐 Context ID 的调用所选策略为准。
 
 `http_capsule_decoder` 是 HTTP/1 隧道的增量解码器：头部状态内联保存，不创建拥有型负载或事件队列。
 

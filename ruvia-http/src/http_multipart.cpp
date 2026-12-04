@@ -395,9 +395,8 @@ enum class http_multipart_delimiter_search : std::uint8_t {
     if (match.kind_ != http_multipart_delimiter_kind::no_match) {
         return match;
     }
-    // The CRLF belongs to the preamble, but the first marker byte may still
-    // become a delimiter. Keep it out of the preamble quota until the next
-    // byte resolves the candidate or EOF makes the prefix incomplete.
+    // The first marker byte may still become a delimiter. Retain its offset
+    // so the leading CRLF and the ambiguous byte stay out of the preamble quota.
     if (!input_finished && input.ends_with("\r\n-")) {
         return http_multipart_delimiter_result::make_need_input(input.size() - 1);
     }
@@ -833,25 +832,31 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
     // is ignored. Skip it once, reusing the buffered parser's boundary finder so
     // the streaming and buffered paths accept exactly the same bodies.
     if (first_boundary_) {
-        const auto delimiter = detail::http_find_initial_multipart_delimiter(buffer_view(), boundary_, input_eof_, delimiter_scan_offset_, delimiter_padding_offset_);
+        const auto buffer = buffer_view();
+        const auto delimiter = detail::http_find_initial_multipart_delimiter(buffer, boundary_, input_eof_, delimiter_scan_offset_, delimiter_padding_offset_);
         if (delimiter.kind_ == detail::http_multipart_delimiter_kind::no_match) {
-            if (buffer_view().size() > max_multipart_preamble_bytes) {
-                return multipart_parse_error::preamble_too_large;
+            if (buffer.size() > max_multipart_preamble_bytes) {
+                // In [preamble CRLF], the separating CRLF is not preamble.
+                // A trailing CR or CRLF can still start the opening delimiter.
+                const auto excess = buffer.size() - max_multipart_preamble_bytes;
+                const auto separator_bytes = input_eof_ ? 0u : buffer.ends_with("\r\n") ? 2u
+                    : buffer.ends_with('\r')                                            ? 1u
+                                                                                        : 0u;
+                if (excess > separator_bytes) {
+                    return multipart_parse_error::preamble_too_large;
+                }
             }
             return step_progress_type::need_input;
         }
+        const auto preamble_bytes = delimiter.offset_ == 0 ? 0 : delimiter.offset_ - 2;
+        if (preamble_bytes > max_multipart_preamble_bytes) {
+            return multipart_parse_error::preamble_too_large;
+        }
         if (delimiter.kind_ == detail::http_multipart_delimiter_kind::need_input) {
-            const auto buffer_bytes = buffer_view().size();
-            if (delimiter.offset_ > max_multipart_preamble_bytes) {
-                return multipart_parse_error::preamble_too_large;
-            }
-            if (buffer_bytes - delimiter.offset_ > max_multipart_delimiter_line_bytes) {
+            if (buffer.size() - delimiter.offset_ > max_multipart_delimiter_line_bytes) {
                 return multipart_parse_error::delimiter_line_too_large;
             }
             return step_progress_type::need_input;
-        }
-        if (delimiter.offset_ > max_multipart_preamble_bytes) {
-            return multipart_parse_error::preamble_too_large;
         }
         if (delimiter.line_bytes_ > max_multipart_delimiter_line_bytes) {
             return multipart_parse_error::delimiter_line_too_large;

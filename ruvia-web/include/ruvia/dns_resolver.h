@@ -229,9 +229,9 @@ struct happy_eyeballs_result final {
     std::error_code error_;
 };
 
-// RFC 8305 §4-5 Happy Eyeballs v2 connection-attempt racer: interleaves IPv6/IPv4
-// families, staggers attempts by 250 ms (advancing immediately on fast failure),
-// and closes/joins every loser once the first socket connects or on cancellation.
+// RFC 8305 §§4–5: interleaves IPv6/IPv4 attempts, normally 250 ms apart.
+// Fast failures shorten the delay, but attempts are at least 10 ms apart.
+// Closes and joins losing attempts after the first success or on cancellation.
 class happy_eyeballs_dialer final {
 public:
     happy_eyeballs_dialer(const worker_ref& worker, const asio::ip::tcp::socket::executor_type& executor, const asio::ip::tcp::resolver::results_type& addresses);

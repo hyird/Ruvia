@@ -757,6 +757,31 @@ TEST(RuviaHttpPublicApi, cache_validators_compare_multiline_coding_stacks_withou
     EXPECT_EQ(ruvia::match_http_cache_validators(repeated, same), ruvia::http_cache_validator_match::none);
 }
 
+TEST(RuviaHttpPublicApi, cache_revalidation_accepts_legacy_compress_aliases_without_reordering) {
+    constexpr std::array<std::string_view, 2> codings{"compress, br", "X-Compress, br"};
+    for (std::size_t i = 0; i < codings.size(); ++i) {
+        SCOPED_TRACE(codings[i]);
+        ruvia::http_response cached;
+        cached.header("ETag", "\"legacy-v1\"");
+        cached.header("Content-Encoding", codings[i]);
+        cached.header("Cache-Control", "max-age=30");
+        const std::array validation{
+            ruvia::http_header_view{"ETag", "\"legacy-v1\""},
+            ruvia::http_header_view{"Content-Encoding", codings[1 - i]},
+            ruvia::http_header_view{"Cache-Control", "max-age=120"},
+        };
+        EXPECT_EQ(ruvia::match_http_cache_validators(cached, validation), ruvia::http_cache_validator_match::strong);
+        EXPECT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+        EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 120U);
+        EXPECT_EQ(cached.header("Content-Encoding"), codings[i]);
+        const std::array reordered{
+            ruvia::http_header_view{"ETag", "\"legacy-v1\""},
+            ruvia::http_header_view{"Content-Encoding", "br, x-compress"},
+        };
+        EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, reordered));
+    }
+}
+
 namespace {
 
 template <typename vary_type>

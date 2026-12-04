@@ -4,10 +4,12 @@
 #include <array>
 #include <barrier>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -17,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -895,6 +898,8 @@ TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
         co_await transaction.notify("iot_outbox_pending", "ready");
 
         co_await transaction.declare_cursor("chunk_cursor", "SELECT \"v\" FROM \"records\"");
+        constexpr auto max_count = static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)());
+        EXPECT_THROW((void)transaction.fetch_cursor("chunk_cursor", max_count + 1), std::invalid_argument);
         const auto fetched = co_await transaction.fetch_cursor("chunk_cursor", 8);
         EXPECT_EQ(fetched.size(), std::size_t{2});
         co_await transaction.close_cursor("chunk_cursor");
@@ -912,6 +917,85 @@ TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
         EXPECT_EQ(statements[7].sql_, "FETCH FORWARD 8 FROM \"chunk_cursor\"");
         EXPECT_EQ(statements[8].sql_, "CLOSE \"chunk_cursor\"");
     }
+}
+
+TEST(Ruvia, db_postgresql_live_cursor_positions_and_reuse) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_CURSOR_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_CURSOR_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        constexpr std::string_view name = "Batch \"Cursor";
+        constexpr auto max_count = static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)());
+        const auto expect_values = [](const db_rows& rows, std::initializer_list<int> values) {
+            EXPECT_EQ(rows.size(), values.size());
+            if (rows.size() == values.size()) {
+                auto expected = values.begin();
+                for (const auto& row : rows) {
+                    EXPECT_EQ(row["v"].as<int>(), *expected++);
+                }
+            }
+        };
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto transaction = co_await db.begin_transaction();
+        for (const int base : {10, 20, 30}) {
+            const std::array params{db_value(base), db_value(2)};
+            co_await transaction.declare_cursor(name,
+                "SELECT $1::integer + s.i * EXTRACT(DAY FROM make_interval(\"days\" => $2::integer))::integer AS v "
+                "FROM generate_series(0, 4) AS s(i) ORDER BY s.i",
+                params, true);
+            expect_values(co_await transaction.fetch_cursor(name, 0), {});
+            expect_values(co_await transaction.fetch_cursor(name, 2), {base, base + 2});
+            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 2});
+            const auto forward = co_await transaction.execute("MOVE FORWARD 2 FROM \"Batch \"\"Cursor\"");
+            EXPECT_EQ(forward.affected_rows(), 2U);
+            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 6});
+            EXPECT_THROW((void)transaction.fetch_cursor(name, max_count + 1), std::invalid_argument);
+            expect_values(co_await transaction.fetch_cursor(name, max_count), {base + 8});
+            expect_values(co_await transaction.fetch_cursor(name, 0), {});
+            const auto backward = co_await transaction.execute("MOVE BACKWARD 2 FROM \"Batch \"\"Cursor\"");
+            EXPECT_EQ(backward.affected_rows(), 2U);
+            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 6});
+            co_await transaction.close_cursor(name);
+        }
+
+        // Reuse the same name and FETCH text with a different cursor row shape.
+        co_await transaction.declare_cursor(name, "SELECT 'new shape'::text AS label, true AS flag");
+        const auto changed = co_await transaction.fetch_cursor(name, 2);
+        EXPECT_EQ(changed.size(), 1U);
+        if (!changed.empty()) {
+            EXPECT_EQ(changed.front()["label"].as<std::string_view>(), "new shape");
+            EXPECT_EQ(changed.front()["flag"].as<bool>(), true);
+        }
+        const auto exhausted = co_await transaction.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
+        EXPECT_EQ(exhausted.affected_rows(), 0U);
+        co_await transaction.close_cursor(name);
+        co_await transaction.commit();
+
+        auto forward_only = co_await db.begin_transaction();
+        co_await forward_only.declare_cursor(name, "SELECT v FROM generate_series(1, 3) AS s(v) ORDER BY v");
+        expect_values(co_await forward_only.fetch_cursor(name, 0), {});
+        expect_values(co_await forward_only.fetch_cursor(name), {1});
+        const auto moved = co_await forward_only.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
+        EXPECT_EQ(moved.affected_rows(), 1U);
+        expect_values(co_await forward_only.fetch_cursor(name), {3});
+        try {
+            (void)co_await forward_only.execute("MOVE BACKWARD 1 FROM \"Batch \"\"Cursor\"");
+            ADD_FAILURE() << "a NO SCROLL cursor cannot move backward";
+        } catch (const db_error& e) {
+            EXPECT_EQ(e.sql_state(), "55000");
+        }
+    });
 }
 
 TEST(Ruvia, db_transaction_scalar_decode_failure_releases_slot_for_next_transaction) {

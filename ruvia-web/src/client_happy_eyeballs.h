@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -88,16 +89,16 @@ struct happy_eyeballs_race_state final {
     bool& launch_ready_;
     bool& cancelled_;
 
-    // Schedules the RFC 8305 250 ms stagger timer for the next attempt.
+    // Schedules the next attempt at its stagger or fast-failure deadline.
     // Calls `on_cancel()` if the timer fails to schedule or the worker stops.
     template <typename on_cancel_type>
-    void schedule_stagger(on_cancel_type&& on_cancel) noexcept {
+    void schedule_launch(std::chrono::steady_clock::time_point deadline, on_cancel_type&& on_cancel) noexcept {
         if (cancelled_ || winner_ || launch_ready_) {
             return;
         }
         delay_.cancel();
         try {
-            if (delay_.schedule(worker_, deadline_after(client_connection_attempt_delay), [this, on_cancel](worker_timer_status outcome) noexcept {
+            if (delay_.schedule(worker_, deadline, [this, on_cancel](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::cancelled) {
                     on_cancel();
                     return;
@@ -115,8 +116,8 @@ struct happy_eyeballs_race_state final {
         on_cancel();
     }
 
-    // Records a fast-failing attempt: cancels the stagger timer so the next
-    // endpoint launches immediately rather than waiting out the 250 ms delay.
+    // Bypass the normal stagger after a fast failure. The race loop still
+    // enforces any configured minimum spacing between launches.
     void advance_on_failure() noexcept {
         if (!cancelled_ && !winner_) {
             delay_.cancel();
@@ -148,7 +149,12 @@ struct happy_eyeballs_race_state final {
     //   external_cancelled() const noexcept -> bool
     //   on_external_cancel() noexcept
     template <typename adapter_type>
-    [[nodiscard]] task<void> run(adapter_type& adapter) {
+    [[nodiscard]] task<void> run(adapter_type& adapter, std::chrono::milliseconds minimum_delay = {}) {
+        using clock = std::chrono::steady_clock;
+        std::optional<clock::time_point> earliest_launch;
+        const auto on_cancel = [&adapter]() noexcept {
+            adapter.on_external_cancel();
+        };
         launch_ready_ = true;
         try {
             while (!winner_ && !cancelled_ && !failure_) {
@@ -158,15 +164,21 @@ struct happy_eyeballs_race_state final {
                 }
                 if (launch_ready_) {
                     launch_ready_ = false;
-                    const auto status = adapter.launch_next();
-                    if (status == happy_eyeballs_launch_status::launched_more) {
-                        schedule_stagger([&adapter]() noexcept {
-                            adapter.on_external_cancel();
-                        });
-                    } else if (status == happy_eyeballs_launch_status::slots_full) {
-                        launch_ready_ = true;
-                    } else if (status == happy_eyeballs_launch_status::stopped) {
-                        break;
+                    if (earliest_launch && clock::now() < *earliest_launch) {
+                        schedule_launch(*earliest_launch, on_cancel);
+                    } else {
+                        const auto status = adapter.launch_next();
+                        if (status == happy_eyeballs_launch_status::launched_more) {
+                            const auto launched_at = clock::now();
+                            if (minimum_delay.count() != 0) {
+                                earliest_launch = deadline_after(launched_at, minimum_delay);
+                            }
+                            schedule_launch(deadline_after(launched_at, client_connection_attempt_delay), on_cancel);
+                        } else if (status == happy_eyeballs_launch_status::slots_full) {
+                            launch_ready_ = true;
+                        } else if (status == happy_eyeballs_launch_status::stopped) {
+                            break;
+                        }
                     }
                 }
                 if (winner_ || cancelled_ || failure_) {

@@ -17,6 +17,12 @@
 
 namespace ruvia::detail {
 
+// RFC 9110 §8.4.1.1: the legacy spelling names the same coding, even
+// for policies that compare encoded representations without decoding them.
+[[nodiscard]] constexpr bool is_http_compress_coding_token(std::string_view token) noexcept {
+    return http_ascii_equals_ignore_case(token, "compress") || http_ascii_equals_ignore_case(token, "x-compress");
+}
+
 struct http_content_coding_field_result_access final {
     [[nodiscard]] static http_content_coding_field_result coding(const http_content_codings& values) noexcept {
         return http_content_coding_field_result(values);

@@ -82,8 +82,9 @@ enum class http_capsule_retention : std::uint8_t {
 // RFC 9297 incremental Capsule Protocol framing for HTTP/1 tunnels. Header state is inline; payload
 // fragments borrow feed input (or, for a kept CONNECT-UDP Context ID, decoder
 // storage) only during callbacks. No owned payload or event queue is created.
-// The retention of a capsule is decided from the feed call that completes its
-// header (and, for udp_payloads, its Context ID).
+// The feed call that completes the header selects the retention. If it selects
+// udp_payloads for a nonempty DATAGRAM, the feed call that completes the
+// Context ID decides whether to keep the capsule.
 // FIN finishes the decoder and a failure fails it; either then repeats its
 // result without consuming input until reset().
 class http_capsule_decoder final {

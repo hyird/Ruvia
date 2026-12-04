@@ -787,6 +787,62 @@ TEST(Ruvia, redis_batches_queue_the_full_typed_command_table) {
     EXPECT_TRUE(peer.commands() == all);
 }
 
+TEST(Ruvia, redis_pipeline_and_transaction_preserve_nil_empty_and_error_reply_slots) {
+    const std::array<std::string_view, 7> replies_before_increment{
+        "+OK\r\n",
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+        "$-1\r\n",
+        "+OK\r\n",
+        "$0\r\n\r\n",
+        "*0\r\n",
+        "*3\r\n$0\r\n\r\n$-1\r\n$5\r\nvalue\r\n",
+    };
+    std::vector<std::string> wire(replies_before_increment.begin(), replies_before_increment.end());
+    wire.emplace_back(":1\r\n");
+    wire.emplace_back("$1\r\n1\r\n");
+    wire.emplace_back("+OK\r\n");
+    wire.insert(wire.end(), replies_before_increment.size() + 1, "+QUEUED\r\n");
+    std::string executed("*8\r\n");
+    for (const auto reply : replies_before_increment) {
+        executed.append(reply);
+    }
+    executed.append(":2\r\n");
+    wire.push_back(std::move(executed));
+    wire.emplace_back("$1\r\n2\r\n");
+
+    auto& io_context = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io_context);
+    scripted_redis_peer peer(std::move(wire));
+    ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        const auto check_batch = [&redis](auto batch, const char* mode, std::int64_t expected_increment) -> ruvia::task<void> {
+            const auto replies = co_await std::move(batch).set("key", "value").hget("key", "field").get("missing").set("empty", "").get("empty").lrange("missing", 0, -1).mget("empty", "missing", "key").incr("counter").exec();
+            [&] {
+                SCOPED_TRACE(mode);
+                ASSERT_EQ(replies.size(), 8U);
+                EXPECT_EQ(replies[0].string(), "OK");
+                ASSERT_TRUE(replies[1].is_error());
+                EXPECT_TRUE(replies[1].error().starts_with("WRONGTYPE "));
+                EXPECT_TRUE(replies[2].is_null());
+                EXPECT_EQ(replies[3].string(), "OK");
+                EXPECT_TRUE(replies[4].is_string() && replies[4].string().empty());
+                EXPECT_TRUE(replies[5].is_array() && replies[5].array().empty());
+                ASSERT_TRUE(replies[6].is_array());
+                const auto values = replies[6].array();
+                ASSERT_EQ(values.size(), 3U);
+                EXPECT_TRUE(values[0].is_string() && values[0].string().empty());
+                EXPECT_TRUE(values[1].is_null());
+                EXPECT_EQ(values[2].string(), "value");
+                EXPECT_EQ(replies[7].integer(), expected_increment);
+            }();
+            EXPECT_EQ(co_await redis.get("counter"), std::optional<std::string>(std::to_string(expected_increment)));
+        };
+        co_await check_batch(redis.pipeline(), "pipeline", 1);
+        co_await check_batch(redis.transaction(), "transaction", 2);
+    });
+}
+
 TEST(Ruvia, redis_sorted_set_replies_and_arguments_round_trip_infinite_scores) {
     auto& io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
@@ -2610,7 +2666,9 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
         "+OK\r\n",
         "+QUEUED\r\n",
         "+QUEUED\r\n",
-        "*2\r\n:10\r\n$3\r\ntwo\r\n",
+        "+QUEUED\r\n",
+        "+QUEUED\r\n",
+        "*4\r\n$-1\r\n$0\r\n\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n:10\r\n",
     });
     ruvia::redis_client client(worker.loop(), {
                                                   .host_ = "127.0.0.1",
@@ -2656,9 +2714,11 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
         }
 
         auto tx = redis.transaction();
-        tx.incr("c").get("d");
-        const auto tx_res = co_await std::move(tx).exec_as<std::int64_t, std::optional<std::string>>();
-        EXPECT_EQ(std::get<0>(tx_res), std::int64_t{10});
-        EXPECT_EQ(std::get<1>(tx_res), std::optional<std::string>("two"));
+        tx.get("missing").get("empty").hget("empty", "field").incr("c");
+        const auto [missing, empty, error, count] = co_await std::move(tx).exec_as<std::optional<std::string>, std::optional<std::string>, ruvia::redis_value, std::int64_t>();
+        EXPECT_FALSE(missing.has_value());
+        EXPECT_EQ(empty, std::optional<std::string>(""));
+        EXPECT_TRUE(error.is_error() && error.error().starts_with("WRONGTYPE "));
+        EXPECT_EQ(count, std::int64_t{10});
     });
 }

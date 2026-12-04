@@ -435,8 +435,9 @@ task<void> db_transaction::declare_cursor(std::string_view name, std::string_vie
 
 task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::uint64_t count, operation_options options) & {
     require_postgresql_transaction("fetch_cursor");
-    if (count > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
-        throw std::invalid_argument("cursor fetch count exceeds signed 64-bit range");
+    // PostgreSQL parses numeric FETCH counts as signed 32-bit integer literals.
+    if (count > static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)())) {
+        throw std::invalid_argument("cursor fetch count exceeds PostgreSQL's signed 32-bit range");
     }
     detail::validate_db_identifier(name, db_driver::postgresql);
     std::string sql;

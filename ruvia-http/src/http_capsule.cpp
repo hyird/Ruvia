@@ -196,11 +196,12 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
                     continue;
                 }
                 payload_ = remaining_ != 0;
-                if (context_id && context_id->value_ != 0) {
+                if (retention == http_capsule_retention::udp_payloads && context_id && context_id->value_ != 0) {
                     mode_ = payload_mode::skip;
                     continue;
                 }
-                // Context ID 0, or a value too short to hold its Context ID.
+                // The completion call keeps this DATAGRAM; include the prefix
+                // buffered while the retention decision was pending.
                 if (context_id_size_ + remaining_ > config_.max_capsule_bytes_) {
                     return limit_reached();
                 }
