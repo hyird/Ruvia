@@ -1148,15 +1148,17 @@ TEST(RuviaHttpPublicApi, cookie_jar_orders_and_expires_same_name_cookies_by_path
     const auto start = sys_days{year{2024} / January / 1};
     ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");
     ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=blue; Path=/; Max-Age=12", start));
-    ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=green; Max-Age=10", start + seconds{1}));
+    ASSERT_TRUE(jar.apply_set_cookie("/shop/?from=/home", "color=green; Max-Age=10", start + seconds{1}));
     ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "layout=grid", start + seconds{2}));
     ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=gold; Path=/shop/item; Max-Age=3", start + seconds{3}));
+    EXPECT_EQ(jar.format_cookie_header("/shop", true, start + seconds{3}), "color=green; layout=grid; color=blue");
 
-    // The explicit path replaces the default-path cookie without moving it after layout.
+    // RFC 6265 §5.3 preserves creation time on replacement; the jar uses §5.4's recommended header order.
     const auto updated = start + seconds{4};
     ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "color=red; Path=/shop; Max-Age=4", updated));
     EXPECT_EQ(jar.format_cookie_header("/shop/item", true, updated), "color=gold; color=red; layout=grid; color=blue");
     EXPECT_EQ(jar.format_cookie_header("/shop/items", true, updated), "color=red; layout=grid; color=blue");
+    EXPECT_EQ(jar.format_cookie_header("/shops", true, updated), "color=blue");
     EXPECT_EQ(jar.format_cookie_header("/home", true, updated), "color=blue");
 
     EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{6}), "color=red; layout=grid; color=blue");

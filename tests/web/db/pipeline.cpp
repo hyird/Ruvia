@@ -1127,18 +1127,19 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
     constexpr std::string_view canonical = "00112233-4455-7677-8899-aabbccddeeff";
     constexpr std::string_view nil_text = "00000000-0000-0000-0000-000000000000";
     constexpr std::string_view alternate = "{00112233-4455-7677-8899-AABBCCDDEEFF}";
-    constexpr std::array<std::string_view, 6> names{"id", "wire", "ip", "subnet", "mac", "mac8"};
+    constexpr std::array<std::string_view, 6> names{"Device ID", "wire", "Host Address", "Route/Prefix", "mac", "mac8"};
     constexpr std::array<std::array<std::optional<std::string_view>, 4>, 3> networks{{
         {"127.0.0.42", "127.0.0.0/24", "08:00:2b:01:02:03", "08:00:2b:ff:fe:01:02:03"},
-        {"2001:db8::cafe/64", "2001:db8::/48", "fe:dc:ba:98:76:54", "fe:dc:ba:98:76:54:32:10"},
+        {"::ffff:192.0.2.7/120", "2001:db8::cafe/128", "fe:dc:ba:98:76:54", "fe:dc:ba:98:76:54:32:10"},
         {},
     }};
     constexpr std::string_view select =
         "WITH samples(pos, id, ip, subnet, mac, mac8) AS (VALUES "
-        "(1, $1::uuid, '127.0.0.42'::inet, '127.0.0.0/24'::cidr, '08-00-2B-01-02-03'::macaddr, '08-00-2B-01-02-03'::macaddr8), "
-        "(2, $2::uuid, '2001:0DB8:0:0:0:0:0:CAFE/64', '2001:0DB8:0:0::/48', 'FE:DC:BA:98:76:54', 'FE:DC:BA:98:76:54:32:10'), "
+        "(1, $1::uuid, '127.0.0.42/32'::inet, '127.0.0.0/24'::cidr, '08-00-2B-01-02-03'::macaddr, '08-00-2B-01-02-03'::macaddr8), "
+        "(2, $2::uuid, '0:0:0:0:0:FFFF:C000:0207/120', '2001:0DB8:0:0:0:0:0:CAFE/128', 'FE:DC:BA:98:76:54', 'FE:DC:BA:98:76:54:32:10'), "
         "(3, NULL, NULL, NULL, NULL, NULL)) "
-        "SELECT id, uuid_send(id) AS wire, ip, subnet, mac, mac8 FROM samples WHERE $3::integer <> 0 ORDER BY pos * $3";
+        "SELECT id AS \"Device ID\", uuid_send(id) AS wire, ip AS \"Host Address\", subnet AS \"Route/Prefix\", mac, mac8 "
+        "FROM samples WHERE $3::integer <> 0 ORDER BY pos * $3";
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
@@ -1154,8 +1155,8 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
         const auto check_row = [&](const db_row& row, std::size_t network, std::optional<uuid> expected, std::optional<std::string_view> text) {
             SCOPED_TRACE(network);
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
-            check_text(row["id"], text);
-            const auto mapped = row["id"].as<uuid>();
+            check_text(row["Device ID"], text);
+            const auto mapped = row["Device ID"].as<uuid>();
             EXPECT_EQ(mapped, expected);
             const auto& wire = row["wire"];
             EXPECT_EQ(wire.type(), expected ? db_value_type::bytes : db_value_type::null);
@@ -1220,9 +1221,9 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
             co_return;
         }
         check_row(*row, 1, known, canonical);
-        const auto owned_id = (*row)["id"].as<uuid>();
+        const auto owned_id = (*row)["Device ID"].as<uuid>();
         const auto owned_wire = (*row)["wire"].as<bytes>();
-        const auto owned_address = (*row)["ip"].as<std::string>();
+        const auto owned_address = (*row)["Host Address"].as<std::string>();
         row = co_await stream.read();
         if (!row) {
             ADD_FAILURE() << "Missing third streamed row";

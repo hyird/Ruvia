@@ -1716,6 +1716,50 @@ TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) 
     });
 }
 
+TEST(Ruvia, redis_mget_owns_span_keys_and_preserves_non_string_positions) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto key = "ruvia:mget:span:\0binary"sv;
+        constexpr auto hash = "ruvia:mget:span:hash"sv;
+        constexpr auto missing = "ruvia:mget:span:missing"sv;
+        constexpr auto empty = "ruvia:mget:span:empty"sv;
+        constexpr auto payload = "a\0b"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key, hash, missing, empty);
+        co_await redis.set(key, payload);
+        co_await redis.set(empty, "");
+        EXPECT_EQ(co_await redis.hset(hash, "field", "value"), 1);
+
+        const auto lookup = [&] {
+            std::string name(key);
+            const std::array<std::string_view, 7> keys{hash, name, missing, empty, name, hash, missing};
+            auto pending = redis.mget(std::span<const std::string_view>(keys));
+            name.back() = 'x';
+            return pending;
+        };
+        const auto values = co_await lookup();
+        const auto native = co_await redis.command("MGET", hash, key, missing, empty, key, hash, missing);
+        EXPECT_EQ(co_await redis.del(key, hash, empty), 3);
+
+        const std::vector<std::optional<std::string>> expected{
+            std::nullopt, std::string(payload), std::nullopt, "", std::string(payload), std::nullopt, std::nullopt
+        };
+        EXPECT_EQ(values, expected);
+        [&] {
+            const auto entries = native.array();
+            ASSERT_EQ(entries.size(), expected.size());
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                SCOPED_TRACE(i);
+                if (expected[i]) {
+                    EXPECT_EQ(entries[i].string(), *expected[i]);
+                } else {
+                    EXPECT_TRUE(entries[i].is_null());
+                }
+            }
+        }();
+    });
+}
+
 TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_empty) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

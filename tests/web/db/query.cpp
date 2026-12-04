@@ -233,6 +233,42 @@ TEST_P(pg_query_live_test, preserves_types_of_polymorphic_window_values) {
     });
 }
 
+TEST_P(pg_query_live_test, resolves_bound_values_for_lag_and_lead_without_overriding_column_types) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto event_on = db_expr::column("event_on", "r");
+        const std::array order{db_order_term{id}};
+        const db_window_options window{.order_by_ = order};
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        const auto wide_lag = db_expr::call("pg_catalog.lag", {db_expr::value(wide)}).over(window);
+        const auto flag_lead = db_expr::call("lead", {db_expr::value(true), db_expr::value(1), db_expr::value(false)}).over(window);
+        const auto date_lead = db_expr::call("lead", {event_on, db_expr::value(1), db_expr::value("2000-01-01")}).over(window);
+        db_query query;
+        query.select({
+                         id.as("row_id"),
+                         wide_lag.as("previous_value"),
+                         flag_lead.as("next_flag"),
+                         db_expr::call("pg_typeof", {flag_lead}).as("flag_type"),
+                         date_lead.as("next_date"),
+                     })
+            .from("query_live_rows", "r")
+            .where(id >= 4 && id < 6)
+            .order_by(id);
+        const auto rows = co_await db.query(query);
+        expect_row_ids(rows, {4, 5});
+        if (rows.size() != 2) {
+            co_return;
+        }
+        EXPECT_TRUE(rows[0]["previous_value"].is_null());
+        EXPECT_EQ(rows[1]["previous_value"].as<std::uint64_t>(), wide);
+        EXPECT_EQ(rows[0]["flag_type"].value(), "boolean");
+        EXPECT_EQ(rows[0]["next_flag"].as<bool>(), true);
+        EXPECT_EQ(rows[1]["next_flag"].as<bool>(), false);
+        EXPECT_TRUE(rows[0]["next_date"].is_null());
+        EXPECT_EQ(rows[1]["next_date"].value(), "2000-01-01");
+    });
+}
+
 TEST_P(pg_query_live_test, resolves_bound_values_for_pg_typeof) {
     exercise([](db_executor& db) -> task<void> {
         db_query query;

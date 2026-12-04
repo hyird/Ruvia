@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -95,6 +96,37 @@ TEST(Ruvia, http_priority_ignores_valid_extensions_without_losing_later_members)
     EXPECT_FALSE(defaults->incremental_.has_value());
     EXPECT_EQ(defaults->request_priority().urgency_.value(), 3);
     EXPECT_FALSE(defaults->request_priority().incremental_);
+}
+
+TEST(Ruvia, http_priority_roundtrip_preserves_explicit_and_omitted_defaults) {
+    struct priority_case {
+        std::string_view input_;
+        std::optional<std::uint8_t> urgency_;
+        std::optional<bool> incremental_;
+    };
+    constexpr std::array cases{
+        priority_case{"u=5, i", 5, true},
+        priority_case{"i=?1, visible, u=5", 5, true},
+        priority_case{"i=?0, visible, u=3", 3, false},
+        priority_case{"visible, u=3", 3, std::nullopt},
+        priority_case{"visible, i=?0", std::nullopt, false},
+        priority_case{"visible", std::nullopt, std::nullopt},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.input_);
+        const auto parsed = ruvia::parse_http_priority(test.input_);
+        const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
+        ASSERT_NE(fields, nullptr);
+        const auto formatted = ruvia::format_http_priority(*fields);
+        const auto roundtrip = ruvia::parse_http_priority(formatted);
+        const auto* retained = std::get_if<ruvia::http_priority_fields>(&roundtrip);
+        ASSERT_NE(retained, nullptr);
+        EXPECT_EQ(retained->urgency_, test.urgency_);
+        EXPECT_EQ(retained->incremental_, test.incremental_);
+        const auto request = retained->request_priority();
+        EXPECT_EQ(request.urgency_.value(), test.urgency_.value_or(3));
+        EXPECT_EQ(request.incremental_, test.incremental_.value_or(false));
+    }
 }
 
 TEST(Ruvia, http_priority_byte_sequences_accept_optional_padding_and_validate_quartets) {

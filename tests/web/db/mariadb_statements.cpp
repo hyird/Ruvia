@@ -2078,6 +2078,71 @@ TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_reuse) {
+    using namespace std::chrono;
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view query = "SELECT CAST(? AS TIME(3)) AS elapsed, CAST(? AS DATETIME(2)) AS recorded";
+        const utc_microseconds whole = sys_days{year{2024} / 2 / 29} + hours{12} + minutes{34} + seconds{56};
+        const auto fractional = whole + milliseconds{40};
+        const auto check_case = [&](std::string_view text_sql, std::array<db_value, 2> params,
+                                    std::optional<std::string_view> elapsed, std::optional<std::string_view> recorded,
+                                    std::optional<utc_microseconds> instant) -> task<void> {
+            const auto check = [&](const db_row& row) {
+                EXPECT_EQ(row["elapsed"].value(), elapsed);
+                EXPECT_EQ(row["elapsed"].is_null(), !elapsed.has_value());
+                EXPECT_EQ(row["recorded"].value(), recorded);
+                EXPECT_EQ(row["recorded"].is_null(), !recorded.has_value());
+                EXPECT_EQ(row["recorded"].as<utc_microseconds>(), instant);
+            };
+            const auto check_buffered = [&](const db_rows& rows) {
+                ASSERT_EQ(rows.size(), 1U);
+                check(rows.front());
+            };
+            {
+                SCOPED_TRACE("text");
+                check_buffered(co_await db.query(text_sql));
+            }
+            const std::span<const db_value> bindings(params);
+            {
+                SCOPED_TRACE("prepared");
+                check_buffered(co_await db.query(query, bindings));
+            }
+            {
+                SCOPED_TRACE("prepared stream");
+                auto stream = co_await db.query_stream(query, bindings);
+                if (const auto row = co_await stream.read()) {
+                    check(*row);
+                    EXPECT_FALSE(co_await stream.read());
+                } else {
+                    ADD_FAILURE() << "No row for " << text_sql;
+                }
+            }
+        };
+
+        const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+        co_await check_case("SELECT CAST('09:10:11.24' AS TIME(3)) AS elapsed, CAST('2024-02-29 12:34:56.04' AS DATETIME(2)) AS recorded",
+            {db_value("09:10:11.24"), db_value(fractional)}, "09:10:11.240", "2024-02-29 12:34:56.04", fractional);
+        co_await check_case("SELECT CAST(NULL AS TIME(3)) AS elapsed, CAST(NULL AS DATETIME(2)) AS recorded",
+            {db_value(nullptr), db_value(nullptr)}, std::nullopt, std::nullopt, std::nullopt);
+        co_await check_case("SELECT CAST('09:10:11' AS TIME(3)) AS elapsed, CAST('2024-02-29 12:34:56' AS DATETIME(2)) AS recorded",
+            {db_value("09:10:11"), db_value(whole)}, "09:10:11.000", "2024-02-29 12:34:56.00", whole);
+        // A different status query itself uses COM_QUERY, so only the six
+        // executions of the temporal CASTs count here.
+        const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
+        if (before.size() == 1 && after.size() == 1) {
+            const auto count = before.front()["Value"].as<unsigned>();
+            EXPECT_TRUE(count);
+            if (count) {
+                EXPECT_EQ(after.front()["Value"].as<unsigned>(), *count + 6);
+            }
+        } else {
+            ADD_FAILURE() << "Missing MariaDB session statement counters";
+        }
+    });
+}
+
 // Multiple pooled connections on the same worker execute cached prepared
 // statements concurrently in the binary protocol without disabling MYSQL_STMT,
 // and parameterized query_stream() streams binary rows (including columns

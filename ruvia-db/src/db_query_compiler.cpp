@@ -280,7 +280,8 @@ constexpr std::array pg_function_parameter_cast_table{
 static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_function_parameter_casts::name_));
 
 // The cast for argument `position` of `function`, unqualified or in pg_catalog.
-[[nodiscard]] pg_parameter_cast pg_function_parameter_cast(std::string_view function, std::size_t position) noexcept {
+[[nodiscard]] pg_parameter_cast pg_function_parameter_cast(const db_query_storage& storage, const db_query_node& node, std::size_t position) noexcept {
+    auto function = std::string_view(node.text_);
     constexpr std::string_view catalog = "pg_catalog.";
     if (function.starts_with(catalog)) {
         function.remove_prefix(catalog.size());
@@ -292,6 +293,13 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
             return pg_parameter_cast::int4;
         }
         if ((found->value_category_positions_ >> position) & 1U) {
+            return pg_parameter_cast::value_category;
+        }
+        // The value and default of lag/lead share a type; the offset does not.
+        // Let PostgreSQL use either typed expression to resolve the other.
+        if ((position == 0 || position == 2) && (function == "lag" || function == "lead") &&
+            storage.nodes_[node.args_[0]].kind_ == db_node_kind::value &&
+            (node.args_.size() < 3 || storage.nodes_[node.args_[2]].kind_ == db_node_kind::value)) {
             return pg_parameter_cast::value_category;
         }
     }
@@ -1173,7 +1181,7 @@ private:
                     auto argument_cast = pg_parameter_cast::context;
                     if (output_.pg()) {
                         if (n.kind_ == db_node_kind::function || n.kind_ == db_node_kind::aggregate) {
-                            argument_cast = pg_function_parameter_cast(n.text_, position);
+                            argument_cast = pg_function_parameter_cast(s, n, position);
                         } else if (only_values) {
                             argument_cast = pg_parameter_cast::value_category;
                         }

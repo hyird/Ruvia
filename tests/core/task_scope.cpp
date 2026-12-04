@@ -279,6 +279,64 @@ ruvia::task<void> verify_failure_cancels_sibling(ruvia::worker_ref worker) {
     EXPECT_TRUE(children.stop_requested());
 }
 
+ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::worker_ref worker) {
+    ruvia::worker_signal failure_gate(worker);
+    ruvia::worker_signal failure_seen(worker);
+    ruvia::worker_signal success_gate(worker);
+    ruvia::operation_scope operations;
+    operations.bind_worker(worker);
+    ruvia::task_scope children(worker);
+    int operation_joins = 0;
+    int failure_observations = 0;
+    int result_deliveries = 0;
+    std::unique_ptr<int> result;
+    auto consume_success = [&](ruvia::task<std::unique_ptr<int>> pending) -> ruvia::task<void> {
+        result = co_await std::move(pending);
+        ++result_deliveries;
+    };
+    auto join_operations = [&]() -> ruvia::task<void> {
+        co_await operations.close_and_join();
+        ++operation_joins;
+        EXPECT_FALSE(operations.has_pending_operations());
+        EXPECT_EQ(result_deliveries, 1);
+    };
+    auto join_children = [&]() -> ruvia::task<void> {
+        try {
+            co_await children.join();
+        } catch (const std::runtime_error& error) {
+            EXPECT_STREQ(error.what(), "gated child failed");
+            ++failure_observations;
+        }
+        EXPECT_TRUE(children.empty());
+        EXPECT_EQ(result_deliveries, 1);
+    };
+
+    auto registration = children.token().register_callback([&] {
+        failure_seen.notify();
+    });
+    children.spawn(operations.attach(fail_after_wake(failure_gate)));
+    children.spawn(operations.attach(consume_success(operations.attach(return_after_wake(success_gate, std::make_unique<int>(29))))));
+    ruvia::task_scope observers(worker);
+    observers.spawn(join_operations());
+    observers.spawn(join_children());
+    EXPECT_FALSE(operations.active());
+
+    // Retire the failing child while the successful sibling is still suspended.
+    failure_gate.notify();
+    co_await failure_seen.wait();
+    EXPECT_TRUE(operations.has_pending_operations());
+    EXPECT_EQ(operation_joins, 0);
+    EXPECT_EQ(failure_observations, 0);
+    EXPECT_EQ(result_deliveries, 0);
+
+    success_gate.notify();
+    co_await observers.join();
+    EXPECT_EQ(operation_joins, 1);
+    EXPECT_EQ(failure_observations, 1);
+    EXPECT_EQ(result_deliveries, 1);
+    EXPECT_EQ(result ? *result : 0, 29);
+}
+
 ruvia::task<void> verify_stop_callback_starts_child(ruvia::worker_ref worker) {
     ruvia::task_scope children(worker);
     ruvia::worker_signal wake(worker);
@@ -681,6 +739,13 @@ TEST(Ruvia, TaskScopeFailureCancelsAndJoinsSuspendedSibling) {
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_failure_cancels_sibling(loop.worker()));
+}
+
+TEST(Ruvia, TaskScopeAndOperationScopeJoinMixedSiblings) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_task_and_operation_joins_with_mixed_siblings(loop.worker()));
 }
 
 TEST(Ruvia, TaskScopeStopCallbackCanStartAnImmediatelyFailingChild) {

@@ -866,6 +866,84 @@ TEST(Ruvia, http1_client_keeps_encoded_head_metadata_and_reuses_connection) {
     });
 }
 
+TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_delimited_responses) {
+    using ruvia::http_client_test::http_client_pool_test::run_against;
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    using framing = ruvia::http_client_response_framing;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket persistent(io);
+    asio::ip::tcp::socket fresh(io);
+    origin.watch(persistent);
+    origin.watch(fresh);
+    const auto serve = [&]() -> asio::awaitable<void> {
+        const auto exchange = [](asio::ip::tcp::socket& socket, std::string_view request_line, std::string_view reply) -> asio::awaitable<void> {
+            std::string input;
+            co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with(request_line)) << input;
+            co_await asio::async_write(socket, asio::buffer(reply), asio::use_awaitable);
+        };
+        co_await origin.acceptor().async_accept(persistent, asio::use_awaitable);
+        co_await exchange(persistent, "GET /empty HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        co_await exchange(persistent, "GET /no-content HTTP/1.1\r\n", "HTTP/1.1 204 No Content\r\n\r\n");
+        co_await exchange(persistent, "GET /until-close HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        co_await origin.wait_for_release();
+        persistent.close();
+
+        co_await origin.acceptor().async_accept(fresh, asio::use_awaitable);
+        co_await exchange(fresh, "GET /next HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext");
+    };
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+    ruvia::task_scope requests(worker.handle_);
+    origin.start(serve());
+    const auto operation = [&]() -> ruvia::task<void> {
+        try {
+            auto empty = co_await client.ref().get("/empty").send();
+            EXPECT_EQ(empty.status(), ruvia::http_status::ok);
+            EXPECT_EQ(empty.framing(), framing::fixed_length);
+            EXPECT_EQ(empty.content_length(), std::optional<std::uint64_t>{0});
+            EXPECT_TRUE(empty.body().complete());
+
+            // Both responses finish at the head without a body read or a TCP EOF.
+            // Keep their owners alive and require the peer to see the next request.
+            auto no_content = co_await client.ref().get("/no-content").send();
+            EXPECT_EQ(no_content.status(), ruvia::http_status::no_content);
+            EXPECT_EQ(no_content.framing(), framing::none);
+            EXPECT_FALSE(no_content.content_length());
+            EXPECT_TRUE(no_content.body().complete());
+            EXPECT_EQ(no_content.connection_info().id_, empty.connection_info().id_);
+
+            auto until_close = co_await client.ref().get("/until-close").send();
+            EXPECT_EQ(until_close.status(), ruvia::http_status::ok);
+            EXPECT_EQ(until_close.framing(), framing::close_delimited);
+            EXPECT_FALSE(until_close.content_length());
+            EXPECT_EQ(until_close.connection_info().id_, empty.connection_info().id_);
+            EXPECT_FALSE(until_close.body().complete());
+
+            origin.release();
+            EXPECT_FALSE((co_await empty.body().read()).has_value());
+            EXPECT_FALSE((co_await no_content.body().read_text()).has_value());
+            EXPECT_TRUE((co_await until_close.collect_body(0)).empty());
+            EXPECT_TRUE(until_close.body().complete());
+            EXPECT_FALSE((co_await until_close.body().read()).has_value());
+
+            auto next = co_await client.ref().get("/next").send();
+            EXPECT_FALSE(next.connection_info().reused_);
+            EXPECT_NE(next.connection_info().id_, empty.connection_info().id_);
+            const auto next_body = co_await next.collect_body();
+            EXPECT_EQ(next_body.text(), "next");
+        } catch (...) {
+            origin.release();
+            throw;
+        }
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 TEST(Ruvia, http1_client_follows_query_only_options_asterisk_redirect) {
     using ruvia::http_client_test::http_client_pool_test::run_against;
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
