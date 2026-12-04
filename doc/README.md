@@ -78,8 +78,7 @@ target_link_libraries(my_web_service PRIVATE ruvia::web)
 
 消费方提供与 Ruvia 匹配的依赖清单和工具链：非 Windows 为 mimalloc 启用普通 `override` 特性；Windows 使用普通 mimalloc 依赖与上述静态 CRT，不需要 overlay、对象导出或 EXE 后处理，也不覆盖宿主的标准分配接口。独立 HTTP 组件不依赖 mimalloc。`add_subdirectory` 宿主自行提供依赖清单和工具链。
 
-- **维护范围**：`1.0.0` 正式发布后，后续版本仅做优化与缺陷修复。
-- **源码兼容**：以 `1.0.0` 的非 `detail` 公开 API 为基准，保持公开宏、配置类型、错误码、所有权和生命周期契约兼容。适用条件为相同平台、工具链和功能开关。
+- **源码契约**：以 `1.2.0` 的非 `detail` 公开 API 为基准，核心设计（进程全局 `application` 单例、零开销 CRTP 混入、声明式宏注册、四库扁平 `namespace ruvia` 与 `ruvia/` 公开头目录）保持稳定。适用条件为相同平台、工具链和功能开关。
 - **CMake 接入**：`0.x` 要求主版本和次版本均相同，`1.x` 要求主版本相同。升级后须重新编译下游程序，跨版本 ABI 不在兼容承诺范围内。
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）

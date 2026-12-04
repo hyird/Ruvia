@@ -1,6 +1,6 @@
 {
   "name": "ruvia",
-  "version-string": "1.1.0",
+  "version-string": "1.2.0",
   "default-features": [
     "runtime",
     "protocol",
