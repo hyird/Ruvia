@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,12 +15,14 @@
 #include <vector>
 
 #include "db_sql_dialect.h"
+#include "fnv1a.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia {
 
@@ -27,7 +30,7 @@ namespace detail {
 
 // Entity constraints follow PostgreSQL's default <table>_<name>_<suffix> naming
 // on the unqualified table name.
-std::string db_constraint_name(std::string_view table, std::string_view relation, std::string_view suffix) {
+std::string db_constraint_name(std::string_view table, std::string_view relation, std::string_view suffix, db_driver driver) {
     const auto local = unqualified_db_name(table);
     std::string name;
     name.reserve(local.size() + relation.size() + suffix.size() + 2U);
@@ -38,6 +41,29 @@ std::string db_constraint_name(std::string_view table, std::string_view relation
     }
     name.push_back('_');
     name.append(suffix);
+    if (!fits_db_identifier_limit(name, driver)) {
+        // Preserve the suffix and distinguish long names with the same prefix.
+        // Include the table length to distinguish underscores in different components.
+        const auto hash = fnv1a_accumulate(fnv1a_accumulate_integer(fnv1a_offset_basis, local.size()), name);
+        std::array<char, 16> digits;
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16).ptr;
+        auto remaining = db_identifier_length_limit(driver) - digits.size() - suffix.size() - 2U;
+        std::size_t prefix_size = 0;
+        while (prefix_size < name.size() && remaining != 0) {
+            const auto sequence = scan_utf8_sequence(name, prefix_size);
+            const auto units = driver == db_driver::postgresql ? sequence.length_ : 1U;
+            if (!sequence.well_formed_ || units > remaining) {
+                break;
+            }
+            prefix_size += sequence.length_;
+            remaining -= units;
+        }
+        name.resize(prefix_size);
+        name.push_back('_');
+        name.append(digits.data(), end);
+        name.push_back('_');
+        name.append(suffix);
+    }
     return name;
 }
 
@@ -209,7 +235,7 @@ void append_required_expression(std::string& sql, const db_expr& expression, db_
 }
 
 void append_column_type(std::string& sql, const db_type_definition& type, db_driver driver) {
-    detail::append_db_type_name(sql, type.data_type_, type.custom_name_, type.length_, type.precision_, type.scale_, type.array_, driver);
+    detail::append_db_type_name(sql, type.data_type_, type.custom_name_, type.length_, type.precision_, type.scale_, type.array_, driver, detail::db_sql_type_usage::schema_column);
 }
 
 void append_column_core(std::string& sql, std::string_view name, const db_type_definition& type, bool nullable, bool primary_key, bool unique, pg_identity identity, const db_expr& default_value, db_generated_type generated_type, const db_expr& as_expression, const db_dialect_policy& policy) {

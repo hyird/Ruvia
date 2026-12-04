@@ -59,7 +59,7 @@ public:
         }
     }
 
-    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, void* target, bool (*callback)(void*, std::string_view, std::string_view)) {
+    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, void* target, bool (*callback)(void*, std::string_view, std::string_view, bool)) {
         if (decoding_) {
             throw std::logic_error("nested HPACK decode on the same decoder");
         }
@@ -97,7 +97,7 @@ public:
             }
             cursor += consumed;
             remaining -= static_cast<std::size_t>(consumed);
-            if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0 && !current_block_rejected_ && !callback(target, std::string_view(reinterpret_cast<const char*>(field.name), field.namelen), std::string_view(reinterpret_cast<const char*>(field.value), field.valuelen))) {
+            if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0 && !current_block_rejected_ && !callback(target, std::string_view(reinterpret_cast<const char*>(field.name), field.namelen), std::string_view(reinterpret_cast<const char*>(field.value), field.valuelen), (field.flags & NGHTTP2_NV_FLAG_NO_INDEX) != 0)) {
                 current_block_rejected_ = true;
             }
             if ((flags & NGHTTP2_HD_INFLATE_FINAL) != 0) {

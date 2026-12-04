@@ -17,6 +17,7 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
+#include "ruvia/utf8.h"
 
 using ruvia::db_data_type;
 using ruvia::db_driver;
@@ -305,6 +306,24 @@ TEST(Ruvia, db_schema_char_entity_and_column_operations_render_with_dialect_limi
     EXPECT_TRUE(timestamps.compile("timestamps")[0].sql().find("`at` DATETIME(6)") != std::string_view::npos);
 }
 
+TEST(Ruvia, db_schema_column_types_respect_backend_precision) {
+    db_schema maria({.driver_ = db_driver::mariadb});
+    maria.create_table({.name_ = "measurements", .columns_ = {{.name_ = "sample", .type_ = {.data_type_ = db_data_type::real}}, {.name_ = "result", .type_ = {.data_type_ = db_data_type::double_}}, {.name_ = "exact", .type_ = {.data_type_ = db_data_type::numeric, .precision_ = 65, .scale_ = 38}}}});
+    EXPECT_THROW(maria.add_column("measurements", {.name_ = "invalid", .type_ = {.data_type_ = db_data_type::numeric, .precision_ = 65, .scale_ = 39}}), std::invalid_argument);
+    const auto maria_migrations = maria.compile("measurement_types");
+    ASSERT_EQ(maria_migrations.size(), 1U);
+    EXPECT_NE(maria_migrations[0].sql().find("`sample` FLOAT NOT NULL"), std::string_view::npos);
+    EXPECT_NE(maria_migrations[0].sql().find("`result` DOUBLE NOT NULL"), std::string_view::npos);
+    EXPECT_NE(maria_migrations[0].sql().find("`exact` DECIMAL(65,38) NOT NULL"), std::string_view::npos);
+
+    pg_schema pg;
+    pg.create_table(pg_table_definition{.name_ = "measurements", .columns_ = {{.name_ = "exact", .type_ = {.data_type_ = db_data_type::numeric, .precision_ = 3, .scale_ = 5}}}});
+    EXPECT_THROW(pg.add_column("measurements", pg_schema_column{.name_ = "invalid", .type_ = {.data_type_ = db_data_type::numeric, .scale_ = 5}}), std::invalid_argument);
+    const auto pg_migrations = pg.compile("measurement_types");
+    ASSERT_EQ(pg_migrations.size(), 1U);
+    EXPECT_NE(pg_migrations[0].sql().find("\"exact\" DECIMAL(3,5) NOT NULL"), std::string_view::npos);
+}
+
 RUVIA_DB_ENTITY(computed_events_entity_type, "computed_events", ruvia::db_column<"first_name", ruvia::string>, ruvia::db_column<"last_name", ruvia::string>, ruvia::db_column<"display_name", ruvia::string, ruvia::db_column_options{.generated_type_ = db_generated_type::stored}>)
 RUVIA_DB_ENTITY(maria_computed_entity_type, "maria_computed", ruvia::db_column<"value", std::int64_t>, ruvia::db_column<"double_value", std::int64_t, ruvia::db_column_options{.generated_type_ = db_generated_type::virtual_, .nullable_ = true}>)
 
@@ -423,6 +442,50 @@ TEST(Ruvia, db_schema_entity_relations_emit_owning_foreign_keys_and_one_to_one_u
     EXPECT_TRUE(sql.find("FOREIGN KEY (\"peer_id\") REFERENCES \"schema_targets\" (\"id\")") != std::string_view::npos);
     EXPECT_TRUE(sql.find("CONSTRAINT \"schema_owners_peer_key\" UNIQUE (\"peer_id\")") != std::string_view::npos);
     EXPECT_TRUE(sql.find("children") == std::string_view::npos);
+}
+
+RUVIA_DB_ENTITY(schema_long_name_parent_type, "long_name_parents", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>)
+RUVIA_DB_ENTITY(schema_long_name_entity_type,
+    "abcdefghijklmn"
+    "éééééééééééééééééééééééé"
+    "a",
+    ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"first_parent", std::int64_t>, ruvia::db_column<"other_parent", std::int64_t>, ruvia::db_many_to_one<"a_shared_long_constraint_relation_to_parent_one", schema_long_name_parent_type, ruvia::db_join_column<"first_parent", "id">>, ruvia::db_many_to_one<"a_shared_long_constraint_relation_to_parent_two", schema_long_name_parent_type, ruvia::db_join_column<"other_parent", "id">>)
+
+TEST(Ruvia, db_schema_long_table_names_have_distinct_valid_generated_keys) {
+    for (const auto driver : {db_driver::postgresql, db_driver::mariadb}) {
+        db_schema schema({.driver_ = driver});
+        schema.create_table<schema_long_name_entity_type>();
+        const auto migrations = schema.compile("long_identifiers");
+        ASSERT_EQ(migrations.size(), 1U);
+        const auto sql = migrations[0].sql();
+        const auto quote = driver == db_driver::postgresql ? '"' : '`';
+        EXPECT_NE(sql.find(schema_long_name_entity_type::table_name()), std::string_view::npos);
+        std::array<std::string_view, 3> names;
+        auto start = std::size_t{0};
+        for (auto& name : names) {
+            constexpr std::string_view clause = "CONSTRAINT ";
+            const auto constraint = sql.find(clause, start);
+            ASSERT_NE(constraint, std::string_view::npos);
+            const auto quote_at = constraint + clause.size();
+            ASSERT_EQ(sql[quote_at], quote);
+            start = sql.find(quote, quote_at + 1);
+            ASSERT_NE(start, std::string_view::npos);
+            name = sql.substr(quote_at + 1, start - quote_at - 1);
+            EXPECT_TRUE(ruvia::is_valid_utf8(name));
+            if (driver == db_driver::postgresql) {
+                EXPECT_LE(name.size(), 63U);
+            } else {
+                EXPECT_LE(ruvia::utf8_codepoint_count(name), 64U);
+                if (name.ends_with("_fkey")) {
+                    EXPECT_GT(name.size(), 64U);
+                }
+            }
+        }
+        EXPECT_TRUE(names[0].ends_with("_pkey"));
+        EXPECT_TRUE(names[1].ends_with("_fkey"));
+        EXPECT_TRUE(names[2].ends_with("_fkey"));
+        EXPECT_NE(names[1], names[2]);
+    }
 }
 
 TEST(Ruvia, db_schema_many_to_many_relation_table_has_composite_primary_key_and_two_foreign_keys) {

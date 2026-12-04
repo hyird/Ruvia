@@ -7,9 +7,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_server_request.h"
 #include "ruvia/http_cache.h"
+#include "ruvia/http_client_ip.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
@@ -124,4 +128,40 @@ TEST(RuviaHttpPublicApi, public_quality_and_media_range_parsers_preserve_wildcar
     EXPECT_FALSE(ruvia::parse_http_media_range("*/json"));
     EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=bad"));
     EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=0.5;q=1"));
+}
+
+TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pairs) {
+    ruvia::http_client_ip_options config;
+    config.trusted_proxies_.emplace_back("127.0.0.1");
+    config.trusted_proxies_.emplace_back("2001:db8:1::/48");
+    const ruvia::http_client_ip_extractor extractor(config);
+    constexpr std::string_view trailing_hop = R"(for="[2001:db8:1::1]:443";by=unknown)";
+    constexpr std::array cases{
+        std::pair{R"(for=192.0.2.43;by=_ingress;proto="ht\tps")", "192.0.2.43"},
+        std::pair{R"(for="[2001:db8::42]:8443";by="192.0.2.1:80";proto=https)", "2001:db8::42"},
+        std::pair{R"(FoR="\[2001:db8::\42\]\:8\443";BY="_ingress:_tls";trace="a,b;c\"d";proto="htt\ps")", "2001:db8::42"},
+        std::pair{R"(for="192.0.2.\43:\_public-proxy_port.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";by="[2001:db8:1::1]:443";proto=https)", "192.0.2.43"},
+    };
+    for (const auto& [value, address] : cases) {
+        SCOPED_TRACE(value);
+        const std::array fields{
+            ruvia::http_header_view{"Forwarded", value},
+            ruvia::http_header_view{"forwarded", trailing_hop},
+        };
+        std::array<char, 1024> output;
+        const auto outbound = ruvia::prepare_http1_client_request(ruvia::http_origin_view::https({.host_ = "example.test"}),
+            {.headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded}, output);
+        const auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&outbound);
+        ASSERT_NE(prepared, nullptr);
+        std::string expected_fields = "\r\nForwarded: ";
+        expected_fields.append(value).append("\r\nforwarded: ").append(trailing_hop).append("\r\n");
+        EXPECT_NE(prepared->head().find(expected_fields), std::string_view::npos);
+
+        ruvia::http1_server_request_parser upstream;
+        ASSERT_TRUE(upstream.parse(prepared->head()).holds<ruvia::decode_complete>());
+        const auto resolved = extractor.resolve("127.0.0.1", upstream.request().headers());
+        ASSERT_TRUE(resolved);
+        EXPECT_EQ(resolved->address().to_string(), address);
+        EXPECT_EQ(resolved->scheme(), ruvia::http_scheme::https);
+    }
 }

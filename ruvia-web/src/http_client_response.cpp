@@ -25,6 +25,7 @@
 #include "http_client_response_state.h"
 #include "io_operation.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
@@ -319,6 +320,7 @@ namespace {
 // to the consumer.
 void configure_http_client_response_decoding(http_client_response_state& state_value) {
     state_value.body_decode_required_ = false;
+    state_value.body_decode_blocks_forwarding_ = false;
     state_value.content_coding_.reset();
     const auto* plan = state_value.response_body_plan_ ? &*state_value.response_body_plan_ : nullptr;
     // A 206 body (single range or multipart/byteranges) holds slices of the
@@ -343,6 +345,9 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
         return coding != http_content_coding::identity;
     });
     state_value.body_decode_required_ = parsed_coding.invalid() != nullptr || parsed_coding.unsupported() != nullptr || transforms_body;
+    // Decode for an endpoint consumer as configured, but remember the wire
+    // directive even if application code takes the headers before forwarding.
+    state_value.body_decode_blocks_forwarding_ = transforms_body && has_http_cache_no_transform(std::span<const http_header>(state_value.headers_));
     if (!state_value.body_decode_required_) {
         state_value.content_coding_.reset();
     }

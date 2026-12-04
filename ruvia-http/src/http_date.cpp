@@ -197,19 +197,6 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return detail::http_civil_to_time_t(*year, month, *day, *hour, *minute, *second);
 }
 
-[[nodiscard]] int resolve_rfc850_year(int short_year, int current_year) noexcept {
-    const auto current_century = current_year - current_year % 100;
-    auto year = current_century + short_year;
-    // RFC 9110 section 5.6.7: an obsolete two-digit date that appears more
-    // than 50 years in the future denotes the most recent past year with the
-    // same final two digits. This is a rolling pivot, not the fixed POSIX
-    // 68/69 split.
-    if (year > current_year + 50) {
-        year -= 100;
-    }
-    return year;
-}
-
 [[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case) noexcept {
     const auto comma = value.find(", ");
     if (comma == std::string_view::npos || !is_long_weekday(value.substr(0, comma), ignore_case)) {
@@ -236,13 +223,13 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (!current_utc) {
         return std::nullopt;
     }
-    const int current_year = current_utc->tm_year + 1900;
-    auto year = resolve_rfc850_year(*short_year, current_year);
+    const int upper_year = current_utc->tm_year + 1900 + 50;
+    auto year = upper_year - upper_year % 100 + *short_year;
     // RFC 9110 section 5.6.7 applies the rolling 50-year pivot to the full
     // timestamp. Equal years alone do not establish that a date is in range.
     const std::array date_fields{month, *day, *hour, *minute, *second};
     const std::array reference_fields{current_utc->tm_mon + 1, current_utc->tm_mday, current_utc->tm_hour, current_utc->tm_min, current_utc->tm_sec};
-    if (year == current_year + 50 && date_fields > reference_fields) {
+    if (year > upper_year || (year == upper_year && date_fields > reference_fields)) {
         year -= 100;
     }
     return detail::http_civil_to_time_t(year, month, *day, *hour, *minute, *second);

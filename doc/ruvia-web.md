@@ -3582,11 +3582,12 @@ co_return c.text(body.text());
 
 - **重定向**：默认最多 5 跳，只跟随同一 origin 或当前拥有者已注册的其他 origin，未知 origin 或 HTTPS → HTTP 降级返回原响应；`on_redirect` 可在每一跳观察并停止；后续跳的期限与首跳共用同一绝对截止期。
 - **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。
+- **透明中继**：完整 `pipe_to()` 拒绝转发已启用自动解码且带 `Cache-Control: no-transform` 的上游正文（RFC 9110 §7.7），在提交下游前抛 `std::logic_error`，即使已取出响应头亦然。为原样转发，在上游请求设置 `decode_content_ = false`；普通客户端读取仍按配置解码。
 - **转发准入**：元数据在冷任务启动后、目标输出通道内从本响应当前的 `headers()` 准备，不留存冷任务构造时的响应头引用；目标已提交时抛 `std::logic_error`。
 - **`Connection` 字段非法或超限**：上游 `Connection` 提名字段集不为 `http_connection_fields_status::valid`（状态与上限见 [ruvia-http 8.3.3](ruvia-http.md#api-http-proxy-forwarding-h)）时抛 `http_client_error`（`std::system_error` 派生，`code()` 为 `http_client_errc::protocol_error`）。准备转发头时检出：目标头未改动、仍未提交，异常按 [3.4](#web-errors) 提交前规则处理；正文结束、有 Trailer 需要转发时按同一字段再次判定，若检出异常：已提交下游随异常中止，不发送结束与 Trailer。
 - **转发长度**：冷任务启动时按累计成功消费量重建未读 `Content-Length`，覆盖目标原有分帧字段；仅当上游字段中仍有未被 `Connection` 提名的 `Content-Length`、没有 `Transfer-Encoding` 且分帧为 `fixed_length` / `none` / `stream` 时才写出，否则由目标按流式分帧；解码后不沿用原始线面长度；上游 HEAD 转成普通正文响应时长度为零，HEAD / 304 的表示长度元数据仍按无正文规则处理。
 - **`take_headers()` 之后转发**：字段数组已移出，`pipe_to(c)` / `pipe_to(request_stream)` 只转发状态、未读正文与 Trailer：不转发任何上游字段，也不再按上游 `Content-Length` 重建长度（即使 `content_length()` 仍返回解析值；仅上游 HEAD 的零长度规则仍适用），Trailer 只按固定逐跳名单过滤（已无 `Connection` 提名可用）。
-- **转发 Trailer**：HTTP/1.1 在长度未知、已有 Trailer 或多路复用上游尚可能产生尾部字段时使用 `chunked`，不为定长分帧丢弃尾部字段；HTTP/1.0 按协议能力省略可选 Trailer。
+- **转发 Trailer**：重新声明允许转发的尾部字段；`Connection` 提名的字段不出现在声明或尾部。HTTP/1.1 在长度未知、声明或收到 Trailer、或多路复用上游尚可能产生尾部字段时使用 `chunked`；HTTP/1.0 省略可选 Trailer。
 - **仅转发正文**：先设置目标元数据并 `commit()`，仅 `body` 结果才调用 `body().pipe_to(writer)`；此入口不提交或结束目标。分块在下游接受后才推进消费，写出失败不预先丢弃未消费正文。
 - **SSE 上游**：把 `body().read()` 的分块交给 `sse_parser`（见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)）。
 - **通用 Upgrade**：`request.connect()` 总在 HTTP/1.1 上进行（复用 HTTP/1.1 空闲连接或新建只报价 `http/1.1` 的连接），只校验 HTTP 切换协定并交付 101 之后的原始字节；非 101 保留为普通 HTTP 响应。普通 `send()` 不接受意外的 101。

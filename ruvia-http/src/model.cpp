@@ -252,6 +252,71 @@ unique_lookup<std::string_view> find_json_member(std::string_view object, std::s
     return match;
 }
 
+std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool nonzero_significand) noexcept {
+    if (const auto plain = decimal::try_parse(number)) {
+        return plain;
+    }
+    const auto marker = number.find_first_of("eE");
+    if (marker == std::string_view::npos) {
+        return std::nullopt;
+    }
+    if (!nonzero_significand) {
+        return decimal{};
+    }
+
+    auto exponent_text = number.substr(marker + 1);
+    if (exponent_text.starts_with('+')) {
+        exponent_text.remove_prefix(1);
+    }
+    const auto exponent = parse_integer<std::ptrdiff_t>(exponent_text);
+    if (!exponent) {
+        return std::nullopt;
+    }
+    const bool negative = number.starts_with('-');
+    const auto mantissa = number.substr(negative, marker - negative);
+    const auto first = mantissa.find_first_not_of("0.");
+    const auto last = mantissa.find_last_not_of("0.");
+    const auto dot = (std::min)(mantissa.find('.'), mantissa.size());
+    const auto digits = static_cast<std::ptrdiff_t>(last - first + 1) - (first < dot && dot < last);
+
+    // The point's position is relative to the first significant digit. Count
+    // digits after the shifted point, not after the point in the input.
+    const auto unshifted = static_cast<std::ptrdiff_t>(dot + (dot < first)) - static_cast<std::ptrdiff_t>(first);
+    if ((unshifted > 0 && *exponent > (std::numeric_limits<std::ptrdiff_t>::max)() - unshifted) ||
+        (unshifted < 0 && *exponent < (std::numeric_limits<std::ptrdiff_t>::min)() - unshifted)) {
+        return std::nullopt;
+    }
+    const auto point = unshifted + *exponent;
+    constexpr std::ptrdiff_t max_digits = decimal::max_digits;
+    if (digits > max_digits || point > max_digits || point < digits - max_digits) {
+        return std::nullopt;
+    }
+
+    std::array<char, max_digits + 3> fixed;
+    auto* out = fixed.data();
+    if (negative) {
+        *out++ = '-';
+    }
+    if (point <= 0) {
+        *out++ = '0';
+        *out++ = '.';
+        out = std::fill_n(out, -point, '0');
+    }
+    std::ptrdiff_t emitted = 0;
+    for (const char ch : mantissa.substr(first, last - first + 1)) {
+        if (ch != '.') {
+            *out++ = ch;
+            if (++emitted == point && emitted < digits) {
+                *out++ = '.';
+            }
+        }
+    }
+    if (point > digits) {
+        out = std::fill_n(out, point - digits, '0');
+    }
+    return decimal::try_parse(std::string_view(fixed.data(), static_cast<std::size_t>(out - fixed.data())));
+}
+
 std::string json_wire_sink::finish() && {
     if (spilled_) {
         return std::move(overflow_);

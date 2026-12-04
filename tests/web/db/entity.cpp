@@ -919,6 +919,93 @@ TEST(Ruvia, db_mariadb_reusing_a_savepoint_name_leaves_no_hidden_savepoint) {
         EXPECT_FALSE(transaction.active());
     });
 }
+
+TEST(Ruvia, db_mariadb_releasing_replaced_unicode_savepoint_does_not_leave_transaction_active_after_error) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    const peer_type::maria_reply held{.column_ = "", .status_ = 3};
+    const peer_type::maria_reply sort_key{.rows_ = {"ÉTAPE"}, .status_ = 3};
+    peer_type peer({held, sort_key, held, sort_key, held, sort_key, held,
+                       {.error_ = "duplicate key", .code_ = 1062, .sql_state_ = "23000"},
+                       {.column_ = ""}, {.rows_ = {"available"}}},
+        peer_type::after_startup::idle);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    config.pool_size_per_worker_ = 1;
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto handle = connected.db();
+        auto transaction = co_await handle.begin_transaction();
+        co_await transaction.savepoint("étape");
+        co_await transaction.savepoint("ÉTAPE");
+        co_await transaction.release_savepoint("ÉTAPE");
+        try {
+            (void)co_await transaction.execute("INSERT INTO records VALUES (1)");
+            ADD_FAILURE() << "the duplicate insert should fail";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.sql_state(), "23000");
+        }
+        EXPECT_FALSE(transaction.active());
+        if (transaction.active()) {
+            co_return;
+        }
+        const auto rows = co_await handle.query("SELECT v FROM records");
+        EXPECT_EQ(rows.size(), std::size_t{1});
+        if (!rows.empty()) {
+            EXPECT_EQ(rows.front()["v"].value(), "available");
+        }
+    });
+}
+
+TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer({{.column_ = "", .status_ = 3},
+                       {.rows_ = {"ÉTAPE"}, .status_ = 3, .hold_ = 1},
+                       {.column_ = "", .status_ = 3, .hold_ = 2},
+                       {.rows_ = {"clean"}}},
+        peer_type::after_startup::reaccept);
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+    config.pool_size_per_worker_ = 1;
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db();
+        auto transaction = co_await handle.begin_transaction();
+        task_scope replies(connected.worker());
+        const auto release_replies = [&]() -> task<void> {
+            // Each reply takes less than a second; the two together take
+            // longer. A fresh timeout on the second wait would accept it.
+            (void)co_await sleep_for(connected.worker(), 650ms);
+            peer.release_hold(1);
+            (void)co_await sleep_for(connected.worker(), 700ms);
+            peer.release_hold(2);
+        };
+        replies.spawn(release_replies());
+        try {
+            co_await transaction.savepoint("étape", {.timeout_ = 1s});
+            ADD_FAILURE() << "the savepoint must time out before its late reply";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::timeout);
+        }
+        co_await replies.join();
+        EXPECT_FALSE(transaction.active());
+        if (!transaction.active()) {
+            const auto rows = co_await handle.query("SELECT v FROM records");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front()["v"].value(), "clean");
+            }
+        }
+    });
+}
 #endif
 
 namespace db_transaction_timeout_test {

@@ -212,6 +212,10 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
                     return sse_parse_result(position, sse_parse_failure(sse_parse_error::event_limit_exceeded));
                 }
                 if (event_published_) {
+                    if (skip_line_feed_ && position < input.size() && input[position] == '\n') {
+                        ++position;
+                        skip_line_feed_ = false;
+                    }
                     return sse_parse_result(position, sse_event(event_type_.empty() ? sse_default_event_type : std::string_view(event_type_), data_, last_event_id_));
                 }
                 continue;

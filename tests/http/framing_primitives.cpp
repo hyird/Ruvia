@@ -227,6 +227,90 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(RuviaHpackInterop, rfc7541_never_indexed_literal_survives_forwarding) {
+    using namespace std::string_view_literals;
+
+    ruvia::hpack_decoder incoming;
+    ruvia::hpack_encoder outgoing(4096);
+    std::string relayed;
+    const auto forward = [&](std::string_view name, std::string_view value, bool never_index) {
+        outgoing.encode_field(relayed, name, value, never_index);
+        return true;
+    };
+
+    // RFC 7541 C.2.2 and C.2.3: ordinary non-indexed and never-indexed differ.
+    ASSERT_EQ(incoming.decode("\x04\x0c/sample/path"sv, [](std::string_view name, std::string_view value, bool never_index) {
+        EXPECT_EQ(name, ":path");
+        EXPECT_EQ(value, "/sample/path");
+        EXPECT_FALSE(never_index);
+        return true;
+    }),
+        ruvia::hpack_decode_status::accepted);
+
+    constexpr auto literal =
+        "\x10\x08"
+        "password"
+        "\x06"
+        "secret"sv;
+    ASSERT_EQ(incoming.decode(literal.substr(0, 6), false, forward), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(incoming.decode(literal.substr(6), true, forward), ruvia::hpack_decode_status::accepted);
+    ASSERT_FALSE(relayed.empty());
+    EXPECT_EQ(static_cast<unsigned char>(relayed.front()) & 0xf0, 0x10);
+
+    ruvia::hpack_decoder peer;
+    std::vector<std::pair<std::string, std::string>> decoded;
+    EXPECT_EQ(peer.decode(relayed, [&](std::string_view name, std::string_view value) {
+        decoded.emplace_back(name, value);
+        return true;
+    }),
+        ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, (std::vector<std::pair<std::string, std::string>>{{"password", "secret"}}));
+}
+
+TEST(RuviaHpackInterop, rfc7541_huffman_blocks_share_table_after_rejection) {
+    using namespace std::string_view_literals;
+
+    // RFC 7541 C.4.1 through C.4.3 are consecutive requests on one context.
+    constexpr auto first = "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"sv;
+    constexpr auto second = "\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf"sv;
+    constexpr auto third = "\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf"sv;
+    using fields = std::vector<std::pair<std::string, std::string>>;
+    const fields first_request{{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "www.example.com"}};
+
+    ruvia::hpack_decoder decoder;
+    fields decoded;
+    const auto collect = [&](std::string_view name, std::string_view value) {
+        decoded.emplace_back(name, value);
+        return true;
+    };
+    ASSERT_EQ(decoder.decode(first.substr(0, 9), false, collect), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(decoder.decode(first.substr(9), true, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, first_request);
+
+    unsigned callbacks = 0;
+    const auto reject = [&](std::string_view, std::string_view) {
+        ++callbacks;
+        return false;
+    };
+    EXPECT_EQ(decoder.decode(second.substr(0, 1), false, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(decoder.decode(second.substr(1), false, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(decoder.decode(""sv, true, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(callbacks, 1U);
+
+    decoded.clear();
+    ASSERT_EQ(decoder.decode(third, collect), ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, (fields{{":method", "GET"}, {":scheme", "https"}, {":path", "/index.html"}, {":authority", "www.example.com"}, {"custom-key", "custom-value"}}));
+
+    decoder.reset();
+    decoded.clear();
+    // RFC 7541 C.3.1 encodes the same first request without Huffman coding.
+    EXPECT_EQ(decoder.decode("\x82\x86\x84\x41\x0f"
+                             "www.example.com"sv,
+                  collect),
+        ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded, first_request);
+}
+
 TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settings) {
     ruvia::hpack_encoder encoder(4096);
     std::string block;

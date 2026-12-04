@@ -1719,6 +1719,28 @@ TEST(Ruvia, sse_splits_data_on_cr_crlf_and_lf_never_emitting_raw_cr) {
     EXPECT_EQ(render({.data_ = "caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r\n"}), "data: caf\xc3\xa9\ndata: \xf0\x9f\x98\x80\ndata: \n\n");
 }
 
+TEST(Ruvia, sse_round_trips_utf8_and_preserves_field_spaces_and_empty_data_lines) {
+    using namespace std::string_view_literals;
+    const auto frame = ruvia::format_sse_message({
+        .data_ = "\xef\xbb\xbf  caf\xc3\xa9: \r\n\0\xf0\x9f\x98\x80\r"sv,
+        .event_ = " \xe2\x82\xac: update ",
+        .id_ = " \xf0\x9f\x98\x80 ",
+        .retry_ = std::chrono::milliseconds{120},
+    });
+    const std::string_view wire = frame;
+    const std::vector<parsed_event> expected{{
+        " \xe2\x82\xac: update ",
+        std::string("\xef\xbb\xbf  caf\xc3\xa9: \n\0\xf0\x9f\x98\x80\n"sv),
+        " \xf0\x9f\x98\x80 ",
+    }};
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::sse_parser parser;
+        EXPECT_EQ(parse_chunks(parser, {wire.substr(0, split), wire.substr(split)}), expected);
+        EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{120});
+    }
+}
+
 TEST(Ruvia, sse_rejects_newline_in_event_or_id_and_nul_in_id) {
     const auto throws_for = [](ruvia::sse_message message) {
         try {
@@ -1806,6 +1828,21 @@ TEST(Ruvia, sse_parser_returns_one_event_per_call_with_consumed_bytes) {
     const auto rest = parser.parse(input.substr(18));
     EXPECT_FALSE(rest.holds<ruvia::sse_event>());
     EXPECT_EQ(rest.consumed_bytes(), std::size_t{6});
+}
+
+TEST(Ruvia, sse_parser_consumes_a_complete_crlf_blank_line_before_returning) {
+    constexpr std::string_view wire = "data: first\r\n\r\ndata: second\n\n";
+    constexpr auto first_size = std::string_view("data: first\r\n\r\n").size();
+    for (const auto chunk : {wire, wire.substr(0, first_size - 1)}) {
+        SCOPED_TRACE(chunk.size());
+        ruvia::sse_parser parser;
+        const auto first = parser.parse(chunk);
+        const auto* event = first.get_if<ruvia::sse_event>();
+        ASSERT_NE(event, nullptr);
+        EXPECT_EQ(event->data(), "first");
+        EXPECT_EQ(first.consumed_bytes(), std::min(first_size, chunk.size()));
+        EXPECT_EQ(parse_chunks(parser, {wire.substr(first.consumed_bytes())}), (std::vector<parsed_event>{{"message", "second", ""}}));
+    }
 }
 
 TEST(Ruvia, sse_parser_ends_lines_at_crlf_lf_and_cr_across_chunks) {
@@ -1915,7 +1952,7 @@ TEST(Ruvia, sse_parser_bounds_utf8_replacement_in_buffered_fields) {
 
 TEST(Ruvia, sse_parser_finish_discards_an_incomplete_event) {
     ruvia::sse_parser parser;
-    EXPECT_EQ(parse_chunks(parser, {"id: 9\n\nretry: 50\ndata: pending\n", "data: partial"}), std::vector<parsed_event>{});
+    EXPECT_EQ(parse_chunks(parser, {"id: 9\n\nretry: 50\ndata: pending\n", "id: 10\nretry: 60"}), std::vector<parsed_event>{});
     parser.finish_input();
     EXPECT_EQ(parser.state(), ruvia::decoder_state::finished);
     EXPECT_EQ(parser.last_event_id(), "9");

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "client_support.h"
 #include "db_pool.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
@@ -158,6 +158,16 @@ task<detail::db_query_result<with_count>> db_transaction::query_plan_prepared(de
 
 namespace {
 
+// MariaDB compares savepoint names as system identifiers, not with the
+// connection collation. Since 11.5 the identifier collation preserves accents.
+// Both utf8mb3 collations use UCS-2 sort weights; converting those weights
+// back to UTF-8 lets their ASCII keys share the round-trip-free path below.
+constexpr std::string_view maria_savepoint_key_sql =
+    "SELECT CONVERT(CONVERT(COALESCE("
+    "/*M!110500 WEIGHT_STRING(name COLLATE utf8mb3_general1400_as_ci), */ "
+    "WEIGHT_STRING(name COLLATE utf8mb3_general_ci)) USING ucs2) USING utf8mb4) "
+    "FROM (SELECT CONVERT(? USING utf8mb3) AS name) AS savepoint_name LIMIT 1";
+
 void apply_savepoint_transition(std::vector<std::string>& savepoints, std::string name, auto sp_op, db_driver driver) {
     using op_type = decltype(sp_op);
     const bool maria = driver == db_driver::mariadb;
@@ -167,7 +177,7 @@ void apply_savepoint_transition(std::vector<std::string>& savepoints, std::strin
     }
     for (std::size_t i = savepoints.size(); i > 0; --i) {
         const auto& saved = savepoints[i - 1];
-        if (maria ? detail::client_ascii_equals_ignore_case(saved, name) : saved == name) {
+        if (saved == name) {
             if (sp_op == op_type::create) {
                 // MariaDB replaces the older savepoint without dropping the
                 // intervening savepoints. PostgreSQL keeps the older one.
@@ -200,15 +210,51 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
     auto& lease_value = operation.lease();
     const bool keep_on_failure = !lease_value.savepoints_.empty();
-    bool lease_kept = false;
+    bool lease_kept = true;
     try {
         if constexpr (exec_statement) {
+            auto driver = db_driver::unspecified;
+            std::optional<operation_options> savepoint_budget;
+            if (sp_op != savepoint_op::none) {
+                driver = detail::db_pool_driver(lease_value.client_);
+                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || keep_on_failure)) {
+                    if (std::ranges::any_of(savepoint_name, [](unsigned char ch) {
+                        return ch >= 0x80;
+                    })) {
+                        const operation_deadline deadline(linked.options().timeout_);
+                        std::vector<db_value> key_params;
+                        key_params.emplace_back(std::string_view(savepoint_name));
+                        savepoint_budget.emplace(detail::db_remaining_options(linked.options(), deadline));
+                        const auto keys = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+                            return client.query_on_transaction_slot(lease_value.slot_, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget, keep_on_failure, &lease_kept);
+                        });
+                        // No savepoint command has executed yet.
+                        lease_kept = true;
+                        savepoint_name.assign(keys.front()[std::size_t{0}].value().value());
+                        // Both waits share the original deadline. An interrupt
+                        // observed after this read must not retire a clean lease.
+                        if (savepoint_budget->stop_token_.stop_requested()) {
+                            throw db_error(backend_error_code::cancelled, std::nullopt, "database operation cancelled");
+                        }
+                        if (deadline.expired()) {
+                            throw db_error(backend_error_code::timeout, driver, "database operation timed out");
+                        }
+                        savepoint_budget->timeout_ = deadline.timeout();
+                    } else {
+                        for (char& ch : savepoint_name) {
+                            if (ch >= 'a' && ch <= 'z') {
+                                ch = static_cast<char>(ch - 'a' + 'A');
+                            }
+                        }
+                    }
+                }
+            }
             auto result_value = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.execute_on_transaction_slot(lease_value.slot_, std::move(sql), std::move(params), linked.options(), keep_on_failure, &lease_kept);
+                return client.execute_on_transaction_slot(lease_value.slot_, std::move(sql), std::move(params), savepoint_budget ? *savepoint_budget : linked.options(), keep_on_failure, &lease_kept);
             });
             if (sp_op != savepoint_op::none) {
                 try {
-                    apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, detail::db_pool_driver(lease_value.client_));
+                    apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, driver);
                 } catch (...) {
                     lease_value.abort();
                     throw;

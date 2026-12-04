@@ -825,6 +825,8 @@ template <typename view_type>
     return value;
 }
 
+[[nodiscard]] std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool nonzero_significand) noexcept;
+
 template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool allow_stringified_int64 = false>
 [[nodiscard]] std::optional<t_type> parse_json_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, bool* element_had_issue = nullptr);
 
@@ -1078,7 +1080,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         if (num_token.length_ == 0) {
             return std::nullopt;
         }
-        const auto parsed = decimal::try_parse(remaining.substr(0, num_token.length_));
+        const auto parsed = parse_json_fixed_decimal(remaining.substr(0, num_token.length_), num_token.nonzero_significand_);
         if (!parsed) {
             return std::nullopt;
         }

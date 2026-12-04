@@ -1641,7 +1641,7 @@ inline constexpr std::size_t http_imf_fixdate_size = 29;
 | --- | --- |
 | `http_imf_fixdate_size` | `29`：IMF-fixdate 的线上宽度，例如 `Sun, 06 Nov 1994 08:49:37 GMT`。 |
 | `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；结果是恰好 29 字节、不含结尾 NUL 的定长数组。时间戳无法表示（年份不在 `0000..9999`）时返回 `std::nullopt`。不依赖 C 运行库的时区设置。 |
-| `parse_http_date(value)` | 解析 HTTP-date 的三种形式：IMF-fixdate、过时的 RFC 850 格式与 asctime 格式（RFC 9110 §5.6.7，原 RFC 7231 §7.1.1.1）。格式错误返回 `std::nullopt`。 |
+| `parse_http_date(value)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。RFC 850 取不晚于当前时间加 50 年的最晚匹配日期，跨世纪同样适用。格式错误返回 `std::nullopt`。 |
 
 ---
 
@@ -3846,7 +3846,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `parse(input) &` | 消费输入直到下一个事件完整、流失败或输入耗尽。结果为 `decode_need_input`、`sse_event` 或 `sse_parse_failure`；`consumed_bytes()` 计数：直到完成事件的空行为止、直到导致失败的字段字节为止，或需要更多输入时为全部输入。调用方以未消费后缀再次调用。非 `active` 状态调用抛 `std::logic_error`。右值重载删除：返回的事件借用解析器，临时解析器会立即悬垂。 |
+| `parse(input) &` | 消费输入直到下一个事件完整、流失败或输入耗尽。结果为 `decode_need_input`、`sse_event` 或 `sse_parse_failure`；`consumed_bytes()` 计数：直到完成事件的空行为止（同一块中的 CRLF 计两个字节）、直到导致失败的字段字节为止，或需要更多输入时为全部输入。调用方以未消费后缀再次调用。非 `active` 状态调用抛 `std::logic_error`。右值重载删除：返回的事件借用解析器，临时解析器会立即悬垂。 |
 | `finish_input() noexcept` | 流结束：`active` 解析器丢弃未完成事件并进入 `finished`；其他状态无效果。 |
 | `reset() noexcept` | 唯一离开 `finished` / `failed` 的方式：开始新流，保留不超过 4 KiB 的缓冲容量。 |
 | `state()` | `active` / `finished` / `failed`。 |
@@ -4293,7 +4293,7 @@ struct http_client_ip_result final {
 | 符号 | 语义 |
 | --- | --- |
 | `http_forwarded_header_kind::auto_detect` | 按名称推断：`Forwarded` → `rfc7239_forwarded`，`X-Forwarded-For` → `comma_separated_list`，其余 → `single_ip`。 |
-| `http_forwarded_header_kind::rfc7239_forwarded` | RFC 7239 元素列表，读取每个元素的 `for=` 与 `proto=`（同一元素内重复参数使该参数失效）。 |
+| `http_forwarded_header_kind::rfc7239_forwarded` | RFC 7239 元素列表，解码引号中的 quoted-pair 后读取 `for=` 与 `proto=`（同一元素内重复参数使该参数失效）。 |
 | `http_forwarded_header_kind::comma_separated_list` | 逗号分隔的节点地址列表（`X-Forwarded-For` 形态）。 |
 | `http_forwarded_header_kind::single_ip` | 必须恰好一行、不含逗号的单个地址；地址属于受信代理时不采用。 |
 | `http_forwarded_header_spec` | 一个转发头名称与种类；接受视图、`const char*`、`const std::string&`（复制名称）或右值 `std::string&&`（零复制移入）。 |
@@ -8513,16 +8513,16 @@ public:
     void set_max_dynamic_table_size(hpack_table_size bytes);
 
     template <typename callback>
-        requires std::predicate<callback&, std::string_view, std::string_view>
+        requires detail::hpack_field_callback<callback>
     [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, callback&& callback_value);
     template <typename callback>
-        requires std::predicate<callback&, std::string_view, std::string_view>
+        requires detail::hpack_field_callback<callback>
     [[nodiscard]] hpack_decode_status decode(std::string_view fragment, bool end_headers, callback&& callback_value);
     template <typename bytes_type, typename callback>
-        requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view> && std::predicate<callback&, std::string_view, std::string_view>)
+        requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view> && detail::hpack_field_callback<callback>)
     [[nodiscard]] hpack_decode_status decode(bytes_type&& block, callback&& callback_value);
     template <typename callback>
-        requires std::predicate<callback&, std::string_view, std::string_view>
+        requires detail::hpack_field_callback<callback>
     [[nodiscard]] hpack_decode_status decode(std::string_view block, callback&& callback_value);
 };
 ```
@@ -8530,6 +8530,7 @@ public:
 有状态的 RFC 7541 解码器；只可移动。
 
 - `decode(block, callback)` / `decode(fragment, end_headers, callback)`：消费完整字段块或 CONTINUATION 分片，按顺序对每个字段调用 `callback(name, value)`，成功返回 `accepted`。名称与值视图只在该次回调期间有效，需保留时复制到自有存储。回调必须让本解码器的实现存活到 `decode()` 返回。
+  - 回调也可只接受 `callback(name, value, never_index)`。转发者使用该形式保留 RFC 7541 §6.2.3 的 never-indexed 标记；若回调允许两种形参，则继续使用两参数形式。
   - 回调返回 `false` 时停止当前字段块的后续回调，但仍解码完剩余字节以保持动态表同步，返回 `callback_rejected`，解码器仍可用。
   - 回调抛出异常时同样停止回调并解码完该块，再重抛该异常（即使继续解码本身也失败，回调异常仍优先传播）。
   - 同一实现上的嵌套 `decode()`（在回调中）抛 `std::logic_error`；不同解码器可以嵌套使用。
@@ -10507,7 +10508,7 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 | `parse_json<T>(std::string_view, model_parse_options = {})` | 拥有型解析：返回 `model_parse_result<T>`（所有字符串与动态 token 拥有独立存储；未知字段拒绝模式收集对象内**全部**未知字段路径） |
 | `parse_json_borrowed<T>(borrowed_text RUVIA_LIFETIMEBOUND, model_parse_options = {})` | 零拷贝解析：未转义 `ruvia::string` 与动态 `json_value` / `json_object` 直接借用输入缓冲区切片（编译期拒绝右值临时 `std::string`） |
 | `from_json<Model>(const json_value& \| const json_object&, options)` | 从动态 JSON token 解析声明式模型 |
-| `json_value::get<T>()`、`json_value::get<T>(field)`、`json_object::get<T>(field)` | 类型化提取任意模型字段类型（含嵌套 `RUVIA_MODEL` 并执行校验规则） |
+| `json_value::get<T>()`、`json_value::get<T>(field)`、`json_object::get<T>(field)` | 类型化提取模型字段类型（含嵌套 `RUVIA_MODEL` 并执行校验规则）；`decimal` 可精确提取可表示的指数形式 JSON 数字，不经浮点转换。 |
 
 ### 14.7 `"ruvia/model_form.h"`
 <a id="api-model-form-h"></a>

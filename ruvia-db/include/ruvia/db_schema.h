@@ -98,7 +98,7 @@ struct db_entity_table_options final {
 
 namespace detail {
 
-[[nodiscard]] std::string db_constraint_name(std::string_view table, std::string_view relation, std::string_view suffix);
+[[nodiscard]] std::string db_constraint_name(std::string_view table, std::string_view relation, std::string_view suffix, db_driver driver);
 
 template <typename column_type>
 [[nodiscard]] db_type_definition entity_column_type() {
@@ -218,7 +218,7 @@ void populate_entity_table(table_type& table_value, const options_type& options,
     // Constraints borrow their names, so the reserve keeps these strings in place.
     generated_names.reserve(1 + std::tuple_size_v<typename entity_type::relations_type> * 2);
     if (!primary.empty()) {
-        const auto& pkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), {}, "pkey"));
+        const auto& pkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), {}, "pkey", driver));
         constraint_item_type pk{};
         pk.name_ = pkey_name;
         pk.kind_ = db_constraint_kind::primary_key;
@@ -230,7 +230,7 @@ void populate_entity_table(table_type& table_value, const options_type& options,
             validate_db_relation<entity_type, r_type>();
             using mapping_type = db_relation_mapping<entity_type, r_type>;
             using target_type = typename r_type::target_entity_type;
-            const auto& fkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "fkey"));
+            const auto& fkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "fkey", driver));
             constraint_item_type fk{};
             fk.name_ = fkey_name;
             fk.kind_ = db_constraint_kind::foreign_key;
@@ -244,7 +244,7 @@ void populate_entity_table(table_type& table_value, const options_type& options,
             });
             table_value.constraints_.push_back(std::move(fk));
             if constexpr (r_type::kind == db_relation_kind::one_to_one) {
-                const auto& key_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "key"));
+                const auto& key_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "key", driver));
                 constraint_item_type uq{};
                 uq.name_ = key_name;
                 uq.kind_ = db_constraint_kind::unique;
@@ -433,9 +433,10 @@ void db_schema_clauses<derived_type>::create_relation_tables() {
             db_table_definition table_value{.name_ = m_type::table_name()};
             table_value.columns_.reserve(std::tuple_size_v<typename m_type::source_columns_type> + std::tuple_size_v<typename m_type::target_columns_type>);
             table_value.constraints_.reserve(3U);
-            const auto owner_fk_name = detail::db_constraint_name(m_type::table_name(), {}, "owner_fkey");
-            const auto inverse_fk_name = detail::db_constraint_name(m_type::table_name(), {}, "inverse_fkey");
-            const auto pkey_name = detail::db_constraint_name(m_type::table_name(), {}, "pkey");
+            const auto driver = target_schema().driver();
+            const auto owner_fk_name = detail::db_constraint_name(m_type::table_name(), {}, "owner_fkey", driver);
+            const auto inverse_fk_name = detail::db_constraint_name(m_type::table_name(), {}, "inverse_fkey", driver);
+            const auto pkey_name = detail::db_constraint_name(m_type::table_name(), {}, "pkey", driver);
             const auto add_side = [&]<typename referenced_entity_type, typename columns_type>(const std::string& fk_name) {
                 db_schema_constraint fk{.name_ = fk_name, .kind_ = db_constraint_kind::foreign_key, .referenced_table_ = referenced_entity_type::table_name()};
                 constexpr std::size_t side_count = std::tuple_size_v<columns_type>;

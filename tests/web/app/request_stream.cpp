@@ -2223,32 +2223,76 @@ TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_tra
         ruvia::http_client multiplexed(attachment.loop(), {.base_url_ = origin, .versions_ = {.http1_ = false, .http2_ = true}});
 #endif
         ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& request) -> ruvia::task<void> {
-            if (request.request().path() == "/source" || request.request().path() == "/source-fixed" || request.request().path() == "/source-fixed-trailers") {
-                const bool fixed = request.request().path() != "/source";
-                const bool trailing_fixed = request.request().path() == "/source-fixed-trailers";
+            const auto path = request.request().path();
+            if (path == "/source" || path == "/source-fixed" || path == "/source-fixed-trailers") {
+                const bool fixed = path != "/source";
+                const bool trailing_fixed = path == "/source-fixed-trailers";
                 static const std::array headers{
                     ruvia::http_header_view{"x-end-to-end", "retained"},
                     ruvia::http_header_view{"connection", "x-private"},
                     ruvia::http_header_view{"x-private", "removed"},
                     ruvia::http_header_view{"content-length", "14"},
                 };
-                static const std::array multiplexed_headers{ruvia::http_header_view{"content-length", "14"}};
-                const auto fields = trailing_fixed ? std::span(multiplexed_headers).first(1) : std::span(headers).first(fixed ? 4 : 3);
-                (void)co_await request.stream({.status_ = ruvia::http_status::created, .headers_ = fields}).commit();
-                co_await request.stream().write("forwarded-body");
-                const std::array trailers{ruvia::http_header_view{"x-checksum", "complete"}};
-                co_await request.stream().finish(std::span(trailers).first(fixed && !trailing_fixed ? 0 : 1));
+                static const std::array multiplexed_headers{ruvia::http_header_view{"content-length", "14"}, ruvia::http_header_view{"trailer", "x-checksum"}};
+                const auto fields = trailing_fixed ? std::span<const ruvia::http_header_view>(multiplexed_headers) : std::span(headers).first(fixed ? 4 : 3);
+                if (!fixed) {
+                    request.policy().header("trailer", "x-checksum, x-private, x-complete");
+                }
+                const auto committed = co_await request.stream({.status_ = ruvia::http_status::created, .headers_ = fields}).commit();
+                if (committed == ruvia::stream_commit_result::body) {
+                    co_await request.stream().write("forwarded-body");
+                    const std::array trailers{
+                        ruvia::http_header_view{"x-checksum", "complete"},
+                        ruvia::http_header_view{"x-private", "internal-trailer"},
+                        ruvia::http_header_view{"x-complete", "yes"},
+                    };
+                    const auto trailer_count = fixed ? static_cast<std::size_t>(trailing_fixed) : trailers.size();
+                    co_await request.stream().finish(std::span(trailers).first(trailer_count));
+                }
+            } else if (path == "/source-empty" || path == "/source-conditional") {
+                request.policy().header("cache-control", "no-transform");
+                if (path == "/source-empty") {
+                    (void)co_await request.stream({.status_ = ruvia::http_status::no_content}).commit();
+                } else {
+                    const std::array fields{ruvia::http_header_view{"etag", "\"fixed\""}, ruvia::http_header_view{"content-length", "14"}};
+                    if (request.request().header("if-none-match") == "\"fixed\"") {
+                        (void)co_await request.stream({.status_ = ruvia::http_status::not_modified, .headers_ = fields}).commit();
+                    } else {
+                        (void)co_await request.stream({.headers_ = fields}).commit();
+                        co_await request.stream().write("forwarded-body");
+                        co_await request.stream().finish();
+                    }
+                }
             } else {
 #ifdef RUVIA_ENABLE_HTTP2
-                if (request.request().path() == "/proxy-multiplexed") {
+                if (path == "/proxy-multiplexed") {
                     auto response = co_await multiplexed.ref().get("/source-fixed-trailers").send();
                     EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
                     co_await response.pipe_to(request);
                     co_return;
                 }
 #endif
-                auto response = co_await upstream.ref().get(request.request().path() == "/proxy-fixed" ? "/source-fixed" : "/source").send();
+                std::string_view source_path = "/source";
+                if (path == "/proxy-fixed") {
+                    source_path = "/source-fixed";
+                } else if (path == "/proxy-empty") {
+                    source_path = "/source-empty";
+                } else if (path == "/proxy-conditional") {
+                    source_path = "/source-conditional";
+                }
+                auto source = request.request().known_method() == ruvia::http_known_method::head ? upstream.ref().head("/source-fixed") : upstream.ref().get(source_path);
+                if (auto condition = request.request().header("if-none-match")) {
+                    source.header("if-none-match", *condition);
+                }
+                auto response = co_await std::move(source).send();
+                if (path != "/proxy") {
+                    EXPECT_TRUE(response.connection_info().reused_);
+                }
+                if (path == "/proxy") {
+                    EXPECT_EQ(response.header("trailer"), "x-checksum, x-private, x-complete");
+                }
                 co_await response.pipe_to(request);
+                EXPECT_FALSE(co_await response.body().read());
             }
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
@@ -2260,13 +2304,13 @@ TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_tra
             EXPECT_EQ(response.status(), ruvia::http_status::created);
             EXPECT_EQ(response.header("x-end-to-end").value_or(""), "retained");
             EXPECT_FALSE(response.header("x-private").has_value());
+            EXPECT_EQ(response.header("trailer"), "x-checksum, x-complete");
             const auto body = co_await response.collect_body();
             EXPECT_EQ(body.text(), "forwarded-body");
-            EXPECT_EQ(response.trailers().size(), 1U);
-            if (!response.trailers().empty()) {
-                EXPECT_EQ(response.trailers().front().name(), "x-checksum");
-                EXPECT_EQ(response.trailers().front().value(), "complete");
-            }
+            EXPECT_EQ(response.trailers().size(), 2U);
+            EXPECT_EQ(response.trailer("x-checksum"), "complete");
+            EXPECT_EQ(response.trailer("x-complete"), "yes");
+            EXPECT_FALSE(response.trailer("x-private"));
             auto fixed = co_await downstream.ref().get("/proxy-fixed").send();
             EXPECT_EQ(fixed.status(), ruvia::http_status::created);
             EXPECT_EQ(fixed.content_length(), 14U);
@@ -2276,9 +2320,31 @@ TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_tra
             const auto fixed_body = co_await fixed.collect_body();
             EXPECT_EQ(fixed_body.text(), "forwarded-body");
             EXPECT_TRUE(fixed.trailers().empty());
+            auto head = co_await downstream.ref().head("/proxy-fixed").send();
+            EXPECT_EQ(head.status(), ruvia::http_status::created);
+            EXPECT_EQ(head.content_length(), 14U);
+            EXPECT_FALSE(head.header("transfer-encoding"));
+            EXPECT_TRUE((co_await head.collect_body()).empty());
+            EXPECT_TRUE(head.trailers().empty());
+            auto empty = co_await downstream.ref().get("/proxy-empty").send();
+            EXPECT_EQ(empty.status(), ruvia::http_status::no_content);
+            EXPECT_EQ(empty.header("cache-control"), "no-transform");
+            EXPECT_FALSE(empty.header("content-length"));
+            EXPECT_FALSE(empty.header("transfer-encoding"));
+            EXPECT_TRUE((co_await empty.collect_body()).empty());
+            EXPECT_TRUE(empty.trailers().empty());
+            auto conditional = co_await downstream.ref().get("/proxy-conditional").header("if-none-match", "\"fixed\"").send();
+            EXPECT_EQ(conditional.status(), ruvia::http_status::not_modified);
+            EXPECT_EQ(conditional.header("cache-control"), "no-transform");
+            EXPECT_EQ(conditional.header("etag"), "\"fixed\"");
+            EXPECT_EQ(conditional.content_length(), 14U);
+            EXPECT_FALSE(conditional.header("transfer-encoding"));
+            EXPECT_TRUE((co_await conditional.collect_body()).empty());
+            EXPECT_TRUE(conditional.trailers().empty());
 #ifdef RUVIA_ENABLE_HTTP2
             auto trailing = co_await downstream.ref().get("/proxy-multiplexed").send();
             EXPECT_FALSE(trailing.content_length());
+            EXPECT_EQ(trailing.header("trailer"), "x-checksum");
             EXPECT_EQ(trailing.framing(), ruvia::http_client_response_framing::chunked);
             const auto trailing_body = co_await trailing.collect_body();
             EXPECT_EQ(trailing_body.text(), "forwarded-body");
@@ -2292,6 +2358,81 @@ TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_tra
 #ifdef RUVIA_ENABLE_HTTP2
         co_await multiplexed.shutdown();
 #endif
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
+TEST(Ruvia, response_pipe_to_request_stream_respects_no_transform) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    ruvia::test::tcp_port_reservation port(io);
+    constexpr std::string_view gzip_body("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\xc8\x49\xcc\xcc\x53\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\x67\x92\xf0\x38\x14\x00\x00\x00", 40);
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client upstream(attachment.loop(), {.base_url_ = origin, .versions_ = {.http2_ = false}});
+        ruvia::http_client downstream(attachment.loop(), {.base_url_ = origin, .decode_content_ = false, .versions_ = {.http2_ = false}});
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& request) -> ruvia::task<void> {
+            const auto path = request.request().path();
+            if (path == "/source") {
+                auto response = request.body(gzip_body);
+                response.header("cache-control", "public, no-transform");
+                response.header("content-encoding", "gzip");
+                request.respond(std::move(response));
+                co_return;
+            }
+            auto source = upstream.ref().get("/source").header("accept-encoding", "gzip");
+            if (path == "/proxy-raw") {
+                source.configure({.decode_content_ = false});
+            }
+            auto response = co_await std::move(source).send();
+            if (path == "/proxy-after-taking-headers") {
+                (void)std::move(response).take_headers();
+            }
+            try {
+                co_await response.pipe_to(request);
+            } catch (const std::logic_error& error) {
+                EXPECT_NE(std::string_view(error.what()).find("decode_content_ = false"), std::string_view::npos);
+                auto fallback = request.text("upstream data unavailable without transformation");
+                fallback.status(ruvia::http_status::bad_gateway);
+                request.respond(std::move(fallback));
+            }
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            for (const auto path : {"/proxy", "/proxy-after-taking-headers"}) {
+                auto rejected = co_await downstream.ref().get(path).header("accept-encoding", "gzip").send();
+                EXPECT_EQ(rejected.status(), ruvia::http_status::bad_gateway);
+                const auto body = co_await rejected.collect_body();
+                EXPECT_EQ(body.text(), "upstream data unavailable without transformation");
+            }
+            auto raw = co_await downstream.ref().get("/proxy-raw").header("accept-encoding", "gzip").send();
+            EXPECT_EQ(raw.status(), ruvia::http_status::ok);
+            EXPECT_EQ(raw.header("cache-control"), "public, no-transform");
+            EXPECT_EQ(raw.header("content-encoding"), "gzip");
+            const auto raw_body = co_await raw.collect_body();
+            EXPECT_EQ(raw_body.text(), gzip_body);
+            auto head = co_await downstream.ref().head("/proxy").header("accept-encoding", "gzip").send();
+            EXPECT_EQ(head.status(), ruvia::http_status::ok);
+            EXPECT_EQ(head.header("cache-control"), "public, no-transform");
+            EXPECT_TRUE((co_await head.collect_body()).empty());
+            auto endpoint = co_await upstream.ref().get("/source").header("accept-encoding", "gzip").send();
+            EXPECT_FALSE(endpoint.header("content-encoding"));
+            const auto decoded = co_await endpoint.collect_body();
+            EXPECT_EQ(decoded.text(), "plain representation");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await downstream.shutdown();
+        co_await upstream.shutdown();
         co_await server.shutdown();
         attachment.request_stop();
         if (failure) {

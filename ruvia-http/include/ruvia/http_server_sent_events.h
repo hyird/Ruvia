@@ -20,6 +20,7 @@ struct sse_message final {
     // Absence emits no data field, so an event/id/retry-only block does not
     // dispatch a MessageEvent. A present empty value emits `data:` and therefore
     // dispatches one event whose data is empty.
+    // CR, LF and CRLF in data separate lines; a final empty line is preserved.
     std::optional<::ruvia::borrowed_text> data_{};
     ::ruvia::borrowed_text event_{};
     std::optional<::ruvia::borrowed_text> id_{};
@@ -56,7 +57,7 @@ public:
     [[nodiscard]] constexpr std::string_view type() const noexcept {
         return type_;
     }
-    // The data lines joined by LF, without a trailing LF.
+    // The data lines joined by LF.
     [[nodiscard]] constexpr std::string_view data() const noexcept {
         return data_;
     }
@@ -80,8 +81,10 @@ private:
 using sse_parse_failure = decode_failure<sse_parse_error>;
 
 // One parse() outcome. consumed_bytes() counts the input the parser took:
-// through the blank line that completed the event, up to the field bytes that
-// failed the stream, or all of it when more input is needed.
+// through the blank line that completed the event (including both CRLF bytes
+// if available; a split LF is consumed with the next chunk),
+// up to the field bytes that failed the stream, or all of it when more input
+// is needed.
 using sse_parse_result = decode_step<decode_need_input, sse_event, sse_parse_failure>;
 
 // Sans-I/O text/event-stream parser (WHATWG HTML, "Parsing an event stream")
@@ -178,7 +181,7 @@ private:
     bool event_id_pending_{false};
     // The views of the last returned event still borrow data_ and event_type_.
     bool event_published_{false};
-    // The previous input ended in CR: an LF opening the next one belongs to it.
+    // The last line ended in CR: a following LF belongs to that same line.
     bool skip_line_feed_{false};
     // Leading BOM bytes matched so far while the stream start is unsettled.
     std::uint8_t bom_matched_{0};

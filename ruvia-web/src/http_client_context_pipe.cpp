@@ -49,7 +49,43 @@ detail::http_client_response_state& require_response_body_state(detail::http_cli
     return *state_value;
 }
 
+// Trailer names describe the outgoing trailer section. Reannounce only the
+// names that can survive forwarding, leaving the writer to drop the field
+// when the selected framing cannot carry trailers (RFC 9110 §6.6.2, §7.6.1).
+void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, bool& announced) {
+    std::string_view prefix;
+    std::string filtered;
+    bool gap = false;
+    bool valid = true;
+    http_visit_comma_separated_quoted_field_items(value, [&](std::string_view name) {
+        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated)) {
+            gap = !prefix.empty();
+        } else if (!is_valid_http_header_name(name)) {
+            valid = false;
+        } else if (prefix.empty()) {
+            prefix = name;
+        } else if (gap) {
+            if (filtered.empty()) {
+                filtered.assign(prefix);
+            }
+            filtered.append(", ").append(name);
+        } else {
+            prefix = value.substr(static_cast<std::size_t>(prefix.data() - value.data()), static_cast<std::size_t>(name.data() + name.size() - prefix.data()));
+        }
+        return valid;
+    });
+    if (valid && !prefix.empty()) {
+        headers.header("trailer", filtered.empty() ? prefix : std::string_view(filtered), {.mode_ = announced ? http_response_header_mode::append : http_response_header_mode::replace});
+        announced = true;
+    }
+}
+
 void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output) {
+    const auto status = state.status_.status();
+    const auto body_plan = plan_http_response_body(output.request_method_, status);
+    if (state.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
+        throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
+    }
     auto& head = detail::context_access::mutable_stream_head(output.context_);
     const auto fields = std::span<const http_header>(state.headers_);
     const auto nominated = parse_http_connection_nominated_fields(fields);
@@ -66,6 +102,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     }
     bool saw_content_length = false;
     bool saw_transfer_encoding = false;
+    bool announced_trailers = false;
     for (auto field = fields.begin(); field != fields.end(); ++field) {
         const auto name = field->name();
         if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
@@ -75,6 +112,12 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         if (name.size() == std::string_view("transfer-encoding").size() && http_ascii_equals_ignore_case(name, "transfer-encoding")) {
             saw_transfer_encoding = true;
         }
+        if (http_ascii_equals_ignore_case(name, "trailer")) {
+            if (!nominated.contains(name)) {
+                announce_forwarded_trailers(staged, field->value(), nominated, announced_trailers);
+            }
+            continue;
+        }
         if (!is_http_hop_by_hop_or_nominated_field(name, nominated)) {
             const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
                 return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
@@ -82,8 +125,6 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             staged.header(name, field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
         }
     }
-    const auto status = state.status_.status();
-    const auto body_plan = plan_http_response_body(output.request_method_, status);
     std::optional<std::uint64_t> length;
     if (body_plan.explicit_content_length_allowed()) {
         if (state.request_method_ == http_known_method::head && !body_plan.body_suppressed()) {

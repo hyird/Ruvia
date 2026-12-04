@@ -38,8 +38,7 @@ namespace {
     return node_value;
 }
 
-[[nodiscard]] std::optional<http_scheme> parse_forwarded_http_scheme(std::string_view token) noexcept {
-    token = http_trim_quoted_field_value(http_trim_ows(token));
+[[nodiscard]] std::optional<http_scheme> parse_http_scheme_name(std::string_view token) noexcept {
     if (http_ascii_equals_ignore_case(token, "http")) {
         return http_scheme::http;
     }
@@ -47,6 +46,10 @@ namespace {
         return http_scheme::https;
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<http_scheme> parse_forwarded_http_scheme(std::string_view token) noexcept {
+    return parse_http_scheme_name(http_trim_quoted_field_value(http_trim_ows(token)));
 }
 
 struct forwarded_hop final {
@@ -66,6 +69,93 @@ struct forwarded_hop final {
     return parsed->normalized_ipv4();
 }
 
+[[nodiscard]] bool has_forwarded_quoted_pair(std::string_view value) noexcept {
+    return value.starts_with('"') && value.find('\\') != std::string_view::npos;
+}
+
+[[nodiscard]] std::optional<http_scheme> parse_rfc7239_scheme(std::string_view value) noexcept {
+    if (!has_forwarded_quoted_pair(value)) {
+        return parse_forwarded_http_scheme(value);
+    }
+    http_quoted_string_cursor cursor(value);
+    std::array<char, std::string_view("https").size()> name;
+    std::size_t size = 0;
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        if (size == name.size()) {
+            return std::nullopt;
+        }
+        name[size++] = static_cast<char>(byte);
+    }
+    return cursor.closed() && cursor.consumed() == value.size()
+        ? parse_http_scheme_name({name.data(), size})
+        : std::nullopt;
+}
+
+[[nodiscard]] bool consume_rfc7239_node_port(http_quoted_string_cursor& cursor) noexcept {
+    unsigned char byte = 0;
+    if (!cursor.next(byte)) {
+        return false;
+    }
+    if (byte == '_') {
+        // An obfuscated port is not length-limited. Validate it in place.
+        bool nonempty = false;
+        while (cursor.next(byte)) {
+            if (!((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+                    (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-')) {
+                return false;
+            }
+            nonempty = true;
+        }
+        return nonempty;
+    }
+    std::size_t digits = 0;
+    do {
+        if (byte < '0' || byte > '9' || ++digits > 5) {
+            return false;
+        }
+    } while (cursor.next(byte));
+    return true;
+}
+
+[[nodiscard]] std::optional<ip_address> parse_rfc7239_node_address(std::string_view value) noexcept {
+    if (!has_forwarded_quoted_pair(value)) {
+        return parse_hop_address(value);
+    }
+    // RFC 7239 §§5.2 and 6: interpret the node grammar after unescaping.
+    http_quoted_string_cursor cursor(value);
+    unsigned char byte = 0;
+    bool has_byte = cursor.next(byte);
+    const bool ipv6 = has_byte && byte == '[';
+    if (ipv6) {
+        has_byte = cursor.next(byte);
+    }
+    std::array<char, ip_address::max_text_size> address;
+    std::size_t size = 0;
+    while (has_byte && byte != (ipv6 ? ']' : ':')) {
+        if (size == address.size() || byte == '%') {
+            return std::nullopt;
+        }
+        address[size++] = static_cast<char>(byte);
+        has_byte = cursor.next(byte);
+    }
+    if (ipv6) {
+        if (!has_byte) {
+            return std::nullopt;
+        }
+        has_byte = cursor.next(byte);
+    }
+    if ((has_byte && (byte != ':' || !consume_rfc7239_node_port(cursor))) ||
+        !cursor.closed() || cursor.consumed() != value.size()) {
+        return std::nullopt;
+    }
+    const auto parsed = ip_address::try_parse({address.data(), size});
+    if (!parsed || (parsed->family() == ip_address_family::ipv6) != ipv6) {
+        return std::nullopt;
+    }
+    return parsed->normalized_ipv4();
+}
+
 [[nodiscard]] forwarded_hop parse_rfc7239_element(std::string_view element) noexcept {
     forwarded_hop hop{};
     bool saw_for = false;
@@ -76,14 +166,14 @@ struct forwarded_hop final {
                 hop.address_.reset();
             } else {
                 saw_for = true;
-                hop.address_ = parse_hop_address(value);
+                hop.address_ = parse_rfc7239_node_address(value);
             }
         } else if (http_ascii_equals_ignore_case(name, "proto")) {
             if (saw_proto) {
                 hop.scheme_.reset();
             } else {
                 saw_proto = true;
-                hop.scheme_ = parse_forwarded_http_scheme(value);
+                hop.scheme_ = parse_rfc7239_scheme(value);
             }
         }
         return true;

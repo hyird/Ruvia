@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -1999,6 +2000,30 @@ TEST(Ruvia, parse_http_date_imf_fixdate) {
     EXPECT_TRUE(t.has_value());
     EXPECT_EQ(static_cast<long long>(*t), 784111777LL);
     EXPECT_TRUE(!ruvia::parse_http_date("not a date").has_value());
+}
+
+TEST(Ruvia, parse_http_date_rfc850_uses_a_rolling_century) {
+    using namespace std::chrono;
+    const auto now = std::time(nullptr);
+    ASSERT_NE(now, std::time_t{-1});
+    const auto current_year = year_month_day{floor<days>(sys_seconds{seconds{now}})}.year();
+    constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    for (const auto offset : {48, 52}) {
+        const auto wire_year = current_year + years{offset};
+        const auto expected_year = offset > 50 ? wire_year - years{100} : wire_year;
+        const auto date = sys_days{expected_year / January / 1};
+        const auto unix_seconds = duration_cast<seconds>(date.time_since_epoch()).count();
+        if (!std::in_range<std::time_t>(unix_seconds)) {
+            continue;
+        }
+        const int short_year = static_cast<int>(wire_year) % 100;
+        std::string wire(weekdays[weekday{date}.c_encoding()]);
+        wire.append(", 01-Jan-");
+        wire.push_back(static_cast<char>('0' + short_year / 10));
+        wire.push_back(static_cast<char>('0' + short_year % 10));
+        wire.append(" 00:00:00 GMT");
+        EXPECT_EQ(ruvia::parse_http_date(wire), static_cast<std::time_t>(unix_seconds)) << wire;
+    }
 }
 
 TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {

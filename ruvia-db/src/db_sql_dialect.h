@@ -102,12 +102,16 @@ inline constexpr db_dialect_policy mariadb_dialect_policy{
     return driver == db_driver::postgresql ? postgresql_dialect_policy : mariadb_dialect_policy;
 }
 
+[[nodiscard]] constexpr std::size_t db_identifier_length_limit(db_driver driver) noexcept {
+    return driver == db_driver::postgresql ? 63U : 64U;
+}
+
 // MariaDB limits identifiers to 64 characters and PostgreSQL to 63 bytes
 // (NAMEDATALEN - 1). Counting characters requires well-formed UTF-8, so an
 // ill-formed MariaDB name is rejected rather than measured by guesswork.
 [[nodiscard]] inline bool fits_db_identifier_limit(std::string_view name, db_driver driver) noexcept {
     if (driver == db_driver::postgresql) {
-        return name.size() <= 63;
+        return name.size() <= db_identifier_length_limit(driver);
     }
     std::size_t characters = 0;
     for (std::size_t i = 0; i < name.size(); ++characters) {
@@ -121,7 +125,7 @@ inline constexpr db_dialect_policy mariadb_dialect_policy{
         }
         i += sequence.length_;
     }
-    return characters <= 64;
+    return characters <= db_identifier_length_limit(driver);
 }
 
 inline void validate_db_identifier(std::string_view name, db_driver driver) {
@@ -246,7 +250,8 @@ inline void append_db_literal(std::string& output, const db_value& value, db_dri
 }
 
 enum class db_sql_type_usage : std::uint8_t { column,
-    cast };
+    cast,
+    schema_column };
 
 void append_db_expression(std::string& output, const db_expr& expression, db_driver driver);
 
@@ -271,7 +276,12 @@ inline void append_db_type_name(std::string& output, db_data_type type, std::str
     if ((precision != 0 || scale != 0) && type != db_data_type::numeric) {
         throw std::invalid_argument("precision and scale require NUMERIC");
     }
-    if (scale > precision || precision > policy.max_numeric_precision_) {
+    const bool pg_schema_column = usage == db_sql_type_usage::schema_column && policy.supports_pg_extensions_;
+    const bool maria_schema_column = usage == db_sql_type_usage::schema_column && !policy.supports_pg_extensions_;
+    // PostgreSQL 15+ permits a positive scale larger than the precision.
+    // MariaDB limits DECIMAL scale separately from its precision limit.
+    const auto max_scale = pg_schema_column && precision != 0 ? policy.max_numeric_precision_ : precision;
+    if (precision > policy.max_numeric_precision_ || scale > max_scale || (maria_schema_column && scale > 38U)) {
         throw std::invalid_argument("invalid database numeric precision or scale");
     }
     const bool maria_cast = !policy.supports_pg_extensions_ && usage == db_sql_type_usage::cast;
@@ -297,7 +307,8 @@ inline void append_db_type_name(std::string& output, db_data_type type, std::str
             output += maria_cast ? "SIGNED" : "BIGINT";
             break;
         case db_data_type::real:
-            output += maria_cast ? "DOUBLE" : "REAL";
+            // MariaDB REAL is DOUBLE unless REAL_AS_FLOAT is enabled.
+            output += maria_cast ? "DOUBLE" : (maria_schema_column ? "FLOAT" : "REAL");
             break;
         case db_data_type::double_:
             output += policy.double_type_;
