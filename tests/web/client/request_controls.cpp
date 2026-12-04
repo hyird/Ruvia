@@ -995,6 +995,81 @@ TEST(Ruvia, http1_client_redirect_rejects_repeated_location) {
     EXPECT_EQ(observed.payload_.find("GET /second"), std::string::npos);
 }
 
+TEST(Ruvia, http1_client_see_other_keeps_head_and_retrieves_get_content) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    asio::ip::tcp::socket socket(io);
+    ruvia::worker_signal peer_finished(loop.worker());
+    bool peer_done = false;
+    std::exception_ptr peer_failure;
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+
+    constexpr std::string_view note = R"(<a href="/summary">See other</a>)";
+    constexpr std::string_view summary = "a summary";
+    const auto redirect = "HTTP/1.1 303 See Other\r\nLocation: /summary\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(note.size()) + "\r\nConnection: close\r\n\r\n";
+    const auto terminal = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"summary-v1\"\r\nContent-Length: " + std::to_string(summary.size()) + "\r\nConnection: close\r\n\r\n";
+    const auto reply = [&](std::string_view request_line, const std::string& fields, std::string_view content) -> asio::awaitable<void> {
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        std::string request;
+        co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        EXPECT_EQ(std::string_view(request).substr(0, request.find("\r\n")), request_line);
+        const std::array<asio::const_buffer, 2> buffers{asio::buffer(fields), asio::buffer(content)};
+        co_await asio::async_write(socket, buffers, asio::use_awaitable);
+        socket.close();
+    };
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await reply("HEAD /start HTTP/1.1", redirect, {});
+        co_await reply("HEAD /summary HTTP/1.1", terminal, {});
+        co_await reply("GET /start HTTP/1.1", redirect, note);
+        co_await reply("GET /summary HTTP/1.1", terminal, summary);
+    };
+    asio::co_spawn(io, serve(), [&](std::exception_ptr failure) {
+        peer_failure = failure;
+        peer_done = true;
+        peer_finished.notify();
+    });
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_client client(loop, {.base_url_ = url, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            // RFC 9110 §15.4.4 permits either retrieval method. The client
+            // keeps HEAD for HEAD and uses GET for GET; §9.3.2 excludes
+            // content from both HEAD responses without losing their metadata.
+            for (const bool head : {true, false}) {
+                SCOPED_TRACE(head ? "HEAD" : "GET");
+                auto request = head ? client.ref().head("/start") : client.ref().get("/start");
+                auto response = co_await std::move(request).send();
+                EXPECT_EQ(response.status(), ruvia::http_status::ok);
+                EXPECT_EQ(response.header("Content-Type"), "text/plain");
+                EXPECT_EQ(response.header("Content-Length"), std::to_string(summary.size()));
+                EXPECT_EQ(response.header("ETag"), "\"summary-v1\"");
+                EXPECT_FALSE(response.header("Location").has_value());
+                const auto body = co_await response.collect_body();
+                EXPECT_EQ(body.text(), head ? std::string_view{} : summary);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        std::error_code ignored;
+        peer.close(ignored);
+        socket.close(ignored);
+        while (!peer_done) {
+            co_await peer_finished.wait();
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+    if (peer_failure) {
+        std::rethrow_exception(peer_failure);
+    }
+}
+
 TEST(Ruvia, http1_client_response_unique_header_reports_repeated_lines) {
     (void)client_upgrade_tests::exchange("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ncontent-type: text/html\r\nX-Empty:\r\nContent-Length: 2\r\n\r\nok", [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto response = co_await client.ref().get("/types").send();

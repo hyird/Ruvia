@@ -773,6 +773,69 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
     });
 }
 
+TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renaming_aliases) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view drop_table = "DROP TABLE IF EXISTS prepared_retype";
+        constexpr fixed_string select =
+            "SELECT amount AS item, real_value AS fraction, data_value AS payload, instant AS moment, padded AS padded_item "
+            "FROM prepared_retype WHERE id >= ? ORDER BY id";
+        (void)co_await db.execute(drop_table);
+        (void)co_await db.execute(
+            "CREATE TABLE prepared_retype (id INT PRIMARY KEY, amount INT, real_value DECIMAL(8,3), data_value VARCHAR(12), instant DATETIME, padded INT)");
+
+        std::exception_ptr failure;
+        try {
+            (void)co_await db.execute(
+                "INSERT INTO prepared_retype VALUES (1, 42, 1.250, 'hello', '2024-02-29 12:03:04', 42), (2, NULL, NULL, NULL, NULL, NULL)");
+            const auto check_rows = [](const db_rows& rows, bool retyped) {
+                constexpr std::array<std::string_view, 5> names{"item", "fraction", "payload", "moment", "padded_item"};
+                ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+                ASSERT_EQ(rows.size(), 2U);
+                const auto& row = rows[0];
+                EXPECT_EQ(row["item"].type(), retyped ? db_value_type::unsigned_value : db_value_type::signed_value);
+                EXPECT_EQ(row["item"].as<std::uint64_t>(), retyped ? std::uint64_t{1} << 63 : 42U);
+                EXPECT_EQ(row["fraction"].type(), retyped ? db_value_type::double_ : db_value_type::string);
+                EXPECT_EQ(row["fraction"].as<double>(), 1.25);
+                EXPECT_EQ(row["payload"].type(), retyped ? db_value_type::bytes : db_value_type::string);
+                EXPECT_EQ(row["payload"].value(), "hello");
+                EXPECT_EQ(row["moment"].type(), db_value_type::string);
+                EXPECT_EQ(row["moment"].value(), retyped ? "2024-02-29 12:03:04.123000" : "2024-02-29 12:03:04");
+                EXPECT_EQ(row["padded_item"].type(), retyped ? db_value_type::string : db_value_type::signed_value);
+                EXPECT_EQ(row["padded_item"].value(), retyped ? "00042" : "42");
+                for (const auto name : names) {
+                    EXPECT_TRUE(rows[1][name].is_null()) << name;
+                }
+            };
+            check_rows(co_await db.query<select>(1), false);
+            const auto before = co_await db.query(
+                "SHOW STATUS WHERE Variable_name IN ('Com_stmt_prepare', 'Com_stmt_reprepare', 'Resultset_metadata_skipped')");
+            (void)co_await db.execute(
+                "ALTER TABLE prepared_retype MODIFY amount BIGINT UNSIGNED, MODIFY real_value DOUBLE, MODIFY data_value VARBINARY(12), "
+                "MODIFY instant DATETIME(6), MODIFY padded INT(5) ZEROFILL");
+            (void)co_await db.execute("UPDATE prepared_retype SET amount = 9223372036854775808, instant = '2024-02-29 12:03:04.123000' WHERE id = 1");
+            for (int use = 0; use < 3; ++use) {
+                SCOPED_TRACE(use);
+                check_rows(co_await db.query<select>(1), true);
+            }
+            const auto after = co_await db.query(
+                "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_prepare', 'Com_stmt_reprepare', 'Resultset_metadata_skipped')");
+            // The only prepare is the server's automatic reprepare. The
+            // following executions reuse it with omitted result metadata.
+            EXPECT_EQ(after[0]["Value"].as<int>(), before[0]["Value"].as<int>().value() + 1);
+            EXPECT_EQ(after[1]["Value"].as<int>(), before[1]["Value"].as<int>().value() + 1);
+            EXPECT_GE(after[2]["Value"].as<int>(), before[2]["Value"].as<int>().value() + 2);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute(drop_table);
+        if (failure != nullptr) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_transactions) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

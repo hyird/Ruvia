@@ -2406,6 +2406,28 @@ TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
     }
 }
 
+TEST(Ruvia, rfc3339_utc_offsets_can_cross_the_four_digit_wire_year_boundary) {
+    using namespace std::chrono;
+    constexpr auto first = sys_days{year{0} / January / 1};
+    constexpr auto end = sys_days{year{10000} / January / 1};
+
+    const auto entering = ruvia::parse_rfc3339_utc("0000-01-01T00:00:00.9999999+00:01");
+    ASSERT_EQ(entering, first - seconds{60} + microseconds{999999});
+    EXPECT_FALSE(ruvia::format_rfc3339_utc(*entering));
+
+    const auto exiting = ruvia::parse_rfc3339_utc("9999-12-31T23:59:59.9999999-00:01");
+    ASSERT_EQ(exiting, end + seconds{60} - microseconds{1});
+    EXPECT_FALSE(ruvia::format_rfc3339_utc(*exiting));
+
+    const auto first_second = ruvia::parse_rfc3339_utc("0000-01-01T00:01:00+00:01");
+    ASSERT_EQ(first_second, first);
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*first_second), "0000-01-01T00:00:00Z");
+
+    const auto last_microsecond = ruvia::parse_rfc3339_utc("9999-12-31T23:58:59.9999999-00:01");
+    ASSERT_EQ(last_microsecond, end - microseconds{1});
+    EXPECT_EQ(ruvia::format_rfc3339_utc(*last_microsecond, ruvia::rfc3339_subsecond_precision::microseconds), "9999-12-31T23:59:59.999999Z");
+}
+
 TEST(Ruvia, protocol_error_preserves_static_code_and_copies_message) {
     const ruvia::http_protocol_error failure(ruvia::http_status::bad_request, ruvia::static_text{"invalid_request"}, std::string("invalid request"));
     EXPECT_EQ(failure.code(), "invalid_request");

@@ -261,6 +261,32 @@ TEST(RuviaHttpPublicApi, conditional_entity_tags_compare_weak_matches_across_fie
     }
 }
 
+TEST(RuviaHttpPublicApi, weak_current_entity_tag_is_checked_after_if_unmodified_since) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr std::array headers{
+        http_header_view{"If-None-Match", R"("current")"},
+        http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"},
+        http_header_view{"If-Match", "*"},
+    };
+    const auto without_if_match = std::span(headers).first<2>();
+    ruvia::http_selected_representation_metadata representation{.length_ = 10, .etag_ = R"(W/"current")"};
+
+    // A missing Last-Modified does not prevent a strong request tag from
+    // matching the weak current tag.
+    for (const auto& [method, status] : {std::pair{"GET", http_status::not_modified}, std::pair{"HEAD", http_status::not_modified}, std::pair{"PUT", http_status::precondition_failed}}) {
+        const auto request = ruvia::make_http_request(method, "/", without_if_match, {});
+        EXPECT_EQ(ruvia::plan_http_representation_response(request, representation).status(), status) << method;
+    }
+
+    representation.last_modified_ = std::time_t{784111777};
+    const auto stale_date = ruvia::make_http_request("GET", "/", without_if_match, {});
+    EXPECT_EQ(ruvia::plan_http_representation_response(stale_date, representation).status(), http_status::precondition_failed);
+
+    const auto date_overridden = ruvia::make_http_request("GET", "/", headers, {});
+    EXPECT_EQ(ruvia::plan_http_representation_response(date_overridden, representation).status(), http_status::not_modified);
+}
+
 namespace {
 
 template <typename request_type>

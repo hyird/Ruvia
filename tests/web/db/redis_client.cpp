@@ -349,6 +349,43 @@ TEST(Ruvia, redis_absolute_expiration_and_persist_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_relative_expiration_units_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:relative-expiration:units";
+        (void)co_await redis.del(key);
+        EXPECT_FALSE(co_await redis.expire(key, 3601s));
+        EXPECT_FALSE(co_await redis.pexpire(key, 7200123ms));
+        EXPECT_EQ((co_await redis.ttl(key)).state(), ruvia::redis_ttl_state::missing);
+        EXPECT_TRUE((co_await redis.set(key, "value")).applied());
+        EXPECT_EQ((co_await redis.ttl(key)).state(), ruvia::redis_ttl_state::persistent);
+
+        const auto check_expiration = [&](ruvia::redis_transaction batch, std::chrono::milliseconds duration) -> ruvia::task<void> {
+            batch.command("PEXPIRETIME", key).ttl(key).pttl(key).command("TIME");
+            const auto [before, applied, deadline, seconds, milliseconds, after] =
+                co_await std::move(batch).exec_as<ruvia::redis_value, bool, ruvia::redis_value, ruvia::redis_ttl, ruvia::redis_ttl, ruvia::redis_value>();
+            const auto start = redis_time_milliseconds(before);
+            const auto end = redis_time_milliseconds(after);
+            const auto expires = std::chrono::milliseconds(deadline.integer());
+            EXPECT_TRUE(applied);
+            EXPECT_LE(start + duration, expires);
+            EXPECT_LE(expires, end + duration);
+            EXPECT_EQ(seconds.state(), ruvia::redis_ttl_state::expiring);
+            EXPECT_EQ(milliseconds.state(), ruvia::redis_ttl_state::expiring);
+            EXPECT_LE(expires - end, milliseconds.remaining().value());
+            EXPECT_LE(milliseconds.remaining().value(), expires - start);
+            // Redis reports TTL rounded to the nearest second, while PTTL
+            // retains the millisecond offset.
+            EXPECT_EQ(seconds.remaining(), std::chrono::floor<std::chrono::seconds>(milliseconds.remaining().value() + 500ms));
+        };
+        co_await check_expiration(redis.transaction().command("TIME").expire(key, 3601s), 3601s);
+        co_await check_expiration(redis.transaction().command("TIME").pexpire(key, 7200123ms), 7200123ms);
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("value"));
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_getex_modes_against_live_redis) {
     using namespace std::chrono_literals;
     using namespace std::string_view_literals;
@@ -937,6 +974,37 @@ TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
         expect_members(co_await redis.command("ZRANGE", key, "(a\x80"sv, "[a\0"sv, "BYLEX", "REV"), {extension, prefix});
         expect_members(co_await redis.command("ZRANGE", key, "(a\0b"sv, "(a\0"sv, "BYLEX", "REV"), {});
         (void)co_await redis.del(key);
+    });
+}
+
+TEST(Ruvia, redis_sorted_set_range_store_replaces_destination_against_live_redis) {
+    using namespace std::chrono_literals;
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto source = "ruvia:rangestore:source"sv;
+        constexpr auto destination = "ruvia:rangestore:\0destination"sv;
+        constexpr auto binary = "tie\0"sv;
+        (void)co_await redis.del(source, destination);
+        EXPECT_EQ(co_await redis.zadd(source, -0.5, "low"), 1);
+        EXPECT_EQ(co_await redis.zadd(source, 2.25, "tie"), 1);
+        EXPECT_EQ(co_await redis.zadd(source, 2.25, binary), 1);
+        EXPECT_EQ(co_await redis.zadd(source, 7, "high"), 1);
+        EXPECT_TRUE((co_await redis.set(destination, "old", {.expiration_ = ruvia::redis_set_expiration::expires_after(1h)})).applied());
+
+        const auto stored = co_await redis.command("ZRANGESTORE", destination, source, "7", "(-0.5", "BYSCORE", "REV", "LIMIT", "1", "2");
+        EXPECT_TRUE(stored.is_integer());
+        EXPECT_EQ(stored.integer(), 2);
+        EXPECT_EQ(co_await redis.zrange(destination, 0, -1), (std::vector<std::string>{"tie", std::string(binary)}));
+        EXPECT_EQ(co_await redis.zscore(destination, binary), std::optional<double>(2.25));
+        EXPECT_EQ((co_await redis.pttl(destination)).state(), ruvia::redis_ttl_state::persistent);
+
+        const auto empty = co_await redis.command("ZRANGESTORE", destination, source, "9", "10", "BYSCORE");
+        EXPECT_TRUE(empty.is_integer());
+        EXPECT_EQ(empty.integer(), 0);
+        EXPECT_FALSE(co_await redis.exists(destination));
+        EXPECT_EQ(co_await redis.zcard(source), 4);
+        (void)co_await redis.del(source, destination);
     });
 }
 

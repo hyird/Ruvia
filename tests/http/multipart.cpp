@@ -223,6 +223,66 @@ TEST(Ruvia, multipart_part_preserves_empty_filename_parameter_presence) {
     }
 }
 
+TEST(Ruvia, multipart_disposition_decodes_quoted_pairs_across_chunks) {
+    // RFC 7578 §4.2 uses disposition parameters for the original names;
+    // RFC 9110 §5.6.4 treats a quoted-pair as the byte after the backslash.
+    constexpr std::string_view wire =
+        "--form\r\n"
+        R"(Content-Disposition: form-data; name="upload\";set"; filename="draft\\\";v\;2.txt")"
+        "\r\n\r\nsample contents for the uploaded file\r\n"
+        "--form\r\n"
+        R"(Content-Disposition: form-data; name="empty\\upload"; filename="")"
+        "\r\n\r\n\r\n"
+        "--form\r\n"
+        R"(Content-Disposition: form-data; name="note\\\";\;label")"
+        "\r\n\r\n\r\n"
+        "--form--\r\n";
+    constexpr std::array<std::string_view, 3> names{R"(upload";set)", R"(empty\upload)", R"(note\";;label)"};
+    constexpr std::array<std::string_view, 3> filenames{R"(draft\";v;2.txt)", "", ""};
+    constexpr std::array<std::string_view, 3> bodies{"sample contents for the uploaded file", "", ""};
+    constexpr std::array has_filename{true, true, false};
+    const auto check_metadata = [&](const auto& part, std::size_t index) {
+        EXPECT_EQ(part.name(), names[index]);
+        EXPECT_EQ(part.filename(), filenames[index]);
+        EXPECT_EQ(part.has_filename(), has_filename[index]);
+    };
+
+    const auto options = ruvia::multipart_parse_options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
+    const auto parsed = ruvia::parse_multipart_body(wire, options);
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), names.size());
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        check_metadata((*parts)[index], index);
+        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+    }
+
+    ruvia::multipart_parser parser(options);
+    std::size_t part_index = 0;
+    std::string body;
+    for (const char& byte : wire) {
+        parser.feed(std::string_view(&byte, 1));
+        for (;;) {
+            const auto result = parser.poll();
+            if (const auto* part = result.get_if<ruvia::multipart_stream_part>()) {
+                ASSERT_LT(part_index, names.size());
+                check_metadata(*part, part_index);
+                body.append(part->body());
+                if (part->phase() == ruvia::multipart_chunk_phase::complete || part->phase() == ruvia::multipart_chunk_phase::last) {
+                    EXPECT_EQ(body, bodies[part_index]);
+                    body.clear();
+                    ++part_index;
+                }
+                continue;
+            }
+            ASSERT_TRUE(result.holds<ruvia::decode_need_input>() || result.holds<ruvia::decode_complete>());
+            break;
+        }
+    }
+    EXPECT_EQ(part_index, names.size());
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+}
+
 TEST(Ruvia, multipart_same_name_files_remain_distinct_in_wire_order) {
     constexpr std::string_view wire =
         "--upload\r\nContent-Disposition: form-data; name=files; filename=z.txt\r\n\r\nfirst\r\n"

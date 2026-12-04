@@ -24,8 +24,11 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/one_shot.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
@@ -123,6 +126,41 @@ ruvia::task<std::unique_ptr<int>> return_after_wake(ruvia::worker_signal& gate, 
 
 ruvia::task<void> consume_child_result(ruvia::task<std::unique_ptr<int>> child, std::unique_ptr<int>& result) {
     result = co_await std::move(child);
+}
+
+ruvia::task<ruvia::wait_status> wait_for_deadline_after_wake(ruvia::worker_signal& gate, ruvia::one_shot_receiver<int>& receiver, ruvia::stop_token stop) {
+    co_await gate.wait();
+    const auto outcome = co_await receiver.wait({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = std::move(stop)});
+    co_return outcome.status();
+}
+
+ruvia::task<void> observe_deadline_join(ruvia::task_scope& children, const std::optional<ruvia::wait_status>& result, bool& joined) {
+    co_await children.join();
+    EXPECT_EQ(result, ruvia::wait_status::timed_out);
+    joined = true;
+}
+
+ruvia::task<void> verify_join_waits_for_deadline_result(ruvia::worker_ref worker) {
+    auto [completion, receiver] = ruvia::make_one_shot<int>(worker);
+    ruvia::worker_signal gate(worker);
+    std::optional<ruvia::wait_status> result;
+    bool joined = false;
+    ruvia::task_scope children(worker);
+    ruvia::task_scope observer(worker);
+    auto consume = [](ruvia::task<ruvia::wait_status> pending, std::optional<ruvia::wait_status>& outcome) -> ruvia::task<void> {
+        outcome = co_await std::move(pending);
+    };
+    children.spawn(consume(wait_for_deadline_after_wake(gate, receiver, children.token()), result));
+    observer.spawn(observe_deadline_join(children, result, joined));
+
+    EXPECT_FALSE(joined);
+    EXPECT_FALSE(result.has_value());
+    gate.notify();
+    co_await observer.join();
+
+    EXPECT_TRUE(joined);
+    EXPECT_TRUE(children.empty());
+    EXPECT_FALSE(children.stop_requested());
 }
 
 struct release_sibling_on_retirement final {
@@ -658,4 +696,11 @@ TEST(Ruvia, TaskScopeReportsFirstResultFailureAndDeliversSecondBeforeJoin) {
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_scoped_result_retirement_order(loop.worker(), true));
+}
+
+TEST(Ruvia, TaskScopeJoinWaitsForDeadlineResult) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_join_waits_for_deadline_result(loop.worker()));
 }
