@@ -1052,6 +1052,78 @@ TEST(Ruvia, http2_typed_trailer_lists_complete_both_message_halves) {
     }
 }
 
+TEST(Ruvia, http2_public_exact_length_response_keeps_trailers_with_its_own_stream) {
+    auto client = prepared_client();
+    const auto sibling = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/next"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(sibling));
+    const auto sibling_id = std::get<ruvia::http_stream_id>(sibling);
+    (void)ruvia::test::drain_output(client);
+
+    std::string wire;
+    append_peer_settings(wire);
+    std::string block;
+    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+    ruvia::hpack_encoder::encode_header(block, "content-length", "3");
+    ruvia::hpack_encoder::encode_header(block, "trailer", "Content-Digest, ETag");
+    append_header_section(wire, 1, block, false, false);
+    block.clear();
+    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+    ruvia::hpack_encoder::encode_header(block, "content-length", "4");
+    append_header_section(wire, sibling_id, block, false, false);
+    append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "ab");
+    append_frame(wire, ruvia::http2_frame_type::data, 0x1, sibling_id, "next");
+    append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "c");
+    ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    EXPECT_EQ(head->response_head()->stream_id(), 1U);
+    EXPECT_FALSE(head->response_head()->stream_ended());
+    EXPECT_EQ(head->response_head()->head().content_length(), 3U);
+    const auto sibling_head = client.next_event();
+    ASSERT_TRUE(sibling_head && sibling_head->response_head());
+    EXPECT_EQ(sibling_head->response_head()->stream_id(), sibling_id);
+    EXPECT_EQ(sibling_head->response_head()->head().content_length(), 4U);
+
+    const auto first = client.next_event();
+    ASSERT_TRUE(first && first->data());
+    EXPECT_EQ(first->data()->stream_id(), 1U);
+    EXPECT_EQ(first->data()->bytes(), "ab");
+    const auto sibling_body = client.next_event();
+    ASSERT_TRUE(sibling_body && sibling_body->data());
+    EXPECT_EQ(sibling_body->data()->stream_id(), sibling_id);
+    EXPECT_EQ(sibling_body->data()->bytes(), "next");
+    const auto sibling_end = client.next_event();
+    ASSERT_TRUE(sibling_end && sibling_end->message_end());
+    EXPECT_EQ(sibling_end->message_end()->stream_id(), sibling_id);
+    EXPECT_TRUE(sibling_end->message_end()->trailers().empty());
+    const auto last = client.next_event();
+    ASSERT_TRUE(last && last->data());
+    EXPECT_EQ(last->data()->stream_id(), 1U);
+    EXPECT_EQ(last->data()->bytes(), "c");
+    EXPECT_FALSE(client.next_event());
+
+    constexpr std::string_view digest = "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:";
+    wire.clear();
+    block.clear();
+    ruvia::hpack_encoder::encode_header(block, "content-digest", digest);
+    ruvia::hpack_encoder::encode_header(block, "etag", "\"v1\"");
+    append_header_section(wire, 1, block, true, true);
+    ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+    const auto end = client.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), 1U);
+    const auto trailers = end->message_end()->trailers();
+    EXPECT_EQ(trailers.size(), 2U);
+    EXPECT_TRUE(std::ranges::equal(header_field_values(trailers, "content-digest"), std::array{digest}));
+    EXPECT_TRUE(std::ranges::equal(header_field_values(trailers, "etag"), std::array<std::string_view, 1>{"\"v1\""}));
+    const auto headers = head->response_head()->head().headers();
+    EXPECT_TRUE(std::ranges::empty(header_field_values(headers, "content-digest")));
+    EXPECT_TRUE(std::ranges::empty(header_field_values(headers, "etag")));
+    EXPECT_FALSE(client.next_event());
+    EXPECT_FALSE(client.connection_error());
+}
+
 TEST(Ruvia, http2_typed_connect_can_advertise_trailers_for_a_non_2xx_response) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client();

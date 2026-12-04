@@ -226,6 +226,70 @@ TEST(Ruvia, http1_response_body_decoder_chunked_trailers_and_tail) {
     EXPECT_EQ(complete_value.consumed_bytes(), std::size_t{0});
 }
 
+TEST(Ruvia, http1_response_preserves_owned_trailer_metadata_and_reusable_boundary) {
+    constexpr std::string_view head_wire =
+        "HTTP/1.1 200 OK\r\n"
+        "tRaNsFeR-EnCoDiNg:\t Chunked \t\r\n"
+        "TrAiLeR:\t eTaG, Accept-Ranges \t\r\n\r\n";
+    constexpr std::string_view body_wire =
+        "3\r\nabc\r\n2\r\nde\r\n0\r\n"
+        "eTaG:\t \"generated-after-sending-the-body\" \t\r\n"
+        "AcCePt-RaNgEs: \tbytes\t \r\n\r\n";
+    const auto response_end = head_wire.size() + body_wire.size();
+    for (std::size_t split = 1; split <= response_end + 1; ++split) {
+        SCOPED_TRACE(split);
+        std::string wire(head_wire);
+        wire.append(body_wire).append(following_get_response);
+        const std::string_view input(wire);
+        auto available = split > response_end ? input.size() : split;
+        auto parser = exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), {.method_ = "GET", .target_ = "/"});
+        if (available < head_wire.size()) {
+            const auto partial = parser.parse(input.substr(0, available));
+            ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
+            EXPECT_EQ(partial.consumed_bytes(), 0U);
+            available = input.size();
+        }
+        const auto head = parser.parse(input.substr(0, available));
+        const auto* parsed = head.get_if<http1_parsed_client_response_head>();
+        ASSERT_NE(parsed, nullptr);
+        ASSERT_EQ(head.consumed_bytes(), head_wire.size());
+        ASSERT_TRUE(has_framing(parsed->plan(), ruvia::http1_framing_kind::chunked));
+        EXPECT_EQ(parsed->plan().close_policy(), http1_close_policy::allow_reuse);
+        EXPECT_FALSE(parsed->head().content_length().has_value());
+
+        ruvia::http1_body_decoder decoder(*parsed->plan().framing(), {.trailer_message_ = ruvia::http1_trailer_message::response});
+        std::string body;
+        auto consumed = head.consumed_bytes();
+        for (;;) {
+            const auto decoded = decoder.decode(input.substr(consumed, available - consumed), {});
+            ASSERT_LE(decoded.consumed_bytes(), available - consumed);
+            consumed += decoded.consumed_bytes();
+            if (const auto* output = decoded.get_if<ruvia::decode_output>()) {
+                ASSERT_FALSE(output->bytes().empty());
+                body.append(output->bytes());
+            } else if (decoded.holds<ruvia::decode_need_input>()) {
+                ASSERT_LT(available, input.size());
+                available = input.size();
+            } else {
+                ASSERT_TRUE(decoded.holds<ruvia::http1_body_trailers>());
+                break;
+            }
+        }
+        EXPECT_EQ(body, "abcde");
+        ASSERT_EQ(consumed, response_end);
+        const auto trailers = decoder.take_trailers();
+        const auto complete = decoder.decode(input.substr(consumed), {});
+        ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
+        EXPECT_EQ(complete.consumed_bytes(), 0U);
+
+        // Reclaim the first response's input without touching the next response.
+        wire.replace(0, consumed, consumed, ' ');
+        EXPECT_EQ(parsed->head().header("Trailer"), "eTaG, Accept-Ranges");
+        EXPECT_EQ(rendered(trailers), "etag=\"generated-after-sending-the-body\";accept-ranges=bytes;");
+        expect_following_get_response(std::string_view(wire).substr(consumed));
+    }
+}
+
 // RFC 9112 section 5.2: a user agent replaces each obs-fold received in a
 // response with SP before interpreting the value; a folded trailer is not
 // broken framing.

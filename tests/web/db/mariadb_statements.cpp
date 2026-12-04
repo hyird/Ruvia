@@ -1733,6 +1733,75 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_nulls) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE prepared_native_text ("
+            "id INT PRIMARY KEY, body TEXT, state ENUM('', 'draft', 'ready'), "
+            "tags SET('alpha', 'beta'), document JSON) DEFAULT CHARACTER SET utf8mb4");
+        using text = std::optional<std::string_view>;
+        struct input final {
+            text body_;
+            text state_;
+            text tags_;
+            text document_;
+            text hex_;
+        };
+        constexpr std::array inputs{
+            input{"", "", "", "null", ""},
+            input{"plain", "draft", "beta,alpha", R"({"label":"plain"})", "706C61696E"},
+            input{"A\xC3\xA9\xE6\xBC\xA2\xF0\x9F\x8C\x8D", "ready", "beta", "{\"label\":\"A\xC3\xA9\xE6\xBC\xA2\xF0\x9F\x8C\x8D\"}", "41C3A9E6BCA2F09F8C8D"},
+            input{std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+            input{"\xE6\xBC\xA2", "draft", "", "[]", "E6BCA2"},
+        };
+        const auto bind = [](text value) {
+            return value ? db_value(*value) : db_value(nullptr);
+        };
+        constexpr std::string_view insert = "INSERT INTO prepared_native_text VALUES (?, ?, ?, ?, ?)";
+        for (std::size_t id = 0; id < inputs.size(); ++id) {
+            const auto& in = inputs[id];
+            const auto result = co_await db.execute(insert, id, bind(in.body_), bind(in.state_), bind(in.tags_), bind(in.document_));
+            EXPECT_EQ(result.affected_rows(), 1U) << id;
+        }
+
+        constexpr std::string_view select =
+            "SELECT id, body, state, tags, document, HEX(body) AS body_hex "
+            "FROM prepared_native_text WHERE id >= ? ORDER BY id";
+        static constexpr std::array<std::string_view, 6> names{"id", "body", "state", "tags", "document", "body_hex"};
+        const auto check_row = [](const db_row& row, std::size_t id, const input& in) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(row["id"].template as<std::size_t>(), id);
+            const std::array<text, 5> expected{in.body_, in.state_, id == 1 ? text("alpha,beta") : in.tags_, in.document_, in.hex_};
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto name = names[i + 1];
+                EXPECT_EQ(row[name].type(), expected[i] ? db_value_type::string : db_value_type::null) << name;
+                EXPECT_EQ(row[name].value(), expected[i]) << name;
+            }
+        };
+        const auto rows = co_await db.query(select, std::size_t{0});
+        EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+        EXPECT_EQ(rows.size(), inputs.size());
+        for (std::size_t id = 0; id < std::min(rows.size(), inputs.size()); ++id) {
+            check_row(rows[id], id, inputs[id]);
+        }
+        const auto empty = co_await db.query(select, inputs.size());
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        const auto last = co_await db.query(select, inputs.size() - 1);
+        EXPECT_EQ(last.size(), 1U);
+        EXPECT_TRUE(std::ranges::equal(last.column_names(), names));
+        if (last.size() == 1) {
+            check_row(last.front(), inputs.size() - 1, inputs.back());
+        }
+        const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        // Two INSERT signatures (text and NULL), plus one reused SELECT.
+        EXPECT_EQ(mariadb_statement_test::values(status),
+            (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(inputs.size() + 3), "Com_stmt_prepare", "3"}));
+    });
+}
+
 TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strings) {
     using namespace ruvia;
     using namespace mariadb_statement_test;

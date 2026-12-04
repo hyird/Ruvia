@@ -590,6 +590,68 @@ TEST(Ruvia, redis_scan_family_continues_empty_filtered_batches_against_live_redi
     });
 }
 
+TEST(Ruvia, redis_zscan_preserves_binary_members_and_finite_scores_across_pages) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:zscan-pages:sorted\0set"sv;
+        constexpr auto missing = "ruvia:zscan-pages:missing"sv;
+        (void)co_await redis.del(key, missing);
+
+        std::set<std::pair<std::string, double>> expected{
+            {"", 0.0},
+            {std::string("member"sv), -1.25},
+            {std::string("member\0tail"sv), 0.1},
+            {std::string("member\0\xff"sv), -1.25},
+            {std::string("\xff\0head"sv), 1e100},
+            {std::string("small"sv), std::numeric_limits<double>::min()},
+            {std::string("large"sv), std::numeric_limits<double>::max()},
+        };
+        // Exceed the default compact encoding limits to exercise cursor continuation.
+        const std::string prefix(80, 'x');
+        for (int index = 0; index < 160; ++index) {
+            expected.emplace(prefix + std::to_string(index), (index - 80) / 8.0);
+        }
+        auto setup = redis.pipeline();
+        for (const auto& [member, score] : expected) {
+            setup.zadd(key, score, member);
+        }
+        const auto inserted = co_await std::move(setup).exec();
+        for (const auto& reply : inserted) {
+            EXPECT_EQ(reply.integer(), 1);
+        }
+
+        auto options = ruvia::redis_scan_options{.count_ = 5};
+        std::set<std::pair<std::string, double>> seen;
+        bool continued = false;
+        for (int batch = 0; batch < 512; ++batch) {
+            const auto page = co_await redis.zscan(key, options);
+            for (const auto& entry : page.entries()) {
+                const bool finite = std::isfinite(entry.score());
+                EXPECT_TRUE(finite);
+                if (finite) {
+                    seen.emplace(entry.value(), entry.score());
+                }
+            }
+            options.cursor_ = page.next_cursor();
+            if (page.done()) {
+                break;
+            }
+            continued = true;
+        }
+        EXPECT_TRUE(continued);
+        EXPECT_FALSE(options.cursor_);
+        // Redis does not guarantee scan order or uniqueness across pages.
+        EXPECT_EQ(seen, expected);
+
+        const auto absent = co_await redis.zscan(missing, {.count_ = 5});
+        EXPECT_TRUE(absent.done());
+        EXPECT_FALSE(absent.next_cursor());
+        EXPECT_TRUE(absent.entries().empty());
+        EXPECT_EQ(co_await redis.del(key), 1);
+    });
+}
+
 TEST(Ruvia, redis_list_commands_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

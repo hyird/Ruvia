@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <cstdlib>
 #include <exception>
 #include <future>
@@ -142,6 +143,91 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_before_start) {
     EXPECT_TRUE(!worker_value.valid());
     EXPECT_TRUE(!worker_value.post([] {}).accepted());
     EXPECT_TRUE(!runtime.start());
+}
+
+// Own the suspended frame through join, even if its resumption is lost.
+struct runtime_stop_continuation final {
+    struct promise_type {
+        runtime_stop_continuation get_return_object() noexcept {
+            return runtime_stop_continuation(std::coroutine_handle<promise_type>::from_promise(*this));
+        }
+        std::suspend_always initial_suspend() noexcept {
+            return {};
+        }
+        std::suspend_always final_suspend() noexcept {
+            return {};
+        }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {
+            std::terminate();
+        }
+    };
+
+    explicit runtime_stop_continuation(std::coroutine_handle<> handle) noexcept :
+        handle_(handle) {}
+    runtime_stop_continuation(const runtime_stop_continuation&) = delete;
+    runtime_stop_continuation& operator=(const runtime_stop_continuation&) = delete;
+    ~runtime_stop_continuation() {
+        handle_.destroy();
+    }
+
+    const std::coroutine_handle<> handle_;
+};
+
+runtime_stop_continuation receive_runtime_stop_result(const ruvia::worker_ref& worker, const int& settled_result, int& delivered_result) {
+    co_await std::suspend_always{};
+    EXPECT_TRUE(worker.is_current());
+    EXPECT_FALSE(worker.accepting());
+    delivered_result = settled_result;
+}
+
+TEST(Ruvia, worker_runtime_drains_accepted_work_and_settled_continuation_on_stop) {
+    for (const auto policy : {ruvia::worker_io_policy::synchronized, ruvia::worker_io_policy::single_owner}) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        int settled_result = 0;
+        int delivered_result = 0;
+        int work_runs = 0;
+        bool shutdown_saw_drained_work = false;
+        std::promise<void> release_owner;
+        auto release = release_owner.get_future();
+        ruvia::worker_runtime runtime({.queue_capacity_ = 1, .io_policy_ = policy});
+        const auto worker = runtime.worker();
+        auto continuation = receive_runtime_stop_result(worker, settled_result, delivered_result);
+        runtime.configure({
+            .startup_ =
+                [&] {
+            continuation.handle_.resume();
+            runtime.mark_ready();
+            release.wait();
+            worker.defer_resume(continuation.handle_);
+            EXPECT_EQ(delivered_result, 0);
+        },
+            .shutdown_ = [&] {
+            shutdown_saw_drained_work = worker.is_current() && work_runs == 1 && delivered_result == 42;
+        },
+        });
+
+        ASSERT_TRUE(runtime.start());
+        EXPECT_TRUE(runtime.wait_until_ready());
+        // The startup turn is still held, so neither the accepted post nor the
+        // operation's settled value can be delivered before stop closes admission.
+        const auto accepted = worker.post([&] {
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_FALSE(worker.accepting());
+            ++work_runs;
+        });
+        EXPECT_EQ(accepted.status(), ruvia::post_status::accepted);
+        settled_result = 42;
+        runtime.request_stop();
+        EXPECT_EQ(worker.post([] {}).status(), ruvia::post_status::stopping);
+        release_owner.set_value();
+        runtime.join();
+
+        EXPECT_EQ(work_runs, 1);
+        EXPECT_EQ(delivered_result, 42);
+        EXPECT_TRUE(shutdown_saw_drained_work);
+        EXPECT_EQ(runtime.observe_failure(), nullptr);
+    }
 }
 
 TEST(Ruvia, worker_runtime_cold_stop_cancels_io_and_reclaims_inputs_before_shutdown) {

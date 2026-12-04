@@ -340,8 +340,11 @@ enum class http_cache_validator_match : std::uint8_t { none,
     strong };
 
 // RFC 9111 section 4.3.4 identification for one stored response. ETag takes
-// precedence over Last-Modified. Equal dates are strong only when the stored
-// Date is at least 60 seconds later (RFC 9110 section 8.8.2.2).
+// precedence over Last-Modified when both responses carry a tag. A new strong
+// ETag may be adopted if the stored response had no ETag and Last-Modified
+// matches exactly, with Date at least 60 seconds later in both responses.
+// For Last-Modified-only validation, strength uses the stored Date
+// (RFC 9110 section 8.8.2.2).
 // An explicitly supplied Content-Encoding must match the stored coding stack;
 // its absence in a 304 preserves the stored coding.
 [[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers) noexcept;

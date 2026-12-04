@@ -996,6 +996,18 @@ struct cache_validator_fields final {
     }
 };
 
+[[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, std::time_t modified, bool modified_at_leap_second) noexcept {
+    if (fields.date_.status_ != unique_lookup_status::found) {
+        return false;
+    }
+    const auto date = detail::parse_http_cache_date(fields.date_.value_);
+    // The date parser represents :60 as the next midnight. The encoded
+    // interval from that leap second to a later Date is one second short.
+    const auto minimum_encoded_interval = modified_at_leap_second ? 59U : 60U;
+    return date && *date >= modified &&
+        static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(modified) >= minimum_encoded_interval;
+}
+
 // Every name the replacement lines carry is retired from the stored block, then
 // the lines are written back in order.
 template <typename line_range_type>
@@ -1055,8 +1067,15 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
-    if (validating.etag_.status_ == unique_lookup_status::found) {
-        if (cached.etag_.status_ != unique_lookup_status::found || !is_valid_http_entity_tag(cached.etag_.value_) || !is_valid_http_entity_tag(validating.etag_.value_) || !http_weak_etag_equals(cached.etag_.value_, validating.etag_.value_)) {
+    const bool introducing_etag = validating.etag_.status_ == unique_lookup_status::found && cached.etag_.status_ == unique_lookup_status::absent;
+    if (introducing_etag) {
+        if (!is_strong_http_entity_tag(validating.etag_.value_)) {
+            return http_cache_validator_match::none;
+        }
+        // RFC 9111 §4.3.4: absent a stored tag, another shared strong
+        // validator can still identify this response for freshening.
+    } else if (validating.etag_.status_ == unique_lookup_status::found) {
+        if (!http_weak_etag_equals(cached.etag_.value_, validating.etag_.value_)) {
             return http_cache_validator_match::none;
         }
         if (is_strong_http_entity_tag(validating.etag_.value_)) {
@@ -1074,15 +1093,13 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         if (!modified || !validated || *modified != *validated || modified_at_leap_second != detail::http_date_uses_leap_second(validating.modified_.value_)) {
             return http_cache_validator_match::none;
         }
-        const auto date = cached.date_.status_ == unique_lookup_status::found ? detail::parse_http_cache_date(cached.date_.value_) : std::nullopt;
-        // The date parser represents :60 as the next midnight. The encoded
-        // interval from that leap second to a later Date is one second short.
-        const auto minimum_encoded_interval = modified_at_leap_second ? 59U : 60U;
-        const bool strong = date && *date >= *modified &&
-            static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(*modified) >= minimum_encoded_interval;
+        const bool strong = is_strong_cache_last_modified(cached, *modified, modified_at_leap_second);
+        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, modified_at_leap_second))) {
+            return http_cache_validator_match::none;
+        }
         return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
     }
-    return cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : http_cache_validator_match::none;
+    return !introducing_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : http_cache_validator_match::none;
 }
 
 bool weaken_http_cache_etag(editable_http_headers headers) {

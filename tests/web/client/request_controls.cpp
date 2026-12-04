@@ -1070,6 +1070,86 @@ TEST(Ruvia, http1_client_see_other_keeps_head_and_retrieves_get_content) {
     }
 }
 
+TEST(Ruvia, http1_client_same_origin_307_and_308_replay_buffered_put) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
+    asio::ip::tcp::socket socket(io);
+    ruvia::worker_signal peer_finished(loop.worker());
+    bool peer_done = false;
+    std::exception_ptr peer_failure;
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    constexpr char bytes[] = "binary\0representation\r\nwith more bytes";
+    const std::string payload(bytes, sizeof(bytes) - 1);
+    const auto length = "\r\nContent-Length: " + std::to_string(payload.size()) + "\r\n";
+    const auto serve = [&]() -> asio::awaitable<void> {
+        constexpr std::array<std::string_view, 3> targets{"/original", "/temporary", "/permanent"};
+        constexpr std::array<std::string_view, 3> replies{
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: /temporary\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved",
+            "HTTP/1.1 308 Permanent Redirect\r\nLocation: /permanent\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved",
+            "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nETag: \"stored-v1\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstored",
+        };
+        for (std::size_t hop = 0; hop < targets.size(); ++hop) {
+            SCOPED_TRACE(targets[hop]);
+            co_await peer.async_accept(socket, asio::use_awaitable);
+            std::string request;
+            const auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+            {
+                const auto head = std::string_view(request).substr(0, head_size);
+                EXPECT_EQ(head.substr(0, head.find("\r\n")), "PUT " + std::string(targets[hop]) + " HTTP/1.1");
+                EXPECT_NE(head.find("\r\nContent-Type: application/octet-stream\r\n"), std::string_view::npos);
+                const auto length_position = head.find(length);
+                EXPECT_NE(length_position, std::string_view::npos);
+                if (length_position == std::string_view::npos) {
+                    socket.close();
+                    co_return;
+                }
+            }
+            if (request.size() < head_size + payload.size()) {
+                co_await asio::async_read(socket, asio::dynamic_buffer(request), asio::transfer_exactly(head_size + payload.size() - request.size()), asio::use_awaitable);
+            }
+            EXPECT_EQ(std::string_view(request).substr(head_size), payload);
+            co_await asio::async_write(socket, asio::buffer(replies[hop]), asio::use_awaitable);
+            socket.close();
+        }
+    };
+    asio::co_spawn(io, serve(), [&](std::exception_ptr failure) {
+        peer_failure = failure;
+        peer_done = true;
+        peer_finished.notify();
+    });
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_client client(loop, {.base_url_ = url, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            auto response = co_await client.ref().put("/original").header("Content-Type", "application/octet-stream").body(payload).redirects(2).send();
+            EXPECT_EQ(response.status(), ruvia::http_status::created);
+            EXPECT_EQ(response.header("Content-Type"), "text/plain");
+            EXPECT_EQ(response.header("ETag"), "\"stored-v1\"");
+            EXPECT_FALSE(response.header("Location").has_value());
+            const auto body = co_await response.collect_body();
+            EXPECT_EQ(body.text(), "stored");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        std::error_code ignored;
+        peer.close(ignored);
+        socket.close(ignored);
+        while (!peer_done) {
+            co_await peer_finished.wait();
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+    if (peer_failure) {
+        std::rethrow_exception(peer_failure);
+    }
+}
+
 TEST(Ruvia, http1_client_response_unique_header_reports_repeated_lines) {
     (void)client_upgrade_tests::exchange("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ncontent-type: text/html\r\nX-Empty:\r\nContent-Length: 2\r\n\r\nok", [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto response = co_await client.ref().get("/types").send();
