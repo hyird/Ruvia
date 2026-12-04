@@ -1041,6 +1041,36 @@ TEST(RuviaHttpPublicApi, weak_cache_freshening_keeps_multiline_vary_and_updates_
     EXPECT_EQ(cached.body(), "Guide");
 }
 
+TEST(RuviaHttpPublicApi, cache_freshening_updates_date_and_etag_without_dropping_omitted_vary) {
+    ruvia::http_response cached;
+    cached.header("Date", "Wed, 21 Oct 2015 07:27:00 GMT");
+    cached.header("ETag", R"("guide-v1")");
+    cached.header("Vary", "Accept-Language");
+    cached.body("Guide");
+
+    // The origin no longer sends Vary and now identifies equivalent content
+    // with a weak validator. The cached response still varies by language.
+    const std::array validation{
+        ruvia::http_header_view{"Date", "Wed, 21 Oct 2015 07:29:00 GMT"},
+        ruvia::http_header_view{"ETag", R"(W/"guide-v1")"},
+    };
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+
+    const auto date = ruvia::find_unique_http_header(cached, "Date");
+    EXPECT_EQ(date.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(date.value_, "Wed, 21 Oct 2015 07:29:00 GMT");
+    const auto etag = ruvia::find_unique_http_header(cached, "ETag");
+    EXPECT_EQ(etag.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(etag.value_, R"(W/"guide-v1")");
+    EXPECT_EQ(cached.body(), "Guide");
+
+    const auto vary = ruvia::parse_http_vary(cached.headers());
+    const std::array stored_request{ruvia::http_header_view{"Accept-Language", "en"}};
+    const std::array other_request{ruvia::http_header_view{"Accept-Language", "fr"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, stored_request, stored_request));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, stored_request, other_request));
+}
+
 TEST(RuviaHttpPublicApi, cache_freshening_uses_the_validation_response_age) {
     constexpr std::time_t validation_time{784111897};
     for (const bool has_age : {false, true}) {

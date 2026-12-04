@@ -1496,6 +1496,8 @@ PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_ag
 
 `width_bucket(value, lower, upper, count)` 的值与两个边界均为直接传入的整数时，使用 `NUMERIC` 比较，避免在分桶边界附近因浮点舍入落错桶。阈值数组形式和显式数值类型保持原有语义。
 
+`to_char(value, format)` 按直接绑定数值的类别选择 PostgreSQL 数值重载，格式化大整数时不丢失精度；日期、时间戳和区间仍由表达式的 SQL 类型选择重载。
+
 #### 4.6.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。

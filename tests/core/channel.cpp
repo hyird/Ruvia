@@ -1509,6 +1509,57 @@ TEST(Ruvia, ChannelCloseDrainsAcceptedMoveOnlyValues) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_close_drains_accepted_move_only_values(loop.worker()));
 }
 
+TEST(Ruvia, ChannelReceiverCloseReturnsEveryWaitingSend) {
+    using namespace ruvia;
+    using ruvia::test::channel_tests::buffered_payload;
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](worker_ref worker) -> task<void> {
+        int buffered_destructions = 0;
+        int waiting_destructions[2]{};
+        auto [sender, receiver] = make_channel<buffered_payload>(worker, {.capacity_ = 1});
+        if (!sender.send(buffered_payload(buffered_destructions)).accepted()) {
+            ADD_FAILURE() << "could not fill the channel";
+            co_return;
+        }
+
+        std::optional<channel_send_result<buffered_payload>> results[2];
+        task_scope scope(worker);
+        for (int i = 0; i < 2; ++i) {
+            scope.spawn([](const auto& tx, int& destructions, auto& result) -> task<void> {
+                result.emplace(co_await tx.send_wait(buffered_payload(destructions), {.timeout_ = std::chrono::seconds(1)}));
+            }(sender, waiting_destructions[i], results[i]));
+            EXPECT_FALSE(results[i]);
+        }
+
+        // Retiring the receiver discards buffered values rather than draining
+        // them, but ownership of both unaccepted values returns to their senders.
+        receiver.close();
+        EXPECT_EQ(buffered_destructions, 1);
+        co_await scope.join();
+        for (int i = 0; i < 2; ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(waiting_destructions[i], 0);
+            if (!results[i] || !results[i]->rejected()) {
+                ADD_FAILURE() << "receiver close lost a waiting sender's payload";
+                continue;
+            }
+            auto moved = std::move(*results[i]);
+            results[i].reset();
+            EXPECT_EQ(moved.status(), channel_send_status::closed);
+            {
+                auto payload = std::move(moved).take_rejected();
+                EXPECT_EQ(payload.destructions_, &waiting_destructions[i]);
+                EXPECT_EQ(moved.rejected(), nullptr);
+                EXPECT_EQ(waiting_destructions[i], 0);
+            }
+            EXPECT_EQ(waiting_destructions[i], 1);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, ChannelPendingReceiveDistinguishesCloseFromLastSenderRelease) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});

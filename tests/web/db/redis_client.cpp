@@ -859,6 +859,33 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_list_pop_count_preserves_binary_remainder_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:list:pop-count\0key"sv;
+        constexpr auto left = "item\0left"sv;
+        constexpr auto middle = "item\0middle"sv;
+        constexpr auto right = "item\0right"sv;
+        (void)co_await redis.del(key);
+        (void)co_await redis.command("RPUSH", key, left, "", middle, "", right);
+
+        const auto expect_pair = [](const ruvia::redis_value& reply, std::string_view first, std::string_view second) {
+            const auto values = reply.array();
+            ASSERT_EQ(values.size(), 2u);
+            EXPECT_EQ(values[0].string(), first);
+            EXPECT_EQ(values[1].string(), second);
+        };
+
+        expect_pair(co_await redis.command("RPOP", key, "2"), right, "");
+        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(left), "", std::string(middle)}));
+
+        expect_pair(co_await redis.command("LPOP", key, "2"), left, "");
+        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(middle)}));
+        (void)co_await redis.del(key);
+    });
+}
+
 TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

@@ -895,6 +895,78 @@ TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_null
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_text_search_names_keep_canonical_text_and_nulls) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT cfg AS \"Search Config\", dict AS \"Search Dictionary\" "
+        "FROM (VALUES (0, $1::regconfig, NULL::regdictionary), (1, NULL, $2::regdictionary), "
+        "(2, 'pg_catalog.simple'::regconfig, 'pg_catalog.simple'::regdictionary)) "
+        "AS samples(pos, cfg, dict) ORDER BY pos";
+    constexpr std::array<std::string_view, 2> names{"Search Config", "Search Dictionary"};
+    constexpr std::array<std::string_view, 3> configs{"english", "german", "french"};
+    constexpr std::array<std::string_view, 3> dictionaries{"english_stem", "german_stem", "french_stem"};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET search_path = pg_catalog");
+        const auto check_row = [&](const db_row& row, std::size_t pos, std::size_t variant) {
+            SCOPED_TRACE(pos);
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto check_field = [&](std::string_view name, std::optional<std::string_view> expected) {
+                SCOPED_TRACE(name);
+                const auto& field = row[name];
+                EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+                EXPECT_EQ(field.as<std::string_view>(), expected);
+            };
+            const auto common = pos == 2 ? std::optional<std::string_view>{"simple"} : std::nullopt;
+            check_field(names[0], pos == 0 ? std::optional{configs[variant]} : common);
+            check_field(names[1], pos == 1 ? std::optional{dictionaries[variant]} : common);
+        };
+        const auto qualified = [](std::string_view name) {
+            return std::string("pg_catalog.").append(name);
+        };
+        for (std::size_t variant = 0; variant < configs.size(); ++variant) {
+            SCOPED_TRACE(variant);
+            const auto rows = co_await db.query(sql, qualified(configs[variant]), qualified(dictionaries[variant]));
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), 3U);
+            for (std::size_t pos = 0; pos < std::min(rows.size(), std::size_t{3}); ++pos) {
+                check_row(rows[pos], pos, variant);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, qualified(configs[0]), qualified(dictionaries[0]));
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t pos = 0; pos < 3; ++pos) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (!row) {
+                co_return;
+            }
+            check_row(*row, pos, 0);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_native_tsvector_keeps_weights_positions_and_empty_values) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

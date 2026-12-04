@@ -532,6 +532,37 @@ TEST_P(pg_query_live_test, width_bucket_keeps_integer_boundaries_exact) {
     });
 }
 
+TEST_P(pg_query_live_test, to_char_formats_direct_numeric_values_without_losing_precision) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        constexpr auto negative = std::int64_t{-9007199254740993};
+        const auto digits = db_expr::value("FM99999999999999999999");
+        const auto day = db_expr::value("2024-02-29").cast(db_data_type::date);
+        const auto duration = db_expr::value("3 hours 4 minutes").cast(db_data_type::interval);
+        db_query query;
+        query.select({
+            db_expr::call("pg_catalog.to_char", {db_expr::value(wide), digits}).as("wide"),
+            db_expr::call("to_char", {db_expr::value(negative), digits}).as("signed"),
+            db_expr::call("to_char", {db_expr::value(1.25), db_expr::value("FM9.00")}).as("fractional"),
+            db_expr::call("to_char", {day, db_expr::value("YYYY-MM-DD")}).as("day"),
+            db_expr::call("to_char", {duration, db_expr::value("HH24:MI")}).as("duration"),
+        });
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["wide"].value(), "18446744073709551615");
+                EXPECT_EQ(row["signed"].value(), "-9007199254740993");
+                EXPECT_EQ(row["fractional"].value(), "1.25");
+                EXPECT_EQ(row["day"].value(), "2024-02-29");
+                EXPECT_EQ(row["duration"].value(), "03:04");
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();

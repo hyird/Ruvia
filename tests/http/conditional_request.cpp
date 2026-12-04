@@ -141,6 +141,35 @@ TEST(RuviaHttpPublicApi, conditional_dates_compare_across_posix_time_boundaries)
     }
 }
 
+TEST(RuviaHttpPublicApi, conditional_head_checks_if_unmodified_since_before_if_modified_since) {
+    using ruvia::http_header_view;
+    namespace http_status = ruvia::http_status;
+    constexpr auto cached_date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    constexpr std::time_t cached_last_modified{784111777};
+    const auto plan = [](const char* if_modified_since, std::time_t last_modified) {
+        const std::array headers{
+            http_header_view{"If-Modified-Since", if_modified_since},
+            http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"},
+        };
+        const auto request = ruvia::make_http_request("HEAD", "/", headers, {});
+        return ruvia::plan_http_representation_response(request, {.length_ = 10, .last_modified_ = last_modified});
+    };
+
+    const auto unchanged = plan(cached_date, cached_last_modified);
+    EXPECT_EQ(unchanged.status(), http_status::not_modified);
+    EXPECT_NE(unchanged.not_modified(), nullptr);
+
+    // The cached copy is stale, but the modification is within the allowed cutoff.
+    const auto updated = plan(cached_date, cached_last_modified + 1);
+    EXPECT_EQ(updated.status(), http_status::ok);
+    EXPECT_NE(updated.full(), nullptr);
+
+    // Even a fresh cached copy cannot bypass the earlier modification cutoff.
+    const auto failed = plan("Sun, 06 Nov 1994 08:49:39 GMT", cached_last_modified + 2);
+    EXPECT_EQ(failed.status(), http_status::precondition_failed);
+    EXPECT_NE(failed.precondition_failed(), nullptr);
+}
+
 TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight) {
     using ruvia::http_header_view;
     constexpr auto leap_second = "Sat, 31 Dec 2016 23:59:60 GMT";

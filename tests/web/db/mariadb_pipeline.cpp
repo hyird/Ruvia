@@ -1219,6 +1219,73 @@ TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_ty
     });
 }
 
+TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_and_nulls) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE modulo_samples (id INT PRIMARY KEY, amount DECIMAL(6,3), units INT)");
+        (void)co_await db.execute(
+            "INSERT INTO modulo_samples VALUES (1, 7.250, -8), (2, -7.250, 8), "
+            "(3, NULL, 6), (4, 6.000, NULL)");
+
+        constexpr std::string_view select =
+            "SELECT MOD(amount, 3) AS `Decimal Remainder`, MOD(units, 3) AS `Integer Remainder` "
+            "FROM modulo_samples WHERE id >= ? ORDER BY id";
+        static constexpr std::array<std::string_view, 2> names{"Decimal Remainder", "Integer Remainder"};
+        struct expected_row {
+            std::optional<std::string_view> decimal_;
+            std::optional<std::int64_t> integer_;
+        };
+        static constexpr std::array<expected_row, 4> expected{{
+            {"1.250", -2},
+            {"-1.250", 2},
+            {std::nullopt, 0},
+            {"0.000", std::nullopt},
+        }};
+        const auto check_row = [](const db_row& row, std::size_t index) {
+            SCOPED_TRACE(index);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& decimal = row[names[0]];
+            const auto& integer = row[names[1]];
+            const auto& values = expected[index];
+            EXPECT_EQ(decimal.type(), values.decimal_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(decimal.value(), values.decimal_);
+            EXPECT_EQ(integer.type(), values.integer_ ? db_value_type::signed_value : db_value_type::null);
+            EXPECT_EQ(integer.as<std::int64_t>(), values.integer_);
+        };
+
+        {
+            SCOPED_TRACE("buffered prepared");
+            const auto rows = co_await db.query(select, 1);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < std::min(rows.size(), expected.size()); ++index) {
+                check_row(rows[index], index);
+            }
+        }
+        SCOPED_TRACE("streamed prepared");
+        auto stream = co_await db.query_stream(select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before modulo row " << index;
+                co_return;
+            }
+            check_row(*row, index);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

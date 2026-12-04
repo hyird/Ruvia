@@ -316,6 +316,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"substr", 0, 0b110},
     pg_function_parameter_casts{"substring", 0, 0b110},
     pg_function_parameter_casts{"sum", 0, 0, pg_parameter_cast::value_category},
+    pg_function_parameter_casts{"to_char", 0, 0, pg_parameter_cast::value_category},
     pg_function_parameter_casts{"to_json", 0b1, 0},
     pg_function_parameter_casts{"to_jsonb", 0b1, 0},
     pg_function_parameter_casts{"trim_array", 0, 0b10},

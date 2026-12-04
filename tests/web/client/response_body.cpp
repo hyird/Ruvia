@@ -1331,7 +1331,8 @@ TEST(Ruvia, http_client_chunked_body_preserves_trailer_ownership_after_read_or_c
             }
             wire += "\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n";
             if (with_trailers) {
-                wire += "X-Result: accepted\r\nX-Note: finished\r\n";
+                // X-Note is list-valued; preserve its separate lines in wire order.
+                wire += "X-Note: Finished\r\nx-ReSuLt: Accepted\r\nx-NOTE: Reviewed\r\n";
             }
             wire += "\r\n";
             scripted_head_peer peer(io, worker.handle_, {wire});
@@ -1352,26 +1353,31 @@ TEST(Ruvia, http_client_chunked_body_preserves_trailer_ownership_after_read_or_c
                     EXPECT_EQ(body, "abcde");
                 }
                 EXPECT_TRUE(response.body().complete());
+                EXPECT_FALSE(co_await response.body().read());
                 EXPECT_FALSE(response.header("X-Result"));
                 EXPECT_FALSE(response.header("X-Note"));
-                EXPECT_EQ(response.trailers().size(), with_trailers ? 2U : 0U);
+                EXPECT_EQ(response.trailers().size(), with_trailers ? 3U : 0U);
                 if (with_trailers) {
-                    EXPECT_EQ(response.trailer("X-Result"), "accepted");
-                    EXPECT_EQ(response.trailer("x-note"), "finished");
+                    EXPECT_EQ(response.trailer("X-RESULT"), "Accepted");
+                    EXPECT_EQ(response.trailer("x-note"), "Finished");
                 } else {
                     EXPECT_FALSE(response.trailer("X-Result"));
                 }
                 const auto owned = std::move(response).take_trailers();
                 if (with_trailers) {
-                    EXPECT_EQ(owned.size(), 2U);
-                    EXPECT_EQ(ruvia::find_first_http_header(owned, "X-Result"), "accepted");
-                    EXPECT_EQ(ruvia::find_first_http_header(owned, "x-note"), "finished");
+                    EXPECT_EQ(owned.size(), 3U);
+                    EXPECT_EQ(ruvia::find_first_http_header(owned, "X-Result"), "Accepted");
+                    if (owned.size() == 3U) {
+                        EXPECT_TRUE(ruvia::http_ascii_equals_ignore_case(owned[0].name(), "X-Note"));
+                        EXPECT_EQ(owned[0].value(), "Finished");
+                        EXPECT_TRUE(ruvia::http_ascii_equals_ignore_case(owned[2].name(), "X-Note"));
+                        EXPECT_EQ(owned[2].value(), "Reviewed");
+                    }
                 } else {
                     EXPECT_TRUE(owned.empty());
                 }
                 EXPECT_TRUE(response.trailers().empty());
                 EXPECT_FALSE(response.trailer("X-Result"));
-                EXPECT_FALSE(co_await response.body().read());
                 co_await peer.wait();
                 co_await client.shutdown();
             };
