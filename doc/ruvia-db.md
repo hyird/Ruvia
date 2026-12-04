@@ -1478,7 +1478,7 @@ auto migrations = schema.compile("0002_metrics");
 | --- | --- |
 | `clock_timestamp()` / `interval(std::string_view spec)` | `clock_timestamp()` 与 `CAST(spec AS interval)` |
 | `call(std::string_view function, std::span<const db_expr> args, std::span<const pg_named_argument> named)` | 支持 `name => value` 具名参数的函数调用 |
-| `array(argument_list<db_expr>)` / `any(const db_expr&)` / `all(const db_expr&)` / `subscript(const db_expr&, const db_expr& \| std::int64_t)` | `ARRAY[...]`、`ANY(...)`、`ALL(...)`、数组下标 |
+| `array(argument_list<db_expr>)` / `any(const db_expr&)` / `all(const db_expr&)` / `subscript(const db_expr&, const db_expr& \| std::int64_t)` | `ARRAY[...]`、`ANY(...)`、`ALL(...)`、数组下标；当元素只有数值绑定和 `NULL` 时按 C++ 数值类别定型，已有 SQL 类型的元素或显式数组 `cast()` 仍由 PostgreSQL 定型 |
 | `at_time_zone(const db_expr&, const db_expr& \| std::string_view)` | `AT TIME ZONE` |
 | `ordered_aggregate(function, args, order, distinct = false)` / `filter(aggregate, predicate)` / `within_group(function, order)` / `bool_and(arg)` / `bool_or(arg)` | 聚合内 `ORDER BY`、`FILTER (WHERE ...)`、`WITHIN GROUP (ORDER BY ...)` 与布尔聚合 |
 | `jsonb_build_object(args)` / `jsonb_build_array(args)` / `jsonb_set(target, path, new_value, create_if_missing = true)` / `jsonb_strip_nulls(target)` / `jsonb_agg(arg, order = {})` | JSONB 构建、修改与聚合函数 |

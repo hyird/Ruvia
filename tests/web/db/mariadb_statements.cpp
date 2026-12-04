@@ -1242,6 +1242,53 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
     });
 }
 
+TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_results) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE native_bit_widths (id INT PRIMARY KEY, "
+            "b1 BIT(1), b8 BIT(8), b9 BIT(9), b17 BIT(17))");
+        (void)co_await db.execute(
+            "INSERT INTO native_bit_widths VALUES (1, 1, 165, 451, 66214), "
+            "(2, 0, 0, 3, 165), (3, NULL, NULL, NULL, NULL)");
+
+        constexpr std::array<std::string_view, 4> names{"b1", "b8", "b9", "b17"};
+        using expected_row = std::array<std::optional<std::string_view>, names.size()>;
+        constexpr std::array expected{
+            expected_row{"\x01", "\xa5", "\x01\xc3", "\x01\x02\xa6"},
+            expected_row{std::string_view("\0", 1), std::string_view("\0", 1), std::string_view("\0\x03", 2), std::string_view("\0\0\xa5", 3)},
+            expected_row{},
+        };
+        constexpr std::string_view select = "SELECT b1, b8, b9, b17 FROM native_bit_widths ORDER BY id";
+        // The first parameterless execution uses COM_QUERY, the second uses MYSQL_STMT.
+        for (const bool prepared : {false, true}) {
+            SCOPED_TRACE(prepared ? "prepared protocol" : "text protocol");
+            const auto rows = co_await db.query(select);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < std::min(rows.size(), expected.size()); ++i) {
+                SCOPED_TRACE(i);
+                const auto& row = rows[i];
+                for (std::size_t j = 0; j < names.size(); ++j) {
+                    SCOPED_TRACE(names[j]);
+                    const auto& field = row[names[j]];
+                    const auto raw = field.bytes();
+                    if (const auto value = expected[i][j]) {
+                        if (prepared) {
+                            EXPECT_EQ(field.type(), db_value_type::bytes);
+                        }
+                        EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*value)));
+                    } else {
+                        EXPECT_TRUE(field.is_null());
+                        EXPECT_FALSE(raw);
+                    }
+                }
+            }
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

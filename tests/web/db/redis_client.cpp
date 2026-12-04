@@ -378,6 +378,37 @@ TEST(Ruvia, redis_rename_preserves_source_expiration_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_set_expiration_replacement_against_live_redis) {
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view key = "ruvia:set-expiration:replacement";
+        const auto now = redis_time_milliseconds(co_await redis.command("TIME"));
+        const auto first_deadline = now + 24h + 123ms;
+        const auto second_deadline = first_deadline + 48h + 456ms;
+        const auto past_deadline = now - 24h;
+
+        (void)co_await redis.command("SET", key, "initial", "PXAT", std::to_string(first_deadline.count()));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), first_deadline.count());
+
+        EXPECT_TRUE((co_await redis.set(key, "retained", {.expiration_ = ruvia::redis_set_expiration::keep_existing()})).applied());
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("retained"));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), first_deadline.count());
+
+        (void)co_await redis.command("SET", key, "replaced", "PXAT", std::to_string(second_deadline.count()));
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("replaced"));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), second_deadline.count());
+
+        EXPECT_TRUE((co_await redis.set(key, "persistent")).applied());
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("persistent"));
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -1);
+
+        (void)co_await redis.command("SET", key, "expired", "PXAT", std::to_string(past_deadline.count()));
+        EXPECT_EQ(co_await redis.get(key), std::nullopt);
+        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
+    });
+}
+
 TEST(Ruvia, redis_relative_expiration_units_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

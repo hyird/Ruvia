@@ -680,6 +680,20 @@ TEST(Ruvia, cache_control_field_parser_combines_repeated_lines) {
     EXPECT_EQ(parser.control().max_age(), 90U);
 }
 
+TEST(RuviaHttpPublicApi, cache_control_reports_immutable_and_must_revalidate_independently) {
+    // RFC 8246 §2 describes the fresh lifetime; RFC 9111 §5.2.2.2 applies once stale.
+    const auto immutable = ruvia::parse_cache_control("max-age=300, Immutable, immutable");
+    EXPECT_TRUE(immutable.immutable());
+    EXPECT_FALSE(immutable.must_revalidate());
+    EXPECT_EQ(immutable.max_age(), 300U);
+
+    const auto must_revalidate = ruvia::parse_cache_control("MuSt-ReVaLiDaTe");
+    EXPECT_FALSE(must_revalidate.immutable());
+    EXPECT_TRUE(must_revalidate.must_revalidate());
+    EXPECT_FALSE(must_revalidate.no_cache());
+    EXPECT_EQ(must_revalidate.max_age(), std::nullopt);
+}
+
 TEST(Ruvia, parse_cache_control_delta_seconds_overflow_saturates) {
     const auto cc = ruvia::parse_cache_control(
         "max-age=184467440737095516150, "
@@ -809,6 +823,26 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_multiline_shared_policy_a
     EXPECT_EQ(control.max_age(), 0U);
     EXPECT_EQ(control.s_maxage(), 900U);
     EXPECT_TRUE(control.immutable());
+}
+
+TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_private_immutable_and_must_revalidate_metadata) {
+    ruvia::http_response response;
+    response.header("Cache-Control", "private, max-age=300, Immutable");
+    response.header("cache-control", "Must-Revalidate", {.mode_ = ruvia::http_response_header_mode::append});
+
+    const auto before = ruvia::parse_cache_control(response);
+    EXPECT_TRUE(before.immutable());
+    EXPECT_TRUE(before.must_revalidate());
+    EXPECT_EQ(before.max_age(), 300U);
+
+    ruvia::rewrite_http_response_cache_max_age(response, 0);
+
+    const auto after = ruvia::parse_cache_control(response);
+    EXPECT_TRUE(after.is_unqualified_private());
+    EXPECT_TRUE(after.immutable());
+    EXPECT_TRUE(after.must_revalidate());
+    EXPECT_FALSE(after.no_cache());
+    EXPECT_EQ(after.max_age(), 0U);
 }
 
 TEST(RuviaHttpPublicApi, private_field_protection_rejects_without_partial_stripping) {

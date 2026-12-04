@@ -410,6 +410,73 @@ TEST(Ruvia, db_postgresql_live_native_xml_falls_back_to_text_in_prepared_and_str
     });
 }
 
+TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        "SELECT object_id AS \"Object ID\", tuple_id AS \"Tuple ID\" "
+        "FROM (VALUES (0, $1::oid, $2::tid), (1, NULL, NULL)) AS samples(pos, object_id, tuple_id) ORDER BY pos";
+    constexpr std::array<std::string_view, 2> names{"Object ID", "Tuple ID"};
+    constexpr std::array<std::array<std::string_view, 2>, 3> samples{{
+        {"4294967295", "(12,3)"},
+        {"0", "(0,1)"},
+        {"2147483648", "(8192,9)"},
+    }};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto check = [&](const db_row& row, const auto& sample, bool missing) {
+            EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+            for (std::size_t column = 0; column < names.size(); ++column) {
+                SCOPED_TRACE(names[column]);
+                const auto& field = row[names[column]];
+                const auto expected = missing ? std::nullopt : std::optional{sample[column]};
+                EXPECT_EQ(field.type(), missing ? db_value_type::null : db_value_type::string);
+                EXPECT_EQ(field.value(), expected);
+                EXPECT_EQ(field.as<std::string_view>(), expected);
+            }
+        };
+        for (const auto& sample : samples) {
+            SCOPED_TRACE(sample[0]);
+            const auto rows = co_await db.query(sql, sample[0], sample[1]);
+            EXPECT_EQ(rows.size(), 2U);
+            if (rows.size() == 2) {
+                check(rows[0], sample, false);
+                check(rows[1], sample, true);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, samples.front()[0], samples.front()[1]);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (const bool missing : {false, true}) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (!row) {
+                break;
+            }
+            check(*row, samples.front(), missing);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
     using namespace ruvia;
     using namespace std::chrono;

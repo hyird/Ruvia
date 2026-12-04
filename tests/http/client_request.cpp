@@ -23,6 +23,7 @@
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http2_connection.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_header.h"
@@ -134,6 +135,44 @@ TEST(Ruvia, http1_client_request_preparation_emits_one_canonical_scatter_gather_
     EXPECT_TRUE(byte_content.known_length_content() != nullptr);
     if (const auto* borrowed = byte_content.known_length_content()) {
         EXPECT_EQ(borrowed->bytes(), std::optional<std::string_view>("payload"));
+    }
+}
+
+// RFC 9110 §9.1: extension methods are case-sensitive tokens.
+TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
+    constexpr std::string_view target = "/Reports/Weekly?format=Full";
+    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    ruvia::test::output_relay relay;
+
+    for (const std::string_view method : {"Report-Status", "report-status"}) {
+        SCOPED_TRACE(method);
+        const http_request_head_view request{
+            .method_ = method,
+            .scheme_ = "https",
+            .authority_ = "example.test",
+            .target_ = target,
+        };
+        const prepared_fixture fixture(origin, request);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&fixture.result_);
+        ASSERT_NE(prepared, nullptr);
+        const auto wire = prepared->head();
+        const auto expected_line = std::string(method) + " /Reports/Weekly?format=Full HTTP/1.1";
+        EXPECT_EQ(wire.substr(0, wire.find("\r\n")), expected_line);
+
+        const auto submitted = client.submit_request_head(request);
+        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+        relay.transfer(client, server);
+        const auto event = server.next_event();
+        ASSERT_TRUE(event && event->request_head());
+        EXPECT_EQ(event->request_head()->stream_id(), stream_id);
+        const auto received = event->request_head()->build_request();
+        EXPECT_EQ(received.method(), method);
+        EXPECT_EQ(received.target(), target);
+        const auto end = server.next_event();
+        ASSERT_TRUE(end && end->message_end());
     }
 }
 

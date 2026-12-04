@@ -275,6 +275,80 @@ TEST(Ruvia, http1_client_reuses_connection_after_buffering_redirect_with_empty_f
     });
 }
 
+TEST(Ruvia, http1_client_reuses_connection_after_head_and_get_of_the_same_representation) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    asio::ip::tcp::socket socket(io);
+    origin.watch(socket);
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+        origin.stop_accepting();
+        constexpr std::array<std::string_view, 3> request_lines{
+            "HEAD /guide HTTP/1.1\r\n",
+            "GET /guide HTTP/1.1\r\n",
+            "GET /summary HTTP/1.1\r\n",
+        };
+        constexpr std::array<std::string_view, 3> replies{
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Type: text/plain\r\nETag: \"guide-v1\"\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Type: text/plain\r\nETag: \"guide-v1\"\r\n\r\nguide\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nETag: \"summary-v2\"\r\n\r\n{}",
+        };
+        std::string input;
+        for (std::size_t index = 0; index < replies.size(); ++index) {
+            const auto size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with(request_lines[index])) << input;
+            input.erase(0, size);
+            co_await asio::async_write(socket, asio::buffer(replies[index]), asio::use_awaitable);
+        }
+    };
+    origin.start(serve());
+
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
+    ruvia::task_scope requests(worker.handle_);
+    const auto operation = [&]() -> ruvia::task<void> {
+        const auto handle = client.ref();
+        auto head = co_await handle.head("/guide").send();
+        EXPECT_EQ(head.status(), ruvia::http_status::ok);
+        EXPECT_FALSE(head.connection_info().reused_);
+        const auto connection_id = head.connection_info().id_;
+        EXPECT_EQ(head.framing(), ruvia::http_client_response_framing::none);
+        EXPECT_TRUE(head.body().complete());
+
+        auto guide = co_await handle.get("/guide").send();
+        EXPECT_EQ(guide.status(), ruvia::http_status::ok);
+        EXPECT_TRUE(guide.connection_info().reused_);
+        EXPECT_EQ(guide.connection_info().id_, connection_id);
+        EXPECT_EQ(guide.framing(), ruvia::http_client_response_framing::fixed_length);
+        const auto guide_body = co_await guide.collect_body();
+        EXPECT_EQ(guide_body.text(), "guide\n");
+
+        auto summary = co_await handle.get("/summary").send();
+        EXPECT_EQ(summary.status(), ruvia::http_status::ok);
+        EXPECT_TRUE(summary.connection_info().reused_);
+        EXPECT_EQ(summary.connection_info().id_, connection_id);
+        EXPECT_EQ(summary.content_length(), 2U);
+        EXPECT_EQ(summary.header("Content-Type"), "application/json");
+        EXPECT_EQ(summary.header("ETag"), "\"summary-v2\"");
+        const auto summary_body = co_await summary.collect_body();
+        EXPECT_EQ(summary_body.text(), "{}");
+
+        // Reusing the connection for another representation must not change
+        // the metadata of the retained HEAD and GET responses.
+        for (const auto* response : {&head, &guide}) {
+            EXPECT_EQ(response->content_length(), 6U);
+            EXPECT_EQ(response->header("Content-Type"), "text/plain");
+            EXPECT_EQ(response->header("ETag"), "\"guide-v1\"");
+        }
+        EXPECT_FALSE((co_await head.body().read()).has_value());
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+}
+
 TEST(Ruvia, http_client_retries_only_idempotent_requests_after_a_reused_connection_fails_before_its_response) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

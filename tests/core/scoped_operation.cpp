@@ -306,6 +306,11 @@ public:
         registration_.require_active();
     }
 
+    template <typename value_type>
+    ruvia::task<value_type> attach(ruvia::task<value_type> operation) const {
+        return registration_.attach(std::move(operation));
+    }
+
 private:
     void expire() noexcept {
         ++*expired_count_;
@@ -891,6 +896,70 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     EXPECT_EQ(result_resource.live_allocations(), 0U);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
+    auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::worker_signal release_result(worker);
+        ruvia::worker_signal result_received(worker);
+        ruvia::worker_signal finish_consumer(worker);
+        std::unique_ptr<int> result;
+        bool consumer_finished = false;
+        auto consume = [&](ruvia::task<std::unique_ptr<int>> pending) -> ruvia::task<void> {
+            result = co_await std::move(pending);
+            result_received.notify();
+            co_await finish_consumer.wait();
+            consumer_finished = true;
+        };
+        ruvia::task_scope children(worker);
+        {
+            payload_counter cold_resource;
+            int expired_count = 0;
+            ruvia::operation_scope operations;
+            operations.bind_worker(worker);
+            test_scoped_capability capability(operations, expired_count);
+            auto cold = capability.attach(cold_with_payload(tracked_payload(1024, 'c', &cold_resource)));
+            auto produce = [&]() -> ruvia::task<std::unique_ptr<int>> {
+                co_await release_result.wait();
+                EXPECT_NO_THROW(capability.use());
+                co_return std::make_unique<int>(42);
+            };
+            children.spawn(consume(capability.attach(produce())));
+            EXPECT_GT(cold_resource.live_bytes(), 0U);
+
+            auto close_operations = [&]() -> ruvia::task<void> {
+                co_await operations.close_and_join();
+            };
+            ruvia::task_scope closer(worker);
+            closer.spawn(close_operations());
+            EXPECT_FALSE(operations.active());
+            EXPECT_TRUE(operations.has_pending_operations());
+            EXPECT_EQ(cold_resource.live_bytes(), 0U);
+            EXPECT_EQ(expired_count, 0);
+
+            release_result.notify();
+            co_await closer.join();
+            EXPECT_FALSE(operations.has_pending_operations());
+            EXPECT_THROW(capability.use(), std::logic_error);
+            operations.close();
+            EXPECT_EQ(expired_count, 1);
+        }
+
+        // Closing the operation arena did not join or stop its result consumer.
+        co_await result_received.wait();
+        EXPECT_EQ(result ? *result : 0, 42);
+        EXPECT_EQ(children.size(), 1U);
+        EXPECT_FALSE(children.stop_requested());
+        EXPECT_FALSE(consumer_finished);
+        finish_consumer.notify();
+        co_await children.join();
+        EXPECT_TRUE(consumer_finished);
+    };
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
 TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compete) {

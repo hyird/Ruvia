@@ -187,6 +187,41 @@ TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_p
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 
+TEST_P(pg_query_live_test, infers_bound_numeric_arrays_without_overriding_explicit_types) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto event_on = db_expr::column("event_on", "r");
+        const auto ids = pg_expr::array({db_expr::value(4), db_expr::value(6)});
+        const auto upper_bounds = pg_expr::array({db_expr::value(5), db_expr::value(7)});
+        const auto wide = pg_expr::array({db_expr::value((std::numeric_limits<std::uint64_t>::max)()), db_expr::null()});
+        const auto inferred_dates = pg_expr::array({event_on, db_expr::value(20000101)});
+        const auto nested_dates = pg_expr::array({pg_expr::array({db_expr::value(20240102)}), pg_expr::array({db_expr::value(20240103)})});
+        const auto explicit_dates = nested_dates.cast({.data_type_ = db_data_type::date, .array_ = true});
+        db_query query;
+        query.select({
+                         id.as("row_id"),
+                         db_expr(id < pg_expr::all(upper_bounds)).as("below_all"),
+                         db_expr::call("pg_typeof", {wide}).as("wide_type"),
+                         wide.as("wide_values"),
+                         inferred_dates.as("inferred_dates"),
+                         explicit_dates.as("explicit_dates"),
+                     })
+            .from("query_live_rows", "r")
+            .where(id == pg_expr::any(ids))
+            .order_by(id);
+        const auto rows = co_await db.query(query);
+        expect_row_ids(rows, {4, 6});
+        if (rows.size() == 2) {
+            EXPECT_EQ(rows[0]["below_all"].as<bool>(), true);
+            EXPECT_EQ(rows[1]["below_all"].as<bool>(), false);
+            EXPECT_EQ(rows.front()["wide_type"].value(), "numeric[]");
+            EXPECT_EQ(rows.front()["wide_values"].value(), "{18446744073709551615,NULL}");
+            EXPECT_EQ(rows.front()["inferred_dates"].value(), "{2027-01-02,2000-01-01}");
+            EXPECT_EQ(rows.front()["explicit_dates"].value(), "{{2024-01-02},{2024-01-03}}");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, aggregates_bound_integers_with_postgresql_bitwise_functions) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto low = (std::numeric_limits<std::int64_t>::min)();
@@ -1279,18 +1314,15 @@ TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_input
     pg_query query;
     const auto left = db_expr::column("left");
     const auto right = db_expr::column("right");
-    const auto values = pg_expr::array({db_expr::value(1), db_expr::value(2)});
     const std::array ordered_by{db_order_term{db_expr::column("score"), order_direction::desc}};
     const auto ordered = pg_expr::within_group(db_expr::aggregate("percentile_cont", {db_expr::value(0.5)}), ordered_by);
     const auto branches = std::array{db_case_branch{db_expr::binary(left, op_type::greater, db_expr::value(0)), db_expr::value("positive")}};
-    const std::array<db_selection, 12> projections{
+    const std::array<db_selection, 10> projections{
         db_expr::coalesce({db_expr::null(), left}),
         db_expr::null_if(left, right),
         db_expr::greatest({left, right}),
         db_expr::least({left, right}),
         db_expr(db_tuple{left, right}),
-        pg_expr::any(values),
-        pg_expr::all(values),
         db_expr::case_when(branches, db_expr::value("zero")),
         ordered,
         db_expr::column("created_at").extract(db_date_part::year),
@@ -1300,11 +1332,11 @@ TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_input
     query.select(projections).from("metrics");
 
     const auto statement = query.compile();
-    EXPECT_EQ(statement.sql(), "SELECT COALESCE(NULL, \"left\"), NULLIF(\"left\", \"right\"), GREATEST(\"left\", \"right\"), LEAST(\"left\", \"right\"), ROW(\"left\", \"right\"), ANY(ARRAY[$1, $2]), ALL(ARRAY[$3, $4]), CASE WHEN (\"left\" > $5) THEN $6 ELSE $7 END, \"percentile_cont\"($8) WITHIN GROUP (ORDER BY \"score\" DESC), EXTRACT(YEAR FROM \"created_at\"), (\"tags\")[$9], (\"name\" COLLATE \"C\") FROM \"metrics\"");
-    EXPECT_EQ(statement.params().size(), std::size_t{9});
+    EXPECT_EQ(statement.sql(), "SELECT COALESCE(NULL, \"left\"), NULLIF(\"left\", \"right\"), GREATEST(\"left\", \"right\"), LEAST(\"left\", \"right\"), ROW(\"left\", \"right\"), CASE WHEN (\"left\" > $1) THEN $2 ELSE $3 END, \"percentile_cont\"($4) WITHIN GROUP (ORDER BY \"score\" DESC), EXTRACT(YEAR FROM \"created_at\"), (\"tags\")[$5], (\"name\" COLLATE \"C\") FROM \"metrics\"");
+    EXPECT_EQ(statement.params().size(), std::size_t{5});
 
     db_query maria_array;
-    maria_array.select(pg_expr::any(pg_expr::array({db_expr::value(1)}))).from("metrics");
+    maria_array.select(pg_expr::array({db_expr::value(1)})).from("metrics");
     EXPECT_TRUE(testing::throws_on([&] {
         (void)maria_array.compile(db_driver::mariadb);
     }));

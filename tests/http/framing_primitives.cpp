@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -260,6 +261,43 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_integer_decimal_and_date_bou
         EXPECT_EQ(type == kind::decimal ? item.decimal_.milli_value_ : item.integer_, value);
         EXPECT_TRUE(parser.empty());
     }
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dates_in_inner_lists_and_parameters) {
+    using kind = ruvia::http_structured_item::kind_type;
+    using parameter = std::tuple<std::string_view, kind, std::int64_t>;
+    const std::string_view wire = "(@0 0;end=@1659578233;epoch=@0;start=@-86400 @1659578233 @-86400);until=@1659578234;since=@-86401";
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+    std::vector<std::pair<kind, std::int64_t>> elements;
+    std::vector<parameter> item_parameters;
+    std::vector<parameter> list_parameters;
+    ASSERT_TRUE(parser.inner_list(
+        [&](const ruvia::http_structured_item& element, auto& list) {
+        elements.emplace_back(element.kind_, element.integer_);
+        return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+            EXPECT_EQ(elements.size(), 2u);
+            item_parameters.emplace_back(key, value.kind_, value.integer_);
+        });
+    },
+        [&](std::string_view key, const ruvia::http_structured_item& value) {
+        list_parameters.emplace_back(key, value.kind_, value.integer_);
+    }));
+    EXPECT_EQ(elements, (std::vector<std::pair<kind, std::int64_t>>{
+                            {kind::date, 0},
+                            {kind::integer, 0},
+                            {kind::date, 1659578233},
+                            {kind::date, -86400},
+                        }));
+    EXPECT_EQ(item_parameters, (std::vector<parameter>{
+                                   {"end", kind::date, 1659578233},
+                                   {"epoch", kind::date, 0},
+                                   {"start", kind::date, -86400},
+                               }));
+    EXPECT_EQ(list_parameters, (std::vector<parameter>{
+                                   {"until", kind::date, 1659578234},
+                                   {"since", kind::date, -86401},
+                               }));
+    EXPECT_TRUE(parser.empty());
 }
 
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) {

@@ -882,9 +882,9 @@ private:
         });
     }
     template <class range_type>
-    void expressions(const db_query_storage& s, const range_type& range, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context) {
+    void expressions(const db_query_storage& s, const range_type& range, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context, bool explicit_array_type = false) {
         separated(range, [&](std::size_t index) {
-            expr(s, index, depth, aliases, cast);
+            expr(s, index, depth, aliases, cast, explicit_array_type);
         });
     }
     [[nodiscard]] static std::uint64_t maria_order_ordinal(const db_query_node& order) {
@@ -1106,7 +1106,7 @@ private:
         return false;
     }
     // `cast` applies when the expression is a bound value; see pg_parameter_cast.
-    void expr(const db_query_storage& s, std::size_t index, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context) {
+    void expr(const db_query_storage& s, std::size_t index, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context, bool explicit_array_type = false) {
         require_depth(depth);
         index = grouped_node(s, aliases ? distinct_key(s, index) : index);
         const auto& n = s.nodes_.at(index);
@@ -1302,20 +1302,28 @@ private:
                 output_.sql_ += ')';
                 break;
             }
+            case db_node_kind::array: {
+                output_.require_pg("SQL arrays");
+                // PostgreSQL otherwise infers text[] when every element is
+                // unknown. A typed element or CAST supplies its own context.
+                const auto element_cast = !explicit_array_type && mode_ == db_parameter_mode::bound && std::ranges::all_of(n.args_, [&](auto arg) {
+                    return is_numeric_or_null_value(s.nodes_[arg]);
+                })
+                    ? pg_parameter_cast::value_category
+                    : pg_parameter_cast::context;
+                output_.sql_ += "ARRAY[";
+                expressions(s, n.args_, depth + 1, false, element_cast, explicit_array_type);
+                output_.sql_ += ']';
+                break;
+            }
             case db_node_kind::tuple:
             case db_node_kind::list:
-            case db_node_kind::array:
-                if (n.kind_ == db_node_kind::array) {
-                    output_.require_pg("SQL arrays");
-                    output_.sql_ += "ARRAY[";
-                } else {
-                    if (n.args_.empty()) {
-                        throw std::invalid_argument("empty SQL tuple or list");
-                    }
-                    output_.sql_ += n.kind_ == db_node_kind::tuple ? "ROW(" : "(";
+                if (n.args_.empty()) {
+                    throw std::invalid_argument("empty SQL tuple or list");
                 }
+                output_.sql_ += n.kind_ == db_node_kind::tuple ? "ROW(" : "(";
                 expressions(s, n.args_, depth + 1, false, n.kind_ == db_node_kind::list ? cast : pg_parameter_cast::context);
-                output_.sql_ += n.kind_ == db_node_kind::array ? ']' : ')';
+                output_.sql_ += ')';
                 break;
             case db_node_kind::any:
             case db_node_kind::all:
@@ -1326,7 +1334,7 @@ private:
                 break;
             case db_node_kind::cast:
                 output_.sql_ += "CAST(";
-                child_value(n.left_);
+                expr(s, n.left_, depth + 1, false, pg_parameter_cast::context, n.type_.array_);
                 output_.sql_ += " AS ";
                 output_.type(n.type_);
                 output_.sql_ += ')';
