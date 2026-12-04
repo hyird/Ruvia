@@ -3155,7 +3155,7 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::context& c) {
 
 | 声明 | 说明 |
 | --- | --- |
-| `explicit document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options = {})` | 构建初始完整快照并初始化发布者状态；拷贝/移动均 `noexcept = default`（拷贝共享同一底层状态） |
+| `explicit document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options = {})` | 构建初始完整快照并初始化发布者状态；相对根路径以初次构建时的工作目录为基准，刷新仍重新解析该路径上的符号链接。拷贝/移动均 `noexcept = default`（拷贝共享同一底层状态） |
 | `bool valid() const noexcept` | 是否持有有效发布者状态（移走后为 `false`） |
 | `std::filesystem::path path() const` | 根目录路径 |
 | `timeout_duration refresh_interval() const noexcept` | 配置的刷新间隔 |

@@ -88,14 +88,31 @@ http_etag_preconditions get_http_etag_preconditions(const http_header_range_view
     return result;
 }
 
-bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds) noexcept {
+namespace {
+
+// Parsed HTTP dates normalize :60 to the following representable POSIX
+// second. All three accepted date formats put a space after the seconds;
+// retain this distinction when comparing equal time_t values.
+bool uses_leap_second(std::string_view parsed_date) noexcept {
+    return parsed_date.find(":60 ") != std::string_view::npos;
+}
+
+std::optional<bool> modified_at_or_before(std::string_view header_value, std::time_t modified_seconds) noexcept {
     const auto date = parse_http_date(header_value);
-    return date.has_value() && modified_seconds <= *date;
+    if (!date) {
+        return std::nullopt;
+    }
+    return modified_seconds < *date || (modified_seconds == *date && !uses_leap_second(header_value));
+}
+
+}  // namespace
+
+bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds) noexcept {
+    return modified_at_or_before(header_value, modified_seconds).value_or(false);
 }
 
 bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds) noexcept {
-    const auto date = parse_http_date(header_value);
-    return !date.has_value() || modified_seconds <= *date;
+    return modified_at_or_before(header_value, modified_seconds).value_or(true);
 }
 
 bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong) noexcept {
@@ -110,7 +127,7 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
         return false;
     }
     const auto date = parse_http_date(value);
-    return date.has_value() && *modified_seconds == *date;
+    return date.has_value() && *modified_seconds == *date && !uses_leap_second(value);
 }
 
 bool is_valid_http_entity_tag(std::string_view value) noexcept {

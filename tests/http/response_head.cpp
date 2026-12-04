@@ -633,6 +633,21 @@ TEST(Ruvia, http1_buffered_head_keeps_declared_length_without_body) {
     EXPECT_TRUE((coded_wire.find("Content-Encoding: gzip\r\n") != std::string_view::npos));
 }
 
+TEST(Ruvia, http1_buffered_head_uses_zero_length_for_an_empty_file_representation) {
+    http_response response;
+    response.body("hello");
+    response.header("Content-Length", "5");
+    response.file_representation_body(std::string{});
+    response.header("ETag", "\"empty-file\"");
+
+    for (const auto method : {http_known_method::get, http_known_method::head}) {
+        const auto wire = emit_buffered_head(response, method);
+        EXPECT_EQ(count_occurrences(wire, "Content-Length:"), std::size_t{1});
+        EXPECT_NE(wire.find("Content-Length: 0\r\n"), std::string_view::npos);
+        EXPECT_NE(wire.find("ETag: \"empty-file\"\r\n"), std::string_view::npos);
+    }
+}
+
 TEST(Ruvia, response_head_close_delimited_stream_rejects_declared_framing) {
     http_response response;
     response.body("streamed");

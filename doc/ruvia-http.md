@@ -4093,8 +4093,8 @@ namespace ruvia {
 }
 ```
 
-- 文本重载：absolute-form（`scheme://authority...`，scheme 合法且 authority 非空）转为 origin-form，路径为空时补 `/` 并保留查询；`OPTIONS` 且路径和查询都为空时转为 `*`；空目标、`/` 开头、`*`、`CONNECT` 方法以及其他形式原样保留。字符串方法先经 `classify_http_method` 分类。
-- `http_request` 重载：authority-form 请求返回 `authority()`；否则返回 `path()`，有查询时附加 `?query`。
+- 文本重载：absolute-form（`scheme://authority...`，scheme 合法且 authority 非空）转为 origin-form，路径为空时补 `/`；`OPTIONS` 且路径和查询都未指定时转为 `*`。空目标、`/` 开头、`*`、`CONNECT` 方法以及其他形式原样保留。字符串方法先经 `classify_http_method` 分类。
+- `http_request` 重载：authority-form 请求返回 `authority()`；否则返回 `path()` 并保留查询。两种重载均保留显式的空查询分隔符 `?`（RFC 3986 §6.2.3）。
 - 返回拥有型字符串；可能因分配抛出 `std::bad_alloc`。
 
 #### 8.3.2 `Max-Forwards`
@@ -5141,6 +5141,8 @@ struct http_etag_preconditions final {
 | `http_date_unmodified(value, modified)` | `If-Unmodified-Since` 判定：日期非法（条件被忽略）或 `modified <= date` 时为 `true` |
 | `http_if_range_allows(value, etag, modified, strong_date)` | `If-Range` 是否仍授权范围响应（RFC 9110 §13.1.5）。空值返回 `false`。值以 `"` 或 `W/` 开头时按实体标签处理，只有与 `etag` 强比较相等才返回 `true`（弱标签永不匹配）。否则按日期处理：要求 `strong_date` 为真、`modified` 有值且与解析出的日期完全相等（不同于 `If-Modified-Since` 的 `<=`） |
 
+条件日期保留闰秒的比较顺序，不把它视为紧接着的下一个 POSIX 秒。
+
 #### 9.2.4 实体标签工具
 
 ```cpp
@@ -5895,7 +5897,7 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 | 函数 | 语义 |
 | --- | --- |
 | `is_http_cors_controlled_response_header(name)` | 大小写不敏感地判断是否为策略控制的响应首部：`Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials`、`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers`、`Access-Control-Expose-Headers`、`Access-Control-Max-Age` |
-| `merge_http_vary_tokens(headers, tokens)` | 逐个令牌去除 OWS、跳过空令牌；遇到 `*` 时若块中尚无 `*` 则把全部 `Vary` 行替换为 `Vary: *` 并结束；其他令牌必须是合法字段名，否则在修改前抛出 `std::invalid_argument`；块中已列出（大小写不敏感，或已有 `*`）的令牌与本次重复令牌被跳过。有缺失令牌时把现有 `Vary` 行的值与缺失令牌合并为一个 `Vary` 行；没有缺失令牌时不修改。写入失败可能抛出 `std::bad_alloc` |
+| `merge_http_vary_tokens(headers, tokens)` | 裁剪 OWS、跳过空令牌；全为空时不修改。其他令牌必须是合法字段名（非法抛出 `std::invalid_argument`），缺失的令牌按大小写不敏感去重后追加。即使没有缺失令牌，也会按原顺序合并重复的 `Vary` 行。显式传入 `*`，或合并多行时发现已有 `*`，只保留 `Vary: *`。写入失败可能抛出 `std::bad_alloc` |
 | `merge_http_vary_token(headers, token)` | 单令牌形式 |
 
 ### 9.7 `"ruvia/http_content_negotiation.h"`

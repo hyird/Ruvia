@@ -1162,6 +1162,40 @@ TEST(Ruvia, redis_typed_replies_retain_binary_payloads_and_recover_from_invalid_
     peer.join();
 }
 
+TEST(Ruvia, redis_resp_values_preserve_mixed_nested_array_across_reads) {
+    const std::string_view binary("a\0\r\nb", 5);
+    // A first bulk value larger than a transport read leaves its enclosing
+    // array incomplete; siblings and nested arrays follow in the same reply.
+    std::string payload(24 * 1024, 'x');
+    payload.replace(8190, binary.size(), binary);
+    scripted_redis_peer peer({
+        "*3\r\n" + redis_bulk_reply(payload) + "*4\r\n$-1\r\n" + redis_bulk_reply(binary) + ":-9223372036854775808\r\n*0\r\n$0\r\n\r\n",
+        "+PONG\r\n",
+    });
+    auto& io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    std::optional<ruvia::redis_value> retained;
+    ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        auto redis = connected.redis();
+        retained.emplace(co_await redis.command("EVAL", "return {ARGV[1], {false, ARGV[2], -9223372036854775808, {}}, ''}", "0", payload, binary));
+        co_await redis.ping();
+    });
+    peer.join();
+    ASSERT_TRUE(retained && retained->is_array());
+    const auto root = retained->array();
+    ASSERT_EQ(root.size(), std::size_t{3});
+    EXPECT_EQ(root[0].string(), std::string_view(payload));
+    ASSERT_TRUE(root[1].is_array());
+    const auto nested = root[1].array();
+    ASSERT_EQ(nested.size(), std::size_t{4});
+    EXPECT_TRUE(nested[0].is_null());
+    EXPECT_EQ(nested[1].string(), binary);
+    EXPECT_EQ(nested[2].integer(), std::numeric_limits<std::int64_t>::min());
+    EXPECT_TRUE(nested[3].is_array() && nested[3].array().empty());
+    EXPECT_TRUE(root[2].is_string() && root[2].string().empty());
+}
+
 }  // namespace redis_client_test
 
 namespace {

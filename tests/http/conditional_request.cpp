@@ -76,6 +76,38 @@ TEST(Ruvia, http_date_precondition_comparisons) {
     EXPECT_TRUE(http_date_unmodified("not-a-date", later));
 }
 
+TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight) {
+    using ruvia::http_header_view;
+    constexpr auto leap_second = "Sat, 31 Dec 2016 23:59:60 GMT";
+    constexpr auto midnight = "Sun, 01 Jan 2017 00:00:00 GMT";
+    constexpr ruvia::http_selected_representation_metadata representation{
+        .length_ = 10,
+        .last_modified_ = std::time_t{1483228800},
+        .strong_date_validator_ = true,
+    };
+
+    const std::array if_modified_since{http_header_view{"If-Modified-Since", leap_second}};
+    const auto get = ruvia::make_http_request("GET", "/", if_modified_since, {});
+    EXPECT_EQ(ruvia::plan_http_representation_response(get, representation).status(), ruvia::http_status::ok);
+
+    const std::array if_unmodified_since{http_header_view{"If-Unmodified-Since", leap_second}};
+    const auto put = ruvia::make_http_request("PUT", "/", if_unmodified_since, {});
+    EXPECT_EQ(ruvia::plan_http_representation_response(put, representation).status(), ruvia::http_status::precondition_failed);
+
+    auto last_second_before_leap = representation;
+    last_second_before_leap.last_modified_ = *representation.last_modified_ - 1;
+    EXPECT_EQ(ruvia::plan_http_representation_response(get, last_second_before_leap).status(), ruvia::http_status::not_modified);
+    EXPECT_EQ(ruvia::plan_http_representation_response(put, last_second_before_leap).status(), ruvia::http_status::ok);
+
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+    for (const auto [date, status] : {std::pair{leap_second, ruvia::http_status::ok}, std::pair{midnight, ruvia::http_status::partial_content}}) {
+        const std::array headers{http_header_view{"Range", "bytes=1-2"}, http_header_view{"If-Range", date}};
+        const auto request = ruvia::make_http_request("GET", "/", headers, {});
+        const auto plan = ruvia::plan_http_representation_response(request, representation, options);
+        EXPECT_EQ(plan.status(), status);
+    }
+}
+
 TEST(Ruvia, http_if_range_requires_exact_validator) {
     using ruvia::http_if_range_allows;
 

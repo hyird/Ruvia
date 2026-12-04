@@ -2205,10 +2205,10 @@ auto changed = co_await w.get_first<employee_summary>();
 | 声明 | 说明 |
 | --- | --- |
 | `template <typename output_type = entity_type> task<entity_rows<output_type>> get_many() const` | 多行；`output_type` 为投影时要求显式投影且无预加载 |
-| `template <typename output_type = entity_type> task<std::optional<output_type>> get_first() const` | 读取首个根匹配，使用 `LIMIT 1`，无匹配返回 `std::nullopt` |
+| `template <typename output_type = entity_type> task<std::optional<output_type>> get_first() const` | 读取首个根匹配：保留偏移和 `LIMIT 0`，其余情况最多读取一行；无匹配返回 `std::nullopt` |
 | `task<db_rows> get_raw_many() const` | 原始结果集 |
 | `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const` | 同一结果集的实体与原始行；允许额外具名列 |
-| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列；无行或 `NULL` 为 `std::nullopt` |
+| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列，行数与偏移规则同 `get_first()`；无行或 `NULL` 为 `std::nullopt` |
 | `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)` |
 | `task<db_stream_result> stream() const` | 流式读取（运行时经 `db_statement_runner::require_streamable()` 校验仅池化 `db_executor` 可用，事务路径抛 `std::logic_error`） |
 | `task<std::uint64_t> get_count() const` | 忽略排序、锁与分页的计数；预加载时按根主键去重 |

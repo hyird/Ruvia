@@ -1833,6 +1833,12 @@ void db_query::do_clear_order() {
 void db_query::do_limit(std::optional<query_row_count> count) {
     storage().limit_ = count ? std::optional<std::uint64_t>(count->value()) : std::nullopt;
 }
+void db_query::limit_to_at_most_one() {
+    auto& limit = storage().limit_;
+    if (!limit || *limit > 1) {
+        limit = 1;
+    }
+}
 db_query& db_query::set_limit_value(std::uint64_t count) {
     storage().limit_ = count;
     return *this;

@@ -1335,6 +1335,7 @@ private:
     // Callers prepare clause metadata and reserve every publication slot first.
     [[nodiscard]] db_query adopt(db_query&& query) const;
     [[nodiscard]] db_expression add_subquery(detail::db_node_kind kind, db_query&& query);
+    void limit_to_at_most_one();
     db_query& set_limit_value(std::uint64_t count);
     db_query& set_offset_value(std::uint64_t count);
     storage_owner_type storage_;

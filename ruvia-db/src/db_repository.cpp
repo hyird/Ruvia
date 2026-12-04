@@ -211,13 +211,17 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     rank_storage.offset_.reset();
     rank_storage.lock_.reset();
     rank_storage.distinct_ = false;
-    for (auto& order : orders) {
+    // A bare ORDER BY name can refer to an output column. Resolve it before
+    // using it in the window or in MariaDB's IS NULL ordering expression.
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+        auto& order = orders[i];
         const auto& node_value = rank_storage.nodes_[order.expression_];
         if (node_value.kind_ == db_node_kind::column && node_value.qualifier_.empty()) {
             for (const auto index : rank_storage.projections_) {
                 const auto& projection = rank_storage.nodes_[index];
-                if (projection.kind_ == db_node_kind::alias && projection.text_ == node_value.text_) {
-                    order.expression_ = projection.left_;
+                if (projection.text_ == node_value.text_ && (projection.kind_ == db_node_kind::alias || projection.kind_ == db_node_kind::column)) {
+                    order.expression_ = projection.kind_ == db_node_kind::alias ? projection.left_ : index;
+                    result_value.storage().orders_[i].expression_ = order.expression_;
                     break;
                 }
             }

@@ -394,14 +394,74 @@ TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes
     EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 19U);
 
     // A failed on-demand refresh keeps the previous complete snapshot and counts the failure.
+    auto last_complete = publisher.snapshot();
+    const std::weak_ptr retired_snapshot(last_complete);
     fs::rename(root, retired);
     EXPECT_FALSE(publisher.refresh_now());
     EXPECT_EQ(publisher.refresh_failures(), 1U);
     EXPECT_EQ(publisher.generation(), 3U);
-    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 19U);
+    EXPECT_EQ(publisher.snapshot(), last_complete);
+
+    // Restoring the same tree is not a change. A subsequent edit is picked up
+    // normally, and only a caller still holding the old snapshot can see it.
+    fs::rename(retired, root);
+    EXPECT_FALSE(publisher.refresh_now());
+    EXPECT_EQ(publisher.snapshot(), last_complete);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "restored";
+    EXPECT_TRUE(publisher.refresh_now());
+    EXPECT_EQ(publisher.generation(), 4U);
+    EXPECT_EQ(publisher.refresh_failures(), 1U);
+    const auto recovered = publisher.snapshot();
+    ASSERT_TRUE(recovered->find("hello.txt").has_value());
+    EXPECT_EQ(recovered->find("hello.txt")->size_, 8U);
+    EXPECT_EQ(last_complete->find("hello.txt")->size_, 19U);
+    last_complete.reset();
+    EXPECT_TRUE(retired_snapshot.expired());
 
     pool.request_stop();
     pool.join();
+}
+
+TEST(Ruvia, document_root_publisher_refresh_keeps_the_initial_base_of_a_relative_root) {
+    const ruvia::test::scoped_temp_directory directory("ruvia-document-root-relative");
+    const auto root = directory.path() / "www";
+    const auto alternate_base = directory.path() / "alternate";
+    fs::create_directory(root);
+    fs::create_directories(alternate_base / root.filename());
+    std::ofstream(root / "original.txt", std::ios::binary) << "original";
+    std::ofstream(alternate_base / root.filename() / "unrelated.txt", std::ios::binary) << "unrelated";
+
+    struct restore_current_path final {
+        ~restore_current_path() {
+            std::error_code ignored;
+            fs::current_path(saved_, ignored);
+        }
+        fs::path saved_{fs::current_path()};
+    } restore;
+    fs::current_path(directory.path());
+    ruvia::document_root_publisher publisher(root.filename());
+    const auto initial = publisher.snapshot();
+    const auto original = initial->find("original.txt");
+    ASSERT_TRUE(original.has_value());
+
+    fs::current_path(alternate_base);
+    EXPECT_FALSE(publisher.refresh_now());
+    EXPECT_EQ(publisher.snapshot(), initial);
+    EXPECT_EQ(publisher.generation(), 1U);
+    EXPECT_EQ(publisher.path(), root);
+
+    fs::rename(root / "original.txt", root / "renamed.html");
+    EXPECT_TRUE(publisher.refresh_now());
+    const auto current = publisher.snapshot();
+    EXPECT_EQ(current->path(), initial->path());
+    EXPECT_FALSE(current->find("original.txt").has_value());
+    EXPECT_FALSE(current->find("unrelated.txt").has_value());
+    const auto renamed = current->find("renamed.html");
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_EQ(renamed->size_, original->size_);
+    EXPECT_EQ(renamed->last_modified_, original->last_modified_);
+    EXPECT_NE(renamed->content_type_, original->content_type_);
+    EXPECT_EQ(publisher.generation(), 2U);
 }
 
 TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {

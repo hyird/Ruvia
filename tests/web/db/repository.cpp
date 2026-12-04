@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -53,6 +54,192 @@ db_config database_config() {
 
 RUVIA_DB_PROJECTION(item_summary, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string), RUVIA_DB_COLUMN(rank, std::int64_t))
 RUVIA_DB_PROJECTION(entity_with_rank, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(rank, std::int64_t))
+
+struct live_basket;
+struct live_entry;
+RUVIA_DB_ENTITY(live_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_one_to_many<"entries", live_entry, "basket">)
+RUVIA_DB_ENTITY(live_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", live_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>)
+RUVIA_DB_PROJECTION(live_basket_card, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}))
+
+class repository_live_test : public ::testing::TestWithParam<db_driver> {
+protected:
+    void SetUp() override {
+        config_.driver_ = GetParam();
+        const auto env = config_.driver_ == db_driver::postgresql ? "REPO_PG_PORT" : "REPO_MARIA_PORT";
+        const auto* port_text = std::getenv(env);
+        if (!port_text) {
+            GTEST_SKIP() << "Set " << env << " to the local repository integration database port";
+        }
+        const std::string_view text(port_text);
+        std::uint16_t port = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+        ASSERT_EQ(error, std::errc{});
+        ASSERT_TRUE(end == text.data() + text.size());
+        ASSERT_NE(port, 0);
+        config_.port_ = port_number(port);
+    }
+
+    template <typename callback_type>
+    void exercise(callback_type&& callback) {
+        repository_runtime runtime;
+        db_client client(runtime.attachment_.loop(), config_);
+        test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+            auto db = connected.db();
+            (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_baskets (tenant BIGINT NOT NULL, id BIGINT NOT NULL, label VARCHAR(32), PRIMARY KEY (tenant, id))");
+            (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_entries (tenant BIGINT NOT NULL, id BIGINT NOT NULL, basket_id BIGINT, rank BIGINT NOT NULL, PRIMARY KEY (tenant, id))");
+            (void)co_await db.execute("INSERT INTO repo_live_baskets VALUES (2,2,'two-two'), (1,2,''), (2,1,'two-one'), (1,1,NULL)");
+            (void)co_await db.execute("INSERT INTO repo_live_entries VALUES (2,12,1,90), (1,10,1,15), (2,10,1,15), (1,12,1,70), (2,7,2,4), (2,99,NULL,99)");
+            co_await callback(connected);
+        });
+    }
+
+private:
+    db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia"};
+};
+
+TEST_P(repository_live_test, maps_projection_and_composite_parent_child_graph) {
+    exercise([](db_client& client) -> task<void> {
+        auto baskets = client.db().repository<live_basket>();
+        auto cards = baskets.query_builder("b");
+        cards.select({"id", "label"}).order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">());
+        const auto projected = co_await cards.get_many<live_basket_card>();
+        EXPECT_EQ(projected.size(), 4u);
+        if (projected.size() == 4) {
+            EXPECT_TRUE(projected[0].is_null<"label">());
+            EXPECT_EQ(projected[1].get<"label">(), "");
+            EXPECT_EQ(projected[2].get<"label">(), "two-one");
+        }
+        cards.where(live_basket::column<"tenant">() == 77);
+        EXPECT_FALSE((co_await cards.get_first<live_basket_card>()).has_value());
+
+        auto graph = baskets.query_builder("b");
+        graph.left_join_and_select("entries", "e")
+            .left_join_and_select("e.basket", "owner")
+            .order_by(live_basket::column<"tenant">())
+            .add_order_by(live_basket::column<"id">())
+            .add_order_by(live_entry::column<"id">("e"));
+        const auto joined = co_await graph.get_many();
+        EXPECT_EQ(joined.size(), 4u);
+        if (joined.size() == 4) {
+            EXPECT_EQ(joined[0].get<"entries">().size(), 2u);
+            EXPECT_TRUE(joined[1].get<"entries">().empty());
+            const auto& nested = joined[2].get<"entries">();
+            EXPECT_EQ(nested.size(), 2u);
+            if (!nested.empty()) {
+                EXPECT_EQ(nested[0].get<"basket">().get<"label">(), "two-one");
+            }
+        }
+
+        auto orphan = client.db().repository<live_entry>().query_builder("e");
+        orphan.left_join_and_select("basket", "b").where(live_entry::column<"basket_id">().is_null());
+        const auto no_basket = co_await orphan.get_first();
+        EXPECT_TRUE(no_basket.has_value());
+        if (no_basket) {
+            EXPECT_TRUE(no_basket->is_null<"basket">());
+        }
+    });
+}
+
+TEST_P(repository_live_test, composite_page_sorts_by_joined_rank_and_keeps_children) {
+    exercise([](db_client& client) -> task<void> {
+        auto page = client.db().repository<live_basket>().query_builder("b");
+        page.left_join_and_select("entries", "e")
+            .order_by(live_entry::column<"rank">("e").asc(db_nulls_order::last))
+            .add_order_by(live_entry::column<"id">("e"))
+            .offset(1)
+            .limit(2);
+        const auto [baskets, count] = co_await page.get_many_and_count();
+        EXPECT_EQ(count, 4u);
+        EXPECT_EQ(baskets.size(), 2u);
+        if (baskets.size() == 2) {
+            EXPECT_EQ(baskets[0].get<"tenant">(), 1);
+            EXPECT_EQ(baskets[1].get<"tenant">(), 2);
+            for (const auto& basket : baskets) {
+                EXPECT_EQ(basket.get<"id">(), 1);
+                EXPECT_EQ(basket.get<"entries">().size(), 2u);
+            }
+        }
+        page.offset(3).limit(std::nullopt);
+        const auto [entities, raw] = co_await page.get_raw_and_entities();
+        EXPECT_EQ(entities.size(), 1u);
+        EXPECT_EQ(raw.size(), 1u);
+        if (!entities.empty()) {
+            EXPECT_EQ(entities[0].get<"tenant">(), 1);
+            EXPECT_EQ(entities[0].get<"id">(), 2);
+            EXPECT_TRUE(entities[0].get<"entries">().empty());
+        }
+    });
+}
+
+TEST_P(repository_live_test, page_orders_by_unqualified_root_output_column) {
+    exercise([](db_client& client) -> task<void> {
+        auto page = client.db().repository<live_basket>().query_builder("b");
+        page.left_join_and_select("entries", "e").offset(1).limit(1);
+        for (const auto nulls : {db_nulls_order::default_, db_nulls_order::last}) {
+            page.order_by(db_expr::column("id").asc(nulls));
+            const auto baskets = co_await page.get_many();
+            EXPECT_EQ(baskets.size(), 1u);
+            if (!baskets.empty()) {
+                EXPECT_EQ(baskets[0].get<"tenant">(), 2);
+                EXPECT_EQ(baskets[0].get<"id">(), 1);
+                EXPECT_EQ(baskets[0].get<"entries">().size(), 2u);
+            }
+        }
+    });
+}
+
+TEST_P(repository_live_test, first_and_scalar_respect_page_bounds) {
+    exercise([](db_client& client) -> task<void> {
+        auto baskets = client.db().repository<live_basket>();
+        auto query = baskets.query_builder("b");
+        query.order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">()).offset(1).limit(0);
+        EXPECT_TRUE((co_await query.get_many()).empty());
+        EXPECT_FALSE((co_await query.get_first()).has_value());
+        EXPECT_FALSE((co_await baskets.find_first({.offset_ = 1, .limit_ = 0})).has_value());
+        query.limit(2);
+        const auto first = co_await query.get_first();
+        EXPECT_TRUE(first.has_value());
+        if (first) {
+            EXPECT_EQ(first->get<"tenant">(), 1);
+            EXPECT_EQ(first->get<"id">(), 2);
+        }
+
+        query.select({"id"}).limit(0);
+        EXPECT_FALSE((co_await query.get_scalar<std::int64_t>()).has_value());
+        query.limit(2);
+        EXPECT_EQ(co_await query.get_scalar<std::int64_t>(), std::optional<std::int64_t>(2));
+
+        auto graph = baskets.query_builder("b");
+        graph.left_join_and_select("entries", "e")
+            .order_by(live_basket::column<"tenant">())
+            .add_order_by(live_basket::column<"id">())
+            .offset(2)
+            .limit(0);
+        EXPECT_TRUE((co_await graph.get_many()).empty());
+        EXPECT_FALSE((co_await graph.get_first()).has_value());
+        graph.limit(2);
+        const auto first_with_entries = co_await graph.get_first();
+        EXPECT_TRUE(first_with_entries.has_value());
+        if (first_with_entries) {
+            EXPECT_EQ(first_with_entries->get<"tenant">(), 2);
+            EXPECT_EQ(first_with_entries->get<"id">(), 1);
+            EXPECT_EQ(first_with_entries->get<"entries">().size(), 2u);
+        }
+    });
+}
+
+constexpr db_driver live_drivers[]{
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    db_driver::postgresql,
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    db_driver::mariadb,
+#endif
+};
+INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(live_drivers),
+    [](const auto& info) {
+        return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+    });
 
 TEST(Ruvia, db_repository_projects_computed_dto_and_owns_expression_sources) {
     repository_runtime runtime;

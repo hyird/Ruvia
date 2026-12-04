@@ -1378,7 +1378,7 @@ private:
     [[nodiscard]] db_query single_row_query() const {
         std::optional<db_query> scratch;
         auto query = target(scratch).clone();
-        query.limit(1);
+        query.limit_to_at_most_one();
         // An id-keyed cache includes the derived result shape.
         query.copy_cache(query_, detail::db_cache_shape::one);
         return query;

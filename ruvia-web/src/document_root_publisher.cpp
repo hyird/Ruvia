@@ -30,6 +30,12 @@ namespace {
 
 using snapshot_owner = std::unique_ptr<static_root>;
 
+[[nodiscard]] std::filesystem::path anchor_refresh_root(const std::filesystem::path& root) {
+    // Keep resolving the configured symlink on each refresh, but resolve
+    // relative paths from the same working directory as the initial scan.
+    return root.empty() || root.is_absolute() ? root : std::filesystem::absolute(root);
+}
+
 // Snapshots are released by whichever thread drops the last reference, so the
 // control block and the root both come from the process resource.
 [[nodiscard]] document_root_snapshot share_snapshot(snapshot_owner owner) {
@@ -82,11 +88,11 @@ using snapshot_owner = std::unique_ptr<static_root>;
 }  // namespace
 
 document_root_publisher::document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, timeout_duration interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
-    root_(root),
+    root_(anchor_refresh_root(root)),
     interval_(interval),
     precompression_(precompression),
     resident_(resident),
-    current_(build_initial_snapshot(root, config, precompression_, resident_)),
+    current_(build_initial_snapshot(root_, config, precompression_, resident_)),
     mailboxes_(worker_count) {}
 
 document_root_publisher::~document_root_publisher() = default;
@@ -269,7 +275,7 @@ task<void> static_root_runtime::refresh(const stop_token& stop) {
 }
 
 standalone_document_root_publisher_state::standalone_document_root_publisher_state(const std::filesystem::path& root, const document_root_publisher_options& options) :
-    root_(root),
+    root_(anchor_refresh_root(root)),
     interval_(options.refresh_interval_),
     precompression_(make_precompression_options(options)),
     resident_{

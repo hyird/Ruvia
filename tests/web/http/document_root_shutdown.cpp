@@ -104,6 +104,10 @@ TEST(Ruvia, document_root_shutdown_cancels_old_snapshot_lease_and_restarts_refre
     {
         ruvia::test::app_run restarted(app);
         ASSERT_TRUE(started.try_acquire_for(5s));
+        ruvia::test::wait_until([&] {
+            const auto response = ruvia::test::exchange(io, endpoint, get_version);
+            return response.starts_with("HTTP/1.1 200") && response.ends_with("published while the old request remains held");
+        }, 5s);
         replace_version(directory.path(), "refreshed after cancellation");
         ruvia::test::wait_until([&] {
             const auto response = ruvia::test::exchange(io, endpoint, get_version);

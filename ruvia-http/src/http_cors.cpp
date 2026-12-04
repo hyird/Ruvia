@@ -112,13 +112,15 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
         return overflow_missing.empty() ? std::span<const std::string_view>(inline_missing.data(), inline_missing_count) : std::span<const std::string_view>(overflow_missing);
     };
     std::size_t added_bytes = 0;
+    bool has_token = false;
     for (const auto token : tokens) {
         const auto trimmed = http_trim_ows(token);
         if (trimmed.empty()) {
             continue;
         }
         if (trimmed == "*") {
-            if (!headers_have_vary_token(fields, "*")) {
+            const auto vary = find_unique_http_header(fields, "Vary");
+            if (vary.status_ != unique_lookup_status::found || vary.value_ != "*") {
                 headers.set("Vary", "*");
             }
             return;
@@ -126,6 +128,7 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
         if (!is_valid_http_header_name(trimmed)) {
             throw std::invalid_argument("Vary token must be a valid HTTP field name");
         }
+        has_token = true;
         if (headers_have_vary_token(fields, trimmed)) {
             continue;
         }
@@ -146,7 +149,7 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
         }
     }
     const auto missing = current_missing();
-    if (missing.empty()) {
+    if (!has_token || (missing.empty() && find_unique_http_header(fields, "Vary").status_ != unique_lookup_status::repeated)) {
         return;
     }
 
@@ -178,6 +181,10 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
             continue;
         }
         const auto listed = http_trim_ows(field.value());
+        if (missing.empty() && vary_value_contains_token(listed, "*")) {
+            headers.set("Vary", "*");
+            return;
+        }
         if (!listed.empty()) {
             append_member(listed);
         }
@@ -549,12 +556,13 @@ bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, ed
 bool http_cors_policy::apply_response_headers(const http_request& request, http_response& response) const {
     const bool options = request.known_method() == http_known_method::options;
     // Even a wildcard policy withholds the grant for an invalid Origin.
-    response.add_vary_token("Origin");
-    if (options) {
-        response.add_vary_token("Access-Control-Request-Method");
-        // The requested names affect acceptance even with a fixed allowlist.
-        response.add_vary_token("Access-Control-Request-Headers");
-    }
+    // The requested names affect acceptance even with a fixed allowlist.
+    static constexpr std::array<std::string_view, 3> vary_tokens{
+        "Origin",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers",
+    };
+    merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
 
     const auto origin_field = find_unique_http_header(request, "Origin");
     const auto method_field = find_unique_http_header(request, "Access-Control-Request-Method");

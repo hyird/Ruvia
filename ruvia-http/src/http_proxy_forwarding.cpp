@@ -65,10 +65,11 @@ namespace {
     }
     const auto path = request.path();
     const auto query = request.query_string();
-    if (query.empty()) {
+    const auto target = request.target();
+    // An empty query is distinct from an absent query (RFC 3986 §6.2.3).
+    if (query.empty() && !target.ends_with('?')) {
         return path;
     }
-    const auto target = request.target();
     if (request.target_form() == http_request_target_form::origin &&
         target.size() == path.size() + 1U + query.size() &&
         target.starts_with(path) &&

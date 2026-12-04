@@ -17,6 +17,7 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
+#include "ruvia/http_request.h"
 
 namespace {
 template <typename source_type>
@@ -77,6 +78,20 @@ TEST(RuviaHttpPublicApi, proxy_target_and_max_forwards) {
     }};
     EXPECT_TRUE(ruvia::parse_http_max_forwards(mf_dup).is_invalid());
     EXPECT_TRUE(ruvia::parse_http_max_forwards("5, 4").is_invalid());
+}
+
+TEST(RuviaHttpPublicApi, proxy_target_from_request_preserves_empty_query) {
+    for (const auto& [target, expected] : std::array<std::pair<std::string_view, std::string_view>, 5>{{
+             {"/path?", "/path?"},
+             {"http://example.com/path?", "/path?"},
+             {"http://example.com?", "/?"},
+             {"http://example.com/path", "/path"},
+             {"http://example.com", "*"},
+         }}) {
+        SCOPED_TRACE(target);
+        const auto request = ruvia::make_http_request("OPTIONS", target);
+        EXPECT_EQ(ruvia::normalize_http_proxy_request_target(request), expected);
+    }
 }
 
 TEST(RuviaHttpPublicApi, connection_nominations_borrow_original_bytes_and_report_terminal_failures) {

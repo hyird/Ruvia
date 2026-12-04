@@ -457,6 +457,71 @@ TEST(Ruvia, stop_group_propagates_nested_sources) {
     EXPECT_EQ(calls, 1);
 }
 
+TEST(Ruvia, stop_group_callback_can_rebind_registration_to_another_group) {
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    ruvia::stop_source shared;
+    ruvia::stop_group original{first.token(), shared.token()};
+    ruvia::stop_group replacement{second.token(), shared.token()};
+    ruvia::stop_registration registration;
+    int original_calls = 0;
+    int replacement_calls = 0;
+
+    original.token().register_callback(registration, [&] {
+        ++original_calls;
+        replacement.token().register_callback(registration, [&] {
+            ++replacement_calls;
+        });
+    });
+    first.request_stop();
+    EXPECT_TRUE(registration.registered());
+    EXPECT_EQ(original_calls, 1);
+    EXPECT_EQ(replacement_calls, 0);
+
+    shared.request_stop();
+    second.request_stop();
+    EXPECT_FALSE(registration.registered());
+    EXPECT_EQ(original_calls, 1);
+    EXPECT_EQ(replacement_calls, 1);
+}
+
+TEST(Ruvia, stop_group_concurrent_parents_notify_each_registration_once) {
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    ruvia::stop_source third;
+    ruvia::stop_group inner{first.token(), second.token()};
+    ruvia::stop_group outer{first.token(), inner.token(), third.token()};
+    const auto token = outer.token();
+    std::atomic_int calls{0};
+    int removed_calls = 0;
+    auto removed = token.register_callback([&] {
+        ++removed_calls;
+    });
+    auto kept = token.register_callback([&] {
+        ++calls;
+    });
+    removed.reset();
+    std::barrier start{3};
+    const auto request = [&](ruvia::stop_source& source) {
+        start.arrive_and_wait();
+        source.request_stop();
+    };
+    std::thread a([&] {
+        request(first);
+    });
+    std::thread b([&] {
+        request(second);
+    });
+    request(third);
+    a.join();
+    b.join();
+
+    EXPECT_TRUE(token.stop_requested());
+    EXPECT_FALSE(kept.registered());
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(removed_calls, 0);
+}
+
 TEST(Ruvia, stop_group_supports_many_parents_and_merges_duplicate_notifications) {
     for (std::size_t selected = 0; selected != 8; ++selected) {
         std::array<ruvia::stop_source, 8> sources;
@@ -494,6 +559,35 @@ TEST(Ruvia, combined_stop_token_handles_single_and_pre_stopped_inputs) {
     auto combined = group.token();
     EXPECT_TRUE(combined == stopped.token());
     EXPECT_TRUE(combined.stop_requested());
+}
+
+TEST(Ruvia, stop_group_rebinding_to_a_pre_stopped_parent_runs_immediately) {
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    ruvia::stop_source third;
+    ruvia::stop_source stopped;
+    ruvia::stop_group live{first.token(), second.token(), third.token()};
+    stopped.request_stop();
+    ruvia::stop_group already_stopped{first.token(), second.token(), third.token(), stopped.token()};
+    ruvia::stop_registration registration;
+    int live_calls = 0;
+    int stopped_calls = 0;
+
+    live.token().register_callback(registration, [&] {
+        ++live_calls;
+    });
+    already_stopped.token().register_callback(registration, [&] {
+        ++stopped_calls;
+    });
+    EXPECT_FALSE(registration.registered());
+    EXPECT_EQ(stopped_calls, 1);
+
+    first.request_stop();
+    second.request_stop();
+    third.request_stop();
+    stopped.request_stop();
+    EXPECT_EQ(live_calls, 0);
+    EXPECT_EQ(stopped_calls, 1);
 }
 
 TEST(Ruvia, combined_stop_token_observes_later_sources_after_earlier_source_dies) {

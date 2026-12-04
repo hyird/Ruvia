@@ -751,6 +751,27 @@ TEST(Ruvia, http1_parse_chunked_body) {
     EXPECT_TRUE(require_chunked(result_value.state_.body_plan()).transfer_codings().empty());
 }
 
+TEST(Ruvia, http1_parse_chunked_extensions_preserve_body_and_next_request) {
+    constexpr std::string_view head =
+        "POST /first HTTP/1.1\r\nHost: example.test\r\n"
+        "Transfer-Encoding: ChUnKeD\r\nTrailer: X-Trace\r\n\r\n";
+    constexpr std::string_view framed_body =
+        "0A;flag;tag=\"a;b\"\r\n0123456789\r\n00;done\r\nX-Trace: ok\r\n\r\n";
+    constexpr std::string_view next = "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    std::string wire(head);
+    wire.append(framed_body).append(next);
+    const auto message_bytes = head.size() + framed_body.size();
+    const auto partial = parse_http1_request_message(std::string_view(wire).substr(0, message_bytes - 1));
+    ASSERT_TRUE(partial.need_body());
+    const auto result_value = parse_http1_request_message(wire);
+    ASSERT_TRUE(result_value.complete());
+    EXPECT_EQ(result_value.body_, "0123456789");
+    ASSERT_EQ(result_value.message_bytes_, message_bytes);
+    const auto pipelined = parse_http1_request_message(std::string_view(wire).substr(*result_value.message_bytes_));
+    ASSERT_TRUE(pipelined.complete());
+    EXPECT_EQ(pipelined.state_.request().path(), "/next");
+}
+
 TEST(Ruvia, http1_parse_chunked_body_accepts_many_small_chunks) {
     // RFC 9112 has no chunk-count limit; only the buffered message size bounds
     // the framing of a whole-message parse.

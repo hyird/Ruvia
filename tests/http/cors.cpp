@@ -163,6 +163,64 @@ TEST(RuviaHttpPublicApi, cors_proxy_rewrite_preserves_an_origin_borrowed_from_th
     EXPECT_FALSE(ruvia::find_first_http_header(response_headers, "Access-Control-Allow-Methods"));
 }
 
+TEST(RuviaHttpPublicApi, cors_proxy_merges_split_vary_with_origin_already_present) {
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_origins_ = {"https://app.example.com"}});
+    std::vector<ruvia::http_header> fields;
+    fields.emplace_back("Vary", "Accept-Encoding");
+    fields.emplace_back("vArY", "oRiGiN, Accept-Language");
+
+    ASSERT_TRUE(policy.rewrite_response_headers("https://app.example.com", fields));
+    const auto vary = ruvia::find_unique_http_header(fields, "Vary");
+    ASSERT_EQ(vary.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(vary.value_, "Accept-Encoding, oRiGiN, Accept-Language");
+}
+
+TEST(RuviaHttpPublicApi, cors_vary_wildcard_stays_standalone_when_combining_lines) {
+    for (const auto token : {"*", "Origin"}) {
+        SCOPED_TRACE(token);
+        std::vector<ruvia::http_header> fields;
+        fields.emplace_back("Vary", "Accept-Encoding");
+        fields.emplace_back("vArY", "*");
+
+        ruvia::merge_http_vary_tokens(fields, {});
+        EXPECT_EQ(ruvia::find_unique_http_header(fields, "Vary").status_, ruvia::unique_lookup_status::repeated);
+
+        ruvia::merge_http_vary_token(fields, token);
+        const auto vary = ruvia::find_unique_http_header(fields, "Vary");
+        ASSERT_EQ(vary.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(vary.value_, "*");
+    }
+}
+
+TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_split_request_headers) {
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"https://app.example.com"},
+        .allowed_methods_ = {"Report"},
+    });
+    const std::array fields{
+        ruvia::http_header_view{"Origin", "https://app.example.com"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "Report"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "x-report-format"},
+        ruvia::http_header_view{"access-control-request-headers", "x-timezone"},
+    };
+    const auto request = ruvia::make_http_request("OPTIONS", "/report", fields, {});
+    const auto preflight = policy.evaluate_preflight(request, 2);
+    ASSERT_TRUE(preflight.accepted());
+    EXPECT_EQ(ruvia::find_first_http_header(preflight.headers(), "Access-Control-Allow-Methods"), "Report");
+    EXPECT_EQ(ruvia::find_first_http_header(preflight.headers(), "Access-Control-Allow-Headers"), "x-report-format, x-timezone");
+    EXPECT_FALSE(policy.evaluate_preflight(request, 1).accepted());
+
+    ruvia::http_response response;
+    response.header("Vary", "Accept-Encoding, origin");
+    response.header("Vary", "access-control-request-method, access-control-request-headers", {.mode_ = ruvia::http_response_header_mode::append});
+    ASSERT_TRUE(policy.apply_response_headers(request, response));
+    EXPECT_EQ(response.header("Access-Control-Allow-Methods"), "Report");
+    EXPECT_EQ(response.header("Access-Control-Allow-Headers"), "x-report-format, x-timezone");
+    const auto vary = ruvia::find_unique_http_header(response.headers(), "Vary");
+    ASSERT_EQ(vary.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(vary.value_, "Accept-Encoding, origin, access-control-request-method, access-control-request-headers");
+}
+
 TEST(RuviaHttpPublicApi, cors_preflight_matches_the_exact_method_token) {
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_methods_ = {"Report"}});
     for (const std::string_view method : {"Report", "REPORT", "report"}) {
