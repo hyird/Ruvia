@@ -963,6 +963,96 @@ TEST(Ruvia, http2_client_keeps_encoded_304_and_head_metadata_on_reused_connectio
     });
     server.finish();
 }
+
+namespace empty_response_writes_test {
+class empty_response_writes_routes final {
+    RUVIA_ROUTES_BEGIN(empty_response_writes_routes)
+    RUVIA_GET("/client-empty-response-writes", stream);
+    RUVIA_GET("/client-after-empty-response-writes", after);
+    RUVIA_ROUTES_END
+
+    ruvia::task<void> stream(ruvia::context& context_value) {
+        const bool with_trailers = context_value.request().query("end") != "data";
+        const std::array headers{ruvia::http_header_view{"Trailer", "X-Finished"}};
+        auto& output = context_value.stream_text({.headers_ = with_trailers ? std::span<const ruvia::http_header_view>(headers) : std::span<const ruvia::http_header_view>{}});
+        if (co_await output.commit() != ruvia::stream_commit_result::body) {
+            throw std::logic_error("expected an open response body");
+        }
+        co_await output.write("");
+        if (!context_value.request().query("empty")) {
+            co_await output.write("first");
+            co_await output.write("");
+            co_await output.write("second");
+        }
+        co_await output.write("");
+        const std::array trailers{ruvia::http_header_view{"X-Finished", "yes"}};
+        co_await output.finish(with_trailers ? std::span<const ruvia::http_header_view>(trailers) : std::span<const ruvia::http_header_view>{});
+    }
+
+    ruvia::task<ruvia::http_response> after(ruvia::context& context_value) {
+        co_return context_value.text("next");
+    }
+};
+}  // namespace empty_response_writes_test
+
+TEST(Ruvia, http2_client_empty_stream_writes_preserve_body_and_trailers_until_eof) {
+    auto& io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(io);
+    test_worker worker(io);
+    const auto url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http1_ = false}});
+    const auto exchange = [&]() -> ruvia::task<void> {
+        auto response = co_await client.ref().get("/client-empty-response-writes").send();
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_FALSE(response.body().complete());
+        constexpr std::string_view expected = "firstsecond";
+        std::string received;
+        while (const auto chunk = co_await response.body().read_text()) {
+            if (chunk->empty() || chunk->size() > expected.size() - received.size()) {
+                ADD_FAILURE() << "expected a nonempty chunk fitting the remaining body";
+                break;
+            }
+            received.append(*chunk);
+        }
+        EXPECT_EQ(received, expected);
+        EXPECT_TRUE(response.body().complete());
+        EXPECT_EQ(response.trailer("X-Finished"), "yes");
+        EXPECT_FALSE((co_await response.body().read()).has_value());
+
+        // An all-empty producer can finish with either trailers or a bare end
+        // of stream; neither form should surface a data chunk.
+        for (const bool with_trailers : {true, false}) {
+            auto empty = co_await client.ref().get("/client-empty-response-writes").query("empty", "1").query("end", with_trailers ? "trailers" : "data").send();
+            EXPECT_EQ(empty.status(), ruvia::http_status::ok);
+            EXPECT_EQ(empty.connection_info().id_, response.connection_info().id_);
+            EXPECT_FALSE((co_await empty.body().read()).has_value());
+            EXPECT_TRUE(empty.body().complete());
+            EXPECT_EQ(empty.trailer("X-Finished"), with_trailers ? std::optional<std::string_view>{"yes"} : std::nullopt);
+        }
+
+        auto next = co_await client.ref().get("/client-after-empty-response-writes").send();
+        EXPECT_EQ(next.status(), ruvia::http_status::ok);
+        EXPECT_TRUE(next.connection_info().reused_);
+        EXPECT_EQ(next.connection_info().id_, response.connection_info().id_);
+        const auto next_body = co_await next.collect_body();
+        EXPECT_EQ(next_body.text(), "next");
+        EXPECT_TRUE(next.trailers().empty());
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        std::exception_ptr failure;
+        try {
+            co_await exchange();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+    server.finish();
+}
 #endif
 
 TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {

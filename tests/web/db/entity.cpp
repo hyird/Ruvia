@@ -333,6 +333,17 @@ TEST(Ruvia, db_postgresql_live_prepared_text_array_matches_text_fallback) {
         const pg_text_array empty;
         check(co_await db.query(sql, " \n{ \t }\r "), empty);
 
+        const pg_text_array bounded{"one", "two"};
+        for (const std::string_view literal : {
+                 "[0:1] \t=  {one,two}",
+                 "[-2:-1]=  {one,two}",
+                 "[+0:+1]={one,two}",
+                 "[+2] = \n{one,two}",
+             }) {
+            SCOPED_TRACE(literal);
+            check(co_await db.query(sql, literal), bounded);
+        }
+
         const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
         EXPECT_EQ(plans.size(), 1U);
         if (!plans.empty()) {

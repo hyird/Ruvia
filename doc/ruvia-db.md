@@ -1951,7 +1951,7 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 - **结果完全拥有**：文本与数组元素逐个复制，解码结果可脱离原 `db_rows` 存活。
 - **形状规则**：映射类型声明的每一列都必需且在结果中唯一；结果中多余的列忽略；需要子集时声明 `RUVIA_DB_PROJECTION`。结果列名恰好按声明顺序排列时直接按位置映射。
 - **错误**：缺列 `conversion_error::missing_column`；需要映射的列重名 `invalid_format`；非空列遇 `NULL` `unexpected_null`；数值越界 `out_of_range`；语法错误 `invalid_format`（[#api-entity-storage-h](#api-entity-storage-h)）。
-- **PostgreSQL 数组**：只接受一维数组文本；保留元素顺序、丢弃下界；`[lower:upper]=` 声明的长度先受实际文本长度约束再预留容量。忽略元素周围的语法空白，保留引号内、转义及元素内部的空白；未引用、未转义的 `NULL`（不区分大小写）只允许映射到 `std::optional` 元素。多维或畸形文本抛 `conversion_error(invalid_format)`。
+- **PostgreSQL 数组**：接受一维数组文本及可选的 `[upper]=` 或 `[lower:upper]=` 前缀；保留元素顺序、丢弃下界。边界允许正负号，声明的长度先受实际文本长度约束再预留容量。忽略 `=` 和元素周围的语法空白，保留引号内、转义及元素内部的空白；未引用、未转义的 `NULL`（不区分大小写）只允许映射到 `std::optional` 元素。多维或畸形文本抛 `conversion_error(invalid_format)`。
 
 #### 5.2.2 使用指引
 

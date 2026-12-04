@@ -360,26 +360,9 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
 // PostgreSQL's Bind message counts parameters in an Int16 (protocol 3.0).
 constexpr std::size_t max_postgresql_parameters = 65535;
 
-// PostgreSQL lexes `$` followed by digits as a positional parameter unless the
-// `$` continues an identifier (`a$1`).
 [[nodiscard]] bool contains_pg_positional_parameter(std::string_view text) noexcept {
-    const auto is_digit = [](char value) noexcept {
-        return value >= '0' && value <= '9';
-    };
-    for (auto position = text.find('$'); position != std::string_view::npos; position = text.find('$', position + 1)) {
-        if (position + 1 == text.size() || !is_digit(text[position + 1])) {
-            continue;
-        }
-        if (position == 0) {
-            return true;
-        }
-        const auto previous = static_cast<unsigned char>(text[position - 1]);
-        const bool continues_identifier = previous >= 0x80 || previous == '_' || previous == '$' || is_digit(static_cast<char>(previous)) || (previous >= 'a' && previous <= 'z') || (previous >= 'A' && previous <= 'Z');
-        if (!continues_identifier) {
-            return true;
-        }
-    }
-    return false;
+    const auto parameters = count_db_sql_parameters(text, db_driver::postgresql);
+    return !parameters.valid_ || parameters.count_ != 0;
 }
 
 class query_sql_writer final {

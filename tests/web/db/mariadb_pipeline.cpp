@@ -431,6 +431,105 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
     });
 }
 
+TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty_reuse) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMPORARY TABLE transaction_frames (id INT PRIMARY KEY, tag VARBINARY(8), payload BLOB) ENGINE=InnoDB");
+        (void)co_await db.execute("INSERT INTO transaction_frames VALUES (1, X'6100FF', NULL), (2, NULL, X''), (3, X'', X'00806200')");
+
+        constexpr std::string_view text_select = "SELECT id AS frame_id, tag, payload FROM transaction_frames WHERE id >= 1 ORDER BY id";
+        constexpr std::string_view select = "SELECT id AS frame_id, tag, payload FROM transaction_frames WHERE id >= ? ORDER BY id";
+        constexpr std::array<std::string_view, 3> names{"frame_id", "tag", "payload"};
+        using field_values = std::array<std::optional<std::string_view>, 2>;
+        constexpr std::array original{
+            field_values{std::string_view("a\0\xff", 3), std::nullopt},
+            field_values{std::nullopt, ""},
+            field_values{"", std::string_view("\0\x80\x62\0", 4)},
+        };
+        constexpr std::array staged{
+            field_values{std::string_view("\xff\0", 2), std::nullopt},
+            original[2],
+        };
+        const auto check_row = [](const db_row& row, int id, const field_values& expected, bool native) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(row["frame_id"].as<int>(), id);
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& field = row[i + 1];
+                const auto raw = field.bytes();
+                EXPECT_EQ(field.is_null(), !expected[i].has_value());
+                EXPECT_EQ(field.value(), expected[i]);
+                if (expected[i]) {
+                    EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*expected[i])));
+                    if (native) {
+                        EXPECT_EQ(field.type(), db_value_type::bytes);
+                    }
+                } else {
+                    EXPECT_FALSE(raw);
+                }
+            }
+        };
+        const auto check_rows = [&](const db_rows& rows, int first_id, const auto& expected, bool native) {
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                check_row(rows[i], first_id + static_cast<int>(i), expected[i], native);
+            }
+        };
+
+        const auto text = co_await db.query(text_select);
+        auto tx = co_await db.begin_transaction();
+        const auto initial = co_await tx.query(select, 1);
+        const auto empty = co_await tx.query(select, 4);
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        EXPECT_EQ((co_await tx.execute("UPDATE transaction_frames SET tag = X'FF00', payload = NULL WHERE id = 2")).affected_rows(), 1U);
+        const auto updated = co_await tx.query(select, 2);
+        co_await tx.rollback();
+
+        const auto read_stream = [&](task<db_stream_result> query, bool native) -> task<void> {
+            std::array<std::array<std::optional<std::string>, 2>, original.size()> copied{};
+            {
+                auto stream = co_await std::move(query);
+                EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+                for (std::size_t i = 0; i < original.size(); ++i) {
+                    const auto row = co_await stream.read();
+                    if (!row) {
+                        ADD_FAILURE() << "Premature EOF before frame " << i + 1;
+                        break;
+                    }
+                    check_row(*row, static_cast<int>(i) + 1, original[i], native);
+                    // Stream rows borrow storage until the next read; keep only owning copies.
+                    copied[i] = {(*row)["tag"].as<std::string>(), (*row)["payload"].as<std::string>()};
+                }
+                if (stream.active()) {
+                    EXPECT_FALSE(co_await stream.read());
+                }
+            }
+            for (std::size_t i = 0; i < original.size(); ++i) {
+                SCOPED_TRACE(i);
+                EXPECT_TRUE(std::ranges::equal(copied[i], original[i]));
+            }
+        };
+        co_await read_stream(db.query_stream(text_select), false);
+        co_await read_stream(db.query_stream(select, 1), true);
+        check_rows(co_await db.query(select, 1), 1, original, true);
+
+        check_rows(text, 1, original, false);
+        check_rows(initial, 1, original, true);
+        EXPECT_TRUE(empty.empty());
+        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
+        check_rows(updated, 2, staged, true);
+    });
+}
+
 // Both EOF and an explicit close consume the procedure's trailing status
 // before buffered queries share the same connection again. Retained rows
 // must not borrow either the streamed row storage or a later result.

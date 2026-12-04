@@ -410,36 +410,62 @@ namespace {
     return ch == ' ' || (ch >= '\t' && ch <= '\r');
 }
 
+void skip_postgresql_array_space(std::string_view& source) noexcept {
+    while (!source.empty() && is_postgresql_array_space(source.front())) {
+        source.remove_prefix(1);
+    }
+}
+
+[[nodiscard]] std::int32_t read_postgresql_array_bound(std::string_view& source) {
+    if (source.starts_with('+')) {
+        source.remove_prefix(1);
+        if (source.empty() || source.front() < '0' || source.front() > '9') {
+            throw_invalid_postgresql_array();
+        }
+    }
+    std::int32_t bound{};
+    const auto [end, error] = std::from_chars(source.data(), source.data() + source.size(), bound);
+    if (error != std::errc{}) {
+        throw_invalid_postgresql_array();
+    }
+    source.remove_prefix(static_cast<std::size_t>(end - source.data()));
+    return bound;
+}
+
 [[nodiscard]] constexpr bool is_postgresql_array_null(std::string_view token) noexcept {
     return token.size() == 4 && (token[0] == 'N' || token[0] == 'n') && (token[1] == 'U' || token[1] == 'u') && (token[2] == 'L' || token[2] == 'l') && (token[3] == 'L' || token[3] == 'l');
 }
 
 [[nodiscard]] postgresql_array_text_storage parse_postgresql_array_text_impl(std::string_view source) {
-    while (!source.empty() && is_postgresql_array_space(source.front())) {
-        source.remove_prefix(1);
-    }
+    skip_postgresql_array_space(source);
     while (!source.empty() && is_postgresql_array_space(source.back())) {
         source.remove_suffix(1);
     }
     std::optional<std::size_t> elements;
     if (source.starts_with('[')) {
-        std::int32_t lower{};
-        std::int32_t upper{};
-        const auto* const last = source.data() + source.size();
-        const auto [lower_end, lower_error] = std::from_chars(source.data() + 1, last, lower);
-        if (lower_error != std::errc{} || lower_end == last || *lower_end != ':') {
-            throw_invalid_postgresql_array();
+        source.remove_prefix(1);
+        auto upper = read_postgresql_array_bound(source);
+        std::int32_t lower = 1;
+        if (source.starts_with(':')) {
+            source.remove_prefix(1);
+            lower = upper;
+            upper = read_postgresql_array_bound(source);
         }
-        const auto [upper_end, upper_error] = std::from_chars(lower_end + 1, last, upper);
-        if (upper_error != std::errc{} || upper_end == last || *upper_end != ']') {
+        if (!source.starts_with(']')) {
             throw_invalid_postgresql_array();
         }
         const auto length = std::int64_t{upper} - lower + 1;
-        if (length <= 0 || length > (std::numeric_limits<std::int32_t>::max)() || upper == (std::numeric_limits<std::int32_t>::max)() || upper_end + 1 == last || upper_end[1] != '=') {
+        if (length <= 0 || length > (std::numeric_limits<std::int32_t>::max)() || upper == (std::numeric_limits<std::int32_t>::max)()) {
             throw_invalid_postgresql_array();
         }
         elements = static_cast<std::size_t>(length);
-        source.remove_prefix(static_cast<std::size_t>(upper_end + 2 - source.data()));
+        source.remove_prefix(1);
+        skip_postgresql_array_space(source);
+        if (!source.starts_with('=')) {
+            throw_invalid_postgresql_array();
+        }
+        source.remove_prefix(1);
+        skip_postgresql_array_space(source);
     }
     if (source.size() < 2 || source.front() != '{' || source.back() != '}') {
         throw_invalid_postgresql_array();

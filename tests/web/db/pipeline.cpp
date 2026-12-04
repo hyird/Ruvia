@@ -20,6 +20,7 @@
 #include "backend_client_fixture.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_query.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
@@ -1210,6 +1211,78 @@ TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_displ
         if (!plans.empty()) {
             EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 3);
         }
+    });
+}
+
+TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_positions) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::array<std::string_view, 4> names{"MixedCase", "mixedcase", R"(Étiquette "Prix $5")", "MixedCase"};
+    const auto statement_for = [&](int input) {
+        db_query source;
+        source.select(db_expr::value(input).cast(db_data_type::integer).as(names[2]));
+        const auto value = db_expr::column(names[2], "samples");
+        db_query query;
+        query.select({value.as(names[0]),
+                         db_expr::raw_sql(R"(samples."Étiquette ""Prix $5""" + 1)").as(names[1]),
+                         value.as(names[2]),
+                         (value + 2).as(names[3])})
+            .from(source, "samples")
+            .where(value > 0);
+        return query.compile(db_driver::postgresql);
+    };
+    const auto check_row = [&](const db_row& row, int input) {
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+        EXPECT_EQ(row[0].as<int>(), input);
+        EXPECT_EQ(row[1].as<int>(), input + 1);
+        EXPECT_EQ(row[2].as<int>(), input);
+        EXPECT_EQ(row[3].as<int>(), input + 2);
+        EXPECT_EQ(row[names[1]].as<int>(), input + 1);
+        EXPECT_EQ(row[names[2]].as<int>(), input);
+        EXPECT_EQ(row.find("MIXEDCASE").status_, unique_lookup_status::absent);
+        EXPECT_EQ(row.find(names[0]).status_, unique_lookup_status::repeated);
+        EXPECT_THROW((void)row[names[0]], conversion_error);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        for (const int input : {4, 7, 12, 0}) {
+            const auto statement = statement_for(input);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), input == 0 ? 0U : 1U);
+            if (!rows.empty()) {
+                check_row(rows.front(), input);
+            }
+        }
+
+        const auto statement = statement_for(15);
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", statement.sql());
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<int>().value_or(0), 2);
+        }
+        auto stream = co_await db.query_stream(statement.sql(), statement.params());
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row);
+        if (row) {
+            check_row(*row, 15);
+        }
+        EXPECT_FALSE(co_await stream.read());
     });
 }
 

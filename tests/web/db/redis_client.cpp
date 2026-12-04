@@ -1423,6 +1423,71 @@ TEST(Ruvia, redis_stream_pending_and_claim_replies_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr auto stream = "ruvia:transaction:nested:events"sv;
+        constexpr auto missing = "ruvia:transaction:nested:missing"sv;
+        constexpr auto binary_field = "note\0raw"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(stream, missing);
+
+        auto transaction = redis.transaction();
+        transaction.command("XADD", stream, "1-0", binary_field, "", "ratio", "-1.25");
+        transaction.command("XREAD", "STREAMS", stream, "0-0").command("XREAD", "STREAMS", stream, "1-0");
+        transaction.get(missing).hget_all(missing).get(stream);
+        transaction.exists(missing).exists(stream).command("EXISTS", stream, stream).command("TTL", missing);
+        const auto replies = co_await std::move(transaction).exec();
+        EXPECT_EQ(co_await redis.del(stream), 1);
+
+        [&] {
+            ASSERT_EQ(replies.size(), 10U);
+            EXPECT_EQ(replies[0].as<std::string_view>(), std::optional("1-0"sv));
+            const auto streams = replies[1].array();
+            ASSERT_EQ(streams.size(), 1U);
+            const auto read = streams[0].array();
+            ASSERT_EQ(read.size(), 2U);
+            EXPECT_EQ(read[0].as<std::string_view>(), std::optional(stream));
+            const auto entries = read[1].array();
+            ASSERT_EQ(entries.size(), 1U);
+            const auto entry = entries[0].array();
+            ASSERT_EQ(entry.size(), 2U);
+            EXPECT_EQ(entry[0].as<std::string_view>(), std::optional("1-0"sv));
+            const auto fields = entry[1].array();
+            ASSERT_EQ(fields.size(), 4U);
+            EXPECT_EQ(fields[0].as<std::string_view>(), std::optional(binary_field));
+            EXPECT_EQ(fields[1].as<std::string_view>(), std::optional(""sv));
+            EXPECT_EQ(fields[2].as<std::string_view>(), std::optional("ratio"sv));
+            EXPECT_EQ(fields[3].as<double>(), std::optional(-1.25));
+
+            EXPECT_TRUE(replies[2].is_null());  // XREAD with no newer entries
+            EXPECT_EQ(replies[2].as<double>(), std::nullopt);
+            EXPECT_EQ(replies[3].as<std::string_view>(), std::nullopt);  // GET on a missing key
+            ASSERT_TRUE(replies[4].is_array());
+            EXPECT_TRUE(replies[4].array().empty());
+            EXPECT_THROW((void)replies[4].as<std::string_view>(), std::logic_error);
+            ASSERT_TRUE(replies[5].is_error());
+            EXPECT_TRUE(replies[5].error().starts_with("WRONGTYPE "));
+            EXPECT_EQ(replies[6].as<bool>(), std::optional(false));
+            EXPECT_EQ(replies[7].as<bool>(), std::optional(true));
+
+            using ruvia::conversion_error;
+            const auto expect_conversion_error = []<typename value_type>(const ruvia::redis_value& value, conversion_error::code_type expected) {
+                try {
+                    (void)value.as<value_type>();
+                    ADD_FAILURE() << "Unexpected conversion success";
+                } catch (const conversion_error& failure) {
+                    EXPECT_EQ(failure.code(), expected);
+                }
+            };
+            EXPECT_EQ(replies[8].as<double>(), std::optional(2.0));
+            expect_conversion_error.template operator()<bool>(replies[8], conversion_error::code_type::invalid_format);
+            EXPECT_EQ(replies[9].as<std::int16_t>(), std::optional<std::int16_t>(-2));
+            expect_conversion_error.template operator()<std::uint16_t>(replies[9], conversion_error::code_type::out_of_range);
+        }();
+    });
+}
+
 TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_empty) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

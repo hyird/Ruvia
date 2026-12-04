@@ -1183,6 +1183,71 @@ TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
     EXPECT_EQ(order, "ABC|D");
 }
 
+TEST(Ruvia, timer_past_deadlines_preserve_pending_timers_until_stop) {
+    using clock_type = std::chrono::steady_clock;
+    using status_type = ruvia::worker_timer_status;
+
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::string order;
+    int later_cancellations = 0;
+    int overdue_cancellations = 0;
+    ruvia::worker_timer_registration later;
+    ruvia::worker_timer_registration first;
+    ruvia::worker_timer_registration peer;
+    ruvia::worker_timer_registration rearmed;
+    constexpr auto overdue = clock_type::time_point::min();
+    constexpr auto due = overdue + std::chrono::seconds(1);
+
+    asio::post(context, [&] {
+        EXPECT_TRUE(later.schedule(worker, clock_type::time_point::max(), [&](status_type status) {
+            EXPECT_EQ(status, status_type::cancelled);
+            EXPECT_TRUE(worker.is_current());
+            ++later_cancellations;
+        }));
+        EXPECT_TRUE(first.schedule(worker, due, [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'A';
+            asio::post(context, [&] {
+                order += '|';
+            });
+            EXPECT_TRUE(rearmed.schedule(worker, overdue, [&](status_type rearmed_status) {
+                EXPECT_EQ(rearmed_status, status_type::expired);
+                order += 'C';
+                EXPECT_EQ(later_cancellations, 0);
+                EXPECT_NO_THROW(static_cast<void>(later.cancellation()));
+
+                // This deadline has passed, but its completion is pending in
+                // the next timer round when the queued stop takes effect.
+                EXPECT_TRUE(first.schedule(worker, overdue, [&](status_type pending_status) {
+                    EXPECT_EQ(pending_status, status_type::cancelled);
+                    EXPECT_TRUE(worker.is_current());
+                    ++overdue_cancellations;
+                }));
+                attachment.request_stop();
+                EXPECT_EQ(overdue_cancellations, 0);
+            }));
+        }));
+        EXPECT_TRUE(peer.schedule(worker, due + std::chrono::seconds(1), [&](status_type status) {
+            EXPECT_EQ(status, status_type::expired);
+            order += 'B';
+        }));
+    });
+
+    context.run_for(std::chrono::seconds(2));
+    if (attachment.valid()) {
+        ADD_FAILURE() << "the worker did not retire after the second expiration round";
+        attachment.request_stop();
+        context.restart();
+        context.run_for(std::chrono::seconds(2));
+    }
+    EXPECT_EQ(order, "AB|C");
+    EXPECT_EQ(later_cancellations, 1);
+    EXPECT_EQ(overdue_cancellations, 1);
+}
+
 TEST(Ruvia, TimerRetiredHandlesAndRearmAcrossClose) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
