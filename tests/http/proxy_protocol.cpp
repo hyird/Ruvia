@@ -80,9 +80,9 @@ std::string inet6_block() {
     return address_bytes("2001:db8::1") + address_bytes("2001:db8::2") + port_bytes(1234) + port_bytes(80);
 }
 
-// PROXY TCP over IPv4 with ALPN, AUTHORITY and an empty-valued custom TLV.
+// PROXY TCP over IPv4 with non-sorted TLV types, including an empty custom TLV.
 std::string v2_inet_with_tlvs() {
-    return v2_header(0x21, 0x11, inet_block() + tlv(0x01, "h2") + tlv(0x02, "example.com") + tlv(0xE0, ""));
+    return v2_header(0x21, 0x11, inet_block() + tlv(0xE0, "") + tlv(0x02, "example.com") + tlv(0x01, "h2"));
 }
 
 void expect_v1_tcp4(const proxy_protocol_header& header) {
@@ -102,12 +102,12 @@ void expect_v2_inet_with_tlvs(const proxy_protocol_header& header) {
     EXPECT_EQ(header.destination(), endpoint("10.0.0.2", 443));
     const auto tlvs = header.tlvs();
     ASSERT_EQ(tlvs.size(), 3U);
-    EXPECT_EQ(tlvs[0].type_, 0x01);
-    EXPECT_EQ(text(tlvs[0].value_), "h2");
+    EXPECT_EQ(tlvs[0].type_, 0xE0);
+    EXPECT_TRUE(tlvs[0].value_.empty());
     EXPECT_EQ(tlvs[1].type_, 0x02);
     EXPECT_EQ(text(tlvs[1].value_), "example.com");
-    EXPECT_EQ(tlvs[2].type_, 0xE0);
-    EXPECT_TRUE(tlvs[2].value_.empty());
+    EXPECT_EQ(tlvs[2].type_, 0x01);
+    EXPECT_EQ(text(tlvs[2].value_), "h2");
 }
 
 const proxy_protocol_header& parse_whole(proxy_protocol_parser& parser, std::string_view input) {
@@ -146,14 +146,16 @@ void expect_rejected(std::string_view input, proxy_protocol_parse_error error, p
 
 template <typename check_type>
 void expect_every_split_point(std::string_view input, check_type check) {
+    const auto packet = std::string(input) + std::string(http_request_line);
+    const std::string_view stream(packet);
     for (std::size_t split = 0; split <= input.size(); ++split) {
         SCOPED_TRACE(split);
         proxy_protocol_parser parser;
         const auto first = parser.parse(wire(input.substr(0, split)));
         EXPECT_EQ(first.consumed_bytes(), split);
         if (split < input.size()) {
-            EXPECT_FALSE(first.holds<decode_complete>());
-            const auto second = parser.parse(wire(input.substr(split)));
+            ASSERT_TRUE(first.holds<decode_need_input>());
+            const auto second = parser.parse(wire(stream.substr(split)));
             EXPECT_TRUE(second.holds<decode_complete>());
             EXPECT_EQ(second.consumed_bytes(), input.size() - split);
         } else {
@@ -193,6 +195,18 @@ TEST(Ruvia, proxy_protocol_v1_tcp6_yields_endpoints) {
     EXPECT_EQ(header.destination(), endpoint("::ffff:192.0.2.1", 65535));
 }
 
+TEST(Ruvia, proxy_protocol_v1_tcp6_maximum_width_preserves_payload) {
+    constexpr std::string_view input = "PROXY TCP6 2001:0DB8:0001:0002:0003:0004:0005:0006 2001:0DB8:0007:0008:0009:000A:000B:000C 52345 12345\r\n";
+    expect_every_split_point(input, [](const proxy_protocol_header& header) {
+        EXPECT_EQ(header.version(), proxy_protocol_version::v1);
+        EXPECT_EQ(header.command(), proxy_protocol_command::proxy);
+        EXPECT_EQ(header.transport(), proxy_protocol_transport::stream);
+        EXPECT_EQ(header.source(), endpoint("2001:db8:1:2:3:4:5:6", 52345));
+        EXPECT_EQ(header.destination(), endpoint("2001:db8:7:8:9:a:b:c", 12345));
+        EXPECT_TRUE(header.tlvs().empty());
+    });
+}
+
 TEST(Ruvia, proxy_protocol_v1_unknown_keeps_real_endpoints) {
     for (const std::string_view input : {std::string_view("PROXY UNKNOWN\r\n"), std::string_view("PROXY UNKNOWN ffff::1 ffff::2 65535 65535\r\n"), std::string_view("PROXY UNKNOWN anything \x01 goes\r\n")}) {
         SCOPED_TRACE(std::string(input));
@@ -215,8 +229,13 @@ TEST(Ruvia, proxy_protocol_v2_proxy_inet_exposes_tlvs_in_wire_order) {
 
 TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
     proxy_protocol_parser parser;
-    const auto input = v2_header(0x21, 0x22, inet6_block() + tlv(0x03, std::string("\x01\x02\x03\x04", 4)));
-    const auto& header = parse_whole(parser, input);
+    // A datagram carries the entire header and the application payload.
+    const auto header_bytes = v2_header(0x21, 0x22, inet6_block() + tlv(0x03, std::string_view("\x04\x16\x17\xF0", 4)));
+    const auto packet = header_bytes + "hello";
+    const auto result = parser.parse(wire(packet));
+    ASSERT_TRUE(result.holds<decode_complete>());
+    EXPECT_EQ(result.consumed_bytes(), header_bytes.size());
+    const auto& header = parser.header();
     EXPECT_EQ(header.version(), proxy_protocol_version::v2);
     EXPECT_EQ(header.command(), proxy_protocol_command::proxy);
     EXPECT_EQ(header.transport(), proxy_protocol_transport::datagram);
@@ -225,22 +244,47 @@ TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
     // CRC32C is exposed raw, not verified.
     ASSERT_EQ(header.tlvs().size(), 1U);
     EXPECT_EQ(header.tlvs()[0].type_, 0x03);
-    EXPECT_EQ(text(header.tlvs()[0].value_), std::string("\x01\x02\x03\x04", 4));
+    EXPECT_EQ(text(header.tlvs()[0].value_), std::string_view("\x04\x16\x17\xF0", 4));
 }
 
-TEST(Ruvia, proxy_protocol_v2_local_ignores_address_block) {
-    for (const auto& input : {v2_header(0x20, 0x00, ""), v2_header(0x20, 0x11, inet_block() + tlv(0x01, "h2")), v2_header(0x20, 0x21, "short"), v2_header(0x20, 0x31, "")}) {
-        proxy_protocol_parser parser;
-        const auto& header = parse_whole(parser, input);
+TEST(Ruvia, proxy_protocol_v2_local_skips_opaque_block_and_preserves_payload) {
+    const auto expect_local = [](const proxy_protocol_header& header) {
         EXPECT_EQ(header.version(), proxy_protocol_version::v2);
         EXPECT_EQ(header.command(), proxy_protocol_command::local);
+        EXPECT_EQ(header.transport(), proxy_protocol_transport::unspecified);
         EXPECT_FALSE(header.source());
         EXPECT_FALSE(header.destination());
         EXPECT_TRUE(header.tlvs().empty());
-    }
+    };
+    expect_every_split_point(v2_header(0x20, 0x00, ""), expect_local);
+    // A sender SHOULD omit addresses for LOCAL, but a receiver MUST skip the
+    // announced length and ignore the supplied family/protocol and body.
+    expect_every_split_point(v2_header(0x20, 0x11, inet_block() + tlv(0x04, "")), expect_local);
 }
 
-TEST(Ruvia, proxy_protocol_v2_unspec_and_unix_keep_real_endpoints) {
+TEST(Ruvia, proxy_protocol_v2_unix_preserves_tlvs_and_payload) {
+    std::string source("/tmp/proxy-client.sock");
+    std::string destination("/tmp/proxy-server.sock");
+    source.resize(108, '\0');
+    destination.resize(108, '\0');
+    constexpr std::string_view connection_id = "550e8400-e29b-41d4-a716-446655440000";
+    const auto input = v2_header(0x21, 0x31, source + destination + tlv(0x02, "example.com") + tlv(0x05, connection_id));
+    expect_every_split_point(input, [connection_id](const proxy_protocol_header& header) {
+        EXPECT_EQ(header.version(), proxy_protocol_version::v2);
+        EXPECT_EQ(header.command(), proxy_protocol_command::proxy);
+        EXPECT_EQ(header.transport(), proxy_protocol_transport::stream);
+        EXPECT_FALSE(header.source());
+        EXPECT_FALSE(header.destination());
+        const auto tlvs = header.tlvs();
+        ASSERT_EQ(tlvs.size(), 2U);
+        EXPECT_EQ(tlvs[0].type_, 0x02);
+        EXPECT_EQ(text(tlvs[0].value_), "example.com");
+        EXPECT_EQ(tlvs[1].type_, 0x05);
+        EXPECT_EQ(text(tlvs[1].value_), connection_id);
+    });
+}
+
+TEST(Ruvia, proxy_protocol_v2_unspec_keeps_real_endpoints) {
     {
         proxy_protocol_parser parser;
         const auto& header = parse_whole(parser, v2_header(0x21, 0x00, "opaque"));
@@ -258,16 +302,6 @@ TEST(Ruvia, proxy_protocol_v2_unspec_and_unix_keep_real_endpoints) {
         EXPECT_FALSE(header.destination());
         ASSERT_EQ(header.tlvs().size(), 1U);
         EXPECT_EQ(text(header.tlvs()[0].value_), "a");
-    }
-    {
-        proxy_protocol_parser parser;
-        const auto& header = parse_whole(parser, v2_header(0x21, 0x31, std::string(216, '\0') + tlv(0x05, "id")));
-        EXPECT_EQ(header.transport(), proxy_protocol_transport::stream);
-        EXPECT_FALSE(header.source());
-        EXPECT_FALSE(header.destination());
-        ASSERT_EQ(header.tlvs().size(), 1U);
-        EXPECT_EQ(header.tlvs()[0].type_, 0x05);
-        EXPECT_EQ(text(header.tlvs()[0].value_), "id");
     }
 }
 

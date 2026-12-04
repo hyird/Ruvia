@@ -412,7 +412,31 @@ int select_server_alpn(std::span<const unsigned char> protocols, const unsigned 
 // Every HTTP version this server speaks over TLS on TCP, in preference order;
 // RFC 7301 §3.2 reserves the alert for offers naming none of them.
 int select_tcp_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
-    static constexpr unsigned char protocols[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1', 8, 'h', 't', 't', 'p', '/', '1', '.', '0'};
+    static constexpr unsigned char protocols[] = {
+#if defined(RUVIA_ENABLE_HTTP2)
+        2,
+        'h',
+        '2',
+#endif
+        8,
+        'h',
+        't',
+        't',
+        'p',
+        '/',
+        '1',
+        '.',
+        '1',
+        8,
+        'h',
+        't',
+        't',
+        'p',
+        '/',
+        '1',
+        '.',
+        '0',
+    };
     return select_server_alpn(protocols, out, out_length, in, in_length);
 }
 

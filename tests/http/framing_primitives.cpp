@@ -18,6 +18,7 @@
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response_stream.h"
@@ -224,6 +225,173 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
     ASSERT_EQ(decoded_adv.index(), std::size_t{0});
     ASSERT_EQ(std::get<0>(decoded_adv).origins_.size(), std::size_t{1});
     EXPECT_EQ(std::get<0>(decoded_adv).origins_[0], "https://api.example.com");
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_integer_decimal_and_date_boundaries) {
+    using kind = ruvia::http_structured_item::kind_type;
+    struct number_vector {
+        std::string_view wire;
+        kind type;
+        std::int64_t value;
+    };
+    constexpr number_vector vectors[]{
+        {"-999999999999999", kind::integer, -999999999999999},
+        {"999999999999999", kind::integer, 999999999999999},
+        {"000000000000002", kind::integer, 2},
+        {"-0", kind::integer, 0},
+        {"-999999999999.999", kind::decimal, -999999999999999},
+        {"999999999999.999", kind::decimal, 999999999999999},
+        {"000000000002.5", kind::decimal, 2500},
+        {"-0.40", kind::decimal, -400},
+        {"-0.0", kind::decimal, 0},
+        {"@-62135596800", kind::date, -62135596800},
+        {"@253402214400", kind::date, 253402214400},
+        {"@0", kind::date, 0},
+        {"@1659578233", kind::date, 1659578233},
+        {"@-999999999999999", kind::date, -999999999999999},
+        {"@999999999999999", kind::date, 999999999999999},
+    };
+    for (const auto& [wire, type, value] : vectors) {
+        SCOPED_TRACE(wire);
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(parser.item(item));
+        EXPECT_EQ(item.kind_, type);
+        EXPECT_EQ(type == kind::decimal ? item.decimal_.milli_value_ : item.integer_, value);
+        EXPECT_TRUE(parser.empty());
+    }
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) {
+    using namespace std::string_view_literals;
+    using kind = ruvia::http_structured_item::kind_type;
+    constexpr std::pair<std::string_view, std::string_view> binary[]{
+        {"::", ""sv},
+        {":AA==:", "\0"sv},
+        {":AAE=:", "\0\1"sv},
+        {":AAE:", "\0\1"sv},  // §4.2.7: recipients SHOULD synthesize missing padding.
+        {":+//9:", "\xfb\xff\xfd"sv},
+        {":w4ZibGV0w6ZydGU=:",
+            "\xc3\x86"
+            "blet\xc3\xa6rte"sv},
+    };
+    for (const auto& [wire, value] : binary) {
+        SCOPED_TRACE(wire);
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(parser.item(item));
+        EXPECT_EQ(item.kind_, kind::byte_sequence);
+        EXPECT_EQ(ruvia::as_chars(item.bytes()), value);
+        EXPECT_TRUE(parser.empty());
+    }
+
+    constexpr std::pair<std::string_view, std::string_view> display[]{
+        {R"sf(%"")sf", ""sv},
+        {R"sf(%"This is intended for display to %c3%bcsers.")sf", "This is intended for display to \xc3\xbcsers."sv},
+        {R"sf(%"a\%22%25%e2%82%ac%f0%9f%8c%8d")sf", "a\\\"%\xe2\x82\xac\xf0\x9f\x8c\x8d"sv},
+        {R"sf(%"%00%7f")sf", "\0\x7f"sv},
+    };
+    for (const auto& [wire, value] : display) {
+        SCOPED_TRACE(wire);
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(parser.item(item));
+        EXPECT_EQ(item.kind_, kind::display_string);
+        EXPECT_EQ(item.text(), value);
+        EXPECT_EQ(item.unescaped_string(), value);
+        EXPECT_TRUE(parser.empty());
+    }
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_position_and_last_value) {
+    using kind = ruvia::http_structured_item::kind_type;
+    const std::string_view wire = R"sf(Token/Part; flag; *opt_1.name-v=?1;expires=@-1;title=%"caf%c3%a9";flag=?0;expires=@0)sf";
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
+    ruvia::http_structured_item item;
+    ASSERT_TRUE(parser.item(item));
+    EXPECT_EQ(item.kind_, kind::token);
+    EXPECT_EQ(item.text(), "Token/Part");
+    std::vector<std::pair<std::string_view, ruvia::http_structured_item>> params;
+    ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+        params.emplace_back(key, value);
+    }));
+    ASSERT_EQ(params.size(), 4u);
+    EXPECT_EQ(params[0].first, "flag");
+    EXPECT_EQ(params[0].second.kind_, kind::boolean);
+    EXPECT_FALSE(params[0].second.boolean_);
+    EXPECT_EQ(params[1].first, "*opt_1.name-v");
+    EXPECT_EQ(params[1].second.kind_, kind::boolean);
+    EXPECT_TRUE(params[1].second.boolean_);
+    EXPECT_EQ(params[2].first, "expires");
+    EXPECT_EQ(params[2].second.kind_, kind::date);
+    EXPECT_EQ(params[2].second.integer_, 0);
+    EXPECT_EQ(params[3].first, "title");
+    EXPECT_EQ(params[3].second.kind_, kind::display_string);
+    EXPECT_EQ(params[3].second.text(), "caf\xc3\xa9");
+    EXPECT_TRUE(parser.empty());
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_field_lines) {
+    using kind = ruvia::http_structured_item::kind_type;
+    const std::array headers{
+        ruvia::http_header_view{"Example-Dict", "  a=?0,\t b;valid"},
+        ruvia::http_header_view{"Other", "ignored"},
+        ruvia::http_header_view{"example-dict", R"sf(items=(  "foo";at=@0  %"caf%c3%a9" );level=5, empty=( ))sf"},
+    };
+    ruvia::http_structured_parser parser{ruvia::http_structured_header_input{headers.begin(), headers.end(), "example-Dict"}};
+    ruvia::http_structured_item item;
+    const auto next_member = [&] {
+        parser.ows();
+        if (!parser.consume(',')) {
+            return false;
+        }
+        parser.ows();
+        return true;
+    };
+    parser.spaces();
+    EXPECT_EQ(parser.key(), "a");
+    ASSERT_TRUE(parser.consume('='));
+    ASSERT_TRUE(parser.member(item));
+    EXPECT_EQ(item.kind_, kind::boolean);
+    EXPECT_FALSE(item.boolean_);
+    ASSERT_TRUE(next_member());
+
+    EXPECT_EQ(parser.key(), "b");
+    EXPECT_FALSE(parser.consume('='));
+    ASSERT_TRUE(parser.parameters([](std::string_view key, const ruvia::http_structured_item& value) {
+        return key == "valid" && value.kind_ == kind::boolean && value.boolean_;
+    }));
+    ASSERT_TRUE(next_member());
+
+    EXPECT_EQ(parser.key(), "items");
+    ASSERT_TRUE(parser.consume('='));
+    std::vector<std::string> values;
+    std::optional<std::int64_t> item_date;
+    std::optional<std::int64_t> list_level;
+    const auto on_element = [&](const ruvia::http_structured_item& element, auto& list) {
+        values.emplace_back(element.text());
+        return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
+            if (key == "at" && value.kind_ == kind::date) {
+                item_date = value.integer_;
+            }
+        });
+    };
+    const auto on_parameter = [&](std::string_view key, const ruvia::http_structured_item& value) {
+        if (key == "level" && value.kind_ == kind::integer) {
+            list_level = value.integer_;
+        }
+    };
+    ASSERT_TRUE(parser.inner_list(on_element, on_parameter));
+    EXPECT_EQ(values, (std::vector<std::string>{"foo", "caf\xc3\xa9"}));
+    EXPECT_EQ(item_date, 0);
+    EXPECT_EQ(list_level, 5);
+    ASSERT_TRUE(next_member());
+
+    EXPECT_EQ(parser.key(), "empty");
+    ASSERT_TRUE(parser.consume('='));
+    ASSERT_TRUE(parser.member(item, false));
+    EXPECT_EQ(item.kind_, kind::inner_list);
+    EXPECT_TRUE(parser.empty());
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)

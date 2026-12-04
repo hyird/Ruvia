@@ -76,20 +76,27 @@ public:
         return is_valid() ? std::optional<std::uint64_t>(current_) : std::nullopt;
     }
     [[nodiscard]] constexpr bool exhausted() const noexcept {
-        return is_valid() && current_ == 0;
+        return is_valid() && current_ == 0 && !exceeds_limit_;
     }
     [[nodiscard]] constexpr std::optional<std::uint64_t> decremented() const noexcept {
+        if (exceeds_limit_) {
+            return current_;
+        }
         return (is_valid() && current_ > 0) ? std::optional<std::uint64_t>(current_ - 1) : std::nullopt;
     }
     [[nodiscard]] std::string format_decremented() const;
 
 private:
-    constexpr http_max_forwards_result(http_max_forwards_status status, std::uint64_t current) noexcept :
+    friend http_max_forwards_result parse_http_max_forwards(std::string_view, std::uint64_t) noexcept;
+
+    constexpr http_max_forwards_result(http_max_forwards_status status, std::uint64_t current, bool exceeds_limit = false) noexcept :
         current_(current),
-        status_(status) {}
+        status_(status),
+        exceeds_limit_(exceeds_limit) {}
 
     std::uint64_t current_{0};
     http_max_forwards_status status_{http_max_forwards_status::absent};
+    bool exceeds_limit_{false};
 };
 
 [[nodiscard]] std::optional<std::uint64_t> parse_http_max_forwards_value(std::string_view field_value, std::uint64_t max_saturation = (std::numeric_limits<std::uint64_t>::max)()) noexcept;

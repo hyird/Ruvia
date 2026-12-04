@@ -379,7 +379,7 @@ flowchart LR
 | `void operator&() const = delete;` | 不可取址 |
 | `[[nodiscard]] bool await_ready();` | 须在绑定 Worker；作用域已被 join 时抛 `std::logic_error("task scope can only be joined once")`；无活动子任务时直接完成 |
 | `void await_suspend(std::coroutine_handle<> continuation) noexcept;` | 独占作用域并关闭 `spawn` |
-| `void await_resume();` | 重抛首个子任务失败 |
+| `void await_resume();` | 重抛首个子任务失败；作用域不再持有已交付的异常 |
 
 - **冷 join**：未启动的 `join_operation` 不关闭 `spawn`；启动后作用域只能 join 一次。
 - **失败策略**：首个子任务失败使作用域自动 `request_stop()`；之后与其不等价（见 [`equivalent_failures`](#api-failure-report-h)）的失败以 `"additional task scope child"` 上报，等价失败被合并。

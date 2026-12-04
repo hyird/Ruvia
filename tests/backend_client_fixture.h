@@ -75,8 +75,8 @@ public:
         std::string command_{"SELECT 1"};
         char status_{'I'};
         bool deferred_{false};
-        // Non-empty: Bind is answered with ErrorResponse carrying this
-        // message, sql_state_ and, when non-empty, routine_ instead of a result.
+        // Non-empty: ErrorResponse with this message, sql_state_ and routine_,
+        // at Bind by default or at the phase selected below.
         std::string error_;
         std::string sql_state_{"42601"};
         std::string routine_;
@@ -101,6 +101,8 @@ public:
         std::vector<std::vector<std::string>> values_;
         // Sends the first row before deferred_/hold_ gates the remaining rows.
         bool first_row_before_hold_{false};
+        // The statement completes, but implicit commit fails at Sync.
+        bool sync_fails_{false};
     };
 
     // One extended-protocol Parse message: the statement text, the parameter
@@ -591,7 +593,7 @@ private:
                     return;
                 }
                 case 'B':
-                    if (!reply.error_.empty() && !reply.parse_fails_) {
+                    if (!reply.error_.empty() && !reply.sync_fails_) {
                         // The server skips the rest of the flight up to Sync.
                         postgres_error(response, reply);
                         message(response, 'Z', std::string_view(&reply.status_, 1));
@@ -655,6 +657,9 @@ private:
                     }
                     break;
                 case 'S':
+                    if (reply.sync_fails_) {
+                        postgres_error(response, reply);
+                    }
                     message(response, 'Z', std::string_view(&reply.status_, 1));
                     break;
                 default:

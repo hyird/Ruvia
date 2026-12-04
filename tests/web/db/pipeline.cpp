@@ -303,6 +303,67 @@ TEST(Ruvia, db_postgresql_failed_pipelined_statement_does_not_fail_the_others) {
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
+TEST(Ruvia, db_postgresql_deferred_constraint_failure_at_sync_stays_in_its_flight) {
+    using namespace ruvia;
+    using pipeline_test::peer_type;
+    std::vector<peer_type::postgres_reply> replies{
+        {.rows_ = {"before"}, .batch_ = 4},
+        {.column_ = "", .command_ = "INSERT 0 1", .error_ = "duplicate key value violates unique constraint", .sql_state_ = "23505", .sync_fails_ = true},
+        {.rows_ = {"duplicate"}, .command_ = "INSERT 0 1", .error_ = "duplicate key value violates unique constraint", .sql_state_ = "23505", .sync_fails_ = true},
+        {.rows_ = {"after"}},
+        {.rows_ = {"reused"}},
+    };
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), peer.config());
+    std::array<pipeline_test::outcome, 5> outcomes;
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        task_scope statements(connected.worker());
+        statements.spawn(pipeline_test::query(handle, "SELECT v FROM records WHERE id = 1", outcomes[0]));
+        statements.spawn(pipeline_test::execute(handle, "INSERT INTO records (v) VALUES ('duplicate')", outcomes[1]));
+        statements.spawn(pipeline_test::query(handle, "INSERT INTO records (v) VALUES ('duplicate') RETURNING v", outcomes[2]));
+        statements.spawn(pipeline_test::query(handle, "SELECT v FROM records WHERE id = 2", outcomes[3]));
+        co_await statements.join();
+        co_await pipeline_test::query(handle, "SELECT v FROM records WHERE id = 3", outcomes[4]);
+    });
+    EXPECT_EQ(outcomes[0].value_, "before");
+    EXPECT_TRUE(outcomes[1].error_ == backend_error_code::command_failed);
+    EXPECT_EQ(outcomes[1].sql_state_, "23505");
+    EXPECT_TRUE(outcomes[2].error_ == backend_error_code::command_failed);
+    EXPECT_EQ(outcomes[2].sql_state_, "23505");
+    EXPECT_EQ(outcomes[3].value_, "after");
+    EXPECT_EQ(outcomes[4].value_, "reused");
+    EXPECT_EQ(peer.startups(), std::size_t{1});
+}
+
+TEST(Ruvia, db_postgresql_stream_reports_deferred_constraint_failure_after_its_rows) {
+    using namespace ruvia;
+    using pipeline_test::peer_type;
+    std::vector<peer_type::postgres_reply> replies{
+        {.rows_ = {"duplicate"}, .command_ = "INSERT 0 1", .error_ = "duplicate key value violates unique constraint", .sql_state_ = "23505", .sync_fails_ = true},
+    };
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
+    auto& context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), peer.config());
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto stream = co_await handle.query_stream("INSERT INTO records (v) VALUES ('duplicate') RETURNING v");
+        const auto row = co_await stream.read();
+        EXPECT_TRUE(row && (*row)["v"].as<std::string_view>() == "duplicate");
+        try {
+            (void)co_await stream.read();
+            ADD_FAILURE() << "stream exhausted without reporting the failed commit";
+        } catch (const db_error& error) {
+            EXPECT_TRUE(error.code() == backend_error_code::command_failed);
+            EXPECT_TRUE(error.sql_state() == "23505");
+        }
+        EXPECT_FALSE(stream.active());
+    });
+}
+
 // A pending statement whose caller stops it, or whose timeout passes, leaves
 // alone with its usual error -- whether it was reading the connection's
 // results (the first) or waiting for another statement to read them (the

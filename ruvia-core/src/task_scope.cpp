@@ -212,7 +212,7 @@ void task_scope::finish(node_type* node_value) noexcept {
 
 void task_scope::rethrow_failure() {
     if (failure_ != nullptr) {
-        std::rethrow_exception(failure_);
+        std::rethrow_exception(std::exchange(failure_, {}));
     }
 }
 

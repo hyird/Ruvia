@@ -4136,9 +4136,9 @@ public:
 | `http_max_forwards_status::invalid` | 非法值或字段重复。 |
 | `absent()` / `invalid()` / `valid(current)` | 静态工厂。 |
 | `status()` / `is_absent()` / `is_valid()` / `is_invalid()` | 状态观察。 |
-| `current()` | `valid` 时为跳数，否则 `std::nullopt`。 |
-| `exhausted()` | `valid` 且跳数为 0：代理须自行应答（TRACE/OPTIONS），不得再转发。 |
-| `decremented()` | `valid` 且大于 0 时返回减一后的值，否则 `std::nullopt`。 |
+| `current()` | `valid` 时为收到的跳数并饱和到解析时的上限，否则为 `std::nullopt`。 |
+| `exhausted()` | 收到合法的零跳数：代理须自行应答（TRACE/OPTIONS），不得再转发。收到正值但上限为零时不算耗尽。 |
+| `decremented()` | 收到合法正值时，先减一再取不超过上限的结果（RFC 9110 §7.6.2）；其他情况返回 `std::nullopt`。 |
 | `format_decremented()` | `decremented()` 的十进制文本；无值时返回空字符串。 |
 | `parse_http_max_forwards_value(value, max_saturation)` | 去除首尾 OWS 后解析十进制数字，超过 `max_saturation` 时饱和为该值；非数字或空返回 `std::nullopt`。 |
 | `parse_http_max_forwards(value, …)` | 单值版本：`valid` 或 `invalid`（不会是 `absent`）。 |
@@ -4416,7 +4416,7 @@ using proxy_protocol_parse_result = decode_step<decode_need_input, decode_comple
 | `proxy_protocol_transport::datagram` | 数据报（UDP），仅 v2。 |
 | `proxy_protocol_tlv` | 一个 v2 TLV：`type_` 与原始 `value_`；`value_` 借用解析器缓冲。 |
 | `max_v2_header_bytes_` | 整个 v2 头（16 字节固定部分 + 地址块 + TLV）的上限，默认 4096，必须至少 52（容纳 AF_INET6 地址块 16 + 36 字节）。v1 行始终限制在规范最大 107 字节（含 CRLF）。 |
-| `version()` / `command()` / `transport()` | 头字段。 |
+| `version()` / `command()` / `transport()` | 头字段；v2 `LOCAL` 忽略传输字段，返回 `unspecified`。 |
 | `source()` / `destination()` | PROXY 命令 + AF_INET/AF_INET6 + stream 或 datagram（v1 `TCP4`/`TCP6`）时为原始客户端与其到达的目标；LOCAL、v1 `UNKNOWN`、AF_UNSPEC、AF_UNIX 与 UNSPEC 传输为 `std::nullopt`，接收方应保留真实连接端点（§2.1、§2.2）。 |
 | `tlvs()` | 已知地址族的 v2 PROXY 头地址块之后的全部 TLV，原始、按线上顺序；v1、LOCAL（地址块不透明）与 AF_UNSPEC（地址长度未知）为空。借用产生它的解析器，右值重载删除。 |
 
@@ -5372,7 +5372,7 @@ struct http_content_range final {
 | --- | --- |
 | `http_content_range` | 已解析的 `bytes first-last/total`（RFC 9110 §14.4）。`first()` / `last()` / `total()` 返回原值；`offset()` 等于 `first_`；`length()` 为 `last_ - first_ + 1`；`range()` 为对应 `http_byte_range`；`operator==` 逐成员比较 |
 | `parse_http_content_range(value)` | 严格要求 `bytes`（大小写不敏感）后恰好单个 SP，随后为 `first-last/total`，无前后空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
-| `compute_http_byte_range_content_length(ranges, length, media_type, boundary)` | 不分配、不生成正文，按切片器与文件计划共用的 multipart 分帧规则计算 `206` 正文字节数。区间为空、表示长度为 `0`、任一区间长度为 `0` 或越界时返回 `std::nullopt`；单区间返回其长度（忽略 `media_type` / `boundary`）；多区间要求 `media_type` 是合法 `Content-Type` 值、`boundary` 是合法 multipart 边界，并计入每部分的分隔行、`Content-Type`、`Content-Range` 与结尾边界，`uint64` 溢出时返回 `std::nullopt` |
+| `compute_http_byte_range_content_length(ranges, length, media_type, boundary)` | 不分配、不生成正文，计算 `206` 正文字节数。区间为空、表示长度为 `0`、任一区间长度为 `0` 或越界时返回 `std::nullopt`；单区间返回其长度（忽略 `media_type` / `boundary`）。多区间要求合法 multipart 边界；`media_type` 可为空，否则必须为合法 `Content-Type` 值。长度计入各部分分隔行、存在的 `Content-Type`、`Content-Range` 与结尾边界；溢出返回 `std::nullopt` |
 | 集合重载 | `ignored()` 或 `unsatisfiable()` 时返回 `std::nullopt`，否则转发到 span 重载 |
 
 #### 9.3.3 `class http_byte_range_slicer`
@@ -5407,7 +5407,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| 构造函数 | 抛出 `std::invalid_argument`：区间为空（含集合 `ignored()`）、表示长度为 `0`、区间长度为 `0` 或越界、区间不是严格升序且不交叠、单区间时非空 `media_type` 不是合法 `Content-Type` 值、多区间时 `media_type` 或 `boundary` 不合法；多区间总长溢出 `uint64` 时抛出 `std::length_error`。`coalesce` 策略产生的集合可能不是升序，需改用 `strict_ascending_disjoint` 或下文的 multipart 计划 |
+| 构造函数 | 抛出 `std::invalid_argument`：区间为空（含集合 `ignored()`）、表示长度为 `0`、区间长度为 `0` 或越界、区间不是严格升序且不交叠、非空 `media_type` 不合法，或多区间的 `boundary` 不合法；多区间总长溢出 `uint64` 时抛出 `std::length_error`。`coalesce` 策略产生的集合可能不是升序，需改用 `strict_ascending_disjoint` 或下文的 multipart 计划 |
 | `multipart()` | 区间数大于 1 |
 | `content_length()` | 输出正文总字节数，与 `compute_http_byte_range_content_length()` 一致 |
 | `content_type()` | 单区间为构造时的 `media_type`（可为空）；多区间为 `multipart/byteranges; boundary=<boundary>`，边界不是 token 时加引号。视图借用切片器；右值重载 `= delete` |
@@ -5476,7 +5476,7 @@ public:
 | 视图访问器 | 借用计划；右值重载 `= delete`；被移动后的对象返回空视图 |
 | `content_length()` | 正文总字节数；被移动后的对象为 `0` |
 | `clone()` | 深拷贝；被移动后的对象调用时抛出 `std::invalid_argument`；分配失败传播 `std::bad_alloc` |
-| `make_http_multipart_byte_range_plan(...)` | 每个部分携带所选表示的 `Content-Type` 与自身 `Content-Range`（RFC 9110 §15.3.7.2），不携带 `Content-Encoding`（内容编码表示的切片本身不是编码体，`plan_http_representation_response()` 对编码表示的多范围请求回答完整表示，见 [9.2.5](#api-http-representation-h)）。抛出 `std::invalid_argument`：集合 `ignored()` / `unsatisfiable()`、区间数小于 2 或大于 `http_byte_range_set::capacity`、表示长度为 `0`、`media_type` 或 `boundary` 不合法、区间越界或长度为 `0`；大小溢出时抛出 `std::length_error`。不要求区间升序 |
+| `make_http_multipart_byte_range_plan(...)` | 各段写出 `Content-Range`；仅当表示提供 `Content-Type` 时写入各段（RFC 9110 §15.3.7.2）。各段不携带 `Content-Encoding`；编码表示的多范围请求由 [9.2.5](#api-http-representation-h) 规划为完整响应。集合 `ignored()` / `unsatisfiable()`、区间数小于 2 或大于 `http_byte_range_set::capacity`、表示长度为 `0`、非空 `media_type` 或 `boundary` 不合法、区间越界或长度为 `0` 均抛出 `std::invalid_argument`；大小溢出抛出 `std::length_error`。不要求区间升序 |
 
 出站长度参数统一使用 [`http_content_length`](#api-http-content-length-h)：非负整数可直接传入，负数在构造时抛出 `std::invalid_argument`；已解析或已计算的长度仍以 `std::uint64_t` 返回。
 
@@ -6070,7 +6070,7 @@ enum class http_response_content_coding_status : std::uint8_t {
 ### 9.8 `"ruvia/http_structured_field.h"`
 <a id="api-http-structured-field-h"></a>
 
-RFC 9651 Structured Field Values 的项目（item）、参数与内部列表扫描器：调用方组合输入游标与解析器，自行遍历顶层 List / Dictionary。连续 token / string 借用输入，跨字段行的 string 才拥有文本。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)。源码：[`ruvia-http/include/ruvia/http_structured_field.h`](../ruvia-http/include/ruvia/http_structured_field.h)
+RFC 9651 Structured Field Values 的项目（item）、参数与内部列表扫描器。调用方组合输入游标与解析器，自行遍历顶层 List / Dictionary。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)。源码：[`ruvia-http/include/ruvia/http_structured_field.h`](../ruvia-http/include/ruvia/http_structured_field.h)
 
 #### 9.8.1 输入游标
 
@@ -6113,10 +6113,12 @@ public:
 ```cpp
 namespace ruvia {
 struct http_structured_item {
-    enum class kind_type { other, integer, boolean, token, string, inner_list } kind_{kind_type::other};
+    enum class kind_type : std::uint8_t { other, integer, decimal, boolean, token, string, byte_sequence, inner_list, date, display_string } kind_{kind_type::other};
     std::int64_t integer_{0};
+    http_structured_decimal decimal_{};
     bool boolean_{false};
     std::variant<std::string_view, std::string> text_{std::string_view{}};
+    std::vector<std::byte> bytes_{};
     bool has_escapes_{false};
 
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -6135,6 +6137,8 @@ struct http_structured_parser {
     std::string_view key();
     bool item(http_structured_item& value, bool retain_text = true);
     bool parameters();
+    template <typename visitor_type>
+    bool parameters(visitor_type&& visitor, bool retain_text = true);
     bool member(http_structured_item& value, bool retain_text = true);
 };
 }
@@ -6142,14 +6146,18 @@ struct http_structured_parser {
 
 | `http_structured_item::kind_type` | 产生条件与字段 |
 | --- | --- |
-| `other` | 默认值；也用于校验通过但不再细分的 Byte Sequence（`:base64:`，允许省略填充）与 Decimal（整数部分至多 12 位、小数 1–3 位），此时 `text()` 为空。 |
+| `other` | 默认值。 |
 | `integer` | 至多 15 位十进制数字，可带 `-`；值在 `integer_`。 |
+| `decimal` | 整数部分至多 12 位，小数 1–3 位；`decimal_.milli_value_` 为精确的千分单位整数。 |
 | `boolean` | `?0` / `?1`；值在 `boolean_`。 |
 | `token` | sf-token；`text()` 借用输入。 |
 | `string` | sf-string；`text()` 为引号内原始拼写（转义未还原），含 `\\` 或 `\"` 时 `has_escapes_` 为 `true`。 |
+| `byte_sequence` | `:base64:`；保留值时解码结果由 `bytes()` 借出。 |
 | `inner_list` | 仅由 `member()` 产生；内部项目只校验，不对外暴露，`text()` 为空。 |
+| `date` | `@` 后接整数；`integer_` 为相对 Unix 纪元的有符号秒数。 |
+| `display_string` | `%"..."`；`text()` 返回百分号解码后有效的 UTF-8，不再需要还原转义。 |
 
-`text() const&` 借用 `text_`：借用变体指向输入，拥有变体指向本对象；右值重载删除。RFC 9651 的 Date（`@`）与 Display String（`%"`）不受支持，`item()` 对其返回 `false`。
+`text() const&` 借用 `text_`：借用变体指向输入，拥有变体指向本对象；右值重载删除。
 
 | 成员 | 契约 |
 | --- | --- |
@@ -6158,11 +6166,12 @@ struct http_structured_parser {
 | `take(ch)` | 下一字节为 `ch` 时消费并返回 `true`。 |
 | `spaces()` / `ows()` | 跳过 SP / 跳过 SP 与 HTAB。 |
 | `key()` | 下一字节为小写字母或 `*` 时消费整个 key（小写字母、数字、`_`、`-`、`.`、`*`）并返回借用输入的视图；否则返回空视图且不消费。注入的 `", "` 分隔符保证 key 不跨字段行。 |
-| `item(value, retain_text = true)` | 解析一个 bare item 写入 `value`（输入为空时直接返回 `false`，否则先重置 `value`）。`retain_text == false` 只校验与分类，不保留文本、不分配。 |
+| `item(value, retain_text = true)` | 解析一个 bare item；成功时写入 `value`。`retain_text == false` 只校验和分类，不保留文本或字节。 |
 | `parameters()` | 解析零个或多个 `;` 参数（`;` 后可有 SP，key 后可接 `=` bare item）；参数值只校验不保留，参数不对外暴露。 |
+| `parameters(visitor, retain_text = true)` | 完整解析后，以首次出现的顺序逐个交付参数；重名取末次值，省略 `=` 表示布尔真。回调返回 `false` 时停止交付。 |
 | `member(value, retain_text = true)` | List / Dictionary 成员：`(` 开头时解析以 SP 分隔、各自带参数的内部列表及其参数，`value.kind_` 为 `inner_list`；否则为 `item()` 后接 `parameters()`。 |
 
-- **按需拥有**：quoted-string 跨字段行时才把折叠文本复制进 `std::string`，避免把不连续地址伪装为单个视图；只有此时可能分配。
+- **按需拥有**：连续 token、连续 sf-string 原始拼写和不含编码的连续 Display String 借用输入。跨行字符串、需百分号解码的 Display String 和保留的字节序列拥有结果。
 - **错误**：语法拒绝返回 `false`，此后输入位置与 `value` 内容未指定；分配失败（`std::bad_alloc`）正常传播，不通过 `noexcept` 终止进程。
 
 ## 10. HTTP/1.x

@@ -169,6 +169,30 @@ TEST(RuviaHttpPublicApi, byte_range_coalesces_against_earlier_out_of_order_range
     EXPECT_EQ(ranges[1].length(), 5U);
 }
 
+TEST(RuviaHttpPublicApi, suffix_and_open_ended_ranges_emit_single_range_wire_metadata) {
+    constexpr std::string_view payload = "0123456789";
+    for (const auto field : {"bytes=-3", "bytes=7-", "bytes=7-99", "bytes=7-7,8-9"}) {
+        SCOPED_TRACE(field);
+        const auto ranges = ruvia::resolve_http_byte_range_set(field, payload.size());
+        ASSERT_EQ(ranges.size(), 1U);
+        ruvia::http_byte_range_slicer slicer(ranges, payload.size(), "text/plain");
+        std::string body;
+        slicer.write(payload.substr(0, 8), body);
+        slicer.write(payload.substr(8), body);
+        slicer.finish(body);
+
+        EXPECT_EQ(body, "789");
+        EXPECT_EQ(slicer.content_length(), body.size());
+        EXPECT_EQ(slicer.content_range(), "bytes 7-9/10");
+        EXPECT_EQ(slicer.content_type(), "text/plain");
+    }
+
+    const auto whole = ruvia::resolve_http_byte_range_set("bytes=-999", payload.size());
+    ASSERT_EQ(whole.size(), 1U);
+    EXPECT_EQ(whole[0].offset(), 0U);
+    EXPECT_EQ(whole[0].length(), payload.size());
+}
+
 TEST(Ruvia, multipart_range_plan_owns_rfc_framing_and_reports_exact_length) {
     auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-2,7-9", 10);
     std::string media_type = "text/plain";
@@ -263,6 +287,34 @@ TEST(Ruvia, multipart_range_plan_serializes_owned_inputs_and_every_segment_exact
     EXPECT_EQ(plan.content_type(), "multipart/byteranges; boundary=\"range boundary\"");
     EXPECT_EQ(materialize_multipart(plan, "0123456789"), expected);
     EXPECT_EQ(plan.content_length(), expected.size());
+}
+
+TEST(Ruvia, multipart_ranges_preserve_framing_without_a_representation_content_type) {
+    constexpr std::string_view payload = "0123456789";
+    // Verified RFC 9110 erratum 7306 allows OWS after '='.
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=\t0-0, 1-1, -2", payload.size());
+    ASSERT_EQ(ranges.size(), 2U);
+    constexpr std::string_view expected =
+        "--parts\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n"
+        "--parts\r\nContent-Range: bytes 8-9/10\r\n\r\n89\r\n"
+        "--parts--\r\n";
+
+    // RFC 9110 §15.3.7.2 only recommends a part Content-Type if the 200
+    // representation would have had one; Content-Range is still required.
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, payload.size(), {}, "parts");
+    EXPECT_EQ(plan.content_type(), "multipart/byteranges; boundary=parts");
+    EXPECT_EQ(materialize_multipart(plan, payload), expected);
+    EXPECT_EQ(plan.content_length(), expected.size());
+    EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, payload.size(), {}, "parts"), expected.size());
+
+    ruvia::http_byte_range_slicer slicer(ranges, payload.size(), {}, "parts");
+    std::string body;
+    slicer.write(payload, body);
+    slicer.finish(body);
+    EXPECT_EQ(slicer.content_type(), "multipart/byteranges; boundary=parts");
+    EXPECT_TRUE(slicer.content_range().empty());
+    EXPECT_EQ(body, expected);
+    EXPECT_EQ(slicer.content_length(), expected.size());
 }
 
 TEST(Ruvia, multipart_range_plan_preserves_all_ranges_across_metadata_growth) {

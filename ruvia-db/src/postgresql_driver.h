@@ -130,7 +130,7 @@ struct postgresql_flight_results final {
     // results end with a null result, and the Sync result follows the last.
     std::size_t command_{0};
     std::uint64_t affected_rows_{0};
-    // The first error of the flight; the server skips the rest up to Sync.
+    // The first error of the flight, including implicit commit at Sync.
     std::optional<db_error> failure_{};
     // Keeping the rows failed (an allocation in the caller's resource); the
     // flight is still read up to its Sync, so only its statement fails.
@@ -143,6 +143,7 @@ struct postgresql_flight_results final {
     bool stale_before_execution_{false};
     bool returned_rows_{false};
     bool parsed_{false};
+    bool awaiting_sync_error_boundary_{false};
 };
 
 // The pipeline hooks of PostgreSQL (the io_type hooks listed before the

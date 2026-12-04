@@ -56,7 +56,7 @@ template <std::unsigned_integral value_type>
 }
 
 // The single parser for 1*DIGIT fields whose overflow clamps to a bound
-// (delta-seconds, Max-Forwards, byte-range positions): no value for empty
+// (delta-seconds, byte-range positions): no value for empty
 // input or any non-digit byte, otherwise the number saturated at `maximum`.
 [[nodiscard]] constexpr std::optional<std::uint64_t> parse_saturating_decimal(std::string_view digits, std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)()) noexcept {
     if (digits.empty()) {

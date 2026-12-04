@@ -545,8 +545,8 @@ constexpr std::string_view accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 // negotiation and the application headers it offers.
 class client_handshake final {
 public:
-    explicit client_handshake(std::span<const ruvia::http_header_view> headers = {}, std::span<const std::string_view> protocols = {}) :
-        negotiation_({.subprotocols_ = protocols}) {
+    explicit client_handshake(std::span<const ruvia::http_header_view> headers = {}, std::span<const std::string_view> protocols = {}, ruvia::websocket_client_deflate_offer deflate = {}) :
+        negotiation_({.subprotocols_ = protocols, .deflate_ = deflate}) {
         ruvia::validate_websocket_client_handshake_headers(headers);
         ruvia::base64_encode(key_, ruvia::as_bytes(nonce));
         for (const auto header : headers) {
@@ -1090,6 +1090,127 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
     const auto closed = receiver.next_event();
     EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == 1000);
     EXPECT_TRUE(closed && closed->close() && closed->close()->reason() == reason);
+}
+
+TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages) {
+    websocket_deflate_codecs shared;
+    for (int server_window = 8; server_window <= 15; ++server_window) {
+        const int client_window = 23 - server_window;
+        SCOPED_TRACE(server_window);
+        const client_handshake offer({}, {}, {.compression_ = {.enabled_ = true, .server_max_window_bits_ = server_window, .client_max_window_bits_ = client_window}});
+        std::array<char, 2048> request_buffer{};
+        const auto prepared = offer.prepare(http_origin_view::https({.host_ = "example.com"}), "/", request_buffer);
+        ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared));
+        const auto request = parse_request(std::get<prepared_http1_client_request>(prepared).head());
+        const auto handshake = prepare_http1_websocket_handshake(request);
+        std::string wire_response;
+        handshake.for_each_response_part([&](std::string_view part) {
+            wire_response.append(part);
+        });
+        const auto response = offer.parse(wire_response);
+        const auto accepted = offer.validate(response);
+        ASSERT_TRUE(std::holds_alternative<websocket_client_negotiation_result_view>(accepted));
+        const auto client_compression = std::get<websocket_client_negotiation_result_view>(accepted).compression_;
+        ASSERT_EQ(handshake.compression().server_max_window_bits_, server_window);
+        ASSERT_EQ(client_compression.server_max_window_bits_, server_window);
+        // The server may omit the client's hint; only the sender applies it.
+        ASSERT_EQ(client_compression.client_max_window_bits_, client_window);
+
+        server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
+        client_endpoint client(client_compression);
+        const auto transfer_fragments = [](auto& sender, auto& receiver, std::string_view payload) {
+            const std::array fragments{std::string_view{}, payload, std::string_view{}};
+            for (std::size_t i = 0; i < fragments.size(); ++i) {
+                const bool final = i + 1 == fragments.size();
+                ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, fragments[i], {.final_ = final}),
+                    websocket_frame_submit_status::accepted);
+                const auto wire = drain(sender.protocol_);
+                ASSERT_FALSE(wire.empty());
+                // Compressed text on the first frame only; continuations
+                // have opcode zero, and FIN belongs only on the last frame.
+                const auto expected_frame = (i == 0 ? 0x41U : 0U) | (final ? 0x80U : 0U);
+                EXPECT_EQ(static_cast<unsigned char>(wire.front()), expected_frame);
+                receiver.input_.append(wire);
+                const auto event = receiver.protocol_.next_event();
+                if (final) {
+                    ASSERT_TRUE(event && event->message());
+                    EXPECT_EQ(event->message()->payload(), payload);
+                } else {
+                    EXPECT_FALSE(event);
+                }
+            }
+        };
+        const std::string payload(300, 'x');
+        for (const auto text : {std::string_view{}, std::string_view(payload)}) {
+            transfer_fragments(server, client, text);
+            transfer_fragments(client, server, text);
+        }
+    }
+}
+
+TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_messages) {
+    const std::string pattern =
+        "context-takeover-dictionary-seed-9876543210-context-takeover-dictionary-seed-9876543210-"
+        "context-takeover-dictionary-seed-9876543210!";
+    for (const bool server_takeover : {false, true}) {
+        SCOPED_TRACE(server_takeover);
+        const websocket_compression compression{
+            .enabled_ = true,
+            .server_no_context_takeover_ = !server_takeover,
+            .client_no_context_takeover_ = server_takeover,
+        };
+        server_endpoint server({.compression_ = compression});
+        client_endpoint client(compression);
+        const auto transfer = [](auto& sender, auto& receiver, std::string_view payload, bool compress, std::size_t& wire_size) {
+            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload, {.compress_ = compress}),
+                websocket_frame_submit_status::accepted);
+            const auto wire = drain(sender.protocol_);
+            ASSERT_FALSE(wire.empty());
+            EXPECT_EQ(static_cast<unsigned char>(wire.front()), compress ? 0xc1 : 0x81);
+            wire_size = wire.size();
+            receiver.input_.append(wire);
+            const auto event = receiver.protocol_.next_event();
+            ASSERT_TRUE(event && event->message());
+            EXPECT_EQ(event->message()->payload(), payload);
+        };
+        std::size_t server_first = 0, client_first = 0, bypass = 0, server_repeat = 0, client_repeat = 0;
+        transfer(server, client, pattern, true, server_first);
+        transfer(client, server, pattern, true, client_first);
+        transfer(server, client, "uncompressed server message", false, bypass);
+        transfer(client, server, "uncompressed client message", false, bypass);
+        transfer(server, client, pattern, true, server_repeat);
+        transfer(client, server, pattern, true, client_repeat);
+        if (server_takeover) {
+            EXPECT_LT(server_repeat, server_first);
+            EXPECT_EQ(client_repeat, client_first);
+        } else {
+            EXPECT_EQ(server_repeat, server_first);
+            EXPECT_LT(client_repeat, client_first);
+        }
+    }
+}
+
+TEST(Ruvia, ws_rfc7692_decodes_standard_wire_examples) {
+    client_endpoint client({.enabled_ = true, .server_no_context_takeover_ = false});
+    const auto receive = [&](std::string_view wire, std::string_view expected) {
+        client.input_.append(wire);
+        const auto event = client.protocol_.next_event();
+        ASSERT_TRUE(event && event->message());
+        EXPECT_EQ(event->message()->payload(), expected);
+    };
+    // §7.2.3.1 splits the "Hello" compressed block across two frames.
+    client.input_.append(std::string_view("\x41\x03\xf2\x48\xcd", 5));
+    EXPECT_FALSE(client.protocol_.next_event());
+    receive(std::string_view("\x80\x04\xc9\xc9\x07\x00", 6), "Hello");
+    receive("\x81\x05World", "World");
+    // §7.2.3.2 references "Hello" from the last compressed message.
+    receive(std::string_view("\xc1\x05\xf2\x00\x11\x00\x00", 7), "Hello");
+    // §7.2.3.3 has an 11-byte stored-block payload (errata report 8099).
+    receive(std::string_view("\xc1\x0b\x00\x05\x00\xfa\xffHello\x00", 13), "Hello");
+    // §7.2.3.4 terminates a DEFLATE stream before the empty block.
+    receive(std::string_view("\xc1\x08\xf3\x48\xcd\xc9\xc9\x07\x00\x00", 10), "Hello");
+    // §7.2.3.5 places an empty stored block between "He" and "llo".
+    receive(std::string_view("\xc1\x0d\xf2\x48\x05\x00\x00\x00\xff\xff\xca\xc9\xc9\x07\x00", 15), "Hello");
 }
 
 TEST(Ruvia, ws_public_compression_accepts_final_blocks_and_preserves_required_history) {

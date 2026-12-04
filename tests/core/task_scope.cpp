@@ -45,6 +45,32 @@ ruvia::task<void> no_op() {
     co_return;
 }
 
+struct child_failure final {
+    std::shared_ptr<int> payload_;
+};
+
+ruvia::task<void> fail_with_payload(std::shared_ptr<int> payload) {
+    throw child_failure{std::move(payload)};
+    co_return;
+}
+
+ruvia::task<void> verify_join_releases_observed_failure(ruvia::worker_ref worker_value) {
+    ruvia::task_scope scope(worker_value);
+    auto payload = std::make_shared<int>(27);
+    const std::weak_ptr<int> observed = payload;
+    scope.spawn(fail_with_payload(std::move(payload)));
+    try {
+        co_await scope.join();
+        ADD_FAILURE() << "join did not rethrow the child failure";
+    } catch (const child_failure& failure) {
+        EXPECT_EQ(failure.payload_, observed.lock());
+        EXPECT_EQ(failure.payload_ ? *failure.payload_ : 0, 27);
+    }
+    EXPECT_TRUE(scope.empty());
+    EXPECT_TRUE(scope.stop_requested());
+    EXPECT_TRUE(observed.expired());
+}
+
 ruvia::task<void> observe_join(ruvia::task_scope::join_operation join, bool& completed) {
     co_await std::move(join);
     completed = true;
@@ -136,8 +162,14 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     {
         int completed = 0;
         ruvia::task_scope cold_join_scope(worker_value);
-        cold_join_scope.spawn(increment(worker_value, completed));
-        auto first_join = cold_join_scope.join();
+        auto cold_child = increment(worker_value, completed);
+        auto moved_child = std::move(cold_child);
+        EXPECT_EQ(completed, 0);
+        EXPECT_TRUE(cold_join_scope.empty());
+        cold_join_scope.spawn(std::move(moved_child));
+        EXPECT_EQ(cold_join_scope.size(), 1U);
+        auto cold_join = cold_join_scope.join();
+        auto first_join = std::move(cold_join);
         std::optional<ruvia::task_scope::join_operation> second_join;
         bool spawn_before_join_started = false;
         try {
@@ -149,7 +181,9 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
             spawn_before_join_started = true;
         } catch (const std::logic_error&) {
         }
+        EXPECT_EQ(cold_join_scope.size(), 2U);
         co_await std::move(first_join);
+        EXPECT_TRUE(cold_join_scope.empty());
         bool repeated_start_rejected = false;
         if (second_join) {
             try {
@@ -424,4 +458,11 @@ TEST(Ruvia, TaskScopeLifecycle) {
     EXPECT_TRUE(success);
     EXPECT_TRUE(reentrant_stop_join_safe);
     EXPECT_TRUE(additional_failures_reported);
+}
+
+TEST(Ruvia, TaskScopeJoinReleasesObservedFailure) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_join_releases_observed_failure(loop.worker()));
 }

@@ -366,6 +366,33 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
     return db_error(backend_error_code::protocol_error, db_driver::postgresql, message);
 }
 
+// Sync can report an error of its own (e.g. a deferred constraint at implicit
+// commit). libpq returns that error and a null boundary before reporting the
+// same Sync's ReadyForQuery as PGRES_PIPELINE_SYNC.
+[[nodiscard]] bool consume_sync_result(pg_conn& connection, const PGresult* result_value, std::optional<db_error>& failure, bool& awaiting_error_boundary, std::string_view operation) {
+    if (result_value == nullptr) {
+        if (std::exchange(awaiting_error_boundary, false)) {
+            return false;
+        }
+    } else {
+        const auto status = PQresultStatus(result_value);
+        if (status == PGRES_PIPELINE_SYNC) {
+            return true;
+        }
+        if (status == PGRES_FATAL_ERROR) {
+            if (PQstatus(&connection) == CONNECTION_BAD) {
+                throw postgresql_error(connection, operation, backend_error_code::io_error, result_value);
+            }
+            if (!failure.has_value()) {
+                failure.emplace(postgresql_error(connection, operation, backend_error_code::command_failed, result_value));
+            }
+            awaiting_error_boundary = true;
+            return false;
+        }
+    }
+    throw postgresql_protocol_failure("PostgreSQL pipeline ended without its Sync");
+}
+
 // Feeds the next PQgetResult() of a flight into its results; true once the
 // flight's Sync arrived. Rows go to `output` unless it is null (execute(), or
 // a statement its caller abandoned). A failure that leaves no protocol
@@ -375,18 +402,16 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
 [[nodiscard]] bool consume_flight_result(pg_conn& connection, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, bool returns_rows, db_rows* output, bool require_commit = false) {
     const std::string_view operation = returns_rows ? "PostgreSQL query" : "PostgreSQL execute";
     postgresql_result_owner result_value(next_result);
+    if (results.command_ == flight.setup_commands_ + 1) {
+        return consume_sync_result(connection, result_value.get(), results.failure_, results.awaiting_sync_error_boundary_, operation);
+    }
     if (result_value.get() == nullptr) {
-        if (++results.command_ > flight.setup_commands_ + 1) {
-            throw postgresql_protocol_failure("PostgreSQL pipeline ended without its Sync");
-        }
+        ++results.command_;
         return false;
     }
     const auto status = PQresultStatus(result_value.get());
     if (status == PGRES_PIPELINE_SYNC) {
-        if (results.command_ != flight.setup_commands_ + 1) {
-            throw postgresql_protocol_failure("PostgreSQL pipeline Sync arrived early");
-        }
-        return true;
+        throw postgresql_protocol_failure("PostgreSQL pipeline Sync arrived early");
     }
     if (status == PGRES_PIPELINE_ABORTED) {
         return false;
@@ -460,9 +485,6 @@ enum class postgresql_flight_end : std::uint8_t {
     if (flight.parses_ && !results.parsed_) {
         (void)statements.forget(*flight.statement_, false);
     }
-    if (results.output_failure_ != nullptr) {
-        return postgresql_flight_end::output_failed;
-    }
     if (results.failure_.has_value()) {
         if (results.statement_failed_ && flight.statement_.has_value() && !flight.parses_ && results.stale_) {
             (void)statements.forget(*flight.statement_, false);
@@ -471,6 +493,9 @@ enum class postgresql_flight_end : std::uint8_t {
             }
         }
         return postgresql_flight_end::failed;
+    }
+    if (results.output_failure_ != nullptr) {
+        return postgresql_flight_end::output_failed;
     }
     if (returns_rows != results.returned_rows_) {
         return returns_rows ? postgresql_flight_end::rows_required : postgresql_flight_end::rows_refused;
@@ -999,15 +1024,19 @@ task<db_stream_step> postgresql_driver::read_stream_row(pool_type& pool, std::si
     if (result_value.get() != nullptr) {
         throw postgresql_protocol_failure("PostgreSQL stream command boundary is missing");
     }
-    if (PQisBusy(connection) != 0) {
-        co_await wait_until_result_ready(pool, index, deadline_value);
-    }
-    result_value.reset(PQgetResult(connection));
-    if (result_value.get() == nullptr || PQresultStatus(result_value.get()) != PGRES_PIPELINE_SYNC) {
-        throw postgresql_protocol_failure("PostgreSQL stream ended without its Sync");
-    }
+    std::optional<db_error> sync_failure;
+    bool awaiting_sync_error_boundary = false;
+    do {
+        if (PQisBusy(connection) != 0) {
+            co_await wait_until_result_ready(pool, index, deadline_value);
+        }
+        result_value.reset(PQgetResult(connection));
+    } while (!consume_sync_result(*connection, result_value.get(), sync_failure, awaiting_sync_error_boundary, "PostgreSQL stream"));
     if (PQexitPipelineMode(connection) == 0) {
         throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
+    }
+    if (sync_failure.has_value()) {
+        throw std::move(*sync_failure);
     }
     co_return status == PGRES_TUPLES_OK ? db_stream_end::exhausted : db_stream_end::no_row_set;
 }

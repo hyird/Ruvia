@@ -32,6 +32,9 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#if defined(RUVIA_ENABLE_HTTP2)
+#include "ruvia/http_client.h"
+#endif
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 namespace tls_paths_test {
@@ -280,17 +283,21 @@ bool truncated_close_delimited_stream_lacks_close_notify(asio::io_context& io, c
 struct alpn_handshake final {
     asio::error_code error_;
     std::string selected_{};
+    std::string response_{};
 };
 
-// Handshakes offering `protocols` (ALPN wire format) and reports the protocol
-// the server selected.
-alpn_handshake negotiate_alpn(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view protocols, int version = 0) {
+// Handshakes with a verified localhost certificate and exchanges a request
+// whenever the selected protocol is HTTP/1.1 (including the no-ALPN default).
+alpn_handshake negotiate_alpn(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, const std::filesystem::path& ca_file, std::string_view protocols, int version) {
     asio::ssl::context client(asio::ssl::context::tls_client);
-    client.set_verify_mode(asio::ssl::verify_none);
+    client.load_verify_file(ca_file.string());
+    client.set_verify_mode(asio::ssl::verify_peer);
     configure_client_version(client, version);
     asio::ssl::stream<asio::ip::tcp::socket> stream(io, client);
-    if (SSL_set_alpn_protos(stream.native_handle(), reinterpret_cast<const unsigned char*>(protocols.data()), static_cast<unsigned int>(protocols.size())) != 0) {
-        throw std::runtime_error("cannot offer ALPN protocols");
+    auto* native = stream.native_handle();
+    if (SSL_set_tlsext_host_name(native, "localhost") != 1 || SSL_set1_host(native, "localhost") != 1 ||
+        (!protocols.empty() && SSL_set_alpn_protos(native, reinterpret_cast<const unsigned char*>(protocols.data()), static_cast<unsigned int>(protocols.size())) != 0)) {
+        throw std::runtime_error("cannot configure ALPN test client");
     }
     alpn_handshake result;
     stream.next_layer().connect(endpoint, result.error_);
@@ -300,8 +307,15 @@ alpn_handshake negotiate_alpn(asio::io_context& io, const asio::ip::tcp::endpoin
     if (!result.error_) {
         const unsigned char* selected = nullptr;
         unsigned int size = 0;
-        SSL_get0_alpn_selected(stream.native_handle(), &selected, &size);
-        result.selected_.assign(reinterpret_cast<const char*>(selected), size);
+        SSL_get0_alpn_selected(native, &selected, &size);
+        if (size != 0) {
+            result.selected_.assign(reinterpret_cast<const char*>(selected), size);
+        }
+        if (result.selected_ == "http/1.1" || result.selected_.empty()) {
+            constexpr std::string_view request = "GET /tls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            asio::write(stream, asio::buffer(request));
+            result.response_ = ruvia::test::read_to_end(stream);
+        }
     }
     return result;
 }
@@ -499,9 +513,7 @@ using namespace tls_paths_test;
 // and the SNI identity) lives under a path that no ANSI code page can encode.
 // Startup prepares the staged credentials off-worker and cleanses its password
 // copy; the same listener must serve HTTPS on a second run without listen().
-// Each run also negotiates ALPN: any HTTP version the server speaks when
-// offered (RFC 7301 §3.2), a fatal alert otherwise. TLS 1.0 and 1.1 are refused
-// (RFC 8996 §2-3). TLS 1.2 stays ECDHE+AEAD
+// TLS 1.0 and 1.1 are refused (RFC 8996 §2-3); TLS 1.2 stays ECDHE+AEAD
 // in the server's order (RFC 9325 §4.1-4.2.1). Every supported version enforces
 // the outgoing record budget and isolates resumed sessions by server_name.
 TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_across_runs) {
@@ -593,14 +605,9 @@ TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_across_runs) {
             EXPECT_TRUE(serves_secure_body(https_get(io, endpoint, identity.ca_file_, "localhost", true, "/tls-peer"), "absent"));
             EXPECT_TRUE(serves_secure_body(https_get(io, endpoint, identity.ca_file_, "localhost", true, "/tls-peer", identity.context_.native_handle()), "CN=localhost"));
             EXPECT_TRUE(serves_secure_body(https_get(io, endpoint, identity.ca_file_, "localhost", true, "/tls-peer", empty_client.native_handle()), "present-empty"));
-            EXPECT_TRUE(refuses_with_no_application_protocol(negotiate_alpn(io, endpoint, "\x04h2xx")));
-            EXPECT_EQ(negotiate_alpn(io, endpoint, "\x02h2").selected_, std::string("h2"));
-            const auto negotiated = negotiate_alpn(io, endpoint, "\x02h2\x08http/1.1");
-            EXPECT_TRUE(!negotiated.error_);
-            EXPECT_EQ(negotiated.selected_, std::string("h2"));
             EXPECT_TRUE(truncated_close_delimited_stream_lacks_close_notify(io, endpoint));
-            EXPECT_EQ(negotiate_alpn(io, endpoint, "\x08http/1.0").selected_, std::string("http/1.0"));
-            EXPECT_EQ(negotiate_alpn(io, endpoint, "\x08http/1.0\x08http/1.1").selected_, std::string("http/1.1"));
+            EXPECT_EQ(negotiate_alpn(io, endpoint, identity.ca_file_, "\x08http/1.0", TLS1_3_VERSION).selected_, "http/1.0");
+            EXPECT_EQ(negotiate_alpn(io, endpoint, identity.ca_file_, "\x08http/1.0\x08http/1.1", TLS1_3_VERSION).selected_, "http/1.1");
             EXPECT_TRUE(selected_cipher(io, endpoint, "AES128-SHA").empty());
             EXPECT_TRUE(selected_cipher(io, endpoint, "ECDHE-RSA-AES128-SHA").empty());
             EXPECT_TRUE(selected_cipher(io, endpoint, "ECDHE-ECDSA-AES128-SHA", TLS1_2_VERSION, "ecdsa.test").empty());
@@ -643,4 +650,70 @@ TEST(Ruvia, https_hot_stream_yields_to_worker_control_lane) {
     }
     app.request_stop();
     runner.join();
+}
+
+TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
+    ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation reservation(io);
+    const auto endpoint = reservation.endpoint();
+
+    static std::binary_semaphore started{0};
+    auto& app = ruvia::app();
+    app.workers({.worker_count_ = 1}).listen({.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}).on_start(nullptr).on_start([] {
+        started.release();
+    });
+    {
+        ruvia::test::app_run runner(app);
+        if (started.try_acquire_for(10s)) {
+            for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
+                SCOPED_TRACE(version);
+                const auto negotiate = [&](std::string_view protocols) {
+                    return negotiate_alpn(io, endpoint, identity.ca_file_, protocols, version);
+                };
+                const auto without_alpn = negotiate({});
+                EXPECT_FALSE(without_alpn.error_);
+                EXPECT_TRUE(without_alpn.selected_.empty());
+                EXPECT_TRUE(serves_secure_body(without_alpn.response_));
+
+                const auto http11 = negotiate("\x08http/1.1");
+                EXPECT_FALSE(http11.error_);
+                EXPECT_EQ(http11.selected_, "http/1.1");
+                EXPECT_TRUE(serves_secure_body(http11.response_));
+                EXPECT_TRUE(refuses_with_no_application_protocol(negotiate("\x02h3")));
+
+                const auto mixed = negotiate("\x08http/1.1\x02h2");
+                EXPECT_FALSE(mixed.error_);
+#if defined(RUVIA_ENABLE_HTTP2)
+                EXPECT_EQ(mixed.selected_, "h2");
+                EXPECT_EQ(negotiate("\x02h2").selected_, "h2");
+#else
+                EXPECT_EQ(mixed.selected_, "http/1.1");
+                EXPECT_TRUE(serves_secure_body(mixed.response_));
+                EXPECT_TRUE(refuses_with_no_application_protocol(negotiate("\x02h2")));
+#endif
+            }
+#if defined(RUVIA_ENABLE_HTTP2)
+            auto attachment = ruvia::event_loop_attachment(io);
+            const auto get_http2 = [&]() -> ruvia::task<void> {
+                const auto origin = "https://127.0.0.1:" + std::to_string(endpoint.port());
+                ruvia::http_client_config config{.base_url_ = origin, .versions_ = {.http1_ = false}};
+                config.tls_.ca_file_ = identity.ca_file_;
+                ruvia::http_client client(attachment.loop(), config);
+                auto response = co_await client.ref().get("/tls").send();
+                EXPECT_EQ(response.status(), ruvia::http_status::ok);
+                EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+                const auto content = co_await response.collect_body();
+                EXPECT_EQ(content.text(), "secure");
+                co_await client.shutdown();
+            };
+            ruvia::test::run_worker_tasks(attachment, get_http2());
+#endif
+        } else {
+            ADD_FAILURE() << "HTTPS listener did not start";
+        }
+        app.request_stop();
+        runner.join();
+    }
+    app.on_start(nullptr);
 }

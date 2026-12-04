@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_header.h"
+#include "ruvia/utf8.h"
 
 // RFC 9651 Structured Field Values: item / parameter / inner-list scanner.
 // Contiguous tokens and unescaped strings borrow input; strings spanning field
@@ -46,7 +48,10 @@ struct http_structured_item final {
         string,
         byte_sequence,
         inner_list,
+        date,
+        display_string,
     } kind_{kind_type::other};
+    // Integer value, or seconds relative to the Unix epoch for a Date.
     std::int64_t integer_{0};
     http_structured_decimal decimal_{};
     bool boolean_{false};
@@ -235,13 +240,20 @@ struct http_structured_parser final {
         return {start, length};
     }
 
-    // Text is retained as raw Structured Fields spelling (escapes included).
+    // Strings retain their backslash escapes; Display Strings retain decoded UTF-8.
     // Passing false validates and classifies without retaining text or bytes.
     bool item(http_structured_item& value, bool retain_text = true) {
         if (input_.empty()) {
             return false;
         }
         http_structured_item candidate;
+        if (consume('%')) {
+            if (!display_string(candidate, retain_text)) {
+                return false;
+            }
+            value = std::move(candidate);
+            return true;
+        }
         if (consume('?')) {
             candidate.kind_ = http_structured_item::kind_type::boolean;
             if (consume('1')) {
@@ -353,7 +365,8 @@ struct http_structured_parser final {
             value = std::move(candidate);
             return true;
         }
-        if (input_.peek() == '-' || (input_.peek() >= '0' && input_.peek() <= '9')) {
+        const bool is_date = consume('@');
+        if (is_date || input_.peek() == '-' || (input_.peek() >= '0' && input_.peek() <= '9')) {
             const bool negative = consume('-');
             std::size_t digits = 0;
             std::int64_t number = 0;
@@ -368,7 +381,7 @@ struct http_structured_parser final {
                 return false;
             }
             if (consume('.')) {
-                if (digits > 12) {
+                if (is_date || digits > 12) {
                     return false;
                 }
                 std::size_t fraction_digits = 0;
@@ -392,7 +405,7 @@ struct http_structured_parser final {
                 value = std::move(candidate);
                 return true;
             }
-            candidate.kind_ = http_structured_item::kind_type::integer;
+            candidate.kind_ = is_date ? http_structured_item::kind_type::date : http_structured_item::kind_type::integer;
             candidate.integer_ = negative ? -number : number;
             value = std::move(candidate);
             return true;
@@ -440,32 +453,162 @@ struct http_structured_parser final {
     template <typename visitor_type>
         requires std::invocable<visitor_type&, std::string_view, const http_structured_item&>
     bool parameters(visitor_type&& visitor, bool retain_text = true) {
-        while (consume(';')) {
+        if (!consume(';')) {
+            return true;
+        }
+        using parameter_type = std::pair<std::string_view, http_structured_item>;
+        const auto read_parameter = [&](parameter_type& param) {
             spaces();
-            const auto param_key = key();
-            if (param_key.empty()) {
+            param.first = key();
+            if (param.first.empty()) {
                 return false;
             }
-            http_structured_item param_value{.kind_ = http_structured_item::kind_type::boolean, .boolean_ = true};
             if (consume('=')) {
-                if (!item(param_value, retain_text)) {
-                    return false;
-                }
+                return item(param.second, retain_text);
             }
-            if constexpr (std::convertible_to<std::invoke_result_t<visitor_type&, std::string_view, const http_structured_item&>, bool>) {
-                if (!static_cast<bool>(std::invoke(visitor, param_key, param_value))) {
-                    return false;
-                }
+            param.second = {.kind_ = http_structured_item::kind_type::boolean, .boolean_ = true};
+            return true;
+        };
+        parameter_type first;
+        if (!read_parameter(first)) {
+            return false;
+        }
+        // §4.2.3.2: the last value wins without moving the key's first position.
+        // Keep the one-parameter case on the stack.
+        std::vector<parameter_type> rest;
+        while (consume(';')) {
+            parameter_type next;
+            if (!read_parameter(next)) {
+                return false;
+            }
+            if (next.first == first.first) {
+                first.second = std::move(next.second);
+            } else if (const auto found = std::ranges::find(rest, next.first, &parameter_type::first); found != rest.end()) {
+                found->second = std::move(next.second);
             } else {
-                std::invoke(visitor, param_key, param_value);
+                rest.push_back(std::move(next));
             }
         }
-        return true;
+        const auto visit = [&](const parameter_type& param) {
+            if constexpr (std::convertible_to<std::invoke_result_t<visitor_type&, std::string_view, const http_structured_item&>, bool>) {
+                return static_cast<bool>(std::invoke(visitor, param.first, param.second));
+            } else {
+                std::invoke(visitor, param.first, param.second);
+                return true;
+            }
+        };
+        return visit(first) && std::ranges::all_of(rest, visit);
     }
 
     template <typename element_visitor_type, typename param_visitor_type>
         requires(std::invocable<element_visitor_type&, const http_structured_item&> || std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>) && std::invocable<param_visitor_type&, std::string_view, const http_structured_item&>
     bool inner_list(element_visitor_type&& on_element, param_visitor_type&& on_list_param, bool retain_text = true) {
+        return inner_list_elements(std::forward<element_visitor_type>(on_element), retain_text) &&
+            parameters(std::forward<param_visitor_type>(on_list_param), retain_text);
+    }
+
+    template <typename element_visitor_type>
+        requires(std::invocable<element_visitor_type&, const http_structured_item&> || std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>)
+    bool inner_list(element_visitor_type&& on_element, bool retain_text = true) {
+        return inner_list_elements(std::forward<element_visitor_type>(on_element), retain_text) && parameters();
+    }
+
+    bool member(http_structured_item& value, bool retain_text = true) {
+        if (input_.empty() || input_.peek() != '(') {
+            return item(value, retain_text) && parameters();
+        }
+        if (!inner_list([](const http_structured_item&) noexcept {}, false)) {
+            return false;
+        }
+        value = {.kind_ = http_structured_item::kind_type::inner_list};
+        return true;
+    }
+
+private:
+    bool display_string(http_structured_item& value, bool retain_text) {
+        if (!consume('"')) {
+            return false;
+        }
+        const auto* const start = input_.data();
+        std::size_t length = 0;
+        std::optional<std::string> decoded;
+        const auto start_copy = [&] {
+            if (retain_text && !decoded) {
+                decoded.emplace(start, length);
+            }
+        };
+        // Check one UTF-8 scalar at a time, even when no text is retained.
+        std::array<char, 4> codepoint{};
+        std::size_t codepoint_size = 0;
+        const auto complete_codepoint = [&] {
+            if (codepoint_size == 0) {
+                return true;
+            }
+            const auto sequence = scan_utf8_sequence({codepoint.data(), codepoint_size}, 0);
+            return sequence.well_formed_ && sequence.length_ == codepoint_size;
+        };
+        const auto read_hex = [&] {
+            if (input_.empty()) {
+                return -1;
+            }
+            const auto ch = input_.peek();
+            input_.advance();
+            return (ch >= 'A' && ch <= 'F') ? -1 : decode_hex_nibble(ch);
+        };
+        while (!input_.empty()) {
+            auto byte = static_cast<unsigned char>(input_.peek());
+            const bool boundary = retain_text && !decoded && input_.contiguous_size() == 1;
+            input_.advance();
+            if (byte == '"') {
+                if (!complete_codepoint()) {
+                    return false;
+                }
+                value.kind_ = http_structured_item::kind_type::display_string;
+                if (decoded) {
+                    value.text_ = std::move(*decoded);
+                } else if (retain_text) {
+                    value.text_ = std::string_view(start, length);
+                }
+                return true;
+            }
+            if (byte < 0x20 || byte > 0x7e) {
+                return false;
+            }
+            if (byte == '%') {
+                const auto high = read_hex();
+                const auto low = read_hex();
+                if ((high | low) < 0) {
+                    return false;
+                }
+                start_copy();
+                byte = static_cast<unsigned char>((high << 4) | low);
+            }
+            if ((byte & 0xc0U) != 0x80U) {
+                if (!complete_codepoint()) {
+                    return false;
+                }
+                codepoint_size = 0;
+            }
+            if (byte >= 0x80) {
+                if (codepoint_size == codepoint.size()) {
+                    return false;
+                }
+                codepoint[codepoint_size++] = static_cast<char>(byte);
+            }
+            if (decoded) {
+                decoded->push_back(static_cast<char>(byte));
+            } else if (retain_text) {
+                ++length;
+                if (boundary && !input_.empty()) {
+                    start_copy();
+                }
+            }
+        }
+        return false;
+    }
+
+    template <typename element_visitor_type>
+    bool inner_list_elements(element_visitor_type&& on_element, bool retain_text) {
         if (!consume('(')) {
             return false;
         }
@@ -500,36 +643,7 @@ struct http_structured_parser final {
             }
             spaces();
         }
-        return parameters(std::forward<param_visitor_type>(on_list_param), retain_text);
-    }
-
-    template <typename element_visitor_type>
-        requires(std::invocable<element_visitor_type&, const http_structured_item&> || std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>)
-    bool inner_list(element_visitor_type&& on_element, bool retain_text = true) {
-        return inner_list(
-            std::forward<element_visitor_type>(on_element),
-            [](std::string_view, const http_structured_item&) noexcept {},
-            retain_text);
-    }
-
-    bool member(http_structured_item& value, bool retain_text = true) {
-        if (!consume('(')) {
-            return item(value, retain_text) && parameters();
-        }
-        value = {};
-        value.kind_ = http_structured_item::kind_type::inner_list;
-        spaces();
-        while (!consume(')')) {
-            http_structured_item ignored;
-            if (!item(ignored, false) || !parameters()) {
-                return false;
-            }
-            if (input_.empty() || (input_.peek() != ' ' && input_.peek() != ')')) {
-                return false;
-            }
-            spaces();
-        }
-        return parameters();
+        return true;
     }
 };
 

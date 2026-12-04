@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "http_field_text.h"
@@ -140,12 +142,25 @@ std::string http_max_forwards_result::format_decremented() const {
 }
 
 std::optional<std::uint64_t> parse_http_max_forwards_value(std::string_view field_value, std::uint64_t max_saturation) noexcept {
-    return parse_saturating_decimal(http_trim_ows(field_value), max_saturation);
+    return parse_http_max_forwards(field_value, max_saturation).current();
 }
 
 http_max_forwards_result parse_http_max_forwards(std::string_view field_value, std::uint64_t max_saturation) noexcept {
-    const auto parsed = parse_http_max_forwards_value(field_value, max_saturation);
-    return parsed.has_value() ? http_max_forwards_result::valid(*parsed) : http_max_forwards_result::invalid();
+    const auto digits = http_trim_ows(field_value);
+    if (digits.empty()) {
+        return http_max_forwards_result::invalid();
+    }
+    std::uint64_t received = 0;
+    const auto* end = digits.data() + digits.size();
+    const auto [ptr, error] = std::from_chars(digits.data(), end, received);
+    if (ptr != end || (error != std::errc{} && error != std::errc::result_out_of_range)) {
+        return http_max_forwards_result::invalid();
+    }
+    // RFC 9110 §7.6.2 caps the forwarded count after decrementing the received count.
+    if (error == std::errc::result_out_of_range || received > max_saturation) {
+        return http_max_forwards_result(http_max_forwards_status::valid, max_saturation, true);
+    }
+    return http_max_forwards_result::valid(received);
 }
 
 http_max_forwards_result parse_http_max_forwards(const http_header_range_view& headers, std::uint64_t max_saturation) noexcept {

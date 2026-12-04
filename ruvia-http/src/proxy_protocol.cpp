@@ -305,27 +305,34 @@ std::size_t proxy_protocol_parser::consume_v2_fixed(std::span<const std::byte> i
                     return position;
             }
             break;
-        case 13:
-            v2_family_ = static_cast<std::uint8_t>(value >> 4);
-            if (v2_family_ > af_unix) {
+        case 13: {
+            const auto family = static_cast<std::uint8_t>(value >> 4);
+            if (family > af_unix) {
                 reject(proxy_protocol_parse_error::v2_unassigned_address_family);
                 return position;
             }
+            auto transport = proxy_protocol_transport::unspecified;
             switch (value & 0x0F) {
                 case 0x0:
-                    header_.transport_ = proxy_protocol_transport::unspecified;
                     break;
                 case 0x1:
-                    header_.transport_ = proxy_protocol_transport::stream;
+                    transport = proxy_protocol_transport::stream;
                     break;
                 case 0x2:
-                    header_.transport_ = proxy_protocol_transport::datagram;
+                    transport = proxy_protocol_transport::datagram;
                     break;
                 default:
                     reject(proxy_protocol_parse_error::v2_unassigned_transport);
                     return position;
             }
+            // LOCAL does not describe a relayed connection; do not publish
+            // the family/protocol byte as metadata.
+            if (header_.command_ == proxy_protocol_command::proxy) {
+                v2_family_ = family;
+                header_.transport_ = transport;
+            }
             break;
+        }
         default:
             break;
     }

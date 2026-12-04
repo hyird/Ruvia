@@ -278,11 +278,11 @@ private:
     std::unique_ptr<storage> state_;
 };
 
-// Each body part carries the selected representation's Content-Type and its
-// Content-Range (RFC 9110 §15.3.7.2). Parts never carry Content-Encoding: a
-// slice of a content-coded representation is not itself a coded body, so
-// plan_http_representation_response() answers multiple ranges of a coded
-// representation with the full representation instead.
+// Each body part carries Content-Range and, if the selected representation
+// has it, Content-Type (RFC 9110 §15.3.7.2). Parts never carry
+// Content-Encoding: a slice of a content-coded representation is not itself
+// a coded body, so plan_http_representation_response() answers multiple
+// ranges of a coded representation with the full representation instead.
 [[nodiscard]] http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set& ranges, http_content_length representation_length, std::string_view media_type, std::string_view boundary);
 
 }  // namespace ruvia

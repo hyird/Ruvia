@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,6 +79,35 @@ TEST(RuviaHttpPublicApi, proxy_target_and_max_forwards) {
     }};
     EXPECT_TRUE(ruvia::parse_http_max_forwards(mf_dup).is_invalid());
     EXPECT_TRUE(ruvia::parse_http_max_forwards("5, 4").is_invalid());
+}
+
+TEST(RuviaHttpPublicApi, max_forwards_decrements_before_capping_the_forwarded_count) {
+    constexpr auto max = (std::numeric_limits<std::uint64_t>::max)();
+    struct hop_case {
+        std::string_view received;
+        std::uint64_t limit;
+        std::uint64_t current;
+        std::optional<std::uint64_t> forwarded;
+    };
+    constexpr hop_case cases[]{
+        {"8", 3, 3, 3},
+        {"3", 3, 3, 2},
+        {"002", 3, 2, 1},
+        {"1", 0, 0, 0},
+        {"000", 0, 0, std::nullopt},
+        {"18446744073709551616", max, max, max},
+        {"18446744073709551615", max, max, max - 1},
+    };
+    for (const auto& [received, limit, current, forwarded] : cases) {
+        SCOPED_TRACE(received);
+        const std::array fields{ruvia::http_header_view{"Max-Forwards", received}};
+        const auto result = ruvia::parse_http_max_forwards(fields, limit);
+        ASSERT_TRUE(result.is_valid());
+        EXPECT_EQ(result.current(), current);
+        EXPECT_EQ(result.exhausted(), !forwarded.has_value());
+        EXPECT_EQ(result.decremented(), forwarded);
+        EXPECT_EQ(result.format_decremented(), forwarded ? std::to_string(*forwarded) : std::string{});
+    }
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_from_request_preserves_empty_query) {

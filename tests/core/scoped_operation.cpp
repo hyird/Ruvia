@@ -696,9 +696,12 @@ TEST(Ruvia, scoped_operation_exception_releases_frame_before_expiring_capabiliti
         signal.notify();
     });
     EXPECT_EQ(std::move(join_root).take_value(), 0U);
-    EXPECT_TRUE(ruvia::test::throws_on([&] {
+    try {
         std::move(operation_root).take_value();
-    }));
+        ADD_FAILURE() << "tracked operation did not rethrow the user failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "operation failure");
+    }
     EXPECT_TRUE(notified == ruvia::post_status::accepted);
     EXPECT_EQ(expired_count, 1);
     EXPECT_EQ(bytes_at_expire, 0U);
@@ -803,7 +806,11 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     static_cast<void>(capability);
     std::promise<void> started_promise;
     auto started = started_promise.get_future();
-    auto operation = scope.attach(wait_and_return(tracked_payload(1024, 'p', &parameter_resource), result_resource, signal, started_promise));
+    auto source = scope.attach(wait_and_return(tracked_payload(1024, 'p', &parameter_resource), result_resource, signal, started_promise));
+    auto operation = std::move(source);
+    EXPECT_FALSE(source.valid());
+    EXPECT_TRUE(operation.valid());
+    EXPECT_TRUE(scope.has_pending_operations());
     auto operation_root = loop.submit(await_scoped_result(operation)).take_value();
     loops.start();
     started.get();
@@ -815,6 +822,7 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
     EXPECT_EQ(std::move(join_root).take_value(), 0U);
     {
         owned_result result_value = std::move(operation_root).take_value();
+        EXPECT_FALSE(scope.has_pending_operations());
         EXPECT_TRUE(notified == ruvia::post_status::accepted);
         EXPECT_EQ(expired_count, 1);
         EXPECT_EQ(bytes_at_expire, 0U);
