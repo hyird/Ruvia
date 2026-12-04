@@ -135,6 +135,7 @@ public:
         bool early_data_{false};
         bool read_aborted_{false};
         bool write_aborted_{false};
+        bool transport_write_blocked_{false};
         std::optional<http_stream_close_source> abort_source_;
         // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
@@ -255,6 +256,7 @@ public:
     [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
     [[nodiscard]] std::variant<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
+    [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;
     [[nodiscard]] http_finish_status submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count);
 
     struct field_release_guard final {

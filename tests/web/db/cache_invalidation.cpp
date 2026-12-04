@@ -114,6 +114,20 @@ public:
         ready.get();
     }
 
+    // Advance the store's clock without making the test sleep.
+    void advance_time(std::chrono::milliseconds elapsed) {
+        std::promise<void> advanced;
+        auto result = advanced.get_future();
+        asio::post(io_, [this, &advanced, elapsed] {
+            now_ += elapsed;
+            std::erase_if(store_, [this](const auto& item) {
+                return item.second.expires_ && *item.second.expires_ <= now_;
+            });
+            advanced.set_value();
+        });
+        result.get();
+    }
+
     // Rethrows the first connection failure instead of reporting a count.
     [[nodiscard]] std::size_t key_count() {
         std::promise<std::size_t> counted;
@@ -215,8 +229,11 @@ private:
         return key.empty();
     }
 
-    // Expiration options after a SET value are accepted and not enforced; the
-    // scenario completes well within the cache lifetime.
+    struct entry {
+        std::string value_;
+        std::optional<std::chrono::milliseconds> expires_;
+    };
+
     [[nodiscard]] std::string execute(std::vector<std::string>& arguments) {
         if (arguments.empty()) {
             return std::string("-ERR empty command\r\n");
@@ -233,10 +250,19 @@ private:
             if (found == store_.end()) {
                 return std::string("$-1\r\n");
             }
-            return "$" + std::string(std::to_string(found->second.size())) + std::string("\r\n") + found->second + "\r\n";
+            const auto& value = found->second.value_;
+            return "$" + std::string(std::to_string(value.size())) + std::string("\r\n") + value + "\r\n";
         }
-        if (name == "SET" && arguments.size() >= 3) {
-            store_.insert_or_assign(std::move(arguments[1]), std::move(arguments[2]));
+        if (name == "SET" && (arguments.size() == 3 || (arguments.size() == 5 && arguments[3] == "PX"))) {
+            std::optional<std::chrono::milliseconds> expires;
+            if (arguments.size() == 5) {
+                const auto ttl = std::chrono::milliseconds(std::stoll(arguments[4]));
+                if (ttl <= std::chrono::milliseconds::zero()) {
+                    return std::string("-ERR invalid expire time\r\n");
+                }
+                expires = now_ + ttl;
+            }
+            store_.insert_or_assign(std::move(arguments[1]), entry{std::move(arguments[2]), expires});
             return std::string("+OK\r\n");
         }
         if (name == "DEL" && arguments.size() >= 2) {
@@ -286,7 +312,8 @@ private:
     asio::ip::tcp::acceptor acceptor_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::vector<std::shared_ptr<socket_type>> sockets_{};
-    std::map<std::string, std::string, std::less<>> store_{};
+    std::map<std::string, entry, std::less<>> store_{};
+    std::chrono::milliseconds now_{};
     std::optional<std::string> poison_;
     std::function<void()> on_read_;
     std::exception_ptr failure_;
@@ -738,6 +765,39 @@ TEST(Ruvia, db_query_result_cache_skips_entries_beyond_the_redis_reply_limit) {
         EXPECT_EQ(redis_peer.key_count(), std::size_t{1});
     };
     query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario, std::size_t{256});
+}
+
+TEST(Ruvia, db_query_result_cache_expires_without_renewing_a_hit) {
+    using peer_type = ruvia::test::backend_startup_peer;
+    redis_store_peer redis_peer;
+    constexpr auto original = "海🌊";
+    peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {{.rows_ = {original, "", ""}, .null_rows_ = {false, true, false}, .command_ = "SELECT 3"},
+            {.rows_ = {"fresh"}}});
+    auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor&) -> ruvia::task<void> {
+        const auto handle = database.db();
+        auto query = handle.repository<record>().query_builder();
+        query.cache({.id_ = cache_id, .duration_ = cache_lifetime});
+        const auto first = co_await query.get_raw_many();
+        EXPECT_EQ(first.size(), std::size_t{3});
+
+        redis_peer.advance_time(cache_lifetime / 2);
+        const auto hit = co_await query.get_raw_many();
+        EXPECT_EQ(hit.size(), std::size_t{3});
+        if (hit.size() == 3) {
+            EXPECT_EQ(hit[0]["v"].value(), original);
+            EXPECT_TRUE(hit[1]["v"].is_null());
+            EXPECT_EQ(hit[2]["v"].value(), "");
+        }
+
+        redis_peer.advance_time(cache_lifetime / 2);
+        const auto fresh = co_await query.get_raw_many();
+        EXPECT_EQ(fresh.size(), std::size_t{1});
+        if (fresh.size() == 1) {
+            EXPECT_EQ(fresh[0]["v"].value(), "fresh");
+        }
+    };
+    query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario);
 }
 
 TEST(Ruvia, redis_query_cache_store_clears_only_the_literal_prefix) {

@@ -1996,7 +1996,7 @@ template <http_header_field_source source_type>
 | --- | --- |
 | 拥有型字段容器 / 消息左值（含 `const` 左值） | 接受；字段存储必须覆盖返回视图的使用期。 |
 | 临时 `std::span`、`borrowed_http_headers`、`http_header_range_view` | 接受；均为借用范围，包装对象销毁不影响迭代器或返回视图，底层 owner 仍须存活。 |
-| 临时消息，其按原值类别调用的 `headers()` 返回 `std::ranges::borrowed_range` | 接受；返回字段仍借用 `headers()` 所指存储，该存储必须覆盖结果使用期。 |
+| 临时消息或 `editable_http_headers`，其按原值类别调用的 `headers()` 返回 `std::ranges::borrowed_range` | 接受；返回字段仍借用 `headers()` 所指存储，该存储必须覆盖结果使用期。 |
 | 临时拥有型字段容器 / 消息（含 `std::move(owner)`，且不满足上述借用条件） | 约束不满足，编译期拒绝；没有可退回 `const source_type&` 的宽松重载。 |
 
 ```cpp
@@ -2930,7 +2930,7 @@ public:
 | `header(key, value[, options])` | 复制调用方的名称和值，或复用内容相同的库常量；不保留调用方视图。校验字段名、字段值及已知字段的发送方语义（如 `Connection`、`Upgrade`，以及响应禁止的 `TE`）；非法字段或模式抛 `std::invalid_argument`。默认 `replace`，`options.mode_ == append` 时追加（见 `http_response_header_mode`）；超出描述符可表示长度抛 `std::length_error`。 |
 | `content_type(type)` | 以库常量替换 `Content-Type`。 |
 | `remove_header(key)` | 删除所有同名行；字段名非法抛 `std::invalid_argument`；不存在时无操作。匹配键的存储保留到描述符表截短与索引重建完成之后。 |
-| `set_cookie(plan)` | 追加一行 `Set-Cookie`；已有同名、同 `Domain`/`Path` 作用域且 `Partitioned` 状态相同的 cookie 时替换之（分区与非分区 cookie 可共存）。 |
+| `set_cookie(plan)` | 追加一行 `Set-Cookie`；已有同名、同 `Domain`/`Path` 作用域且 `Partitioned` 状态相同的 cookie 时替换之。省略或非绝对 `Path` 共用默认路径键，不与显式绝对路径合并（RFC 6265 §5.2.4）。 |
 | `allow_methods(mask, extension_methods = {})` | 写出 `Allow`，规则见 [6.1.1](#api-http-response-h)；扩展方法非 token 时抛 `std::invalid_argument`。 |
 | `content_range(offset, length, size)` | 写出 `Content-Range: bytes offset-(offset+length-1)/size`。`length == 0` 或范围超出 `size` 时抛 `std::logic_error`。 |
 | `content_range_unsatisfied(size)` | 写出 `416` 用的 `Content-Range: bytes */size`。 |
@@ -5037,10 +5037,10 @@ bool weaken_http_cache_etag(editable_http_headers headers);
 
 | 函数 | 语义 |
 | --- | --- |
-| `is_http_304_forbidden_header(name)` | 大小写不敏感地判断字段是否属于不得出现在 `304` 中、也不得在 `304` 刷新时覆盖存储表示的表示元数据或分帧字段（RFC 9110 §15.4.5、RFC 9111 §4.3.4）：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer` |
+| `is_http_304_forbidden_header(name)` | 大小写不敏感地判断本库 `304` 清洗与缓存合并时排除的字段：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer`。该列表是本库策略，不是 RFC 对所有 `304` 的通用字段禁令。 |
 | `sanitize_http_304_response_headers(headers)` | 删除上述全部字段；不会失败 |
 | `merge_http_304_response_headers(cached, not_modified)` | RFC 9111 §4.3.4 刷新：从 `304` 中筛出名称与值合法、非逐跳、未被 `Connection` 提名（规则见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）且非上表禁止的行；对每个出现的字段名，先删除存储块中全部同名行，再按 `304` 的顺序写回：同名首行替换，后续同名行追加，但 `Date`、`ETag`、`Expires`、`Content-Location`、`Last-Modified` 为单值字段，后出现的行替换先前行。`not_modified_headers` 可以整体或部分借用 `cached_headers` 自身（先复制候选行再改写）。多行改写在 `transact` 中执行：目标为 `http_response` 时全部成功或保持原样。可能抛出 `std::bad_alloc` |
-| `match_http_cache_validators(cached, validating)` | ETag 优先：新强标签须与存储强标签精确匹配，新弱标签按弱比较。否则比较 Last-Modified；存储 Date 至少比 Last-Modified 晚 60 秒才为强校验。显式 Content-Encoding 须与存储编码栈一致，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
+| `match_http_cache_validators(cached, validating)` | ETag 优先：新强标签须与存储强标签精确匹配，新弱标签按弱比较。否则精确比较 Last-Modified，闰秒与紧接着的下一秒不相等；存储 Date 至少比 Last-Modified 晚 60 秒才为强校验。显式 Content-Encoding 须与存储编码栈一致，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
 - **304 准入**：`merge_http_304_response_headers` 先检查校验器、编码与 Connection 语法/预算；拒绝返回 `false` 且不修改缓存，成功才执行上述合并并返回 `true`。

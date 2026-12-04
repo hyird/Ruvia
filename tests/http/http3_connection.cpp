@@ -1928,6 +1928,47 @@ TEST(Ruvia, http3_typed_streaming_request_sends_validated_trailers_after_exact_c
     EXPECT_EQ(server.sequence_, "HDE");
 }
 
+TEST(Ruvia, http3_zero_length_request_and_response_deliver_trailers_without_data) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    constexpr std::string_view empty_digest = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+    constexpr std::array headers{
+        ruvia::http_header_view{"Trailer", "Content-Digest"},
+        ruvia::http_header_view{"TE", "trailers"},
+    };
+    constexpr std::array trailers{ruvia::http_header_view{"Content-Digest", empty_digest}};
+    const ruvia::http_request_head_view upload{
+        .method_ = "POST",
+        .authority_ = "example.test",
+        .target_ = "/upload",
+        .headers_ = headers,
+        .content_ = ruvia::http_request_content_plan::streaming(0),
+    };
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, upload, false, server));
+    ASSERT_EQ(server.sequence_, "H");
+    EXPECT_EQ(server.headers_.front().field("content-length"), "0");
+    EXPECT_EQ(server.headers_.front().field("trailer"), "Content-Digest");
+    ASSERT_EQ(peers.client_.finish_request(0, trailers), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    ASSERT_EQ(server.sequence_, "HE");
+    EXPECT_EQ(server.ends_.front().field("content-digest"), empty_digest);
+
+    ruvia::http_response response;
+    response.header("Content-Length", "0");
+    response.header("Trailer", "Content-Digest");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(peers.server_.submit_streaming_response_head(0, std::move(response), ruvia::http_response_trailer_intent::present)));
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "H");
+    EXPECT_EQ(client.headers_.front().field("content-length"), "0");
+    EXPECT_EQ(client.headers_.front().field("trailer"), "Content-Digest");
+    ASSERT_EQ(peers.server_.finish_response(0, ruvia::validate_http_response_trailers(trailers)), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HE");
+    EXPECT_EQ(client.ends_.front().field("content-digest"), empty_digest);
+}
+
 TEST(Ruvia, http3_connect_rejects_nonzero_content_length_with_open_stream) {
     EXPECT_TRUE(parses(
         {
@@ -2128,9 +2169,17 @@ TEST(Ruvia, http3_buffered_response_head_to_head_request_ends_with_head) {
     }));
 
     ruvia::test::http3_event_log client;
-    EXPECT_TRUE(peers.to_client(client));
+    ASSERT_TRUE(peers.to_client([&](const ruvia::http3_event& event) {
+        client(event);
+        if (const auto* end = event.message_end()) {
+            EXPECT_EQ(end->content_semantics(), ruvia::http_message_content_semantics::metadata_only);
+            EXPECT_TRUE(end->trailers().empty());
+        }
+    }));
     EXPECT_EQ(client.sequence_, std::string("HE"));
     EXPECT_TRUE(client.headers_.size() == 1 && client.headers_[0].stream_ended_ && client.headers_[0].status_ && client.headers_[0].status_->value() == 200);
+    ASSERT_EQ(client.content_lengths_.size(), std::size_t{1});
+    EXPECT_EQ(client.content_lengths_.front().second, 11);
     EXPECT_TRUE(client.data(0).empty());
     EXPECT_TRUE(client.ended(0));
 }
@@ -2384,6 +2433,71 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), std::size_t{0});
 }
 
+TEST(Ruvia, http3_transport_backpressure_preserves_data_trailers_and_fin) {
+    ruvia::test::http3_peers peers({.max_stream_output_bytes_ = 4}, {.qpack_max_dtable_capacity_ = 0});
+    ASSERT_TRUE(peers.bind());
+    constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};
+    auto request = get_request_head;
+    request.headers_ = te;
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, request, true, server));
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+
+    ruvia::http_response response;
+    response.header("Content-Length", "8");
+    response.header("Trailer", "ETag");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(peers.server_.submit_streaming_response_head(0, std::move(response), ruvia::http_response_trailer_intent::present)));
+    const auto first = peers.server_.submit_data(0, "abcdefgh");
+    ASSERT_EQ(first.status_, ruvia::http_data_submit_status::backpressured);
+    ASSERT_EQ(first.consumed_bytes_, std::size_t{4});
+    ruvia::test::http3_event_log client;
+    std::vector<ruvia::test::http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    EXPECT_EQ(client.data(0), "abcd");
+    EXPECT_EQ(peers.server_.submit_data(0, "efgh").consumed_bytes_, std::size_t{0});
+    ASSERT_TRUE(ruvia::test::acknowledge_http3(peers.server_, withheld));
+    withheld.clear();
+
+    ASSERT_EQ(peers.server_.block_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.submit_data(0, "efgh").consumed_bytes_, std::size_t{4});
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    EXPECT_EQ(client.data(0), "abcd");
+    ASSERT_EQ(peers.server_.unblock_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    EXPECT_EQ(client.data(0), "abcdefgh");
+
+    constexpr std::array fields{ruvia::http_header_view{"ETag", "\"result\""}};
+    ASSERT_EQ(peers.server_.block_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.finish_response(0, ruvia::validate_http_response_trailers(fields)), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submit_no_content_response(peers.server_, 4)));
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    EXPECT_TRUE(client.ended(4));
+    ASSERT_FALSE(client.ended(0));
+
+    // The transport accepts only a prefix of the trailing HEADERS offer.
+    ASSERT_EQ(peers.server_.unblock_stream(0), ruvia::http3_transport_status::accepted);
+    ruvia::http3_stream_output output;
+    ASSERT_EQ(peers.server_.peek_output(64 * 1024, output).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(output.stream_id_, 0);
+    ASSERT_GT(output.byte_size(), std::size_t{1});
+    const auto first_trailer_byte = output.buffers_.front().first(1);
+    ASSERT_EQ(peers.server_.commit_output(0, first_trailer_byte.size()), ruvia::http3_transport_status::accepted);
+    withheld.push_back({0, first_trailer_byte.size()});
+    ASSERT_EQ(peers.client_.read_stream(0, first_trailer_byte, false, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event().has_value());
+    ASSERT_EQ(peers.server_.block_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    ASSERT_FALSE(client.ended(0));
+    ASSERT_EQ(peers.server_.unblock_stream(0), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    ASSERT_NE(client.end(0), nullptr);
+    EXPECT_EQ(client.end(0)->field("etag"), "\"result\"");
+    EXPECT_EQ(client.data(0), "abcdefgh");
+    EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), std::size_t{4});
+    ASSERT_TRUE(ruvia::test::acknowledge_http3(peers.server_, withheld));
+    EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), std::size_t{0});
+}
+
 TEST(Ruvia, http3_connect_response_has_no_content_framing_and_preserves_half_close) {
     ruvia::test::http3_peers peers;
     EXPECT_TRUE(peers.bind());
@@ -2546,6 +2660,30 @@ TEST(Ruvia, http3_client_validates_interim_final_and_retained_trailer_fields_on_
     EXPECT_EQ(client.data(0), "abc");
     EXPECT_EQ(client.sequence_, "HHDE");
     EXPECT_TRUE(client.transport_actions_.empty());
+}
+
+TEST(Ruvia, http3_response_trailers_are_published_at_separate_fin) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};
+    auto request = get_request_head;
+    request.headers_ = te;
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, request, true, server));
+
+    std::string wire;
+    append_http3_wire_headers(wire, {{":status", "200"}, {"content-length", "3"}, {"trailer", "etag"}});
+    append_http3_wire_frame(wire, 0, "abc");
+    append_http3_wire_headers(wire, {{"etag", "\"abc\""}});
+    ruvia::test::http3_event_log client;
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(client.sequence_, "HD");
+    EXPECT_EQ(client.data(0), "abc");
+    EXPECT_FALSE(client.ended(0));
+
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, {}, true, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.sequence_, "HDE");
+    EXPECT_EQ(client.ends_.front().field("etag"), "\"abc\"");
 }
 
 TEST(Ruvia, http3_client_rejects_invalid_trailer_sections_without_publishing_partial_fields) {

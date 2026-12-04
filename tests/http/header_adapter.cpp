@@ -5,10 +5,12 @@
 #include <cstddef>
 #include <iterator>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "ruvia/http_cors.h"
@@ -200,4 +202,132 @@ TEST(RuviaHttpPublicApi, preflight_scans_packed_field_lines_with_one_shared_budg
 
     empty_items.set("Access-Control-Request-Headers", ", , ,");
     EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", empty_items, 64));
+}
+
+TEST(RuviaHttpPublicApi, editable_packed_view_preserves_field_line_order_and_lookup_states) {
+    packed_fields storage;
+    const ruvia::editable_http_headers fields(storage);
+    storage.append("Vary", "Accept-Encoding, Accept-Language");
+    storage.append("Allow", "");
+    storage.append("vary", "Origin");
+
+    const ruvia::http_header_range_view view(fields);
+    auto line = view.begin();
+    ASSERT_EQ(view.size(), 3U);
+    EXPECT_EQ((*line++).value(), "Accept-Encoding, Accept-Language");
+    EXPECT_EQ((*line++).name(), "Allow");
+    EXPECT_EQ((*line++).value(), "Origin");
+    EXPECT_EQ(line, view.end());
+    EXPECT_EQ(ruvia::find_first_http_header(view, "VARY"), "Accept-Encoding, Accept-Language");
+    EXPECT_EQ(ruvia::find_unique_http_header(view, "VARY").status_, ruvia::unique_lookup_status::repeated);
+    EXPECT_EQ(ruvia::find_unique_http_header(view, "Server").status_, ruvia::unique_lookup_status::absent);
+    const auto empty = ruvia::find_unique_http_header(view, "ALLOW");
+    ASSERT_EQ(empty.status_, ruvia::unique_lookup_status::found);
+    EXPECT_TRUE(empty.value_.empty());
+
+    ruvia::merge_http_vary_token(fields, "User-Agent");
+    const auto folded = ruvia::find_unique_http_header(fields, "Vary");
+    ASSERT_EQ(folded.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(folded.value_, "Accept-Encoding, Accept-Language, Origin, User-Agent");
+    EXPECT_EQ(ruvia::find_first_http_header(fields, "Allow"), "");
+}
+
+TEST(RuviaHttpPublicApi, header_lookups_use_read_projection_and_borrowed_temporary_projection) {
+    struct message final {
+        std::span<const ruvia::http_header_view> fields_;
+
+        auto headers() & {
+            return std::vector<ruvia::http_header_view>(fields_.begin(), fields_.end());
+        }
+        auto headers() const& noexcept {
+            return fields_;
+        }
+        auto headers() && noexcept {
+            return fields_;
+        }
+    };
+    const std::string value = "Accept-Encoding";
+    const std::array rows{ruvia::http_header_view("Vary", value)};
+    message head{rows};
+
+    const auto first = ruvia::find_first_http_header(head, "vary");
+    ASSERT_EQ(first, value);
+    EXPECT_EQ(first->data(), value.data());
+    const auto unique = ruvia::find_unique_http_header(head, "VARY");
+    ASSERT_EQ(unique.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(unique.value_, value);
+    EXPECT_EQ(ruvia::find_first_http_header(message{rows}, "vary"), value);
+    EXPECT_EQ(ruvia::find_unique_http_header(message{rows}, "VARY").value_, value);
+}
+
+TEST(RuviaHttpPublicApi, editable_headers_collapse_and_remove_with_borrowed_field_text) {
+    const auto edit = [](ruvia::editable_http_headers fields) {
+        fields.append("Vary", "Accept-Encoding");
+        fields.set("X-Legacy", "a\tb-opaque-\xE9");
+        fields.append("vary", "Origin, Accept-Language");
+        fields.set("X-Trace", "last");
+
+        {
+            const auto view = fields.headers();
+            fields.set(view[0].name(), view[2].value());
+        }
+        {
+            const auto view = fields.headers();
+            ASSERT_EQ(view.size(), 3U);
+            EXPECT_EQ(view[0].name(), "Vary");
+            EXPECT_EQ(view[0].value(), "Origin, Accept-Language");
+            EXPECT_EQ(view[1].name(), "X-Legacy");
+            EXPECT_EQ(view[1].value(), "a\tb-opaque-\xE9");
+            EXPECT_EQ(view[2].name(), "X-Trace");
+            EXPECT_EQ(view[2].value(), "last");
+            fields.append(view[0].name(), view[0].value());
+        }
+        {
+            const auto view = fields.headers();
+            ASSERT_EQ(view.size(), 4U);
+            EXPECT_EQ(view[3].value(), "Origin, Accept-Language");
+            fields.remove(view[3].name());
+        }
+        const auto retained = fields.headers();
+        ASSERT_EQ(retained.size(), 2U);
+        EXPECT_EQ(retained[0].name(), "X-Legacy");
+        EXPECT_EQ(retained[1].name(), "X-Trace");
+        EXPECT_FALSE(ruvia::find_first_http_header(retained, "Vary"));
+    };
+    std::vector<ruvia::http_header> lines;
+    edit(lines);
+    ruvia::http_response_headers block;
+    edit(block);
+}
+
+TEST(RuviaHttpPublicApi, transferred_header_block_keeps_list_and_cookie_lines_independent) {
+    ruvia::http_response_headers destination;
+    destination.header("Vary", "Accept-Encoding");
+    {
+        ruvia::http_response_headers source;
+        ruvia::editable_http_headers fields(source);
+        fields.set("Vary", "Origin");
+        fields.append("vary", "Accept-Language");
+        fields.append("Set-Cookie", "sid=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT");
+        fields.append("Set-Cookie", "theme=light");
+        fields.set("X-Legacy", "a\tb-opaque-\xE9");
+        ruvia::http_response_headers moved(std::move(source));
+        fields.set("Vary", "User-Agent");
+        EXPECT_EQ(source.header("Vary"), "User-Agent");
+        destination.transfer_from(moved, ruvia::http_response_header_transfer::apply);
+        moved.remove_header("Set-Cookie");
+    }
+
+    const ruvia::http_header_range_view view(destination);
+    ASSERT_EQ(view.size(), 6U);
+    EXPECT_EQ(view[0].value(), "Accept-Encoding");
+    EXPECT_EQ(view[1].value(), "Origin");
+    EXPECT_EQ(view[2].value(), "Accept-Language");
+    EXPECT_EQ(view[3].name(), "Set-Cookie");
+    EXPECT_EQ(view[3].value(), "sid=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT");
+    EXPECT_EQ(view[4].name(), "Set-Cookie");
+    EXPECT_EQ(view[4].value(), "theme=light");
+    EXPECT_EQ(ruvia::find_unique_http_header(view, "set-cookie").status_, ruvia::unique_lookup_status::repeated);
+    EXPECT_EQ(destination.header("Vary"), "Accept-Encoding");
+    EXPECT_EQ(destination.header("X-Legacy"), "a\tb-opaque-\xE9");
 }

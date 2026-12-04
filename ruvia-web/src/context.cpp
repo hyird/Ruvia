@@ -59,6 +59,8 @@ namespace {
 
 void apply_response_options(http_response& response, const response_options& options);
 
+constexpr std::string_view sse_media_type = "text/event-stream";
+
 // text() and stream_text(): plain UTF-8 text plus nosniff, so a browser never
 // sniffs application text into an active content type. An
 // X-Content-Type-Options the application set keeps its value.
@@ -209,10 +211,12 @@ sse_writer request_exchange<host_type>::stream_sse(response_options head) & {
     auto& writer = stream(head);
     if (!writer.committed()) {
         auto& staged = exchange().stream_head();
-        staged.header("Content-Type", "text/event-stream");
+        staged.header("Content-Type", sse_media_type);
         if (!staged.header("Cache-Control")) {
             staged.header("Cache-Control", "no-cache");
         }
+    } else if (!exchange().response_state().stream_is_sse()) {
+        throw std::logic_error("response stream was already committed with a different Content-Type");
     }
     return sse_writer(writer);
 }
@@ -333,6 +337,10 @@ task<http_response> detail::context_access::commit_streaming_head(context& conte
     }
     auto response = context_value.streaming_head();
     detail::apply_alternative_service(response, context_value.runtime_services().alternative_service());
+    // The staged head has been consumed. Keep only the effective media type
+    // decision for subsequent stream_sse() calls once output is committed.
+    const auto content_type = response.header("Content-Type");
+    context_value.response_state().set_stream_is_sse(content_type && http_ascii_equals_ignore_case(http_media_type_only(*content_type), sse_media_type));
     co_return response;
 }
 

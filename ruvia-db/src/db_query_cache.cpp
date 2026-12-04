@@ -768,7 +768,9 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
-    const auto elapsed = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    // Subtract whole elapsed milliseconds so a positive fractional remaining
+    // lifetime rounds up to the store's millisecond precision, not down to zero.
+    const auto elapsed = std::chrono::floor<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     auto& filled = lead.get();
     const bool store = !filled.invalidated_ && elapsed < duration;
     const bool publish_waiters = !filled.invalidated_ && filled.awaited_;

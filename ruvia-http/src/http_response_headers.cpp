@@ -597,7 +597,10 @@ void http_response_headers::content_range_unsatisfied(http_content_length size_v
 }
 
 void http_response_headers::set_cookie(const set_cookie_plan& plan) {
-    auto* retained = find_set_cookie_header(plan.wire_prefix(), plan.name(), !plan.path().empty(), plan.path(), plan.domain(), plan.partitioned_);
+    // RFC 6265 section 5.2.4 treats an omitted or non-absolute Path as
+    // the default-path. Keep the wire value, but look up its parsed scope.
+    const bool has_path = plan.path().starts_with('/');
+    auto* retained = find_set_cookie_header(plan.wire_prefix(), plan.name(), has_path, plan.path(), plan.domain(), plan.partitioned_);
     if (retained == nullptr) {
         auto& header_value = append_header_uninitialized_value("Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write(detail::http_response_header_access::value_begin(header_value));
@@ -616,7 +619,7 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
         written = plan.write_fields(detail::http_response_header_access::value_begin(*retained));
     }
     detail::http_response_header_access::set_append(*retained);
-    erase_later_set_cookie_headers(*retained, written.wire_name_, !written.path_.empty(), written.path_, written.domain_, plan.partitioned_);
+    erase_later_set_cookie_headers(*retained, written.wire_name_, has_path, written.path_, written.domain_, plan.partitioned_);
 }
 
 void http_response_headers::upsert_set_cookie_header_validated(std::string_view value) {

@@ -15,6 +15,12 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 // is accepted as the leap second and counts into the following minute.
 [[nodiscard]] std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, int hour, int minute, int second) noexcept;
 
+// The three accepted HTTP-date grammars delimit the second with a space.
+// Compare this bit only after validation: time_t normalizes :60 into :00.
+[[nodiscard]] constexpr bool http_date_uses_leap_second(std::string_view parsed_date) noexcept {
+    return parsed_date.find(":60 ") != std::string_view::npos;
+}
+
 // Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
 [[nodiscard]] std::optional<std::time_t> parse_http_cache_date(std::string_view value) noexcept;
 

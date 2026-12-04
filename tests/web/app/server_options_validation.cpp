@@ -607,6 +607,8 @@ public:
     RUVIA_ROUTES_BEGIN(stacked_rate_limit_controller)
     RUVIA_GET("/same", limited, ruvia::rate_limit<4, 60'000>);
     RUVIA_GET("/looser", limited, ruvia::rate_limit<6, 60'000>);
+    RUVIA_GET("/fast", limited, ruvia::rate_limit<1, 2000>);
+    RUVIA_GET("/slow", limited, ruvia::rate_limit<2, 5000>);
     RUVIA_ROUTES_END
 private:
     ruvia::task<ruvia::http_response> limited(ruvia::context& c) {
@@ -652,7 +654,9 @@ TEST(Ruvia, route_rate_limit_rejection_reaches_the_error_handler) {
     int calls = 0;
     app.on_error([counter = &calls](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
         ++*counter;
-        co_return c.text(error.code(), {.status_ = error.status()});
+        auto response = c.text(error.code(), {.status_ = error.status()});
+        response.header("Cache-Control", "public, max-age=60");
+        co_return response;
     });
     for (int i = 0; i < 10; ++i) {
         (void)app.dispatch(ruvia::test_request::get("/route-config/limited"));
@@ -663,6 +667,7 @@ TEST(Ruvia, route_rate_limit_rejection_reaches_the_error_handler) {
     EXPECT_EQ(rejected.status(), ruvia::http_status::too_many_requests);
     EXPECT_EQ(rejected.body(), std::string_view("too_many_requests"));
     EXPECT_TRUE(rejected.header("Retry-After").has_value());
+    EXPECT_EQ(rejected.header("Cache-Control"), std::optional<std::string_view>("no-store"));
     EXPECT_EQ(rejected.header("X-RateLimit-Limit").value_or(std::string_view{}), std::string_view("10"));
 }
 
@@ -680,6 +685,30 @@ TEST(Ruvia, stacked_route_rate_limits_count_each_declaration_once_per_request) {
         EXPECT_EQ(rejected.status(), ruvia::http_status::too_many_requests);
         EXPECT_EQ(rejected.header("X-RateLimit-Limit").value_or(std::string_view{}), std::string_view("4"));
     }
+}
+
+TEST(Ruvia, stacked_route_rate_limits_recover_on_separate_schedules) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{1h};
+    ruvia::test_app app;
+    app.controllers<stacked_rate_limit_controller>();
+    constexpr std::string_view fast = "/stacked-limit/fast";
+    constexpr std::string_view slow = "/stacked-limit/slow";
+    const auto dispatch = [&](std::string_view target, std::chrono::milliseconds offset) {
+        return app.dispatch(ruvia::test_request::get(target).arrival(start + offset));
+    };
+
+    ASSERT_EQ(dispatch(fast, 0s).status(), ruvia::http_status::ok);
+    const auto fast_rejected = dispatch(fast, 1s);
+    ASSERT_EQ(fast_rejected.status(), ruvia::http_status::too_many_requests);
+    EXPECT_EQ(fast_rejected.header("Retry-After"), std::optional<std::string_view>("2"));
+    ASSERT_EQ(dispatch(slow, 2s).status(), ruvia::http_status::ok);
+    ASSERT_EQ(dispatch(fast, 3s).status(), ruvia::http_status::ok);
+    ASSERT_EQ(dispatch(slow, 4s).status(), ruvia::http_status::ok);
+    const auto slow_rejected = dispatch(slow, 6500ms);
+    ASSERT_EQ(slow_rejected.status(), ruvia::http_status::too_many_requests);
+    EXPECT_EQ(slow_rejected.header("Retry-After"), std::optional<std::string_view>("1"));
+    EXPECT_EQ(dispatch(slow, 7500ms).status(), ruvia::http_status::ok);
 }
 
 TEST(Ruvia, route_body_limit_is_declared_through_the_type) {

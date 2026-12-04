@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -37,6 +41,7 @@ constexpr std::uint8_t type_date = 10;
 constexpr std::uint8_t type_time = 11;
 constexpr std::uint8_t type_datetime = 12;
 constexpr std::uint8_t type_year = 13;
+constexpr std::uint8_t type_bit = 16;
 constexpr std::uint8_t type_newdecimal = 0xf6;
 constexpr std::uint8_t type_blob = 0xfc;
 constexpr std::uint16_t unsigned_flag = 32;
@@ -325,6 +330,33 @@ TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     EXPECT_EQ(r1["n"].as<double>(), std::optional<double>(0.1));
 }
 
+TEST(Ruvia, db_mariadb_prepared_bit_columns_return_bytes) {
+    using namespace ruvia;
+    using namespace mariadb_statement_test;
+    std::vector<reply> replies{
+        {
+            .columns_ = {{.name_ = "bits", .type_ = type_bit, .flags_ = unsigned_flag, .length_ = 12}},
+            .binary_rows_ = {{text(std::string_view("\0\xbc", 2))}, {std::nullopt}},
+        },
+    };
+    peer_type peer(std::move(replies), peer_type::after_startup::idle);
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), config(peer));
+    std::optional<db_rows> rows;
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        rows.emplace(co_await connected.db().query("SELECT bits FROM values_table WHERE id >= ?", 1));
+    });
+    ASSERT_TRUE(rows.has_value());
+    ASSERT_EQ(rows->size(), std::size_t{2});
+    const auto& field = rows->front()["bits"];
+    EXPECT_EQ(field.type(), db_value_type::bytes);
+    constexpr std::array expected{std::byte{0}, std::byte{0xbc}};
+    const auto raw = field.bytes();
+    EXPECT_TRUE(raw && std::ranges::equal(*raw, expected));
+    EXPECT_TRUE((*rows)[1]["bits"].is_null());
+}
+
 TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
@@ -573,6 +605,96 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
                                               std::string("prepare:SELECT v FROM t WHERE a = ?"),
                                               std::string("execute:4:s:") + with_nul,
                                           })));
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    const db_config live_config{
+        .driver_ = db_driver::mariadb,
+        .port_ = port_number(port),
+        .username_ = "ruvia",
+        .password_ = "ruvia",
+        .tls_ = {.mode_ = client_tls_mode::disabled},
+        .database_ = "ruvia",
+    };
+    db_client client(attachment.loop(), live_config);
+    const std::string wide_text = std::string(70 * 1024, 'w') + "\xF0\x9F\x8C\x8D";
+    constexpr std::string_view short_text = "\xC3\xA9";
+    std::vector<std::byte> wide_bytes(70 * 1024, std::byte{0xff});
+    wide_bytes.back() = std::byte{0};
+    constexpr std::array short_bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        const auto check = [](const db_row& row, std::string_view expected_text, byte_view expected_bytes, double expected_real) {
+            EXPECT_EQ(row[0].type(), db_value_type::string);
+            EXPECT_EQ(row[0].value(), expected_text);
+            EXPECT_EQ(row[1].type(), db_value_type::bytes);
+            const auto raw = row[1].bytes();
+            ASSERT_TRUE(raw.has_value());
+            EXPECT_TRUE(std::ranges::equal(*raw, expected_bytes));
+            EXPECT_TRUE(row[2].is_null());
+            EXPECT_EQ(row[3].type(), db_value_type::double_);
+            const auto real = row[3].as<double>();
+            ASSERT_TRUE(real.has_value());
+            EXPECT_EQ(*real, expected_real);
+            EXPECT_EQ(std::signbit(*real), std::signbit(expected_real));
+        };
+        const auto check_result = [&check](const db_rows& rows, std::string_view text, byte_view bytes, double real) {
+            ASSERT_EQ(rows.size(), std::size_t{1});
+            check(rows.front(), text, bytes, real);
+        };
+        constexpr std::string_view sql = "SELECT ?, ?, ?, ?";
+        const auto wide = co_await db.query(sql, std::string_view(wide_text), byte_view(wide_bytes), nullptr, -0.0);
+        const auto empty = co_await db.query(sql, std::string_view{}, byte_view{}, nullptr, 0.0);
+        const auto small = co_await db.query(sql, short_text, byte_view(short_bytes), nullptr, -1.25);
+        // MariaDB's binary result encoder normalizes negative zero; the
+        // parameter's sign bit is independently checked by the wire test above.
+        check_result(wide, wide_text, wide_bytes, 0.0);
+        check_result(empty, {}, {}, 0.0);
+        check_result(small, short_text, short_bytes, -1.25);
+        const auto status = co_await db.query(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        const std::vector<std::optional<std::string>> expected_status{"Com_stmt_execute", "3", "Com_stmt_prepare", "1"};
+        EXPECT_EQ(mariadb_statement_test::values(status), expected_status);
+        auto stream = co_await db.query_stream(sql, std::string_view(wide_text), byte_view(wide_bytes), nullptr, -0.0);
+        if (const auto row = co_await stream.read()) {
+            check(*row, wide_text, wide_bytes, 0.0);
+        } else {
+            ADD_FAILURE() << "Prepared query returned no row";
+        }
+        EXPECT_FALSE((co_await stream.read()).has_value());
+        const auto after_stream = co_await db.query(sql, short_text, byte_view(short_bytes), nullptr, -1.25);
+        check_result(after_stream, short_text, short_bytes, -1.25);
+
+        (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_binary_types (bits BIT(12), fraction FLOAT)");
+        (void)co_await db.execute("INSERT INTO prepared_binary_types VALUES (0xabc, ?)", 0.125);
+        const auto typed = co_await db.query("SELECT bits, fraction FROM prepared_binary_types WHERE fraction = ?", 0.125);
+        if (typed.size() == 1) {
+            const auto& row = typed.front();
+            EXPECT_EQ(row[0].type(), db_value_type::bytes);
+            const auto bits = row[0].bytes();
+            constexpr std::array expected_bits{std::byte{0x0a}, std::byte{0xbc}};
+            EXPECT_TRUE(bits && std::ranges::equal(*bits, expected_bits));
+            EXPECT_EQ(row[1].type(), db_value_type::double_);
+            EXPECT_EQ(row[1].as<float>(), 0.125F);
+        } else {
+            ADD_FAILURE() << "Prepared BIT/FLOAT query returned " << typed.size() << " rows";
+        }
+    });
 }
 
 TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strings) {

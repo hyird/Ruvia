@@ -467,6 +467,25 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_and_address_key_canonicalizat
     EXPECT_EQ(resp.header("X-RateLimit-Remaining"), std::optional<std::string_view>("0"));
 }
 
+TEST(Ruvia, rate_limiter_remaining_counts_admissions_with_partial_window_weight) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{1h};
+    ruvia::sliding_window_rate_limiter limiter({.rule_ = {.max_requests_ = 2, .window_ = 10s}});
+    constexpr std::string_view key = "reports";
+
+    ASSERT_TRUE(limiter.decide(key, start).allowed());
+    // The earlier request still weighs half a request. After this admission,
+    // the estimate is 1.5 and one more request can still be admitted.
+    const auto recovered = limiter.decide(key, start + 15s);
+    ASSERT_TRUE(recovered.allowed());
+    EXPECT_EQ(recovered.remaining(), 1U);
+    const auto last = limiter.decide(key, start + 16s);
+    ASSERT_TRUE(last.allowed());
+    EXPECT_EQ(last.remaining(), 0U);
+    EXPECT_FALSE(limiter.decide(key, start + 17s).allowed());
+    EXPECT_TRUE(limiter.decide(key, start + 21s).allowed());
+}
+
 TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
     using namespace std::chrono;
     const auto start = (steady_clock::time_point::min)();

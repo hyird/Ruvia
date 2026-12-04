@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_response.h"
 
 namespace {
 
@@ -122,7 +124,7 @@ TEST(Ruvia, cookie_expires_rejects_dates_before_the_cookie_calendar_range) {
     constexpr auto cutoff = duration_cast<seconds>(sys_days{year{1601} / January / 1}.time_since_epoch());
     // Clocks with nanosecond int64 storage cannot represent dates this early;
     // wider calendar ranges (including MSVC's 100ns clock) exercise the edge.
-    if constexpr (ceil<seconds>(system_clock::duration::min()) <= cutoff) {
+    if constexpr (ceil<seconds>(system_clock::duration::min()) < cutoff) {
         ruvia::cookie_options options;
         options.expires_ = system_clock::time_point{duration_cast<system_clock::duration>(cutoff)};
         EXPECT_TRUE(!rejects(options));
@@ -132,13 +134,12 @@ TEST(Ruvia, cookie_expires_rejects_dates_before_the_cookie_calendar_range) {
         EXPECT_TRUE(wire.find("01 Jan 1601") != std::string::npos);
         options.expires_ = *options.expires_ - system_clock::duration{1};
         EXPECT_TRUE(rejects(options));
-        bool rejected = false;
-        try {
-            (void)ruvia::set_cookie_plan("sid", "value", options);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        EXPECT_TRUE(rejected);
+
+        options.max_age_ = seconds{0};
+        const ruvia::set_cookie_plan deletion("sid", "", options);
+        wire.resize(deletion.size());
+        deletion.write(wire.data());
+        EXPECT_EQ(wire, "sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
     }
 }
 
@@ -457,14 +458,20 @@ TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_an
 
 TEST(Ruvia, cookie_plan_serialization_emits_fields_without_attributes) {
     const ruvia::cookie_options options{.path_ = ""};
-    const ruvia::set_cookie_plan plan("sid", "value", options);
-    std::string wire(plan.size(), '\0');
-    plan.write(wire.data());
-    EXPECT_EQ(wire, "sid=value");
-    const auto parsed_value = ruvia::parse_set_cookie(wire);
-    EXPECT_TRUE(parsed_value.has_value());
-    if (parsed_value) {
+    struct value_case final {
+        std::string_view value_;
+        std::string_view wire_;
+    };
+    constexpr value_case cases[]{{"value", "sid=value"}, {"", "sid="}, {"\"\"", "sid=\"\""}, {"\"abc==\"", "sid=\"abc==\""}};
+    for (const auto& entry : cases) {
+        const ruvia::set_cookie_plan plan("sid", entry.value_, options);
+        std::string wire(plan.size(), '\0');
+        plan.write(wire.data());
+        EXPECT_EQ(wire, entry.wire_);
+        const auto parsed_value = ruvia::parse_set_cookie(wire);
+        ASSERT_TRUE(parsed_value.has_value());
         EXPECT_EQ(parsed_value->name(), "sid");
+        EXPECT_EQ(parsed_value->value(), entry.value_);
         EXPECT_TRUE(parsed_value->name().data() == wire.data());
         EXPECT_TRUE(parsed_value->path().empty());
         EXPECT_TRUE(parsed_value->domain().empty());
@@ -484,6 +491,7 @@ TEST(Ruvia, cookie_plan_serialization_formats_exact_max_age_widths_and_prefixed_
         if (parsed_value) {
             EXPECT_EQ(parsed_value->name(), "__Host-sid");
             EXPECT_EQ(parsed_value->path(), "/");
+            EXPECT_EQ(parsed_value->max_age_seconds(), age);
             EXPECT_TRUE(parsed_value->domain().empty());
             EXPECT_TRUE(parsed_value->name().data() == wire.data());
             EXPECT_TRUE(parsed_value->path().data() == wire.data() + wire.find('/'));
@@ -498,6 +506,29 @@ TEST(Ruvia, cookie_plan_serialization_writes_zero_max_age_as_deletion_expires) {
     std::string wire(plan.size(), '\0');
     plan.write(wire.data());
     EXPECT_EQ(wire, "sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+}
+
+TEST(Ruvia, response_cookie_plan_replaces_default_paths_without_merging_explicit_paths) {
+    const ruvia::cookie_options relative{.path_ = "Account", .domain_ = "MiXeD.Example"};
+    const ruvia::cookie_options omitted{.path_ = "", .domain_ = "mixed.example"};
+    const ruvia::cookie_options explicit_upper{.path_ = "/Account", .domain_ = "mixed.example"};
+    const ruvia::cookie_options explicit_lower{.path_ = "/account", .domain_ = "mixed.example"};
+
+    ruvia::http_response response;
+    response.set_cookie(ruvia::set_cookie_plan("sid", "first", relative));
+    response.set_cookie(ruvia::set_cookie_plan("sid", "\"second==\"", relative));
+    ASSERT_EQ(response.headers().size(), 1U);
+    EXPECT_EQ(response.header("Set-Cookie"), "sid=\"second==\"; Path=Account; Domain=MiXeD.Example");
+
+    response.set_cookie(ruvia::set_cookie_plan("sid", "upper", explicit_upper));
+    response.set_cookie(ruvia::set_cookie_plan("sid", "lower", explicit_lower));
+    response.set_cookie(ruvia::set_cookie_plan("sid", "", omitted));
+    ASSERT_EQ(response.headers().size(), 3U);
+    for (const std::string_view expected : {"sid=; Domain=mixed.example", "sid=upper; Path=/Account; Domain=mixed.example", "sid=lower; Path=/account; Domain=mixed.example"}) {
+        EXPECT_TRUE(std::ranges::any_of(response.headers(), [expected](const auto& field) {
+            return field.value() == expected;
+        })) << expected;
+    }
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_scopes_prefixes_and_deletes_by_max_age) {
@@ -572,13 +603,14 @@ TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {
 }
 
 TEST(Ruvia, set_cookie_parser_exposes_client_storage_fields) {
-    const auto parsed_value = ruvia::parse_set_cookie("sid=abc; Path=/api; Domain=.example.com; Max-Age=60; Secure; HttpOnly");
-    EXPECT_TRUE(parsed_value.has_value());
+    const auto parsed_value = ruvia::parse_set_cookie("sid=abc; pAtH=/Api/%2f; dOmAiN=.MiXeD.Example; mAx-aGe=120; eXpIrEs=Thu, 29 fEb 2024 12:00:03 GMT; sEcUrE; hTtPoNlY");
+    ASSERT_TRUE(parsed_value.has_value());
     EXPECT_TRUE(parsed_value->name() == "sid");
     EXPECT_TRUE(parsed_value->value() == "abc");
-    EXPECT_TRUE(parsed_value->path() == "/api");
-    EXPECT_TRUE(parsed_value->domain() == "example.com");
-    EXPECT_TRUE(parsed_value->max_age_seconds() == 60);
+    EXPECT_EQ(parsed_value->path(), "/Api/%2f");
+    EXPECT_EQ(parsed_value->domain(), "MiXeD.Example");
+    EXPECT_EQ(parsed_value->max_age_seconds(), 120);
+    EXPECT_EQ(parsed_value->expires(), std::time_t{1'709'208'003});
     EXPECT_TRUE(parsed_value->has(ruvia::http_set_cookie_attribute::secure));
     EXPECT_TRUE(parsed_value->has(ruvia::http_set_cookie_attribute::http_only));
     EXPECT_TRUE(parsed_value->http_only());

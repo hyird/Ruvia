@@ -717,6 +717,10 @@ TEST(Ruvia, blocking_pool_results_and_worker_progress) {
         const auto worker_value = loop_for_worker_value.worker();
         ruvia::test::run_worker_tasks(attachment, exercise_results(worker_value, results), exercise_worker_stays_free(worker_value, worker_stays_free));
         pool.join();
+        const auto stats = pool.stats();
+        EXPECT_EQ(stats.running_, 0U);
+        // Four result cases (including the exception), plus the progress check.
+        EXPECT_EQ(stats.completed_, 5U);
     }
     EXPECT_TRUE(results);
     EXPECT_TRUE(worker_stays_free);
@@ -1115,36 +1119,72 @@ TEST(Ruvia, blocking_pool_rejects_overflowing_capacity_options) {
 }
 
 TEST(Ruvia, blocking_pool_post_returns_rejected_callable) {
-    thread_gate gate;
+    std::promise<void> started;
+    auto running = started.get_future();
+    std::promise<void> release;
+    auto proceed = release.get_future();
+    std::promise<void> filler;
+    auto filler_done = filler.get_future();
+    std::promise<int> completion;
+    auto result = completion.get_future();
     blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
-    gate.occupy(pool);
-    auto owned = std::make_shared<int>(7);
-    const std::weak_ptr<int> watch = owned;
-    EXPECT_EQ(pool.post([] {}), post_status::accepted);
-
-    // A full queue returns the callable with everything it owns.
-    auto full = pool.post([owned = std::move(owned)] {
-        static_cast<void>(owned);
+    ASSERT_EQ(pool.post([started = std::move(started), proceed = std::move(proceed)]() mutable {
+        started.set_value();
+        proceed.wait();
+    }),
+        post_status::accepted);
+    ASSERT_EQ(running.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    running.get();
+    const auto queued = pool.post([filler = std::move(filler)]() mutable {
+        filler.set_value();
     });
-    EXPECT_EQ(full.status(), post_status::queue_full);
-    ASSERT_NE(full.rejected(), nullptr);
-    EXPECT_FALSE(watch.expired());
+    auto full = pool.post([owned = std::make_unique<int>(7), completion = std::move(completion)]() mutable {
+        completion.set_value(owned ? *owned : -1);
+    });
+    release.set_value();
+
+    ASSERT_EQ(queued.status(), post_status::accepted);
+    ASSERT_EQ(full.status(), post_status::queue_full);
     auto returned = std::move(full).take_rejected();
     EXPECT_EQ(full.rejected(), nullptr);
-    EXPECT_FALSE(watch.expired());
 
-    gate.release_.release();
-    pool.request_stop();
-    // A stopped pool returns it as well; the caller decides where it dies.
-    auto stopped = pool.post(std::move(returned));
-    EXPECT_EQ(stopped.status(), post_status::stopping);
-    ASSERT_NE(stopped.rejected(), nullptr);
-    EXPECT_FALSE(watch.expired());
-    static_cast<void>(std::move(stopped).take_rejected());
-    EXPECT_TRUE(watch.expired());
+    // The queued task has been claimed, freeing the slot for an unmodified retry.
+    ASSERT_EQ(filler_done.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    filler_done.get();
+    ASSERT_EQ(pool.post(std::move(returned)), post_status::accepted);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(result.get(), 7);
     pool.join();
     const auto stats = pool.stats();
+    EXPECT_EQ(stats.completed_, 3U);
     EXPECT_EQ(stats.rejected_, 1U);
+    EXPECT_EQ(stats.discarded_, 0U);
+}
+
+TEST(Ruvia, blocking_pool_idle_stop_is_permanent_only_for_that_instance) {
+    std::promise<int> completion;
+    auto result = completion.get_future();
+    blocking_pool stopped({.thread_count_ = 2, .queue_capacity_ = 1});
+    stopped.request_stop();
+    stopped.join();
+    auto refused = stopped.post([completion = std::move(completion)]() mutable {
+        completion.set_value(42);
+    });
+    ASSERT_EQ(refused.status(), post_status::stopping);
+    stopped.request_stop();
+    stopped.join();
+    const auto stats = stopped.stats();
+    EXPECT_EQ(stats.queued_, 0U);
+    EXPECT_EQ(stats.running_, 0U);
+    EXPECT_EQ(stats.completed_, 0U);
+    EXPECT_EQ(stats.rejected_, 0U);
+    EXPECT_EQ(stats.discarded_, 1U);
+
+    blocking_pool fresh({.thread_count_ = 2, .queue_capacity_ = 1});
+    ASSERT_EQ(fresh.post(std::move(refused).take_rejected()), post_status::accepted);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(result.get(), 42);
+    fresh.join();
 }
 
 namespace {

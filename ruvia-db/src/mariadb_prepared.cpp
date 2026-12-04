@@ -174,10 +174,9 @@ template <typename integer_type>
 }
 
 [[nodiscard]] bool is_binary_column(const MYSQL_FIELD& field) noexcept {
-    if ((field.flags & BINARY_FLAG) == 0 || field.charsetnr != 63) {
-        return false;
-    }
     switch (field.type) {
+        case MYSQL_TYPE_BIT:
+            return true;
         case MYSQL_TYPE_TINY_BLOB:
         case MYSQL_TYPE_MEDIUM_BLOB:
         case MYSQL_TYPE_LONG_BLOB:
@@ -185,7 +184,7 @@ template <typename integer_type>
         case MYSQL_TYPE_STRING:
         case MYSQL_TYPE_VAR_STRING:
         case MYSQL_TYPE_VARCHAR:
-            return true;
+            return (field.flags & BINARY_FLAG) != 0 && field.charsetnr == 63;
         default:
             return false;
     }

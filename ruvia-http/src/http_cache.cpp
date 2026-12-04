@@ -1012,7 +1012,7 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (validating.modified_.status_ == unique_lookup_status::found) {
         const auto modified = detail::parse_http_cache_date(cached.modified_.value_);
         const auto validated = detail::parse_http_cache_date(validating.modified_.value_);
-        if (!modified || !validated || *modified != *validated) {
+        if (!modified || !validated || *modified != *validated || detail::http_date_uses_leap_second(cached.modified_.value_) != detail::http_date_uses_leap_second(validating.modified_.value_)) {
             return http_cache_validator_match::none;
         }
         const auto date = cached.date_.status_ == unique_lookup_status::found ? detail::parse_http_cache_date(cached.date_.value_) : std::nullopt;

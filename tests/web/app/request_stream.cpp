@@ -2557,13 +2557,33 @@ TEST(Ruvia, request_stream_text_and_event_streams_stage_their_default_head) {
             if (request.request().path() == "/events") {
                 auto events = request.stream_sse();
                 if (co_await events.commit() == ruvia::stream_commit_result::body) {
-                    co_await events.write({.data_ = "tick", .event_ = "update"});
+                    co_await request.stream().write(": keep-alive\n\n");
+                    co_await events.write({.data_ = " caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r", .event_ = "update", .id_ = "\xe2\x82\xac", .retry_ = std::chrono::milliseconds{25}});
+                    auto resumed = request.stream_sse();
+                    co_await resumed.write({.id_ = std::string_view{}, .retry_ = std::chrono::milliseconds{0}});
+                    co_await resumed.write({.data_ = ""});
+                    co_await resumed.finish();
+                }
+                co_return;
+            }
+            if (request.request().path() == "/events-params") {
+                request.policy().header("Content-Type", "Text/Event-Stream; charset=UTF-8");
+                auto& raw = request.stream();
+                if (co_await raw.commit() == ruvia::stream_commit_result::body) {
+                    auto events = request.stream_sse();
+                    co_await events.write({.data_ = "tick"});
                     co_await events.finish();
                 }
                 co_return;
             }
+            if (request.request().path() == "/events-end") {
+                auto events = request.stream_sse({.status_ = ruvia::http_status::no_content});
+                EXPECT_EQ(co_await events.commit(), ruvia::stream_commit_result::completed);
+                co_return;
+            }
             auto& text = request.stream_text({.status_ = ruvia::http_status::accepted});
             if (co_await text.commit() == ruvia::stream_commit_result::body) {
+                EXPECT_THROW((void)request.stream_sse(), std::logic_error);
                 co_await text.write("streamed-text");
                 co_await text.finish();
             }
@@ -2585,7 +2605,23 @@ TEST(Ruvia, request_stream_text_and_event_streams_stage_their_default_head) {
             EXPECT_EQ(events.header("content-type").value_or(""), "text/event-stream");
             EXPECT_EQ(events.header("cache-control").value_or(""), "no-cache");
             const auto events_body = co_await events.collect_body();
-            EXPECT_EQ(events_body.text(), ruvia::format_sse_message({.data_ = "tick", .event_ = "update"}));
+            EXPECT_EQ(events_body.text(),
+                ": keep-alive\n\n"
+                "event: update\nid: \xe2\x82\xac\nretry: 25\n"
+                "data:  caf\xc3\xa9\ndata: \xf0\x9f\x98\x80\ndata: \n\n"
+                "id:\nretry: 0\n\n"
+                "data: \n\n");
+
+            auto parameterized = co_await client.ref().get("/events-params").send();
+            EXPECT_EQ(parameterized.status(), ruvia::http_status::ok);
+            EXPECT_EQ(parameterized.header("content-type").value_or(""), "Text/Event-Stream; charset=UTF-8");
+            const auto parameterized_body = co_await parameterized.collect_body();
+            EXPECT_EQ(parameterized_body.text(), "data: tick\n\n");
+
+            auto end = co_await client.ref().get("/events-end").send();
+            EXPECT_EQ(end.status(), ruvia::http_status::no_content);
+            const auto end_body = co_await end.collect_body();
+            EXPECT_TRUE(end_body.text().empty());
         } catch (...) {
             failure = std::current_exception();
         }

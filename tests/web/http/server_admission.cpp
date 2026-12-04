@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -177,7 +178,20 @@ TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
             const auto response = exchange(io, server.endpoint(), "/plain", headers);
             const auto head = lowercase(response);
             EXPECT_TRUE(response.starts_with("HTTP/1.1 429 "));
-            EXPECT_TRUE(head.find("\r\nretry-after: ") != std::string::npos);
+            constexpr std::string_view retry_field = "\r\nretry-after: ";
+            const auto retry_header = head.find(retry_field);
+            ASSERT_NE(retry_header, std::string::npos);
+            const auto retry_begin = retry_header + retry_field.size();
+            const auto retry_end = head.find("\r\n", retry_begin);
+            ASSERT_NE(retry_end, std::string::npos);
+            unsigned delay_seconds = 0;
+            const auto [end, error] = std::from_chars(head.data() + retry_begin, head.data() + retry_end, delay_seconds);
+            EXPECT_EQ(error, std::errc{});
+            EXPECT_EQ(end, head.data() + retry_end);
+            EXPECT_GT(delay_seconds, 0U);
+            EXPECT_LE(delay_seconds, 601U);
+            EXPECT_EQ(head.find(retry_field, retry_end), std::string::npos);
+            EXPECT_NE(head.find("\r\ncache-control: no-store\r\n"), std::string::npos);
             EXPECT_TRUE(head.find(std::string("\r\n") + admitted_limit) != std::string::npos);
             EXPECT_TRUE(response.ends_with("rejected"));
             EXPECT_EQ(error_handler_calls.load(), 1);

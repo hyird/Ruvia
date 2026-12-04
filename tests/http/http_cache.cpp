@@ -595,6 +595,35 @@ TEST(RuviaHttpPublicApi, cache_date_validators_use_exact_match_and_sixty_second_
     EXPECT_TRUE(ruvia::merge_http_304_response_headers(unvalidated, no_validator));
 }
 
+TEST(RuviaHttpPublicApi, cache_revalidation_keeps_leap_second_distinct_from_midnight) {
+    constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";
+    constexpr std::string_view midnight = "Sun, 01 Jan 2017 00:00:00 GMT";
+    for (const auto& [stored, different, same] : std::array<std::array<std::string_view, 3>, 2>{{
+             {leap, midnight, "sat dec 31 23:59:60 2016"},
+             {midnight, leap, "sun jan  1 00:00:00 2017"},
+         }}) {
+        ruvia::http_response cached;
+        cached.header("Last-Modified", stored);
+        cached.header("Date", "Sun, 01 Jan 2017 00:01:00 GMT");
+        cached.header("Cache-Control", "max-age=30");
+        const std::array different_fields{
+            ruvia::http_header_view{"Last-Modified", different},
+            ruvia::http_header_view{"Cache-Control", "max-age=120"},
+        };
+        EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, different_fields));
+        EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 30U);
+        EXPECT_EQ(cached.header("Last-Modified"), stored);
+
+        const std::array same_fields{
+            ruvia::http_header_view{"Last-Modified", same},
+            ruvia::http_header_view{"Cache-Control", "max-age=120"},
+        };
+        EXPECT_EQ(ruvia::match_http_cache_validators(cached, same_fields), ruvia::http_cache_validator_match::strong);
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, same_fields));
+        EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 120U);
+    }
+}
+
 TEST(RuviaHttpPublicApi, cache_revalidation_matches_mixed_case_last_modified_dates) {
     ruvia::http_response cached;
     cached.header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT");

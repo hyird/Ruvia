@@ -369,6 +369,9 @@ http3_transport_status http3_connection::block_stream(http_stream_id stream_id) 
     if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
         impl_->control_output_.block();
     }
+    if (auto* stream = impl_->find_stream(*native_id)) {
+        stream->transport_write_blocked_ = true;
+    }
     nghttp3_conn_block_stream(impl_->connection_, *native_id);
     return http3_transport_status::accepted;
 }
@@ -383,6 +386,9 @@ http3_transport_status http3_connection::unblock_stream(http_stream_id stream_id
     }
     if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
         impl_->control_output_.unblock();
+    }
+    if (auto* stream = impl_->find_stream(*native_id)) {
+        stream->transport_write_blocked_ = false;
     }
     return impl_->transport_status_from(nghttp3_conn_unblock_stream(impl_->connection_, *native_id));
 }

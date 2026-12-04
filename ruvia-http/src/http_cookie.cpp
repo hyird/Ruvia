@@ -111,14 +111,6 @@ inline void validate_cookie(std::string_view name, std::string_view value, const
     if (!is_valid_cookie_domain(options.domain_)) {
         throw std::invalid_argument("invalid cookie domain");
     }
-    if (options.expires_.has_value()) {
-        using namespace std::chrono;
-        constexpr auto minimum = duration_cast<seconds>(sys_days{year{1601} / January / 1}.time_since_epoch());
-        const auto expires = floor<seconds>(options.expires_->time_since_epoch());
-        if (expires < minimum) {
-            throw std::invalid_argument("cookie Expires must not precede year 1601");
-        }
-    }
     if (options.priority_ && cookie_priority_token(*options.priority_).empty()) {
         throw std::invalid_argument("invalid cookie Priority");
     }
@@ -165,6 +157,10 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
     if (expire_now || options.expires_.has_value()) {
         const auto expires = expire_now ? cookie_deletion_expires : *options.expires_;
         const auto seconds = std::chrono::floor<std::chrono::seconds>(expires.time_since_epoch()).count();
+        constexpr auto minimum = std::chrono::sys_days{std::chrono::year{1601} / std::chrono::January / 1};
+        if (seconds < std::chrono::duration_cast<std::chrono::seconds>(minimum.time_since_epoch()).count()) {
+            throw std::invalid_argument("cookie Expires must not precede year 1601");
+        }
         if (!std::in_range<std::time_t>(seconds)) {
             throw std::invalid_argument("cookie Expires is not representable");
         }
@@ -584,6 +580,8 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
                         // RFC 6265 section 5.2.3: an empty value ignores this cookie-av; a
                         // leading '.' is dropped, so "Domain=." yields a host-only cookie.
                         // Domain-match against the request host is the storage step's job.
+                        // The view preserves the borrowed spelling; scope comparisons must
+                        // ASCII-case-fold the domain, not the Path.
                         if (!argument.empty()) {
                             result.domain_ = argument.front() == '.' ? argument.substr(1) : argument;
                         }

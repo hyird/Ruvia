@@ -230,6 +230,16 @@ http_finish_status http3_connection::impl::finish_status_from(int result) noexce
     return transport_status_from(result) == http3_transport_status::accepted ? http_finish_status::accepted : http_finish_status::closed;
 }
 
+int http3_connection::impl::resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept {
+    const int result = nghttp3_conn_resume_stream(connection_, stream_id);
+    if (result == 0 && stream.transport_write_blocked_) {
+        // nghttp3 can schedule queued frames when the body reader resumes,
+        // even without transport credit. Leave the queue intact for unblock.
+        nghttp3_conn_block_stream(connection_, stream_id);
+    }
+    return result;
+}
+
 http_finish_status http3_connection::impl::submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count) {
     const int result = nghttp3_conn_submit_trailers(connection_, stream_id, nv, count);
     if (result != 0) {
@@ -237,7 +247,7 @@ http_finish_status http3_connection::impl::submit_trailer_nv(std::int64_t stream
         return finish_status_from(result);
     }
     stream.send_phase_ = send_phase::trailers_ended;
-    const int resume_result = nghttp3_conn_resume_stream(connection_, stream_id);
+    const int resume_result = resume_body_stream(stream_id, stream);
     if (resume_result != 0) {
         throw_if_no_memory(resume_result);
         return finish_status_from(resume_result);
@@ -427,7 +437,7 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
         stream->body_.emplace_back(bytes.subspan(0, accepted));
     }
     stream->pending_bytes_ += accepted;
-    const int result = nghttp3_conn_resume_stream(impl_->connection_, *native_id);
+    const int result = impl_->resume_body_stream(*native_id, *stream);
     if (result != 0) {
         if (moved) {
             *owned_bytes = std::move(stream->body_.back().bytes_);
@@ -508,7 +518,7 @@ http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {
     }
     auto* stream = std::get<impl::stream_state*>(validated);
     stream->send_phase_ = impl::send_phase::body_ended;
-    const int result = nghttp3_conn_resume_stream(impl_->connection_, *native_id);
+    const int result = impl_->resume_body_stream(*native_id, *stream);
     if (result != 0) {
         stream->send_phase_ = impl::send_phase::body_open;
         impl_->throw_if_no_memory(result);

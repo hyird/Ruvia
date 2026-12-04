@@ -1924,7 +1924,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `response_stream_writer& stream(response_options = {}) && = delete` | 拒绝从右值宿主取 writer 引用（writer 属于宿主） |
 | `response_stream_writer& stream_text(response_options head = {}) &` | 同上，并补 `text/plain; charset=UTF-8` 与 `X-Content-Type-Options: nosniff`（`head` 中已有则保留） |
 | `response_stream_writer& stream_text(response_options = {}) && = delete` | 同上 |
-| `sse_writer stream_sse(response_options head = {}) &` | SSE：Content-Type 固定 `text/event-stream`（`head` 含 Content-Type 抛 `std::invalid_argument`），Cache-Control 缺省 `no-cache` |
+| `sse_writer stream_sse(response_options head = {}) &` | 提交前设置 `text/event-stream`（`head` 含 Content-Type 抛 `std::invalid_argument`），Cache-Control 缺省 `no-cache`。提交后仅能以默认参数重取已采用 SSE 媒体类型的流，否则抛 `std::logic_error` |
 | `sse_writer stream_sse(response_options = {}) && = delete` | 拒绝在右值宿主上创建 SSE writer（writer 借用宿主流） |
 | `http_response body(response_options options = {}) const` | 无正文响应 |
 | `http_response body(outbound_bytes body, response_options options = {}) const` | 原始正文（[`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)：视图复制，`std::string&&` / `std::vector<std::byte>&&` / `ruvia::bytes&&` 接管） |
@@ -2265,7 +2265,7 @@ public:
 - **worker 本地**：每个 worker 独立计数，N 个 worker 最多放行 N 倍规则。
 - **键**：解析后的客户端地址（[`connection_info::client()`](#api-context-h)，受可信代理配置决定）：IPv4 与 IPv4-mapped IPv6 共用点分 IPv4 键；无 scope 的 IPv6 按 `/64` 前缀（`"v6/<16 hex>"`）；有 scope 的 IPv6 按完整 128 位地址加数值 scope（`"v6s/<32 hex>/<scope>"`）；等价 IPv6 拼写不产生额外配额。
 - **算法**：每个键的窗口从首个请求开始、首尾相接。请求在 `previous × 当前窗口未经过比例 + current < max_requests_` 时放行并计入 `current`；间隔两个及以上窗口时 `previous` 归零；被拒绝的请求不计数。上一窗口计数线性淡出，不能在边界两侧各用一份完整配额。
-- **拒绝**：`429`（code `too_many_requests`）经应用错误处理器应答，并附 `Retry-After`（估计值重新放行的最早整秒）与 `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset`（估计值降到零的时刻）。
+- **拒绝**：`429`（code `too_many_requests`）经应用错误处理器应答，发送 `Cache-Control: no-store`（RFC 6585 §4），并附 `Retry-After`（估计值重新放行的最早整秒）与 `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset`（估计值降到零的时刻）。
 - **容量**：每 worker 预分配 `capacity_per_worker_` 个键槽；键从其哈希位置探测一段有界槽位，该段全被其他键的存活条目占用时按规则的 `overflow_policy_` 处理（即使表的其他部分空闲）；条目在其键连续两个窗口无请求后失效。
 - **独立使用**：`sliding_window_rate_limiter` 与宿主级、路由级限流共用同一套滑动窗口判定，可搭配 `format_rate_limit_address_key`、`apply_rate_limit_headers` 用于 `request_stream`、`server_connection` 或自定义维度。
 
@@ -2323,7 +2323,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 | `constexpr bool allowed() const noexcept` | `allowed_` |
 | `constexpr explicit operator bool() const noexcept` | `allowed_` |
 | `constexpr std::size_t limit() const noexcept` | `limit_` |
-| `constexpr std::size_t remaining() const noexcept` | `remaining_` |
+| `constexpr std::size_t remaining() const noexcept` | 当前时刻按同一滑动窗口判定仍可放行的请求数 |
 | `constexpr std::uint64_t retry_after_ms() const noexcept` | `retry_after_ms_` |
 | `constexpr std::uint64_t reset_after_ms() const noexcept` | `reset_after_ms_` |
 | `constexpr std::uint64_t retry_after_seconds() const noexcept` | `retry_after_ms_` 向上取整到秒 |
@@ -2666,7 +2666,7 @@ ruvia::task<void> stream_events(ruvia::context& c) {
 
 #### 9.2.7 `class sse_writer final`
 
-经 `context::stream_sse()` / `request_stream::stream_sse()` 取得；是可复制的句柄，操作借用上下文的响应流而非句柄。`Content-Type` 固定为 `text/event-stream`（`head` 中设置抛 `std::invalid_argument`），`Cache-Control` 默认 `no-cache`。事件格式 `sse_message` 见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)。
+经 [`context::stream_sse()` / `request_stream::stream_sse()`](#api-context-h) 取得；是可复制的句柄，操作借用上下文的响应流而非句柄。事件格式 `sse_message` 见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)。
 
 | 声明 | 说明 |
 | --- | --- |

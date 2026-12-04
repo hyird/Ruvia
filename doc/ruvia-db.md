@@ -1594,7 +1594,7 @@ auto migrations = schema.compile("0002_metrics");
 | --- | --- |
 | `virtual ~db_query_cache_store() = default` | 虚析构（拷贝/移动构造与赋值均 `= delete`） |
 | `virtual task<std::optional<std::string>> get(std::string key, operation_options options) = 0` | 读取 `key` 对应的原始缓存字节；未命中返回 `std::nullopt` |
-| `virtual task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) = 0` | 按正 `ttl` 写入 `key` 对应的原始缓存字节 |
+| `virtual task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) = 0` | 按正 `ttl` 写入原始缓存字节；查询结果的剩余寿命为正时向上取整至毫秒 |
 | `virtual task<void> remove(std::vector<std::string> keys, operation_options options) = 0` | 删除给定的非空精确键集合 |
 | `virtual task<void> clear_prefix(std::string prefix, operation_options options) = 0` | 删除所有以 `prefix` 开头的缓存条目 |
 | `virtual bool accepts_entry_size(std::size_t encoded_bytes) const noexcept` | 默认返回 `true`；判断存储能否安全写入并读回 `encoded_bytes` 字节条目，返回 `false` 时跳过写入但不使查询失败 |

@@ -260,13 +260,16 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
         std::size_t remaining_requests = 0;
         if (include_remaining) {
             const auto room_after_scaled = multiply_wide(limit - slot.current_count_, window_ms);
-            if (prev_weighted <= room_after_scaled) {
-                const std::uint64_t borrow = room_after_scaled.low_ < prev_weighted.low_ ? 1U : 0U;
+            if (prev_weighted < room_after_scaled) {
+                // Admission needs a positive margin, not a whole request's
+                // worth: the last fractional unit admits one more request.
+                const auto room_before_last = wide_predecessor(room_after_scaled);
+                const std::uint64_t borrow = room_before_last.low_ < prev_weighted.low_ ? 1U : 0U;
                 const wide_unsigned diff{
-                    .high_ = room_after_scaled.high_ - prev_weighted.high_ - borrow,
-                    .low_ = room_after_scaled.low_ - prev_weighted.low_,
+                    .high_ = room_before_last.high_ - prev_weighted.high_ - borrow,
+                    .low_ = room_before_last.low_ - prev_weighted.low_,
                 };
-                remaining_requests = static_cast<std::size_t>(divide_wide(diff, window_ms));
+                remaining_requests = static_cast<std::size_t>(divide_wide(diff, window_ms)) + 1U;
             }
         }
         return rate_limit_decision{
@@ -434,7 +437,13 @@ http_error_info rate_limit_rejection_error() noexcept {
 // Retry-After names when the estimate admits the next request; Reset names
 // when it has drained to zero and the whole limit is available again.
 void apply_rate_limit_rejection_headers(http_response& response, const rate_limit_rejection& rejection) {
-    response.reserve_headers(response.headers().size() + 4U);
+    const bool is_too_many_requests = response.status() == http_status::too_many_requests;
+    response.reserve_headers(response.headers().size() + (is_too_many_requests ? 5U : 4U));
+    if (is_too_many_requests) {
+        // RFC 6585 section 4 forbids storage of 429 responses. Do not let
+        // freshness directives from a custom error handler opt into storage.
+        response.header("Cache-Control", "no-store");
+    }
     set_unsigned_header(response, "Retry-After", whole_seconds_after(rejection.retry_after_ms()));
     set_unsigned_header(response, "X-RateLimit-Limit", rejection.max_requests());
     response.header("X-RateLimit-Remaining", "0");

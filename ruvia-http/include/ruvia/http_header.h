@@ -802,9 +802,10 @@ public:
 
     template <http_header_field_message message_type>
     constexpr http_header_range_view(const message_type& message RUVIA_LIFETIMEBOUND) noexcept :
-        http_header_range_view(message.headers()) {
-        static_assert(std::ranges::contiguous_range<decltype(message.headers())> || std::is_lvalue_reference_v<decltype(message.headers())>,
-            "A non-contiguous message header range must be returned by reference");
+        http_header_range_view(message.headers(), bind_range_tag{}) {
+        using header_range = decltype(message.headers());
+        static_assert(std::same_as<std::remove_cvref_t<header_range>, http_header_range_view> || std::ranges::contiguous_range<header_range> || std::is_lvalue_reference_v<header_range>,
+            "A non-contiguous message header range other than http_header_range_view must be returned by reference");
     }
 
     http_header_range_view(const http_header_range_view&) = delete;
@@ -890,6 +891,16 @@ public:
 private:
     struct bind_range_tag final {};
 
+    // A message can already return an erased view. Retain its underlying
+    // source and cursor operations, not a pointer to its temporary wrapper.
+    constexpr http_header_range_view(const http_header_range_view& fields, bind_range_tag) noexcept :
+        data_(fields.data_),
+        size_(fields.size_),
+        at_(fields.at_),
+        begin_cursor_(fields.begin_cursor_),
+        read_cursor_(fields.read_cursor_),
+        next_cursor_(fields.next_cursor_) {}
+
     template <http_header_field_range range_type>
     constexpr http_header_range_view(const range_type& fields, bind_range_tag) noexcept :
         size_(std::ranges::size(fields)) {
@@ -939,9 +950,25 @@ private:
 namespace detail {
 
 template <typename source_type>
-concept http_borrowed_header_source = http_header_field_source<source_type> && (std::is_lvalue_reference_v<source_type&&> || std::ranges::borrowed_range<source_type> || requires(source_type&& source) {
-    { std::forward<source_type>(source).headers() } -> std::ranges::borrowed_range;
-});
+concept http_borrowed_header_source = http_header_field_source<source_type> &&
+    (std::is_lvalue_reference_v<source_type&&> ||
+        (http_header_field_range<source_type> && std::ranges::borrowed_range<source_type>) ||
+        (http_header_field_message<source_type> && requires(source_type&& source) {
+            { std::forward<source_type>(source).headers() } -> http_header_field_range;
+            requires std::ranges::borrowed_range<decltype(std::forward<source_type>(source).headers())>;
+        }));
+
+template <http_borrowed_header_source source_type>
+[[nodiscard]] constexpr decltype(auto) http_lookup_header_lines(source_type&& source) noexcept {
+    if constexpr (!http_header_field_message<source_type>) {
+        return std::as_const(source);
+    } else if constexpr (std::is_lvalue_reference_v<source_type&&>) {
+        return std::as_const(source).headers();
+    } else {
+        // The borrow check for a temporary message applies to this overload.
+        return std::forward<source_type>(source).headers();
+    }
+}
 
 }  // namespace detail
 
@@ -950,36 +977,30 @@ concept http_borrowed_header_source = http_header_field_source<source_type> && (
 // Only lvalue owners and borrowed views (including temporary spans) may escape.
 template <detail::http_borrowed_header_source source_type>
 [[nodiscard]] constexpr http_unique_field_lookup find_unique_http_header(source_type&& fields, std::string_view name) noexcept {
-    if constexpr (http_header_field_message<source_type>) {
-        return find_unique_http_header(fields.headers(), name);
-    } else {
-        http_unique_field_lookup result;
-        for (const auto& field : fields) {
-            if (http_ascii_equals_ignore_case(field.name(), name)) {
-                result.add_occurrence(field.value());
-                if (result.status_ == unique_lookup_status::repeated) {
-                    break;
-                }
+    const auto& lines = detail::http_lookup_header_lines(std::forward<source_type>(fields));
+    http_unique_field_lookup result;
+    for (const auto& field : lines) {
+        if (http_ascii_equals_ignore_case(field.name(), name)) {
+            result.add_occurrence(field.value());
+            if (result.status_ == unique_lookup_status::repeated) {
+                break;
             }
         }
-        return result;
     }
+    return result;
 }
 
 // Singular convenience accessors over received fields select the first
 // matching field line (see doc/ruvia-http.md#api-http-header-h) without copying its value.
 template <detail::http_borrowed_header_source source_type>
 [[nodiscard]] constexpr std::optional<std::string_view> find_first_http_header(source_type&& fields, std::string_view name) noexcept {
-    if constexpr (http_header_field_message<source_type>) {
-        return find_first_http_header(fields.headers(), name);
-    } else {
-        for (const auto& field : fields) {
-            if (http_ascii_equals_ignore_case(field.name(), name)) {
-                return std::string_view(field.value());
-            }
+    const auto& lines = detail::http_lookup_header_lines(std::forward<source_type>(fields));
+    for (const auto& field : lines) {
+        if (http_ascii_equals_ignore_case(field.name(), name)) {
+            return std::string_view(field.value());
         }
-        return std::nullopt;
     }
+    return std::nullopt;
 }
 
 // The single mutable header parameter: a header container edited in place,
