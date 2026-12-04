@@ -316,14 +316,32 @@ void worker_dispatcher::release_abandoned_chain(std::size_t index) noexcept {
     }
 }
 
-bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value) {
+bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value, bool report_attached_failure) {
     if (!task_value) {
         throw std::invalid_argument("worker defer requires a callable task");
     }
-    // Neither path keeps the dispatcher alive for the handler: the handler
-    // only runs the task, and the io_context it is queued on outlives it.
+    const auto post_task = [this, &task_value, report_attached_failure] {
+        if (!report_attached_failure || !attached_failure_handler_) {
+            // Owned contexts observe escaping failures through run_context().
+            asio::post(io_context_, std::move(task_value));
+            return;
+        }
+        // An external owner can drive Asio directly. Settle a failing worker
+        // completion here so the host can keep running unrelated handlers.
+        asio::post(io_context_, [self = shared_from_this(), task = std::move(task_value)]() mutable noexcept {
+            try {
+                task();
+            } catch (...) {
+                const bool batch_active = self->begin_stopping(true);
+                task = nullptr;
+                self->notify_stopping(batch_active);
+                self->abandon_queued();
+                self->attached_failure_handler_(std::current_exception());
+            }
+        });
+    };
     if (running_on_worker()) {
-        asio::post(io_context_, std::move(task_value));
+        post_task();
         return true;
     }
     // Off the worker, admission under the mutex orders this defer before
@@ -338,7 +356,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value)
         ++defer_count_;
     }
     try {
-        asio::post(io_context_, std::move(task_value));
+        post_task();
     } catch (...) {
         finish_defer();
         throw;
@@ -719,8 +737,8 @@ bool worker_dispatcher::is_current() const noexcept {
     return context_attached_ && io_context_.get_executor().running_in_this_thread();
 }
 
-void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler) {
-    queue_failure_handler_ = std::move(queue_failure_handler);
+void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {
+    attached_failure_handler_ = std::move(failure_handler);
     external_runner_.store(true, std::memory_order_release);
     register_external_runner(shared_from_this());
 }
@@ -819,8 +837,8 @@ void worker_dispatcher::drain() {
             // Attached loops report failures from their own queued callbacks
             // even when the host drives Asio directly. An owned runtime still
             // observes the exception through run_context().
-            if (queue_failure_handler_) {
-                queue_failure_handler_(std::current_exception());
+            if (attached_failure_handler_) {
+                attached_failure_handler_(std::current_exception());
                 return;
             }
             throw;
@@ -951,7 +969,7 @@ bool worker_ref::defer_completion(move_only_function<void()> completion) const {
     }
     // The completion's move may release the last owner of this worker_ref.
     const auto dispatcher = dispatcher_;
-    return dispatcher && dispatcher->defer_if_attached(std::move(completion));
+    return dispatcher && dispatcher->defer_if_attached(std::move(completion), /* report_attached_failure */ true);
 }
 
 void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_value, move_only_function<void()> task_value) noexcept {

@@ -553,6 +553,89 @@ TEST(Ruvia, http2_push_reservation_does_not_consume_peer_concurrency_until_respo
     EXPECT_FALSE(server.connection_error());
 }
 
+TEST(Ruvia, http2_push_abandonment_releases_reservation_without_releasing_an_active_slot) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({.enable_push_ = true, .max_concurrent_streams_ = 1});
+    auto server = ruvia::http2_connection::server({.max_concurrent_streams_ = 1});
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const auto parent = client.submit_request_head({.authority_ = "example.test", .target_ = "/page"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(parent));
+    const auto parent_id = std::get<ruvia::http_stream_id>(parent);
+    relay.transfer(client, server);
+    const auto parent_head = server.next_event();
+    const auto parent_end = server.next_event();
+    ASSERT_TRUE(parent_head && parent_head->request_head());
+    ASSERT_TRUE(parent_end && parent_end->message_end());
+
+    // At a concurrency limit of one, several promised resources can coexist
+    // before any response HEADERS opens a pushed stream (RFC 9113 §5.1.2).
+    constexpr std::array<std::string_view, 3> targets{"/active.css", "/declined.css", "/pending.css"};
+    std::array<ruvia::http_stream_id, targets.size()> ids{};
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto submitted = server.submit_push_request(parent_id, {.authority_ = "example.test", .target_ = targets[i]});
+        ASSERT_TRUE(std::holds_alternative<ruvia::http2_request_head_event>(submitted));
+        ids[i] = std::get<ruvia::http2_request_head_event>(submitted).stream_id();
+    }
+    relay.transfer(server, client);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->push_promise());
+        EXPECT_EQ(event->push_promise()->promised_stream_id_, ids[i]);
+        EXPECT_EQ(event->push_promise()->request_.target_, targets[i]);
+    }
+    const auto [active_id, declined_id, pending_id] = ids;
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(server.submit_streaming_response_head(active_id, ruvia::http_response{})));
+    relay.transfer(server, client);
+    const auto active_head = client.next_event();
+    ASSERT_TRUE(active_head && active_head->response_head());
+    EXPECT_EQ(active_head->response_head()->stream_id(), active_id);
+    EXPECT_FALSE(active_head->response_head()->stream_ended());
+
+    // Refusing an unopened push releases its reservation, not the active slot.
+    // REFUSED_STREAM is an explicit declination allowed by RFC 9113 §8.4.2.
+    ASSERT_EQ(client.submit_reset(declined_id, ruvia::http2_error_code::refused_stream), ruvia::http_submit_status::accepted);
+    relay.transfer(client, server);
+    const auto declined = server.next_event();
+    ASSERT_TRUE(declined && declined->stream_closed());
+    EXPECT_EQ(declined->stream_closed()->stream_id(), declined_id);
+    EXPECT_EQ(declined->stream_closed()->source(), ruvia::http_stream_close_source::peer);
+    EXPECT_EQ(declined->stream_closed()->error_as<ruvia::http2_error_code>(), ruvia::http2_error_code::refused_stream);
+
+    const auto replacement = server.submit_push_request(parent_id, {.authority_ = "example.test", .target_ = "/replacement.css"});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http2_request_head_event>(replacement));
+    const auto replacement_id = std::get<ruvia::http2_request_head_event>(replacement).stream_id();
+    relay.transfer(server, client);
+    const auto replacement_promise = client.next_event();
+    ASSERT_TRUE(replacement_promise && replacement_promise->push_promise());
+    EXPECT_EQ(replacement_promise->push_promise()->promised_stream_id_, replacement_id);
+    const auto blocked = server.submit_streaming_response_head(replacement_id, ruvia::http_response{});
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(blocked));
+    EXPECT_EQ(std::get<ruvia::http_response_head_error>(blocked), ruvia::http_response_head_error::peer_stream_limit_reached);
+
+    ASSERT_EQ(client.submit_reset(active_id, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+    relay.transfer(client, server);
+    const auto canceled = server.next_event();
+    ASSERT_TRUE(canceled && canceled->stream_closed());
+    EXPECT_EQ(canceled->stream_closed()->stream_id(), active_id);
+    submit_buffered_response(server, replacement_id, ruvia::http_response{});
+    submit_buffered_response(server, pending_id, ruvia::http_response{});
+    relay.transfer(server, client);
+    for (const auto id : {replacement_id, pending_id}) {
+        const auto head = client.next_event();
+        ASSERT_TRUE(head && head->response_head());
+        EXPECT_EQ(head->response_head()->stream_id(), id);
+        const auto end = client.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), id);
+    }
+    EXPECT_FALSE(client.next_event());
+    EXPECT_FALSE(client.connection_error());
+    EXPECT_FALSE(server.connection_error());
+}
+
 TEST(Ruvia, http2_push_response_events_survive_a_reset_in_the_same_input_batch) {
     ruvia::test::output_relay relay;
     {

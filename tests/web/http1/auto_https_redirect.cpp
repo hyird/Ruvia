@@ -84,6 +84,17 @@ TEST(Ruvia, auto_https_redirect_points_cleartext_requests_at_the_https_service) 
         EXPECT_TRUE(absolute.starts_with("HTTP/1.1 308 "));
         EXPECT_TRUE(absolute.find(std::string("\r\nLocation: https://example.com:") + https_port + "/x?y\r\n") != std::string::npos);
 
+        // RFC 3986 §6.2.3: an empty query is not equivalent to no query.
+        // Replacing the authority's port must also retain the IPv6 brackets.
+        const auto ipv6 = exchange(io, http_endpoint, "GET http://[2001:db8::7]:8080? HTTP/1.1\r\nHost: [2001:db8::7]:8080\r\n\r\n");
+        EXPECT_TRUE(ipv6.starts_with("HTTP/1.1 308 "));
+        EXPECT_NE(ipv6.find("\r\nLocation: https://[2001:db8::7]:" + https_port + "/?\r\n"), std::string::npos);
+        EXPECT_NE(ipv6.find("\r\nCache-Control: private\r\n"), std::string::npos);
+
+        const auto raw_query = exchange(io, http_endpoint, "GET /docs?name=a%2Fb&plus=%2B HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        EXPECT_TRUE(raw_query.starts_with("HTTP/1.1 308 "));
+        EXPECT_NE(raw_query.find("\r\nLocation: https://example.test:" + https_port + "/docs?name=a%2Fb&plus=%2B\r\n"), std::string::npos);
+
         error_handler_calls = 0;
         const auto refused = exchange(io, http_endpoint, "GET /docs/page HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: identity;q=0, *;q=0\r\n\r\n");
         EXPECT_TRUE(refused.starts_with("HTTP/1.1 406 "));

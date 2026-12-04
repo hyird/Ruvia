@@ -281,6 +281,156 @@ void with_live_redis_commands(exercise_type exercise) {
     }
 }
 
+template <typename entry_type, typename scan_type>
+ruvia::task<void> check_live_redis_scan(const ruvia::redis_executor& redis, std::string_view command, std::string_view key, std::string_view match, const std::set<entry_type>& expected, bool sparse, scan_type scan) {
+    SCOPED_TRACE(command);
+    constexpr std::string_view no_match = "ruvia:cursor-scan:absent:*";
+    for (const auto pattern : {match, no_match}) {
+        if (!sparse && pattern == no_match) {
+            continue;
+        }
+        SCOPED_TRACE(pattern == no_match ? "no matches" : "binary matches");
+        std::set<entry_type> raw_entries;
+        std::set<entry_type> typed_entries;
+        bool raw_continued_empty = false;
+        bool typed_continued_empty = false;
+        std::string cursor("0");
+        ruvia::redis_scan_options options{.match_ = pattern};
+        for (int batch = 0; batch < 1024 && (batch == 0 || cursor != "0" || options.cursor_); ++batch) {
+            // COUNT can change between calls and is a hint, not a batch size.
+            const int count = 1 + batch % 2;
+            if (batch == 0 || cursor != "0") {
+                const auto count_text = std::to_string(count);
+                std::array<std::string_view, 7> args{command, key, cursor, "MATCH", pattern, "COUNT", count_text};
+                std::span<const std::string_view> command_args(args);
+                if (key.empty()) {
+                    args[1] = command;
+                    command_args = command_args.subspan(1);
+                }
+                const auto reply = co_await redis.command(command_args);
+                const auto envelope = reply.array();
+                if (envelope.size() != 2) {
+                    ADD_FAILURE() << "Expected a cursor and an entries array";
+                    co_return;
+                }
+                const auto cursor_text = envelope[0].string();
+                std::uint64_t native_cursor = 0;
+                const auto [end, error] = std::from_chars(cursor_text.data(), cursor_text.data() + cursor_text.size(), native_cursor);
+                if (error != std::errc{} || end != cursor_text.data() + cursor_text.size() || (native_cursor == 0 && cursor_text != "0")) {
+                    ADD_FAILURE() << "Expected native decimal cursor text, got " << cursor_text;
+                    co_return;
+                }
+                cursor.assign(cursor_text);
+                const auto entries = envelope[1].array();
+                raw_continued_empty |= native_cursor != 0 && entries.empty();
+                if constexpr (std::same_as<entry_type, std::string>) {
+                    for (const auto& entry : entries) {
+                        raw_entries.emplace(entry.string());
+                    }
+                } else {
+                    if (entries.size() % 2 != 0) {
+                        ADD_FAILURE() << "Expected a flat array of pairs";
+                        co_return;
+                    }
+                    for (std::size_t index = 0; index < entries.size(); index += 2) {
+                        if constexpr (std::same_as<entry_type, std::pair<std::string, double>>) {
+                            EXPECT_TRUE(entries[index + 1].is_string());
+                            raw_entries.emplace(entries[index].string(), entries[index + 1].template as<double>().value());
+                        } else {
+                            raw_entries.emplace(entries[index].string(), entries[index + 1].string());
+                        }
+                    }
+                }
+            }
+            if (batch == 0 || options.cursor_) {
+                options.count_ = count;
+                const auto page = co_await scan(options);
+                options.cursor_ = page.next_cursor();
+                EXPECT_EQ(page.done(), !options.cursor_);
+                typed_continued_empty |= !page.done() && page.entries().empty();
+                for (const auto& entry : page.entries()) {
+                    if constexpr (std::same_as<entry_type, std::string>) {
+                        typed_entries.emplace(entry);
+                    } else if constexpr (std::same_as<entry_type, std::pair<std::string, double>>) {
+                        typed_entries.emplace(entry.value(), entry.score());
+                    } else {
+                        typed_entries.emplace(entry.key(), entry.value());
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(cursor, "0");
+        EXPECT_FALSE(options.cursor_);
+        if (pattern == no_match) {
+            EXPECT_TRUE(raw_continued_empty);
+            EXPECT_TRUE(typed_continued_empty);
+            EXPECT_TRUE(raw_entries.empty());
+            EXPECT_TRUE(typed_entries.empty());
+        } else {
+            // Redis permits duplicates and does not promise scan order.
+            EXPECT_EQ(raw_entries, expected);
+            EXPECT_EQ(typed_entries, expected);
+        }
+    }
+}
+
+TEST(Ruvia, redis_scan_family_continues_empty_filtered_batches_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto hash = "ruvia:cursor-scan:hash"sv;
+        constexpr auto set = "ruvia:cursor-scan:set"sv;
+        constexpr auto sorted = "ruvia:cursor-scan:sorted"sv;
+        constexpr auto match = "ruvia:cursor-scan:match:\0*"sv;
+        constexpr auto first = "ruvia:cursor-scan:match:\0a"sv;
+        constexpr auto second = "ruvia:cursor-scan:match:\0b"sv;
+        constexpr auto decoy = "ruvia:cursor-scan:match:text"sv;
+        constexpr auto first_value = "value\0tail"sv;
+        constexpr auto second_value = ""sv;
+
+        auto setup = redis.pipeline();
+        auto cleanup = redis.pipeline();
+        setup.del(hash, set, sorted).set(first, "").set(second, "").set(decoy, "");
+        setup.hset(hash, first, first_value, second, second_value, decoy, "ignored");
+        setup.sadd(set, first).sadd(set, second).sadd(set, decoy);
+        setup.zadd(sorted, -1.25, first).zadd(sorted, 2.5, second).zadd(sorted, 1, decoy);
+        cleanup.del(hash, set, sorted, first, second, decoy);
+        (void)co_await std::move(setup).exec();
+
+        const std::set<std::string> names{std::string(first), std::string(second)};
+        const std::set<std::pair<std::string, std::string>> fields{{std::string(first), std::string(first_value)}, {std::string(second), std::string(second_value)}};
+        const std::set<std::pair<std::string, double>> scores{{std::string(first), -1.25}, {std::string(second), 2.5}};
+        for (const bool sparse : {false, true}) {
+            SCOPED_TRACE(sparse ? "sparse collection" : "small collection");
+            if (sparse) {
+                // Long entries put the collections beyond the default compact encodings.
+                auto pad = redis.pipeline();
+                const auto filler = "ruvia:cursor-scan:filler:" + std::string(64, 'x');
+                for (int index = 0; index < 64; ++index) {
+                    const auto name = filler + std::to_string(index);
+                    pad.set(name, "").hset(hash, name, "").sadd(set, name).zadd(sorted, 0, name);
+                    cleanup.del(name);
+                }
+                (void)co_await std::move(pad).exec();
+                co_await check_live_redis_scan(redis, "SCAN", {}, match, names, sparse, [&](auto options) {
+                    return redis.scan(options);
+                });
+            }
+            // Redis can return all matching entries from a small collection despite COUNT 1.
+            co_await check_live_redis_scan(redis, "HSCAN", hash, match, fields, sparse, [&](auto options) {
+                return redis.hscan(hash, options);
+            });
+            co_await check_live_redis_scan(redis, "SSCAN", set, match, names, sparse, [&](auto options) {
+                return redis.sscan(set, options);
+            });
+            co_await check_live_redis_scan(redis, "ZSCAN", sorted, match, scores, sparse, [&](auto options) {
+                return redis.zscan(sorted, options);
+            });
+        }
+        (void)co_await std::move(cleanup).exec();
+    });
+}
+
 TEST(Ruvia, redis_list_commands_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

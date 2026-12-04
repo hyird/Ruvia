@@ -75,6 +75,117 @@ TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     EXPECT_EQ(runs, 2u);
 }
 
+TEST(Ruvia, worker_completion_lane_interleaves_reentrant_batches_and_drains_on_stop) {
+    asio::io_context context;
+    auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 2});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    std::vector<std::string_view> calls;
+    const auto record = [&](std::string_view call) {
+        EXPECT_TRUE(worker.is_current());
+        calls.push_back(call);
+    };
+    const auto drain_on_stop = [&] {
+        record("drained after stop");
+        EXPECT_FALSE(worker.accepting());
+        EXPECT_TRUE(worker.defer_completion([&] {
+            record("completion after stop");
+        }));
+    };
+    const auto request_stop = [&] {
+        record("stop");
+        attachment.request_stop();
+        EXPECT_EQ(worker.post([] {}), ruvia::post_status::stopping);
+    };
+    const auto reentrant = [&] {
+        record("reentrant");
+        EXPECT_EQ(worker.post(drain_on_stop), ruvia::post_status::accepted);
+        EXPECT_TRUE(worker.defer_completion(request_stop));
+    };
+
+    ASSERT_EQ(worker.post([&] {
+        record("first");
+        EXPECT_EQ(worker.post(reentrant), ruvia::post_status::accepted);
+        EXPECT_EQ(worker.post([&] {
+            record("reentrant sibling");
+        }),
+            ruvia::post_status::accepted);
+        EXPECT_EQ(worker.post([] {}), ruvia::post_status::queue_full);
+        EXPECT_TRUE(worker.defer_completion([&] {
+            record("completion while full");
+        }));
+    }),
+        ruvia::post_status::accepted);
+    ASSERT_EQ(worker.post([&] {
+        record("sibling");
+    }),
+        ruvia::post_status::accepted);
+
+    // Poll to quiescence without waiting if the stop callback was lost.
+    context.poll();
+    EXPECT_FALSE(worker.valid());
+    const std::vector<std::string_view> expected{
+        "first", "sibling", "completion while full", "reentrant", "reentrant sibling", "stop", "drained after stop", "completion after stop"
+    };
+    EXPECT_EQ(calls, expected);
+}
+
+TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
+    for (const bool run_with_attachment : {false, true}) {
+        SCOPED_TRACE(run_with_attachment);
+        asio::io_context context;
+        std::exception_ptr reported;
+        unsigned reports = 0;
+        ruvia::event_loop_attachment_options options{
+            .queue_capacity_ = 1,
+            .blocking_pool_ = nullptr,
+            .failure_ = [&](std::exception_ptr failure) {
+            reported = std::move(failure);
+            ++reports;
+        },
+        };
+        auto attachment = ruvia::event_loop_attachment(context, std::move(options));
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        std::vector<std::string_view> calls;
+        auto owned = std::make_shared<std::string_view>("pending");
+        const std::weak_ptr<std::string_view> retained = owned;
+        ASSERT_EQ(worker.post([&] {
+            EXPECT_EQ(worker.post([&, owned = std::move(owned)] {
+                calls.push_back(*owned);
+            }),
+                ruvia::post_status::accepted);
+            EXPECT_TRUE(worker.defer_completion([&] {
+                calls.push_back("completion");
+                throw std::range_error("completion failed");
+            }));
+            asio::post(context, [&] {
+                calls.push_back("unrelated Asio work");
+            });
+        }),
+            ruvia::post_status::accepted);
+
+        if (run_with_attachment) {
+            // This turn requests stop after the first callback queues accepted
+            // work, so run() can return even if the completion fails to stop it.
+            asio::post(context, [&attachment] {
+                attachment.request_stop();
+            });
+            EXPECT_NO_THROW(attachment.run());
+        } else {
+            EXPECT_NO_THROW(context.poll());
+        }
+        EXPECT_EQ((std::vector<std::string_view>{"completion", "unrelated Asio work"}), calls);
+        EXPECT_EQ(reports, 1u);
+        EXPECT_NE(reported, nullptr);
+        if (reported != nullptr) {
+            EXPECT_THROW(std::rethrow_exception(reported), std::range_error);
+        }
+        EXPECT_TRUE(retained.expired());
+        EXPECT_FALSE(worker.valid());
+    }
+}
+
 TEST(Ruvia, worker_queue_failure_reaches_attached_loop_and_retires_remaining_work) {
     for (const bool run_with_attachment : {false, true}) {
         SCOPED_TRACE(run_with_attachment);

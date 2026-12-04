@@ -859,6 +859,105 @@ TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_statement_errors_leave_the_session_reusable) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view insert = "INSERT INTO pg_temp.prepared_diagnostics (id, label) VALUES ($1, $2)";
+    constexpr std::string_view select = R"(SELECT id AS "Native Id", label AS "Native Label" FROM pg_temp.prepared_diagnostics WHERE id = $1)";
+    constexpr std::string_view independent = R"(SELECT id AS "Native Id", pg_backend_pid() AS "Backend PID" FROM pg_temp.prepared_diagnostics WHERE id >= $1 ORDER BY id)";
+    constexpr std::string_view plans = "SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1";
+    const std::array<std::string_view, 2> names{"Native Id", "Backend PID"};
+    const auto check_select = [](const db_rows& rows, int id, std::string_view label) {
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_TRUE(std::ranges::equal(rows.column_names(), std::array<std::string_view, 2>{"Native Id", "Native Label"}));
+        EXPECT_EQ(rows.front()["Native Id"].as<int>(), id);
+        EXPECT_EQ(rows.front()["Native Label"].as<std::string_view>(), label);
+    };
+    const auto executions = [](const db_rows& rows) {
+        EXPECT_EQ(rows.size(), 1U);
+        return rows.empty() ? 0 : rows.front()["executions"].as<int>().value_or(0);
+    };
+    const auto check_error = [](const db_error& failure, std::string_view sql_state) {
+        EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+        EXPECT_EQ(failure.driver(), db_driver::postgresql);
+        EXPECT_EQ(failure.sql_state(), sql_state);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMP TABLE prepared_diagnostics (id integer CONSTRAINT prepared_diagnostics_pk PRIMARY KEY, label text)");
+        (void)co_await db.execute(insert, 1, "first");
+        (void)co_await db.execute(insert, 2, "second");
+        EXPECT_GE(executions(co_await db.query(plans, insert)), 1);
+        try {
+            (void)co_await db.execute(insert, 1, "ordinary duplicate");
+            ADD_FAILURE() << "A prepared insert accepted a duplicate primary key";
+        } catch (const db_error& failure) {
+            check_error(failure, "23505");
+            EXPECT_EQ(failure.constraint_name(), "prepared_diagnostics_pk");
+        }
+        (void)co_await db.execute(insert, 3, "third");
+
+        check_select(co_await db.query(select, 1), 1, "first");
+        check_select(co_await db.query(select, 2), 2, "second");
+        check_select(co_await db.query(select, 3), 3, "third");
+        EXPECT_GE(executions(co_await db.query(plans, select)), 2);
+        (void)co_await db.query(independent, 2);
+        const auto initial = co_await db.query(independent, 3);
+        const auto backend_pid = initial.empty() ? std::optional<int>{} : initial.front()["Backend PID"].as<int>();
+        EXPECT_TRUE(backend_pid);
+        const auto executions_before = executions(co_await db.query(plans, independent));
+        EXPECT_GE(executions_before, 1);
+
+        (void)co_await db.execute("ALTER TABLE pg_temp.prepared_diagnostics RENAME COLUMN label TO renamed_label");
+        try {
+            (void)co_await db.query(select, 1);
+            ADD_FAILURE() << "A prepared select read a renamed column";
+        } catch (const db_error& failure) {
+            check_error(failure, "42703");
+            EXPECT_FALSE(failure.constraint_name());
+        }
+
+        auto transaction = co_await db.begin_transaction();
+        const auto recovered = co_await transaction.query(independent, 3);
+        EXPECT_EQ(recovered.size(), 1U);
+        EXPECT_TRUE(std::ranges::equal(recovered.column_names(), names));
+        if (!recovered.empty()) {
+            EXPECT_EQ(recovered.front()["Native Id"].as<int>(), 3);
+            EXPECT_EQ(recovered.front()["Backend PID"].as<int>(), backend_pid);
+        }
+        co_await transaction.commit();
+        EXPECT_EQ(executions(co_await db.query(plans, independent)), executions_before + 1);
+
+        auto stream = co_await db.query_stream(independent, 2);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (const int id : {2, 3}) {
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row);
+            if (row) {
+                EXPECT_TRUE(std::ranges::equal(row->column_names(), names));
+                EXPECT_EQ((*row)["Native Id"].as<int>(), id);
+                EXPECT_EQ((*row)["Backend PID"].as<int>(), backend_pid);
+            }
+        }
+        EXPECT_FALSE(co_await stream.read());
+        (void)co_await db.execute("ALTER TABLE pg_temp.prepared_diagnostics RENAME COLUMN renamed_label TO label");
+        check_select(co_await db.query(select, 2), 2, "second");
+    });
+}
+
 TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_owner) {
     using namespace ruvia;
     using pipeline_test::peer_type;

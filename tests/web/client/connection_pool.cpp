@@ -566,6 +566,73 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
     }
 }
 
+TEST(Ruvia, http1_client_empty_writes_leave_early_response_and_producer_end_independent) {
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    for (const bool known_zero : {false, true}) {
+        SCOPED_TRACE(known_zero);
+        auto& io = ruvia::test::new_test_io_context();
+        test_worker worker(io);
+        scripted_origin origin(io, worker.handle_);
+        asio::ip::tcp::socket socket(io);
+        origin.watch(socket);
+        const auto serve = [&]() -> asio::awaitable<void> {
+            co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+            std::string input;
+            const auto head_bytes = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with("POST /empty HTTP/1.1\r\n"));
+            EXPECT_NE(input.find(known_zero ? "\r\nContent-Length: 0\r\n" : "\r\nTransfer-Encoding: chunked\r\n"), std::string::npos);
+            input.erase(0, head_bytes);
+            // RFC 9110 §§7.5, 15.3.5: a final response can be sent before
+            // request content ends, and a 204 ends at its header section.
+            constexpr std::string_view early = "HTTP/1.1 204 No Content\r\n\r\n";
+            co_await asio::async_write(socket, asio::buffer(early), asio::use_awaitable);
+            if (!known_zero) {
+                // RFC 9112 §7.1: only producer finish emits the last chunk.
+                constexpr std::string_view terminal = "0\r\nx-end: retained\r\n\r\n";
+                const auto end_bytes = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+                EXPECT_EQ(std::string_view(input).substr(0, end_bytes), terminal);
+                input.erase(0, end_bytes);
+            }
+            const auto next_bytes = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+            EXPECT_TRUE(input.starts_with("POST /next HTTP/1.1\r\n"));
+            EXPECT_NE(std::string_view(input).substr(0, next_bytes).find("\r\nContent-Length: 0\r\n"), std::string_view::npos);
+            constexpr std::string_view next = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            co_await asio::async_write(socket, asio::buffer(next), asio::use_awaitable);
+        };
+        origin.start(serve());
+        const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+        ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(2)});
+        ruvia::task_scope requests(worker.handle_);
+        const auto operation = [&]() -> ruvia::task<void> {
+            auto request = client.ref().post("/empty");
+            if (!known_zero) {
+                request.header("Trailer", "X-End");
+            }
+            auto exchange = co_await std::move(request).upload({.content_length_ = known_zero ? std::optional<ruvia::http_content_length>{0} : std::nullopt, .max_chunk_bytes_ = 1});
+            auto later_empty = exchange.body().write(std::span<const std::byte>{});
+            co_await exchange.body().write("");
+            auto response = co_await exchange.response();
+            EXPECT_EQ(response.status().value(), 204);
+            EXPECT_EQ(response.framing(), ruvia::http_client_response_framing::none);
+            EXPECT_FALSE((co_await response.body().read()).has_value());
+            EXPECT_TRUE(exchange.body().writable());
+            EXPECT_FALSE(exchange.body().complete());
+            co_await std::move(later_empty);
+            const std::array trailers{ruvia::http_header_view{"X-End", "retained"}};
+            co_await exchange.body().finish(known_zero ? std::span<const ruvia::http_header_view>{} : std::span<const ruvia::http_header_view>{trailers});
+            EXPECT_TRUE(exchange.body().complete());
+            auto next = co_await client.ref().post("/next").body("").send();
+            EXPECT_EQ(next.connection_info().id_, response.connection_info().id_);
+            EXPECT_EQ(next.framing(), ruvia::http_client_response_framing::fixed_length);
+            EXPECT_TRUE((co_await next.collect_body(0)).empty());
+            EXPECT_TRUE(next.body().complete());
+        };
+        run_operation(worker, io, [&]() -> ruvia::task<void> {
+            co_await ruvia::http_client_test::http_client_pool_test::run_against(client, origin, requests, operation);
+        });
+    }
+}
+
 TEST(Ruvia, http_client_abandoned_upload_cancels_its_retained_incomplete_response) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);

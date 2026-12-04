@@ -282,6 +282,66 @@ TEST_P(maria_query_live_test, pages_collated_typed_left_join_keys_with_nulls) {
     });
 }
 
+RUVIA_DB_ENTITY(correlated_query_row, "query_live_rows",
+    db_column<"id", std::int64_t>,
+    db_column<"bucket", std::int64_t>,
+    db_column<"score", std::int64_t, db_column_options{.nullable_ = true}>)
+
+RUVIA_DB_ENTITY(correlated_query_candidate, "query_live_candidates",
+    db_column<"id", std::int64_t>,
+    db_column<"bucket", std::int64_t>,
+    db_column<"score", std::int64_t, db_column_options{.nullable_ = true}>,
+    db_column<"priority", std::int64_t, db_column_options{.nullable_ = true}>,
+    db_column<"label", std::string, db_column_options{.nullable_ = true}>)
+
+TEST_P(maria_query_live_test, filters_correlated_exists_and_projects_the_top_match) {
+    exercise([](db_executor& db) -> task<void> {
+        (void)co_await db.execute("INSERT INTO query_live_rows VALUES (7,2,50,NULL), (8,3,2,NULL)");
+        (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_candidates (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, score BIGINT, priority BIGINT, label VARCHAR(40))");
+        (void)co_await db.execute(
+            "INSERT INTO query_live_candidates VALUES "
+            "(11,2,2,10,'later tie'), (10,2,2,10,'top match'), (9,2,2,2,'lower priority'), "
+            "(2,2,2,NULL,'unranked'), (12,2,10,5,NULL), (13,1,NULL,20,'null key'), (14,1,2,20,'other bucket'), (1,2,50,20,'below threshold')");
+
+        const auto id = correlated_query_row::column<"id">("r");
+        const auto bucket = correlated_query_row::column<"bucket">("r");
+        const auto score = correlated_query_row::column<"score">("r");
+        const auto candidate_id = correlated_query_candidate::column<"id">("c");
+        const auto candidate_bucket = correlated_query_candidate::column<"bucket">("c");
+        const auto candidate_score = correlated_query_candidate::column<"score">("c");
+        const auto priority = correlated_query_candidate::column<"priority">("c");
+        const auto label = correlated_query_candidate::column<"label">("c");
+
+        db_query candidates;
+        candidates.select(label.to_expr())
+            .from(correlated_query_candidate::table_name(), "c")
+            .where((candidate_bucket == bucket) && (candidate_score == score) && (candidate_id > 1))
+            .order_by(priority.to_expr(), order_direction::desc)
+            .add_order_by(candidate_id.to_expr())
+            .limit(1);
+
+        db_query query;
+        query.select({id.as("row_id"), db_expr::subquery(candidates).as("best_label")})
+            .from(correlated_query_row::table_name(), "r")
+            .where(db_predicate::exists(candidates))
+            .order_by(db_expr::column("best_label"))
+            .add_order_by(id.to_expr(), order_direction::desc)
+            .limit(2);
+        const auto matches = co_await db.query(query);
+        expect_row_ids(matches, {4, 6});
+        if (matches.size() == 2) {
+            // A matching row can project NULL; EXISTS tests rows, not values.
+            EXPECT_TRUE(matches[0]["best_label"].is_null());
+            EXPECT_EQ(matches[1]["best_label"].value(), "top match");
+        }
+        query.offset(2);
+        expect_row_ids(co_await db.query(query), {5});
+
+        query.where(db_predicate::not_exists(candidates)).limit(std::nullopt).offset(std::nullopt);
+        expect_row_ids(co_await db.query(query), {8, 7, 3, 2, 1});
+    });
+}
+
 INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
 #endif
 

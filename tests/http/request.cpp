@@ -1340,6 +1340,11 @@ TEST(Ruvia, http_accept_match_uses_the_offered_media_parameter_case_rules) {
     related.update_media_type("multipart/related;type=\"Application/X-FixedRecord\";q=0.9, multipart/*;q=0.2", "multipart/related;type=\"application/x-fixedrecord\";boundary=Demo");
     EXPECT_EQ(related.quality(), 900);
 
+    constexpr std::string_view related_offer = R"(Multipart/Related;Start="<Root@calendar.example>";TYPE="text/calendar";boundary=CalendarParts)";
+    ruvia::http_accept_match root;
+    root.update_media_type(R"(multipart/related;type="TEXT/CALENDAR";q=0.8, multipart/related;START="<Root@calendar.example>";type="TEXT/CALENDAR";q=0.4)", related_offer);
+    EXPECT_EQ(root.quality(), 400);
+
     ruvia::http_accept_match boundary;
     boundary.update_media_type("multipart/related;boundary=demo", "multipart/related;type=\"application/x-fixedrecord\";boundary=Demo");
     EXPECT_EQ(boundary.quality(), 0);
@@ -1355,6 +1360,8 @@ TEST(Ruvia, http_accept_match_media_charset_uses_registered_aliases) {
         int quality_;
     };
     constexpr media_case cases[] = {
+        {R"(text/html;Charset="utf-8";q=0.3)", "Text/HTML;charset=UTF-8", 300},
+        {"application/atom+xml;charset=UTF-8;TYPE=FEED;q=0.3", R"(application/atom+xml;type="feed";charset="csUTF8")", 300},
         {"text/plain;charset=LaTiN1;q=0.3", "text/plain;charset=ISO-8859-1", 300},
         {"text/plain;charset=latin1;q=0", R"(text/plain;charset="ISO_8859-1:1987")", 0},
         {R"(text/plain;charset="ISO_8859-1\:1987";q=0.3)", "text/plain;charset=ISO-8859-1", 300},
@@ -1366,7 +1373,7 @@ TEST(Ruvia, http_accept_match_media_charset_uses_registered_aliases) {
         SCOPED_TRACE(item.field_);
         SCOPED_TRACE(item.offered_);
         ruvia::http_accept_match match;
-        match.update_media_type("text/plain;q=0.8", item.offered_);
+        match.update_media_type("*/*;q=0.8", item.offered_);
         match.update_media_type(item.field_, item.offered_);
         EXPECT_EQ(match.quality(), item.quality_);
     }
@@ -1398,8 +1405,24 @@ TEST(Ruvia, http_accept_match_calendar_ranges_match_all_repeated_values) {
     EXPECT_EQ(event.quality(), 300);
 
     ruvia::http_accept_match status;
-    status.update_media_type(R"(text/calendar;optinfo="declined";q=0.7)", "text/calendar;optinfo=accepted;optinfo=declined");
-    EXPECT_EQ(status.quality(), 700);
+    status.update_media_type(R"(text/calendar;optinfo="declined";q=0.7, text/calendar;optinfo=accepted;OptInfo="declined";q=0.4)", "text/calendar;optinfo=declined;optinfo=accepted");
+    EXPECT_EQ(status.quality(), 400);
+}
+
+TEST(Ruvia, http_accept_match_calendar_uses_default_utf8_charset) {
+    constexpr std::string_view field = R"(text/calendar;component="vtimezone";COMPONENT=vevent;q=0.7, text/calendar;charset=csUTF8;component=vevent;Component=vtimezone;q=0.3, text/calendar;charset=US-ASCII;q=0.5)";
+
+    ruvia::http_accept_match implicit_utf8;
+    implicit_utf8.update_media_type(field, "Text/Calendar;component=VEVENT;COMPONENT=VTIMEZONE");
+    EXPECT_EQ(implicit_utf8.quality(), 300);
+
+    ruvia::http_accept_match explicit_ascii;
+    explicit_ascii.update_media_type(field, "text/calendar;component=VTIMEZONE;component=VEVENT;charset=US-ASCII");
+    EXPECT_EQ(explicit_ascii.quality(), 700);
+
+    ruvia::http_accept_match wildcard;
+    wildcard.update_media_type("text/*;charset=UTF-8;q=0.3, text/*;q=0.7", "text/calendar");
+    EXPECT_EQ(wildcard.quality(), 300);
 }
 
 TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {

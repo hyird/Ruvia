@@ -93,7 +93,7 @@ public:
     // Queues `task` on the io_context; false, dropping it, once the context
     // was detached. Off the worker an admitted defer delays detach_context(),
     // after which the context may be destroyed, until it is queued.
-    [[nodiscard]] bool defer_if_attached(move_only_function<void()> task);
+    [[nodiscard]] bool defer_if_attached(move_only_function<void()> task, bool report_attached_failure = false);
     // On this worker's own run_context() thread the callable goes straight to
     // the io_context without the dispatcher mutex or type erasure; elsewhere it
     // takes defer_if_attached(). Dispatch failure is terminal.
@@ -157,7 +157,7 @@ public:
     [[nodiscard]] bool is_current() const noexcept;
     // Publish the fully attached worker and its failure route before native
     // Asio handlers can discover it through worker_ref::current().
-    void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler);
+    void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler);
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] worker_id_type id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept {
@@ -283,7 +283,7 @@ private:
     std::atomic_bool accepting_{true};
     std::atomic_bool context_attached_{true};
     std::atomic_bool external_runner_{false};
-    move_only_function<void(std::exception_ptr) noexcept> queue_failure_handler_;
+    move_only_function<void(std::exception_ptr) noexcept> attached_failure_handler_;
     bool drain_scheduled_{false};
     bool abandon_drain_{false};
     std::thread::id shutdown_notification_thread_{};

@@ -40,6 +40,7 @@
 #include <openssl/ssl.h>
 
 #include "content_decoding_fixture.h"
+#include "http_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -737,6 +738,63 @@ TEST(Ruvia, client_response_body_collectors_return_public_results) {
         EXPECT_EQ(collected_view, expected);
     };
     run_operation(worker, io, operation);
+}
+
+TEST(Ruvia, http1_buffered_request_exposes_identity_body_before_response_end) {
+    using ruvia::http_client_test::http_client_pool_test::scripted_origin;
+    for (const bool explicit_identity : {false, true}) {
+        for (const bool decode : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "identity field: " << explicit_identity << ", decode: " << decode);
+            auto& io = ruvia::test::new_test_io_context();
+            test_worker worker(io);
+            scripted_origin origin(io, worker.handle_);
+            asio::ip::tcp::socket socket(io);
+            origin.watch(socket);
+            asio::steady_timer suffix_gate(io);
+            suffix_gate.expires_after(std::chrono::seconds(3));
+            const auto serve = [&]() -> asio::awaitable<void> {
+                co_await origin.acceptor().async_accept(socket, asio::use_awaitable);
+                std::string input;
+                const auto head_size = co_await asio::async_read_until(socket, asio::dynamic_buffer(input), "\r\n\r\n", asio::use_awaitable);
+                EXPECT_TRUE(input.starts_with("POST /identity HTTP/1.1\r\n"));
+                EXPECT_NE(std::string_view(input).substr(0, head_size).find("\r\nContent-Length: 3\r\n"), std::string_view::npos);
+                input.erase(0, head_size);
+                if (input.size() < 3) {
+                    co_await asio::async_read(socket, asio::dynamic_buffer(input), asio::transfer_exactly(3 - input.size()), asio::use_awaitable);
+                }
+                EXPECT_EQ(input, "put");
+                // RFC 9110 §8.4.1 says senders SHOULD NOT use identity here.
+                // For compatibility, receiving an explicit identity is still a no-op.
+                constexpr std::string_view plain = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\na";
+                constexpr std::string_view identity = "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 3\r\nConnection: close\r\n\r\na";
+                co_await asio::async_write(socket, asio::buffer(explicit_identity ? identity : plain), asio::use_awaitable);
+                std::error_code gate_error;
+                co_await suffix_gate.async_wait(asio::redirect_error(asio::use_awaitable, gate_error));
+                co_await asio::async_write(socket, asio::buffer(std::string_view("bc")), asio::use_awaitable);
+            };
+            origin.start(serve());
+            const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+            ruvia::http_client client(worker.loop_, {.base_url_ = url, .decode_content_ = explicit_identity, .request_timeout_ = std::chrono::seconds(2), .max_response_bytes_ = 2});
+            ruvia::task_scope requests(worker.handle_);
+            const auto operation = [&]() -> ruvia::task<void> {
+                auto response = co_await client.ref().post("/identity").body("put").configure({.decode_content_ = decode == explicit_identity ? std::nullopt : std::optional<bool>{decode}}).send();
+                auto collect_rest = response.collect_body(2);
+                const auto prefix = co_await response.body().read_text();
+                EXPECT_EQ(prefix, std::optional<std::string_view>("a"));
+                EXPECT_FALSE(response.body().complete());
+                EXPECT_EQ(response.header("Content-Encoding"), explicit_identity ? std::optional<std::string_view>("identity") : std::nullopt);
+                EXPECT_EQ(response.content_length(), std::optional<std::uint64_t>{3});
+                suffix_gate.expires_at(asio::steady_timer::time_point::min());
+                const auto rest = co_await std::move(collect_rest);
+                EXPECT_EQ(rest.text(), "bc");
+                EXPECT_FALSE((co_await response.body().read()).has_value());
+                EXPECT_TRUE(response.body().complete());
+            };
+            run_operation(worker, io, [&]() -> ruvia::task<void> {
+                co_await ruvia::http_client_test::http_client_pool_test::run_against(client, origin, requests, operation);
+            });
+        }
+    }
 }
 
 TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
@@ -2402,6 +2460,8 @@ TEST(Ruvia, http_client_upload_exchange_preserves_early_final_response_and_stops
     peer.start();
     auto operation = [&]() -> ruvia::task<void> {
         auto exchange_value = co_await client->ref().request("POST", "/upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_});
+        auto cold_empty = exchange_value.body().write("");
+        auto cold_end = exchange_value.body().finish();
         auto response = co_await exchange_value.response();
         EXPECT_EQ(response.status().value(), std::uint16_t{413});
         bool cancelled = false;
@@ -2411,6 +2471,16 @@ TEST(Ruvia, http_client_upload_exchange_preserves_early_final_response_and_stops
             cancelled = error.code() == std::make_error_code(std::errc::operation_canceled);
         }
         EXPECT_TRUE(cancelled);
+        for (auto* pending : {&cold_empty, &cold_end}) {
+            std::error_code error;
+            try {
+                co_await std::move(*pending);
+            } catch (const ruvia::http_client_error& stopped) {
+                error = stopped.code();
+            }
+            EXPECT_EQ(error, std::errc::operation_canceled);
+        }
+        EXPECT_FALSE(exchange_value.body().complete());
         auto bytes_value = co_await response.collect_body(16);
         EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), "no");
         co_await peer.wait();

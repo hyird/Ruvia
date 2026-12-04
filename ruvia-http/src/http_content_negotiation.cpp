@@ -207,6 +207,8 @@ struct http_media_type_parameters final {
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
             }
+        } else if (charset && parameter_value.empty() && parts.equals("text", "calendar")) {
+            parameter_value = "UTF-8";  // RFC 5545 §3.1.4.
         }
         if (parameter_value.empty()) {
             return false;
