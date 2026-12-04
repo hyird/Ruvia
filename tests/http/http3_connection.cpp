@@ -2888,6 +2888,62 @@ TEST(Ruvia, http3_streaming_response_head_sends_trailers_after_data) {
     EXPECT_TRUE(end->field("x-checksum") == std::string_view("c2f1"));
 }
 
+// RFC 9114 §4.1 and RFC 9530 §2: a Content-Digest trailer covers the DATA
+// on its response stream, even when a separate response finishes in between.
+TEST(Ruvia, http3_content_digest_trailer_stays_with_interleaved_streaming_response) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    constexpr ruvia::http_stream_id digest_stream = 0;
+    constexpr ruvia::http_stream_id other_stream = 4;
+    constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};
+    auto request = get_request_head;
+    request.headers_ = te;
+    ruvia::test::http3_event_log server;
+    ASSERT_TRUE(peers.send_request(digest_stream, request, true, server));
+    ASSERT_TRUE(peers.send_request(other_stream, get_request_head, true, server));
+
+    ruvia::http_response streaming;
+    streaming.header("Content-Length", "6");
+    streaming.header("Trailer", "Content-Digest");
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_commit_plan>(peers.server_.submit_streaming_response_head(digest_stream, std::move(streaming), ruvia::http_response_trailer_intent::present)));
+    ASSERT_EQ(peers.server_.submit_data(digest_stream, "abc").consumed_bytes_, std::size_t{3});
+    ruvia::test::http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HD");
+    EXPECT_EQ(client.headers_.front().stream_id_, digest_stream);
+    EXPECT_EQ(client.headers_.front().field("content-length"), "6");
+    EXPECT_EQ(client.headers_.front().field("trailer"), "Content-Digest");
+    EXPECT_FALSE(client.headers_.front().field("content-digest").has_value());
+    EXPECT_EQ(client.data(digest_stream), "abc");
+
+    ruvia::http_response other;
+    other.body("side");
+    const auto other_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, other);
+    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(peers.server_.submit_response_head(other_stream, other, other_plan)));
+    ASSERT_EQ(peers.server_.submit_data(other_stream, other.body()).consumed_bytes_, std::size_t{4});
+    ASSERT_EQ(peers.server_.finish_stream(other_stream), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HDHDE");
+    EXPECT_EQ(client.headers_.back().stream_id_, other_stream);
+    EXPECT_EQ(client.data(other_stream), "side");
+    ASSERT_NE(client.end(other_stream), nullptr);
+    EXPECT_TRUE(client.end(other_stream)->trailers_.empty());
+    EXPECT_FALSE(client.ended(digest_stream));
+
+    // SHA-256 of "abcdef"; queue the trailer before the final DATA is relayed.
+    constexpr std::string_view digest = "sha-256=:vvV+x/U6bUC+tkCngKY5yDvCmsipgW8fxsXG3Nk8RyE=:";
+    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", digest}};
+    ASSERT_EQ(peers.server_.submit_data(digest_stream, "def").consumed_bytes_, std::size_t{3});
+    ASSERT_EQ(peers.server_.finish_response(digest_stream, ruvia::validate_http_response_trailers(fields)), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.sequence_, "HDHDEDE");
+    EXPECT_EQ(client.data(digest_stream), "abcdef");
+    ASSERT_NE(client.end(digest_stream), nullptr);
+    EXPECT_EQ(client.end(digest_stream)->field("content-digest"), digest);
+    EXPECT_TRUE(client.transport_actions_.empty());
+    EXPECT_FALSE(peers.client_.connection_error().has_value());
+}
+
 // RFC 9114 §4.1: interim responses precede the final head on the same stream.
 TEST(Ruvia, http3_interim_response_precedes_final_head) {
     ruvia::test::http3_peers peers;

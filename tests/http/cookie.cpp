@@ -14,7 +14,12 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
+#include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_connection_plan.h"
+#include "ruvia/http1_server_response.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_date.h"
@@ -580,6 +585,53 @@ TEST(RuviaHttpPublicApi, cookie_round_trip_preserves_quotes_delimiters_and_name_
     EXPECT_EQ(request.cookie("empty"), std::string_view{});
     EXPECT_EQ(request.cookie("id"), R"("")");
     EXPECT_FALSE(request.cookie("Id").has_value());
+}
+
+TEST(RuviaHttpPublicApi, cookie_wire_round_trip_preserves_empty_and_quoted_values_by_path) {
+    const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
+    constexpr std::string_view response_target = "/shop/checkout";
+    const ruvia::cookie_options root{.path_ = "/"};
+    const ruvia::cookie_options shop{.path_ = "/shop"};
+    const ruvia::cookie_options cart{.path_ = "/shop/cart"};
+    ruvia::http_response response;
+    response.set_cookie(ruvia::set_cookie_plan("theme", R"("")", root));
+    response.set_cookie(ruvia::set_cookie_plan("theme", "light", shop));
+    response.set_cookie(ruvia::set_cookie_plan("layout", "grid", shop));
+    response.set_cookie(ruvia::set_cookie_plan("theme", R"("blue==")", cart));
+    response.set_cookie(ruvia::set_cookie_plan("theme", "", shop));
+
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
+    ruvia::http_response_head_buffer wire;
+    const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
+    ASSERT_FALSE(std::holds_alternative<ruvia::http_response_head_error>(written));
+
+    std::array<char, 256> request_buffer;
+    auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "shop.example.test"}), {.target_ = response_target}, request_buffer);
+    auto* request = std::get_if<ruvia::prepared_http1_client_request>(&prepared);
+    ASSERT_NE(request, nullptr);
+    ruvia::http1_client_response_parser parser(std::move(*request).take_exchange_state());
+    const auto parsed = parser.parse(wire.view());
+    const auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+
+    constexpr std::array<std::string_view, 4> expected_fields{R"(theme=""; Path=/)", "theme=; Path=/shop", "layout=grid; Path=/shop", R"(theme="blue=="; Path=/shop/cart)"};
+    std::size_t field_index = 0;
+    for (const auto& field : received->head().headers()) {
+        if (!ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie")) {
+            continue;
+        }
+        ASSERT_LT(field_index, expected_fields.size());
+        EXPECT_EQ(field.value(), expected_fields[field_index++]);
+    }
+    EXPECT_EQ(field_index, expected_fields.size());
+
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::http, "shop.example.test");
+    jar.apply_response_cookies(response_target, received->head(), now);
+    EXPECT_EQ(jar.format_cookie_header("/shop/cart/item", true, now), R"(theme="blue=="; theme=; layout=grid; theme="")");
+    EXPECT_EQ(jar.format_cookie_header("/shop/receipt", true, now), R"(theme=; layout=grid; theme="")");
+    EXPECT_EQ(jar.format_cookie_header("/home", true, now), R"(theme="")");
 }
 
 TEST(Ruvia, set_cookie_parser_handles_deterministic_arbitrary_bytes) {

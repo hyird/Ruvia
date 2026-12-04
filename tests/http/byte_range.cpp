@@ -8,7 +8,12 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
+#include "content_decoding_fixture.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http1_message_body.h"
+#include "ruvia/http1_server_response.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
@@ -495,4 +500,71 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     EXPECT_EQ(multipart_body, expected);
     EXPECT_EQ(multipart.content_length(), expected.size());
     EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, representation.length_, media_type, boundary), expected.size());
+}
+
+TEST(RuviaHttpPublicApi, http1_partial_response_preserves_unknown_complete_length) {
+    constexpr ruvia::http_header_view request_headers[]{{"Range", "bytes=42-43"}};
+    constexpr std::string_view wire =
+        "HTTP/1.1 206 Partial Content\r\n"
+        "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+        "Content-Range: bytes 42-43/*\r\n"
+        "Content-Length: 2\r\n\r\n"
+        "xy";
+
+    // RFC 9110 §14.4 allows '*' here even though the numeric-total
+    // parse_http_content_range utility does not represent it.
+    const auto result = ruvia::test::parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, request_headers);
+    const auto* parsed = result.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(parsed->head().status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(parsed->head().header("Content-Range"), "bytes 42-43/*");
+    const auto* framing = parsed->plan().framing();
+    ASSERT_NE(framing, nullptr);
+    ruvia::http1_body_decoder decoder(*framing);
+    const auto body = decoder.decode(wire.substr(result.consumed_bytes()), {});
+    const auto* output = body.get_if<ruvia::decode_output>();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bytes(), "xy");
+    EXPECT_EQ(result.consumed_bytes() + body.consumed_bytes(), wire.size());
+    EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
+}
+
+TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_representation) {
+    constexpr auto size = (std::numeric_limits<std::uint64_t>::max)();
+    constexpr auto etag = R"("current")";
+    // Only the list-valued If-Match is split across field lines (RFC 9110 §5.3).
+    constexpr ruvia::http_header_view headers[]{
+        {"If-Match", etag},
+        {"If-Match", R"("previous")"},
+        {"Range", "ByTeS=18446744073709551613-"},
+        {"If-Range", etag},
+    };
+    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto plan = ruvia::plan_http_representation_response(request, {.length_ = size, .etag_ = etag}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
+    ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
+    ASSERT_NE(plan.partial(), nullptr);
+    EXPECT_TRUE(plan.authorized_by_if_range());
+    EXPECT_EQ(plan.partial()->offset(), size - 2);
+    EXPECT_EQ(plan.partial()->length(), 2U);
+
+    ruvia::http_byte_range_slicer slicer({plan.partial(), 1}, size);
+    std::string body;
+    slicer.write(size - 3, "wxy", body);
+    slicer.finish(body);
+    ASSERT_EQ(body, "xy");
+
+    ruvia::http_response response;
+    response.status(plan.status());
+    response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+    response.header("ETag", etag);
+    response.content_range(plan.partial()->offset(), plan.partial()->length(), size);
+    response.body(std::move(body));
+    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+    EXPECT_TRUE(head.view().starts_with("HTTP/1.1 206 "));
+    EXPECT_NE(head.view().find("\r\nContent-Range: bytes 18446744073709551613-18446744073709551614/18446744073709551615\r\n"), std::string_view::npos);
+    EXPECT_NE(head.view().find("\r\nContent-Length: 2\r\n"), std::string_view::npos);
 }

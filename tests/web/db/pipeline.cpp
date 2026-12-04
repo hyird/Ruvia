@@ -615,6 +615,88 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_numeric_and_date_arrays_follow_each_executions_bounds) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql = R"(SELECT $1::numeric[] AS "Net amounts", $2::date[] AS "Posting dates")";
+    constexpr std::array<std::string_view, 2> names{"Net amounts", "Posting dates"};
+    using amounts_array = std::vector<std::optional<decimal>>;
+    using dates_array = std::vector<std::optional<civil_date>>;
+    const amounts_array expected_amounts{decimal("9007199254740993.125"), std::nullopt, decimal("-0.000000001")};
+    const dates_array expected_dates{year{2024} / 2 / 29, year{1969} / 12 / 31, std::nullopt};
+    struct sample final {
+        std::string_view amounts_;
+        std::string_view dates_;
+    };
+    constexpr sample conventional{"{9007199254740993.125,NULL,-0.000000001}", "{2024-02-29,1969-12-31,NULL}"};
+    constexpr sample bounded{"[0:2]={9007199254740993.125,NULL,-0.000000001}", "[4:6]={2024-02-29,1969-12-31,NULL}"};
+    constexpr sample shifted{"[-3:-1]={9007199254740993.125,NULL,-0.000000001}", "[-1:1]={2024-02-29,1969-12-31,NULL}"};
+    const auto check_row = [&](const db_row& row, const sample& expected) {
+        SCOPED_TRACE(expected.amounts_);
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+        EXPECT_EQ(row[names[0]].type(), db_value_type::string);
+        EXPECT_EQ(row[names[1]].type(), db_value_type::string);
+        EXPECT_EQ(row[0].value(), expected.amounts_);
+        EXPECT_EQ(row[1].value(), expected.dates_);
+        EXPECT_EQ(decode_db_field<amounts_array>(row[names[0]]), expected_amounts);
+        EXPECT_EQ(decode_db_field<dates_array>(row[names[1]]), expected_dates);
+    };
+    const auto check_buffered = [&](const db_rows& rows, const sample& expected) {
+        EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+        ASSERT_EQ(rows.size(), 1U);
+        check_row(rows.front(), expected);
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        check_buffered(co_await db.query(sql, conventional.amounts_, conventional.dates_), conventional);
+        const auto prepared = co_await db.query(sql, bounded.amounts_, bounded.dates_);
+        check_buffered(prepared, bounded);
+        check_buffered(co_await db.query(sql, shifted.amounts_, shifted.dates_), shifted);
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<int>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, conventional.amounts_, conventional.dates_);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        const auto streamed = co_await stream.read();
+        EXPECT_TRUE(streamed);
+        if (streamed) {
+            check_row(*streamed, conventional);
+        }
+        EXPECT_FALSE(co_await stream.read());
+        check_buffered(prepared, bounded);
+
+        constexpr std::string_view matrix = "[-1:0][4:5]={{1,2},{3,4}}";
+        const auto unsupported = co_await db.query(sql, matrix, nullptr);
+        EXPECT_EQ(unsupported.size(), 1U);
+        if (!unsupported.empty()) {
+            const auto& row = unsupported.front();
+            EXPECT_EQ(row[names[0]].value(), matrix);
+            EXPECT_THROW((void)decode_db_field<amounts_array>(row[names[0]]), conversion_error);
+            EXPECT_EQ(decode_db_field<std::optional<dates_array>>(row[names[1]]), std::nullopt);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_metadata) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

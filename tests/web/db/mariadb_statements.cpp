@@ -1475,6 +1475,74 @@ TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_an
     });
 }
 
+TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and_lengths) {
+    using namespace ruvia;
+    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+        const auto db = connected.db();
+        constexpr std::string_view sql =
+            "SELECT CAST(? AS CHAR(3) CHARACTER SET utf8mb4) COLLATE utf8mb4_bin AS utf8_text, "
+            "CAST(? AS BINARY(5)) AS padded, CAST(? AS BINARY) AS unpadded, "
+            "CAST(? AS CHAR CHARACTER SET binary) AS binary_charset, "
+            "CAST(NULL AS CHAR) AS missing_text, CAST(NULL AS BINARY(5)) AS missing_bytes";
+        constexpr std::array<std::string_view, 6> names{"utf8_text", "padded", "unpadded", "binary_charset", "missing_text", "missing_bytes"};
+        constexpr std::string_view text("\xC3\xA9 \0z", 5);
+        constexpr std::string_view truncated("\xC3\xA9 \0", 4);
+        constexpr std::array raw{std::byte{0xff}, std::byte{0}, std::byte{0x20}};
+        const std::vector wide(300, std::byte{0x20});
+
+        const auto check = [&](const db_row& row, std::string_view input_text, byte_view expected_bytes) {
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            EXPECT_EQ(row["utf8_text"].type(), db_value_type::string);
+            EXPECT_EQ(row["utf8_text"].value(), input_text.empty() ? std::string_view{} : truncated);
+
+            std::array<std::byte, 5> padded{};
+            std::ranges::copy(expected_bytes.first(std::min(expected_bytes.size(), padded.size())), padded.begin());
+            const auto check_bytes = [&](std::string_view name, byte_view expected) {
+                SCOPED_TRACE(name);
+                const auto& field = row[name];
+                EXPECT_EQ(field.type(), db_value_type::bytes);
+                const auto actual = field.bytes();
+                EXPECT_TRUE(actual && std::ranges::equal(*actual, expected));
+            };
+            check_bytes("padded", byte_view(padded));
+            check_bytes("unpadded", expected_bytes);
+            check_bytes("binary_charset", as_bytes(input_text));
+            for (const auto name : {"missing_text", "missing_bytes"}) {
+                SCOPED_TRACE(name);
+                EXPECT_EQ(row[name].type(), db_value_type::null);
+                EXPECT_FALSE(row[name].value());
+                EXPECT_FALSE(row[name].bytes());
+            }
+        };
+
+        for (const auto input : {byte_view(raw), byte_view{}, byte_view(wide)}) {
+            SCOPED_TRACE(input.size());
+            const auto input_text = input.empty() ? std::string_view{} : text;
+            // Result classification comes from the cast, not the bound type.
+            const auto rows = co_await db.query(sql, as_bytes(input_text), input, input, input_text);
+            EXPECT_EQ(rows.size(), 1U);
+            if (rows.size() == 1) {
+                check(rows.front(), input_text, input);
+            }
+        }
+
+        // All three buffered executions use one native statement, despite
+        // changing result lengths and going through an empty value.
+        const auto status = co_await db.query(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "3", "Com_stmt_prepare", "1"}));
+
+        auto stream = co_await db.query_stream(sql, as_bytes(text), byte_view(wide), byte_view(wide), text);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        if (const auto row = co_await stream.read()) {
+            check(*row, text, byte_view(wide));
+            EXPECT_FALSE(co_await stream.read());
+        } else {
+            ADD_FAILURE() << "Prepared cast query returned no row";
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_precision) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {

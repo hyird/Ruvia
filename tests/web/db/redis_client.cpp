@@ -469,6 +469,43 @@ TEST(Ruvia, redis_getex_modes_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_string_ranges_use_byte_offsets_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto key = "ruvia:string-ranges:key"sv;
+        constexpr auto initial = "A\xc3\xa9\0\xe2\x82\xacZ"sv;
+        (void)co_await redis.del(key);
+
+        EXPECT_TRUE((co_await redis.command("GET", key)).is_null());
+        EXPECT_EQ((co_await redis.command("GETRANGE", key, "0", "-1")).take_string(), "");
+        EXPECT_EQ((co_await redis.command("SETRANGE", key, "4", ""sv)).integer(), 0);
+        EXPECT_EQ(co_await redis.get(key), std::nullopt);
+
+        EXPECT_EQ((co_await redis.command("SETRANGE", key, "0", initial)).integer(), 8);
+        constexpr std::string_view ranges[][3]{
+            {"1", "2", "\xc3\xa9"},
+            {"2", "4", "\xa9\0\xe2"sv},
+            {"-4", "-2", "\xe2\x82\xac"},
+            {"-20", "1", "A\xc3"},
+            {"6", "20", "\xacZ"},
+            {"4", "3", ""},
+            {"8", "12", ""},
+        };
+        for (const auto& [start, stop, expected] : ranges) {
+            SCOPED_TRACE(testing::Message() << start << ".." << stop);
+            EXPECT_EQ((co_await redis.command("GETRANGE", key, start, stop)).take_string(), expected);
+        }
+
+        EXPECT_EQ((co_await redis.command("SETRANGE", key, "2", "\xb1\0"sv)).integer(), 8);
+        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("A\xc3\xb1\0\xe2\x82\xacZ"sv));
+        EXPECT_EQ((co_await redis.command("SETRANGE", key, "10", ""sv)).integer(), 8);
+        EXPECT_EQ((co_await redis.command("SETRANGE", key, "10", "\xc2\xa3\0"sv)).integer(), 13);
+        EXPECT_EQ((co_await redis.command("GETRANGE", key, "7", "-1")).take_string(), "Z\0\0\xc2\xa3\0"sv);
+        (void)co_await redis.del(key);
+    });
+}
+
 template <typename entry_type, typename scan_type>
 ruvia::task<void> check_live_redis_scan(const ruvia::redis_executor& redis, std::string_view command, std::string_view key, std::string_view match, const std::set<entry_type>& expected, bool sparse, scan_type scan) {
     SCOPED_TRACE(command);
