@@ -318,6 +318,23 @@ std::string materialize_multipart(const ruvia::http_multipart_byte_range_plan& p
 
 }  // namespace
 
+TEST(RuviaHttpPublicApi, mixed_suffix_and_open_ranges_coalesce_in_request_order) {
+    constexpr std::string_view payload = "0123456789abcdef";
+    constexpr ruvia::http_byte_range_options options{.max_ranges_ = 3};
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=12-,2-3,8-8,-5,9-10,16-,-0", payload.size(), options);
+    ASSERT_FALSE(ranges.ignored());
+    ASSERT_EQ(ranges.size(), 2U);
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, payload.size(), "text/plain", "sample");
+    constexpr std::string_view expected =
+        "--sample\r\nContent-Type: text/plain\r\nContent-Range: bytes 8-15/16\r\n\r\n89abcdef\r\n"
+        "--sample\r\nContent-Type: text/plain\r\nContent-Range: bytes 2-3/16\r\n\r\n23\r\n"
+        "--sample--\r\n";
+
+    EXPECT_EQ(materialize_multipart(plan, payload), expected);
+    EXPECT_EQ(plan.content_length(), expected.size());
+    EXPECT_EQ(ruvia::compute_http_byte_range_content_length(ranges, payload.size(), "text/plain", "sample"), expected.size());
+}
+
 TEST(Ruvia, multipart_range_plan_serializes_owned_inputs_and_every_segment_exactly) {
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=8-9,0-1", 10);
     std::string media_type = "text/plain; charset=utf-8";

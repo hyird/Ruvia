@@ -327,6 +327,100 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
+    using namespace ruvia;
+    using namespace std::string_view_literals;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr auto sql =
+        R"(SELECT id, v, array_send(v) AS wire FROM (VALUES
+            (1, '[-1:0][4:5]={{NULL,""},{"NULL","a,b"}}'::text[]),
+            (2, '[0:2]={NULL,"","NULL"}'::text[]),
+            (3, ARRAY[]::text[]),
+            (4, NULL::text[])
+        ) AS arrays(id, v) WHERE id >= $1 ORDER BY id)"sv;
+    using text_array = std::vector<std::optional<std::string>>;
+    const text_array elements{std::nullopt, "", "NULL"};
+    const auto check_row = [&](const db_row& row, int id) {
+        SCOPED_TRACE(id);
+        EXPECT_EQ(row["id"].as<int>(), id);
+        const auto& value = row["v"];
+        const auto& wire = row["wire"];
+        if (id == 4) {
+            EXPECT_TRUE(value.is_null());
+            EXPECT_TRUE(wire.is_null());
+            EXPECT_EQ(decode_db_field<std::optional<text_array>>(value), std::nullopt);
+            return;
+        }
+        ASSERT_EQ(wire.type(), db_value_type::bytes);
+        const auto payload = wire.bytes();
+        ASSERT_TRUE(payload);
+        // array_send returns PostgreSQL's native binary array payload as bytea,
+        // even though the driver requests text format for the array column.
+        if (id == 1) {
+            EXPECT_EQ(value.value(), R"([-1:0][4:5]={{NULL,""},{"NULL","a,b"}})");
+            EXPECT_EQ(as_chars(*payload),
+                "\0\0\0\2\0\0\0\1\0\0\0\x19"
+                "\0\0\0\2\xff\xff\xff\xff\0\0\0\2\0\0\0\4"
+                "\xff\xff\xff\xff\0\0\0\0\0\0\0\4NULL\0\0\0\3a,b"sv);
+            EXPECT_THROW((void)decode_db_field<text_array>(value), conversion_error);
+        } else if (id == 2) {
+            EXPECT_EQ(value.value(), R"([0:2]={NULL,"","NULL"})");
+            EXPECT_EQ(as_chars(*payload),
+                "\0\0\0\1\0\0\0\1\0\0\0\x19"
+                "\0\0\0\3\0\0\0\0"
+                "\xff\xff\xff\xff\0\0\0\0\0\0\0\4NULL"sv);
+            EXPECT_EQ(decode_db_field<std::optional<text_array>>(value), std::optional(elements));
+        } else {
+            EXPECT_EQ(value.value(), "{}");
+            EXPECT_EQ(as_chars(*payload), "\0\0\0\0\0\0\0\0\0\0\0\x19"sv);
+            EXPECT_EQ(decode_db_field<std::optional<text_array>>(value), std::optional(text_array{}));
+        }
+    };
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET bytea_output = 'hex'");
+        const auto original = co_await db.query(sql, 1);
+        EXPECT_EQ(original.size(), 4U);
+        for (const int first : {2, 1}) {
+            const auto rows = co_await db.query(sql, first);
+            EXPECT_EQ(rows.size(), static_cast<std::size_t>(5 - first));
+            int id = first;
+            for (const auto& row : rows) {
+                check_row(row, id++);
+            }
+        }
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        (void)co_await db.execute("SET bytea_output = 'escape'");
+        auto stream = co_await db.query_stream(sql, 1);
+        int id = 1;
+        while (auto row = co_await stream.read()) {
+            check_row(*row, id++);
+        }
+        EXPECT_EQ(id, 5);
+        id = 1;
+        for (const auto& row : original) {
+            check_row(row, id++);
+        }
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_metadata) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

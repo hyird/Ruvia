@@ -1,13 +1,19 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "backend_client_fixture.h"
@@ -167,6 +173,118 @@ TEST(Ruvia, db_mariadb_procedure_results_are_drained_before_the_next_statement) 
     EXPECT_TRUE(outcomes[0].value_ == "p");
     EXPECT_TRUE(outcomes[1].value_ == "after");
     EXPECT_EQ(peer.startups(), std::size_t{1});
+}
+
+TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_status) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    const db_config live_config{
+        .driver_ = db_driver::mariadb,
+        .port_ = port_number(port),
+        .username_ = "ruvia",
+        .password_ = "ruvia",
+        .tls_ = {.mode_ = client_tls_mode::disabled},
+        .database_ = "ruvia",
+        .pool_size_per_worker_ = 1,
+    };
+    db_client client(attachment.loop(), live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMPORARY TABLE pipeline_items (id INT PRIMARY KEY, v INT NOT NULL)");
+        (void)co_await db.execute("INSERT INTO pipeline_items VALUES (1, 10), (2, 20)");
+        const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
+        const auto session_id = session.front()["session_id"].as<std::uint64_t>().value();
+        const std::string procedure = "pipeline_result_drain_" + std::to_string(session_id);
+        // One CREATE and one CALL, not a multi-statement query. The procedure
+        // returns a row set and then reports its UPDATE in the final status.
+        (void)co_await db.execute("CREATE PROCEDURE " + procedure +
+            "(IN item INT) BEGIN "
+            "SELECT v AS previous_value FROM pipeline_items WHERE id = item; "
+            "UPDATE pipeline_items SET v = v + 1 WHERE id = item; END");
+        std::exception_ptr failure;
+        try {
+            constexpr std::string_view select = "SELECT id AS item_id, v AS item_value FROM pipeline_items WHERE id = ?";
+            constexpr std::array<std::string_view, 2> item_names{"item_id", "item_value"};
+            const auto check_item = [&](const db_rows& rows, int id, int value) {
+                EXPECT_TRUE(std::ranges::equal(rows.column_names(), item_names));
+                ASSERT_EQ(rows.size(), 1U);
+                EXPECT_EQ(rows.front()["item_id"].as<int>(), id);
+                EXPECT_EQ(rows.front()["item_value"].as<int>(), value);
+            };
+            const auto warm_rows = co_await db.query(select, 1);
+            check_item(warm_rows, 1, 10);
+
+            const std::string call = "CALL " + procedure + "(?)";
+            std::optional<db_rows> empty;
+            std::optional<db_rows> called;
+            std::optional<db_rows> call_status;
+            std::optional<db_rows> updated;
+            std::optional<db_exec_result> affected;
+            const auto read = [](task<db_rows> query, std::optional<db_rows>& result) -> task<void> {
+                result.emplace(co_await std::move(query));
+            };
+            const auto write = [&]() -> task<void> {
+                affected.emplace(co_await db.execute("UPDATE pipeline_items SET v = 22 WHERE id = 2"));
+            };
+            task_scope statements(connected.worker());
+            statements.spawn(read(db.query(select, 0), empty));
+            statements.spawn(read(db.query(call, 1), called));
+            statements.spawn(read(db.query("SELECT ROW_COUNT() AS call_affected"), call_status));
+            statements.spawn(write());
+            statements.spawn(read(db.query(select, 1), updated));
+            co_await statements.join();
+
+            EXPECT_TRUE(empty.value().empty());
+            EXPECT_TRUE(std::ranges::equal(empty.value().column_names(), item_names));
+            const auto& call_rows = called.value();
+            EXPECT_EQ(call_rows.size(), 1U);
+            if (!call_rows.empty()) {
+                EXPECT_EQ(call_rows.front()["previous_value"].as<int>(), 10);
+            }
+            const auto& call_status_rows = call_status.value();
+            EXPECT_EQ(call_status_rows.size(), 1U);
+            if (!call_status_rows.empty()) {
+                EXPECT_EQ(call_status_rows.front()["call_affected"].as<int>(), 1);
+            }
+            EXPECT_EQ(affected.value().affected_rows(), 1U);
+            check_item(updated.value(), 1, 11);
+
+            const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, v FROM pipeline_items WHERE id = 2");
+            EXPECT_EQ(after.size(), 1U);
+            if (!after.empty()) {
+                EXPECT_EQ(after.front()["session_id"].as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front()["v"].as<int>(), 22);
+            }
+            // Three executions of the same SELECT and one parameterized CALL.
+            const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
+            EXPECT_EQ(status.size(), 2U);
+            if (status.size() == 2) {
+                EXPECT_EQ(status[0]["Variable_name"].value(), "Com_stmt_execute");
+                EXPECT_EQ(status[1]["Variable_name"].value(), "Com_stmt_prepare");
+                EXPECT_EQ(status[0]["Value"].as<unsigned int>(), 4U);
+                EXPECT_EQ(status[1]["Value"].as<unsigned int>(), 2U);
+            }
+            check_item(warm_rows, 1, 10);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP PROCEDURE " + procedure);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
 }
 
 // Both EOF and an explicit close consume the procedure's trailing status

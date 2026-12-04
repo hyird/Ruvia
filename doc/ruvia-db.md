@@ -3398,6 +3398,7 @@ auto reply = co_await redis.command(std::move(command));
 | `redis_compiled_command compile_drop_index() const` | 编译 `FT.DROPINDEX <prefix>:idx`；只删除索引，从不删除文档 |
 
 - **参数寿命**：编译结果独立拥有全部参数字节，不借用配置、谓词或 mapping。
+- **Redis Search 兼容性**：`FT.CREATE` 可能把后一个 HASH 字段名当作前一列的选项（例如 Redis 8.10.3 中的 `sortable`）。需要建索引的实体列应避开 `SCHEMA` 字段选项名；`AS` 别名不能消除原始字段名的歧义。
 
 #### 6.2.8 `redis_repository<entity_type>`
 

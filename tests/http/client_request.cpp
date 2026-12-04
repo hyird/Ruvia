@@ -1327,6 +1327,18 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
     check_redirect_target_failure(origin, current, "http:g", http_client_redirect_resolution_error::invalid_location);
 }
 
+TEST(Ruvia, http_client_redirect_resolves_relative_paths_under_long_base_directories) {
+    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    for (const auto directory_length : {24U, 320U}) {
+        SCOPED_TRACE(directory_length);
+        const auto directory = "/catalog/" + std::string(directory_length, 'a');
+        const auto current = directory + "/index;lang=en?old=yes";
+        check_resolved_target(origin, current, "./sub//../item;v=2?name=a%2Fb&empty=#details", directory + "/sub/item;v=2?name=a%2Fb&empty=");
+        check_resolved_target(origin, current, "../list/./", "/catalog/list/");
+        check_resolved_target(origin, current, "?", directory + "/index;lang=en?");
+    }
+}
+
 namespace {
 
 using ruvia::http_client_redirect_resolution_error;

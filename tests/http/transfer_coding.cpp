@@ -457,6 +457,88 @@ TEST(Ruvia, transfer_coded_chunked_request_plan_drives_decode_order_across_field
     FAIL() << "chunked request body did not complete";
 }
 
+TEST(Ruvia, transfer_coded_chunked_request_preserves_content_encoding_across_fragments) {
+    constexpr std::string_view payload{"\x00\xff\r\n", 4};
+    const auto representation = gzip_compress(payload);
+    constexpr std::size_t member_split = 5;
+    ASSERT_GT(representation.size(), member_split);
+    const std::string_view representation_bytes(representation);
+    constexpr std::string_view next_request = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    for (const auto coding : {http_content_coding::gzip, http_content_coding::deflate}) {
+        const auto token = ruvia::http_content_coding_token(coding);
+        SCOPED_TRACE(token);
+        std::string head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nTransfer-Encoding: ";
+        head.append(token).append(", chunked\r\n\r\n");
+        std::string coded;
+        std::size_t first_cut;
+        std::size_t second_cut;
+        if (coding == http_content_coding::gzip) {
+            // Split the first member's trailer across chunks and put the next
+            // nonempty member at a chunk boundary after a lawful empty member.
+            coded = gzip_compress(representation_bytes.substr(0, member_split));
+            const auto empty_member = gzip_compress({});
+            ASSERT_GT(coded.size(), 1U);
+            ASSERT_FALSE(empty_member.empty());
+            first_cut = coded.size() - 1;
+            coded.append(empty_member);
+            second_cut = coded.size();
+            coded.append(gzip_compress(representation_bytes.substr(member_split)));
+        } else {
+            coded = zlib_deflate_compress(representation_bytes);
+            ASSERT_GT(coded.size(), 2U);
+            first_cut = 1;
+            second_cut = coded.size() - 1;
+        }
+        ASSERT_LT(second_cut, coded.size());
+
+        const std::string_view coded_bytes(coded);
+        std::string wire;
+        for (const auto chunk : {coded_bytes.substr(0, first_cut), coded_bytes.substr(first_cut, second_cut - first_cut), coded_bytes.substr(second_cut)}) {
+            const ruvia::http1_chunk_header chunk_header(chunk.size());
+            wire.append(chunk_header.view()).append(chunk).append("\r\n");
+        }
+        wire.append("0\r\n\r\n");
+        const auto message_end = wire.size();
+        wire.append(next_request);
+
+        ruvia::http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(head).holds<ruvia::decode_complete>());
+        EXPECT_EQ(parser.request().header("content-encoding"), "gzip");
+        ruvia::http1_body_decoder decoder(parser.body_plan().framing());
+        std::array<char, 1> scratch{};
+        std::string output;
+        const std::string_view wire_bytes(wire);
+        std::size_t consumed = 0;
+        std::size_t offered = 0;
+        bool saw_trailers = false;
+        for (std::size_t step = 0; step < message_end + representation.size() + 2; ++step) {
+            // Start with no input; then extend only on need-input, keeping
+            // any unconsumed prefix of a fragmented framing line.
+            const auto input = wire_bytes.substr(consumed, offered - consumed);
+            const auto result = decoder.decode(input, scratch);
+            ASSERT_LE(result.consumed_bytes(), input.size());
+            consumed += result.consumed_bytes();
+            if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
+                output.append(bytes->bytes());
+            } else if (result.holds<ruvia::http1_body_trailers>()) {
+                ASSERT_FALSE(saw_trailers);
+                saw_trailers = true;
+            } else if (result.holds<ruvia::decode_need_input>()) {
+                ASSERT_LT(offered, message_end);
+                offered = offered + 1 == message_end ? wire.size() : offered + 1;
+            } else {
+                ASSERT_TRUE(result.holds<ruvia::decode_complete>());
+                EXPECT_TRUE(saw_trailers);
+                EXPECT_EQ(output, representation);
+                EXPECT_EQ(wire_bytes.substr(consumed), next_request);
+                break;
+            }
+        }
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    }
+}
+
 TEST(Ruvia, transfer_coded_close_delimited_response_plan_preserves_all_stages) {
     constexpr std::string_view head =
         "HTTP/1.1 200 OK\r\n"

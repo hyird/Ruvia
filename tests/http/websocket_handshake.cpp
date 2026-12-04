@@ -1307,37 +1307,78 @@ TEST(Ruvia, ws_rfc7692_client_uses_minimum_send_window_with_maximum_server_windo
 }
 
 TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_messages) {
-    const std::string pattern =
+    const std::string server_pattern =
         "context-takeover-dictionary-seed-9876543210-context-takeover-dictionary-seed-9876543210-"
         "context-takeover-dictionary-seed-9876543210!";
+    const std::string client_pattern(server_pattern.rbegin(), server_pattern.rend());
+    const std::string plain(4096, 'z');
+    websocket_deflate_codecs shared;
     for (const bool server_takeover : {false, true}) {
         SCOPED_TRACE(server_takeover);
-        const websocket_compression compression{
+        const websocket_compression offered{
             .enabled_ = true,
             .server_no_context_takeover_ = !server_takeover,
             .client_no_context_takeover_ = server_takeover,
+            .server_max_window_bits_ = 10,
+            .client_max_window_bits_ = 11,
         };
-        server_endpoint server({.compression_ = compression});
-        client_endpoint client(compression);
-        const auto transfer = [](auto& sender, auto& receiver, std::string_view payload, bool compress, std::size_t& wire_size) {
-            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload, {.compress_ = compress}),
-                websocket_frame_submit_status::accepted);
+        const client_handshake offer({}, {}, {.compression_ = offered});
+        std::array<char, 2048> request_buffer{};
+        const auto prepared = offer.prepare(http_origin_view::https({.host_ = "example.com"}), "/", request_buffer);
+        const auto* prepared_request = std::get_if<prepared_http1_client_request>(&prepared);
+        ASSERT_NE(prepared_request, nullptr);
+        const auto request = parse_request(prepared_request->head());
+        const auto handshake = prepare_http1_websocket_handshake(request, {.deflate_ = {.context_takeover_ = true}});
+        std::string wire_response;
+        handshake.for_each_response_part([&](std::string_view part) {
+            wire_response.append(part);
+        });
+        const auto response = offer.parse(wire_response);
+        const auto accepted = offer.validate(response);
+        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
+        ASSERT_NE(selected, nullptr);
+
+        server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
+        client_endpoint client(selected->compression_);
+        const auto transfer_compressed = [](auto& sender, auto& receiver, std::string_view payload, std::size_t& wire_size) {
+            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload), websocket_frame_submit_status::accepted);
             const auto wire = drain(sender.protocol_);
             ASSERT_FALSE(wire.empty());
-            EXPECT_EQ(static_cast<unsigned char>(wire.front()), compress ? 0xc1 : 0x81);
+            EXPECT_EQ(static_cast<unsigned char>(wire.front()), 0xc1);
             wire_size = wire.size();
             receiver.input_.append(wire);
             const auto event = receiver.protocol_.next_event();
             ASSERT_TRUE(event && event->message());
             EXPECT_EQ(event->message()->payload(), payload);
         };
-        std::size_t server_first = 0, client_first = 0, bypass = 0, server_repeat = 0, client_repeat = 0;
-        transfer(server, client, pattern, true, server_first);
-        transfer(client, server, pattern, true, client_first);
-        transfer(server, client, "uncompressed server message", false, bypass);
-        transfer(client, server, "uncompressed client message", false, bypass);
-        transfer(server, client, pattern, true, server_repeat);
-        transfer(client, server, pattern, true, client_repeat);
+        const auto transfer_plain = [&](auto& sender, auto& receiver) {
+            const std::string_view payload(plain);
+            const auto half = payload.size() / 2;
+            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload.substr(0, half), {.final_ = false, .compress_ = false}), websocket_frame_submit_status::accepted);
+            const auto first = drain(sender.protocol_);
+            ASSERT_FALSE(first.empty());
+            EXPECT_EQ(static_cast<unsigned char>(first.front()), 0x01);
+            receiver.input_.append(first);
+            EXPECT_FALSE(receiver.protocol_.next_event());
+
+            // Compression is a message-level choice; the final continuation
+            // stays uncompressed even with the default frame options.
+            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload.substr(half)), websocket_frame_submit_status::accepted);
+            const auto last = drain(sender.protocol_);
+            ASSERT_FALSE(last.empty());
+            EXPECT_EQ(static_cast<unsigned char>(last.front()), 0x80);
+            receiver.input_.append(last);
+            const auto event = receiver.protocol_.next_event();
+            ASSERT_TRUE(event && event->message());
+            EXPECT_EQ(event->message()->payload(), payload);
+        };
+        std::size_t server_first = 0, client_first = 0, server_repeat = 0, client_repeat = 0;
+        transfer_compressed(server, client, server_pattern, server_first);
+        transfer_compressed(client, server, client_pattern, client_first);
+        transfer_plain(server, client);
+        transfer_plain(client, server);
+        transfer_compressed(server, client, server_pattern, server_repeat);
+        transfer_compressed(client, server, client_pattern, client_repeat);
         if (server_takeover) {
             EXPECT_LT(server_repeat, server_first);
             EXPECT_EQ(client_repeat, client_first);

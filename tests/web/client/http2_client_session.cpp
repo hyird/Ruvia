@@ -251,9 +251,9 @@ public:
         co_await asio::async_write(stream_, asio::buffer(output_), asio::redirect_error(asio::use_awaitable, error));
         co_return !error;
     }
-    [[nodiscard]] asio::awaitable<ruvia::http2_request_head_event> next_request() {
+    [[nodiscard]] asio::awaitable<ruvia::http2_request_head_event> next_request(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
         while (requests_.empty()) {
-            if (!co_await read()) {
+            if (!co_await read(receive)) {
                 throw std::runtime_error("client ended the scripted HTTP/2 connection before a request");
             }
         }
@@ -287,14 +287,15 @@ public:
             }
         }
     }
-    [[nodiscard]] asio::awaitable<void> read_until_end() {
-        while (co_await read()) {
+    [[nodiscard]] asio::awaitable<void> read_until_end(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
+        while (co_await read(receive)) {
         }
     }
-    void respond(ruvia::http2_request_head_event&& request, std::string_view body) {
+    void respond(ruvia::http2_request_head_event&& request, std::string_view body, ruvia::http_status_code status = ruvia::http_status::ok) {
         const auto stream_id = request.stream_id();
         const auto built = request.build_request();
         ruvia::http_response response;
+        response.status(status);
         response.body(body);
         const auto head = connection_.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
         if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection_.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
@@ -871,6 +872,117 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
     run_operation(worker, io, [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, operation);
     });
+}
+
+namespace ruvia::http_client_test::http_client_pool_test {
+
+void expect_continue_upload(bool accept_upload) {
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.handle_);
+    constexpr std::string_view preload = "</upload.css>; rel=preload";
+    const auto final_status = accept_upload ? ruvia::http_status::ok : ruvia::http_status::content_too_large;
+    const std::string_view final_body = accept_upload ? "received" : "too large";
+    std::size_t unexpected_body_bytes = 0;
+    const auto observe_data = [&](const ruvia::http2_event& event) {
+        if (const auto* data = event.data()) {
+            unexpected_body_bytes += data->bytes().size();
+        }
+    };
+    const auto script = [&]() -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        (void)co_await peer.flush(std::uint8_t{1});
+        auto upload = co_await peer.next_request(observe_data);
+        EXPECT_EQ(upload.request_view().path_, "/upload");
+        EXPECT_FALSE(upload.snapshot().initial_end_stream_);
+        EXPECT_EQ(upload.snapshot().declared_content_length_, 6U);
+        const auto request = upload.build_request();
+        EXPECT_EQ(request.header("expect"), "100-continue");
+        const std::array fields{ruvia::http_header_view{"link", preload}};
+        if (peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)) != ruvia::http_submit_status::accepted) {
+            throw std::runtime_error("scripted HTTP/2 103 response rejected");
+        }
+        if (accept_upload) {
+            // Neither the hint nor the Continue depends on receiving any DATA.
+            if (peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::continue_)) != ruvia::http_submit_status::accepted) {
+                throw std::runtime_error("scripted HTTP/2 100 response rejected");
+            }
+            EXPECT_EQ(co_await peer.read_request_body(upload.stream_id()), "abcdef");
+        }
+        peer.respond(std::move(upload), final_body, final_status);
+
+        auto next = co_await peer.next_request(observe_data);
+        EXPECT_EQ(next.request_view().path_, "/next");
+        peer.respond(std::move(next), "next");
+        co_await peer.read_until_end(observe_data);
+    };
+    origin.start(script());
+    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client client(worker.loop_, http2_client_config(url));
+    ruvia::task_scope requests(worker.handle_);
+    const std::vector expected_statuses = accept_upload
+        ? std::vector{ruvia::http_status::early_hints, ruvia::http_status::continue_}
+        : std::vector{ruvia::http_status::early_hints};
+    std::vector<ruvia::http_status_code> delivered;
+    const auto operation = [&]() -> ruvia::task<void> {
+        auto request = client.ref().post("/upload");
+        request.configure({.informational_ = [&](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token) -> ruvia::task<void> {
+            if (status == ruvia::http_status::early_hints) {
+                EXPECT_EQ(ruvia::find_unique_http_header(fields, "link").value_, preload);
+            }
+            delivered.push_back(status);
+            co_return;
+        }});
+        auto exchange = co_await std::move(request).upload({.content_length_ = 6, .expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::minutes(1)});
+        try {
+            co_await exchange.body().write("abc");
+            EXPECT_TRUE(accept_upload) << "body write completed without a 100 Continue";
+        } catch (const ruvia::http_client_error& error) {
+            if (accept_upload || error.code() != std::make_error_code(std::errc::operation_canceled)) {
+                throw;
+            }
+        }
+        if (accept_upload) {
+            co_await exchange.body().write("def");
+            co_await exchange.body().finish();
+        }
+        EXPECT_EQ(exchange.body().complete(), accept_upload);
+        EXPECT_FALSE(exchange.body().writable());
+        auto response = co_await exchange.response();
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_EQ(response.status(), final_status);
+        EXPECT_EQ(delivered, expected_statuses);
+        std::vector<ruvia::http_status_code> retained;
+        for (const auto& interim : response.informational_responses()) {
+            retained.push_back(interim.status());
+            if (interim.status() == ruvia::http_status::early_hints) {
+                EXPECT_EQ(ruvia::find_unique_http_header(interim.headers(), "link").value_, preload);
+            }
+        }
+        EXPECT_EQ(retained, expected_statuses);
+        EXPECT_FALSE(response.header("link").has_value());
+        EXPECT_EQ(response_text(co_await response.collect_body()), final_body);
+        EXPECT_FALSE((co_await response.body().read()).has_value());
+
+        auto next = co_await client.ref().get("/next").send();
+        EXPECT_TRUE(next.connection_info().reused_);
+        EXPECT_EQ(next.connection_info().id_, response.connection_info().id_);
+        EXPECT_EQ(response_text(co_await next.collect_body()), "next");
+    };
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, operation);
+    });
+    EXPECT_EQ(unexpected_body_bytes, 0U);
+}
+
+}  // namespace ruvia::http_client_test::http_client_pool_test
+
+TEST(Ruvia, http2_client_releases_streaming_upload_on_100_after_early_hints) {
+    http_client_pool_test::expect_continue_upload(true);
+}
+
+TEST(Ruvia, http2_client_stops_streaming_upload_on_final_before_100) {
+    http_client_pool_test::expect_continue_upload(false);
 }
 
 // A stream timeout on a session that read nothing since the stream's head
