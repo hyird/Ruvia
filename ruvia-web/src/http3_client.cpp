@@ -1827,6 +1827,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
     if (request.udp_tunnel()) {
         response.http3_datagrams_.emplace();
     }
+    auto attempt_acquire = acquire_timeout;
     for (unsigned attempt = 0; attempt != 2; ++attempt) {
         while (!self.quic_->handshake_completed() && (!may_send_early || attempt != 0 || self.early_rejected_)) {
             self.check(item);
@@ -1851,7 +1852,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         }
         worker_timer_registration admission_timer;
         bool admission_expired = false;
-        if (const auto deadline = acquire_timeout.deadline()) {
+        if (const auto deadline = attempt_acquire.deadline()) {
             (void)admission_timer.schedule(self.pool_.worker(), *deadline, [&item, &admission_expired](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     admission_expired = true;
@@ -1861,7 +1862,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         }
         for (;;) {
             self.check(item);
-            if (admission_expired || acquire_timeout.expired()) {
+            if (admission_expired || attempt_acquire.expired()) {
                 throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 stream admission timed out");
             }
             if (!self.usable()) {
@@ -1977,8 +1978,11 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         response.reset_for_retry();
         self.release(response);
         response.discard_response_body();
+        // Replay is a new acquisition, whether or not it needs a new
+        // connection. The original request deadline still caps the attempt.
+        attempt_acquire = timeout.constrained_by(response.effective_acquire_timeout_);
         if (!self.usable()) {
-            co_await self.connect(item, host, false, timeout.constrained_by(response.effective_acquire_timeout_), stop);
+            co_await self.connect(item, host, false, attempt_acquire, stop);
             response.connection_generation_ = self.generation_;
             self.capture_connection_info(response, false);
         }

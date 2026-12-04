@@ -13,6 +13,7 @@
 #include "http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_status.h"
@@ -111,6 +112,12 @@ void emit_http1_field_line(sink_type& sink, std::string_view name, std::string_v
     sink.append(std::string_view(": "));
     sink.append(value);
     sink.append(std::string_view("\r\n"));
+}
+
+// A preformatted field already includes the ": " and CRLF. Charge the wire
+// bytes and one field without splitting its constant or cached representation.
+[[nodiscard]] constexpr bool charge_http1_wire_field(http_field_section_budget& budget, std::size_t wire_bytes) noexcept {
+    return budget.add_field(0, wire_bytes - http_field_line_overhead);
 }
 
 // Whether any borrowed input of a field-section write overlaps `output`: the

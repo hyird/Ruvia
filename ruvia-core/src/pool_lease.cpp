@@ -60,21 +60,23 @@ public:
             waiter.queued_ = false;
         }
 
-        [[nodiscard]] bool commit_handoff(std::size_t index, std::coroutine_handle<>& continuation) noexcept {
-            continuation = {};
-            if (head_ == nullptr) {
-                return false;
+        [[nodiscard]] bool commit_handoff(const worker_ref& worker, std::size_t index) noexcept {
+            while (auto* waiter = head_) {
+                // A release can run after the deadline but before its timer callback.
+                if (waiter->bounds_.deadline_passed()) {
+                    complete(worker, *waiter, acquire_result_type::from_status(wait_status::timed_out));
+                    continue;
+                }
+                complete(worker, *waiter, acquire_result_type::from_value(index));
+                return true;
             }
-            continuation = head_->resolve(acquire_result_type::from_value(index));
-            return true;
+            return false;
         }
 
         void cancel(const worker_ref& worker, std::uint64_t id) noexcept {
             for (auto* waiter = head_; waiter != nullptr; waiter = waiter->next_) {
                 if (waiter->waiter_id_ == id) {
-                    if (auto continuation = waiter->resolve(acquire_result_type::from_status(wait_status::cancelled))) {
-                        worker.defer_resume(continuation);
-                    }
+                    complete(worker, *waiter, acquire_result_type::from_status(wait_status::cancelled));
                     return;
                 }
             }
@@ -82,13 +84,17 @@ public:
 
         void complete_all(const worker_ref& worker, wait_status status) noexcept {
             while (auto* waiter = head_) {
-                if (auto continuation = waiter->resolve(acquire_result_type::from_status(status))) {
-                    worker.defer_resume(continuation);
-                }
+                complete(worker, *waiter, acquire_result_type::from_status(status));
             }
         }
 
     private:
+        static void complete(const worker_ref& worker, pool_lease_acquire_operation& waiter, acquire_result_type result) noexcept {
+            if (auto continuation = waiter.resolve(std::move(result))) {
+                worker.defer_resume(continuation);
+            }
+        }
+
         pool_lease_acquire_operation* head_{nullptr};
         pool_lease_acquire_operation* tail_{nullptr};
     };
@@ -188,11 +194,7 @@ public:
         if (slot >= next_free_.size() || next_free_[slot] != slot_leased) {
             std::terminate();
         }
-        std::coroutine_handle<> continuation;
-        if (!closing_ && waiter_state_->queue_.commit_handoff(slot, continuation)) {
-            if (continuation) {
-                worker_.defer_resume(continuation);
-            }
+        if (!closing_ && waiter_state_->queue_.commit_handoff(worker_, slot)) {
             return;
         }
         next_free_[slot] = free_head_;

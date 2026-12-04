@@ -12,6 +12,7 @@
 #include <variant>
 #include <vector>
 
+#include "ruvia/http2_frame.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_structured_field.h"
@@ -75,6 +76,27 @@ TEST(Ruvia, http_priority_structured_dictionary_types_duplicates_and_parameters)
         EXPECT_TRUE((ruvia::parse_http_priority(invalid).index() != 0));
     }
 }
+
+TEST(Ruvia, http_priority_ignores_valid_extensions_without_losing_later_members) {
+    constexpr std::array headers{
+        ruvia::http_header_view{"Priority", R"(u=7; i;tag="a\"b", i=?0;u=1)"},
+        ruvia::http_header_view{"priority", R"(ext=(Token:/path;flag -999999999999.999; n=999999999999999 :+/8=:);*meta=?1, empty=(), more="c\\d", u=0)"},
+    };
+    const auto parsed = ruvia::parse_http_priority(headers);
+    const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
+    ASSERT_NE(fields, nullptr);
+    EXPECT_TRUE(fields->urgency_ == 0);
+    EXPECT_TRUE(fields->incremental_ == false);
+
+    const auto extension_only = ruvia::parse_http_priority("extension=();u=0;i");
+    const auto* defaults = std::get_if<ruvia::http_priority_fields>(&extension_only);
+    ASSERT_NE(defaults, nullptr);
+    EXPECT_FALSE(defaults->urgency_.has_value());
+    EXPECT_FALSE(defaults->incremental_.has_value());
+    EXPECT_EQ(defaults->request_priority().urgency_.value(), 3);
+    EXPECT_FALSE(defaults->request_priority().incremental_);
+}
+
 TEST(Ruvia, http_priority_byte_sequences_accept_optional_padding_and_validate_quartets) {
     for (const auto value : {"u=2, i;bytes=:YQ=:", "u=2, i;bytes=:YQ==:", "u=2, i;bytes=:YQ:", "u=2, i;bytes=:YWJj:", "u=2, i;bytes=:YWJ:", "u=2, i;bytes=:YWJ=:", "u=2, i;bytes=:YR==:", "u=2, i, x=:YQ=:", "u=2, i, x=(:YQ=:)", "u=2, i;bytes=::"}) {
         const auto parsed_value = ruvia::parse_http_priority(value);
@@ -152,6 +174,42 @@ TEST(Ruvia, http_priority_http2_frame_roundtrips_and_output_bounds) {
     std::array<char, 64> text_buf{};
     EXPECT_TRUE((ruvia::encode_http_priority(std::span(text_buf).first(1), {.urgency_ = 2}).index() != 0));
     EXPECT_TRUE((ruvia::encode_http2_priority_update(bytes_value, 0, {}).index() != 0));
+}
+
+TEST(Ruvia, http_priority_http2_updates_preserve_target_and_reset_omitted_parameters) {
+    std::array<std::byte, 32> bytes{};
+    const auto check_update = [&](std::uint32_t id, bool push, ruvia::http_priority_fields submitted, std::uint8_t urgency, bool incremental) {
+        SCOPED_TRACE(id);
+        constexpr auto header_size = ruvia::http2_frame_header_bytes;
+        const auto encoded = ruvia::encode_http2_priority_update(bytes, id, submitted);
+        const auto* size = std::get_if<std::size_t>(&encoded);
+        ASSERT_NE(size, nullptr);
+        ASSERT_LE(*size, bytes.size());
+        const auto header = ruvia::parse_http2_frame_header(bytes);
+        ASSERT_TRUE(header.has_value());
+        EXPECT_EQ(header->type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::priority_update));
+        EXPECT_EQ(header->stream_id_, 0u);
+        ASSERT_EQ(*size, header_size + header->length_);
+        ASSERT_GE(header->length_, 4u);
+        if (!submitted.urgency_ && !submitted.incremental_) {
+            EXPECT_EQ(header->length_, 4u);
+        }
+        const auto payload = std::span(bytes).subspan(header_size, header->length_);
+        const auto decoded = ruvia::decode_http2_priority_update(payload);
+        const auto* update = std::get_if<ruvia::http_priority_update>(&decoded);
+        ASSERT_NE(update, nullptr);
+        EXPECT_EQ(update->element_id_, id);
+        EXPECT_EQ(update->push_, push);
+        EXPECT_EQ(update->fields_.urgency_.has_value(), submitted.urgency_.has_value());
+        EXPECT_EQ(update->fields_.incremental_, submitted.incremental_);
+        EXPECT_EQ(update->fields_.request_priority().urgency_.value(), urgency);
+        EXPECT_EQ(update->fields_.request_priority().incremental_, incremental);
+    };
+    // HTTP/2 uses a fixed-width 31-bit target instead of a QUIC varint.
+    check_update(0x7fffffff, false, {.urgency_ = 7, .incremental_ = true}, 7, true);
+    check_update(0x7fffffff, false, {.incremental_ = false}, 3, false);
+    check_update(0x7fffffff, false, {}, 3, false);
+    check_update(0x7ffffffe, true, {.urgency_ = 0}, 0, false);
 }
 
 TEST(Ruvia, http_priority_rejects_wide_local_urgency_without_replacing_an_existing_signal) {

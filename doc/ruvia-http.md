@@ -1216,7 +1216,7 @@ inline constexpr std::uint32_t max_unprocessed_stream_resets = 1000;
 | 常量 | 值 | 含义 |
 | --- | --- | --- |
 | `max_http_header_bytes` | 65536（64 KiB） | 一个字段区段（头或 Trailer）的字节上限，按 [`http_field_section_budget`](#api-http-field-section-budget-h) 计费；也约束单个 chunk-size 行等。 |
-| `max_http_header_fields` | 256 | 每个 HTTP/1 头或 Trailer 区段的字段行数上限，接收与生成均适用，与字节上限同时生效。最短字段行只有 4 字节，仅凭字节上限可让一个头携带约 16 K 个字段，其描述符远大于头部本身；256 与 Pingora 解析器上限相同。 |
+| `max_http_header_fields` | 256 | 每个 HTTP/1 头或 Trailer 区段的字段行数上限，与字节上限同时生效；接收与生成均计入全部线面字段，包括自动生成的 `Host`、`Date` 与分帧字段。 |
 | `default_max_buffered_body_bytes` | 16 MiB | 缓冲正文的默认上限。 |
 | `default_max_websocket_message_bytes` | 16 MiB | WebSocket 消息的默认上限。 |
 | `default_max_sse_event_bytes` | 16 MiB | `sse_parser` 组装单个 SSE 事件时可缓冲的字节数默认上限。 |

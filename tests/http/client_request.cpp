@@ -655,6 +655,36 @@ TEST(Ruvia, http1_client_request_preparation_enforces_header_size_transactionall
     EXPECT_TRUE(!ruvia::http1_client_request_prepare_error_message(http1_client_request_prepare_error::invalid_method).empty());
 }
 
+TEST(Ruvia, http1_client_request_counts_generated_fields_in_the_wire_limit) {
+    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    std::array<ruvia::http_header_view, ruvia::max_http_header_fields> fields;
+    fields.fill({"X-Test", "x"});
+    const auto all = std::span<const ruvia::http_header_view>(fields);
+    const auto verify = [&](http_request_head_view request, http1_client_request_wire_policy policy, std::size_t generated_fields) {
+        SCOPED_TRACE(generated_fields);
+        const auto field_count = fields.size() - generated_fields;
+        request.headers_ = all.first(field_count);
+        std::array<char, 4096> output{};
+        const auto prepared = prepare_http1_client_request(origin, request, output, policy);
+        const auto* wire = std::get_if<prepared_http1_client_request>(&prepared);
+        ASSERT_NE(wire, nullptr);
+        EXPECT_EQ(static_cast<std::size_t>(std::ranges::count(wire->head(), '\n')), ruvia::max_http_header_fields + 2);
+
+        request.headers_ = all.first(field_count + 1);
+        output.fill('z');
+        const auto rejected = prepare_http1_client_request(origin, request, output, policy);
+        const auto* error = std::get_if<http1_client_request_prepare_error>(&rejected);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(*error, http1_client_request_prepare_error::header_too_large);
+        EXPECT_TRUE(std::ranges::all_of(output, [](char c) {
+            return c == 'z';
+        }));
+    };
+    verify({}, {}, 1);
+    verify({.method_ = "POST", .content_ = http_request_content_plan::streaming(1)}, {}, 2);
+    verify({.method_ = "POST", .content_ = http_request_content_plan::streaming(), .expectation_ = ruvia::http_client_request_expectation::continue_}, {.close_policy_ = http1_close_policy::close_after_response}, 4);
+}
+
 TEST(Ruvia, http1_client_request_context_binds_the_actual_close_signal) {
     const ruvia::http_header_view close_header("Connection", "close");
     http_request_head_view request;

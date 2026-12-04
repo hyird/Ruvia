@@ -36,6 +36,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::worker_wait_tests {
@@ -1233,7 +1234,7 @@ ruvia::task<void> exercise_acquire_cancellation(ruvia::pool_lease_scheduler& sch
     success = result_value.status() == ruvia::wait_status::cancelled;
 }
 
-ruvia::task<void> observe_waiter(ruvia::pool_lease_scheduler& scheduler, std::optional<ruvia::timeout_duration> timeout, ruvia::stop_token token, std::optional<ruvia::wait_status>& status) {
+ruvia::task<void> observe_waiter(ruvia::pool_lease_scheduler& scheduler, std::optional<ruvia::operation_timeout> timeout, ruvia::stop_token token, std::optional<ruvia::wait_status>& status) {
     const auto result = co_await scheduler.acquire({.timeout_ = timeout, .stop_token_ = std::move(token)});
     status = result.status();
     if (result.has_value()) {
@@ -1455,6 +1456,39 @@ task<void> exercise_long_chain(const worker_ref& worker, bool& success) {
     success = state.peak_ == 1 && state.depth_ == 0 && state.completed_ == waiter_count && state.ordered_;
 }
 
+task<void> exercise_release_at_wait_deadline(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    const auto held = scheduler.try_acquire().value();
+    std::optional<wait_status> expired;
+    std::optional<wait_status> handed_off;
+    worker_timer_registration release_timer;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    // Register the release first so it runs at the shared deadline while the
+    // expiring acquire's timer callback still has not run.
+    EXPECT_TRUE(release_timer.schedule(worker, deadline, [&](worker_timer_status status) {
+        EXPECT_EQ(status, worker_timer_status::expired);
+        EXPECT_FALSE(expired.has_value());
+        scheduler.release(held);
+        EXPECT_FALSE(expired.has_value());
+        EXPECT_FALSE(handed_off.has_value());
+        EXPECT_FALSE(scheduler.try_acquire().has_value());
+    }));
+    task_scope scope(worker);
+    scope.spawn(observe_waiter(scheduler, operation_timeout(deadline), {}, expired));
+    scope.spawn(observe_waiter(scheduler, std::chrono::seconds(2), {}, handed_off));
+    EXPECT_FALSE(expired.has_value());
+    EXPECT_FALSE(handed_off.has_value());
+    co_await scope.join();
+
+    EXPECT_EQ(expired, wait_status::timed_out);
+    EXPECT_EQ(handed_off, wait_status::value);
+    const auto free_slot = scheduler.try_acquire();
+    EXPECT_EQ(free_slot, held);
+    if (free_slot) {
+        scheduler.release(*free_slot);
+    }
+}
+
 task<void> exercise_committed_handoff(const worker_ref& worker, bool& success) {
     pool_lease_scheduler scheduler(1, worker);
     task_scope scope(worker);
@@ -1560,6 +1594,13 @@ TEST(Ruvia, SchedulerOwnsTimeoutForLazyAcquires) {
 
 TEST(Ruvia, SchedulerRetainsWorkerBindingForLazyAcquires) {
     EXPECT_TRUE(test_scheduler_retains_worker_binding_for_lazy_acquires());
+}
+
+TEST(Ruvia, PoolLeaseReleaseSkipsExpiredHeadBeforeTimerDispatch) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_release_at_wait_deadline(loop.worker()));
 }
 
 TEST(Ruvia, PoolLeaseAcquireCompletesWithWorkerStopping) {

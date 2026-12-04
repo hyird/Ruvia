@@ -183,15 +183,11 @@ std::variant<std::monostate, http_response_head_error> append_http1_response_hea
     if (!detail::http_response_upgrade_pair_valid(connection_options, upgrade_protocols)) {
         return http_response_head_error::invalid_message;
     }
-    if ((known_bits & detail::response_header_date) == 0 && !date_header.empty()) {
-        if (!head_budget.add(date_header.size())) {
-            return http_response_head_error::invalid_message;
-        }
+    if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
+        return http_response_head_error::invalid_message;
     }
-    if (emit_chunked_transfer_encoding) {
-        if (!head_budget.add(detail::chunked_transfer_encoding_header.size())) {
-            return http_response_head_error::invalid_message;
-        }
+    if (emit_chunked_transfer_encoding && !detail::charge_http1_wire_field(head_budget, detail::chunked_transfer_encoding_header.size())) {
+        return http_response_head_error::invalid_message;
     }
     if (!content_length_value.empty()) {
         if (!head_budget.add_field(detail::content_length_name.size(), content_length_value.size())) {

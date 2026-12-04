@@ -35,6 +35,8 @@ public:
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
     [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;
 
+    // Commits the slot to the first queued waiter whose deadline has not
+    // passed, or returns it to the free list. Waiter resumption is deferred.
     void release(std::size_t slot) noexcept;
     [[nodiscard]] bool close() noexcept;
     [[nodiscard]] bool closed() const noexcept;

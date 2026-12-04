@@ -1333,6 +1333,47 @@ TEST(Ruvia, http3_priority_headers_and_priority_update_frames_reprioritize_strea
     EXPECT_TRUE(client_log.headers_[0].field("priority") == "u=2, i");
 }
 
+TEST(Ruvia, http3_priority_updates_reset_defaults_across_stream_id_varint_boundary) {
+    ruvia::test::http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    ruvia::test::http3_event_log client_log;
+    ruvia::test::http3_event_log server_log;
+    ASSERT_TRUE(peers.to_client(client_log));
+    ASSERT_TRUE(peers.to_server(server_log));
+
+    constexpr std::array headers{
+        ruvia::http_header_view{"priority", R"(u=7;marker, i, extension=(3.14;a "x\\y" :YWJj:);*flag)"},
+    };
+    const ruvia::http_request_head_view request{.authority_ = "example.test", .target_ = "/resource", .headers_ = headers};
+    // Client-initiated bidirectional stream IDs increment by four. Open them
+    // in order through the last one-byte ID (60) and the first two-byte ID (64).
+    for (std::uint64_t id = 0; id <= 64; id += 4) {
+        ASSERT_TRUE(peers.send_request(id, request, true, server_log));
+    }
+    const auto check_priority = [&](ruvia::http_stream_id id, std::uint8_t urgency, bool incremental) {
+        SCOPED_TRACE(id);
+        const auto actual = peers.server_.stream_priority(id);
+        ASSERT_TRUE(actual.has_value());
+        EXPECT_EQ(actual->urgency_.value(), urgency);
+        EXPECT_EQ(actual->incremental_, incremental);
+    };
+    const auto update_priority = [&](ruvia::http_stream_id id, ruvia::http_priority_fields fields) {
+        ASSERT_TRUE(peers.client_.submit_priority_update(id, fields) == ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.to_server(server_log));
+    };
+    check_priority(60, 7, true);
+    check_priority(64, 7, true);
+    ASSERT_NO_FATAL_FAILURE(update_priority(60, {.incremental_ = true}));
+    check_priority(60, 3, true);
+    check_priority(64, 7, true);
+    ASSERT_NO_FATAL_FAILURE(update_priority(64, {.urgency_ = 0}));
+    check_priority(60, 3, true);
+    check_priority(64, 0, false);
+    ASSERT_NO_FATAL_FAILURE(update_priority(64, {}));
+    check_priority(60, 3, true);
+    check_priority(64, 3, false);
+}
+
 TEST(Ruvia, http3_request_enforces_declared_content_length) {
     ruvia::test::http3_peers peers;
     EXPECT_TRUE(peers.bind());

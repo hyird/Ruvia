@@ -284,7 +284,14 @@ struct request_head_write_plan final {
     // The caller's fields are already charged; add the request line and the
     // generated fields to the same section budget.
     auto head_budget = header_facts.section_;
-    if (!head_budget.add(method.size()) || !head_budget.add(1) || !head_budget.add(target_bytes) || !head_budget.add(http11_request_line_suffix.size()) || !head_budget.add(host_prefix.size()) || !head_budget.add(authority_bytes) || !head_budget.add(crlf.size()) || (chunked && !head_budget.add(chunked_header.size())) || (explicit_content && !chunked && (!head_budget.add(content_length_prefix.size()) || !head_budget.add(content_length_value.size()) || !head_budget.add(crlf.size()))) || (expect_continue && (!head_budget.add(expect_prefix.size()) || !head_budget.add(detail::http_continue_expectation_token.size()) || !head_budget.add(crlf.size()))) || (generate_connection_close && !head_budget.add(connection_close.size())) || !head_budget.add(crlf.size())) {
+    const bool request_line_fits = head_budget.add(method.size()) && head_budget.add(1) && head_budget.add(target_bytes) && head_budget.add(http11_request_line_suffix.size());
+    if (!request_line_fits ||
+        !detail::charge_http1_wire_field(head_budget, host_prefix.size() + authority_bytes + crlf.size()) ||
+        (chunked && !detail::charge_http1_wire_field(head_budget, chunked_header.size())) ||
+        (explicit_content && !chunked && !detail::charge_http1_wire_field(head_budget, content_length_prefix.size() + content_length_value.size() + crlf.size())) ||
+        (expect_continue && !detail::charge_http1_wire_field(head_budget, expect_prefix.size() + detail::http_continue_expectation_token.size() + crlf.size())) ||
+        (generate_connection_close && !detail::charge_http1_wire_field(head_budget, connection_close.size())) ||
+        !head_budget.add(crlf.size())) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
     }
     if (!connect_udp_headers.empty() && validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}) != http_connect_udp_status::valid) {

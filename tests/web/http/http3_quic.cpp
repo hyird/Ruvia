@@ -1087,6 +1087,9 @@ public:
     ruvia::task<ruvia::http_response> retry(ruvia::context& context) {
         if (context.early_data()) {
             ++early_retries;
+            if (context.request().query("slow").has_value()) {
+                (void)co_await ruvia::sleep_for(context.worker(), 300ms, context.stop_token());
+            }
             co_return context.text("retry after handshake", {.status_ = ruvia::http_status::too_early});
         }
         co_return context.text("retried");
@@ -1290,11 +1293,13 @@ ruvia::task<void> exercise_outbound_resumption(ruvia::event_loop loop, ruvia::ht
         (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
         {
             const auto before = early_retries.load();
-            auto response = co_await client.get("/resumption/retry").send();
+            // The first stream is already admitted when the origin delays its
+            // 425 beyond this acquisition bound. Replay needs its own budget.
+            auto response = co_await client.get("/resumption/retry").query("slow", "1").configure({.timeouts_ = {.acquire_ = 150ms}}).send();
             auto text = co_await response.collect_body();
             EXPECT_TRUE(response.ok());
             EXPECT_EQ(text.text(), "retried");
-            EXPECT_TRUE(early_retries.load() - before <= 1);
+            EXPECT_EQ(early_retries.load() - before, 1U);
         }
         (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
         {

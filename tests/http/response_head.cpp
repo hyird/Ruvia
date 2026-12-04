@@ -520,6 +520,41 @@ TEST(Ruvia, response_head_canonicalizes_managed_framing_fields_across_case) {
     }
 }
 
+TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
+    for (const bool explicit_date : {false, true}) {
+        for (const bool chunked : {false, true}) {
+            SCOPED_TRACE(explicit_date);
+            SCOPED_TRACE(chunked);
+            http_response response;
+            response.body("hello");
+            if (explicit_date) {
+                response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+            }
+            for (std::size_t i = 0; i < ruvia::max_http_header_fields - 2; ++i) {
+                response.header("X-Test", "x", {.mode_ = ruvia::http_response_header_mode::append});
+            }
+            const auto connection = connection_plan_for(ruvia::http_protocol_version::http11);
+            const auto plan = chunked
+                ? plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), connection, http1_message_framing::chunked())
+                : plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), connection);
+            ruvia::http_response_head_buffer buffer;
+            ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, buffer, plan)));
+            EXPECT_EQ(count_occurrences(buffer.view(), "\r\n"), ruvia::max_http_header_fields + 2);
+            EXPECT_TRUE(buffer.view().find("Date: ") != std::string_view::npos);
+            EXPECT_TRUE(buffer.view().find(chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 5\r\n") != std::string_view::npos);
+
+            response.header("X-Extra", "x");
+            buffer.reset();
+            buffer.append("existing output");
+            const auto rejected = ruvia::append_http1_response_head(response, buffer, plan);
+            const auto* error = std::get_if<ruvia::http_response_head_error>(&rejected);
+            ASSERT_NE(error, nullptr);
+            EXPECT_EQ(*error, ruvia::http_response_head_error::invalid_message);
+            EXPECT_EQ(buffer.view(), "existing output");
+        }
+    }
+}
+
 TEST(Ruvia, http1_response_head_rejects_http10_chunked_payload_plan) {
     http_response response;
     response.body("hello");
