@@ -915,9 +915,16 @@ TEST(Ruvia, redis_search_compilation_preserves_empty_tag_and_zero_first_page) {
     const auto missing = mapping.compile_find({.where_ = redis_query_user::column<"email">().is_null()});
     EXPECT_EQ(empty.arguments()[2], "@email:{x}");
     EXPECT_EQ(missing.arguments()[2], "-@__ruvia_present_email:{1}");
-    const auto first = mapping.compile_find({.offset_ = 9, .limit_ = 0}, ruvia::redis_search_mode::first);
-    EXPECT_EQ(first.arguments()[4], "9");
-    EXPECT_EQ(first.arguments()[5], "0");
+    // Redis Search rejects a nonzero offset when the requested page is empty.
+    // An empty page must still report the unpaged number of matches.
+    for (const auto mode : {ruvia::redis_search_mode::rows, ruvia::redis_search_mode::first, ruvia::redis_search_mode::count}) {
+        const auto page = mapping.compile_find({.order_ = redis_query_user::column<"email">().asc(), .offset_ = 9, .limit_ = 0}, mode);
+        const auto args = page.arguments();
+        ASSERT_GE(args.size(), std::size_t{6});
+        EXPECT_EQ(args[3], "LIMIT");
+        EXPECT_EQ(args[4], "0");
+        EXPECT_EQ(args[5], "0");
+    }
     const auto count = mapping.compile_find({.offset_ = 9, .limit_ = 4}, ruvia::redis_search_mode::count);
     EXPECT_EQ(count.arguments()[4], "0");
     EXPECT_EQ(count.arguments()[5], "0");

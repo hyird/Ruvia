@@ -31,12 +31,12 @@ namespace ruvia::detail {
 
 struct model_parse_access final {
     template <typename model_type>
-    [[nodiscard]] static std::optional<model_type> parse_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::string_view skip_discriminator = {}) {
+    [[nodiscard]] static std::optional<model_type> parse_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::optional<std::string_view> discriminator = {}) {
         if (depth > max_json_depth) {
             return std::nullopt;
         }
         auto value = model::model_access::empty<model_type>();
-        if (!materialize_json(value, input, depth, string_storage, budget, skip_discriminator)) {
+        if (!materialize_json(value, input, depth, string_storage, budget, discriminator)) {
             return std::nullopt;
         }
         return value;
@@ -95,12 +95,13 @@ private:
     }
 
     template <typename model_type>
-    [[nodiscard]] static bool visit_json_field(model_type& value, std::string_view key, std::string_view& value_input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::string_view skip_discriminator) {
-        if (!skip_discriminator.empty() && key == skip_discriminator) {
-            return budget.skip_value(value_input, depth + 1);
-        }
+    [[nodiscard]] static bool visit_json_field(model_type& value, std::string_view key, std::string_view& value_input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::optional<std::string_view> discriminator) {
+        const bool is_discriminator = discriminator == key;
         bool field_result = true;
         const bool matched = model::visit_model_field_by_wire_name(value, model::model_access::schema<model_type>(), key, field_result, [&](auto& slot) -> bool {
+            if (is_discriminator && slot.wire_name() != key) {
+                return budget.skip_value(value_input, depth + 1);
+            }
             using field_value_type = typename std::remove_cvref_t<decltype(slot)>::value_type;
             if constexpr (is_model<field_value_type> || is_tagged_variant<field_value_type> || is_ruvia_array<field_value_type> || is_ruvia_boxed_array<field_value_type> || is_ruvia_map<field_value_type>) {
                 const model::model_path field_path(budget.path(), slot.wire_name());
@@ -113,6 +114,9 @@ private:
         if (matched) {
             return field_result;
         }
+        if (is_discriminator) {
+            return budget.skip_value(value_input, depth + 1);
+        }
         if (budget.rejects_unknown_fields()) {
             const model::model_path unknown_path(budget.path(), key);
             const json_parse_budget::path_scope scope(budget, unknown_path);
@@ -122,9 +126,9 @@ private:
     }
 
     template <typename model_type>
-    static bool materialize_json(model_type& value, std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::string_view skip_discriminator) {
-        const auto visit_field = [&value, depth, string_storage, &budget, skip_discriminator](std::string_view key, std::string_view& value_input) -> bool {
-            return visit_json_field(value, key, value_input, depth, string_storage, budget, skip_discriminator);
+    static bool materialize_json(model_type& value, std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, std::optional<std::string_view> discriminator) {
+        const auto visit_field = [&value, depth, string_storage, &budget, discriminator](std::string_view key, std::string_view& value_input) -> bool {
+            return visit_json_field(value, key, value_input, depth, string_storage, budget, discriminator);
         };
         const auto consume_key_allocation = [&budget](std::size_t bytes_value, bool first_chunk) noexcept {
             return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
@@ -181,6 +185,11 @@ struct json_schema_validation_codec<value_type> final {
     }
 };
 
+struct json_discriminator final {
+    std::string_view name_;
+    std::string_view tag_;
+};
+
 struct model_json_access final {
     template <typename model_type>
     [[nodiscard]] static std::size_t size_hint(const model_type& model);
@@ -189,7 +198,7 @@ struct model_json_access final {
     static void append(output_type& output, const model_type& model);
 
     template <typename model_type, typename output_type>
-    static void append_members_only(output_type& output, const model_type& model, bool leading_comma_started);
+    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {});
 };
 
 template <typename value_type>
@@ -449,22 +458,43 @@ std::size_t model_json_access::size_hint(const model_type& value) {
 }
 
 template <typename model_type, typename output_type>
-void model_json_access::append_members_only(output_type& output, const model_type& value, bool leading_comma_started) {
-    model::visit_serialized_fields(value, [&output](const auto& slot, auto kind, bool comma) {
+void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator) {
+    model::visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
+        if (discriminator && discriminator->name_ == slot.wire_name()) {
+            if (kind == model::serialized_field_kind::value) {
+                const auto& discriminator_value = *slot.value();
+                if constexpr (is_ruvia_string<typename slot_type::value_type>) {
+                    if (discriminator_value.view() == discriminator->tag_) {
+                        return;
+                    }
+                } else {
+                    std::string encoded;
+                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(encoded, discriminator_value);
+                    std::string_view token_input(encoded);
+                    std::string decoded;
+                    const auto token = parse_json_string(token_input, &decoded);
+                    skip_json_whitespace(token_input);
+                    if (token && token_input.empty() && json_string_text(*token, decoded) == discriminator->tag_) {
+                        return;
+                    }
+                }
+            }
+            throw std::invalid_argument("model discriminator field does not match the tagged variant");
+        }
         output.append(slot.json_member_key(comma));
         if (kind == model::serialized_field_kind::value) {
             append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, *slot.value());
         } else {
             output.append(std::string_view("null"));
         }
-    }, leading_comma_started);
+    }, discriminator.has_value());
 }
 
 template <typename model_type, typename output_type>
 void model_json_access::append(output_type& output, const model_type& value) {
     output.push_back('{');
-    append_members_only(output, value, false);
+    append_members_only(output, value);
     output.push_back('}');
 }
 
@@ -625,9 +655,10 @@ private:
         output.push_back('{');
         const std::string_view disc_key(discriminator_key_.data() + 1, discriminator_key_.size() - 1);
         output.append(disc_key);
-        append_json_string(output, tag());
-        visit([&output](const auto& alt) {
-            detail::model_json_access::append_members_only(output, alt, true);
+        const auto active_tag = tag();
+        append_json_string(output, active_tag);
+        visit([&output, active_tag](const auto& alt) {
+            detail::model_json_access::append_members_only(output, alt, detail::json_discriminator{discriminator_field.view(), active_tag});
         });
         output.push_back('}');
     }
@@ -746,27 +777,21 @@ template <typename variant_type>
         return std::nullopt;
     }
     const auto raw_object = object_begin.substr(0, object_begin.size() - probe.size());
+    const auto reject_discriminator = [&](std::string_view code, std::string_view message) -> std::optional<variant_type> {
+        if (budget.has_issue_sink()) {
+            budget.add_issue(disc_path, code, message);
+            if (element_had_issue != nullptr) {
+                *element_had_issue = true;
+            }
+            input = probe;
+        }
+        return std::nullopt;
+    };
     if (disc_count == 0) {
-        if (!budget.has_issue_sink()) {
-            return std::nullopt;
-        }
-        budget.add_issue(disc_path, "required", "is required");
-        if (element_had_issue != nullptr) {
-            *element_had_issue = true;
-        }
-        input = probe;
-        return variant_type{};
+        return reject_discriminator("required", "is required");
     }
     if (disc_count > 1) {
-        if (!budget.has_issue_sink()) {
-            return std::nullopt;
-        }
-        budget.add_issue(disc_path, "duplicate", "is duplicated");
-        if (element_had_issue != nullptr) {
-            *element_had_issue = true;
-        }
-        input = probe;
-        return variant_type{};
+        return reject_discriminator("duplicate", "is duplicated");
     }
     std::string decoded_tag;
     bool tag_started = false;
@@ -776,15 +801,10 @@ template <typename variant_type>
         return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
     });
     if (!tag_token) {
-        if (budget.exhausted() || !budget.has_issue_sink()) {
+        if (budget.exhausted()) {
             return std::nullopt;
         }
-        budget.add_issue(disc_path, "invalid_type", "must be a string");
-        if (element_had_issue != nullptr) {
-            *element_had_issue = true;
-        }
-        input = probe;
-        return variant_type{};
+        return reject_discriminator("invalid_type", "must be a string");
     }
     const auto post_scan_elements = budget.element_checkpoint();
     budget.restore_elements(elem_checkpoint);
@@ -794,15 +814,7 @@ template <typename variant_type>
     auto parsed = variant_discriminator<variant_type>::parse_by_tag(tag_text, parse_cursor, depth, string_storage, budget, matched_tag);
     if (!matched_tag) {
         budget.restore_elements(post_scan_elements);
-        if (!budget.has_issue_sink()) {
-            return std::nullopt;
-        }
-        budget.add_issue(disc_path, "one_of", "unknown discriminator tag");
-        if (element_had_issue != nullptr) {
-            *element_had_issue = true;
-        }
-        input = probe;
-        return variant_type{};
+        return reject_discriminator("one_of", "unknown discriminator tag");
     }
     if (!parsed) {
         return std::nullopt;
@@ -817,6 +829,9 @@ template <typename t_type>
     bool had_recorded_issues = false;
     auto parsed_value = parse_complete_json_value<t_type>(body, storage_mode, options, &issues, &had_recorded_issues);
     if (!parsed_value) {
+        if (had_recorded_issues) {
+            return model_parse_result<t_type>(make_model_validation_error(false, std::move(issues)));
+        }
         return model_parse_result<t_type>(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value", std::move(issues)));
     }
     return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);

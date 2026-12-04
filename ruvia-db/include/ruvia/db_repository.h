@@ -526,7 +526,7 @@ private:
 template <typename entity_type>
 struct db_map_related_entities final {
     db_relation_plan plan_;
-    entity_rows<entity_type> operator()(db_rows&& rows) {
+    entity_rows<entity_type> operator()(const db_rows& rows) const {
         return db_relation_decoder(plan_).template decode<entity_type>(rows);
     }
 };
@@ -886,9 +886,9 @@ struct db_map_scalars final {
         return result;
     }
 };
-template <typename e_type>
+template <typename e_type, typename mapper_type>
 struct db_map_raw_and_entities final {
-    db_map_projection<e_type> mapper_;
+    mapper_type mapper_;
     std::pair<entity_rows<e_type>, db_rows> operator()(db_rows&& rows) const {
         auto entities = mapper_(rows);
         return {std::move(entities), std::move(rows)};
@@ -1272,10 +1272,18 @@ public:
     }
     template <typename output_type = entity_type>
     [[nodiscard]] task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const {
-        auto mapper = projection_mapper<output_type>(true);
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
-        return runner_.template query_mapped<std::pair<entity_rows<output_type>, db_rows>>(target_query, detail::db_map_raw_and_entities<output_type>{std::move(mapper)});
+        using result_type = std::pair<entity_rows<output_type>, db_rows>;
+        if constexpr (std::same_as<output_type, entity_type>) {
+            if (hydrates()) {
+                using mapper_type = detail::db_map_related_entities<entity_type>;
+                auto prepared = prepare_relation_query(target_query);
+                return runner_.template query_mapped<result_type>(prepared ? *prepared : target_query, detail::db_map_raw_and_entities<output_type, mapper_type>{{relations_->clone()}});
+            }
+        }
+        auto mapper = projection_mapper<output_type>(true);
+        return runner_.template query_mapped<result_type>(target_query, detail::db_map_raw_and_entities<output_type, decltype(mapper)>{std::move(mapper)});
     }
     // Scalars own all decoded data; get_scalar returns nullopt for no row or
     // SQL NULL, while get_scalars rejects NULL rows. Arrays remain one-dimensional.

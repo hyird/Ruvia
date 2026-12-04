@@ -257,7 +257,7 @@ TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them
         db_expr::binary(db_expr::value(true), op_type::and_, db_expr::value(false)),
         // The null predicates accept every type, so nothing types the operand.
         db_expr::unary(db_unary_operator::is_null, db_expr::value(7)),
-        // Comparing two bound values resolves as text.
+        // Comparing two bound strings resolves as text.
         db_expr::binary(db_expr::value("x"), op_type::equal, db_expr::value("y")),
     };
     query.select(projections).from("items").where(db_expr::binary(db_expr::column("ratio"), op_type::greater, db_expr::value(0.25)));
@@ -306,6 +306,31 @@ TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them
     maria.select(db_expr::call("left", {db_expr::column("name"), db_expr::value(3)})).from("items").where(db_expr::binary(db_expr::column("ratio"), op_type::greater, db_expr::value(0.25)));
     const auto maria_statement = maria.compile(db_driver::mariadb);
     EXPECT_EQ(maria_statement.sql(), "SELECT left(`name`, ?) FROM `items` WHERE (`ratio` > ?)");
+}
+
+TEST(Ruvia, db_query_postgresql_preserves_numeric_predicates_and_count_parameters) {
+    db_query query;
+    const auto two = db_expr::value(2);
+    const auto ten = db_expr::value(10);
+    query.select({
+        db_expr::binary(two, op_type::less, ten),
+        db_expr(two.between(1, 10)),
+        db_expr::binary(two, op_type::in, db_expr::list({db_expr::value(2.0), db_expr::value(std::uint64_t{7})})),
+        db_expr::count(db_expr::value("item"), true),
+    });
+    const auto postgres = query.compile(db_driver::postgresql);
+    EXPECT_EQ(postgres.sql(), R"(SELECT ($1::int8 < $2::int8), ($3::int8 BETWEEN $4::int8 AND $5::int8), ($6::int8 IN ($7::float8, $8::numeric)), "count"(DISTINCT $9::text))");
+    const auto params = postgres.params();
+    ASSERT_EQ(params.size(), std::size_t{9});
+    const std::array<std::int64_t, 6> integers{2, 10, 2, 1, 10, 2};
+    for (std::size_t i = 0; i < integers.size(); ++i) {
+        EXPECT_EQ(params[i].signed_value(), integers[i]);
+    }
+    EXPECT_EQ(params[6].double_value(), 2.0);
+    EXPECT_EQ(params[7].unsigned_value(), std::uint64_t{7});
+    EXPECT_EQ(params[8].text(), "item");
+    const auto maria = query.compile(db_driver::mariadb);
+    EXPECT_EQ(maria.sql(), "SELECT (? < ?), (? BETWEEN ? AND ?), (? IN (?, ?)), count(DISTINCT ?)");
 }
 
 TEST(Ruvia, db_query_literal_doubles_keep_the_bound_double_type) {

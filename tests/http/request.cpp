@@ -1302,6 +1302,27 @@ TEST(Ruvia, http_accept_match_accumulates_fields_and_respects_specific_exclusion
     EXPECT_EQ(language.quality(), 500);
 }
 
+TEST(Ruvia, http_accept_match_uses_the_offered_media_parameter_case_rules) {
+    constexpr std::string_view accept = "application/atom+xml;TYPE=\"ENTRY\";q=0.9, application/*;q=0.2";
+    ruvia::http_accept_match entry;
+    entry.update_media_type(accept, "application/atom+xml;type=entry");
+    EXPECT_EQ(entry.quality(), 900);
+    ruvia::http_accept_match feed;
+    feed.update_media_type(accept, "application/atom+xml;type=feed");
+    EXPECT_EQ(feed.quality(), 200);
+
+    ruvia::http_accept_match related;
+    related.update_media_type("multipart/related;type=\"Application/X-FixedRecord\";q=0.9, multipart/*;q=0.2", "multipart/related;type=\"application/x-fixedrecord\";boundary=Demo");
+    EXPECT_EQ(related.quality(), 900);
+
+    ruvia::http_accept_match boundary;
+    boundary.update_media_type("multipart/related;boundary=demo", "multipart/related;type=\"application/x-fixedrecord\";boundary=Demo");
+    EXPECT_EQ(boundary.quality(), 0);
+    ruvia::http_accept_match unrelated;
+    unrelated.update_media_type("application/x-custom;type=ENTRY", "application/x-custom;type=entry");
+    EXPECT_EQ(unrelated.quality(), 0);
+}
+
 TEST(Ruvia, http_accept_match_language_uses_longest_matching_range) {
     constexpr auto mode = ruvia::http_accept_token_match_mode::language_prefix;
     struct language_case final {

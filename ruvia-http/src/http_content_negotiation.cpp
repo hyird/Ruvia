@@ -34,6 +34,10 @@ namespace ruvia::detail {
 struct http_media_type_parts final {
     std::string_view type_;
     std::string_view subtype_;
+
+    [[nodiscard]] bool equals(std::string_view type, std::string_view subtype) const noexcept {
+        return http_ascii_equals_ignore_case(type_, type) && http_ascii_equals_ignore_case(subtype_, subtype);
+    }
 };
 
 // Both values have already passed parameter syntax validation. Compare their
@@ -172,8 +176,11 @@ struct http_media_type_parameters final {
         if (!parameter_value.has_value()) {
             return false;
         }
-        // RFC 3676 section 4 defines these case-insensitive values only for text/plain.
-        const bool ascii_case_insensitive = http_ascii_equals_ignore_case(name, "charset") || ((http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp")) && http_ascii_equals_ignore_case(parts.type_, "text") && http_ascii_equals_ignore_case(parts.subtype_, "plain"));
+        // Parameter value semantics depend on the offered media type. See RFC
+        // 3676 section 4, RFC 5023 section 12.1 and RFC 2387 section 3.1.
+        const bool ascii_case_insensitive = http_ascii_equals_ignore_case(name, "charset") ||
+            ((http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp")) && parts.equals("text", "plain")) ||
+            (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related")));
         return http_media_parameter_value_equals(*parameter_value, value, ascii_case_insensitive);
     }
 };

@@ -461,6 +461,31 @@ TEST(Ruvia, http_client_request_versions_override_the_alias_offer) {
     EXPECT_EQ(peer.connections_[0].selected_alpn_, "h2");
     EXPECT_EQ(peer.connections_[1].offered_alpn_, std::string_view("\x08http/1.1"));
 }
+
+TEST(Ruvia, http_client_cross_origin_redirect_inherits_destination_versions) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("destination.example");
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer source(io, nullptr);
+    routing_peer destination(io, &identity.context_);
+    const auto source_url = "http://127.0.0.1:" + std::to_string(source.port());
+    source.redirect_location_ = "https://destination.example/landing";
+    const std::array configs{
+        ruvia::http_client_config{.base_url_ = source_url},
+        ruvia::http_client_config{.alias_ = "destination", .base_url_ = "https://destination.example/", .dial_host_ = "127.0.0.1", .dial_port_ = destination.port(), .tls_ = {.ca_file_ = identity.ca_file_}},
+    };
+    run_clients(attachment, {&source, &destination}, configs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        ruvia::http_client_request_options options;
+        options.versions_ = ruvia::http_client_versions{.http2_ = false};
+        auto response = co_await client.ref().get("/redirect").configure(std::move(options)).send();
+        EXPECT_TRUE(response.ok());
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        (void)co_await response.collect_body();
+    });
+    ASSERT_EQ(destination.connections_.size(), 1U);
+    EXPECT_EQ(destination.connections_.front().selected_alpn_, "h2");
+}
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -999,6 +1024,18 @@ TEST(Ruvia, http_client_alias_without_a_fixed_origin_requires_an_address_validat
     });
     cookies.received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send;
     EXPECT_THROW(ruvia::http_client(attachment.loop(), cookies), std::invalid_argument);
+}
+
+TEST(Ruvia, http_client_base_url_rejects_path_without_authority) {
+    auto& io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loopback_only = std::make_shared<const ruvia::http_client_address_validator>([](const ruvia::ip_address& ip, std::uint16_t) {
+        return ip == *ruvia::ip_address::try_parse("127.0.0.1");
+    });
+    for (const auto url : {std::string_view("http:///"), std::string_view("https:///")}) {
+        EXPECT_THROW(ruvia::http_client(attachment.loop(), {.base_url_ = url}), std::invalid_argument);
+        EXPECT_THROW(ruvia::http_client(attachment.loop(), {.base_url_ = url, .address_validator_ = loopback_only}), std::invalid_argument);
+    }
 }
 
 TEST(Ruvia, http_client_dial_host_capitalization_preserves_dns_snapshot) {

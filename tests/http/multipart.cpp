@@ -251,7 +251,10 @@ TEST(Ruvia, multipart_part_header_rejects_ambiguous_header_blocks) {
             " Content-Disposition: form-data; name=field", "Content-Disposition : form-data; name=field",
             "Content-Disposition: form-data; name=field\r\n"
             "Content-Type: text/plain\r\n"
-            "Content-Type: application/json"}) {
+            "Content-Type: application/json",
+            "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (unterminated",
+            "Content-Disposition: form-data; name=field\r\nContent-Type: text/pl (not token text) ain",
+            "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (comment); CHARSET=ascii"}) {
         std::string body = "--BOUNDARY\r\n";
         body.append(invalid);
         body.append("\r\n\r\nvalue\r\n--BOUNDARY--\r\n");
@@ -760,6 +763,38 @@ TEST(Ruvia, multipart_part_fields_unfold_mime_continuations) {
         EXPECT_EQ(moved[0].content_type(), types[0]);
         EXPECT_EQ(moved[1].content_type(), types[1]);
     }
+}
+
+TEST(Ruvia, multipart_part_content_type_allows_mime_spacing_and_comments) {
+    constexpr std::string_view content_type = R"mime(text (payload; ignored) / plain; charset (nested (comment \))) = "utf-8"; profile="(literal;value)")mime";
+    std::string wire = "--abc\r\nContent-Disposition: form-data; name=note\r\nContent-Type: ";
+    wire.append(content_type);
+    wire.append("\r\n\r\nhello\r\n--abc--\r\n");
+
+    const auto parsed = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), 1U);
+    EXPECT_EQ(parts->front().content_type(), content_type);
+    EXPECT_EQ(parts->front().body(), "hello");
+
+    ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc")});
+    std::string body;
+    for (const char& byte : wire) {
+        parser.feed(std::string_view(&byte, 1));
+        for (;;) {
+            const auto result = parser.poll();
+            if (const auto* part = result.get_if<ruvia::multipart_stream_part>()) {
+                EXPECT_EQ(part->content_type(), content_type);
+                body.append(part->body());
+                continue;
+            }
+            ASSERT_TRUE(result.holds<ruvia::decode_need_input>() || result.holds<ruvia::decode_complete>());
+            break;
+        }
+    }
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+    EXPECT_EQ(body, "hello");
 }
 
 TEST(Ruvia, multipart_unfolding_preserves_wire_limits_and_field_validation) {

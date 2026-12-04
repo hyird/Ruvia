@@ -233,6 +233,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"chr", 0, 0b1},
     pg_function_parameter_casts{"concat", pg_every_argument, 0},
     pg_function_parameter_casts{"concat_ws", pg_after_first_argument, 0},
+    pg_function_parameter_casts{"count", pg_every_argument, 0},
     pg_function_parameter_casts{"format", pg_after_first_argument, 0},
     pg_function_parameter_casts{"json_agg", pg_every_argument, 0},
     pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
@@ -310,6 +311,30 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         default:
             return pg_parameter_cast::context;
     }
+}
+
+[[nodiscard]] bool is_comparison_operator(db_binary_operator op) noexcept {
+    switch (op) {
+        case db_binary_operator::equal:
+        case db_binary_operator::not_equal:
+        case db_binary_operator::less:
+        case db_binary_operator::less_equal:
+        case db_binary_operator::greater:
+        case db_binary_operator::greater_equal:
+        case db_binary_operator::is_distinct_from:
+        case db_binary_operator::is_not_distinct_from:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool is_numeric_or_null_value(const db_query_node& node) noexcept {
+    if (node.kind_ != db_node_kind::value) {
+        return false;
+    }
+    const auto type = node.value_.type();
+    return type == db_value_type::signed_value || type == db_value_type::unsigned_value || type == db_value_type::double_ || type == db_value_type::null;
 }
 
 // A bound non-NULL value: it has no SQL type until a cast or its context gives one.
@@ -826,9 +851,9 @@ private:
         });
     }
     template <class range_type>
-    void expressions(const db_query_storage& s, const range_type& range, std::size_t depth, bool aliases = false) {
+    void expressions(const db_query_storage& s, const range_type& range, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context) {
         separated(range, [&](std::size_t index) {
-            expr(s, index, depth, aliases);
+            expr(s, index, depth, aliases, cast);
         });
     }
     void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth) {
@@ -1136,15 +1161,21 @@ private:
                 output_.sql_ += ')';
                 break;
             }
-            case db_node_kind::between:
+            case db_node_kind::between: {
+                const auto operand_cast = output_.pg() && mode_ == db_parameter_mode::bound && std::ranges::all_of(n.args_, [&](auto arg) {
+                    return is_numeric_or_null_value(s.nodes_[arg]);
+                })
+                    ? pg_parameter_cast::value_category
+                    : pg_parameter_cast::context;
                 output_.sql_ += '(';
-                child_value(n.args_[0]);
+                expr(s, n.args_[0], depth + 1, false, operand_cast);
                 output_.sql_ += n.flag_ ? " NOT BETWEEN " : " BETWEEN ";
-                child_value(n.args_[1]);
+                expr(s, n.args_[1], depth + 1, false, operand_cast);
                 output_.sql_ += " AND ";
-                child_value(n.args_[2]);
+                expr(s, n.args_[2], depth + 1, false, operand_cast);
                 output_.sql_ += ')';
                 break;
+            }
             case db_node_kind::tuple:
             case db_node_kind::list:
             case db_node_kind::array:
@@ -1157,7 +1188,7 @@ private:
                     }
                     output_.sql_ += n.kind_ == db_node_kind::tuple ? "ROW(" : "(";
                 }
-                expressions(s, n.args_, depth + 1);
+                expressions(s, n.args_, depth + 1, false, n.kind_ == db_node_kind::list ? cast : pg_parameter_cast::context);
                 output_.sql_ += n.kind_ == db_node_kind::array ? ']' : ')';
                 break;
             case db_node_kind::any:
@@ -1328,7 +1359,8 @@ private:
         }
         const auto& left = s.nodes_.at(n.left_);
         const auto& right = s.nodes_.at(n.right_);
-        if ((n.binary_ == db_binary_operator::in || n.binary_ == db_binary_operator::not_in) && right.kind_ == db_node_kind::list && right.args_.empty()) {
+        const bool membership = n.binary_ == db_binary_operator::in || n.binary_ == db_binary_operator::not_in;
+        if (membership && right.kind_ == db_node_kind::list && right.args_.empty()) {
             output_.sql_ += n.binary_ == db_binary_operator::in ? "FALSE" : "TRUE";
             return;
         }
@@ -1355,6 +1387,15 @@ private:
                 left_cast = pg_operator_operand_cast(left, operand_cast);
                 right_cast = pg_operator_operand_cast(right, operand_cast);
             }
+            // Without a typed operand PostgreSQL otherwise compares text, e.g.
+            // "2" sorts after "10". Leave columns and nonnumeric inputs to SQL.
+            if (mode_ == db_parameter_mode::bound && is_numeric_or_null_value(left) &&
+                ((is_comparison_operator(n.binary_) && is_numeric_or_null_value(right)) ||
+                    (membership && right.kind_ == db_node_kind::list && std::ranges::all_of(right.args_, [&](auto arg) {
+                return is_numeric_or_null_value(s.nodes_[arg]);
+            })))) {
+                left_cast = right_cast = pg_parameter_cast::value_category;
+            }
             // jsonb -> n, ->> n and - n index arrays with int4 only; untyped,
             // an integer would be read as a text key.
             if (n.binary_ == db_binary_operator::json_get || n.binary_ == db_binary_operator::json_get_text || n.binary_ == db_binary_operator::json_delete) {
@@ -1363,7 +1404,7 @@ private:
         }
         expr(s, n.left_, depth, false, left_cast);
         const auto token = output_.binary_operator_token(n.binary_);
-        if ((n.binary_ == db_binary_operator::in || n.binary_ == db_binary_operator::not_in) && right.kind_ != db_node_kind::list && right.kind_ != db_node_kind::subquery) {
+        if (membership && right.kind_ != db_node_kind::list && right.kind_ != db_node_kind::subquery) {
             throw std::invalid_argument("IN requires a list or a subquery");
         }
         output_.sql_ += ' ';

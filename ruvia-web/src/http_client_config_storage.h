@@ -70,8 +70,8 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
         throw std::invalid_argument("HTTP client base_url must be an http(s) origin");
     }
     url.remove_prefix(tls ? 8 : 7);
-    const http_client_origin_spec spec{.scheme_ = tls ? http_scheme::https : http_scheme::http, .origin_ = std::nullopt};
-    const auto scheme = spec.scheme_;
+    http_client_origin_spec result{.scheme_ = tls ? http_scheme::https : http_scheme::http, .origin_ = std::nullopt};
+    const auto scheme = result.scheme_;
     if (url.empty()) {
         // An egress alias without a fixed origin: every destination comes
         // from a request, so the dial addresses (Alt-Svc alternatives included)
@@ -85,20 +85,15 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
         if (config.tls_.server_name_) {
             throw std::invalid_argument("HTTP client alias without a fixed origin takes each TLS server name from its request");
         }
-    }
-    if (url.ends_with('/')) {
-        url.remove_suffix(1);
-    }
-    std::optional<http_authority_view> authority;
-    if (!url.empty()) {
-        authority = parse_http_authority(url);
+    } else {
+        if (url.ends_with('/')) {
+            url.remove_suffix(1);
+        }
+        const auto authority = parse_http_authority(url);
         if (!authority || authority->host().empty() || authority->port_kind() == http_authority_port_kind::empty || authority->port() == 0 || url.find_first_of("/?#") != std::string_view::npos) {
             throw std::invalid_argument("HTTP client base_url must contain only a fixed origin or a scheme");
         }
-    }
-    auto result = spec;
-    if (authority) {
-        result.origin_ = http_origin_view(spec.scheme_, {.host_ = authority->host(), .port_ = authority->port()});
+        result.origin_.emplace(scheme, http_origin_options{.host_ = authority->host(), .port_ = authority->port()});
     }
     auto host = result.origin_ ? result.origin_->host() : std::string_view{};
     if (host.starts_with('[')) {

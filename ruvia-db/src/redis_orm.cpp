@@ -786,7 +786,6 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
         throw std::invalid_argument("Redis search offset and limit must fit in 64-bit signed range");
     }
     std::uint64_t limit = requested_limit;
-    bool count_only = false;
     switch (mode) {
         case redis_search_mode::rows:
             break;
@@ -794,7 +793,7 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
             limit = (std::min)(limit, std::uint64_t{1});
             break;
         case redis_search_mode::count:
-            count_only = true;
+            limit = 0;
             break;
         default:
             throw std::invalid_argument("invalid Redis search mode");
@@ -802,7 +801,7 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
     std::optional<std::string> sort_field_name;
     if (options.order_.has_value()) {
         const auto& order = *options.order_;
-        if (count_only) {
+        if (limit == 0) {
             compiler.validate_sort_field(order.column());
         } else {
             sort_field_name = compiler.sort_field(order.column());
@@ -828,7 +827,8 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
     args.push_back(detail::redis_index_name(mapping.prefix_));
     args.emplace_back(std::move(query));
     args.emplace_back("LIMIT");
-    if (count_only) {
+    // Redis Search accepts a count-only page only as LIMIT 0 0.
+    if (limit == 0) {
         args.emplace_back("0");
         args.emplace_back("0");
     } else {

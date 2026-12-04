@@ -309,6 +309,26 @@ using test_tagged_union = ruvia::tagged_variant<
     ruvia::tagged_case<"alpha", variant_alpha>,
     ruvia::tagged_case<"beta", variant_beta>>;
 
+RUVIA_MODEL(named_tag_entry,
+    RUVIA_REQUIRED_FIELD_NAME("kind", record_kind, ruvia::string),
+    RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)),
+    RUVIA_OPTIONAL_FIELD(title, ruvia::string));
+
+using named_tag_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"note😀", named_tag_entry>>;
+using empty_key_variant = ruvia::tagged_variant<"", ruvia::tagged_case<"alpha", variant_alpha>>;
+
+std::int32_t initial_rank_reads = 0;
+
+RUVIA_MODEL(ranked_entry,
+    RUVIA_REQUIRED_FIELD(title, ruvia::string),
+    RUVIA_OPTIONAL_FIELD(rank, std::int32_t, RUVIA_INITIAL(++initial_rank_reads)));
+
+using ranked_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"ranked", ranked_entry>>;
+
+RUVIA_MODEL(ranked_list,
+    RUVIA_REQUIRED_FIELD(items, ruvia::array<ranked_variant>),
+    RUVIA_REQUIRED_FIELD(total, std::int32_t));
+
 }  // namespace
 
 TEST(Ruvia, model_decimal_scale_overflow_uint64_bounds_tagged_variant_self_move_and_rfc3339_year_bounds) {
@@ -334,4 +354,103 @@ TEST(Ruvia, model_decimal_scale_overflow_uint64_bounds_tagged_variant_self_move_
 
     EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{10000}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{-1}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
+}
+
+TEST(RuviaHttpModel, tagged_variant_roundtrips_declared_and_empty_discriminator_keys) {
+    std::string source = R"({"kind":"note\uD83D\uDE00","title":"会议记录","limit":null})";
+    auto parsed = ruvia::parse_json_borrowed<named_tag_variant>(source, {.reject_unknown_fields_ = true});
+    ASSERT_TRUE(parsed.has_value());
+    auto borrowed = std::move(parsed).take_value();
+    const auto& entry = borrowed.get<named_tag_entry>();
+    EXPECT_EQ(entry.get<"record_kind">().view(), "note😀");
+    ASSERT_TRUE(entry.get<"title">().has_value());
+    EXPECT_EQ(entry.get<"title">()->view(), "会议记录");
+    EXPECT_TRUE(entry.is_present<"limit">());
+    EXPECT_TRUE(entry.is_null<"limit">());
+
+    auto owned = borrowed.clone();
+    source.replace(source.find("会议记录"), std::string_view("会议记录").size(), "会议纪要");
+    EXPECT_EQ(owned.get<named_tag_entry>().get<"title">()->view(), "会议记录");
+    const auto json = ruvia::to_json(owned);
+    EXPECT_EQ(json, R"({"kind":"note😀","limit":null,"title":"会议记录"})");
+    std::string appended;
+    ruvia::append_json(appended, owned);
+    EXPECT_EQ(appended, json);
+    const auto roundtrip = ruvia::parse_json<named_tag_variant>(json);
+    ASSERT_TRUE(roundtrip.has_value());
+    EXPECT_EQ(roundtrip.value(), owned);
+
+    owned.get<named_tag_entry>().set<"record_kind">("wrong");
+    EXPECT_THROW((void)ruvia::to_json(owned), std::invalid_argument);
+
+    const auto missing = ruvia::parse_json<named_tag_variant>(R"({"kind":"note😀"})");
+    ASSERT_TRUE(missing.has_value());
+    const auto& defaulted = missing.value().get<named_tag_entry>();
+    EXPECT_FALSE(defaulted.is_present<"limit">());
+    EXPECT_EQ(defaulted.get<"limit">(), 7);
+    EXPECT_FALSE(defaulted.has_value<"title">());
+
+    constexpr std::string_view empty_key_json = R"({"":"alpha","text":"note"})";
+    const auto empty_key = ruvia::parse_json<empty_key_variant>(empty_key_json, {.reject_unknown_fields_ = true});
+    ASSERT_TRUE(empty_key.has_value());
+    EXPECT_EQ(ruvia::to_json(empty_key.value()), empty_key_json);
+}
+
+TEST(RuviaHttpModel, tagged_variant_rejects_invalid_discriminator_without_constructing_branch) {
+    initial_rank_reads = 0;
+    for (const auto& [source, code] : {
+             std::pair{"{}", "required"},
+             std::pair{R"({"kind":"ranked","kind":"ranked"})", "duplicate"},
+             std::pair{R"({"kind":42})", "invalid_type"},
+             std::pair{R"({"kind":"other"})", "one_of"},
+         }) {
+        const auto result = ruvia::parse_json<ranked_variant>(source);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+        ASSERT_EQ(result.error().issues().size(), 1U);
+        EXPECT_EQ(result.error().issues().front().field(), "kind");
+        EXPECT_EQ(result.error().issues().front().code(), code);
+    }
+
+    const auto nested = ruvia::parse_json<ranked_list>(R"({"items":[{"kind":"other"},{"kind":42}],"total":"invalid"})");
+    ASSERT_FALSE(nested.has_value());
+    const auto& issues = nested.error().issues();
+    ASSERT_EQ(issues.size(), 3U);
+    EXPECT_EQ(issues[0].field(), "items[0].kind");
+    EXPECT_EQ(issues[1].field(), "items[1].kind");
+    EXPECT_EQ(issues[2].field(), "total");
+    EXPECT_EQ(initial_rank_reads, 0);
+}
+
+TEST(RuviaHttpModel, json_document_value_categories_preserve_the_same_token_and_ownership_contract) {
+    const std::string token = R"({"count":18446744073709551615,"title":"\uD83D\uDE00"})";
+    const std::string input = " \t" + token + " \r\n";
+    std::string moved_input = input;
+    const auto* const transferred_buffer = moved_input.data();
+    auto parsed = ruvia::parse_json<ruvia::json_object>(std::move(moved_input));
+    ASSERT_TRUE(parsed.has_value());
+    auto moved = std::move(parsed).take_value();
+    const auto owned = ruvia::parse_json<ruvia::json_object>(input);
+    ASSERT_TRUE(owned.has_value());
+    const auto borrowed = ruvia::parse_json_borrowed<ruvia::json_object>(input);
+    ASSERT_TRUE(borrowed.has_value());
+    EXPECT_EQ(ruvia::to_json(moved), token);
+    EXPECT_EQ(moved, owned.value());
+    EXPECT_EQ(moved, borrowed.value());
+    EXPECT_EQ(moved.view().data(), transferred_buffer);
+    EXPECT_EQ(borrowed.value().view().data(), input.data() + 2);
+    EXPECT_EQ(moved.get<std::uint64_t>("count").take_value(), (std::numeric_limits<std::uint64_t>::max)());
+    const auto title = moved.get<ruvia::string>("title").take_value();
+    ASSERT_TRUE(title.has_value());
+    EXPECT_EQ(title->view(), "😀");
+    EXPECT_EQ(std::move(moved).take_string(), token);
+    EXPECT_EQ(moved.view(), "{}");
+
+    constexpr ruvia::model_parse_options no_representation{.max_representation_bytes_ = 0};
+    EXPECT_FALSE(ruvia::parse_json<ruvia::json_object>(input, no_representation).has_value());
+    EXPECT_FALSE(ruvia::parse_json<ruvia::json_object>(std::string(input), no_representation).has_value());
+
+    const auto scalar = ruvia::parse_json<ruvia::json_value>(std::string(" \t-0.0e1\n"));
+    ASSERT_TRUE(scalar.has_value());
+    EXPECT_EQ(ruvia::to_json(scalar.value()), "-0.0e1");
 }

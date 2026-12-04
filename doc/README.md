@@ -26,7 +26,7 @@
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`（`ruvia::core` PUBLIC） | 构建 `ruvia::core` |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
 | `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
-| `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头；开启任一 DB/Redis 驱动自动启用；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动） |
+| `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头）；开启任一 DB/Redis 驱动即构建此组件，不改写该缓存开关；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2` | 启用 nghttp2 会话与 HTTP/2 公开 API；与 `RUVIA_ENABLE_HTTP3` 相互独立 |
@@ -83,7 +83,7 @@ target_link_libraries(my_web_service PRIVATE ruvia::web)
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 
-控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前的静态初始化阶段自动注册路由。如果将控制器拆分为独立的 `STATIC_LIBRARY` 或 `OBJECT_LIBRARY`，普通 `target_link_libraries` 可能会因可执行文件未直接引用控制器符号而丢弃目标文件。`ruviaConfig.cmake` 在找到 `web` 组件时提供了 `ruvia_link_controllers` 辅助函数：
+控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前的静态初始化阶段自动注册路由。若可执行文件未直接引用控制器符号，普通链接可能丢弃静态库中的控制器目标文件。找到 `web` 组件后，可用 `ruvia_link_controllers` 链接静态库或对象库中的控制器，并保留它们的链接依赖：
 
 ```cmake
 add_library(user_controllers STATIC src/user_controller.cpp)

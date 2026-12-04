@@ -551,14 +551,23 @@ namespace detail {
 
 template <typename t_type>
 void channel_state<t_type>::grant_send_waiters() noexcept {
-    while (send_waiters_.front() != nullptr && std::holds_alternative<channel_open>(lifecycle_)) {
+    while (auto* waiter = send_waiters_.front()) {
+        if (!std::holds_alternative<channel_open>(lifecycle_)) {
+            return;
+        }
+        // The sender's timer or stop callback may not have run yet. An
+        // expired or cancelled wait cannot claim newly available capacity.
+        if (const auto ended = waiter->bounds_.ended()) {
+            (void)send_waiters_.remove(*waiter);
+            waiter->complete_locked({waiter->send_status(*ended), nullptr});
+            continue;
+        }
         auto* slot = reserve_node();
         if (slot == nullptr) {
             return;
         }
-        auto& waiter = *send_waiters_.front();
-        (void)send_waiters_.remove(waiter);
-        waiter.complete_locked({channel_send_status::sent, slot});
+        (void)send_waiters_.remove(*waiter);
+        waiter->complete_locked({channel_send_status::sent, slot});
     }
 }
 

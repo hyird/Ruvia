@@ -396,6 +396,7 @@ void clear_route_overrides(http_client_request_options& options) noexcept {
     options.dial_host_.reset();
     options.dial_port_.reset();
     options.server_name_.reset();
+    options.versions_.reset();
 }
 
 }  // namespace

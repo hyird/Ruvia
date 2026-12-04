@@ -166,7 +166,7 @@ public:
 
 private:
     void record_failure(std::exception_ptr failure) noexcept;
-    void publish(document_root_snapshot next) noexcept;
+    [[nodiscard]] bool try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept;
 
     std::filesystem::path root_;
     timeout_duration interval_;
@@ -174,7 +174,6 @@ private:
     static_root_resident_options resident_;
     mutable std::mutex snapshot_mutex_;
     document_root_snapshot current_;
-    std::mutex refresh_mutex_;
     std::atomic<std::uint64_t> generation_{1};
     std::atomic<std::size_t> failures_{0};
 };

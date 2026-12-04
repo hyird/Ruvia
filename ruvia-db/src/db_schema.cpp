@@ -275,6 +275,10 @@ void append_constraint_core(std::string& sql, std::string_view name, db_constrai
     if (kind == db_constraint_kind::foreign_key && columns.size() != referenced_columns.size()) {
         throw std::invalid_argument("foreign key column counts differ");
     }
+    if (kind == db_constraint_kind::foreign_key && driver == db_driver::mariadb && (on_delete == db_referential_action::set_default || on_update == db_referential_action::set_default)) {
+        // InnoDB accepts this syntax but silently drops the requested action.
+        throw std::invalid_argument("MariaDB foreign keys do not support SET DEFAULT");
+    }
     if (name.empty()) {
         throw std::invalid_argument("constraint name is required");
     }

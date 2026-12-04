@@ -481,6 +481,48 @@ TEST(Ruvia, db_repository_relation_query_reports_missing_mapped_columns_as_conve
     });
 }
 
+TEST(Ruvia, db_repository_raw_and_entities_pages_roots_and_keeps_all_joined_rows) {
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<peer_type::postgres_reply>{{
+                                                                                               .columns_ = {"id", "__ruvia_column_0", "__ruvia_column_1"},
+                                                                                               .values_ = {{"42", "101", "42"}, {"42", "102", "42"}},
+                                                                                           }});
+    repository_runtime runtime;
+    db_client client(runtime.attachment_.loop(), peer.config());
+    test::drive_backend_client(runtime.attachment_, client, [](db_client& connected) -> task<void> {
+        auto builder = connected.db().repository<parent>().query_builder("p");
+        builder.left_join_and_select("children", "c")
+            .where(parent::column<"id">() >= 7)
+            .order_by(db_expr::column("id", "c").asc(db_nulls_order::last))
+            .offset(3)
+            .limit(2);
+        const auto [entities, raw] = co_await builder.get_raw_and_entities();
+        EXPECT_EQ(entities.size(), std::size_t{1});
+        EXPECT_EQ(raw.size(), std::size_t{2});
+        if (entities.size() == 1) {
+            EXPECT_EQ(entities[0].get<"id">(), 42);
+            EXPECT_TRUE(entities[0].is_set<"children">());
+            if (entities[0].is_set<"children">()) {
+                const auto& children = entities[0].get<"children">();
+                EXPECT_EQ(children.size(), std::size_t{2});
+                if (children.size() == 2) {
+                    EXPECT_EQ(children[0].get<"id">(), 101);
+                    EXPECT_EQ(children[1].get<"id">(), 102);
+                }
+            }
+        }
+        if (raw.size() == 2) {
+            EXPECT_EQ(raw[0]["__ruvia_column_0"].value(), "101");
+            EXPECT_EQ(raw[1]["__ruvia_column_0"].value(), "102");
+        }
+    });
+    const auto parses = peer.postgres_parses();
+    ASSERT_EQ(parses.size(), std::size_t{1});
+    EXPECT_NE(parses[0].sql_.find(R"("row_number"() OVER (PARTITION BY "p"."id" ORDER BY "c"."id" ASC NULLS LAST))"), std::string::npos);
+    EXPECT_NE(parses[0].sql_.find(" LIMIT $5 OFFSET $6"), std::string::npos);
+    EXPECT_EQ(parses[0].parameter_values_, (std::vector<std::optional<std::string>>{"7", "1", "7", "1", "2", "3"}));
+}
+
 TEST(Ruvia, db_repository_relation_joins_validate_source_and_target_aliases) {
     repository_runtime runtime;
     test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {

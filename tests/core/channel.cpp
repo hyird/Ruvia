@@ -726,6 +726,57 @@ ruvia::task<void> verify_send_wait_admission(ruvia::worker_ref worker_value, boo
     success = values[0] == 1 && values[1] == 2 && values[2] == 3 && second == ruvia::channel_send_status::sent && third == ruvia::channel_send_status::sent;
 }
 
+ruvia::task<void> verify_send_wait_expires_before_capacity_is_released(ruvia::worker_ref worker_value) {
+    using value_type = std::unique_ptr<int>;
+    using ruvia::channel_send_status;
+    constexpr auto timeout = std::chrono::milliseconds(50);
+    auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 1});
+    if (!sender.send(std::make_unique<int>(1)).accepted()) {
+        ADD_FAILURE() << "could not fill the channel";
+        co_return;
+    }
+    std::optional<ruvia::channel_send_result<value_type>> expired;
+    std::optional<channel_send_status> next_status;
+    ruvia::task_scope scope(worker_value);
+    scope.spawn([](ruvia::channel_sender<value_type> s, auto& result, auto delay) -> ruvia::task<void> {
+        result.emplace(co_await s.send_wait(std::make_unique<int>(2), {.timeout_ = delay}));
+    }(sender, expired, timeout));
+    scope.spawn([](ruvia::channel_sender<value_type> s, auto& status) -> ruvia::task<void> {
+        status = (co_await s.send_wait(std::make_unique<int>(3))).status();
+    }(sender, next_status));
+    EXPECT_FALSE(expired.has_value());
+    EXPECT_FALSE(next_status.has_value());
+
+    // Release capacity in this turn after the deadline, before the worker
+    // can dispatch the expired sender's timer.
+    std::this_thread::sleep_for(timeout);
+    const auto first = co_await receiver.receive();
+    const auto second = co_await receiver.receive({.timeout_ = std::chrono::seconds(1)});
+    sender.close();
+    co_await scope.join();
+    const auto closed = co_await receiver.receive();
+
+    EXPECT_EQ(first.status(), ruvia::wait_status::value);
+    if (first.has_value()) {
+        EXPECT_EQ(*first.value(), 1);
+    }
+    EXPECT_EQ(second.status(), ruvia::wait_status::value);
+    if (second.has_value()) {
+        EXPECT_EQ(*second.value(), 3);
+    }
+    EXPECT_EQ(next_status, channel_send_status::sent);
+    EXPECT_EQ(closed.status(), ruvia::wait_status::closed);
+    if (!expired || expired->status() != channel_send_status::timed_out) {
+        ADD_FAILURE() << "pending send did not time out";
+        co_return;
+    }
+    auto returned = std::move(*expired).take_rejected();
+    EXPECT_NE(returned, nullptr);
+    if (returned != nullptr) {
+        EXPECT_EQ(*returned, 2);
+    }
+}
+
 ruvia::task<void> verify_send_wait_survives_payload_move_failure(ruvia::worker_ref worker_value) {
     auto [sender, receiver] = ruvia::make_channel<throwing_move>(worker_value, {.capacity_ = 1});
     auto operation = sender.send_wait(throwing_move(42));
@@ -971,6 +1022,13 @@ TEST(Ruvia, ChannelSendWaitWaitsForSpaceAndReturnsUndeliveredValues) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_admission(worker_value, admission), ruvia::test::channel_tests::verify_send_wait_returns_undelivered_values(worker_value, undelivered));
     EXPECT_TRUE(admission);
     EXPECT_TRUE(undelivered);
+}
+
+TEST(Ruvia, ChannelSendWaitExpiresBeforeCapacityIsReleased) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_expires_before_capacity_is_released(loop.worker()));
 }
 
 TEST(Ruvia, ChannelSendWaitKeepsChannelAfterFailedMove) {

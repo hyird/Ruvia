@@ -603,6 +603,23 @@ TEST(Ruvia, db_schema_constraints_cover_actions_deferred_not_valid_and_rejection
     }));
 }
 
+TEST(Ruvia, db_schema_mariadb_rejects_foreign_key_set_default) {
+    using ruvia::db_referential_action;
+    const db_schema_column column{.name_ = "parent_id", .type_ = {.data_type_ = db_data_type::big_int}, .default_value_ = db_expr::value(42)};
+    db_schema_constraint foreign_key{.name_ = "child_parent_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "parents", .referenced_columns_ = {"id"}, .on_delete_ = db_referential_action::set_default};
+    db_schema schema({.driver_ = db_driver::mariadb});
+    EXPECT_THROW(schema.create_table({.name_ = "children", .columns_ = {column}, .constraints_ = {foreign_key}}), std::invalid_argument);
+    foreign_key.on_delete_ = db_referential_action::restrict;
+    foreign_key.on_update_ = db_referential_action::set_default;
+    EXPECT_THROW(schema.add_constraint("children", foreign_key), std::invalid_argument);
+    foreign_key.on_update_ = db_referential_action::cascade;
+    schema.create_table({.name_ = "children", .columns_ = {column}, .constraints_ = {foreign_key}});
+    const auto migrations = schema.compile("children_foreign_key");
+    ASSERT_EQ(migrations.size(), std::size_t{1});
+    EXPECT_NE(migrations[0].sql().find("DEFAULT 42"), std::string_view::npos);
+    EXPECT_NE(migrations[0].sql().find("ON DELETE RESTRICT ON UPDATE CASCADE"), std::string_view::npos);
+}
+
 TEST(Ruvia, db_schema_constructor_table_flags_and_compile_boundaries_are_checked) {
     EXPECT_TRUE(throws_on([&] {
         db_schema invalid({});

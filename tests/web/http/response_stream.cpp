@@ -1228,7 +1228,8 @@ TEST(Ruvia, abandoned_file_response_does_not_hold_the_worker) {
     std::error_code ignored;
     fs::remove_all(transfer_dir(), ignored);
     fs::create_directories(transfer_dir());
-    write_file(transfer_dir() / "large.bin", file_bytes(4 * 1024 * 1024, 'a'));
+    const auto contents = file_bytes(4 * 1024 * 1024, 'a');
+    write_file(transfer_dir() / "large.bin", contents);
 
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io);
@@ -1249,6 +1250,11 @@ TEST(Ruvia, abandoned_file_response_does_not_hold_the_worker) {
     if (responses.size() == 1) {
         EXPECT_EQ(responses.front().body_, std::string("between"));
     }
+    const auto resumed = exchange(io, server.endpoint(), get("/file-transfer/large", "Range: bytes=100000-299999\r\nConnection: close\r\n"));
+    const auto resumed_responses = split_responses(resumed, {false});
+    ASSERT_EQ(resumed_responses.size(), 1U);
+    EXPECT_EQ(resumed_responses.front().status_, "206");
+    EXPECT_TRUE(resumed_responses.front().body_ == std::string_view(contents).substr(100000, 200000));
     server.finish();
     fs::remove_all(transfer_dir(), ignored);
 }

@@ -114,24 +114,90 @@ private:
     std::size_t size_ = 0;
 };
 
-[[nodiscard]] inline bool http_valid_mime_media_type(std::string_view value) noexcept {
-    const auto parameters = http_find_unquoted_delimiter(value, 0, ';');
-    const auto media_type = http_trim_ows(value.substr(0, parameters));
-    const auto slash = media_type.find('/');
-    if (slash == std::string_view::npos || media_type.find('/', slash + 1) != std::string_view::npos) {
+// MIME part Content-Type allows RFC 822 whitespace and comments between
+// lexical tokens. The enclosing HTTP Content-Type uses different syntax.
+[[nodiscard]] bool http_consume_mime_spacing(std::string_view& input) noexcept {
+    while (!input.empty()) {
+        const auto byte = input.front();
+        if (is_http_ows_char(byte)) {
+            input.remove_prefix(1);
+        } else if (byte == '(') {
+            input.remove_prefix(1);
+            std::size_t depth = 1;
+            while (depth != 0) {
+                if (input.empty()) {
+                    return false;
+                }
+                const auto comment_byte = input.front();
+                input.remove_prefix(1);
+                if (comment_byte == '\\') {
+                    if (input.empty()) {
+                        return false;
+                    }
+                    input.remove_prefix(1);
+                } else if (comment_byte == '(') {
+                    ++depth;
+                } else if (comment_byte == ')') {
+                    --depth;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::string_view http_consume_mime_token(std::string_view& input) noexcept {
+    const auto end = std::ranges::find_if_not(input, http_mime_token_char);
+    const auto token = input.substr(0, static_cast<std::size_t>(end - input.begin()));
+    input.remove_prefix(token.size());
+    return token;
+}
+
+[[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept {
+    const auto consume_separator = [&value](char separator) noexcept {
+        if (!http_consume_mime_spacing(value) || value.empty() || value.front() != separator) {
+            return false;
+        }
+        value.remove_prefix(1);
+        return http_consume_mime_spacing(value);
+    };
+    if (!http_consume_mime_spacing(value)) {
         return false;
     }
-    const auto type = media_type.substr(0, slash);
-    const auto subtype = media_type.substr(slash + 1);
-    if (type == "*" || subtype == "*" || !std::ranges::all_of(type, http_mime_token_char) || !std::ranges::all_of(subtype, http_mime_token_char) || type.empty() || subtype.empty()) {
+    const auto type = http_consume_mime_token(value);
+    if (type.empty() || type == "*" || !consume_separator('/')) {
         return false;
     }
+    const auto subtype = http_consume_mime_token(value);
+    if (subtype.empty() || subtype == "*") {
+        return false;
+    }
+
     http_mime_parameter_names parameter_names;
-    return http_all_parameters(value, [&parameter_names](std::string_view parameter) noexcept {
-        std::string_view name;
-        std::string_view parameter_value;
-        return http_parse_mime_parameter(parameter, name, parameter_value, false) && parameter_names.record(name);
-    });
+    while (http_consume_mime_spacing(value)) {
+        if (value.empty()) {
+            return true;
+        }
+        if (!consume_separator(';')) {
+            return false;
+        }
+        const auto name = http_consume_mime_token(value);
+        if (name.empty() || !parameter_names.record(name) || !consume_separator('=')) {
+            return false;
+        }
+        if (value.starts_with('"')) {
+            const auto quoted_bytes = http_quoted_string_size(value);
+            if (quoted_bytes == 0) {
+                return false;
+            }
+            value.remove_prefix(quoted_bytes);
+        } else if (http_consume_mime_token(value).empty()) {
+            return false;
+        }
+    }
+    return false;
 }
 
 // The multipart state machine: find the next delimiter, read one part's header

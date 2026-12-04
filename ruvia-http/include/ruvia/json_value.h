@@ -458,6 +458,20 @@ private:
     bool spilled_{false};
 };
 
+[[nodiscard]] inline std::optional<std::string_view> consume_json_view_token(std::string_view& input, std::size_t depth, bool require_object, json_parse_budget& budget) {
+    auto remaining = input;
+    skip_json_whitespace(remaining);
+    if (require_object && (remaining.empty() || remaining.front() != '{')) {
+        return std::nullopt;
+    }
+    const auto start = remaining;
+    if (!budget.skip_value(remaining, depth)) {
+        return std::nullopt;
+    }
+    input = remaining;
+    return start.substr(0, start.size() - remaining.size());
+}
+
 template <typename view_type>
 [[nodiscard]] std::optional<view_type> parse_json_view_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, bool require_object, json_parse_budget& budget);
 
@@ -557,6 +571,7 @@ public:
 protected:
     friend struct model_value_factory;
     friend struct model_value_rebind_access;
+    friend struct owned_json_document_parser;
     template <typename view_type>
     friend std::optional<view_type> parse_json_view_value(std::string_view&, std::size_t, model_string_storage, bool, json_parse_budget&);
 
@@ -793,23 +808,18 @@ template <typename visitor_type>
 template <typename view_type>
 [[nodiscard]] std::optional<view_type> parse_json_view_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, bool require_object, json_parse_budget& budget) {
     auto remaining = input;
-    skip_json_whitespace(remaining);
-    if (require_object && (remaining.empty() || remaining.front() != '{')) {
+    const auto token = consume_json_view_token(remaining, depth, require_object, budget);
+    if (!token) {
         return std::nullopt;
     }
-    const auto start = remaining;
-    if (!budget.skip_value(remaining, depth)) {
-        return std::nullopt;
-    }
-    const auto token = start.substr(0, start.size() - remaining.size());
     view_type value;
     if (string_storage == model_string_storage::owned) {
-        if (!budget.consume_owned_text(token.size())) {
+        if (!budget.consume_owned_text(token->size())) {
             return std::nullopt;
         }
-        value.assign_owned(token);
+        value.assign_owned(*token);
     } else {
-        value.storage_.assign_borrowed(token);
+        value.storage_.assign_borrowed(*token);
     }
     input = remaining;
     return value;
@@ -1163,6 +1173,9 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
     } else if constexpr (is_schema_json_leaf<field_type>) {
         auto parsed_value = json_schema_field_codec<field_type>::parse(remaining, depth, string_storage, budget, element_had_issue);
         if (!parsed_value.has_value()) {
+            if (element_had_issue != nullptr && *element_had_issue) {
+                input = remaining;
+            }
             return std::nullopt;
         }
         input = remaining;
@@ -1181,7 +1194,7 @@ template <typename t_type>
     bool element_had_issue = false;
     auto value = parse_json_value<t_type>(input, 0, string_storage, budget, issues != nullptr ? &element_had_issue : nullptr);
     skip_json_whitespace(input);
-    if (!value || !input.empty() || budget.exhausted()) {
+    if (!input.empty() || budget.exhausted()) {
         return std::nullopt;
     }
     if (had_recorded_issues != nullptr) {
@@ -1269,10 +1282,35 @@ void append_json(std::string& output, const json_object& value);
 [[nodiscard]] std::string to_json(const json_value& value);
 [[nodiscard]] std::string to_json(const json_object& value);
 
+namespace detail {
+
+struct owned_json_document_parser final {
+    template <typename token_type>
+    [[nodiscard]] static model_parse_result<token_type> parse(std::string&& body, model_parse_options options) {
+        json_parse_budget budget(options);
+        std::string_view remaining(body);
+        if (budget.consume_bytes(sizeof(token_type))) {
+            const auto token = consume_json_view_token(remaining, 0, is_ruvia_json_object<token_type>, budget);
+            skip_json_whitespace(remaining);
+            if (token && remaining.empty() && budget.consume_owned_text(token->size())) {
+                const auto start = static_cast<std::size_t>(token->data() - body.data());
+                body.resize(start + token->size());
+                body.erase(0, start);
+                token_type result;
+                result.storage_.assign_owned(std::move(body));
+                return model_parse_result<token_type>(std::move(result));
+            }
+        }
+        return model_parse_result<token_type>(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value"));
+    }
+};
+
+}  // namespace detail
+
 template <typename t_type, std::same_as<std::string> string_type>
     requires(detail::is_ruvia_json_value<t_type> || detail::is_ruvia_json_object<t_type>)
 [[nodiscard]] model_parse_result<t_type> parse_json(string_type&& body, model_parse_options options = {}) {
-    return t_type::parse(std::move(body), options);
+    return detail::owned_json_document_parser::parse<t_type>(std::move(body), options);
 }
 
 namespace detail {
