@@ -998,7 +998,7 @@ ins.insert_into("users", {"email", "name"})
 | | `tables_` | `borrowed_span<borrowed_text>` | `{}` | `OF` 目标（未限定的 FROM 名或别名） |
 | `db_order_term` | `expression_` | `db_expr` | `{}` | 排序表达式 |
 | | `direction_` | `order_direction` | `order_direction::asc` | 方向 |
-| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST` |
+| | `nulls_` | `db_nulls_order` | `db_nulls_order::default_` | `NULLS FIRST/LAST`；按排序表达式的值判定，引用投影别名时按投影值判定 |
 | `db_window_options` | `partition_by_` | `borrowed_span<db_expr>` | `{}` | `PARTITION BY` |
 | | `order_by_` | `borrowed_span<db_order_term>` | `{}` | `ORDER BY` |
 | | `frame_` | `std::optional<db_window_frame_options>` | `{}` | 帧子句 |
@@ -1095,7 +1095,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `static db_expr coalesce(argument_list<db_expr> args)` | `COALESCE` |
 | `static db_expr null_if(const db_expr& lhs, const db_expr& rhs)` | `NULLIF` |
 | `static db_expr greatest(argument_list<db_expr> args)` / `static db_expr least(argument_list<db_expr> args)` | `GREATEST` / `LEAST` |
-| `static db_expr case_when(argument_list<db_case_branch> branches, const db_expr& otherwise = {})` | `CASE WHEN ... ELSE ... END` |
+| `static db_expr case_when(argument_list<db_case_branch> branches, const db_expr& otherwise = {})` | `CASE WHEN ... ELSE ... END`；PostgreSQL 保留仅由数值绑定组成的结果分支的数值语义，不按文本比较或排序 |
 | `static db_expr aggregate(std::string_view function, argument_list<db_expr> args, bool distinct = false)` | 通用聚合（支持 `DISTINCT`；聚合内 `ORDER BY` 见 `pg_expr::ordered_aggregate`） |
 | `static db_expr count()` | `count(*)` |
 | `static db_expr count(const db_expr& arg, bool distinct = false)` | `count(arg)` |
@@ -2344,7 +2344,7 @@ co_await ruvia::redis(c).with_options({.timeout_ = std::chrono::seconds(2)}).pin
 
 | 场景 | 要求 | 违例 |
 | --- | --- | --- |
-| `redis_block_wait::indefinitely()`（`blpop` / `brpop` / `xread_group`） | 句柄的 `operation_options` 有有限 `timeout_` 或可停止的 `stop_token_`（请求句柄自带请求取消） | 调用处抛 `std::invalid_argument` |
+| `redis_block_wait::indefinitely()`（`blpop` / `brpop` / `xread` / `xread_group`） | 句柄的 `operation_options` 有有限 `timeout_` 或可停止的 `stop_token_`（请求句柄自带请求取消） | 调用处抛 `std::invalid_argument` |
 | 原始 `command()` 中的阻塞命令（`BLPOP`、`BRPOP`、`BRPOPLPUSH`、`BLMOVE`、`BLMPOP`、`BZMPOP`、`BZPOPMIN`、`BZPOPMAX`、含 `BLOCK` 的 `XREAD` / `XREADGROUP`） | 同上；自动走阻塞池 | 同上 |
 | `subscription()` | 同上 | 同上 |
 | pipeline 中的 `WAIT` / `WAITAOF` | 继承的选项有 `timeout_` 或可停止令牌 | 同上 |
@@ -2410,8 +2410,8 @@ if (batches) {
 }
 ```
 
-- **Streams 写入与管理**：类型化 Streams 入口只有 `xread_group`；`XADD`、`XGROUP`、`XACK` 及其他 Streams 命令经原始 `command()` 发送。
-- **XREADGROUP 选项**：未设 `block_` 时不发送 `BLOCK` 并走常规池；设置后走阻塞池；`std::nullopt` 结果表示服务端 nil（所有流都无条目）。
+- **Streams 写入与管理**：`xread`、`xread_group` 提供类型化读取；`XADD`、`XGROUP`、`XACK` 等写入与管理命令经原始 `command()` 发送。
+- **读取选项**：未设 `block_` 时走常规池；设置后发送 `BLOCK` 并走阻塞池。`std::nullopt` 表示服务端 nil。
 
 **Pub/Sub**
 
@@ -2487,12 +2487,12 @@ co_await client.shutdown();
 | `bool infinite() const noexcept` | 是否无限等待 |
 | `std::optional<std::chrono::milliseconds> duration() const noexcept` | 规范化的线上毫秒时长；`std::nullopt` 表示无限 |
 
-**`redis_stream_read_view`** —— `xread_group` 的一个流及其起始 ID（两者须非空）。
+**`redis_stream_read_view`** —— `xread` / `xread_group` 的一个流及起始 ID。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `stream_` | [`borrowed_text`](ruvia-http.md#api-borrowed-text-h) | `{}` | 流键 |
-| `id_` | `borrowed_text` | `{}` | 起始 ID，如 `">"` 读取新消息、`"0"` 重读待确认消息 |
+| `stream_` | [`borrowed_text`](ruvia-http.md#api-borrowed-text-h) | `{}` | 流键，可为空字符串 |
+| `id_` | `borrowed_text` | `{}` | 非空起始 ID，如 `xread` 的 `"0"` 或 `xread_group` 的 `">"` |
 
 **`enum class redis_xread_group_acknowledgement_policy : std::uint8_t`**
 
@@ -2989,7 +2989,8 @@ for (;;) {
 | `task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BLPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
 | `task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const` | 单键 `BRPOP` |
 | `task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const` | 多键 `BRPOP`；空列表抛 `std::invalid_argument`（`std::initializer_list<std::string_view>` 重载已删除） |
-| `task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const` | `XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS …`；`group` / `consumer` 为空、`streams` 为空或任一流键/ID 为空抛 `std::invalid_argument`；`std::nullopt` 为服务端 nil（`std::initializer_list<redis_stream_read_view>` 重载已删除） |
+| `task<std::optional<std::vector<redis_stream_read_result>>> xread(std::span<const redis_stream_read_view> streams, redis_xread_options options = {}) const` | `XREAD [COUNT n] [BLOCK ms] STREAMS …`；`streams` 为空或任一 ID 为空时抛 `std::invalid_argument`；`std::initializer_list<redis_stream_read_view>` 重载已删除 |
+| `task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const` | `XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS …`；除 `xread` 的约束外，`group` / `consumer` 须非空 |
 | `redis_pipeline pipeline() const` | 新建 pipeline，继承本句柄选项 |
 | `redis_transaction transaction() const` | 新建事务 batch |
 | `redis_subscription subscription() const` | 新建独占 Pub/Sub 连接（首次订阅时打开），绑定本句柄作用域、令牌与超时；无可停止令牌且无有限超时抛 `std::invalid_argument` |

@@ -174,11 +174,15 @@ private:
                 state->lifecycle_.template emplace<detail::one_shot_worker_stopping>();
                 state->wait_slot_.complete(wait_status::worker_stopping);
                 rejection = one_shot_complete_status::worker_stopping;
-            } else if (state->wait_slot_.occupied()) {
-                state->lifecycle_.template emplace<detail::one_shot_consumed>();
-                state->wait_slot_.complete(wait_result<std::monostate>::from_value(std::monostate{}));
             } else {
-                state->lifecycle_.template emplace<detail::one_shot_ready>();
+                // A late publication still belongs to the next wait.
+                state->wait_slot_.complete_ended_wait();
+                if (state->wait_slot_.occupied()) {
+                    state->lifecycle_.template emplace<detail::one_shot_consumed>();
+                    state->wait_slot_.complete(wait_result<std::monostate>::from_value(std::monostate{}));
+                } else {
+                    state->lifecycle_.template emplace<detail::one_shot_ready>();
+                }
             }
         }
         if (rejection) {

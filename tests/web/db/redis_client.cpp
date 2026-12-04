@@ -2169,10 +2169,11 @@ TEST(Ruvia, redis_result_types_support_zero_copy_take_and_reject_initializer_lis
 
 TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool) {
     using namespace std::chrono_literals;
-    const auto stream_reply = std::string(
-        "*2\r\n"
-        "*2\r\n$7\r\nstreamA\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nk\r\n$1\r\nv\r\n"
-        "*2\r\n$7\r\nstreamB\r\n*1\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+    const auto stream_reply = [](std::string_view first_key) {
+        return "*2\r\n*2\r\n" + redis_client_test::redis_bulk_reply(first_key) +
+            "*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nk\r\n$1\r\nv\r\n"
+            "*2\r\n$7\r\nstreamB\r\n*1\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nx\r\n$1\r\ny\r\n";
+    };
     const std::string info_all = "# Server\r\nredis_version:7.0.0\r\n";
     const std::string info_mem = "# Memory\r\nused_memory:1024\r\n";
 
@@ -2305,14 +2306,15 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     auto worker = ruvia::event_loop_attachment(io);
     two_pool_redis_peer peer(
         {
-            stream_reply,
+            stream_reply(""),
+            stream_reply(""),
             redis_client_test::redis_bulk_reply(info_all),
             redis_client_test::redis_bulk_reply(info_mem),
             redis_client_test::redis_bulk_reply(info_mem),
         },
         {
             "$-1\r\n",
-            stream_reply,
+            stream_reply("streamA"),
         });
     ruvia::redis_client client(worker.loop(), {
                                                   .host_ = "127.0.0.1",
@@ -2324,24 +2326,25 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
         const std::array<ruvia::redis_stream_read_view, 0> empty_streams{};
-        const std::array invalid_stream{ruvia::redis_stream_read_view{.stream_ = "", .id_ = "0"}};
         const std::array invalid_id{ruvia::redis_stream_read_view{.stream_ = "streamA", .id_ = ""}};
         EXPECT_THROW((void)redis.xread(empty_streams), std::invalid_argument);
-        EXPECT_THROW((void)redis.xread(invalid_stream), std::invalid_argument);
         EXPECT_THROW((void)redis.xread(invalid_id), std::invalid_argument);
+        EXPECT_THROW((void)redis.xread_group("group", "consumer", empty_streams), std::invalid_argument);
+        EXPECT_THROW((void)redis.xread_group("group", "consumer", invalid_id), std::invalid_argument);
 
         const std::array streams{
             ruvia::redis_stream_read_view{.stream_ = "streamA", .id_ = "0-0"},
             ruvia::redis_stream_read_view{.stream_ = "streamB", .id_ = "1-0"},
         };
 
-        // Non-blocking xread runs on the regular pool (connection 0).
-        const auto non_blocking = co_await redis.xread(streams, {.count_ = ruvia::redis_positive_count(5)});
+        // The empty string is a valid stream key on the regular pool.
+        const std::array non_blocking_streams{ruvia::redis_stream_read_view{.stream_ = "", .id_ = "0-0"}, streams[1]};
+        const auto non_blocking = co_await redis.xread(non_blocking_streams, {.count_ = ruvia::redis_positive_count(5)});
         EXPECT_TRUE(non_blocking.has_value());
         if (non_blocking.has_value()) {
             EXPECT_EQ(non_blocking->size(), std::size_t{2});
             if (non_blocking->size() == 2) {
-                EXPECT_EQ((*non_blocking)[0].stream(), "streamA");
+                EXPECT_TRUE((*non_blocking)[0].stream().empty());
                 EXPECT_EQ((*non_blocking)[0].entries().size(), std::size_t{1});
                 if (!(*non_blocking)[0].entries().empty()) {
                     EXPECT_EQ((*non_blocking)[0].entries()[0].id(), "1-0");
@@ -2356,6 +2359,12 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
                     EXPECT_EQ((*non_blocking)[1].entries()[0].id(), "2-0");
                 }
             }
+        }
+        const std::array group_streams{ruvia::redis_stream_read_view{.stream_ = "", .id_ = ">"}, ruvia::redis_stream_read_view{.stream_ = "streamB", .id_ = ">"}};
+        const auto grouped = co_await redis.xread_group("group", "consumer", group_streams);
+        EXPECT_TRUE(grouped && grouped->size() == 2 && grouped->front().stream().empty() && !grouped->front().entries().empty());
+        if (grouped && !grouped->empty() && !grouped->front().entries().empty()) {
+            EXPECT_EQ(grouped->front().entries().front().id(), "1-0");
         }
 
         // Blocking xread routes to the blocking pool (connection 1), encodes BLOCK ms/0, and decodes nil as std::nullopt.
@@ -2386,11 +2395,12 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     });
     peer.stop();
     const auto& regular_cmds = peer.conns_[0]->commands_;
-    ASSERT_EQ(regular_cmds.size(), std::size_t{4});
-    EXPECT_EQ(regular_cmds[0], (std::vector<std::string>{"XREAD", "COUNT", "5", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
-    EXPECT_EQ(regular_cmds[1], (std::vector<std::string>{"INFO"}));
-    EXPECT_EQ(regular_cmds[2], (std::vector<std::string>{"INFO", "memory"}));
+    ASSERT_EQ(regular_cmds.size(), std::size_t{5});
+    EXPECT_EQ(regular_cmds[0], (std::vector<std::string>{"XREAD", "COUNT", "5", "STREAMS", "", "streamB", "0-0", "1-0"}));
+    EXPECT_EQ(regular_cmds[1], (std::vector<std::string>{"XREADGROUP", "GROUP", "group", "consumer", "STREAMS", "", "streamB", ">", ">"}));
+    EXPECT_EQ(regular_cmds[2], (std::vector<std::string>{"INFO"}));
     EXPECT_EQ(regular_cmds[3], (std::vector<std::string>{"INFO", "memory"}));
+    EXPECT_EQ(regular_cmds[4], (std::vector<std::string>{"INFO", "memory"}));
 
     const auto& blocking_cmds = peer.conns_[1]->commands_;
     ASSERT_EQ(blocking_cmds.size(), std::size_t{2});

@@ -1249,8 +1249,8 @@ redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> str
         throw std::invalid_argument("redis xread requires at least one stream");
     }
     for (const auto& stream : streams) {
-        if (stream.stream_.empty() || stream.id_.empty()) {
-            throw std::invalid_argument("redis xread stream and id must not be empty");
+        if (stream.id_.empty()) {
+            throw std::invalid_argument("redis xread id must not be empty");
         }
     }
     std::array<char, max_decimal_size> count_scratch{};
@@ -1293,8 +1293,8 @@ redis_owned_command redis_xread_group_args(std::string_view group, std::string_v
         throw std::invalid_argument("redis xreadgroup requires at least one stream");
     }
     for (const auto& stream : streams) {
-        if (stream.stream_.empty() || stream.id_.empty()) {
-            throw std::invalid_argument("redis xreadgroup stream and id must not be empty");
+        if (stream.id_.empty()) {
+            throw std::invalid_argument("redis xreadgroup id must not be empty");
         }
     }
     const auto use_no_ack = redis_xread_group_uses_no_ack(options.acknowledgement_);

@@ -196,8 +196,8 @@ static_assert(static_cast<std::size_t>(db_binary_operator::inet_overlap) + 1 == 
 // carries its C++ value category only where PostgreSQL provably cannot type an
 // unknown parameter: "any" and polymorphic-only function arguments, numeric
 // and boolean operands of arithmetic operators whose operands are all bound
-// values, the null predicates, and COALESCE, NULLIF, GREATEST and LEAST over
-// bound values only, which PostgreSQL would otherwise resolve as text.
+// values, the null predicates, and CASE, COALESCE, NULLIF, GREATEST and LEAST
+// over bound values only, which PostgreSQL would otherwise resolve as text.
 enum class pg_parameter_cast : std::uint8_t {
     // The surrounding SQL types the value.
     context,
@@ -875,16 +875,33 @@ private:
             expr(s, index, depth, aliases, cast);
         });
     }
-    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth, bool match_distinct_keys = false) {
-        separated(terms, [&](const auto& term) {
-            if (!output_.pg() && term.nulls_ != db_nulls_order::default_) {
-                output_.sql_ += '(';
-                expr(s, term.expression_, depth);
-                output_.sql_ += " IS NULL)";
-                output_.sql_ += term.nulls_ == db_nulls_order::first ? " DESC, " : " ASC, ";
+    [[nodiscard]] static std::size_t maria_null_order_key(const db_query_storage& s, std::size_t index) {
+        const auto& order = s.nodes_[index];
+        if (order.kind_ == db_node_kind::column && order.qualifier_.empty()) {
+            for (const auto projection : s.projections_) {
+                const auto& node = s.nodes_[projection];
+                if ((node.kind_ == db_node_kind::alias || node.kind_ == db_node_kind::column) && client_ascii_equals_ignore_case(node.text_, order.text_)) {
+                    return node.kind_ == db_node_kind::alias ? node.left_ : projection;
+                }
             }
-            expr(s, match_distinct_keys ? distinct_key(s, term.expression_) : term.expression_, depth);
-            output_.sql_ += term.direction_ == order_direction::asc ? " ASC" : " DESC";
+        }
+        return index;
+    }
+
+    void orders(const db_query_storage& s, const std::vector<db_stored_order>& terms, std::size_t depth, bool query_order = false) {
+        separated(terms, [&](const auto& term) {
+            const bool ascending = term.direction_ == order_direction::asc;
+            const bool nulls_first = term.nulls_ == db_nulls_order::first;
+            if (!output_.pg() && term.nulls_ != db_nulls_order::default_ && nulls_first != ascending) {
+                // A bare ORDER BY name prefers SELECT outputs. In the
+                // synthetic IS NULL expression a same-named input wins.
+                output_.sql_ += '(';
+                expr(s, query_order ? maria_null_order_key(s, term.expression_) : term.expression_, depth);
+                output_.sql_ += " IS NULL)";
+                output_.sql_ += nulls_first ? " DESC, " : " ASC, ";
+            }
+            expr(s, query_order ? distinct_key(s, term.expression_) : term.expression_, depth);
+            output_.sql_ += ascending ? " ASC" : " DESC";
             if (output_.pg()) {
                 if (term.nulls_ == db_nulls_order::first) {
                     output_.sql_ += " NULLS FIRST";
@@ -1232,20 +1249,37 @@ private:
                 output_.sql_ += " AS ";
                 output_.identifier(n.text_);
                 break;
-            case db_node_kind::case_value:
+            case db_node_kind::case_value: {
+                // Only result arms choose the type; a typed arm supplies
+                // the context for other arms. With no such arm, PostgreSQL
+                // would choose text for all bound results.
+                auto use_value_category = output_.pg() && mode_ == db_parameter_mode::bound &&
+                    (n.left_ == no_db_node || s.nodes_[n.left_].kind_ == db_node_kind::value);
+                for (std::size_t i = 1; use_value_category && i < n.args_.size(); i += 2) {
+                    use_value_category = s.nodes_[n.args_[i]].kind_ == db_node_kind::value;
+                }
+                const auto result = [&](std::size_t id) {
+                    // Text still resolves naturally or is coerced by a
+                    // sibling's type, just like an unknown SQL string.
+                    const auto result_cast = use_value_category && s.nodes_[id].value_.type() != db_value_type::string
+                        ? pg_parameter_cast::value_category
+                        : pg_parameter_cast::context;
+                    expr(s, id, depth + 1, false, result_cast);
+                };
                 output_.sql_ += "CASE";
                 for (std::size_t i = 0; i < n.args_.size(); i += 2) {
                     output_.sql_ += " WHEN ";
                     child_value(n.args_[i]);
                     output_.sql_ += " THEN ";
-                    child_value(n.args_[i + 1]);
+                    result(n.args_[i + 1]);
                 }
                 if (n.left_ != no_db_node) {
                     output_.sql_ += " ELSE ";
-                    child_value(n.left_);
+                    result(n.left_);
                 }
                 output_.sql_ += " END";
                 break;
+            }
             case db_node_kind::exists:
             case db_node_kind::subquery:
                 if (n.kind_ == db_node_kind::exists) {

@@ -367,6 +367,8 @@ constexpr std::string_view encoded_md5 = "HhL8I7WaIvCzFkAtiU6fQQ==";
 constexpr std::string_view empty_digest = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
 constexpr std::string_view fixed_body_digest = "sha-256=:VPiUCoFfCUKgvDF/OlQ/2xYeKSju0kRhCCAu+E5gGwg=:";
 constexpr std::string_view streamed_body_digest = "sha-256=:2oP2PhpHMANxLBj1r8WnkEQiGUPRCDx8WnrHI22F6NI=:";
+constexpr std::string_view requested_range = "bytes=10-65562";
+constexpr std::string_view response_range = "bytes 10-65562/100000";
 
 struct redirect_destinations final {
     std::string source_{};
@@ -496,7 +498,10 @@ public:
             response.header("Content-Digest", c.request().known_method() == ruvia::http_known_method::head ? empty_digest : fixed_body_digest);
             response.header("Repr-Digest", fixed_body_digest);
         }
-        if (mode == "204") {
+        if (c.request().header("Range") == requested_range) {
+            response.status(ruvia::http_status::partial_content);
+            response.header("Content-Range", response_range);
+        } else if (mode == "204") {
             response.status(ruvia::http_status::no_content);
         } else if (mode == "205") {
             response.status(ruvia::http_status::reset_content);
@@ -512,6 +517,10 @@ public:
         auto origin = c.http_client("source");
         const auto target = (mode == "decoded-trailer" || mode == "raw-trailer" || mode == "all-trailers") ? "/fluent/stream-source" : "/fluent/framed-source";
         auto request = mode == "head" ? origin.head(target) : origin.get(target);
+        const bool range = mode.starts_with("range");
+        if (range) {
+            request.header("Range", requested_range);
+        }
         if (mode == "raw" || mode == "raw-trailer") {
             request.configure({.decode_content_ = false});
         }
@@ -533,16 +542,34 @@ public:
             co_return;
         }
         std::size_t consumed = 0;
-        if (mode == "partial") {
+        if (mode == "partial" || mode == "range-partial") {
             const auto first = co_await response.body().read_text();
             consumed += first ? first->size() : 0;
             const auto second = co_await response.body().read();
             consumed += second ? second->size() : 0;
-        } else if (mode == "all" || mode == "all-trailers") {
+        } else if (mode == "all" || mode == "all-trailers" || mode == "range-all") {
             const auto body = co_await response.collect_body();
             consumed = body.size();
         }
         const auto consumed_text = std::to_string(consumed);
+        if (range) {
+            bool rejected = false;
+            try {
+                co_await std::move(forwarding);
+            } catch (const std::logic_error&) {
+                rejected = true;
+            }
+            if (rejected) {
+                const std::array headers{ruvia::http_header_view{"x-consumed", consumed_text}};
+                auto& output = c.stream_text({.status_ = ruvia::http_status::conflict, .headers_ = headers});
+                if (co_await output.commit() != ruvia::stream_commit_result::body) {
+                    co_return;
+                }
+                co_await output.write("range already read");
+                co_await output.finish();
+            }
+            co_return;
+        }
         // A stale destination length must not frame the upstream body.
         const std::array fields{ruvia::http_header_view{"x-consumed", consumed_text}, ruvia::http_header_view{"content-length", "999999"}};
         (void)c.stream({.headers_ = fields});
@@ -859,6 +886,28 @@ TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) 
                 EXPECT_EQ(head_to_head.header("Content-Digest"), fluent_client_tests::empty_digest);
                 EXPECT_EQ(head_to_head.header("Repr-Digest"), fluent_client_tests::fixed_body_digest);
                 EXPECT_EQ(head_to_head.header("ETag"), "\"identity-v1\"");
+            }
+            {
+                auto piped = co_await origin.get("/fluent/pipe-fixed").header("Range", fluent_client_tests::requested_range).query("mode", "range").send();
+                EXPECT_EQ(piped.status(), ruvia::http_status::partial_content);
+                EXPECT_EQ(piped.header("Content-Range"), fluent_client_tests::response_range);
+                const auto body = co_await piped.collect_body();
+                EXPECT_EQ(body.text(), std::string(65553, 'x'));
+            }
+            for (const auto mode : {std::string_view("range-partial"), std::string_view("range-all")}) {
+                SCOPED_TRACE(mode);
+                auto piped = co_await origin.get("/fluent/pipe-fixed").header("Range", fluent_client_tests::requested_range).query("mode", mode).send();
+                EXPECT_EQ(piped.status(), ruvia::http_status::conflict);
+                EXPECT_FALSE(piped.header("Content-Range"));
+                const auto consumed = std::stoull(std::string(piped.header("x-consumed").value_or("0")));
+                if (mode == "range-all") {
+                    EXPECT_EQ(consumed, 65553U);
+                } else {
+                    EXPECT_GT(consumed, 0U);
+                    EXPECT_LT(consumed, 65553U);
+                }
+                const auto body = co_await piped.collect_body();
+                EXPECT_EQ(body.text(), "range already read");
             }
 
             {

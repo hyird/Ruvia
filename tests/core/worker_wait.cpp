@@ -650,6 +650,29 @@ task<void> exercise_cancellation_during_completion(worker_ref worker, bool& succ
     success = cancellation_won && cancelled && completed && result.has_value() && result.value().value_ && *result.value().value_ == 42;
 }
 
+task<void> verify_completion_after_wait_deadline(const worker_ref& worker) {
+    auto [completion, receiver] = make_one_shot<std::unique_ptr<int>>(worker);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    const operation_options options{.timeout_ = operation_timeout(deadline)};
+    std::optional<wait_status> first_wait;
+    task_scope scope(worker);
+    scope.spawn([](auto& rx, const operation_options& wait_options, auto& result) -> task<void> {
+        result = (co_await rx.wait(wait_options)).status();
+    }(receiver, options, first_wait));
+    EXPECT_FALSE(first_wait.has_value());
+
+    // Complete on this worker after the deadline, before it can dispatch the timer.
+    std::this_thread::sleep_until(deadline);
+    EXPECT_EQ(completion.complete(std::make_unique<int>(42)).status(), one_shot_complete_status::completed);
+    EXPECT_FALSE(first_wait.has_value());
+    co_await scope.join();
+
+    EXPECT_EQ(first_wait, wait_status::timed_out);
+    const auto received = co_await receiver.wait(options);
+    EXPECT_EQ(received.has_value() && received.value() ? *received.value() : -1, 42);
+    EXPECT_EQ((co_await receiver.wait(options)).status(), wait_status::closed);
+}
+
 }  // namespace ruvia::test::one_shot_tests
 
 namespace {
@@ -953,6 +976,13 @@ TEST(Ruvia, OneShotLifecycle) {
     EXPECT_TRUE(cross_thread_value);
     EXPECT_TRUE(cross_thread_completed);
     EXPECT_TRUE(cancellation_during_completion);
+}
+
+TEST(Ruvia, OneShotWaitExpiresBeforeNewCompletion) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_completion_after_wait_deadline(loop.worker()));
 }
 
 TEST(Ruvia, OneShotCompletionPinsStateDuringReentrantRebinding) {

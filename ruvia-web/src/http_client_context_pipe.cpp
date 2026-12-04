@@ -122,6 +122,11 @@ void announce_forwarded_trailers(http_response_headers& headers, std::string_vie
 
 void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output, forwarded_body_change change) {
     const auto status = state.status_.status();
+    if (status == http_status::partial_content && change == forwarded_body_change::shortened) {
+        // The original Content-Range or multipart sections no longer describe
+        // an arbitrary suffix of the body (RFC 9110 §15.3.7).
+        throw std::logic_error("cannot forward a partially consumed 206 response with its original range metadata");
+    }
     const auto body_plan = plan_http_response_body(output.request_method_, status);
     if (state.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");

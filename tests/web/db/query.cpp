@@ -1,24 +1,203 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "backend_client_fixture.h"
 #include "ruvia/db_entity.h"
+#include "ruvia/db_executor.h"
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
+#include "worker_task_fixture.h"
+
+namespace db_query_test {
+using namespace ruvia;
+
+class query_live_test : public ::testing::TestWithParam<db_driver> {
+protected:
+    void SetUp() override {
+        config_.driver_ = GetParam();
+        const auto env = config_.driver_ == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT";
+        const auto* port_text = std::getenv(env);
+        if (!port_text) {
+            GTEST_SKIP() << "Set " << env << " to the local query integration database port";
+        }
+        const std::string_view text(port_text);
+        std::uint16_t port = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
+        ASSERT_EQ(error, std::errc{});
+        ASSERT_TRUE(end == text.data() + text.size());
+        ASSERT_NE(port, 0);
+        config_.port_ = port_number(port);
+    }
+
+    template <typename callback_type>
+    void exercise(callback_type&& callback) {
+        event_loop_attachment attachment(test::new_test_io_context(), {.queue_capacity_ = 8});
+        db_client client(attachment.loop(), config_);
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            auto db = connected.db();
+            (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_rows (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, score BIGINT, event_on DATE)");
+            (void)co_await db.execute("INSERT INTO query_live_rows VALUES (4,2,10,'2027-01-02'), (1,1,NULL,NULL), (6,2,2,NULL), (2,1,NULL,NULL), (5,2,2,NULL), (3,1,NULL,NULL)");
+            co_await callback(db);
+        });
+    }
+
+private:
+    db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia"};
+};
+
+TEST_P(query_live_test, groups_aliases_and_preserves_null_aggregates) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto bucket = db_expr::column("bucket", "r");
+        const auto score = db_expr::column("score", "r");
+        db_query query;
+        query.select({
+                         bucket.as("Group"),
+                         db_expr::count().as("rows_seen"),
+                         db_expr::count(score).as("non_null"),
+                         db_expr::sum(score).as("total"),
+                         db_expr::avg(score).as("mean"),
+                         db_expr::min(score).as("smallest"),
+                         db_expr::max(score).as("largest"),
+                         db_expr::coalesce({db_expr::sum(score), db_expr::value(-1)}).as("total_or_default"),
+                     })
+            .from("query_live_rows", "r")
+            .group_by({bucket})
+            .order_by(db_expr::column("Group"));
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 2u);
+        if (rows.size() != 2) {
+            co_return;
+        }
+        const auto& all_null = rows[0];
+        EXPECT_EQ(all_null["Group"].as<std::int64_t>(), 1);
+        EXPECT_EQ(all_null["rows_seen"].as<std::int64_t>(), 3);
+        EXPECT_EQ(all_null["non_null"].as<std::int64_t>(), 0);
+        for (const auto name : {"total", "mean", "smallest", "largest"}) {
+            EXPECT_TRUE(all_null[name].is_null()) << name;
+        }
+        EXPECT_EQ(all_null["total_or_default"].as<double>(), -1.0);
+        const auto& filled = rows[1];
+        EXPECT_EQ(filled["Group"].as<std::int64_t>(), 2);
+        EXPECT_EQ(filled["rows_seen"].as<std::int64_t>(), 3);
+        EXPECT_EQ(filled["non_null"].as<std::int64_t>(), 3);
+        EXPECT_EQ(filled["total"].as<double>(), 14.0);
+        EXPECT_NEAR(filled["mean"].as<double>().value(), 14.0 / 3.0, 0.0001);
+        EXPECT_EQ(filled["smallest"].as<std::int64_t>(), 2);
+        EXPECT_EQ(filled["largest"].as<std::int64_t>(), 10);
+        EXPECT_EQ(filled["total_or_default"].as<double>(), 14.0);
+    });
+}
+
+TEST_P(query_live_test, preserves_case_and_coalesce_projection_types) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto event_on = db_expr::column("event_on", "r");
+        const auto rank = db_expr::case_when({{id == 4, db_expr::value(10)}, {id == 5, db_expr::value(2)}});
+        const auto wide_value = (std::numeric_limits<std::uint64_t>::max)();
+        const auto wide = db_expr::case_when({{id == 4, db_expr::value(wide_value)}}, db_expr::value(std::uint64_t{2}));
+        const auto fallback = db_expr::coalesce({rank, db_expr::value(30)});
+        const auto keep_date = db_expr::case_when({{event_on.is_not_null(), event_on}}, db_expr::value("2000-01-01"));
+        db_query query;
+        query.select({
+                         id.as("row_id"),
+                         fallback.as("rank"),
+                         wide.as("wide"),
+                         db_expr(wide > std::uint64_t{10}).as("above_ten"),
+                         keep_date.as("day"),
+                         db_expr::coalesce({db_expr::null(), db_expr::value(1.25)}).as("weight"),
+                     })
+            .from("query_live_rows", "r")
+            .where(db_expr::column("bucket", "r") == 2)
+            .order_by(db_expr::column("rank"));
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 3u);
+        if (rows.size() != 3) {
+            co_return;
+        }
+        const std::array<std::int64_t, 3> expected_ids{5, 4, 6};
+        const std::array<std::int64_t, 3> expected_ranks{2, 10, 30};
+        for (std::size_t i = 0; i < expected_ids.size(); ++i) {
+            SCOPED_TRACE(i);
+            const bool large = expected_ids[i] == 4;
+            const std::string_view expected_day = large ? "2027-01-02" : "2000-01-01";
+            EXPECT_EQ(rows[i]["row_id"].as<std::int64_t>(), expected_ids[i]);
+            EXPECT_EQ(rows[i]["rank"].as<std::int64_t>(), expected_ranks[i]);
+            EXPECT_EQ(rows[i]["wide"].as<std::uint64_t>(), large ? wide_value : std::uint64_t{2});
+            EXPECT_EQ(rows[i]["above_ten"].as<bool>(), large);
+            EXPECT_EQ(rows[i]["day"].value(), expected_day);
+            EXPECT_EQ(rows[i]["weight"].as<double>(), 1.25);
+        }
+    });
+}
+
+void expect_row_ids(const db_rows& rows, std::initializer_list<std::int64_t> expected) {
+    ASSERT_EQ(rows.size(), expected.size());
+    std::size_t i = 0;
+    for (const auto id : expected) {
+        EXPECT_EQ(rows[i++]["row_id"].as<std::int64_t>(), id);
+    }
+}
+
+TEST_P(query_live_test, orders_aliases_with_explicit_null_placement_and_stable_pages) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id", "r");
+        const auto score = db_expr::column("score", "r");
+        const auto rank = db_expr::case_when({{id != 4, score}});
+        db_query query;
+        query.select({id.as("row_id"), rank.as("score")})
+            .from("query_live_rows", "r")
+            .order_by(db_expr::column("score"), order_direction::asc, db_nulls_order::last)
+            .add_order_by(id, order_direction::desc);
+        expect_row_ids(co_await db.query(query), {6, 5, 4, 3, 2, 1});
+        query.limit(2);
+        expect_row_ids(co_await db.query(query), {6, 5});
+        query.offset(2);
+        expect_row_ids(co_await db.query(query), {4, 3});
+        query.limit(std::nullopt).offset(4);
+        expect_row_ids(co_await db.query(query), {2, 1});
+        query.limit(0);
+        EXPECT_TRUE((co_await db.query(query)).empty());
+        query.order_by(db_expr::column("score"), order_direction::desc, db_nulls_order::first)
+            .add_order_by(id)
+            .limit(std::nullopt)
+            .offset(std::nullopt);
+        expect_row_ids(co_await db.query(query), {1, 2, 3, 4, 5, 6});
+    });
+}
+
+constexpr db_driver live_drivers[]{
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    db_driver::postgresql,
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    db_driver::mariadb,
+#endif
+};
+INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(live_drivers),
+    [](const auto& info) {
+        return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+    });
+
+}  // namespace db_query_test
 
 namespace {
 using namespace ruvia;
