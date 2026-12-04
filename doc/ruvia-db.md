@@ -1490,6 +1490,8 @@ PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_ag
 
 `abs` 保持直接绑定整数的精确值。`ceil`、`ceiling`、`floor`、`round` 和 `trunc` 对直接传入的整数使用 `NUMERIC`；`round(value, scale)` 与 `trunc(value, scale)` 同样对直接绑定的数值使用 `NUMERIC`。
 
+`mod`、`gcd` 和 `lcm` 的直接绑定整数按其类别定型，另一实参须同为直接绑定的整数或 `NULL`；有列或显式类型转换时，仍由 PostgreSQL 根据该类型选择重载。`gcd` 和 `lcm` 需要 PostgreSQL 13 或更新版本。
+
 #### 4.6.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。

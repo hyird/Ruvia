@@ -949,6 +949,64 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
     EXPECT_EQ(result_resource.live_allocations(), 0U);
 }
 
+TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_results) {
+    auto& context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    ruvia::worker_signal release_early(worker);
+    ruvia::worker_signal release_late(worker);
+    ruvia::operation_scope operations;
+    operations.bind_worker(worker);
+    int expired_count = 0;
+    test_scoped_capability capability(operations, expired_count);
+
+    const auto produce = [](ruvia::worker_signal& release, int value) -> ruvia::task<std::unique_ptr<int>> {
+        co_await release.wait();
+        co_return std::make_unique<int>(value);
+    };
+    auto late = loop.submit(operations.attach(produce(release_late, 29))).take_value();
+    auto early = loop.submit(operations.attach(produce(release_early, 17))).take_value();
+    context.poll();
+
+    const auto close = [&]() -> ruvia::task<void> {
+        co_await operations.close_and_join();
+        EXPECT_FALSE(operations.has_pending_operations());
+        EXPECT_EQ(expired_count, 1);
+    };
+    auto joined = loop.submit(close()).take_value();
+    context.poll();
+    EXPECT_FALSE(operations.active());
+
+    EXPECT_TRUE(worker.post([&release_early] {
+        release_early.notify();
+    }).ok());
+    context.poll();
+    EXPECT_TRUE(early.ready());
+    EXPECT_FALSE(late.ready());
+    EXPECT_FALSE(joined.ready());
+    EXPECT_TRUE(operations.has_pending_operations());
+    EXPECT_EQ(expired_count, 0);
+
+    EXPECT_TRUE(worker.post([&release_late] {
+        release_late.notify();
+    }).ok());
+    context.poll();
+    ASSERT_TRUE(joined.ready());
+    std::move(joined).take_value();
+    attachment.request_stop();
+    attachment.run();
+
+    ASSERT_TRUE(early.ready());
+    ASSERT_TRUE(late.ready());
+    const auto early_result = std::move(early).take_value();
+    const auto late_result = std::move(late).take_value();
+    ASSERT_TRUE(early_result);
+    ASSERT_TRUE(late_result);
+    EXPECT_EQ(*early_result, 17);
+    EXPECT_EQ(*late_result, 29);
+}
+
 TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
     auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::worker_signal release_result(worker);

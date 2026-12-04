@@ -374,6 +374,47 @@ TEST(Ruvia, multipart_utf8_text_fields_preserve_interleaved_duplicate_names) {
     EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
+TEST(Ruvia, multipart_preserves_field_name_case) {
+    constexpr std::string_view wire =
+        "--form\r\n"
+        "Content-Disposition: form-data; name=Title\r\n\r\n"
+        "Draft\r\n"
+        "--form\r\n"
+        "content-disposition: form-data; name=title\r\n"
+        "content-type: text/plain\r\n\r\n"
+        "Final\r\n"
+        "--form--\r\n";
+    constexpr std::array<std::string_view, 2> names{"Title", "title"};
+    constexpr std::array<std::string_view, 2> types{"", "text/plain"};
+    constexpr std::array<std::string_view, 2> bodies{"Draft", "Final"};
+    const auto check_part = [&](const auto& part, std::size_t index) {
+        EXPECT_EQ(part.name(), names[index]);
+        EXPECT_EQ(part.content_type(), types[index]);
+        EXPECT_EQ(part.body(), bodies[index]);
+    };
+
+    const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
+    const auto parsed = ruvia::parse_multipart_body(wire, options);
+    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
+    ASSERT_NE(parts, nullptr);
+    ASSERT_EQ(parts->size(), names.size());
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        check_part((*parts)[index], index);
+    }
+
+    ruvia::multipart_parser parser(options);
+    parser.feed(wire);
+    parser.finish_input();
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        const auto result = parser.poll();
+        const auto* part = result.get_if<ruvia::multipart_stream_part>();
+        ASSERT_NE(part, nullptr);
+        EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
+        check_part(*part, index);
+    }
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_typed_empty_part) {
     // RFC 7578 §4.3: older senders may group files in a nested multipart/mixed
     // part. The outer parser must return the nested entity as a single payload.

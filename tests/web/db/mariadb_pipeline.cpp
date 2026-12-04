@@ -997,6 +997,86 @@ TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_r
     });
 }
 
+TEST(Ruvia, db_mariadb_live_nullable_date_and_time_aliases_keep_native_result_metadata) {
+    using namespace ruvia;
+    using namespace std::chrono;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE temporal_aliases (id INT PRIMARY KEY, finished_at DATETIME, measured TIME(2), estimated TIME(4))");
+        (void)co_await db.execute(
+            "INSERT INTO temporal_aliases VALUES (1, '2024-02-29 12:34:56', '33:15:00.25', NULL), "
+            "(2, NULL, '00:00:00', NULL), (3, '2024-03-01 00:00:00', NULL, NULL), "
+            "(4, '2024-03-02 12:34:56', NULL, '-01:02:03.0040')");
+
+        constexpr std::string_view select =
+            "SELECT CAST(finished_at AS DATE) AS `Finish Date`, COALESCE(measured, estimated) AS `Elapsed Time`, "
+            "EXTRACT(DAY FROM finished_at) AS `Day of Month` FROM temporal_aliases WHERE id >= ";
+        const auto text_select = std::string(select) + "1 ORDER BY id";
+        const auto native_select = std::string(select) + "? ORDER BY id";
+        static constexpr std::array<std::string_view, 3> names{"Finish Date", "Elapsed Time", "Day of Month"};
+        struct expected_row {
+            std::optional<civil_date> date_;
+            std::optional<std::string_view> elapsed_;
+        };
+        // COALESCE promotes TIME(2) to TIME(4). The resulting zero duration is
+        // non-NULL even when the DATE and extracted day in that row are NULL.
+        static constexpr std::array<expected_row, 4> expected{{
+            {year{2024} / February / 29, "33:15:00.2500"},
+            {std::nullopt, "00:00:00.0000"},
+            {year{2024} / March / 1, std::nullopt},
+            {year{2024} / March / 2, "-01:02:03.0040"},
+        }};
+        const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
+            SCOPED_TRACE(index);
+            const auto& date = row[names[0]];
+            const auto& elapsed = row[names[1]];
+            const auto& day_number = row[names[2]];
+            const auto& values = expected[index];
+            EXPECT_EQ(date.type(), values.date_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(date.as<civil_date>(), values.date_);
+            EXPECT_EQ(elapsed.type(), values.elapsed_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(elapsed.value(), values.elapsed_);
+            const auto day_type = native ? db_value_type::signed_value : db_value_type::string;
+            EXPECT_EQ(day_number.type(), values.date_ ? day_type : db_value_type::null);
+            const auto expected_day = values.date_ ? std::optional(static_cast<unsigned>(values.date_->day())) : std::nullopt;
+            EXPECT_EQ(day_number.as<unsigned>(), expected_day);
+        };
+        const auto check_buffered = [&check_row](const db_rows& rows, bool native) -> void {
+            SCOPED_TRACE(native ? "buffered prepared" : "buffered text");
+            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+            ASSERT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                check_row(rows[index], index, native);
+            }
+        };
+        check_buffered(co_await db.query(text_select), false);
+        check_buffered(co_await db.query(native_select, 1), true);
+
+        for (const bool native : {false, true}) {
+            SCOPED_TRACE(native ? "streamed prepared" : "streamed text");
+            auto stream = native ? co_await db.query_stream(native_select, 1) : co_await db.query_stream(text_select);
+            EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                const auto row = co_await stream.read();
+                if (!row) {
+                    ADD_FAILURE() << "Premature EOF before temporal row " << index;
+                    co_return;
+                }
+                check_row(*row, index, native);
+            }
+            EXPECT_FALSE(co_await stream.read());
+        }
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepared_stream_results) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

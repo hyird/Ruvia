@@ -1372,9 +1372,11 @@ TEST(Ruvia, http_client_empty_path_redirect_distinguishes_empty_and_absent_query
             std::string_view target_;
             std::string_view fragment_;
         };
-        // RFC 3986 §5.2.2: both references keep the base path. A defined empty
-        // query replaces the base query; an absent query inherits it.
+        // RFC 3986 §5.2.2: an empty reference path keeps the base path.
+        // A defined query replaces the base query; an absent query inherits it.
         constexpr redirect_case cases[]{
+            // Slashes and question marks after the first '?' are query data.
+            {"?next=/preview/../summary?tab=details&tag=tea&tag=milk", "/catalog/season?next=/preview/../summary?tab=details&tag=tea&tag=milk", ""},
             {"?", "/catalog/season?", ""},
             {"#details/summary?ref=%2F", source, "#details/summary?ref=%2F"},
         };

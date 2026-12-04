@@ -218,10 +218,11 @@ enum class pg_parameter_cast : std::uint8_t {
 struct pg_function_parameter_casts final {
     std::string_view name_;
     // Bit i selects argument i; bit 31 also selects the rest of a variadic tail.
-    std::uint32_t value_category_positions_;
-    std::uint32_t int4_positions_;
+    std::uint32_t value_category_positions_{0};
+    std::uint32_t int4_positions_{0};
     pg_parameter_cast numeric_first_{pg_parameter_cast::context};
     bool type_ordered_value_{false};
+    bool type_integer_pair_{false};
 };
 
 constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
@@ -264,6 +265,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"first_value", 0b1, 0},
     pg_function_parameter_casts{"floor", 0, 0, pg_parameter_cast::numeric},
     pg_function_parameter_casts{"format", pg_after_first_argument, 0},
+    pg_function_parameter_casts{.name_ = "gcd", .type_integer_pair_ = true},
     pg_function_parameter_casts{"json_agg", 0b1, 0},
     pg_function_parameter_casts{"json_agg_strict", 0b1, 0},
     pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
@@ -282,6 +284,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"jsonb_object_agg_unique_strict", 0b11, 0},
     pg_function_parameter_casts{"lag", 0, 0b10},
     pg_function_parameter_casts{"last_value", 0b1, 0},
+    pg_function_parameter_casts{.name_ = "lcm", .type_integer_pair_ = true},
     pg_function_parameter_casts{"lead", 0, 0b10},
     pg_function_parameter_casts{"left", 0, 0b10},
     pg_function_parameter_casts{"lpad", 0, 0b10},
@@ -292,6 +295,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"make_timestamptz", 0, 0b11111},
     pg_function_parameter_casts{"max", 0, 0, pg_parameter_cast::value_category},
     pg_function_parameter_casts{"min", 0, 0, pg_parameter_cast::value_category},
+    pg_function_parameter_casts{.name_ = "mod", .type_integer_pair_ = true},
     pg_function_parameter_casts{"mode", 0, 0, pg_parameter_cast::context, true},
     pg_function_parameter_casts{"nth_value", 0b1, 0b10},
     pg_function_parameter_casts{"ntile", 0, 0b1},
@@ -333,6 +337,18 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
         }
         if ((found->value_category_positions_ >> position) & 1U) {
             return pg_parameter_cast::value_category;
+        }
+        // One typed operand can resolve the overload. Only supply both
+        // types when neither operand provides context.
+        if (found->type_integer_pair_ && node.args_.size() == 2) {
+            const auto is_integer_or_null = [&](std::size_t index) noexcept {
+                const auto& operand = storage.nodes_[index];
+                return operand.kind_ == db_node_kind::value &&
+                    (is_integer_db_value_type(operand.value_.type()) || operand.value_.type() == db_value_type::null);
+            };
+            if (std::ranges::all_of(node.args_, is_integer_or_null)) {
+                return pg_parameter_cast::value_category;
+            }
         }
         const auto cast = found->numeric_first_;
         if (position == 0 && cast != pg_parameter_cast::context) {

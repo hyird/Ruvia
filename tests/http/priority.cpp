@@ -110,6 +110,33 @@ TEST(Ruvia, http_priority_extension_keys_do_not_shadow_explicit_defaults) {
     EXPECT_EQ(fields->incremental_, false);
 }
 
+TEST(Ruvia, http_priority_later_field_can_explicitly_disable_incremental_at_low_urgency) {
+    struct priority_case {
+        std::string_view first_;
+        std::string_view last_;
+        std::optional<bool> incremental_;
+    };
+    constexpr std::array cases{
+        priority_case{"u=4, i", "u=7, i=?0, i.preview=?1, u.preview=2", false},
+        priority_case{"u=4", "u=7, i.preview=?1, u.preview=2", std::nullopt},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.last_);
+        const std::array headers{
+            ruvia::http_header_view{"Priority", test.first_},
+            ruvia::http_header_view{"priority", test.last_},
+        };
+        const auto parsed = ruvia::parse_http_priority(headers);
+        const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
+        ASSERT_NE(fields, nullptr);
+        EXPECT_EQ(fields->urgency_, 7);
+        EXPECT_EQ(fields->incremental_, test.incremental_);
+        const auto request = fields->request_priority();
+        EXPECT_EQ(request.urgency_.value(), 7);
+        EXPECT_FALSE(request.incremental_);
+    }
+}
+
 TEST(Ruvia, http_priority_roundtrip_preserves_explicit_and_omitted_defaults) {
     struct priority_case {
         std::string_view input_;

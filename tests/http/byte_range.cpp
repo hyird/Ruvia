@@ -200,22 +200,62 @@ TEST(RuviaHttpPublicApi, suffix_and_open_ended_ranges_emit_single_range_wire_met
     EXPECT_EQ(whole[0].length(), payload.size());
 }
 
-TEST(RuviaHttpPublicApi, exact_length_suffix_emits_the_entire_selected_representation_as_one_range) {
+TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_metadata_when_covering_the_entire_representation) {
     constexpr std::string_view payload = "0123456789";
-    constexpr ruvia::http_header_view headers[]{{"Range", "bytes=-10"}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
-    const auto plan = ruvia::plan_http_representation_response(request, {.length_ = payload.size()}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-    ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
-    const auto* range = plan.partial();
-    ASSERT_NE(range, nullptr);
+    constexpr std::string_view media_type = "text/plain; charset=utf-8";
+    constexpr std::string_view etag = R"("digits")";
+    constexpr std::string_view last_modified = "Sun, 06 Nov 1994 08:49:37 GMT";
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
 
-    ruvia::http_byte_range_slicer slicer({range, 1}, payload.size());
-    std::string body;
-    slicer.write(payload, body);
-    slicer.finish(body);
-    EXPECT_EQ(slicer.content_range(), "bytes 0-9/10");
-    EXPECT_EQ(slicer.content_length(), payload.size());
-    EXPECT_EQ(body, payload);
+    for (const auto field : {"bytes=0-", "bytes=-10"}) {
+        SCOPED_TRACE(field);
+        const ruvia::http_header_view headers[]{{"Range", field}};
+        const auto request = ruvia::make_http_request("GET", "/", headers, {});
+        const auto plan = ruvia::plan_http_representation_response(request, {.length_ = payload.size()}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
+        ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
+        const auto* range = plan.partial();
+        ASSERT_NE(range, nullptr);
+
+        ruvia::http_byte_range_slicer slicer({range, 1}, payload.size(), media_type);
+        std::string body;
+        slicer.write(payload, body);
+        slicer.finish(body);
+        EXPECT_EQ(slicer.content_length(), payload.size());
+
+        ruvia::http_response response;
+        response.status(plan.status());
+        response.header("Date", "Mon, 07 Nov 1994 08:49:37 GMT");
+        response.header("Content-Type", slicer.content_type());
+        response.header("Content-Range", slicer.content_range());
+        response.header("ETag", etag);
+        response.header("Last-Modified", last_modified);
+        response.body(std::move(body));
+        const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+        const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
+        ruvia::http_response_head_buffer head;
+        ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+        std::string wire(head.view());
+        wire.append(response.body());
+
+        const auto result = ruvia::test::parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, headers);
+        const auto* parsed = result.get_if<ruvia::http1_parsed_client_response_head>();
+        ASSERT_NE(parsed, nullptr);
+        EXPECT_EQ(parsed->head().status(), ruvia::http_status::partial_content);
+        EXPECT_EQ(parsed->head().header("Content-Type"), media_type);
+        EXPECT_EQ(parsed->head().header("Content-Range"), "bytes 0-9/10");
+        EXPECT_EQ(parsed->head().header("Content-Length"), "10");
+        EXPECT_EQ(parsed->head().header("ETag"), etag);
+        EXPECT_EQ(parsed->head().header("Last-Modified"), last_modified);
+        const auto* framing = parsed->plan().framing();
+        ASSERT_NE(framing, nullptr);
+        ruvia::http1_body_decoder decoder(*framing);
+        const auto decoded = decoder.decode(std::string_view(wire).substr(result.consumed_bytes()), {});
+        const auto* output = decoded.get_if<ruvia::decode_output>();
+        ASSERT_NE(output, nullptr);
+        EXPECT_EQ(output->bytes(), payload);
+        EXPECT_EQ(result.consumed_bytes() + decoded.consumed_bytes(), wire.size());
+        EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
+    }
 }
 
 TEST(RuviaHttpPublicApi, oversized_suffix_uses_the_entire_maximum_length_representation) {

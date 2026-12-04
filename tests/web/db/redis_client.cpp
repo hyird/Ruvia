@@ -1173,6 +1173,40 @@ TEST(Ruvia, redis_set_intersection_store_replaces_distinct_destination_against_l
     });
 }
 
+TEST(Ruvia, redis_set_move_changes_intersection_without_invalidating_previous_result_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr auto source = "ruvia:set:move:source"sv;
+        constexpr auto destination = "ruvia:set:move:destination"sv;
+        constexpr auto shared = "move\0shared"sv;
+        constexpr auto member = "move\0me"sv;
+        (void)co_await redis.del(source, destination);
+        const auto inserted = co_await redis.command("SADD", source, shared, member);
+        EXPECT_EQ(inserted.integer(), 2);
+        EXPECT_EQ(co_await redis.sadd(destination, shared), 1);
+
+        const auto before = co_await redis.sinter(source, destination);
+        EXPECT_EQ(before, (std::vector<std::string>{std::string(shared)}));
+
+        // Moving a member already in the destination still removes it from the source.
+        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, shared)).integer(), 1);
+        EXPECT_EQ(co_await redis.smembers(source), (std::vector<std::string>{std::string(member)}));
+        EXPECT_EQ(co_await redis.smembers(destination), (std::vector<std::string>{std::string(shared)}));
+        EXPECT_TRUE((co_await redis.sinter(source, destination)).empty());
+
+        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, member)).integer(), 1);
+        EXPECT_FALSE(co_await redis.exists(source));
+        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, member)).integer(), 0);
+        EXPECT_TRUE((co_await redis.sinter(source, destination)).empty());
+
+        EXPECT_EQ(co_await redis.sadd(source, member), 1);
+        EXPECT_EQ(co_await redis.sinter(source, destination), (std::vector<std::string>{std::string(member)}));
+        EXPECT_EQ(before, (std::vector<std::string>{std::string(shared)}));
+        (void)co_await redis.del(source, destination);
+    });
+}
+
 TEST(Ruvia, redis_multi_member_lookup_preserves_order_and_duplicates_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

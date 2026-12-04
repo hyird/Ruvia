@@ -361,6 +361,45 @@ TEST_P(pg_query_live_test, aggregates_bound_integers_with_postgresql_bitwise_fun
     });
 }
 
+TEST_P(pg_query_live_test, resolves_exact_integer_pairs_for_overloaded_scalar_functions) {
+    exercise([](db_executor& db) -> task<void> {
+        constexpr auto wide = (std::numeric_limits<std::uint64_t>::max)();
+        constexpr auto negative = std::int64_t{-9007199254740993};
+        const auto small = db_expr::value(31).cast(db_data_type::small_int);
+        const auto typed_mod = db_expr::call("mod", {small, db_expr::value(7)});
+        const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
+        const bool has_gcd_lcm = version.front()["version"].as<int>().value() >= 130000;
+
+        db_query query;
+        query.select({
+            db_expr::call("pg_catalog.mod", {db_expr::value(wide), db_expr::value(11)}).as("wide_remainder"),
+            db_expr::call("mod", {db_expr::value(negative), db_expr::value(10)}).as("signed_remainder"),
+            db_expr::call("mod", {db_expr::null(), db_expr::value(7)}).as("null_remainder"),
+            typed_mod.as("typed_remainder"),
+            db_expr::call("pg_typeof", {typed_mod}).as("typed_type"),
+        });
+        if (has_gcd_lcm) {
+            query.add_select(db_expr::call("gcd", {db_expr::value(30), db_expr::value(wide)}).as("common_divisor"));
+            query.add_select(db_expr::call("lcm", {db_expr::value(wide), db_expr::value(2)}).as("common_multiple"));
+        }
+
+        const auto rows = co_await db.query(query);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            const auto& row = rows.front();
+            EXPECT_EQ(row["wide_remainder"].as<std::uint64_t>(), 4U);
+            EXPECT_EQ(row["signed_remainder"].as<std::int64_t>(), -3);
+            EXPECT_FALSE(row["null_remainder"].value());
+            EXPECT_EQ(row["typed_remainder"].as<int>(), 3);
+            EXPECT_EQ(row["typed_type"].value(), "smallint");
+            if (has_gcd_lcm) {
+                EXPECT_EQ(row["common_divisor"].as<std::uint64_t>(), 15U);
+                EXPECT_EQ(row["common_multiple"].value(), "36893488147419103230");
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, keeps_bound_integers_exact_in_numeric_scalar_functions) {
     exercise([](db_executor& db) -> task<void> {
         constexpr auto signed_value = std::int64_t{-9007199254740993};
