@@ -259,12 +259,10 @@ public:
     // block window is not consumed by slot acquisition or a lazy connect.
     // `io_metrics` is the request's counter block, or null outside a request.
     template <typename result_type, typename source_type, typename decoder_type>
-    [[nodiscard]] task<result_type> execute_decoded(source_type source, decoder_type decoder, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr, std::optional<operation_deadline> deadline = std::nullopt);
-    task<redis_value> execute(redis_owned_command command, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr, std::optional<operation_deadline> deadline = std::nullopt);
-    task<redis_value> execute(std::vector<std::string> args, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr, std::optional<operation_deadline> deadline = std::nullopt);
-    // The caller keeps `wire` alive until completion; `deadline` is copied so
-    // script fallback shares the operation's absolute bound.
-    task<redis_value> execute_borrowed_wire(std::string_view wire, operation_options options, operation_deadline deadline);
+    [[nodiscard]] task<result_type> execute_decoded(source_type source, decoder_type decoder, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
+    task<redis_value> execute(redis_owned_command command, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
+    task<redis_value> execute(std::vector<std::string> args, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
+    task<redis_value> execute_wire(std::string wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction = false);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
@@ -295,7 +293,6 @@ private:
 
     [[nodiscard]] static std::string take_command_wire(redis_owned_command& source);
     [[nodiscard]] static std::string take_command_wire(std::vector<std::string>& source);
-    [[nodiscard]] static std::string take_command_wire(std::string_view wire);
 
     task<redis_value> execute_exclusive_wire(std::string wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<redis_value> execute_shared_wire(std::string wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
@@ -356,13 +353,10 @@ private:
 };
 
 template <typename result_type, typename source_type, typename decoder_type>
-task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics, std::optional<operation_deadline> deadline) {
+task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline operation_timeout_value = deadline ? *deadline : operation_deadline(options.timeout_);
-    auto wire = take_command_wire(source);
-    redis_value reply = allow_sharing_ && !reply_timeout.has_value()
-        ? co_await execute_shared_wire(std::move(wire), operation_timeout_value, std::move(options.stop_token_))
-        : co_await execute_exclusive_wire(std::move(wire), operation_timeout_value, reply_timeout, std::move(options.stop_token_));
+    const operation_deadline deadline(options.timeout_);
+    redis_value reply = co_await execute_wire(take_command_wire(source), deadline, std::move(options.stop_token_), reply_timeout);
     if constexpr (std::is_void_v<result_type>) {
         decoder(std::move(reply));
     } else {

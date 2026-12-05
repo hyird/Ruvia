@@ -24,31 +24,7 @@
 
 namespace ruvia::detail {
 
-struct request_stream_access final {
-    [[nodiscard]] static request_stream make(context& context_value, response_stream_writer& response, const request_stream_tunnel_accept* accept_tunnel, const request_stream_websocket_accept* accept_websocket = nullptr) noexcept {
-        return request_stream(context_value, response, accept_tunnel, accept_websocket);
-    }
-
-    [[nodiscard]] static ::ruvia::operation_scope::join_operation close(request_stream& stream) noexcept {
-        return stream.operation_scope_.close_and_join();
-    }
-};
-
 namespace {
-
-// Runs the connection's callback; returns its failure, if any.
-task<std::exception_ptr> run_request_stream_callback(context& context_value, response_stream_writer& response, const request_stream_tunnel_accept* accept_tunnel, const request_stream_websocket_accept* accept_websocket = nullptr) {
-    const auto callback = context_access::services(context_value).request_stream();
-    auto stream = request_stream_access::make(context_value, response, accept_tunnel, accept_websocket);
-    std::exception_ptr failure;
-    try {
-        co_await callback(stream);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    co_await request_stream_access::close(stream);
-    co_return failure;
-}
 
 // After the callback: a committed response or tunnel stands, and a failure
 // past it propagates to the transport, which aborts the stream and reports it.
@@ -57,13 +33,8 @@ task<std::exception_ptr> run_request_stream_callback(context& context_value, res
 // callback that selected nothing is a fault. Unexpected failures reach the sink.
 // No application error handler takes part.
 void complete_request_stream(context& context_value, std::exception_ptr failure) {
-    if (context_access::services(context_value).connection_aborted() || context_access::services(context_value).request_reset()) {
-        if (failure != nullptr) {
-            std::rethrow_exception(failure);
-        }
-        return;
-    }
-    if (context_access::output_committed(context_value)) {
+    const auto& services = context_access::services(context_value);
+    if (services.connection_aborted() || services.request_reset() || context_access::output_committed(context_value)) {
         if (failure != nullptr) {
             std::rethrow_exception(failure);
         }
@@ -77,16 +48,36 @@ void complete_request_stream(context& context_value, std::exception_ptr failure)
     }
     auto answer = make_default_exception_response(failure);
     if (answer.unexpected_) {
-        context_access::services(context_value).connection_failure().invoke(context_access::services(context_value).remote_address(), failure);
+        services.connection_failure().invoke(services.remote_address(), failure);
     }
     context_access::set_response(context_value, std::move(answer.response_));
 }
 
+}  // namespace
+
+struct request_stream_access final {
+    static task<void> run(context& context_value, const request_stream_tunnel_accept* accept_tunnel = nullptr, const request_stream_websocket_accept* accept_websocket = nullptr) {
+        std::exception_ptr failure;
+        {
+            request_stream stream(context_value, context_value.stream(), accept_tunnel, accept_websocket);
+            const auto callback = context_access::services(context_value).request_stream();
+            try {
+                co_await callback(stream);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            co_await stream.operation_scope_.close_and_join();
+        }
+        complete_request_stream(context_value, std::move(failure));
+    }
+};
+
+namespace {
+
 // The response route of a request stream connection: the callback writes
 // through the transport's response stream, bound to the context.
 task<void> serve_request_stream(void*, context& context_value) {
-    auto failure = co_await run_request_stream_callback(context_value, context_value.stream(), nullptr);
-    complete_request_stream(context_value, std::move(failure));
+    return request_stream_access::run(context_value);
 }
 
 [[nodiscard]] const route_entry& request_stream_response_route() noexcept {
@@ -118,8 +109,7 @@ bool http1_request_stream_tunnel(const http_request& request, bool content) noex
 }
 
 task<void> serve_request_stream_tunnel(context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket) {
-    auto failure = co_await run_request_stream_callback(context_value, context_value.stream(), &accept, accept_websocket);
-    complete_request_stream(context_value, std::move(failure));
+    return request_stream_access::run(context_value, &accept, accept_websocket);
 }
 
 }  // namespace ruvia::detail

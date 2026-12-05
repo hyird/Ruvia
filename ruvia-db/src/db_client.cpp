@@ -282,14 +282,6 @@ void detail::db_registry::close_now() noexcept {
 #endif
 }
 
-task<void> detail::db_registry::join() {
-#ifdef RUVIA_ENABLE_REDIS
-    co_await cache_scope_.close_and_join();
-#else
-    co_return;
-#endif
-}
-
 db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {
     return db_executor(pool_ref(entry.pool_), operation_scope, io_metrics, entry.cache_.get());
 }

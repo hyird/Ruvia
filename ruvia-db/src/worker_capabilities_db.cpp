@@ -64,16 +64,20 @@ void db_registry_close_now(void* instance) noexcept {
     static_cast<db_registry*>(instance)->close_now();
 }
 
+#ifdef RUVIA_ENABLE_REDIS
 task<void> db_registry_join(void* instance) {
-    return static_cast<db_registry*>(instance)->join();
+    co_await static_cast<db_registry*>(instance)->join();
 }
+#endif
 
 constexpr erased_capability_ops db_capability_ops{
     .destroy_ = &destroy_db_registry,
     .empty_ = &db_registry_empty,
     .connect_ = &db_registry_connect,
     .close_now_ = &db_registry_close_now,
+#ifdef RUVIA_ENABLE_REDIS
     .join_ = &db_registry_join,
+#endif
 };
 
 [[nodiscard]] worker_capability_extension* find_db_extension(std::vector<worker_capability_extension>& extensions) noexcept {

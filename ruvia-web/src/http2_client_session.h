@@ -170,7 +170,9 @@ public:
             }
             co_await wait_output_flushed(stop);
             if (submitted.status_ == http_data_submit_status::backpressured) {
-                co_await wait_send_window(generation, stream_id, stop);
+                while (should_wait_for_send_window(generation, stream_id, stop)) {
+                    co_await state_signal_.wait();
+                }
             }
         }
         co_return http2_client_data_status::submitted;
@@ -204,7 +206,9 @@ public:
             if (finished != http_finish_status::backpressured) {
                 co_return http2_client_data_status::rejected;
             }
-            co_await wait_send_window(generation, stream_id, stop);
+            while (should_wait_for_send_window(generation, stream_id, stop)) {
+                co_await state_signal_.wait();
+            }
         }
     }
 
@@ -220,20 +224,6 @@ public:
         }
     }
 
-    // Waits until the stream has send window again, WINDOW_UPDATE and
-    // SETTINGS producing no stream event, or the session ended, the stream
-    // was aborted or `stop()` holds.
-    template <typename stop_type>
-    [[nodiscard]] task<void> wait_send_window(std::uint64_t generation, http_stream_id stream_id, stop_type& stop) {
-        while (!ended(generation) && !stop()) {
-            const auto window = connection_->send_window_state(stream_id);
-            if (!window || window->available_ != 0 || connection_->stream_aborted(stream_id)) {
-                co_return;
-            }
-            co_await state_signal_.wait();
-        }
-    }
-
     // Drops the retired connection once no generation is running. Escaped
     // DATA credits stay valid; they only reference the memory resource.
     void reset() noexcept;
@@ -243,6 +233,16 @@ private:
     static constexpr std::size_t write_batch_bytes = 4 * http2_default_max_frame_size + 4096;
 
     [[nodiscard]] bool ended(std::uint64_t generation) const noexcept;
+
+    // WINDOW_UPDATE and SETTINGS can unblock a send without a stream event.
+    template <typename stop_type>
+    [[nodiscard]] bool should_wait_for_send_window(std::uint64_t generation, http_stream_id stream_id, stop_type& stop) const {
+        if (ended(generation) || stop()) {
+            return false;
+        }
+        const auto window = connection_->send_window_state(stream_id);
+        return window && window->available_ == 0 && !connection_->stream_aborted(stream_id);
+    }
 
     void schedule_ping(std::uint64_t generation, std::chrono::steady_clock::time_point deadline);
 

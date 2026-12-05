@@ -1755,11 +1755,11 @@ bool test_pool_reported_failure_stops_every_loop_and_join_rethrows() {
     const auto second = loops.loop(1);
     std::atomic_bool first_cleanup_finished{false};
     std::atomic_bool second_cleanup_finished{false};
-    auto first_cleanup = first.on_stop([&]() -> ruvia::task<void> {
-        co_await finish_shutdown_cleanup(first.worker(), first_cleanup_finished);
+    auto first_cleanup = first.on_stop([&] {
+        return finish_shutdown_cleanup(first.worker(), first_cleanup_finished);
     });
-    auto second_cleanup = second.on_stop([&]() -> ruvia::task<void> {
-        co_await finish_shutdown_cleanup(second.worker(), second_cleanup_finished);
+    auto second_cleanup = second.on_stop([&] {
+        return finish_shutdown_cleanup(second.worker(), second_cleanup_finished);
     });
     std::promise<void> reported;
     auto reported_result = reported.get_future();
@@ -3043,8 +3043,8 @@ TEST(Ruvia, WorkerAttachmentFailureReceiverSurvivesReentrantOwnerDestructionAndT
         }));
     loop.emplace(attachment->loop());
     const auto worker = loop->worker();
-    auto cleanup = loop->on_stop([&]() -> ruvia::task<void> {
-        co_await finish_shutdown_cleanup(worker, cleanup_finished);
+    auto cleanup = loop->on_stop([&] {
+        return finish_shutdown_cleanup(worker, cleanup_finished);
     });
     asio::post(context, [&] {
         loop->report_failure(first);

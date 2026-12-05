@@ -388,9 +388,8 @@ private:
     // One refresh period: looks up each DNS dial target with a live connection
     // within the worker's concurrency bound, and retires connections to
     // addresses the answer no longer contains.
-    [[nodiscard]] task<void> refresh_live_routes();
-    void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
     [[nodiscard]] task<void> background_refresh_dns();
+    void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
 #ifdef RUVIA_ENABLE_HTTP2
     struct http2_push_driver;
 #endif

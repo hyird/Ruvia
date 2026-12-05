@@ -73,7 +73,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
     {
-        auto reply = co_await pool.execute_borrowed_wire(call.evalsha_wire_, options, deadline);
+        auto reply = co_await pool.execute_wire(call.evalsha_wire_, deadline, options.stop_token_);
         if (reply.kind() != redis_value::kind_type::error || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
             co_return reply;
         }
@@ -94,14 +94,14 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     add_resp_serialized_size(wire_size, resp_bulk_serialized_size(body.size()));
     add_resp_serialized_size(wire_size, tail.size());
 
-    redis_owned_command eval_command{std::string()};
-    eval_command.wire_.reserve(wire_size);
-    eval_command.wire_.append(header);
-    append_resp_bulk(eval_command.wire_, "EVAL");
-    append_resp_bulk(eval_command.wire_, body);
-    eval_command.wire_.append(tail);
+    std::string eval_wire;
+    eval_wire.reserve(wire_size);
+    eval_wire.append(header);
+    append_resp_bulk(eval_wire, "EVAL");
+    append_resp_bulk(eval_wire, body);
+    eval_wire.append(tail);
     std::string{}.swap(call.evalsha_wire_);
-    co_return co_await pool.execute(std::move(eval_command), std::move(options), std::nullopt, nullptr, deadline);
+    co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
 }
 
 // Classifies a raw pooled command before it is encoded. Connection-stateful

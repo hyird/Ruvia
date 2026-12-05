@@ -176,12 +176,7 @@ void append_civil_date(std::string& out, civil_date ymd) {
     append_padded_uint(out, static_cast<unsigned>(ymd.day()), 2);
 }
 
-std::optional<utc_microseconds> parse_model_rfc3339_utc(std::string_view text) noexcept {
-    return ::ruvia::parse_rfc3339_utc(text);
-}
-
-void append_model_rfc3339_utc(std::string& out, utc_microseconds tp, std::uint8_t subsecond_digits) {
-    const auto precision = subsecond_digits == 3 ? rfc3339_subsecond_precision::milliseconds : (subsecond_digits == 6 ? rfc3339_subsecond_precision::microseconds : rfc3339_subsecond_precision::seconds);
+void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision) {
     std::array<char, rfc3339_utc_max_size> buffer{};
     const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision);
     if (!formatted.has_value()) {

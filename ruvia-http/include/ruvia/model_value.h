@@ -23,6 +23,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http_date.h"
 #include "ruvia/outbound_bytes.h"
 
 // Model value types shared by RUVIA_MODEL, SQL entities and Redis entities.
@@ -860,12 +861,11 @@ void append_model_binary(std::string& output, byte_view value, bytes_encoding en
 }
 
 void append_civil_date(std::string& out, civil_date ymd);
-[[nodiscard]] std::optional<utc_microseconds> parse_model_rfc3339_utc(std::string_view text) noexcept;
-void append_model_rfc3339_utc(std::string& out, utc_microseconds tp, std::uint8_t subsecond_digits);
+void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision);
 
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
-    const auto parsed = parse_model_rfc3339_utc(text);
+    const auto parsed = parse_rfc3339_utc(text);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
@@ -874,15 +874,6 @@ template <typename duration_type>
 
 template <typename duration_type>
 inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
-    constexpr std::uint8_t subsecond_digits = []() constexpr noexcept -> std::uint8_t {
-        if constexpr (std::same_as<duration_type, std::chrono::milliseconds>) {
-            return 3;
-        } else if constexpr (std::same_as<duration_type, std::chrono::microseconds>) {
-            return 6;
-        } else {
-            return 0;
-        }
-    }();
     if constexpr (!std::same_as<duration_type, std::chrono::microseconds>) {
         // Compare in the source precision before scaling an untrusted count to microseconds.
         constexpr auto first = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
@@ -891,7 +882,9 @@ inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type
             throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
         }
     }
-    append_model_rfc3339_utc(out, utc_microseconds(tp), subsecond_digits);
+    using enum rfc3339_subsecond_precision;
+    constexpr auto precision = std::same_as<duration_type, std::chrono::microseconds> ? microseconds : (std::same_as<duration_type, std::chrono::milliseconds> ? milliseconds : seconds);
+    append_rfc3339(out, utc_microseconds(tp), precision);
 }
 
 template <typename t_type>

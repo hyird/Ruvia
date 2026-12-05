@@ -519,68 +519,64 @@ void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t po
     });
 }
 
-task<void> http_client_pool::refresh_live_routes() {
-    // Distinct DNS dial targets of the live connections; IP literals and
-    // routes without a connection cost no query.
-    std::vector<std::pair<std::string, std::uint16_t>> targets;
-    const auto add = [&targets](std::string_view host, std::uint16_t port) {
-        if (!client_host_needs_lookup(host)) {
-            return;
-        }
-        for (const auto& target : targets) {
-            if (target.second == port && http_ascii_equals_ignore_case(target.first, host)) {
-                return;
-            }
-        }
-        targets.emplace_back(std::string(host), port);
-    };
-    for_each_connection([&add](const auto& connection) {
-        if (connection_is_live(connection)) {
-            add(connection_dial_host(connection), connection_dial_port(connection));
-        }
-    });
-    for (const auto& [host, port] : targets) {
-        // A worker running its bound of refreshes defers the rest to the next period.
-        if (closing_ || !worker_limits_->try_begin_dns_refresh()) {
-            co_return;
-        }
-        struct refresh_slot final {
-            http_client_worker_limits& limits_;
-            ~refresh_slot() {
-                limits_.end_dns_refresh();
-            }
-        } slot{*worker_limits_};
-        ++dns_refreshes_;
-        dns_resolver resolver(worker_);
-        const operation_deadline timeout(config_.connect_timeout_);
-        const auto revision = dns_revision_;
-        auto pending = resolver.resolve(host, port, timeout, dns_stop_.token());
-        dns_resolve_result result;
-        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-            result = std::move(*immediate);
-        } else {
-            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-        }
-        if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
-            continue;
-        }
-        if (is_primary_dial(config_, host, port)) {
-            if (revision == dns_revision_) {
-                try {
-                    install_addresses(std::move(result), dns_update_policy::retire_missing);
-                } catch (const http_client_error&) {
-                    // A snapshot the validator rejects leaves the previous one.
-                }
-            }
-        } else {
-            retire_unresolved(host, port, result);
-        }
-    }
-}
-
 task<void> http_client_pool::background_refresh_dns() {
     try {
-        co_await refresh_live_routes();
+        // Distinct DNS dial targets of the live connections; IP literals and
+        // routes without a connection cost no query.
+        std::vector<std::pair<std::string, std::uint16_t>> targets;
+        for_each_connection([&targets](const auto& connection) {
+            if (!connection_is_live(connection)) {
+                return;
+            }
+            const auto host = connection_dial_host(connection);
+            if (!client_host_needs_lookup(host)) {
+                return;
+            }
+            const auto port = connection_dial_port(connection);
+            for (const auto& target : targets) {
+                if (target.second == port && http_ascii_equals_ignore_case(target.first, host)) {
+                    return;
+                }
+            }
+            targets.emplace_back(std::string(host), port);
+        });
+        for (const auto& [host, port] : targets) {
+            // A worker running its bound of refreshes defers the rest to the next period.
+            if (closing_ || !worker_limits_->try_begin_dns_refresh()) {
+                break;
+            }
+            struct refresh_slot final {
+                http_client_worker_limits& limits_;
+                ~refresh_slot() {
+                    limits_.end_dns_refresh();
+                }
+            } slot{*worker_limits_};
+            ++dns_refreshes_;
+            dns_resolver resolver(worker_);
+            const operation_deadline timeout(config_.connect_timeout_);
+            const auto revision = dns_revision_;
+            auto pending = resolver.resolve(host, port, timeout, dns_stop_.token());
+            dns_resolve_result result;
+            if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
+                result = std::move(*immediate);
+            } else {
+                result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
+            }
+            if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
+                continue;
+            }
+            if (is_primary_dial(config_, host, port)) {
+                if (revision == dns_revision_) {
+                    try {
+                        install_addresses(std::move(result), dns_update_policy::retire_missing);
+                    } catch (const http_client_error&) {
+                        // A snapshot the validator rejects leaves the previous one.
+                    }
+                }
+            } else {
+                retire_unresolved(host, port, result);
+            }
+        }
     } catch (...) {
         if (!closing_) {
             report_unhandled_failure("HTTP DNS refresh", std::current_exception());
