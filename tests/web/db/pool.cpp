@@ -1197,7 +1197,7 @@ constexpr migration_gate_sql mariadb_migration_gate{
 
 TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
     using namespace ruvia;
-    reset_tables("DROP TABLE IF EXISTS ruvia_test_queue_history");
+    reset_tables("DROP TABLE IF EXISTS ruvia_test_queue_history, ruvia_test_independent_history");
     const bool postgres = GetParam() == db_driver::postgresql;
     const auto& sql = postgres ? postgres_migration_gate : mariadb_migration_gate;
     const std::array plan{db_migration{{.id_ = "take_gate", .sql_ = std::string(sql.migration_)}}};
@@ -1232,6 +1232,15 @@ TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
         // The first waits for this session's gate. The second must wait for
         // the first's migration lock rather than start executing the plan.
         EXPECT_EQ(co_await count_migration_gate_waiters(db, sql.waiters_, 2), std::uint64_t{1});
+        if (postgres) {
+            // A deployer using a different history must finish before this
+            // session releases the gate; it must not queue behind either run.
+            const auto independent = std::async(std::launch::async, [&] {
+                const std::array other_plan{db_migration{{.id_ = "independent", .sql_ = "CREATE TEMP TABLE independent (id int)"}}};
+                return db_migrator::run(first_config, other_plan, {.table_ = "ruvia_test_independent_history", .lock_timeout_ = std::chrono::seconds(1)});
+            }).get();
+            EXPECT_TRUE(std::ranges::equal(independent.applied(), std::array{std::string_view("independent")}));
+        }
     });  // Closing the gate session lets the first deployer finish.
 
     constexpr std::array expected{std::string_view("take_gate")};

@@ -814,7 +814,7 @@ co_await client.shutdown();
 #### 4.3.1 定位与使用指引
 
 - **有序迁移**：`db_migrator` 在调用方事件循环上开一条独立连接（不属于任何池，与 `pool_size_per_worker_` 无关），持后端锁（MariaDB `GET_LOCK`、PostgreSQL 会话级咨询锁）串行化并发部署者，按顺序执行未应用的迁移并记入迁移表（默认 `ruvia_schema_migrations`）。
-- **锁作用域**：PostgreSQL 以实际连接的数据库名和迁移表名确定锁键；显式配置数据库名与依赖 libpq 缺省值的部署者若连接同一数据库，仍按同一把锁排队。
+- **锁作用域**：PostgreSQL 以实际连接的数据库名和迁移表名确定锁键；连接同一数据库时，同表迁移串行，不同表的独立计划互不争用此锁。1.2.1 使用数据库级锁；升级时须等旧版迁移结束，再启动新版迁移。
 - **单语句**：每个 `db_migration::sql()` 恰为一条语句（允许尾随 `;` 及方言空白）。预检不解析含内部分号的例程体；需要多条语句的变更拆成多个迁移。
 - **id**：在 schema 生命周期内标识一次已应用迁移；按迁移表排序规则比较，因此仅大小写不同的 id 直接拒绝。
 - **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB 的专用迁移会话启用自动提交；DDL 与记录是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（如 `CREATE TABLE IF NOT EXISTS`）。
