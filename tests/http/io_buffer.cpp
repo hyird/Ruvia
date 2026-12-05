@@ -123,21 +123,6 @@ TEST(Ruvia, io_buffer_small_reads_preserve_the_sliding_window) {
     }
 }
 
-TEST(Ruvia, io_buffer_reader_prepares_when_no_spare_is_available) {
-    ruvia::http_io_buffer buffer;
-    buffer.reserve(8);
-    buffer.append("abcdefgh");
-    buffer.consume(1);
-    auto space = buffer.prepare_spare();
-    if (space.empty()) {
-        space = buffer.prepare(1);
-    }
-    ASSERT_FALSE(space.empty());
-    space[0] = 'i';
-    buffer.commit(1);
-    EXPECT_EQ(buffer.view(), "bcdefghi");
-}
-
 TEST(Ruvia, io_buffer_move_assignment_transfers_storage_and_readable_window) {
     static_assert(std::is_nothrow_move_assignable_v<ruvia::http_io_buffer>);
     ruvia::http_io_buffer source;

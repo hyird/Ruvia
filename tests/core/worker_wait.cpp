@@ -24,7 +24,6 @@
 #include <asio/post.hpp>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
@@ -380,24 +379,6 @@ TEST(Ruvia, WorkerWaitResultFactoriesFixCategory) {
     EXPECT_EQ(timed_out.status(), wait_status::timed_out);
     EXPECT_FALSE(timed_out.has_value());
     EXPECT_THROW(static_cast<void>(wait_result<int>::from_status(wait_status::value)), std::invalid_argument);
-}
-
-TEST(Ruvia, BlockingResultFactoriesFixCategory) {
-    auto value = blocking_result<int>::from_value(5);
-    EXPECT_TRUE(value.completed());
-    EXPECT_EQ(std::move(value).take_value(), 5);
-    const auto void_value = blocking_result<void>::from_value();
-    EXPECT_TRUE(void_value.completed());
-    const auto failed = blocking_result<int>::from_error(std::make_exception_ptr(std::runtime_error("failed")));
-    EXPECT_TRUE(failed.failed());
-    EXPECT_EQ(failed.status(), blocking_status::failed);
-    EXPECT_THROW(static_cast<void>(failed.value()), std::runtime_error);
-    const auto rejected = blocking_result<int>::from_status(blocking_status::queue_full);
-    EXPECT_EQ(rejected.status(), blocking_status::queue_full);
-    EXPECT_THROW(static_cast<void>(rejected.value()), blocking_operation_rejected);
-    EXPECT_THROW(static_cast<void>(blocking_result<int>::from_status(blocking_status::completed)), std::invalid_argument);
-    EXPECT_THROW(static_cast<void>(blocking_result<int>::from_status(blocking_status::failed)), std::invalid_argument);
-    EXPECT_THROW(static_cast<void>(blocking_result<int>::from_error(nullptr)), std::invalid_argument);
 }
 
 }  // namespace ruvia::test::worker_wait_tests

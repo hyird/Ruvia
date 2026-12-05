@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -11,7 +10,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -37,48 +35,6 @@ void submit_buffered_response(ruvia::http2_connection& server, ruvia::http_strea
     }
 }
 }  // namespace
-
-TEST(Ruvia, http2_push_promise_fragmentation_response_and_detached_metadata) {
-    ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client({.enable_push_ = true});
-    auto server = ruvia::http2_connection::server({});
-    relay.transfer(client, server);
-    relay.transfer(server, client);
-    relay.transfer(client, server);
-    const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"});
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
-    relay.transfer(client, server);
-    auto request = server.next_event();
-    EXPECT_TRUE(request && request->request_head());
-    auto request_end = server.next_event();
-    EXPECT_TRUE(request_end && request_end->message_end());
-    const std::string value(20'000, 'x');
-    const std::array fields_value{ruvia::http_header_view{"x-long", value}};
-    const auto push = server.submit_push_request(1, {.authority_ = "example.test", .target_ = "/asset", .headers_ = fields_value});
-    EXPECT_TRUE((push.index() == 0));
-    EXPECT_EQ(std::get<0>(push).stream_id(), 2u);
-    relay.transfer(server, client);
-    auto promise = client.next_event();
-    EXPECT_TRUE(promise && promise->push_promise());
-    EXPECT_TRUE(promise->push_promise()->request_.target_ == "/asset");
-    EXPECT_TRUE(promise->push_promise()->request_.headers_[0].value() == value);
-    ruvia::http_response response;
-    response.status(ruvia::http_status::ok);
-    response.body("asset");
-    submit_buffered_response(server, 2, response);
-    relay.transfer(server, client);
-    auto head = client.next_event();
-    EXPECT_TRUE(head && head->response_head());
-    EXPECT_EQ(head->response_head()->stream_id(), 2u);
-    auto data = client.next_event();
-    EXPECT_TRUE(data && data->data());
-    EXPECT_TRUE(data->data()->bytes() == "asset");
-    (void)std::move(*data->data()).take_credit();
-    auto end = client.next_event();
-    EXPECT_TRUE(end && end->message_end());
-    EXPECT_TRUE(promise->push_promise()->request_.headers_[0].value() == value);
-    EXPECT_TRUE(!client.connection_error());
-}
 
 TEST(Ruvia, http2_push_head_preserves_origin_and_repeated_fields_without_sending_content) {
     ruvia::test::output_relay relay;
@@ -434,52 +390,6 @@ TEST(Ruvia, http2_push_survives_parent_completion_and_sibling_cancellation) {
     EXPECT_FALSE(server.next_event());
     EXPECT_FALSE(client.connection_error());
     EXPECT_FALSE(server.connection_error());
-}
-
-TEST(Ruvia, http2_push_promise_unsafe_method_resets_promised_stream_without_goaway) {
-    ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client({.enable_push_ = true});
-    auto server = ruvia::http2_connection::server({});
-    relay.transfer(client, server);
-    relay.transfer(server, client);
-    relay.transfer(client, server);
-
-    const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test", .target_ = "/"});
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
-    relay.transfer(client, server);
-
-    // Prepare HPACK block with unsafe method (POST)
-    std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/upload");
-
-    std::string frame;
-    frame.resize(ruvia::http2_frame_header_bytes + 4 + block.size());
-    const auto payload_len = static_cast<std::uint32_t>(4 + block.size());
-    EXPECT_TRUE(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(frame.data(), ruvia::http2_frame_header_bytes)), payload_len, ruvia::http2_frame_type::push_promise, 0x4 /* END_HEADERS */, 1 /* associated_stream_id */));
-
-    // Promised stream ID = 2
-    frame[ruvia::http2_frame_header_bytes + 0] = 0x00;
-    frame[ruvia::http2_frame_header_bytes + 1] = 0x00;
-    frame[ruvia::http2_frame_header_bytes + 2] = 0x00;
-    frame[ruvia::http2_frame_header_bytes + 3] = 0x02;
-    std::memcpy(frame.data() + ruvia::http2_frame_header_bytes + 4, block.data(), block.size());
-
-    // Feed to client
-    const auto feed_status = client.feed(frame);
-    EXPECT_TRUE(feed_status == ruvia::http2_feed_status::accepted);
-    EXPECT_TRUE(!client.connection_error());
-
-    // Client should have emitted RST_STREAM on promised stream 2
-    const auto pending = ruvia::test::drain_output(client);
-    EXPECT_TRUE(pending.size() >= ruvia::http2_frame_header_bytes + 4);
-    const auto parsed_value = ruvia::parse_http2_frame_header(ruvia::as_bytes(pending));
-    EXPECT_TRUE(parsed_value.has_value());
-    EXPECT_EQ(parsed_value->type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream));
-    EXPECT_EQ(parsed_value->stream_id_, 2u);
-    EXPECT_EQ(parsed_value->length_, 4u);
 }
 
 TEST(Ruvia, http2_push_reservation_does_not_consume_peer_concurrency_until_response_headers) {
@@ -1690,29 +1600,6 @@ TEST(Ruvia, http_connection_advertisement_invalid_entries_truncation_and_alterna
     EXPECT_TRUE((ruvia::decode_http2_alternative_service(1, std::span(std::get<0>(encoded)).subspan(9)).index() != 0));
     EXPECT_TRUE((ruvia::encode_http2_alternative_service_frame(0, "", "clear").index() != 0));
     EXPECT_TRUE((ruvia::encode_http2_alternative_service_frame(1, "", "clear\r\n").index() != 0));
-}
-
-TEST(Ruvia, http_connection_advertisement_copy_and_move_semantics) {
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_origin_advertisement>);
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_alternative_service_advertisement>);
-
-    ruvia::http_origin_advertisement source;
-    source.origins_.emplace_back("https://source.example.test");
-    ruvia::http_alternative_service_advertisement service;
-    service.origin_ = "https://source.example.test";
-    service.field_value_ = "h3=\":443\"; ma=86400; persist=1";
-
-    const auto* origins_storage = source.origins_.data();
-    const auto copy = source;
-    EXPECT_EQ(copy.origins_, source.origins_);
-    const auto service_copy = service;
-    EXPECT_EQ(service_copy.origin_, service.origin_);
-    EXPECT_EQ(service_copy.field_value_, service.field_value_);
-
-    auto moved = std::move(source);
-    EXPECT_EQ(moved.origins_.data(), origins_storage);
-    ASSERT_EQ(moved.origins_.size(), 1u);
-    EXPECT_EQ(moved.origins_[0], "https://source.example.test");
 }
 
 namespace {

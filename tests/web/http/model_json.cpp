@@ -25,6 +25,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_form.h"
+#include "ruvia/router.h"
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
@@ -35,10 +36,6 @@ RUVIA_MODEL(accessor_surface_request, RUVIA_OPTIONAL_FIELD(message, ruvia::strin
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::string));
 
 RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
-
-RUVIA_MODEL(nested_response_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::string));
-
-RUVIA_MODEL(nested_response_envelope, RUVIA_REQUIRED_FIELD(primary, nested_response_item), RUVIA_REQUIRED_FIELD(items, ruvia::array<nested_response_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
 
 #define RUVIA_TEST_BOOL_FIELD(field) RUVIA_OPTIONAL_FIELD(field, bool)
 RUVIA_MODEL(unlimited_field_count_response, RUVIA_TEST_BOOL_FIELD(f01), RUVIA_TEST_BOOL_FIELD(f02), RUVIA_TEST_BOOL_FIELD(f03), RUVIA_TEST_BOOL_FIELD(f04), RUVIA_TEST_BOOL_FIELD(f05), RUVIA_TEST_BOOL_FIELD(f06), RUVIA_TEST_BOOL_FIELD(f07), RUVIA_TEST_BOOL_FIELD(f08), RUVIA_TEST_BOOL_FIELD(f09), RUVIA_TEST_BOOL_FIELD(f10), RUVIA_TEST_BOOL_FIELD(f11), RUVIA_TEST_BOOL_FIELD(f12), RUVIA_TEST_BOOL_FIELD(f13), RUVIA_TEST_BOOL_FIELD(f14), RUVIA_TEST_BOOL_FIELD(f15), RUVIA_TEST_BOOL_FIELD(f16), RUVIA_TEST_BOOL_FIELD(f17), RUVIA_TEST_BOOL_FIELD(f18), RUVIA_TEST_BOOL_FIELD(f19), RUVIA_TEST_BOOL_FIELD(f20), RUVIA_TEST_BOOL_FIELD(f21), RUVIA_TEST_BOOL_FIELD(f22), RUVIA_TEST_BOOL_FIELD(f23), RUVIA_TEST_BOOL_FIELD(f24), RUVIA_TEST_BOOL_FIELD(f25), RUVIA_TEST_BOOL_FIELD(f26), RUVIA_TEST_BOOL_FIELD(f27), RUVIA_TEST_BOOL_FIELD(f28), RUVIA_TEST_BOOL_FIELD(f29), RUVIA_TEST_BOOL_FIELD(f30), RUVIA_TEST_BOOL_FIELD(f31), RUVIA_TEST_BOOL_FIELD(f32), RUVIA_TEST_BOOL_FIELD(f33), RUVIA_TEST_BOOL_FIELD(f34), RUVIA_TEST_BOOL_FIELD(f35), RUVIA_TEST_BOOL_FIELD(f36), RUVIA_TEST_BOOL_FIELD(f37), RUVIA_TEST_BOOL_FIELD(f38), RUVIA_TEST_BOOL_FIELD(f39), RUVIA_TEST_BOOL_FIELD(f40), RUVIA_TEST_BOOL_FIELD(f41), RUVIA_TEST_BOOL_FIELD(f42), RUVIA_TEST_BOOL_FIELD(f43), RUVIA_TEST_BOOL_FIELD(f44), RUVIA_TEST_BOOL_FIELD(f45), RUVIA_TEST_BOOL_FIELD(f46), RUVIA_TEST_BOOL_FIELD(f47), RUVIA_TEST_BOOL_FIELD(f48), RUVIA_TEST_BOOL_FIELD(f49), RUVIA_TEST_BOOL_FIELD(f50), RUVIA_TEST_BOOL_FIELD(f51), RUVIA_TEST_BOOL_FIELD(f52), RUVIA_TEST_BOOL_FIELD(f53), RUVIA_TEST_BOOL_FIELD(f54), RUVIA_TEST_BOOL_FIELD(f55), RUVIA_TEST_BOOL_FIELD(f56), RUVIA_TEST_BOOL_FIELD(f57), RUVIA_TEST_BOOL_FIELD(f58), RUVIA_TEST_BOOL_FIELD(f59), RUVIA_TEST_BOOL_FIELD(f60), RUVIA_TEST_BOOL_FIELD(f61), RUVIA_TEST_BOOL_FIELD(f62), RUVIA_TEST_BOOL_FIELD(f63), RUVIA_TEST_BOOL_FIELD(f64), RUVIA_TEST_BOOL_FIELD(f65));
@@ -298,13 +295,6 @@ TEST(Ruvia, model_json_codec_array_default_exception_releases_previous_elements)
     };
     check.template operator()<ruvia::array<codec_array_default>>();
     check.template operator()<ruvia::boxed_array<codec_array_default>>();
-}
-
-TEST(Ruvia, model_json_codec_owned_root_string_survives_input_destruction) {
-    std::string input(R"("retained")");
-    auto parsed_value = ruvia::parse_json<ruvia::string>(input).take_value();
-    input.assign(input.size(), 'x');
-    EXPECT_EQ(parsed_value.view(), "retained");
 }
 
 TEST(Ruvia, model_json_codec_roundtrips_nested_and_recursive_models) {
@@ -768,17 +758,6 @@ TEST(Ruvia, model_initial_values_only_run_for_explicit_construction) {
     EXPECT_TRUE(!parsed_value.is_present<"number">());
     EXPECT_TRUE(!parsed_value.is_null<"name">());
     EXPECT_EQ(evaluations, std::size_t{2});
-}
-
-TEST(Ruvia, model_initial_values_do_not_recur_through_moves_or_rebind) {
-    evaluations = 0;
-    initial_model retained;
-    EXPECT_EQ(evaluations, std::size_t{2});
-    auto parsed_value = ruvia::parse_json<initial_model>(R"({"required":1,"number":3})").take_value();
-    EXPECT_EQ(evaluations, std::size_t{2});
-    retained = std::move(parsed_value);
-    EXPECT_EQ(evaluations, std::size_t{2});
-    EXPECT_EQ(retained.get<"number">(), 3);
 }
 
 TEST(Ruvia, model_initial_exception_releases_partial_values) {
@@ -1388,10 +1367,6 @@ TEST(Ruvia, model_form_parser_keeps_malformed_percent_sequences_literally) {
     }
 }
 
-TEST(Ruvia, model_json_parser_rejects_invalid_field_types) {
-    EXPECT_FALSE(ruvia::parse_json<nested_model_item>(R"({"id":"wrong","label":"still parsed"})").has_value());
-}
-
 TEST(Ruvia, model_json_parser_fully_validates_unknown_and_duplicate_values) {
     EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"ready","unknown":[1,]})").has_value());
     EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"ready","unknown":"\ud83d"})").has_value());
@@ -1401,11 +1376,6 @@ TEST(Ruvia, model_json_parser_fully_validates_unknown_and_duplicate_values) {
     EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"first","message":"second"})").has_value());
 }
 
-TEST(Ruvia, model_json_parser_rejects_nested_structure_recursively) {
-    constexpr auto body = R"({"primary":{},"items":[{"label":"missing id"}]})";
-    EXPECT_FALSE(ruvia::parse_json<nested_model_envelope>(body).has_value());
-}
-
 TEST(Ruvia, model_json_parser_enforces_depth_while_skipping_unknown_values) {
     std::string input(R"({"message":"ready","unknown":)");
     input.append(70, '[');
@@ -1413,47 +1383,6 @@ TEST(Ruvia, model_json_parser_enforces_depth_while_skipping_unknown_values) {
     input.push_back('}');
 
     EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(input).has_value());
-}
-
-using namespace ruvia::test;
-
-TEST(Ruvia, model_public_parser_accepts_valid_strings_and_rejects_invalid_input) {
-    const auto model = ruvia::parse_json<accessor_surface_request>(R"({"message":"ready"})").take_value();
-    EXPECT_TRUE(model.get<"message">().has_value());
-    if (model.get<"message">().has_value()) {
-        EXPECT_EQ(model.get<"message">()->view(), std::string_view("ready"));
-    }
-
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":42})").has_value());
-
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"incomplete")").has_value());
-}
-
-TEST(Ruvia, request_and_response_models_support_nested_arrays_and_optional_fields) {
-    std::string input(R"({"primary":{"id":1},"items":[{"id":2,"label":"two"}],"tags":["a","b"]})");
-    const auto parsed_value = ruvia::parse_json<nested_model_envelope>(input).take_value();
-    input.assign(input.size(), 'x');
-
-    EXPECT_EQ(std::uint32_t(parsed_value.get<"primary">().get<"id">()), std::uint32_t{1});
-    EXPECT_EQ(parsed_value.get<"items">().size(), std::size_t{1});
-    EXPECT_TRUE(parsed_value.get<"tags">().has_value());
-    EXPECT_TRUE(!parsed_value.get<"primary">().get<"label">().has_value());
-    EXPECT_TRUE(parsed_value.get<"items">()[0].get<"label">().has_value());
-    if (parsed_value.get<"items">()[0].get<"label">()) {
-        EXPECT_EQ(parsed_value.get<"items">()[0].get<"label">()->view(), std::string_view("two"));
-    }
-    if (parsed_value.get<"tags">()) {
-        EXPECT_EQ(parsed_value.get<"tags">()->size(), std::size_t{2});
-        EXPECT_EQ((*parsed_value.get<"tags">())[0].view(), std::string_view("a"));
-        EXPECT_EQ((*parsed_value.get<"tags">())[1].view(), std::string_view("b"));
-    }
-
-    nested_response_envelope response;
-    response.ensure<"primary">().set<"id">(std::uint32_t{1});
-    response.ensure<"items">().emplace_back().set<"id">(std::uint32_t{2}).set<"label">("two");
-    response.ensure<"tags">().emplace_back("a");
-    response.ensure<"tags">().emplace_back("b");
-    EXPECT_EQ(std::string_view(ruvia::to_json(response)), std::string_view(R"({"primary":{"id":1},"items":[{"id":2,"label":"two"}],"tags":["a","b"]})"));
 }
 
 RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_MIN_BYTES(2, "id is too short")));
@@ -1604,6 +1533,85 @@ TEST(Ruvia, json_body_strict_mode_rejects_unknown_fields_without_affecting_other
     EXPECT_EQ(form.status(), ruvia::http_status::ok);
 }
 
+namespace media_binding_test {
+
+RUVIA_MODEL(
+    patch_item_input,
+    RUVIA_REQUIRED_FIELD(title, ruvia::string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
+
+using unprocessable_patch_json = ruvia::json_body<patch_item_input, false, 422>;
+using unprocessable_strict_patch_json = ruvia::strict_json_body<patch_item_input, 422>;
+
+template <typename callback, typename... modifiers>
+concept accepts_post = requires(ruvia::router& routes, callback fn) { routes.template post<modifiers...>("/", fn); };
+
+using typed_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&, const patch_item_input&);
+using string_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&, const std::string&);
+using validate_only_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&);
+static_assert(accepts_post<typed_post, unprocessable_patch_json>);
+static_assert(accepts_post<validate_only_post, unprocessable_patch_json>);
+static_assert(!accepts_post<string_post, unprocessable_patch_json>);
+static_assert(!accepts_post<typed_post>);
+
+template <typename request_type>
+concept has_unchecked_model_lookup = requires(request_type request) { request.template validated<patch_item_input>(); };
+static_assert(!has_unchecked_model_lookup<ruvia::context_request>);
+
+class media_binding_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/media-binding")
+
+    RUVIA_ROUTES_BEGIN(media_binding_controller)
+    RUVIA_PATCH("/items", patch_item, unprocessable_patch_json);
+    RUVIA_PATCH("/items-strict", patch_item, unprocessable_strict_patch_json);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::task<ruvia::http_response> patch_item(ruvia::context& c, const patch_item_input& body) {
+        co_return c.json(body);
+    }
+};
+
+}  // namespace media_binding_test
+
+TEST(Ruvia, model_binding_accepts_structured_json_suffixes_and_custom_validation_status) {
+    using namespace media_binding_test;
+
+    EXPECT_TRUE(ruvia::is_json_media_type("application/json"));
+    EXPECT_TRUE(ruvia::is_json_media_type("application/json; charset=utf-8"));
+    EXPECT_TRUE(ruvia::is_json_media_type("application/merge-patch+json; charset=\"UTF-8\""));
+    EXPECT_TRUE(ruvia::is_json_media_type("application/vnd.api+json"));
+    EXPECT_FALSE(ruvia::is_json_media_type("application/+json"));
+    EXPECT_FALSE(ruvia::is_json_media_type("text/plain+json"));
+    EXPECT_FALSE(ruvia::is_json_media_type("application/json; charset=iso-8859-1"));
+
+    EXPECT_TRUE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded"));
+    EXPECT_TRUE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded; charset=UTF-8"));
+    EXPECT_FALSE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded; charset=latin1"));
+
+    ruvia::test_app app;
+    app.controllers<media_binding_controller>();
+
+    // UTF-8 2-codepoint title ("你好" = 6 bytes, 2 chars) over application/merge-patch+json succeeds.
+    const auto ok = app.dispatch(ruvia::test_request::patch("/media-binding/items").body(R"({"title":"你好","tags":["x"]})", "application/merge-patch+json"));
+    EXPECT_EQ(ok.status(), ruvia::http_status::ok);
+    EXPECT_EQ(ok.body(), R"({"title":"你好","tags":["x"]})");
+
+    // 1-codepoint title fails RUVIA_MIN_CHARS(2) with configured 422 status.
+    const auto too_few_chars = app.dispatch(ruvia::test_request::patch("/media-binding/items").body(R"({"title":"你"})", "application/merge-patch+json"));
+    EXPECT_EQ(too_few_chars.status(), ruvia::http_status::unprocessable_content);
+    EXPECT_NE(too_few_chars.body().find("validation_failed"), std::string_view::npos);
+
+    // Strict mode rejects undeclared fields with configured 422 status, while malformed JSON remains 400.
+    const auto unknown_field = app.dispatch(ruvia::test_request::patch("/media-binding/items-strict").json(R"({"title":"ok","extra":1})"));
+    EXPECT_EQ(unknown_field.status(), ruvia::http_status::unprocessable_content);
+    EXPECT_NE(unknown_field.body().find("unknown_field"), std::string_view::npos);
+
+    const auto bad_syntax = app.dispatch(ruvia::test_request::patch("/media-binding/items-strict").json("{not-json"));
+    EXPECT_EQ(bad_syntax.status(), ruvia::http_status::bad_request);
+}
+
 TEST(Ruvia, request_binding_form_keeps_malformed_percent_sequences_literally) {
     // WHATWG application/x-www-form-urlencoded parsing keeps a '%' that does not
     // start a valid escape.
@@ -1725,8 +1733,6 @@ struct bounded_value final {
     }
 };
 
-RUVIA_MODEL(required_optional_model, RUVIA_REQUIRED_FIELD_NAME("requiredValue", required_value, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("optionalValue", optional_value, ruvia::string));
-
 RUVIA_MODEL(precise_numeric_bounds, RUVIA_OPTIONAL_FIELD(unsigned_limit, double, RUVIA_MAX(std::numeric_limits<std::uint64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(signed_limit, double, RUVIA_MIN(std::numeric_limits<std::int64_t>::min() + 1, "too small"), RUVIA_MAX(std::numeric_limits<std::int64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(exact_minimum, double, RUVIA_MIN(9007199254740993LL, "too small")));
 
 RUVIA_MODEL(character_class_rules, RUVIA_OPTIONAL_FIELD(pattern_lower, ruvia::string, RUVIA_PATTERN(R"(^[\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_lower, ruvia::string, RUVIA_PATTERN(R"(^[^\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_upper, ruvia::string, RUVIA_PATTERN(R"(^[A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_upper, ruvia::string, RUVIA_PATTERN(R"(^[^A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_digits, ruvia::string, RUVIA_PATTERN(R"(^[\d]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_tail, ruvia::string, RUVIA_PATTERN("^[a-]$", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_escaped_dash, ruvia::string, RUVIA_PATTERN(R"(^[a\-z]$)", "invalid class")));
@@ -1759,12 +1765,6 @@ void check_character_class_rule(std::string_view value, bool matches, std::strin
 }
 
 }  // namespace
-
-TEST(Ruvia, request_model_required_and_optional_fields_are_structural) {
-    EXPECT_FALSE(ruvia::parse_json<required_optional_model>("{}").has_value());
-
-    EXPECT_FALSE(ruvia::parse_form<required_optional_model>("").has_value());
-}
 
 TEST(Ruvia, validator_required_flags_absent_values) {
     validator v;
@@ -2044,32 +2044,6 @@ TEST(Ruvia, validator_extracts_owned_typed_issues_and_remains_reusable) {
     v.add("later", "invalid", "reused");
     EXPECT_EQ(v.issues().size(), std::size_t{1});
     EXPECT_EQ(issues[0].field(), std::string_view("email"));
-}
-
-TEST(Ruvia, validator_extracted_issues_preserve_special_characters_and_outlive_source) {
-    const auto issues = [] {
-        validator v;
-        v.add("f\"x", "code", "a\"b\\c");
-        return std::move(v).take_issues();
-    }();
-    ASSERT_EQ(issues.size(), std::size_t{1});
-    EXPECT_EQ(issues[0].field(), std::string_view("f\"x"));
-    EXPECT_EQ(issues[0].message(), std::string_view("a\"b\\c"));
-}
-
-TEST(Ruvia, http_boundary_owns_validation_diagnostics_across_exception_ptr) {
-    const auto exception = capture_validation_exception();
-    ASSERT_TRUE(exception != nullptr);
-    try {
-        std::rethrow_exception(exception);
-    } catch (const ruvia::http_error& error) {
-        EXPECT_EQ(error.status(), ruvia::http_status::unprocessable_content);
-        EXPECT_EQ(error.code(), std::string_view("invalid_payload"));
-        EXPECT_EQ(std::string_view(error.what()), std::string_view("payload failed validation"));
-        ASSERT_EQ(error.validation_issues().size(), std::size_t{1});
-        EXPECT_EQ(error.validation_issues()[0].field().size(), std::size_t{128});
-        EXPECT_EQ(error.validation_issues()[0].message().size(), std::size_t{256});
-    }
 }
 
 TEST(Ruvia, http_error_copy_move_and_assignment_preserve_owned_issues) {

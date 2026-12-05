@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include "ruvia/session.h"
 
 TEST(Ruvia, crypto_sha256_matches_known_vectors_and_streams_beyond_inline_storage) {
     const ruvia::sha256_digest expected{
@@ -85,4 +88,62 @@ TEST(Ruvia, crypto_sha256_enforces_state_guard_and_supports_reset_reuse) {
     const auto le_digest = hasher.finish();
     const std::string expected_le_bytes("\x08\x07\x06\x05\x04\x03\x02\x01", 8);
     EXPECT_EQ(le_digest, ruvia::sha256_of(expected_le_bytes));
+}
+
+TEST(Ruvia, crypto_signed_cookie_values_bind_name_and_secret) {
+    const std::string signed_cookie = ruvia::sign_cookie_value("super-secret-key", "sid", "payload-123");
+    const auto verified = ruvia::verify_signed_cookie_value("super-secret-key", "sid", signed_cookie);
+    ASSERT_TRUE(verified.has_value());
+    EXPECT_EQ(*verified, "payload-123");
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value("super-secret-key", "other_name", signed_cookie).has_value());
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value("wrong-key", "sid", signed_cookie).has_value());
+}
+
+TEST(Ruvia, session_store_cookie_signing) {
+    const std::string valid_id(48, 'a');
+    ruvia::session_cookie_policy signed_store({
+        .cookie_name_ = "app_sid",
+        .path_ = "/app",
+        .domain_ = "example.com",
+        .secret_ = "0123456789abcdef0123456789abcdef",
+    });
+
+    const std::string wire_cookie = signed_store.format_cookie_value(valid_id);
+    EXPECT_NE(wire_cookie, valid_id);
+    const auto extracted = signed_store.verify_cookie_id(wire_cookie);
+    ASSERT_TRUE(extracted.has_value());
+    EXPECT_EQ(*extracted, valid_id);
+
+    // Unsigned or tampered values are rejected when secret_ is set.
+    EXPECT_FALSE(signed_store.verify_cookie_id(valid_id).has_value());
+    std::string tampered = wire_cookie;
+    tampered.back() = tampered.back() == 'A' ? 'B' : 'A';
+    EXPECT_FALSE(signed_store.verify_cookie_id(tampered).has_value());
+
+    const auto attrs = signed_store.cookie_attributes(true);
+    EXPECT_EQ(attrs.http_only_, ruvia::cookie_attribute_policy::emit);
+    EXPECT_EQ(attrs.secure_, ruvia::cookie_attribute_policy::emit);
+    EXPECT_EQ(attrs.path_.view(), "/app");
+    EXPECT_EQ(attrs.domain_.view(), "example.com");
+
+    const auto del_attrs = signed_store.deletion_cookie_attributes(false);
+    EXPECT_TRUE(del_attrs.max_age_ == std::chrono::seconds{0} || del_attrs.expires_ == ruvia::cookie_deletion_expires);
+    EXPECT_EQ(del_attrs.secure_, ruvia::cookie_attribute_policy::omit);
+
+    // Malformed or oversized values are rejected before any HMAC computation.
+    EXPECT_FALSE(signed_store.verify_cookie_id("").has_value());
+    EXPECT_FALSE(signed_store.verify_cookie_id(std::string(8192, 'a')).has_value());
+    EXPECT_FALSE(signed_store.verify_cookie_id(std::string(48, 'z') + "." + std::string(43, 'A')).has_value());
+
+    // A long cookie name and a long secret still round-trip.
+    const std::string long_name(1000, 'n');
+    ruvia::session_cookie_policy long_store({
+        .cookie_name_ = long_name,
+        .secret_ = std::string(1024, 'k'),
+    });
+    const std::string long_wire = long_store.format_cookie_value(valid_id);
+    const auto long_verified = long_store.verify_cookie_id(long_wire);
+    ASSERT_TRUE(long_verified.has_value());
+    EXPECT_EQ(*long_verified, valid_id);
+    EXPECT_FALSE(signed_store.verify_cookie_id(long_wire).has_value());
 }

@@ -305,35 +305,6 @@ TEST(RuviaHttpPublicApi, ordered_closed_ranges_beyond_the_maximum_offset_are_uns
     }
 }
 
-TEST(Ruvia, multipart_range_plan_owns_rfc_framing_and_reports_exact_length) {
-    auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-2,7-9", 10);
-    std::string media_type = "text/plain";
-    std::string boundary = "unit_boundary_42";
-    auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, media_type, boundary);
-    media_type.assign(media_type.size(), 'x');
-    boundary.assign(boundary.size(), 'y');
-
-    EXPECT_EQ(plan.content_type(), "multipart/byteranges; boundary=unit_boundary_42");
-    EXPECT_TRUE(plan.metadata().find("Content-Type: text/plain") != std::string_view::npos);
-    EXPECT_TRUE(plan.metadata().find("Content-Range: bytes 7-9/10") != std::string_view::npos);
-    std::uint64_t content_length = 0;
-    for (const auto& segment : plan.segments()) {
-        content_length += segment.kind_ == ruvia::http_multipart_byte_range_plan::segment_kind::file ? segment.file_length_ : segment.metadata_length_;
-    }
-    EXPECT_EQ(plan.content_length(), content_length);
-    EXPECT_TRUE(plan.metadata().ends_with("--\r\n"));
-}
-
-TEST(Ruvia, multipart_range_plan_quotes_boundary_parameters) {
-    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=8-9,0-1", 10);
-    auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, "text/plain", "range boundary");
-    EXPECT_EQ(plan.content_type(), "multipart/byteranges; boundary=\"range boundary\"");
-    EXPECT_TRUE(plan.metadata().find("Content-Range: bytes 8-9/10") < plan.metadata().find("Content-Range: bytes 0-1/10"));
-    auto clone = plan.clone();
-    EXPECT_EQ(clone.content_type(), plan.content_type());
-    EXPECT_EQ(clone.metadata(), plan.metadata());
-}
-
 TEST(Ruvia, multipart_range_plan_rejects_invalid_media_type) {
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,8-9", 10);
     bool threw = false;

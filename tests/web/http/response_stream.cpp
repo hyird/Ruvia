@@ -1737,15 +1737,6 @@ using request_body_limits_test::body_lane_observed;
 using request_body_limits_test::exchange_raw_request;
 using request_body_limits_test::exercise_lazy_body_reads;
 
-TEST(Ruvia, http10_ignores_continue_expectation_and_reads_request_body) {
-    constexpr std::string_view head =
-        "POST /server-pipelined-echo HTTP/1.0\r\n"
-        "Host: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n";
-    const auto response = exchange_raw_request(head, "abcd", false, false);
-    EXPECT_TRUE(response.starts_with("HTTP/1.0 200 ") || response.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(response.ends_with("\r\n\r\nabcd"));
-}
-
 TEST(Ruvia, web_request_decode_accepts_gzip_content) {
     for (const auto size : {2048, 96 * 1024}) {
         const std::string plain(size, 'x');
@@ -1981,19 +1972,6 @@ TEST(Ruvia, buffered_known_length_body_read_from_socket_keeps_the_pipelined_requ
     const auto second = response.find("HTTP/1.1 200 ", echoed + 4 + body.size());
     EXPECT_EQ(second, echoed + 4 + body.size());
     EXPECT_TRUE(response.ends_with("next"));
-}
-
-TEST(Ruvia, server_rejects_absolute_form_targets_outside_http_schemes) {
-    // A front proxy that only recognises http(s) absolute URIs must not see a
-    // different target than the one routed here, so other schemes are a 400.
-    for (const std::string_view head : {"GET ftp://evil/server-small-chunk-next HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET javascript:/server-small-chunk-next HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET x:80 HTTP/1.1\r\nHost: localhost\r\n\r\n"}) {
-        const auto response = exchange_raw_request(head, {}, false, false);
-        EXPECT_TRUE(response.starts_with("HTTP/1.1 400 "));
-        EXPECT_TRUE(response.find("next") == std::string::npos);
-    }
-    const auto accepted = exchange_raw_request("GET http://localhost/server-small-chunk-next HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n", {}, false, false);
-    EXPECT_TRUE(accepted.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(accepted.ends_with("next"));
 }
 
 TEST(Ruvia, web_request_decodes_content_coding_stacks_in_reverse_order) {

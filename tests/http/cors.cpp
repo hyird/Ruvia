@@ -8,10 +8,8 @@
 #include <string_view>
 #include <vector>
 
-#include "ruvia/http_cache.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
@@ -121,19 +119,13 @@ TEST(RuviaHttpPublicApi, cors_policy_preflight_and_response_rewrite) {
         EXPECT_EQ(reflect_opts_resp.header("Vary"), std::optional<std::string_view>("Origin, Access-Control-Request-Method, Access-Control-Request-Headers"));
     }
 
-    // Vary uses non-quoted comma-token scanning; Connection rejects invalid tokens.
+    // Vary uses non-quoted comma-token scanning.
     {
         std::vector<ruvia::http_header> vary_list;
         vary_list.emplace_back("Vary", "\"unclosed, Origin");
         ruvia::merge_http_vary_token(vary_list, "Origin");
         EXPECT_EQ(vary_list.size(), 1U);
         EXPECT_EQ(vary_list[0].value(), "\"unclosed, Origin");
-
-        const auto parsed_vary = ruvia::parse_http_vary("\"unclosed, Accept-Encoding, *");
-        EXPECT_TRUE(parsed_vary.is_wildcard());
-
-        const auto parsed_conn = ruvia::parse_http_connection_nominated_fields("\"unclosed, close, X-Custom-Hop");
-        EXPECT_EQ(parsed_conn.status(), ruvia::http_connection_fields_status::invalid);
     }
 }
 

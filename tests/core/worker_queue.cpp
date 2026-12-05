@@ -28,7 +28,6 @@
 #include <asio/steady_timer.hpp>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/blocking_pool.h"
 #include "ruvia/channel.h"
 #include "ruvia/delivery_result.h"
 #include "ruvia/event_loop.h"
@@ -1137,41 +1136,6 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     EXPECT_EQ(observed_at_interleave.load(), 128U);
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(loop)), std::logic_error);
     EXPECT_THROW(static_cast<void>(ruvia::asio_executor(loop)), std::logic_error);
-}
-
-TEST(Ruvia, core_result_containers_expose_unified_ok_predicate) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    {
-        auto [sender, receiver] = ruvia::make_channel<int>(loop.worker(), {.capacity_ = 1});
-        const auto delivered = sender.send(1);
-        EXPECT_TRUE(delivered.ok());
-        const auto rejected = sender.send(2);
-        EXPECT_FALSE(rejected.ok());
-        receiver.close();
-    }
-    attachment.request_stop();
-    attachment.run();
-
-    const auto waited_value = ruvia::wait_result<int>::from_value(42);
-    EXPECT_TRUE(waited_value.ok());
-    const auto waited_timeout = ruvia::wait_result<int>::from_status(ruvia::wait_status::timed_out);
-    EXPECT_FALSE(waited_timeout.ok());
-
-    const auto blocked_ok = ruvia::blocking_result<int>::from_value(11);
-    EXPECT_TRUE(blocked_ok.ok());
-    const auto blocked_void = ruvia::blocking_result<void>::from_value();
-    EXPECT_TRUE(blocked_void.ok());
-    const auto blocked_full = ruvia::blocking_result<int>::from_status(ruvia::blocking_status::queue_full);
-    EXPECT_FALSE(blocked_full.ok());
-
-    const ruvia::asio_completion<int> asio_ok(std::error_code{}, 99);
-    EXPECT_TRUE(asio_ok.ok());
-    const ruvia::asio_completion<void> asio_void(std::error_code{});
-    EXPECT_TRUE(asio_void.ok());
-    const ruvia::asio_completion<int> asio_err(std::make_error_code(std::errc::operation_canceled), 0);
-    EXPECT_FALSE(asio_err.ok());
 }
 
 TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error) {

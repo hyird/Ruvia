@@ -6,7 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -15,12 +18,15 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <asio/co_spawn.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
+#include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
@@ -32,6 +38,9 @@
 #include "http_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
@@ -40,7 +49,9 @@
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/tcp_client.h"
+#include "ruvia/tls_config.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
@@ -488,23 +499,31 @@ TEST(Ruvia, http_client_tls_rejects_a_stapled_client_identity) {
     EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
 }
 
-TEST(Ruvia, http_client_tls_constructor_defers_credential_io_until_first_request) {
+TEST(Ruvia, http_client_tls_rejects_unsafe_outgoing_record_limits) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    ruvia::test::tls_identity identity("localhost");
-    auto config = local_http_client_config("https://127.0.0.1:443");
-    config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
-    ruvia::http_client client(worker.attachment_.loop(), config);
-    run_operation(worker, io, [&]() -> ruvia::task<void> {
-        bool failed = false;
-        try {
-            (void)co_await client.ref().get("/").send();
-        } catch (const std::system_error&) {
-            failed = true;
-        }
-        EXPECT_TRUE(failed);
-        co_await client.shutdown();
-    });
+    for (const std::uint64_t limit : {std::uint64_t{0}, (std::uint64_t{1} << 23) + 1}) {
+        auto config = local_http_client_config("https://127.0.0.1:443");
+        config.tls_.max_outgoing_records_ = limit;
+        EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
+    }
+}
+
+// An engaged CA or identity path must name a file: an empty one is a mistake,
+// never a fallback to the system trust store or to no client certificate.
+TEST(Ruvia, http_client_tls_rejects_empty_file_paths) {
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    const std::array<ruvia::client_tls_config, 3> invalid{
+        ruvia::client_tls_config{.ca_file_ = std::filesystem::path{}},
+        ruvia::client_tls_config{.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem"}},
+        ruvia::client_tls_config{.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}},
+    };
+    for (const auto& tls : invalid) {
+        auto config = local_http_client_config("https://127.0.0.1:443");
+        config.tls_ = tls;
+        EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
+    }
 }
 
 TEST(Ruvia, tcp_client_tls_constructor_defers_credential_io_until_connect) {
@@ -1066,4 +1085,175 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
         run_operation(worker, io, operation);
         EXPECT_EQ(connections, 2U);
     }
+}
+
+namespace {
+
+[[nodiscard]] std::string read_file_text(const std::filesystem::path& file_path) {
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("failed to read test file");
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_client) {
+    // Endpoint round-trips (IPv4 + IPv6 with scope_id).
+    const auto v4 = ruvia::ip_endpoint(ruvia::ip_address("192.0.2.10"), 8443);
+    const auto asio_tcp_v4 = ruvia::to_asio_tcp_endpoint(v4);
+    EXPECT_EQ(ruvia::to_ip_endpoint(asio_tcp_v4), v4);
+
+    const auto v6 = ruvia::ip_endpoint(ruvia::ip_address::ipv6({0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 7), 9000);
+    const auto asio_udp_v6 = ruvia::to_asio_udp_endpoint(v6);
+    EXPECT_EQ(ruvia::to_ip_endpoint(asio_udp_v6), v6);
+
+    // DNS syntax validation & RFC 8305 family interleaving.
+    EXPECT_TRUE(ruvia::is_valid_dns_host("api.example.com."));
+    EXPECT_FALSE(ruvia::is_valid_dns_host("127.0.0.1"));
+    EXPECT_FALSE(ruvia::is_valid_dns_host("-bad.example.com"));
+
+    struct fake_entry final {
+        asio::ip::tcp::endpoint ep_;
+        [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept {
+            return ep_;
+        }
+    };
+    const std::vector<fake_entry> resolved{
+        {asio::ip::tcp::endpoint(asio::ip::make_address("2001:db8::1"), 443)},
+        {asio::ip::tcp::endpoint(asio::ip::make_address("2001:db8::2"), 443)},
+        {asio::ip::tcp::endpoint(asio::ip::make_address("192.0.2.1"), 443)},
+        {asio::ip::tcp::endpoint(asio::ip::make_address("2001:db8::1"), 443)},
+    };
+    ruvia::address_family_interleaver interleaver(resolved);
+    ASSERT_TRUE(interleaver.has_next());
+    EXPECT_EQ(interleaver.next()->address().to_string(), "2001:db8::1");
+    EXPECT_EQ(interleaver.next()->address().to_string(), "192.0.2.1");
+    EXPECT_EQ(interleaver.next()->address().to_string(), "2001:db8::2");
+    EXPECT_FALSE(interleaver.has_next());
+
+    // Real mTLS tcp_client with in-memory PEM (ca_pem_, certificate_chain_pem_, private_key_pem_),
+    // scatter-gather write(span<const byte_view>), local_endpoint/peer_endpoint, and finish() half-close!
+    ruvia::test::tls_identity server_id("localhost", "DNS:localhost,IP:127.0.0.1");
+    ruvia::test::tls_identity client_id("mtls-client", "DNS:mtls-client");
+
+    SSL_CTX_set_verify(server_id.context_.native_handle(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    ASSERT_EQ(SSL_CTX_load_verify_locations(server_id.context_.native_handle(), client_id.ca_file_.string().c_str(), nullptr), 1);
+
+    const std::string server_ca_pem = read_file_text(server_id.ca_file_);
+    const std::string client_cert_pem = read_file_text(client_id.ca_file_);
+    const std::string client_key_pem = read_file_text(client_id.private_key_file());
+
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 64});
+    loops.start();
+    const auto loop = loops.loop(0);
+
+    auto run_mtls_and_dialer = [&]() -> ruvia::task<void> {
+        auto& io = ruvia::asio_context(loop);
+
+        // 1. Verify dns_resolver sync literal path + happy_eyeballs_dialer live connect.
+        ruvia::dns_resolver resolver(loop.worker());
+        auto literal_op = resolver.resolve("127.0.0.1", 8080, ruvia::operation_deadline{});
+        const auto* sync_res = std::get_if<ruvia::dns_resolve_result>(&literal_op);
+        EXPECT_TRUE(sync_res != nullptr && sync_res->literal_.has_value() && !sync_res->error_);
+        resolver.cancel();
+
+        asio::ip::tcp::acceptor he_acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+        asio::ip::tcp::resolver native_resolver(io);
+        const auto he_results = native_resolver.resolve("127.0.0.1", std::to_string(he_acceptor.local_endpoint().port()));
+        asio::ip::tcp::socket accepted_he(io);
+        bool he_accepted = false;
+        he_acceptor.async_accept(accepted_he, [&](std::error_code ec) {
+            he_accepted = !ec;
+        });
+        ruvia::happy_eyeballs_dialer dialer(loop.worker(), ruvia::asio_executor(loop.worker()), he_results);
+        auto dialed = co_await dialer.connect();
+        EXPECT_FALSE(dialed.error_);
+        EXPECT_TRUE(dialed.socket_.has_value());
+        if (dialed.socket_) {
+            ruvia::close_socket(*dialed.socket_);
+        }
+        while (!he_accepted) {
+            (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(1));
+        }
+        ruvia::close_socket(accepted_he);
+        he_acceptor.close();
+
+        // 2. Verify tcp_client in-memory mTLS + scatter-gather write + finish() half-close.
+        asio::ip::tcp::acceptor tls_acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+        const auto server_port = tls_acceptor.local_endpoint().port();
+        std::string server_received;
+        std::exception_ptr server_error;
+        bool server_done = false;
+
+        asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+            asio::ssl::stream<asio::ip::tcp::socket> stream(co_await tls_acceptor.async_accept(asio::use_awaitable), server_id.context_);
+            co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            std::array<char, 64> buf{};
+            for (;;) {
+                std::error_code ec;
+                const auto n = co_await stream.async_read_some(asio::buffer(buf), asio::redirect_error(asio::use_awaitable, ec));
+                if (n > 0) {
+                    server_received.append(buf.data(), n);
+                }
+                if (ec) {
+                    break;
+                }
+            }
+            co_await asio::async_write(stream, asio::buffer(std::string_view("ack:")), asio::use_awaitable);
+            co_await asio::async_write(stream, asio::buffer(server_received), asio::use_awaitable);
+            std::error_code shutdown_ec;
+            co_await stream.async_shutdown(asio::redirect_error(asio::use_awaitable, shutdown_ec));
+        },
+            [&](std::exception_ptr ep) {
+            server_error = ep;
+            server_done = true;
+        });
+
+        ruvia::tcp_client_config cfg;
+        cfg.host_ = "127.0.0.1";
+        cfg.port_ = server_port;
+        cfg.tls_.ca_pem_ = server_ca_pem;
+        cfg.tls_.server_name_ = "localhost";
+        cfg.tls_.identity_ = ruvia::tls_identity_config{
+            .certificate_chain_pem_ = client_cert_pem,
+            .private_key_pem_ = client_key_pem,
+        };
+
+        auto owner = std::make_unique<ruvia::tcp_client>(loop, cfg);
+        auto& client = *owner;
+        co_await client.connect();
+        EXPECT_EQ(client.peer_endpoint().port().value(), server_port);
+        EXPECT_NE(client.local_endpoint().port().value(), std::uint16_t{0});
+
+        const std::array<ruvia::byte_view, 2> chunks{
+            ruvia::as_bytes(std::string_view("hello-")),
+            ruvia::as_bytes(std::string_view("mtls")),
+        };
+        co_await client.write(chunks);
+        co_await client.finish();
+
+        std::string reply;
+        while (const auto part = co_await client.read_text()) {
+            reply.append(*part);
+        }
+        EXPECT_EQ(reply, "ack:hello-mtls");
+        auto cold_text = client.read_text();
+        co_await client.shutdown();
+        owner.reset();
+        EXPECT_THROW((void)co_await std::move(cold_text), std::logic_error);
+
+        while (!server_done) {
+            (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(1));
+        }
+        if (server_error) {
+            std::rethrow_exception(server_error);
+        }
+    };
+
+    loop.submit(run_mtls_and_dialer()).take_value().take_value();
+    loops.join();
 }

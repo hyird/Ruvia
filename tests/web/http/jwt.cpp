@@ -17,6 +17,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
+#include "ruvia/jwt_model.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -51,8 +52,6 @@ static_assert(can_extract_jwt_payload<ruvia::jwt_result>);
 static_assert(!can_extract_jwt_payload<const ruvia::jwt_result>);
 static_assert(std::is_same_v<decltype(std::declval<const ruvia::jwt_result&>().value()), const ruvia::jwt_payload&>);
 static_assert(std::is_same_v<decltype(std::declval<ruvia::jwt_result>().take_value()), ruvia::jwt_payload>);
-static_assert(std::is_same_v<decltype(ruvia::verify_jwt(std::declval<const jwt_verify_options&>())), ruvia::jwt_result>);
-static_assert(std::is_same_v<decltype(ruvia::decode_jwt_unverified(std::declval<const ruvia::jwt_decode_unverified_options&>())), ruvia::jwt_result>);
 
 // Deterministic test keys, not production secrets. Large enough for HS512.
 constexpr std::string_view secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1117,4 +1116,83 @@ TEST(Ruvia, jwt_payload_and_claim_take_methods_transfer_buffers_and_clear_source
     EXPECT_TRUE(decoded.id().empty());
     EXPECT_TRUE(decoded.claims().empty());
     EXPECT_TRUE(taken_claims[0].value().empty());
+}
+
+namespace jwt_model_test {
+
+enum class account_tier : std::uint8_t {
+    free,
+    pro,
+    enterprise,
+};
+
+RUVIA_ENUM(
+    account_tier,
+    RUVIA_ENUM_VALUE(account_tier::free, "free"),
+    RUVIA_ENUM_VALUE(account_tier::pro, "pro"),
+    RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"))
+
+RUVIA_MODEL(
+    jwt_custom_claims_model,
+    RUVIA_REQUIRED_FIELD(tenant_id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(tier, account_tier),
+    RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "quota must be positive")),
+    RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT(false)),
+    RUVIA_OPTIONAL_FIELD(scopes, ruvia::array<ruvia::string>));
+
+RUVIA_MODEL(
+    jwt_reserved_claim_model,
+    RUVIA_REQUIRED_FIELD(sub, ruvia::string));
+
+}  // namespace jwt_model_test
+
+TEST(Ruvia, jwt_typed_model_claims_sign_and_verify) {
+    using namespace jwt_model_test;
+
+    constexpr std::string_view model_secret = "0123456789abcdef0123456789abcdef";
+    const ruvia::uuid tenant("018f3b5c-7d8e-7000-8000-112233445566");
+
+    jwt_custom_claims_model claims;
+    claims.set<"tenant_id">(tenant).set<"tier">(account_tier::enterprise).set<"quota">(5000).set<"staff">(true);
+    claims.ensure<"scopes">().emplace_back("read:all");
+    claims.ensure<"scopes">().emplace_back("write:billing");
+
+    const std::string token = ruvia::sign_jwt_claims(claims, {
+                                                                 .secret_ = model_secret,
+                                                                 .issuer_ = "ruvia-auth",
+                                                                 .subject_ = "user-42",
+                                                                 .audience_ = "api",
+                                                             });
+
+    auto verified = ruvia::verify_jwt_claims<jwt_custom_claims_model>({
+        .token_ = token,
+        .secret_ = model_secret,
+        .issuer_ = "ruvia-auth",
+        .audience_ = "api",
+    });
+    ASSERT_TRUE(verified.has_value());
+    const auto taken = std::move(verified).take_value();
+    EXPECT_EQ(taken.payload().subject(), "user-42");
+    EXPECT_EQ(taken.claims().get<"tenant_id">(), tenant);
+    EXPECT_EQ(taken.claims().get<"tier">(), account_tier::enterprise);
+    EXPECT_EQ(taken.claims().get<"quota">(), 5000);
+    EXPECT_TRUE(taken.claims().get<"staff">());
+    ASSERT_TRUE(taken.claims().has_value<"scopes">());
+    EXPECT_EQ(taken.claims().get<"scopes">()->size(), std::size_t{2});
+
+    // Reserved JWT claim names in custom_claims must be rejected at sign time.
+    jwt_reserved_claim_model bad_claims;
+    bad_claims.set<"sub">("conflict");
+    EXPECT_THROW((void)ruvia::sign_jwt_claims(bad_claims, {.secret_ = model_secret}), std::invalid_argument);
+
+    // Token missing required custom claims reports missing_claim; failing RUVIA_MIN(1) reports invalid_payload.
+    const std::string plain_token = ruvia::sign_jwt({.secret_ = model_secret, .subject_ = "user-42"});
+    const auto missing = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = plain_token, .secret_ = model_secret});
+    EXPECT_EQ(missing.error(), ruvia::jwt_error_code::missing_claim);
+
+    jwt_custom_claims_model invalid_quota;
+    invalid_quota.set<"tenant_id">(tenant).set<"tier">(account_tier::free).set<"quota">(0);
+    const std::string invalid_quota_token = ruvia::sign_jwt_claims(invalid_quota, {.secret_ = model_secret});
+    const auto rejected_quota = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = invalid_quota_token, .secret_ = model_secret});
+    EXPECT_EQ(rejected_quota.error(), ruvia::jwt_error_code::invalid_payload);
 }

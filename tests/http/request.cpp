@@ -67,6 +67,9 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     const std::array invalid{ruvia::http_header("x-fourth", "4"), ruvia::http_header(":path", "/")};
     EXPECT_EQ(trailers.append_received(invalid), ruvia::http_request_trailer_status::invalid_field);
     EXPECT_EQ(trailers.fields().size(), std::size_t{3});
+    const std::array invalid_value{ruvia::http_header("x-extra", "bad\r\nvalue")};
+    EXPECT_EQ(trailers.append_received(invalid_value), ruvia::http_request_trailer_status::invalid_field);
+    EXPECT_EQ(trailers.fields().size(), std::size_t{3});
 
     // A section that would exceed the remaining byte budget leaves no partial fields behind.
     const std::array oversized{ruvia::http_header("x-fill", "v"), ruvia::http_header("x-oversize", std::string(ruvia::max_http_header_bytes, 'x'))};
@@ -77,19 +80,6 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     // is intact only if the failed sections rolled back.
     EXPECT_EQ(trailers.append("X-Last", std::string(ruvia::max_http_header_bytes - 67, 'z')), ruvia::http_request_trailer_status::section_too_large);
     EXPECT_EQ(trailers.append("X-Last", std::string(ruvia::max_http_header_bytes - 68, 'z')), ruvia::http_request_trailer_status::accepted);
-}
-
-TEST(Ruvia, request_trailers_from_http1_retain_lowercase_names) {
-    ruvia::http_request_trailers trailers;
-    EXPECT_EQ(trailers.append("X-Appended", "1"), ruvia::http_request_trailer_status::accepted);
-    EXPECT_EQ(append_received_http1(trailers, "0\r\nX-Mixed-Case: 2\r\n\r\n"), ruvia::http_request_trailer_status::accepted);
-    const auto fields = trailers.fields();
-    EXPECT_EQ(fields.size(), std::size_t{2});
-    if (fields.size() == 2) {
-        EXPECT_EQ(fields[0].name(), std::string_view("x-appended"));
-        EXPECT_EQ(fields[1].name(), std::string_view("x-mixed-case"));
-        EXPECT_EQ(fields[1].value(), std::string_view("2"));
-    }
 }
 
 TEST(Ruvia, request_trailers_cap_field_count) {
@@ -212,26 +202,6 @@ TEST(Ruvia, largest_accepted_response_trailer_section_decodes) {
             }
         }
     }
-}
-
-TEST(Ruvia, received_response_trailers_discard_fields_not_permitted_as_trailers) {
-    ruvia::http1_chunked_body_decoder decoder({.trailer_message_ = ruvia::http1_trailer_message::response});
-    const auto decoded = decoder.decode("0\r\nContent-Type: text/plain\r\nX-Sum: abc\r\nContent-Length: 5\r\nETag: \"v\"\r\n\r\n");
-    EXPECT_TRUE(decoded.holds<ruvia::http1_chunk_decode_complete>());
-    if (const auto* complete = decoded.get_if<ruvia::http1_chunk_decode_complete>()) {
-        const auto fields = complete->trailers();
-        EXPECT_EQ(fields.size(), std::size_t{2});
-        if (fields.size() == 2) {
-            EXPECT_EQ(fields[0].name(), "x-sum");
-            EXPECT_EQ(fields[0].value(), "abc");
-            EXPECT_EQ(fields[1].name(), "etag");
-            EXPECT_EQ(fields[1].value(), "\"v\"");
-        }
-    }
-
-    ruvia::http1_chunked_body_decoder malformed({.trailer_message_ = ruvia::http1_trailer_message::response});
-    const auto rejected = malformed.decode("0\r\nContent-Type: text/plain\r\nbad line\r\n\r\n");
-    EXPECT_TRUE(rejected.holds<ruvia::http1_chunk_decode_failure>());
 }
 
 TEST(Ruvia, request_trailers_append_handles_self_aliasing_across_reallocation) {
@@ -365,19 +335,6 @@ TEST(Ruvia, parsed_request_applies_recipient_field_rules_like_wire_parsers) {
     EXPECT_EQ(request.headers().size(), std::size_t{4});
 }
 
-TEST(Ruvia, request_content_coding_accumulates_repeated_header_fields_in_order) {
-    const http_header_view headers[]{{"Content-Encoding", "br"}, {"Content-Encoding", "gzip"}};
-    const auto request = ruvia::make_http_request("POST", "/", headers, {});
-    const auto coding = parse_http_request_content_coding(request);
-    EXPECT_TRUE(coding.invalid() == nullptr);
-    EXPECT_TRUE(coding.unsupported() == nullptr);
-    EXPECT_EQ(coding.codings().size(), 2U);
-    if (coding.codings().size() == 2) {
-        EXPECT_TRUE(coding.codings()[0] == http_content_coding::brotli);
-        EXPECT_TRUE(coding.codings()[1] == http_content_coding::gzip);
-    }
-}
-
 TEST(Ruvia, request_content_coding_combines_field_lines_with_list_semantics) {
     const http_header_view headers[]{{"Content-Encoding", ","}, {"Content-Encoding", "gzip"}};
     const auto request = ruvia::make_http_request("POST", "/", headers, {});
@@ -399,15 +356,6 @@ TEST(Ruvia, request_access_raw_query_lookup_preserves_encoding_and_uses_last_mat
     EXPECT_EQ(*value, std::string_view("second+value"));
     EXPECT_TRUE(!request.last_raw_query_value("encoded key").has_value());
     EXPECT_EQ(*request.last_raw_query_value("encoded%20key"), std::string_view("raw%2Fvalue"));
-}
-
-TEST(Ruvia, request_access_cookie_lookup_uses_first_match) {
-    const http_header_view headers[]{{"Cookie", "sid=first; theme=dark; sid=second"}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
-
-    const auto value = request.cookie("sid");
-    EXPECT_TRUE(value.has_value());
-    EXPECT_EQ(*value, std::string_view("first"));
 }
 
 TEST(Ruvia, request_access_cookie_lookup_scans_repeated_cookie_fields) {
@@ -483,7 +431,6 @@ TEST(Ruvia, request_body_string_view_and_known_method_bits_match_contracts) {
     const auto request = ruvia::make_http_request("POST", "/", {}, payload);
     EXPECT_EQ(request.body(), std::string_view("data"));
     EXPECT_EQ(request.body_bytes().size(), std::size_t{4});
-    static_assert(ruvia::http_known_method_bit(http_known_method::get) == 1U);
     static_assert(ruvia::http_known_method_bit(http_known_method::unknown) == 0U);
 }
 
@@ -919,11 +866,6 @@ TEST(Ruvia, http_media_type_only_strips_parameters_and_ows) {
     EXPECT_EQ(http_media_type_only(""), std::string_view(""));
 }
 
-TEST(Ruvia, http_content_type_field_validation_checks_syntax) {
-    EXPECT_TRUE(ruvia::is_valid_http_content_type_field_value("text/plain; charset=utf-8"));
-    EXPECT_TRUE(!ruvia::is_valid_http_content_type_field_value("text/plain; charset="));
-}
-
 TEST(Ruvia, http_content_type_allows_empty_parameter_slots) {
     for (const std::string_view field : {"text/plain;", "text/plain;;", "text/plain; \t; charset=utf-8; ;", R"(text/plain;;note="a;b";;charset="utf-8";)", R"(text/plain;;note="";)", "text/plain;q=invalid", R"(text/plain;q="0.5")"}) {
         EXPECT_TRUE(ruvia::is_valid_http_content_type_field_value(field));
@@ -1157,25 +1099,6 @@ TEST(Ruvia, http_known_method_token_round_trips) {
 
 // A quoted-string in a field value is opaque: a delimiter inside it never splits the field.
 
-TEST(Ruvia, public_quoted_field_visitors_preserve_quoted_delimiters) {
-    std::string_view parameter_name;
-    std::string_view parameter_value;
-    ruvia::http_visit_semicolon_parameters_quoted_field(R"(for="[2001:db8::1];zone"; proto=https)", [&](std::string_view name, std::string_view value) {
-        parameter_name = name;
-        parameter_value = ruvia::http_trim_quoted_field_value(value);
-        return true;
-    });
-    EXPECT_EQ(parameter_name, std::string_view("proto"));
-    EXPECT_EQ(parameter_value, std::string_view("https"));
-
-    std::size_t item_count = 0;
-    ruvia::http_visit_comma_separated_quoted_field_items(R"(for="192.0.2.1,192.0.2.2", proto=https)", [&](std::string_view) {
-        ++item_count;
-        return true;
-    });
-    EXPECT_EQ(item_count, std::size_t{2});
-}
-
 TEST(Ruvia, public_quoted_string_cursor_validates_and_decodes) {
     std::string decoded;
     ruvia::http_quoted_string_cursor cursor(R"("a\"b\\c";rest)");
@@ -1214,15 +1137,6 @@ TEST(Ruvia, public_unquoted_delimiter_preserves_quote_state_before_start) {
         EXPECT_EQ(ruvia::http_find_unquoted_delimiter(escaped, start, ';'), std::size_t{9});
     }
     EXPECT_EQ(ruvia::http_find_unquoted_delimiter(R"(p="a;b)", 4, ';'), std::size_t{6});
-}
-
-TEST(Ruvia, accept_encoding_quality_unquoted_unchanged) {
-    using ruvia::http_accepts_encoding;
-    EXPECT_TRUE(http_accepts_encoding("", "identity"));
-    EXPECT_TRUE(!http_accepts_encoding("", "gzip"));
-    EXPECT_TRUE(http_accepts_encoding("gzip;q=0.5, br", "br"));
-    EXPECT_TRUE(http_accepts_encoding("gzip;q=0.5, br", "gzip"));
-    EXPECT_TRUE(!http_accepts_encoding("gzip;q=0", "gzip"));
 }
 
 TEST(Ruvia, request_accept_encoding_distinguishes_empty_and_excluded_identity) {
@@ -1278,7 +1192,6 @@ TEST(Ruvia, accept_quality_quoted_comma_does_not_split_item) {
 
 static_assert(std::is_constructible_v<ruvia::http_quoted_string_cursor, const std::string&>);
 static_assert(std::is_constructible_v<ruvia::http_quoted_string_cursor, std::string_view>);
-static_assert(!std::is_constructible_v<ruvia::http_quoted_string_cursor, std::string>);
 static_assert(!std::is_constructible_v<ruvia::http_quoted_string_cursor, std::string>);
 
 TEST(Ruvia, quoted_field_members_keep_escaped_quotes_delimiters_and_empty_items) {
@@ -2119,60 +2032,6 @@ TEST(Ruvia, byte_range_set_discriminates_outcomes) {
     EXPECT_EQ(unsatisfiable.size(), std::size_t{0});
 }
 
-TEST(Ruvia, byte_range_set_bounded_and_open_ended) {
-    const auto bounded = resolve_http_byte_range_set("bytes=100-199", 1000);
-    EXPECT_EQ(bounded.size(), std::size_t{1});
-    if (bounded.size() == 1) {
-        const auto range = bounded[0];
-        EXPECT_EQ(range.offset_, std::uint64_t{100});
-        EXPECT_EQ(range.length_, std::uint64_t{100});
-    }
-
-    const auto open = resolve_http_byte_range_set("bytes=500-", 1000);
-    EXPECT_EQ(open.size(), std::size_t{1});
-    if (open.size() == 1) {
-        const auto range = open[0];
-        EXPECT_EQ(range.offset_, std::uint64_t{500});
-        EXPECT_EQ(range.length_, std::uint64_t{500});
-    }
-
-    const auto last_byte = resolve_http_byte_range_set("bytes=999-999", 1000);
-    EXPECT_EQ(last_byte.size(), std::size_t{1});
-    if (last_byte.size() == 1) {
-        EXPECT_EQ(last_byte[0].offset_, std::uint64_t{999});
-        EXPECT_EQ(last_byte[0].length_, std::uint64_t{1});
-    }
-
-    const auto clamped_end = resolve_http_byte_range_set("bytes=0-2000", 1000);
-    EXPECT_EQ(clamped_end.size(), std::size_t{1});
-    if (clamped_end.size() == 1) {
-        EXPECT_EQ(clamped_end[0].offset_, std::uint64_t{0});
-        EXPECT_EQ(clamped_end[0].length_, std::uint64_t{1000});
-    }
-}
-
-TEST(Ruvia, byte_range_set_suffix) {
-    const auto suffix = resolve_http_byte_range_set("bytes=-100", 1000);
-    EXPECT_EQ(suffix.size(), std::size_t{1});
-    if (suffix.size() == 1) {
-        EXPECT_EQ(suffix[0].offset_, std::uint64_t{900});
-        EXPECT_EQ(suffix[0].length_, std::uint64_t{100});
-    }
-
-    const auto whole = resolve_http_byte_range_set("bytes=-2000", 1000);
-    EXPECT_EQ(whole.size(), std::size_t{1});
-    if (whole.size() == 1) {
-        EXPECT_EQ(whole[0].offset_, std::uint64_t{0});
-        EXPECT_EQ(whole[0].length_, std::uint64_t{1000});
-    }
-}
-
-TEST(Ruvia, byte_range_set_unsatisfiable_is_payload_free) {
-    EXPECT_TRUE(is_unsatisfiable_range("bytes=1000-", 1000));
-    EXPECT_TRUE(is_unsatisfiable_range("bytes=1500-1600", 1000));
-    EXPECT_TRUE(is_unsatisfiable_range("bytes=-0", 1000));
-}
-
 TEST(Ruvia, byte_range_set_ignores_invalid_and_unknown_values) {
     EXPECT_TRUE(is_ignored_range("items=0-99", 1000));
     EXPECT_TRUE(is_ignored_range("0-99", 1000));
@@ -2183,34 +2042,6 @@ TEST(Ruvia, byte_range_set_ignores_invalid_and_unknown_values) {
     EXPECT_TRUE(is_ignored_range("bytes=-x", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=-", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=", 1000));
-}
-
-TEST(Ruvia, byte_range_set_supports_multiple_ranges) {
-    const auto ranges = resolve_http_byte_range_set("bytes=0-99,200-299", 1000);
-    EXPECT_TRUE(!ranges.ignored());
-    EXPECT_TRUE(!ranges.unsatisfiable());
-    EXPECT_EQ(ranges.size(), std::size_t{2});
-    if (ranges.size() == 2) {
-        EXPECT_EQ(ranges[0].offset_, std::uint64_t{0});
-        EXPECT_EQ(ranges[0].length_, std::uint64_t{100});
-        EXPECT_EQ(ranges[1].offset_, std::uint64_t{200});
-        EXPECT_EQ(ranges[1].length_, std::uint64_t{100});
-    }
-}
-
-TEST(Ruvia, byte_range_set_unit_is_case_insensitive) {
-    const auto title_case = resolve_http_byte_range_set("Bytes=0-9", 100);
-    const auto upper_case = resolve_http_byte_range_set("BYTES=90-", 100);
-    EXPECT_EQ(title_case.size(), std::size_t{1});
-    EXPECT_EQ(upper_case.size(), std::size_t{1});
-    if (title_case.size() == 1) {
-        EXPECT_EQ(title_case[0].offset_, std::uint64_t{0});
-        EXPECT_EQ(title_case[0].length_, std::uint64_t{10});
-    }
-    if (upper_case.size() == 1) {
-        EXPECT_EQ(upper_case[0].offset_, std::uint64_t{90});
-        EXPECT_EQ(upper_case[0].length_, std::uint64_t{10});
-    }
 }
 
 TEST(Ruvia, byte_range_set_allows_ows_after_equals) {

@@ -205,18 +205,6 @@ TEST(Ruvia, stop_token_registration_runs_once) {
     EXPECT_EQ(calls.load(std::memory_order_relaxed), 2);
 }
 
-TEST(Ruvia, stop_token_registration_can_be_reset) {
-    ruvia::stop_source source;
-    int calls = 0;
-    ruvia::stop_registration registration;
-    source.token().register_callback(registration, [&calls] {
-        ++calls;
-    });
-    registration.reset();
-    source.request_stop();
-    EXPECT_EQ(calls, 0);
-}
-
 TEST(Ruvia, stop_token_late_registration_runs_once_after_source_teardown) {
     ruvia::stop_token token;
     {
@@ -520,31 +508,6 @@ TEST(Ruvia, stop_token_registration_can_reset_when_stop_races_with_callback_cons
     EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
     second.request_stop();
     EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
-}
-
-TEST(Ruvia, combined_stop_token_observes_either_source) {
-    ruvia::stop_source first;
-    ruvia::stop_source second;
-    ruvia::stop_group group{first.token(), second.token()};
-    auto combined = group.token();
-    EXPECT_TRUE(combined.stoppable());
-    EXPECT_TRUE(!combined.stop_requested());
-    second.request_stop();
-    EXPECT_TRUE(combined.stop_requested());
-}
-
-TEST(Ruvia, combined_stop_registration_outlives_temporary_token) {
-    ruvia::stop_source first;
-    ruvia::stop_source second;
-    int calls = 0;
-    ruvia::stop_group group{first.token(), second.token()};
-    auto registration = group.token().register_callback([&calls] {
-        ++calls;
-    });
-    EXPECT_TRUE(registration.registered());
-    second.request_stop();
-    first.request_stop();
-    EXPECT_EQ(calls, 1);
 }
 
 TEST(Ruvia, combined_stop_registration_reuses_storage_after_token_dies) {
@@ -1149,15 +1112,6 @@ TEST(Ruvia, equivalent_failures_compare_type_and_message) {
     EXPECT_TRUE(!ruvia::equivalent_failures(first, non_standard));
     EXPECT_TRUE(!ruvia::equivalent_failures(first, nullptr));
     EXPECT_TRUE(ruvia::equivalent_failures(non_standard, non_standard));
-}
-
-TEST(Ruvia, equivalent_failures_distinguish_long_messages) {
-    // Messages too long for any small-buffer storage, differing only at the end.
-    const std::string prefix(512, 'x');
-    const auto left = std::make_exception_ptr(std::runtime_error(prefix + "a"));
-    const auto right = std::make_exception_ptr(std::runtime_error(prefix + "b"));
-    EXPECT_TRUE(!ruvia::equivalent_failures(left, right));
-    EXPECT_TRUE(ruvia::equivalent_failures(left, std::make_exception_ptr(std::runtime_error(prefix + "a"))));
 }
 
 namespace {

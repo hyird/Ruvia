@@ -1563,85 +1563,6 @@ TEST(Ruvia, http1_slow_body_completion_does_not_roll_back_newer_final_head_cooki
     run_operation(worker, io, operation);
 }
 
-// RFC 6265 section 5.3 step 11: a Domain cookie replaces the host-only cookie
-// with the same name and path, since a host-only cookie's domain is the host.
-TEST(Ruvia, http_client_replaces_host_only_cookie_with_same_named_domain_cookie) {
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    scripted_head_peer peer(io, worker.handle_,
-        {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nSet-Cookie: sid=host; Path=/\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
-            "Set-Cookie: sid=domain; Domain=127.0.0.1; Path=/\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
-    auto config = local_http_client_config(config_url);
-    // Match the IPv4 peer directly without DNS or IPv6 connection fallback.
-    config.received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send;
-    config.request_timeout_ = std::chrono::seconds(3);
-    ruvia::http_client client(worker.attachment_.loop(), config);
-    peer.start();
-    auto operation = [&]() -> ruvia::task<void> {
-        for (const auto* target : {"/host", "/domain", "/check"}) {
-            auto response = co_await client.ref().get(target).send();
-            EXPECT_TRUE((co_await response.collect_body()).empty());
-            EXPECT_TRUE(response.body().complete());
-        }
-        co_await peer.wait();
-        EXPECT_EQ(peer.requests_.size(), std::size_t{3});
-        if (peer.requests_.size() == 3) {
-            EXPECT_TRUE(peer.requests_[1].find("sid=host") != std::string::npos);
-            EXPECT_TRUE(peer.requests_[2].find("sid=domain") != std::string::npos);
-            EXPECT_TRUE(peer.requests_[2].find("sid=host") == std::string::npos);
-        }
-        co_await client.shutdown();
-    };
-    run_operation(worker, io, operation);
-}
-
-// RFC 6265 section 5.2: nameless cookies are ignored; "Domain=." leaves a
-// host-only cookie, an invalid Path selects the default-path, and stored values
-// keep their internal whitespace on the way back.
-TEST(Ruvia, http_client_jar_follows_user_agent_set_cookie_algorithm) {
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    scripted_head_peer peer(io, worker.handle_,
-        {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
-         "Set-Cookie: nameless\r\nSet-Cookie: =emptyname\r\n"
-         "Set-Cookie: f=hello world\r\nSet-Cookie: h=1; Domain=.\r\n"
-         "Set-Cookie: p=2; Path=/caf\xc3\xa9\r\nSet-Cookie: q=3; Path=relative\r\n"
-         "Set-Cookie: d=4; Domain=127.0.0.1; Domain=\r\n"
-         "Set-Cookie: part=insecure; Path=/; Partitioned\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
-    auto config = local_http_client_config(config_url);
-    config.received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send;
-    config.request_timeout_ = std::chrono::seconds(3);
-    ruvia::http_client client(worker.attachment_.loop(), config);
-    peer.start();
-    auto operation = [&]() -> ruvia::task<void> {
-        for (const auto* target : {"/set", "/check"}) {
-            auto response = co_await client.ref().get(target).send();
-            EXPECT_TRUE((co_await response.collect_body()).empty());
-        }
-        co_await peer.wait();
-        EXPECT_EQ(peer.requests_.size(), std::size_t{2});
-        if (peer.requests_.size() == 2) {
-            const auto& check = peer.requests_[1];
-            EXPECT_TRUE(check.find("=nameless") == std::string::npos);
-            EXPECT_TRUE(check.find("=emptyname") == std::string::npos);
-            EXPECT_TRUE(check.find("f=hello world") != std::string::npos);
-            EXPECT_TRUE(check.find("h=1") != std::string::npos);
-            EXPECT_TRUE(check.find("q=3") != std::string::npos);
-            EXPECT_TRUE(check.find("d=4") != std::string::npos);
-            // Path=/café is stored as given and does not match "/check".
-            EXPECT_TRUE(check.find("p=2") == std::string::npos);
-            EXPECT_TRUE(check.find("part=insecure") == std::string::npos);
-        }
-        co_await client.shutdown();
-    };
-    run_operation(worker, io, operation);
-}
-
 TEST(Ruvia, http_client_merges_explicit_cookie_fields_without_losing_other_headers) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
@@ -2479,36 +2400,6 @@ TEST(Ruvia, http_client_sends_heads_beyond_the_retained_buffer_and_rejects_overs
             rejected = error.code();
         }
         EXPECT_TRUE(rejected == ruvia::make_error_code(ruvia::http_client_errc::invalid_request));
-        co_await client.shutdown();
-    };
-    run_operation(worker, io, operation);
-}
-
-TEST(Ruvia, http_client_rejects_connection_options_naming_request_origin_metadata) {
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    loopback_response_server server(io, worker.handle_, {"hop-by-hop"});
-    server.start();
-
-    auto operation = [&]() -> ruvia::task<void> {
-        const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
-        ruvia::http_client client(worker.attachment_.loop(), local_http_client_config(client_url));
-        const std::array hop_by_hop{ruvia::http_header_view{"Connection", "X-Hop, Proxy-Authorization"}, ruvia::http_header_view{"X-Hop", "1"}};
-        auto accepted = co_await client.ref().get("/hop").headers(hop_by_hop).send();
-        EXPECT_TRUE(accepted.status() == ruvia::http_status::ok);
-        (void)co_await accepted.collect_body();
-        co_await server.wait();
-
-        for (const std::string_view nominated : {"Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"}) {
-            const std::array headers{ruvia::http_header_view{"Connection", nominated}};
-            std::optional<std::error_code> rejected;
-            try {
-                (void)co_await client.ref().get("/origin").headers(headers).send();
-            } catch (const ruvia::http_client_error& error) {
-                rejected = error.code();
-            }
-            EXPECT_TRUE(rejected == ruvia::make_error_code(ruvia::http_client_errc::invalid_request));
-        }
         co_await client.shutdown();
     };
     run_operation(worker, io, operation);

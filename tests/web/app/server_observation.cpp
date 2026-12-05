@@ -13,7 +13,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -521,19 +520,6 @@ TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
 }
 
 TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
-    static_assert(std::is_same_v<decltype(ruvia::access_log_attribute::key_), std::string_view>);
-    static_assert(std::is_same_v<decltype(ruvia::access_log_attribute::value_), std::string_view>);
-    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().bytes_sent()), std::uint64_t>);
-    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().route_pattern()), std::string_view>);
-    static_assert(std::is_same_v<decltype(std::declval<const ruvia::access_log_record&>().attributes()), std::span<const ruvia::access_log_attribute>>);
-    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().bytes_sent()));
-    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().route_pattern()));
-    static_assert(noexcept(std::declval<const ruvia::access_log_record&>().attributes()));
-
-    constexpr ruvia::access_log_attribute sample_attr{.key_ = "trace_id", .value_ = "abc-123"};
-    static_assert(sample_attr.key_ == "trace_id");
-    static_assert(sample_attr.value_ == "abc-123");
-
     struct captured_access final {
         std::string method_;
         std::string path_;

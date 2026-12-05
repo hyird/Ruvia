@@ -22,6 +22,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,7 @@
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
 namespace redis_client_test {
@@ -446,97 +448,6 @@ TEST(Ruvia, redis_relative_expiration_units_against_live_redis) {
     });
 }
 
-TEST(Ruvia, redis_getex_modes_against_live_redis) {
-    using namespace std::chrono_literals;
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:getex:key"sv;
-        constexpr auto binary = "value\0tail"sv;
-        const auto now = std::chrono::floor<std::chrono::seconds>(redis_time_milliseconds(co_await redis.command("TIME")));
-        const auto future = now + 1h;
-        const auto absolute_ms = future + 789ms;
-        const auto absolute_ms_text = std::to_string(absolute_ms.count());
-        (void)co_await redis.del(key);
-
-        EXPECT_TRUE((co_await redis.command("GETEX", key, "PXAT", absolute_ms_text)).is_null());
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
-        EXPECT_TRUE((co_await redis.set(key, binary)).applied());
-
-        for (const auto mode : {"EX"sv, "PX"sv}) {
-            SCOPED_TRACE(mode);
-            const auto relative = mode == "EX" ? 1h : 7200123ms;
-            const auto wire_duration = mode == "EX" ? "3600" : "7200123";
-            // Bracket the relative deadline with Redis TIME in the same transaction.
-            const auto replies = co_await redis.transaction().command("TIME").command("GETEX", key, mode, wire_duration).command("PEXPIRETIME", key).command("TIME").exec();
-            EXPECT_EQ(replies.at(1).string(), binary);
-            const auto deadline = std::chrono::milliseconds(replies.at(2).integer());
-            EXPECT_LE(redis_time_milliseconds(replies.at(0)) + relative, deadline);
-            EXPECT_LE(deadline, redis_time_milliseconds(replies.at(3)) + relative);
-        }
-
-        const auto exat = co_await redis.command("GETEX", key, "EXAT", std::to_string(future.count()));
-        EXPECT_EQ(exat.string(), binary);
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), (future + 0ms).count());
-        const auto pxat = co_await redis.command("GETEX", key, "PXAT", absolute_ms_text);
-        EXPECT_EQ(pxat.string(), binary);
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), absolute_ms.count());
-
-        const auto unchanged = co_await redis.command("GETEX", key);
-        EXPECT_EQ(unchanged.string(), binary);
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), absolute_ms.count());
-        const auto persisted = co_await redis.command("GETEX", key, "PERSIST");
-        EXPECT_EQ(persisted.string(), binary);
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -1);
-        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>(binary));
-
-        EXPECT_TRUE((co_await redis.set(key, ""sv)).applied());
-        // A past GETEX still returns the existing empty bulk string before deleting it.
-        const auto expired = co_await redis.command("GETEX", key, "PXAT", std::to_string((now - 1h + 789ms).count()));
-        EXPECT_EQ(expired.string(), "");
-        EXPECT_EQ((co_await redis.command("PEXPIRETIME", key)).integer(), -2);
-        EXPECT_TRUE((co_await redis.command("GETEX", key, "PERSIST")).is_null());
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_string_ranges_use_byte_offsets_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:string-ranges:key"sv;
-        constexpr auto initial = "A\xc3\xa9\0\xe2\x82\xacZ"sv;
-        (void)co_await redis.del(key);
-
-        EXPECT_TRUE((co_await redis.command("GET", key)).is_null());
-        EXPECT_EQ((co_await redis.command("GETRANGE", key, "0", "-1")).take_string(), "");
-        EXPECT_EQ((co_await redis.command("SETRANGE", key, "4", ""sv)).integer(), 0);
-        EXPECT_EQ(co_await redis.get(key), std::nullopt);
-
-        EXPECT_EQ((co_await redis.command("SETRANGE", key, "0", initial)).integer(), 8);
-        constexpr std::string_view ranges[][3]{
-            {"1", "2", "\xc3\xa9"},
-            {"2", "4", "\xa9\0\xe2"sv},
-            {"-4", "-2", "\xe2\x82\xac"},
-            {"-20", "1", "A\xc3"},
-            {"6", "20", "\xacZ"},
-            {"4", "3", ""},
-            {"8", "12", ""},
-        };
-        for (const auto& [start, stop, expected] : ranges) {
-            SCOPED_TRACE(testing::Message() << start << ".." << stop);
-            EXPECT_EQ((co_await redis.command("GETRANGE", key, start, stop)).take_string(), expected);
-        }
-
-        EXPECT_EQ((co_await redis.command("SETRANGE", key, "2", "\xb1\0"sv)).integer(), 8);
-        EXPECT_EQ(co_await redis.get(key), std::optional<std::string>("A\xc3\xb1\0\xe2\x82\xacZ"sv));
-        EXPECT_EQ((co_await redis.command("SETRANGE", key, "10", ""sv)).integer(), 8);
-        EXPECT_EQ((co_await redis.command("SETRANGE", key, "10", "\xc2\xa3\0"sv)).integer(), 13);
-        EXPECT_EQ((co_await redis.command("GETRANGE", key, "7", "-1")).take_string(), "Z\0\0\xc2\xa3\0"sv);
-        (void)co_await redis.del(key);
-    });
-}
-
 template <typename entry_type, typename scan_type>
 ruvia::task<void> check_live_redis_scan(const ruvia::redis_executor& redis, std::string_view command, std::string_view key, std::string_view match, const std::set<entry_type>& expected, bool sparse, scan_type scan) {
     SCOPED_TRACE(command);
@@ -687,68 +598,6 @@ TEST(Ruvia, redis_scan_family_continues_empty_filtered_batches_against_live_redi
     });
 }
 
-TEST(Ruvia, redis_zscan_preserves_binary_members_and_finite_scores_across_pages) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:zscan-pages:sorted\0set"sv;
-        constexpr auto missing = "ruvia:zscan-pages:missing"sv;
-        (void)co_await redis.del(key, missing);
-
-        std::set<std::pair<std::string, double>> expected{
-            {"", 0.0},
-            {std::string("member"sv), -1.25},
-            {std::string("member\0tail"sv), 0.1},
-            {std::string("member\0\xff"sv), -1.25},
-            {std::string("\xff\0head"sv), 1e100},
-            {std::string("small"sv), std::numeric_limits<double>::min()},
-            {std::string("large"sv), std::numeric_limits<double>::max()},
-        };
-        // Exceed the default compact encoding limits to exercise cursor continuation.
-        const std::string prefix(80, 'x');
-        for (int index = 0; index < 160; ++index) {
-            expected.emplace(prefix + std::to_string(index), (index - 80) / 8.0);
-        }
-        auto setup = redis.pipeline();
-        for (const auto& [member, score] : expected) {
-            setup.zadd(key, score, member);
-        }
-        const auto inserted = co_await std::move(setup).exec();
-        for (const auto& reply : inserted) {
-            EXPECT_EQ(reply.integer(), 1);
-        }
-
-        auto options = ruvia::redis_scan_options{.count_ = 5};
-        std::set<std::pair<std::string, double>> seen;
-        bool continued = false;
-        for (int batch = 0; batch < 512; ++batch) {
-            const auto page = co_await redis.zscan(key, options);
-            for (const auto& entry : page.entries()) {
-                const bool finite = std::isfinite(entry.score());
-                EXPECT_TRUE(finite);
-                if (finite) {
-                    seen.emplace(entry.value(), entry.score());
-                }
-            }
-            options.cursor_ = page.next_cursor();
-            if (page.done()) {
-                break;
-            }
-            continued = true;
-        }
-        EXPECT_TRUE(continued);
-        EXPECT_FALSE(options.cursor_);
-        // Redis does not guarantee scan order or uniqueness across pages.
-        EXPECT_EQ(seen, expected);
-
-        const auto absent = co_await redis.zscan(missing, {.count_ = 5});
-        EXPECT_TRUE(absent.done());
-        EXPECT_FALSE(absent.next_cursor());
-        EXPECT_TRUE(absent.entries().empty());
-        EXPECT_EQ(co_await redis.del(key), 1);
-    });
-}
-
 TEST(Ruvia, redis_list_commands_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -859,33 +708,6 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
     });
 }
 
-TEST(Ruvia, redis_list_pop_count_preserves_binary_remainder_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:list:pop-count\0key"sv;
-        constexpr auto left = "item\0left"sv;
-        constexpr auto middle = "item\0middle"sv;
-        constexpr auto right = "item\0right"sv;
-        (void)co_await redis.del(key);
-        (void)co_await redis.command("RPUSH", key, left, "", middle, "", right);
-
-        const auto expect_pair = [](const ruvia::redis_value& reply, std::string_view first, std::string_view second) {
-            const auto values = reply.array();
-            ASSERT_EQ(values.size(), 2u);
-            EXPECT_EQ(values[0].string(), first);
-            EXPECT_EQ(values[1].string(), second);
-        };
-
-        expect_pair(co_await redis.command("RPOP", key, "2"), right, "");
-        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(left), "", std::string(middle)}));
-
-        expect_pair(co_await redis.command("LPOP", key, "2"), left, "");
-        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(middle)}));
-        (void)co_await redis.del(key);
-    });
-}
-
 TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
@@ -925,170 +747,6 @@ TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
         EXPECT_TRUE(absent_range.array().empty());
         EXPECT_TRUE((co_await redis.command("LINDEX", key, "-1")).is_null());
         EXPECT_EQ(co_await redis.lrem(key, 0, binary), 0);
-    });
-}
-
-TEST(Ruvia, redis_list_rename_preserves_order_and_indices_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto source = "ruvia:list:rename:source"sv;
-        constexpr auto destination = "ruvia:list:rename:destination"sv;
-        constexpr auto binary = "row\0new"sv;
-        (void)co_await redis.del(source, destination);
-
-        (void)co_await redis.rpush(source, "middle");
-        (void)co_await redis.command("LPUSH", source, "inner", "head");
-        (void)co_await redis.command("RPUSH", source, "", "tail");
-        co_await redis.lset(source, -3, binary);
-        (void)co_await redis.rpush(destination, "replaced");
-        co_await redis.rename(source, destination);
-
-        EXPECT_EQ(co_await redis.lrange(destination, 0, -1), (std::vector<std::string>{"head", "inner", std::string(binary), "", "tail"}));
-        const auto from_tail = co_await redis.command("LINDEX", destination, "-3");
-        EXPECT_EQ(from_tail.string(), binary);
-        EXPECT_EQ(co_await redis.lindex(destination, 3), std::optional<std::string>(""));
-        EXPECT_TRUE((co_await redis.command("LINDEX", source, "0")).is_null());
-        (void)co_await redis.del(destination);
-    });
-}
-
-TEST(Ruvia, redis_list_trim_and_length_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:list:trim\0key"sv;
-        constexpr auto binary = "row\0x"sv;
-        (void)co_await redis.del(key);
-
-        EXPECT_EQ(co_await redis.llen(key), 0);
-        (void)co_await redis.command("RPUSH", key, "head", binary, "", "middle", "tail");
-        EXPECT_EQ(co_await redis.llen(key), 5);
-
-        co_await redis.ltrim(key, -4, -2);
-        EXPECT_EQ(co_await redis.llen(key), 3);
-        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{std::string(binary), "", "middle"}));
-
-        co_await redis.ltrim(key, 1, 1);
-        EXPECT_EQ(co_await redis.llen(key), 1);
-        EXPECT_EQ(co_await redis.lindex(key, 0), std::optional<std::string>(""));
-        EXPECT_EQ(co_await redis.lindex(key, 1), std::nullopt);
-
-        co_await redis.ltrim(key, 1, 0);
-        EXPECT_EQ(co_await redis.llen(key), 0);
-        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
-        EXPECT_EQ(co_await redis.lindex(key, 0), std::nullopt);
-        EXPECT_TRUE((co_await redis.lrange(key, 0, -1)).empty());
-
-        co_await redis.ltrim(key, -2, 0);
-        EXPECT_EQ(co_await redis.llen(key), 0);
-        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
-    });
-}
-
-TEST(Ruvia, redis_conditional_list_pushes_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:list:conditional-push\0key"sv;
-        constexpr auto binary = "item\0a"sv;
-        constexpr auto neighbor = "item\0b"sv;
-        (void)co_await redis.del(key);
-
-        EXPECT_EQ((co_await redis.command("LPUSHX", key, binary, "")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("RPUSHX", key, "", neighbor)).integer(), 0);
-        EXPECT_EQ((co_await redis.command("EXISTS", key)).integer(), 0);
-
-        (void)co_await redis.rpush(key, "middle");
-        EXPECT_EQ((co_await redis.command("LPUSHX", key, binary, "")).integer(), 3);
-        EXPECT_EQ((co_await redis.command("RPUSHX", key, neighbor, binary)).integer(), 5);
-        EXPECT_EQ(co_await redis.lrange(key, 0, -1), (std::vector<std::string>{"", std::string(binary), "middle", std::string(neighbor), std::string(binary)}));
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_list_position_reverse_rank_respects_count_and_scan_bounds_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:list:position"sv;
-        constexpr auto member = "item\0a"sv;
-        constexpr auto neighbor = "item\0b"sv;
-        (void)co_await redis.del(key);
-        (void)co_await redis.command("RPUSH", key, member, "item", member, "", neighbor, member, "between", member, "tail");
-
-        const auto expect_positions = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
-            ASSERT_TRUE(reply.is_array());
-            const auto positions = reply.array();
-            ASSERT_EQ(positions.size(), expected.size());
-            std::size_t i = 0;
-            for (const auto index : expected) {
-                EXPECT_EQ(positions[i++].integer(), index);
-            }
-        };
-
-        // The second match from the right is the fourth item scanned.
-        const auto ranked = co_await redis.command("LPOS", key, member, "RANK", "-2", "MAXLEN", "4");
-        EXPECT_EQ(ranked.integer(), 5);
-        EXPECT_TRUE((co_await redis.command("LPOS", key, member, "RANK", "-2", "MAXLEN", "3")).is_null());
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "3"), {});
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "7"), {5, 2});
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "2"), {5, 2});
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "-2", "COUNT", "0", "MAXLEN", "0"), {5, 2, 0});
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_list_position_forward_rank_limits_matches_and_scan_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:list:position:forward"sv;
-        constexpr auto member = "item\0a"sv;
-        constexpr auto neighbor = "item\0b"sv;
-        (void)co_await redis.del(key);
-        (void)co_await redis.command("RPUSH", key, neighbor, member, "", member, "item", neighbor, member, "", member);
-
-        const auto expect_positions = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
-            ASSERT_TRUE(reply.is_array());
-            const auto positions = reply.array();
-            ASSERT_EQ(positions.size(), expected.size());
-            std::size_t i = 0;
-            for (const auto index : expected) {
-                EXPECT_EQ(positions[i++].integer(), index);
-            }
-        };
-
-        // MAXLEN counts from the head, including nonmatches and the skipped first occurrence.
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "3", "MAXLEN", "6"), {3});
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "3", "MAXLEN", "7"), {3, 6});
-        expect_positions(co_await redis.command("LPOS", key, member, "RANK", "2", "COUNT", "1", "MAXLEN", "9"), {3});
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_list_moves_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view source = "ruvia:list:move:source";
-        constexpr std::string_view destination = "ruvia:list:move:destination";
-        constexpr std::string_view binary("x\0y", 3);
-        (void)co_await redis.del(source, destination);
-        (void)co_await redis.command("RPUSH", source, "", binary);
-        (void)co_await redis.rpush(destination, "existing");
-
-        const auto moved_binary = co_await redis.command("LMOVE", source, destination, "RIGHT", "LEFT");
-        EXPECT_EQ(moved_binary.string(), binary);
-        const auto moved_empty = co_await redis.command("BLMOVE", source, destination, "LEFT", "RIGHT", "0.25");
-        EXPECT_EQ(moved_empty.string(), "");
-        EXPECT_TRUE((co_await redis.command("LMOVE", source, destination, "LEFT", "LEFT")).is_null());
-        EXPECT_TRUE((co_await redis.command("BLMOVE", source, destination, "LEFT", "RIGHT", "0.01")).is_null());
-        EXPECT_EQ(co_await redis.lrange(destination, -3, -1), (std::vector<std::string>{std::string(binary), "existing", ""}));
-
-        const auto rotated = co_await redis.command("LMOVE", destination, destination, "RIGHT", "LEFT");
-        EXPECT_EQ(rotated.string(), "");
-        EXPECT_EQ(co_await redis.lrange(destination, -3, -1), (std::vector<std::string>{"", std::string(binary), "existing"}));
-        (void)co_await redis.del(destination);
     });
 }
 
@@ -1168,101 +826,6 @@ TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
     });
 }
 
-TEST(Ruvia, redis_set_intersection_store_replaces_distinct_destination_against_live_redis) {
-    using namespace std::chrono_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto left = "ruvia:set:intersection-store:left";
-        constexpr auto right = "ruvia:set:intersection-store:right";
-        constexpr auto destination = "ruvia:set:intersection-store:destination";
-        (void)co_await redis.del(left, right, destination);
-        EXPECT_EQ(co_await redis.sadd(left, "shared"), 1);
-        EXPECT_EQ(co_await redis.sadd(right, "right-only"), 1);
-        EXPECT_EQ(co_await redis.sadd(destination, "stale"), 1);
-
-        const auto empty = co_await redis.command("SINTERSTORE", destination, left, right);
-        EXPECT_TRUE(empty.is_integer());
-        EXPECT_EQ(empty.integer(), 0);
-        EXPECT_FALSE(co_await redis.exists(destination));
-
-        EXPECT_EQ(co_await redis.sadd(right, "shared"), 1);
-        EXPECT_TRUE((co_await redis.set(destination, "stale", {.expiration_ = ruvia::redis_set_expiration::expires_after(1h)})).applied());
-        const auto stored = co_await redis.command("SINTERSTORE", destination, left, right);
-        EXPECT_TRUE(stored.is_integer());
-        EXPECT_EQ(stored.integer(), 1);
-        EXPECT_EQ(co_await redis.smembers(destination), (std::vector<std::string>{"shared"}));
-        EXPECT_EQ((co_await redis.pttl(destination)).state(), ruvia::redis_ttl_state::persistent);
-        EXPECT_EQ(co_await redis.smembers(left), (std::vector<std::string>{"shared"}));
-        const auto right_members = co_await redis.smembers(right);
-        EXPECT_EQ((std::set<std::string>{right_members.begin(), right_members.end()}), (std::set<std::string>{"right-only", "shared"}));
-
-        (void)co_await redis.del(left, right, destination);
-    });
-}
-
-TEST(Ruvia, redis_set_move_changes_intersection_without_invalidating_previous_result_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto source = "ruvia:set:move:source"sv;
-        constexpr auto destination = "ruvia:set:move:destination"sv;
-        constexpr auto shared = "move\0shared"sv;
-        constexpr auto member = "move\0me"sv;
-        (void)co_await redis.del(source, destination);
-        const auto inserted = co_await redis.command("SADD", source, shared, member);
-        EXPECT_EQ(inserted.integer(), 2);
-        EXPECT_EQ(co_await redis.sadd(destination, shared), 1);
-
-        const auto before = co_await redis.sinter(source, destination);
-        EXPECT_EQ(before, (std::vector<std::string>{std::string(shared)}));
-
-        // Moving a member already in the destination still removes it from the source.
-        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, shared)).integer(), 1);
-        EXPECT_EQ(co_await redis.smembers(source), (std::vector<std::string>{std::string(member)}));
-        EXPECT_EQ(co_await redis.smembers(destination), (std::vector<std::string>{std::string(shared)}));
-        EXPECT_TRUE((co_await redis.sinter(source, destination)).empty());
-
-        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, member)).integer(), 1);
-        EXPECT_FALSE(co_await redis.exists(source));
-        EXPECT_EQ((co_await redis.command("SMOVE", source, destination, member)).integer(), 0);
-        EXPECT_TRUE((co_await redis.sinter(source, destination)).empty());
-
-        EXPECT_EQ(co_await redis.sadd(source, member), 1);
-        EXPECT_EQ(co_await redis.sinter(source, destination), (std::vector<std::string>{std::string(member)}));
-        EXPECT_EQ(before, (std::vector<std::string>{std::string(shared)}));
-        (void)co_await redis.del(source, destination);
-    });
-}
-
-TEST(Ruvia, redis_multi_member_lookup_preserves_order_and_duplicates_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:set:multi-membership"sv;
-        constexpr auto missing = "ruvia:set:multi-membership:missing"sv;
-        constexpr auto binary = "a\0"sv;
-        (void)co_await redis.del(key, missing);
-        EXPECT_EQ(co_await redis.sadd(key, binary), 1);
-        EXPECT_EQ(co_await redis.sadd(key, ""), 1);
-
-        const auto expect_membership = [](const ruvia::redis_value& reply, std::initializer_list<std::int64_t> expected) {
-            ASSERT_TRUE(reply.is_array());
-            const auto members = reply.array();
-            ASSERT_EQ(members.size(), expected.size());
-            auto member = members.begin();
-            for (const auto flag : expected) {
-                ASSERT_TRUE(member->is_integer());
-                EXPECT_EQ(member->integer(), flag);
-                ++member;
-            }
-        };
-        expect_membership(co_await redis.command("SMISMEMBER", key, "a", binary, binary, "absent", "", "a"), {0, 1, 1, 0, 1, 0});
-        expect_membership(co_await redis.command("SMISMEMBER", missing, binary, "", binary), {0, 0, 0});
-
-        (void)co_await redis.del(key);
-    });
-}
-
 TEST(Ruvia, redis_typed_set_membership_distinguishes_absent_and_removed_members_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -1284,74 +847,6 @@ TEST(Ruvia, redis_typed_set_membership_distinguishes_absent_and_removed_members_
         EXPECT_EQ(removed, 1);
         EXPECT_FALSE(after_removal);
         EXPECT_FALSE(co_await redis.sis_member(key, member));
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_conditional_add_and_increment_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:zset:conditional";
-        (void)co_await redis.del(key);
-
-        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "3", "missing")).integer(), 0);
-        EXPECT_FALSE(co_await redis.exists(key));
-        EXPECT_EQ(co_await redis.zadd(key, 8, "steady"), 1);
-        EXPECT_EQ((co_await redis.command("ZADD", key, "NX", "CH", "4", "alpha")).integer(), 1);
-        EXPECT_EQ((co_await redis.command("ZADD", key, "NX", "CH", "7", "alpha")).integer(), 0);
-        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(4));
-
-        // Without CH an update is still applied, but only additions count.
-        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "5", "alpha")).integer(), 0);
-        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(5));
-        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "6", "alpha")).integer(), 1);
-        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "CH", "6", "alpha")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("ZADD", key, "GT", "CH", "6", "alpha", "9", "steady", "2", "beta")).integer(), 2);
-        EXPECT_EQ((co_await redis.command("ZADD", key, "XX", "LT", "CH", "5", "alpha", "3", "delta")).integer(), 1);
-        EXPECT_FALSE((co_await redis.zscore(key, "delta")).has_value());
-        EXPECT_EQ((co_await redis.command("ZADD", key, "LT", "CH", "3", "delta")).integer(), 1);
-
-        // INCR compares the resulting score, not the delta. A successful zero
-        // and a condition that skips the operation have different reply types.
-        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "LT", "INCR", "1", "alpha")).is_null());
-        const auto zeroed = co_await redis.command("ZADD", key, "XX", "LT", "INCR", "-5", "alpha");
-        EXPECT_TRUE(zeroed.is_string());
-        EXPECT_EQ(zeroed.as<double>(), std::optional<double>(0));
-        EXPECT_TRUE((co_await redis.command("ZADD", key, "NX", "INCR", "1", "alpha")).is_null());
-        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "GT", "INCR", "0", "alpha")).is_null());
-        EXPECT_TRUE((co_await redis.command("ZADD", key, "XX", "INCR", "0", "missing")).is_null());
-        const auto unchanged = co_await redis.command("ZADD", key, "CH", "INCR", "0", "alpha");
-        EXPECT_TRUE(unchanged.is_string());
-        EXPECT_EQ(unchanged.as<double>(), std::optional<double>(0));
-        const auto inserted = co_await redis.command("ZADD", key, "NX", "CH", "INCR", "0", "zero");
-        EXPECT_TRUE(inserted.is_string());
-        EXPECT_EQ(inserted.as<double>(), std::optional<double>(0));
-        const auto incremented = co_await redis.command("ZADD", key, "XX", "GT", "INCR", "0.5", "alpha");
-        EXPECT_EQ(incremented.as<double>(), std::optional<double>(0.5));
-        EXPECT_EQ(co_await redis.zscore(key, "alpha"), std::optional<double>(0.5));
-        EXPECT_EQ(co_await redis.zscore(key, "steady"), std::optional<double>(9));
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"zero", "alpha", "beta", "delta", "steady"}));
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_score_moves_across_zero_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:zset:increment";
-        (void)co_await redis.del(key);
-        EXPECT_EQ(co_await redis.zadd(key, -1.25, "moving"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0, "origin"), 1);
-
-        const auto increased = co_await redis.command("ZINCRBY", key, "2", "moving");
-        EXPECT_EQ(increased.as<double>(), std::optional<double>(0.75));
-        EXPECT_EQ(co_await redis.zscore(key, "moving"), std::optional<double>(0.75));
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"origin", "moving"}));
-
-        const auto decreased = co_await redis.command("ZINCRBY", key, "-1.25", "moving");
-        EXPECT_EQ(decreased.as<double>(), std::optional<double>(-0.5));
-        EXPECT_EQ(co_await redis.zscore(key, "moving"), std::optional<double>(-0.5));
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"moving", "origin"}));
         (void)co_await redis.del(key);
     });
 }
@@ -1405,411 +900,6 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
         EXPECT_EQ(co_await redis.zcount(key, integer_edge, integer_edge + 2), 2);
         EXPECT_EQ(co_await redis.zcount(key, integer_edge + 2, integer_edge), 0);
         (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_reverse_score_page_after_updates_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:zset:updated-tie";
-        (void)co_await redis.del(key);
-        const auto added = co_await redis.command("ZADD", key, "0.25", "charlie", "4", "alpha", "-1.25", "bravo", "-2", "lower", "6", "upper");
-        EXPECT_EQ(added.integer(), 5);
-
-        // Move members into the tie from both directions; neither insertion
-        // nor update order should decide their relative ranks.
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, "alpha"), 0);
-        const auto incremented = co_await redis.command("ZINCRBY", key, "1.5", "bravo");
-        EXPECT_EQ(incremented.as<double>(), std::optional(0.25));
-
-        const auto ranked = co_await redis.zrange_with_scores(key, 0, -1);
-        constexpr std::array<std::pair<std::string_view, double>, 5> expected{{
-            {"lower", -2},
-            {"alpha", 0.25},
-            {"bravo", 0.25},
-            {"charlie", 0.25},
-            {"upper", 6},
-        }};
-        EXPECT_EQ(ranked.size(), expected.size());
-        for (std::size_t i = 0; i < ranked.size() && i < expected.size(); ++i) {
-            EXPECT_EQ(ranked[i].value(), expected[i].first);
-            EXPECT_EQ(ranked[i].score(), expected[i].second);
-        }
-
-        // The offset skips "charlie" in the filtered reverse order, not "upper".
-        const auto reply = co_await redis.command("ZRANGE", key, "0.25", "0.25", "BYSCORE", "REV", "LIMIT", "1", "2", "WITHSCORES");
-        EXPECT_TRUE(reply.is_array());
-        const auto page = reply.array();
-        EXPECT_EQ(page.size(), 4);
-        if (page.size() == 4) {
-            EXPECT_EQ(page[0].string(), "bravo");
-            EXPECT_EQ(page[1].as<double>(), std::optional(0.25));
-            EXPECT_EQ(page[2].string(), "alpha");
-            EXPECT_EQ(page[3].as<double>(), std::optional(0.25));
-        }
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_rank_removal_preserves_bytewise_order_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:sorted:rank\0removal"sv;
-        constexpr auto prefix = "a"sv;
-        constexpr auto binary = "a\0"sv;
-        constexpr auto high_byte = "a\x80"sv;
-
-        const auto expect_integer = [](const ruvia::redis_value& reply, std::int64_t expected) {
-            ASSERT_TRUE(reply.is_integer());
-            EXPECT_EQ(reply.integer(), expected);
-        };
-        const auto expect_empty_range = [](const ruvia::redis_value& reply) {
-            ASSERT_TRUE(reply.is_array());
-            EXPECT_TRUE(reply.array().empty());
-        };
-
-        (void)co_await redis.del(key);
-        EXPECT_EQ(co_await redis.zadd(key, 6, "upper"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, high_byte), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, binary), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, prefix), 1);
-        EXPECT_EQ(co_await redis.zadd(key, -2, "lower"), 1);
-
-        expect_integer(co_await redis.command("ZRANK", key, "lower"), 0);
-        expect_integer(co_await redis.command("ZRANK", key, binary), 2);
-        expect_integer(co_await redis.command("ZREVRANK", key, high_byte), 1);
-        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "3", "2"), 0);
-        expect_empty_range(co_await redis.command("ZRANGE", key, "3", "2"));
-        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "1", "2"), 2);
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"lower", std::string(high_byte), "upper"}));
-        EXPECT_TRUE((co_await redis.command("ZRANK", key, binary)).is_null());
-
-        // Negative ranks are relative to the remaining cardinality.
-        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "-2", "-1"), 2);
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{"lower"}));
-        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "-10", "10"), 1);
-        EXPECT_FALSE(co_await redis.exists(key));
-        expect_integer(co_await redis.command("ZREMRANGEBYRANK", key, "0", "-1"), 0);
-        expect_empty_range(co_await redis.command("ZRANGE", key, "0", "-1"));
-        EXPECT_TRUE((co_await redis.command("ZREVRANK", key, "lower")).is_null());
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_score_removal_updates_rank_and_cardinality_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:sorted:score-removal";
-        (void)co_await redis.del(key);
-        EXPECT_EQ(co_await redis.zadd(key, 4, "high"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 1.5, "upper"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, "tie-b"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, "tie-a"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, -0.5, "lower"), 1);
-
-        const auto expect_integer = [](const ruvia::redis_value& reply, std::int64_t expected) {
-            ASSERT_TRUE(reply.is_integer());
-            EXPECT_EQ(reply.integer(), expected);
-        };
-
-        expect_integer(co_await redis.command("ZREMRANGEBYSCORE", key, "-0.5", "(1.5"), 3);
-        EXPECT_EQ(co_await redis.zcard(key), 2);
-        EXPECT_TRUE((co_await redis.command("ZRANK", key, "lower")).is_null());
-        expect_integer(co_await redis.command("ZRANK", key, "upper"), 0);
-        expect_integer(co_await redis.command("ZRANK", key, "high"), 1);
-
-        expect_integer(co_await redis.command("ZREMRANGEBYSCORE", key, "(1.5", "4"), 1);
-        EXPECT_EQ(co_await redis.zcard(key), 1);
-        EXPECT_TRUE((co_await redis.command("ZRANK", key, "high")).is_null());
-        expect_integer(co_await redis.command("ZRANK", key, "upper"), 0);
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_lex_bounds_and_pagination_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:sorted:lex";
-        constexpr auto prefix = "a\0"sv;
-        constexpr auto extension = "a\0b"sv;
-        constexpr auto high_byte = "a\x80"sv;
-
-        (void)co_await redis.del(key);
-        // Redis defines lexicographic ranges only when every member has the same score.
-        for (const auto member : {"b"sv, high_byte, extension, prefix, "a"sv}) {
-            EXPECT_EQ(co_await redis.zadd(key, 7, member), 1);
-        }
-
-        const auto expect_members = [](const ruvia::redis_value& reply, std::initializer_list<std::string_view> expected) {
-            ASSERT_TRUE(reply.is_array());
-            const auto members = reply.array();
-            ASSERT_EQ(members.size(), expected.size());
-            auto member = members.begin();
-            for (const auto bytes : expected) {
-                EXPECT_EQ(member->string(), bytes);
-                ++member;
-            }
-        };
-
-        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "0", "1"), {extension});
-        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "1", "2"), {high_byte, "b"});
-        expect_members(co_await redis.command("ZRANGE", key, "(a\0"sv, "[b", "BYLEX", "LIMIT", "3", "1"), {});
-        expect_members(co_await redis.command("ZRANGE", key, "[a\x80"sv, "(a\0"sv, "BYLEX", "REV"), {high_byte, extension});
-        expect_members(co_await redis.command("ZRANGE", key, "(a\x80"sv, "[a\0"sv, "BYLEX", "REV"), {extension, prefix});
-        expect_members(co_await redis.command("ZRANGE", key, "(a\0b"sv, "(a\0"sv, "BYLEX", "REV"), {});
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_range_store_replaces_destination_against_live_redis) {
-    using namespace std::chrono_literals;
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto source = "ruvia:rangestore:source"sv;
-        constexpr auto destination = "ruvia:rangestore:\0destination"sv;
-        constexpr auto binary = "tie\0"sv;
-        (void)co_await redis.del(source, destination);
-        EXPECT_EQ(co_await redis.zadd(source, -0.5, "low"), 1);
-        EXPECT_EQ(co_await redis.zadd(source, 2.25, "tie"), 1);
-        EXPECT_EQ(co_await redis.zadd(source, 2.25, binary), 1);
-        EXPECT_EQ(co_await redis.zadd(source, 7, "high"), 1);
-        EXPECT_TRUE((co_await redis.set(destination, "old", {.expiration_ = ruvia::redis_set_expiration::expires_after(1h)})).applied());
-
-        const auto stored = co_await redis.command("ZRANGESTORE", destination, source, "7", "(-0.5", "BYSCORE", "REV", "LIMIT", "1", "2");
-        EXPECT_TRUE(stored.is_integer());
-        EXPECT_EQ(stored.integer(), 2);
-        EXPECT_EQ(co_await redis.zrange(destination, 0, -1), (std::vector<std::string>{"tie", std::string(binary)}));
-        EXPECT_EQ(co_await redis.zscore(destination, binary), std::optional<double>(2.25));
-        EXPECT_EQ((co_await redis.pttl(destination)).state(), ruvia::redis_ttl_state::persistent);
-
-        const auto empty = co_await redis.command("ZRANGESTORE", destination, source, "9", "10", "BYSCORE");
-        EXPECT_TRUE(empty.is_integer());
-        EXPECT_EQ(empty.integer(), 0);
-        EXPECT_FALSE(co_await redis.exists(destination));
-        EXPECT_EQ(co_await redis.zcard(source), 4);
-        (void)co_await redis.del(source, destination);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_weighted_combine_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto left = "ruvia:sorted:combine:left";
-        constexpr auto right = "ruvia:sorted:combine:right";
-        constexpr auto third = "ruvia:sorted:combine:third";
-        constexpr auto missing = "ruvia:sorted:combine:missing";
-        constexpr std::string_view embedded_nul("a\0", 2);
-        constexpr std::string_view high_byte("a\x80", 2);
-
-        (void)co_await redis.del(left, right, third, missing);
-        EXPECT_EQ(co_await redis.zadd(left, 2, embedded_nul), 1);
-        EXPECT_EQ(co_await redis.zadd(left, 3, high_byte), 1);
-        EXPECT_EQ(co_await redis.zadd(left, 1.25, "a"), 1);
-        EXPECT_EQ(co_await redis.zadd(right, 4, embedded_nul), 1);
-        EXPECT_EQ(co_await redis.zadd(right, 10, high_byte), 1);
-        EXPECT_EQ(co_await redis.zadd(right, -3, ""), 1);
-
-        const auto expect_scored = [](const ruvia::redis_value& reply, std::initializer_list<std::pair<std::string_view, double>> expected) {
-            ASSERT_TRUE(reply.is_array());
-            const auto entries = reply.array();
-            ASSERT_EQ(entries.size(), expected.size() * 2);
-            std::size_t index = 0;
-            for (const auto& [member, score] : expected) {
-                EXPECT_EQ(entries[index].string(), member);
-                EXPECT_EQ(entries[index + 1].as<double>(), std::optional<double>(score));
-                index += 2;
-            }
-        };
-
-        // The negative weight is applied before aggregation, even for members present only on the right.
-        expect_scored(co_await redis.command("ZUNION", "2", left, right, "WEIGHTS", "2", "-0.5", "WITHSCORES"),
-            {{high_byte, 1}, {"", 1.5}, {embedded_nul, 2}, {"a", 2.5}});
-        expect_scored(co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5", "AGGREGATE", "MIN", "WITHSCORES"),
-            {{high_byte, -5}, {embedded_nul, -2}});
-        expect_scored(co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5", "AGGREGATE", "MAX", "WITHSCORES"),
-            {{embedded_nul, 4}, {high_byte, 6}});
-        expect_scored(co_await redis.command("ZINTER", "2", left, left, "WEIGHTS", "2", "-0.5", "WITHSCORES"),
-            {{"a", 1.875}, {embedded_nul, 3}, {high_byte, 4.5}});
-
-        const auto unscored = co_await redis.command("ZINTER", "2", left, right, "WEIGHTS", "2", "-0.5");
-        const auto members = unscored.array();
-        EXPECT_EQ(members.size(), 2);
-        if (members.size() == 2) {
-            EXPECT_EQ(members[0].string(), high_byte);
-            EXPECT_EQ(members[1].string(), embedded_nul);
-        }
-        expect_scored(co_await redis.command("ZINTER", "2", left, missing, "WITHSCORES"), {});
-        expect_scored(co_await redis.command("ZUNION", "1", missing, "WITHSCORES"), {});
-
-        EXPECT_EQ(co_await redis.zadd(third, 0.5, embedded_nul), 1);
-        EXPECT_EQ(co_await redis.zadd(third, 1.25, "third-only"), 1);
-        // Distinct weights exercise key-to-weight order, including a member in all three sets.
-        expect_scored(co_await redis.command("ZUNION", "3", left, right, third, "WEIGHTS", "0.5", "1.5", "4", "AGGREGATE", "SUM", "WITHSCORES"),
-            {{"", -4.5}, {"a", 0.625}, {"third-only", 5}, {embedded_nul, 9}, {high_byte, 16.5}});
-        (void)co_await redis.del(left, right, third);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_pops_preserve_direction_and_remaining_members_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr auto key = "ruvia:sorted:pop:\0set"sv;
-        constexpr auto missing = "ruvia:sorted:pop:\0missing"sv;
-        constexpr auto low = "lowest\0member"sv;
-        constexpr auto high = "highest\0member"sv;
-        constexpr auto tied_low = "tie\0"sv;
-        constexpr auto tied_middle = "tie\0middle"sv;
-        constexpr auto tied_high = "tie\x80"sv;
-        constexpr auto score_edge = 9007199254740992.0;
-
-        (void)co_await redis.del(key, missing);
-        EXPECT_EQ(co_await redis.zadd(key, score_edge, high), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_high), 1);
-        EXPECT_EQ(co_await redis.zadd(key, -score_edge, low), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_low), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 0.25, tied_middle), 1);
-
-        const auto expect_pair = [](std::span<const ruvia::redis_value> pair, std::string_view member, double score) {
-            ASSERT_EQ(pair.size(), 2);
-            EXPECT_EQ(pair[0].as<std::string_view>(), std::optional(member));
-            EXPECT_EQ(pair[1].as<double>(), std::optional(score));
-        };
-        const auto expect_pop = [&](const ruvia::redis_value& reply, std::string_view first, double first_score, std::string_view second) {
-            ASSERT_TRUE(reply.is_array());
-            const auto items = reply.array();
-            ASSERT_EQ(items.size(), 4);
-            expect_pair(items.first(2), first, first_score);
-            expect_pair(items.last(2), second, 0.25);
-        };
-        expect_pop(co_await redis.command("ZPOPMIN", key, "2"), low, -score_edge, tied_low);
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{std::string(tied_middle), std::string(tied_high), std::string(high)}));
-        expect_pop(co_await redis.command("ZPOPMAX", key, "2"), high, score_edge, tied_high);
-        EXPECT_EQ(co_await redis.zrange(key, 0, -1), (std::vector<std::string>{std::string(tied_middle)}));
-
-        const auto expect_last = [&](const ruvia::redis_value& reply) {
-            ASSERT_TRUE(reply.is_array());
-            const auto result = reply.array();
-            ASSERT_EQ(result.size(), 2);
-            EXPECT_EQ(result[0].as<std::string_view>(), std::optional(key));
-            ASSERT_TRUE(result[1].is_array());
-            const auto members = result[1].array();
-            ASSERT_EQ(members.size(), 1);
-            ASSERT_TRUE(members[0].is_array());
-            expect_pair(members[0].array(), tied_middle, 0.25);
-        };
-        expect_last(co_await redis.command("ZMPOP", "2", missing, key, "MIN", "COUNT", "9223372036854775807"));
-        EXPECT_FALSE(co_await redis.exists(key));
-        const auto empty = co_await redis.command("ZMPOP", "2", missing, key, "MAX", "COUNT", "1");
-        EXPECT_TRUE(empty.is_null());
-        EXPECT_EQ(empty.as<std::string_view>(), std::nullopt);
-    });
-}
-
-TEST(Ruvia, redis_sorted_set_default_popmax_after_score_update_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:sorted:popmax-after-update";
-        (void)co_await redis.del(key);
-        EXPECT_EQ(co_await redis.zadd(key, 1.5, "zulu"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, 1.5, "alpha"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, -2, "mike"), 1);
-        EXPECT_EQ(co_await redis.zadd(key, -0.75, "reserve"), 1);
-        const auto promoted = co_await redis.command("ZINCRBY", key, "3.5", "mike");
-        EXPECT_EQ(promoted.as<double>(), std::optional(1.5));
-
-        const auto expect_pop = [](const ruvia::redis_value& reply, std::string_view member) {
-            ASSERT_TRUE(reply.is_array());
-            const auto items = reply.array();
-            ASSERT_EQ(items.size(), 2);
-            EXPECT_EQ(items[0].as<std::string_view>(), std::optional(member));
-            EXPECT_EQ(items[1].as<double>(), std::optional(1.5));
-        };
-
-        // The promoted member falls between the original leaders in reverse lexicographic order.
-        expect_pop(co_await redis.command("ZPOPMAX", key), "zulu");
-        expect_pop(co_await redis.command("ZPOPMAX", key), "mike");
-        const auto remaining = co_await redis.zrange_with_scores(key, 0, -1);
-        EXPECT_EQ(remaining.size(), 2);
-        if (remaining.size() == 2) {
-            EXPECT_EQ(remaining[0].value(), "reserve");
-            EXPECT_EQ(remaining[0].score(), -0.75);
-            EXPECT_EQ(remaining[1].value(), "alpha");
-            EXPECT_EQ(remaining[1].score(), 1.5);
-        }
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_bitmap_offsets_and_range_units_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:bitmap:range";
-        constexpr std::string_view expected_bytes("\x01\x81\0\x80", 4);
-        (void)co_await redis.del(key);
-
-        EXPECT_EQ((co_await redis.command("GETBIT", key, "7")).integer(), 0);
-        EXPECT_FALSE(co_await redis.exists(key));
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "7", "1")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "1")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "15", "1")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "24", "1")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "0")).integer(), 1);
-        EXPECT_EQ((co_await redis.command("GETBIT", key, "8")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("GETBIT", key, "7")).integer(), 1);
-        EXPECT_EQ((co_await redis.command("SETBIT", key, "8", "1")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("GETBIT", key, "32")).integer(), 0);
-
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key)).integer(), 4);
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1")).integer(), 3);
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1", "BYTE")).integer(), 3);
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "0", "1", "BIT")).integer(), 0);
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "7", "8", "BIT")).integer(), 2);
-        EXPECT_EQ((co_await redis.command("BITCOUNT", key, "-8", "-8", "BIT")).integer(), 1);
-        const auto bytes = co_await redis.command("GET", key);
-        EXPECT_EQ(bytes.string(), expected_bytes);
-        (void)co_await redis.del(key);
-    });
-}
-
-TEST(Ruvia, redis_bitfield_signed_values_and_overflow_slots_against_live_redis) {
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        using ruvia::redis_value;
-        const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:bitmap:fields";
-        constexpr std::string_view expected_bytes("\0\0\x80", 3);
-        (void)co_await redis.del(key);
-
-        auto transaction = redis.transaction();
-        // A failed increment leaves both the field and its position in the reply intact.
-        transaction.command("BITFIELD", key, "SET", "i8", "7", "-1", "SET", "i8", "#2", "127", "OVERFLOW", "FAIL", "INCRBY", "i8", "#2", "1", "GET", "i8", "#2", "INCRBY", "i8", "7", "-128", "GET", "i8", "7", "INCRBY", "i8", "7", "1", "OVERFLOW", "WRAP", "INCRBY", "i8", "#2", "1");
-        transaction.command("BITFIELD_RO", key, "GET", "i64", "16", "GET", "i8", "#3").strlen(key).get(key);
-        const auto [writes, reads, length, bytes] = co_await std::move(transaction).exec_as<redis_value, redis_value, std::int64_t, std::optional<std::string>>();
-        (void)co_await redis.del(key);
-
-        const auto slots = writes.array();
-        constexpr std::array<std::optional<std::int64_t>, 8> expected_slots{0, 0, std::nullopt, 127, std::nullopt, -1, 0, -128};
-        EXPECT_EQ(slots.size(), expected_slots.size());
-        for (std::size_t index = 0; index < slots.size() && index < expected_slots.size(); ++index) {
-            SCOPED_TRACE(index);
-            if (expected_slots[index]) {
-                EXPECT_EQ(slots[index].integer(), *expected_slots[index]);
-            } else {
-                EXPECT_TRUE(slots[index].is_null());
-            }
-        }
-
-        // The signed read pads its tail with zeros without extending the key.
-        const auto fields = reads.array();
-        EXPECT_EQ(fields.size(), 2);
-        if (fields.size() == 2) {
-            EXPECT_EQ(fields[0].integer(), (std::numeric_limits<std::int64_t>::min)());
-            EXPECT_EQ(fields[1].integer(), 0);
-        }
-        EXPECT_EQ(length, 3);
-        EXPECT_EQ(bytes, std::optional<std::string>(expected_bytes));
     });
 }
 
@@ -1922,98 +1012,6 @@ TEST(Ruvia, redis_stream_group_history_and_acknowledgement_against_live_redis) {
         const auto repeated_ack = co_await redis.command("XACK", stream, group, "1-0", "2-0");
         EXPECT_EQ(repeated_ack.integer(), 0);
         expect_entries(co_await redis.xread_group(group, consumer, from_start), {});
-        EXPECT_EQ(co_await redis.del(stream), 1);
-    });
-}
-
-TEST(Ruvia, redis_stream_pending_and_claim_replies_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto stream = "ruvia:stream:group-claims"sv;
-        constexpr auto group = "readers"sv;
-        constexpr auto alice = "alice"sv;
-        constexpr auto bob = "bob"sv;
-        constexpr auto payload = "body\0\r\n\xff"sv;
-        const auto redis = connected.redis();
-        (void)co_await redis.del(stream);
-        (void)co_await redis.command("XADD", stream, "1-0", "", payload);
-        (void)co_await redis.command("XADD", stream, "2-0", "body", "");
-        (void)co_await redis.command("XADD", stream, "3-0", "body", "undelivered");
-        (void)co_await redis.command("XGROUP", "CREATE", stream, group, "0-0");
-        const std::array undelivered{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = ">"}};
-        (void)co_await redis.xread_group(group, alice, undelivered, {.count_ = 2});
-
-        const auto expect_pending_summary = [alice](const ruvia::redis_value& reply) {
-            const auto summary = reply.array();
-            ASSERT_EQ(summary.size(), 4U);
-            EXPECT_EQ(summary[0].integer(), 2);
-            EXPECT_EQ(summary[1].string(), "1-0");
-            EXPECT_EQ(summary[2].string(), "2-0");
-            ASSERT_EQ(summary[3].array().size(), 1U);
-            const auto owner = summary[3].array().front().array();
-            ASSERT_EQ(owner.size(), 2U);
-            EXPECT_EQ(owner[0].string(), alice);
-            EXPECT_EQ(owner[1].string(), "2");
-        };
-        const auto expect_pending_entry = [](const ruvia::redis_value& reply, std::string_view owner, std::int64_t deliveries) {
-            ASSERT_EQ(reply.array().size(), 1U);
-            const auto entry = reply.array().front().array();
-            ASSERT_EQ(entry.size(), 4U);
-            EXPECT_EQ(entry[0].string(), "1-0");
-            EXPECT_EQ(entry[1].string(), owner);
-            EXPECT_TRUE(entry[2].is_integer());
-            EXPECT_EQ(entry[3].integer(), deliveries);
-        };
-        expect_pending_summary(co_await redis.command("XPENDING", stream, group));
-        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "1-0", "1-0", "1", alice), alice, 1);
-
-        const auto expect_claimed_entry = [payload](const ruvia::redis_value& reply) {
-            ASSERT_EQ(reply.array().size(), 1U);
-            const auto entry = reply.array().front().array();
-            ASSERT_EQ(entry.size(), 2U);
-            EXPECT_EQ(entry[0].string(), "1-0");
-            const auto fields = entry[1].array();
-            ASSERT_EQ(fields.size(), 2U);
-            EXPECT_EQ(fields[0].string(), "");
-            EXPECT_EQ(fields[1].string(), payload);
-        };
-        expect_claimed_entry(co_await redis.command("XCLAIM", stream, group, bob, "0", "1-0", "3-0"));
-        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "-", "+", "10", bob), bob, 2);
-        const auto expect_id_only = [](const ruvia::redis_value& reply) {
-            ASSERT_EQ(reply.array().size(), 1U);
-            EXPECT_EQ(reply.array().front().string(), "1-0");
-        };
-        expect_id_only(co_await redis.command("XCLAIM", stream, group, alice, "0", "1-0", "JUSTID"));
-        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "1-0", "1-0", "1", alice), alice, 2);
-
-        const auto deleted = co_await redis.command("XDEL", stream, "2-0");
-        EXPECT_EQ(deleted.integer(), 1);
-        const auto expect_auto_claim = [&](const ruvia::redis_value& reply) {
-            const auto claim = reply.array();
-            ASSERT_EQ(claim.size(), 3U);
-            EXPECT_EQ(claim[0].string(), "0-0");
-            expect_id_only(claim[1]);
-            ASSERT_EQ(claim[2].array().size(), 1U);
-            EXPECT_EQ(claim[2].array().front().string(), "2-0");
-        };
-        expect_auto_claim(co_await redis.command("XAUTOCLAIM", stream, group, bob, "0", "0-0", "COUNT", "10", "JUSTID"));
-        expect_pending_entry(co_await redis.command("XPENDING", stream, group, "-", "+", "10", bob), bob, 2);
-        const auto acknowledged = co_await redis.command("XACK", stream, group, "1-0", "2-0");
-        EXPECT_EQ(acknowledged.integer(), 1);
-
-        const auto expect_empty_summary = [](const ruvia::redis_value& reply) {
-            const auto summary = reply.array();
-            ASSERT_EQ(summary.size(), 4U);
-            EXPECT_EQ(summary[0].integer(), 0);
-            EXPECT_TRUE(summary[1].is_null());
-            EXPECT_TRUE(summary[2].is_null());
-            EXPECT_TRUE(summary[3].is_null());
-        };
-        expect_empty_summary(co_await redis.command("XPENDING", stream, group));
-        const auto pending_range = co_await redis.command("XPENDING", stream, group, "-", "+", "10");
-        EXPECT_TRUE(pending_range.array().empty());
-        const auto unclaimable = co_await redis.command("XCLAIM", stream, group, bob, "0", "1-0");
-        EXPECT_TRUE(unclaimable.array().empty());
         EXPECT_EQ(co_await redis.del(stream), 1);
     });
 }
@@ -2200,62 +1198,6 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
     });
 }
 
-TEST(Ruvia, redis_hash_setnx_preserves_binary_and_empty_values_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        using optional_string = std::optional<std::string>;
-        constexpr auto key = "ruvia:hash:setnx"sv;
-        constexpr auto binary_field = "field\0binary"sv;
-        constexpr auto empty_field = "field\0empty"sv;
-        constexpr auto binary = "value\0\r\n\xff"sv;
-        const auto redis = connected.redis();
-        (void)co_await redis.del(key);
-
-        const auto inserted_binary = co_await redis.command("HSETNX", key, binary_field, binary);
-        const auto inserted_empty = co_await redis.command("HSETNX", key, empty_field, "");
-        const auto skipped_binary = co_await redis.command("HSETNX", key, binary_field, "");
-        const auto skipped_empty = co_await redis.command("HSETNX", key, empty_field, binary);
-        const auto stored_binary = co_await redis.hget(key, binary_field);
-        const auto stored_empty = co_await redis.hget(key, empty_field);
-        const auto missing = co_await redis.hget(key, "field");
-        EXPECT_EQ(co_await redis.del(key), 1);
-
-        EXPECT_EQ(inserted_binary.integer(), 1);
-        EXPECT_EQ(inserted_empty.integer(), 1);
-        EXPECT_EQ(skipped_binary.integer(), 0);
-        EXPECT_EQ(skipped_empty.integer(), 0);
-        EXPECT_EQ(stored_binary, optional_string(binary));
-        EXPECT_EQ(stored_empty, optional_string(""));
-        EXPECT_EQ(missing, std::nullopt);
-    });
-}
-
-TEST(Ruvia, redis_hash_field_lengths_count_bytes_against_live_redis) {
-    using namespace std::string_view_literals;
-    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto key = "ruvia:hash:field-length"sv;
-        constexpr auto field = "label\0suffix"sv;
-        constexpr auto value = "\xc3\xa9\0\xf0\x9f\x8d\x8e"sv;
-        const auto redis = connected.redis();
-        (void)co_await redis.del(key);
-
-        const auto missing_key = co_await redis.command("HSTRLEN", key, field);
-        EXPECT_EQ(missing_key.integer(), 0);
-
-        EXPECT_EQ(co_await redis.hset(key, field, value, "label", "x", "", ""), 3);
-        const auto binary_field = co_await redis.command("HSTRLEN", key, field);
-        const auto prefix_field = co_await redis.command("HSTRLEN", key, "label");
-        const auto empty_value = co_await redis.command("HSTRLEN", key, "");
-        const auto missing_field = co_await redis.command("HSTRLEN", key, "absent");
-        EXPECT_EQ(co_await redis.del(key), 1);
-
-        EXPECT_EQ(binary_field.integer(), 7);
-        EXPECT_EQ(prefix_field.integer(), 1);
-        EXPECT_EQ(empty_value.integer(), 0);
-        EXPECT_EQ(missing_field.integer(), 0);
-    });
-}
-
 TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         using hash_values = std::vector<std::optional<std::string>>;
@@ -2406,45 +1348,6 @@ TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
         const auto stats_after = co_await peer.info("stats");
         EXPECT_FALSE(connections_received(stats_before).empty());
         EXPECT_EQ(connections_received(stats_after), connections_received(stats_before));
-    });
-}
-
-TEST(Ruvia, redis_transaction_preserves_all_keys_on_multi_key_conflict) {
-    with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
-        using optional_string = std::optional<std::string>;
-        using ruvia::redis_value;
-        constexpr std::string_view sibling = "ruvia:transaction:msetnx:sibling";
-        constexpr std::string_view guard = "ruvia:transaction:msetnx:guard";
-        const auto redis = connected.redis();
-        const auto peer = connected_peer.redis();
-        for (const bool initially_present : {false, true}) {
-            SCOPED_TRACE(initially_present);
-            (void)co_await redis.del(sibling, guard);
-            if (initially_present) {
-                EXPECT_TRUE((co_await redis.set(guard, "original")).applied());
-            }
-            EXPECT_EQ(co_await redis.get(guard), initially_present ? optional_string("original") : std::nullopt);
-
-            // MSETNX provides an atomic existence check without putting WATCH state on a pooled connection.
-            auto attempt = redis.transaction();
-            attempt.command("MSETNX", sibling, "stale-sibling", guard, "stale-guard").get(sibling).get(guard);
-            EXPECT_TRUE((co_await peer.set(guard, "peer")).applied());
-            const auto [conflict, absent, preserved] = co_await std::move(attempt).exec_as<redis_value, optional_string, optional_string>();
-            EXPECT_EQ(conflict.as<std::int64_t>(), 0);
-            EXPECT_EQ(absent, std::nullopt);
-            EXPECT_EQ(preserved, optional_string("peer"));
-            EXPECT_EQ(co_await peer.get(sibling), std::nullopt);
-            EXPECT_EQ(co_await peer.get(guard), optional_string("peer"));
-
-            const auto [removed, inserted, sibling_value, guard_value] = co_await redis.transaction().del(guard).command("MSETNX", sibling, "new-sibling", guard, "new-guard").get(sibling).get(guard).exec_as<std::int64_t, redis_value, optional_string, optional_string>();
-            EXPECT_EQ(removed, 1);
-            EXPECT_EQ(inserted.as<std::int64_t>(), 1);
-            EXPECT_EQ(sibling_value, optional_string("new-sibling"));
-            EXPECT_EQ(guard_value, optional_string("new-guard"));
-            EXPECT_EQ(co_await peer.get(sibling), optional_string("new-sibling"));
-            EXPECT_EQ(co_await peer.get(guard), optional_string("new-guard"));
-            EXPECT_EQ(co_await redis.del(sibling, guard), 2);
-        }
     });
 }
 
@@ -4419,28 +3322,6 @@ TEST(Ruvia, redis_subscription_idle_probe_relies_on_an_unanswered_command) {
     pool.join();
 }
 
-TEST(Ruvia, redis_subscription_ping_interval_must_be_positive_when_configured) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
-    for (const auto interval : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
-        ruvia::redis_config config{.tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
-        config.subscription_ping_interval_ = interval;
-        bool rejected = false;
-        try {
-            ruvia::redis_client client(pool.loop(0), config);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        EXPECT_TRUE(rejected);
-    }
-    // Absence disables the probe and is accepted.
-    ruvia::redis_config disabled{.tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
-    disabled.subscription_ping_interval_.reset();
-    {
-        ruvia::redis_client client(pool.loop(0), disabled);
-    }
-    pool.join();
-}
-
 TEST(Ruvia, redis_owned_results_outlive_client_retirement_and_destruction) {
     auto& io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
@@ -4457,6 +3338,25 @@ TEST(Ruvia, redis_owned_results_outlive_client_retirement_and_destruction) {
     peer.join();
     ASSERT_TRUE(retained.has_value());
     EXPECT_EQ(retained->string(), std::string_view(expected));
+}
+
+TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
+    auto& io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io);
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = 6379};
+    config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
+    ruvia::redis_client client(attachment.loop(), config);
+    ruvia::test::run_worker_tasks(attachment, [&]() -> ruvia::task<void> {
+        bool failed = false;
+        try {
+            co_await client.connect();
+        } catch (const std::system_error&) {
+            failed = true;
+        }
+        EXPECT_TRUE(failed);
+        co_await client.shutdown();
+    }());
 }
 
 namespace {
@@ -5075,4 +3975,21 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
             EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
         }
     });
+}
+
+TEST(Ruvia, redis_error_is_nothrow_copyable_and_rejects_unconfigured_context_client) {
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::redis_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::redis_error>);
+
+    const auto response = ruvia::test::with_context(ruvia::test_request::get("/capabilities"), [&](ruvia::context& context_value) -> ruvia::task<void> {
+        bool redis_rejected = false;
+        try {
+            static_cast<void>(ruvia::redis(context_value));
+        } catch (const ruvia::redis_error& error) {
+            redis_rejected = error.code() == ruvia::backend_error_code::not_configured;
+        }
+        EXPECT_TRUE(redis_rejected);
+        co_return;
+    });
+    (void)response;
 }

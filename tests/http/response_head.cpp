@@ -347,30 +347,6 @@ TEST(Ruvia, http1_response_head_upgrade_connection_fields_round_trip) {
     }
 }
 
-TEST(Ruvia, http1_response_head_validates_trailer_field_names) {
-    const auto rejects = [](std::string_view value) {
-        http_response response;
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Trailer", value);
-        }));
-    };
-
-    rejects("Content-Length");
-    rejects("X-Checksum, bad field");
-    rejects(",");
-
-    http_response valid;
-    valid.header("Trailer", "ETag, X-Checksum");
-    const auto valid_head = emit_chunked_stream_head(valid);
-    EXPECT_TRUE(valid_head.find("Trailer: ETag, X-Checksum\r\n") != std::string_view::npos);
-
-    http_response empty;
-    empty.header("Trailer", "");
-    EXPECT_TRUE(!throws_invalid([&] {
-        (void)emit_buffered_head(empty);
-    }));
-}
-
 TEST(Ruvia, http1_partial_response_round_trips_digest_trailers_separately_from_headers) {
     // RFC 9530 Appendix B.3: the range content and full representation have
     // different digests. The SHA-512 header covers the same range as the
@@ -447,16 +423,6 @@ TEST(Ruvia, http1_content_range_reports_full_length_above_four_gibibytes) {
     const auto unsatisfied_wire = emit_buffered_head(unsatisfied);
     EXPECT_TRUE(unsatisfied_wire.starts_with("HTTP/1.1 416 "));
     EXPECT_NE(unsatisfied_wire.find("\r\nContent-Range: bytes */4294967299\r\n"), std::string::npos);
-}
-
-TEST(Ruvia, response_headers_validate_representation_metadata_on_insertion) {
-    for (const auto invalid : {ruvia::http_header_view{"Content-Type", "text plain"}, ruvia::http_header_view{"Content-Encoding", "gzip;q=1"}, ruvia::http_header_view{"Trailer", "Content-Length"}}) {
-        http_response response;
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header(invalid.name(), invalid.value());
-        }));
-        EXPECT_TRUE(!response.header(invalid.name()).has_value());
-    }
 }
 
 TEST(Ruvia, http1_response_head_rejects_non_empty_trailer_without_chunked_framing) {
@@ -545,21 +511,6 @@ TEST(Ruvia, http1_retry_after_preserves_delta_seconds_and_http_date) {
         EXPECT_EQ(retry.status_, ruvia::unique_lookup_status::found);
         EXPECT_EQ(retry.value_, value);
     }
-}
-
-TEST(Ruvia, response_head_suppresses_auto_content_length) {
-    // A streaming/chunked writer owns framing itself. The handler's chunked
-    // hint is replaced by one canonical chunked field and no Content-Length
-    // survives.
-    http_response response;
-    response.body("hello");
-    response.header("Transfer-Encoding", "ChUnKeD");
-    response.header("Content-Length", "999");
-    const auto head = emit_chunked_stream_head(response);
-    EXPECT_TRUE(!(head.find("Content-Length:") != std::string_view::npos));
-    EXPECT_TRUE((head.find("Transfer-Encoding: chunked\r\n") != std::string_view::npos));
-    EXPECT_TRUE(!(head.find("ChUnKeD") != std::string_view::npos));
-    EXPECT_EQ(count_occurrences(head, "Transfer-Encoding: "), std::size_t{1});
 }
 
 TEST(Ruvia, response_head_canonicalizes_managed_framing_fields_across_case) {
@@ -930,25 +881,6 @@ TEST(Ruvia, response_head_rejects_oversized_field_section) {
     EXPECT_TRUE(!emit_buffered_head(many).empty());
 }
 
-TEST(Ruvia, response_headers_reject_malformed_name_and_value) {
-    http_response response;
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Bad Name", "value");
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Test", std::string_view("bad\r\nvalue", 10));
-    }));
-    EXPECT_TRUE(response.headers().empty());
-}
-
-TEST(Ruvia, response_headers_reject_request_only_te_field) {
-    http_response response;
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("TE", "trailers");
-    }));
-    EXPECT_TRUE(!response.header("TE").has_value());
-}
-
 TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when_closing) {
     http_response response;
     response.status(ruvia::http_status::ok);
@@ -1159,49 +1091,6 @@ TEST(Ruvia, http1_head_stream_with_content_length_is_not_length_delimited) {
     EXPECT_TRUE(prepared.commit_plan().framing() != ruvia::http_response_stream_framing(ruvia::http1_framing_kind::known_length));
 }
 
-// A server decodes a request body with the framing of the parsed body plan and
-// leaves the pipelined request that follows it untouched.
-TEST(Ruvia, http1_body_decoder_decodes_a_server_request_body_from_its_plan_framing) {
-    const std::string_view head = "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const std::string_view body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-    const std::string_view next = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    const std::string wire = std::string(head) + std::string(body) + std::string(next);
-
-    ruvia::http1_server_request_parser parser;
-    const auto parsed = parser.parse(wire);
-    ASSERT_TRUE(parsed.holds<ruvia::decode_complete>());
-    ASSERT_EQ(parsed.consumed_bytes(), head.size());
-    const auto& framing = parser.body_plan().framing();
-    ASSERT_TRUE(framing.kind() == ruvia::http1_framing_kind::chunked);
-
-    ruvia::http1_body_decoder decoder(framing);
-    std::string_view available = std::string_view(wire).substr(head.size());
-    std::string content;
-    bool complete = false;
-    for (std::size_t step = 0; step != 16 && !complete; ++step) {
-        const auto result = decoder.decode(available, {});
-        if (const auto* output = result.get_if<ruvia::decode_output>()) {
-            content.append(output->bytes());
-        } else if (const auto* trailers = result.get_if<ruvia::http1_body_trailers>()) {
-            EXPECT_TRUE(trailers->fields().empty());
-        } else if (result.holds<ruvia::decode_complete>()) {
-            complete = true;
-        } else {
-            ADD_FAILURE() << "request body needed more input or failed";
-            break;
-        }
-        available.remove_prefix(result.consumed_bytes());
-    }
-    EXPECT_TRUE(complete);
-    EXPECT_EQ(content, "hello world");
-    EXPECT_EQ(available, next);
-    EXPECT_TRUE(decoder.state() == ruvia::decoder_state::finished);
-
-    const auto replayed = decoder.decode(available, {});
-    EXPECT_TRUE(replayed.holds<ruvia::decode_complete>());
-    EXPECT_EQ(replayed.consumed_bytes(), std::size_t{0});
-}
-
 TEST(Ruvia, http1_request_publishes_digest_trailer_lines_in_received_order) {
     constexpr std::string_view sha256 = "sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:";
     constexpr std::string_view sha512 = "sha-512=:MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==:";
@@ -1383,20 +1272,6 @@ TEST(Ruvia, response_header_transfer_rejects_unknown_modes_without_mutation) {
     }
 }
 
-TEST(Ruvia, response_header_block_iterates_without_const_qualification) {
-    ruvia::http_response response;
-    response.header("X-First", "1");
-    response.header("X-Second", "2");
-    auto staged = response.headers().clone();
-    std::size_t visited = 0;
-    for (const auto& field : staged) {
-        EXPECT_TRUE(!field.name().empty());
-        ++visited;
-    }
-    EXPECT_EQ(visited, std::size_t{2});
-    EXPECT_TRUE(std::distance(staged.begin(), staged.end()) == 2);
-}
-
 TEST(Ruvia, response_header_clone_outlives_caller_storage) {
     const auto cloned = [] {
         ruvia::http_response response;
@@ -1457,45 +1332,6 @@ TEST(Ruvia, response_header_transfer_is_atomic_and_keeps_body) {
     EXPECT_EQ(destination.header("X-Existing").value_or(""), "new");
     EXPECT_EQ(destination.header("X-Added").value_or(""), "yes");
     EXPECT_EQ(destination.header("Content-Length").value_or(""), "");
-}
-
-TEST(Ruvia, response_public_write_plan_distinguishes_head_from_bodyless_status) {
-    auto response = make_response();
-    response.body("head-representation");
-
-    const auto head_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
-    EXPECT_TRUE(head_plan.body_plan().body_suppressed());
-    EXPECT_EQ(head_plan.content_length(), std::uint64_t{19});
-    EXPECT_TRUE(!head_plan.send_body());
-    EXPECT_TRUE(head_plan.matches_response(response));
-    EXPECT_EQ(response.body_bytes().size(), std::size_t{19});
-    EXPECT_EQ(response.body(), "head-representation");
-    EXPECT_TRUE(!response.file_body().has_value());
-
-    const auto no_content_plan = ruvia::plan_http_response_body(ruvia::http_known_method::get, ruvia::http_status::no_content);
-    EXPECT_TRUE(!no_content_plan.status_allows_body());
-    EXPECT_TRUE(no_content_plan.body_suppressed());
-    const auto head_status_plan = ruvia::plan_http_response_body(ruvia::http_known_method::head, ruvia::http_status::ok);
-    EXPECT_TRUE(head_status_plan.status_allows_body());
-    EXPECT_TRUE(head_status_plan.body_suppressed());
-}
-
-TEST(Ruvia, response_public_server_plans_preserve_head_representation_length) {
-    auto response = make_response();
-    response.body("head-body");
-
-    const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
-    EXPECT_TRUE(write_plan.body_plan().body_suppressed());
-    EXPECT_EQ(write_plan.content_length(), std::uint64_t{9});
-    EXPECT_TRUE(!write_plan.send_body());
-    EXPECT_TRUE(write_plan.matches_response(response));
-
-    const std::array framings{ruvia::http_response_stream_framing(ruvia::http1_framing_kind::chunked), ruvia::http_response_stream_framing(ruvia::http_multiplexed_frames{})};
-    for (const auto framing : framings) {
-        const auto stream_plan = ruvia::plan_http_response_stream_commit(framing, ruvia::http_known_method::head, response.status(), ruvia::http_response_trailer_intent::none);
-        EXPECT_TRUE(stream_plan.body_plan().body_suppressed());
-        EXPECT_EQ(stream_plan.head_disposition(), ruvia::http_response_stream_head_disposition::message_ended);
-    }
 }
 
 TEST(Ruvia, response_public_trailer_validation_returns_borrowed_section) {

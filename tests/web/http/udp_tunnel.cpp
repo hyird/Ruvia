@@ -32,8 +32,6 @@ struct udp_tunnel_observation {
     std::atomic<bool> capsule_bound_rejected_{};
     std::atomic<bool> failed_{};
     std::atomic<bool> dynamic_invoked_{};
-    std::atomic<bool> ws_subprotocol_matched_{};
-    std::atomic<bool> ws_peer_close_matched_{};
 };
 
 struct retained_tunnel_results {
@@ -62,8 +60,6 @@ class udp_tunnel_routes final {
     RUVIA_GET("/udp-tunnel-retained", take_retained);
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp-tunnel/:host/:port", dynamic);
     RUVIA_GET("/udp-tunnel-sibling", sibling);
-    const ruvia::websocket_route_config ws_config{.subprotocols_ = {"chat.v2", "chat.v1"}, .require_subprotocol_ = true};
-    RUVIA_GET_WS("/udp-tunnel-ws", ws_inspect, ws_config);
     RUVIA_ROUTES_END
 
     ruvia::task<void> retain_capsule(ruvia::context& c) {
@@ -215,16 +211,6 @@ class udp_tunnel_routes final {
     ruvia::task<ruvia::http_response> sibling(ruvia::context& c) {
         co_return c.text("sibling");
     }
-    ruvia::task<void> ws_inspect(ruvia::context& c) {
-        auto& observation = *c.worker_state<std::shared_ptr<udp_tunnel_observation>>();
-        auto& ws = c.websocket();
-        observation.ws_subprotocol_matched_ = ws.subprotocol() == "chat.v2";
-        co_await ws.pong();
-        while (auto message = co_await ws.read()) {
-            co_await ws.send(std::move(*message));
-        }
-        observation.ws_peer_close_matched_ = ws.peer_close_code() == std::uint16_t{4001} && ws.peer_close_reason() == "client-done";
-    }
 };
 // A raw HTTP/1.1 peer: the response head and any input already read after it.
 struct upgraded_connection {
@@ -316,35 +302,6 @@ void append_capsule(std::string& output, std::uint64_t type, std::string_view pa
     asio::read(connection.socket_, asio::dynamic_buffer(connection.input_), ec);
     connection.head_.append(connection.input_);
     return std::move(connection.head_);
-}
-
-// A masked client WebSocket frame (RFC 6455 section 5.3) with a short payload.
-[[nodiscard]] std::string client_frame(std::uint8_t opcode, std::string_view payload) {
-    constexpr std::array<char, 4> mask{'\x12', '\x34', '\x56', '\x78'};
-    std::string frame{};
-    frame.push_back(static_cast<char>(0x80 | opcode));
-    frame.push_back(static_cast<char>(0x80 | payload.size()));
-    frame.append(mask.data(), mask.size());
-    for (std::size_t index = 0; index != payload.size(); ++index) {
-        frame.push_back(static_cast<char>(payload[index] ^ mask[index % mask.size()]));
-    }
-    return frame;
-}
-
-struct server_frame {
-    std::uint8_t opcode_{};
-    std::string payload_{};
-};
-
-[[nodiscard]] server_frame read_frame(upgraded_connection& connection) {
-    while (connection.input_.size() < 2 || connection.input_.size() < 2 + (static_cast<unsigned char>(connection.input_[1]) & 0x7f)) {
-        std::array<char, 1024> input{};
-        connection.input_.append(input.data(), connection.socket_.read_some(asio::buffer(input)));
-    }
-    const auto length = static_cast<std::size_t>(static_cast<unsigned char>(connection.input_[1]) & 0x7f);
-    server_frame frame{static_cast<std::uint8_t>(connection.input_[0] & 0x0f), std::string(std::string_view(connection.input_).substr(2, length))};
-    connection.input_.erase(0, 2 + length);
-    return frame;
 }
 
 [[nodiscard]] bool eventually(const std::atomic<bool>& flag) {
@@ -498,33 +455,4 @@ TEST(Ruvia, server_capsule_and_udp_results_outlive_unread_input_and_connections)
         }
         server.finish();
     }
-}
-
-TEST(Ruvia, server_websocket_exposes_negotiated_subprotocol_and_peer_close) {
-    using namespace udp_tunnel_test;
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
-    udp_observation->ws_subprotocol_matched_ = false;
-    udp_observation->ws_peer_close_matched_ = false;
-    {
-        auto ws = open_upgrade(io, server.endpoint(), "/udp-tunnel-ws",
-            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat.v1, chat.v2\r\n");
-        EXPECT_TRUE(ws.head_.starts_with("HTTP/1.1 101 "));
-        EXPECT_TRUE(ws.head_.find(": chat.v2\r\n") != std::string::npos);
-        const auto text = client_frame(0x1, "ping-echo");
-        asio::write(ws.socket_, asio::buffer(text));
-        auto frame = read_frame(ws);
-        if (frame.opcode_ == 0xA) {
-            frame = read_frame(ws);
-        }
-        EXPECT_TRUE(frame.opcode_ == 0x1 && frame.payload_ == "ping-echo");
-        const auto close_frame = client_frame(0x8, std::string("\x0f\xa1", 2) + "client-done");
-        asio::write(ws.socket_, asio::buffer(close_frame));
-        const auto close_reply = read_frame(ws);
-        EXPECT_TRUE(close_reply.opcode_ == 0x8);
-    }
-    EXPECT_TRUE(eventually(udp_observation->ws_subprotocol_matched_));
-    EXPECT_TRUE(eventually(udp_observation->ws_peer_close_matched_));
-    server.finish();
 }

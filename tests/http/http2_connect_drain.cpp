@@ -324,30 +324,6 @@ TEST(Ruvia, http2_connect_data_after_rejection_is_discarded_with_credit) {
     EXPECT_TRUE(!server.connection_error().has_value());
 }
 
-// RFC 6455 section 4.1 binds the WebSocket client to wait for the 2xx; it gives the
-// recipient no reason to reset, so RFC 8441 DATA before the response is held under
-// flow control as tunnel data like any other CONNECT.
-TEST(Ruvia, http2_websocket_connect_data_before_response_is_held_as_tunnel_data) {
-    auto server = started_server();
-    auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block("websocket"));
-    append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "frame");
-    EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
-    bool early_data = false;
-    std::optional<ruvia::http2_request_head_event> head;
-    while (auto event = server.next_event()) {
-        EXPECT_TRUE(event->stream_closed() == nullptr);
-        if (auto* request = event->request_head()) {
-            head.emplace(std::move(*request));
-        } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-            early_data = data->stream_id() == 1 && data->bytes() == "frame";
-        }
-    }
-    EXPECT_TRUE(early_data);
-    EXPECT_TRUE(!has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1));
-    EXPECT_TRUE(!server.connection_error().has_value());
-}
-
 // RFC 7838 section 4 and RFC 8336 section 2.1: a server MUST ignore ALTSVC, and
 // ORIGIN on a nonzero stream; an established tunnel keeps them out of its bytes.
 TEST(Ruvia, http2_connect_tunnel_ignores_alternative_service_and_origin_frames) {
@@ -2174,28 +2150,6 @@ TEST(Ruvia, http2_receive_rejected_connection_window_and_malformed_priority_are_
         EXPECT_EQ(log.count_, 1u);
         EXPECT_TRUE(log.records_[0].kind_ == received_kind::settings);
         EXPECT_TRUE(server.connection_error() == (type == ruvia::http2_frame_type::window_update ? ruvia::http2_error_code::protocol_error : ruvia::http2_error_code::frame_size_error));
-    }
-}
-
-TEST(Ruvia, http2_receive_control_metadata_needs_no_dynamic_allocation) {
-    // PRIORITY frames are deprecated (RFC 9113 §5.3.2) and publish nothing.
-    for (const bool publish : {false, true}) {
-        auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = publish});
-        received_log log;
-        const auto preface = server_preface();
-        EXPECT_TRUE(server.feed(preface) == ruvia::http2_feed_status::accepted);
-        log.drain(server);
-        log.count_ = 0;
-        std::string priority;
-        append_frame(priority, ruvia::http2_frame_type::priority, 0, 13, priority_payload(5, 19, false));
-        std::string window;
-        append_frame(window, ruvia::http2_frame_type::window_update, 0, 0, window_payload(7));
-        EXPECT_TRUE(server.feed(priority) == ruvia::http2_feed_status::accepted);
-        log.drain(server);
-        EXPECT_TRUE(server.feed(window) == ruvia::http2_feed_status::accepted);
-        log.drain(server);
-        EXPECT_EQ(log.count_, publish ? 1u : 0u);
-        EXPECT_TRUE(!server.connection_error());
     }
 }
 

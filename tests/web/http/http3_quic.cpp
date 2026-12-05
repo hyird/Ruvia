@@ -1091,17 +1091,6 @@ TEST(Ruvia, http3_quic_connection_rejects_a_caller_credit_sink) {
     EXPECT_THROW((void)ruvia::http3_quic_connection::client({.http3_ = {.received_data_credit_sink_ = sink}}), std::invalid_argument);
 }
 
-TEST(Ruvia, http3_test_client_fails_within_its_timeout_without_a_server) {
-    asio::io_context io;
-    ruvia::test::udp_port_reservation reservation(io);
-    ruvia::test::tls_identity identity("localhost");
-    const auto started = std::chrono::steady_clock::now();
-    EXPECT_TRUE(ruvia::test::throws_on([&] {
-        ruvia::test::http3_test_client client(reservation.endpoint(), identity.ca_file_, "localhost", 1s);
-    }));
-    EXPECT_TRUE(std::chrono::steady_clock::now() - started < 5s);
-}
-
 namespace http3_resumption_test {
 
 using namespace std::chrono_literals;

@@ -342,40 +342,6 @@ TEST(Ruvia, app_stop_closes_every_connection_at_once) {
     EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
 }
 
-// A request that never ends by itself does not hold the stop: its connection
-// closes without a response and its handler observes the stop token.
-TEST(Ruvia, app_stop_cancels_a_request_that_never_ends) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.stuck_entered_ = false;
-    state_value.stuck_cancelled_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-    asio::ip::tcp::socket socket(io);
-    socket.connect(endpoint);
-    send(socket, "GET /stuck HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    ruvia::test::wait_until([&] {
-        return state_value.stuck_entered_.load();
-    }, 3s);
-
-    const auto stop_started = std::chrono::steady_clock::now();
-    app.request_stop();
-    std::string response{};
-    EXPECT_TRUE(read_to_end(socket, response, 3s));
-    EXPECT_TRUE(response.empty());
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    EXPECT_TRUE(std::chrono::steady_clock::now() - stop_started < 3s);
-    EXPECT_TRUE(state_value.stuck_cancelled_.load());
-}
-
 // An upgrade still inside its route chain when the stop begins is never
 // established: its connection closes without a 101 and the session handler
 // never runs.

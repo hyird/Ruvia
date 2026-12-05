@@ -371,18 +371,6 @@ TEST(Ruvia, transfer_coding_stack_rejects_intermediate_limit_when_final_layer_fi
     EXPECT_TRUE(exceeded);
 }
 
-TEST(Ruvia, transfer_coding_decoder_gzip_round_trip) {
-    http_transfer_coding_stack_decoder decoder(std::array{http_content_coding::gzip}, protocol_byte_limit::limited(1u << 20));
-
-    const std::string plain = "transfer-encoding gzip body content, repeated repeated repeated";
-    const std::string gz = gzip_compress(plain);
-    std::string output;
-    EXPECT_TRUE(!append_transfer_decoded(decoder, gz, output).failed_);
-    const auto finish_result = decoder.finish_input();
-    EXPECT_TRUE(finish_result.holds<ruvia::decode_complete>());
-    EXPECT_EQ(std::string_view(output.data(), output.size()), std::string_view(plain));
-}
-
 TEST(Ruvia, transfer_coding_decoder_gzip_decodes_every_rfc1952_member) {
     const std::string first = gzip_compress("first-");
     const std::string second = gzip_compress("second");

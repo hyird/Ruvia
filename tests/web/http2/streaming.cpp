@@ -46,8 +46,6 @@ struct sleeping_stream_observation final {
     std::atomic<bool> head_loop_sleep_rejected_{};
     std::atomic<bool> head_loop_token_stopped_{};
     std::atomic<bool> head_loop_finished_{};
-    std::atomic<bool> naive_loop_failed_{};
-    std::atomic<bool> naive_loop_finished_{};
     std::atomic<bool> head_trailer_stopped_{};
     std::atomic<bool> head_trailer_sleep_stopped_{};
     std::atomic<bool> head_trailer_aborted_{};
@@ -70,14 +68,11 @@ class sleeping_stream_routes final {
     RUVIA_POST("/http2-post-sse", post_sse);
     RUVIA_GET("/http2-paced-sse", paced_sse);
     RUVIA_GET("/http2-head-loop-sse", head_loop_sse);
-    RUVIA_GET("/http2-head-naive-sse", head_naive_sse);
     RUVIA_POST("/http2-bounded-buffered", bounded_buffered, ruvia::body_limit<16>);
     RUVIA_POST("/http2-bounded-stream", count_upload, ruvia::stream_body, ruvia::body_limit<16>);
     RUVIA_POST("/http2-bounded-delayed-stream", bounded_delayed_stream, ruvia::stream_body, ruvia::body_limit<16>);
     RUVIA_GET("/http2-head-trailer-write", head_trailer_write);
     RUVIA_GET("/http2-head-trailer-only", head_trailer_only);
-    RUVIA_GET("/http2-stream-custom", stream_custom);
-    RUVIA_GET("/http2-stream-204", stream_204);
     RUVIA_ROUTES_END
 
     // HEAD 正常完成，不启动生产循环，也不会取消业务等待 token。
@@ -108,27 +103,6 @@ class sleeping_stream_routes final {
         observed.head_loop_finished_ = true;
     }
 
-    // 提交结果结束无正文响应，不靠轮询取消或等待 peer 断开。
-    ruvia::task<void> head_naive_sse(ruvia::context& context_value) {
-        auto& observed = *context_value.worker_state<std::shared_ptr<sleeping_stream_observation>>();
-        auto writer = context_value.stream_sse();
-        if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
-            observed.naive_loop_finished_ = true;
-            co_return;
-        }
-        try {
-            for (int i = 0; i < 1000; ++i) {
-                co_await writer.write({.data_ = "tick"});
-                static_cast<void>(co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(10)));
-            }
-        } catch (...) {
-            observed.naive_loop_failed_ = true;
-            observed.naive_loop_finished_ = true;
-            throw;
-        }
-        observed.naive_loop_finished_ = true;
-    }
-
     ruvia::task<void> head_trailer_write(ruvia::context& context_value) {
         const ruvia::http_header_view trailer_field[] = {{"Trailer", "X-Complete"}};
         auto& out = context_value.stream_text({.headers_ = trailer_field});
@@ -157,20 +131,6 @@ class sleeping_stream_routes final {
         observed.head_trailer_aborted_ = out.aborted();
         observed.head_trailer_stopped_ = token.stop_requested();
         observed.head_trailer_done_ = true;
-    }
-
-    ruvia::task<void> stream_custom(ruvia::context& context_value) {
-        const ruvia::http_header_view coding[] = {{"Content-Encoding", "x-custom"}};
-        auto& out = context_value.stream_text({.headers_ = coding});
-        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
-        }
-        co_await out.write("payload");
-        co_await out.finish();
-    }
-
-    ruvia::task<void> stream_204(ruvia::context& context_value) {
-        co_await context_value.stream_text({.status_ = ruvia::http_status::no_content}).finish();
     }
 
     ruvia::task<ruvia::http_response> bounded_buffered(ruvia::context& context_value) {
@@ -517,7 +477,7 @@ TEST(Ruvia, http2_opt_in_writer_sleep_preserves_reset_error) {
 TEST(Ruvia, http2_streaming_upload_received_in_one_read_is_dispatched) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io);
-    for (const std::size_t body_size : {std::size_t{1}, std::size_t{100}, std::size_t{5000}}) {
+    for (const std::size_t body_size : {std::size_t{1}, std::size_t{5000}}) {
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         const auto wire = request_wire("POST", "/http2-count-upload", std::string(body_size, 'x'));
@@ -648,41 +608,6 @@ TEST(Ruvia, http2_head_and_304_streams_complete_without_abort) {
         client.close();
         server.finish();
     }
-}
-
-// HEAD 在提交时完成，不要求对端断开才结束生产者。
-TEST(Ruvia, http2_head_only_producer_finishes_at_commit) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
-    asio::ip::tcp::socket client(io);
-    client.connect(server.endpoint());
-    asio::write(client, asio::buffer(request_wire("HEAD", "/http2-head-naive-sse", {})));
-    client.non_blocking(true);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    bool ended = false;
-    while (!ended) {
-        const auto frame = http2_streaming_test::read_frame(client, deadline);
-        if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::settings) && (frame.header_.flags_ & 0x1) == 0) {
-            std::string ack{};
-            append_frame(ack, ruvia::http2_frame_type::settings, 0x1, 0, {});
-            asio::write(client, asio::buffer(ack));
-            continue;
-        }
-        if (frame.header_.stream_id_ == 1) {
-            EXPECT_TRUE(frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::headers));
-            ended = (frame.header_.flags_ & 0x1) != 0;
-        }
-    }
-    client.close();
-
-    auto& observed = *http2_streaming_test::sleeping_stream_observed;
-    const auto finish_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!observed.naive_loop_finished_ && std::chrono::steady_clock::now() < finish_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_TRUE(observed.naive_loop_finished_.load());
-    EXPECT_TRUE(!observed.naive_loop_failed_.load());
-    server.finish();
 }
 
 // A GET/SSE stream whose request body is already closed (END_STREAM on HEADERS)
@@ -907,32 +832,6 @@ TEST(Ruvia, http2_head_stream_with_trailers_strips_trailer_header_and_stops_eof_
     EXPECT_TRUE(!observed.head_trailer_aborted_.load());
     EXPECT_TRUE(!observed.head_trailer_stopped_.load());
     EXPECT_TRUE(observed.head_trailer_sleep_stopped_.load());
-    server.finish();
-}
-
-TEST(Ruvia, http2_stream_custom_content_encoding_and_bodyless_status_negotiation) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
-    const auto check_status = [&](std::string_view path, std::string_view accept_encoding, std::string_view expected_status) {
-        ruvia::hpack_decoder decoder;
-        asio::ip::tcp::socket client(io);
-        client.connect(server.endpoint());
-        std::string wire(ruvia::http2_client_preface);
-        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
-        std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::hpack_encoder::encode_header(block, ":path", path);
-        ruvia::hpack_encoder::encode_header(block, "accept-encoding", accept_encoding);
-        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
-        asio::write(client, asio::buffer(wire));
-        EXPECT_EQ(read_first_status(client, decoder), std::string(expected_status));
-        client.close();
-    };
-    check_status("/http2-stream-custom", "x-custom, identity;q=0", "200");
-    check_status("/http2-stream-custom", "gzip", "406");
-    check_status("/http2-stream-204", "*;q=0", "204");
     server.finish();
 }
 

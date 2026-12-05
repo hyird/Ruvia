@@ -214,30 +214,7 @@ TEST(RuviaHttpPublicApi, connection_nominations_borrow_original_bytes_and_report
     EXPECT_EQ(bounded.status(), ruvia::http_connection_fields_status::budget_exceeded);
     const std::string oversized(ruvia::http_connection_nominated_fields::max_input_bytes + 1, 'x');
     EXPECT_EQ(ruvia::parse_http_connection_nominated_fields(oversized).status(), ruvia::http_connection_fields_status::budget_exceeded);
-}
-
-TEST(RuviaHttpPublicApi, public_quality_and_media_range_parsers_preserve_wildcards) {
-    EXPECT_EQ(ruvia::parse_http_quality_value("0"), 0);
-    EXPECT_EQ(ruvia::parse_http_quality_value("0."), 0);
-    EXPECT_EQ(ruvia::parse_http_quality_value("0.125"), 125);
-    EXPECT_EQ(ruvia::parse_http_quality_value("1.000"), 1000);
-    for (const auto invalid : {" 0.5", "0.5 ", ".5", "1.001", "0.1234", "-1", "\"0.5\""}) {
-        EXPECT_FALSE(ruvia::parse_http_quality_value(invalid).has_value()) << invalid;
-    }
-    const auto wildcard = ruvia::parse_http_media_range("*/*;q=0.25");
-    ASSERT_TRUE(wildcard.has_value());
-    EXPECT_EQ(wildcard->type_, "*");
-    EXPECT_EQ(wildcard->subtype_, "*");
-    EXPECT_EQ(wildcard->quality_, 250);
-    const auto type = ruvia::parse_http_media_range("Text/*;charset=utf-8;q=0");
-    ASSERT_TRUE(type.has_value());
-    EXPECT_EQ(type->type_, "Text");
-    EXPECT_EQ(type->subtype_, "*");
-    EXPECT_EQ(type->quality_, 0);
-    EXPECT_EQ(type->parameter_count_, 1U);
-    EXPECT_FALSE(ruvia::parse_http_media_range("*/json"));
-    EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=bad"));
-    EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=0.5;q=1"));
+    EXPECT_EQ(ruvia::parse_http_connection_nominated_fields("\"unclosed, close, X-Custom-Hop").status(), ruvia::http_connection_fields_status::invalid);
 }
 
 TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pairs) {

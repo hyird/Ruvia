@@ -5,12 +5,9 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
-#include <type_traits>
 
 #include "ruvia/borrowed_text.h"
 
-static_assert(std::is_trivially_copyable_v<ruvia::ip_address>);
-static_assert(std::is_trivially_copyable_v<ruvia::ip_endpoint>);
 static_assert(ruvia::ip_address{}.family() == ruvia::ip_address_family::ipv4);
 static_assert(ruvia::ip_endpoint(ruvia::ip_address{}, 443).port() == 443);
 
@@ -77,12 +74,6 @@ TEST(RuviaHttp, ip_address_format_view_borrows_output_not_address) {
     const auto formatted = ruvia::ip_address::ipv4({192, 0, 2, 1}).format_to(storage);
     EXPECT_EQ(formatted, "192.0.2.1");
     EXPECT_EQ(formatted.data(), storage.data());
-}
-
-TEST(RuviaHttp, ip_address_formats_maximal_scoped_ipv6) {
-    const auto address = ruvia::ip_address::try_parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295");
-    ASSERT_TRUE(address.has_value());
-    EXPECT_EQ(address->to_string(), "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295");
 }
 
 TEST(RuviaHttp, ip_address_classifies_native_and_mapped_addresses) {

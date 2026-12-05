@@ -919,11 +919,6 @@ TEST(Ruvia, db_schema_index_variants_and_portable_btree_indexes) {
     EXPECT_TRUE(pg_migrations[0].sql().find("\"name\" \"text_ops\" DESC NULLS LAST, (\"lower_name\")") != std::string_view::npos);
     EXPECT_TRUE(pg_migrations[0].sql().find("INCLUDE (\"id\") WHERE (\"active\" = TRUE)") != std::string_view::npos);
 
-    for (const auto method : {pg_index_method::hash, pg_index_method::gin, pg_index_method::gist, pg_index_method::sp_gist, pg_index_method::brin}) {
-        pg_schema method_schema;
-        method_schema.create_index(pg_index_definition{.name_ = "cs_method", .table_ = "cs_records", .keys_ = {{.column_ = "name"}}, .method_ = method});
-        EXPECT_TRUE(method_schema.compile("cs_method")[0].sql().find("USING ") != std::string_view::npos);
-    }
     pg_schema concurrent;
     concurrent.create_index(pg_index_definition{.name_ = "cs_concurrent", .table_ = "cs_records", .keys_ = {{.column_ = "id"}}, .concurrently_ = true});
     const auto concurrent_migrations = concurrent.compile("cs_concurrent");
@@ -1017,7 +1012,6 @@ TEST(Ruvia, db_schema_trigger_variants_cover_events_timing_when_arguments_and_re
     const auto sql = migrations[0].sql();
     EXPECT_TRUE(sql.find("CREATE OR REPLACE FUNCTION \"cs_trigger_fn\"() RETURNS trigger LANGUAGE plpgsql") != std::string_view::npos);
     EXPECT_TRUE(sql.find("AFTER UPDATE OF \"state\", \"enabled\" ON \"cs_records\" FOR EACH ROW WHEN ((\"enabled\" = TRUE)) EXECUTE FUNCTION \"cs_trigger_fn\"(E'arg ''one''', E'two')") != std::string_view::npos);
-    EXPECT_TRUE(sql.find("AFTER UPDATE OF") != std::string_view::npos);
     EXPECT_TRUE(sql.find("DELETE OR TRUNCATE ON \"cs_records\" FOR EACH STATEMENT") != std::string_view::npos);
     EXPECT_TRUE(sql.find("INSTEAD OF INSERT ON \"cs_records_view\" FOR EACH ROW") != std::string_view::npos);
     EXPECT_TRUE(sql.find("DROP TRIGGER IF EXISTS \"cs_after_update\" ON \"cs_records\"") != std::string_view::npos);

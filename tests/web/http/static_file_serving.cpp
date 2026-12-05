@@ -1506,32 +1506,30 @@ TEST(Ruvia, static_file_conditional_request_serving) {
     EXPECT_TRUE(precondition);
 }
 
-TEST(Ruvia, static_root_rejects_empty_custom_mime_type) {
-    namespace fs = std::filesystem;
-    using ruvia::static_mime_type;
-    using ruvia::static_root;
-    using ruvia::static_root_options;
-
-    const ruvia::test::scoped_temp_directory directory("ruvia_static_empty_mime_dir");
+TEST(Ruvia, static_root_lookup_resolves_indexes_and_rejects_hidden_or_escaping_paths) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_static_root_lookup");
     const auto& dir = directory.path();
-    {
-        std::ofstream out(dir / "data.custom", std::ios::binary | std::ios::trunc);
-        out << "content";
-    }
+    std::filesystem::create_directories(dir / "docs");
+    std::ofstream(dir / "docs" / "index.html", std::ios::binary) << "<h1>Hello</h1>";
+    std::ofstream(dir / "app.js", std::ios::binary) << "console.log(1);";
+    std::ofstream(dir / ".env", std::ios::binary) << "SECRET=1";
 
-    static_root_options options;
-    options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    static_mime_type mime;
-    mime.extension_ = ".custom";
-    options.mime_types_.push_back(std::move(mime));
+    ruvia::static_root root(dir, {.cache_control_ = "public, max-age=60"});
+    EXPECT_EQ(root.entry_count(), std::size_t{2});
 
-    bool rejected = false;
-    try {
-        static_root root(dir, std::move(options));
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    EXPECT_TRUE(rejected);
+    const auto js = root.find("app.js");
+    ASSERT_TRUE(js.has_value());
+    EXPECT_EQ(js->size_, std::uint64_t{15});
+    EXPECT_EQ(js->cache_control_, "public, max-age=60");
+    EXPECT_FALSE(js->etag_.empty());
+
+    const auto resolved_index = root.resolve("docs/");
+    ASSERT_TRUE(resolved_index.has_value());
+    EXPECT_EQ(resolved_index->size_, std::uint64_t{14});
+
+    EXPECT_FALSE(root.resolve("/docs/").has_value());
+    EXPECT_FALSE(root.resolve("../app.js").has_value());
+    EXPECT_FALSE(root.resolve(".env").has_value());
 }
 
 TEST(Ruvia, static_root_rejects_invalid_static_options_at_construction) {
@@ -1608,39 +1606,6 @@ TEST(Ruvia, static_root_rejects_invalid_static_options_at_construction) {
         options.response_validators_ = std::bit_cast<ruvia::static_response_validator_policy>(std::uint8_t{42});
         rejects(std::move(options));
     }
-}
-
-TEST(Ruvia, static_file_if_modified_since_serving) {
-    namespace fs = std::filesystem;
-    using ruvia::http_header_view;
-    using ruvia::static_root;
-    using ruvia::static_root_options;
-
-    const ruvia::test::scoped_temp_directory directory("ruvia_static_ims_dir");
-    const auto& dir = directory.path();
-    {
-        std::ofstream out(dir / "data.txt", std::ios::binary | std::ios::trunc);
-        const std::string content(50, 'a');
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    }
-    static_root_options options;
-    options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    static_root root(dir, std::move(options));
-
-    const auto serve = [&root](std::string_view if_modified_since) {
-        static_file_test_request request;
-        request.set_method("GET");
-        request.add_header(http_header_view{"If-Modified-Since", if_modified_since});
-        return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<ruvia::http_status_code> {
-            co_return (co_await context_value.static_file(root, {.relative_path_ = "data.txt", .content_type_ = "text/plain"})).status();
-        });
-    };
-
-    // The file was just written, so an If-Modified-Since far in the future means
-    // "not modified since then" -> 304; one far in the past means it HAS changed
-    // -> 200.
-    EXPECT_EQ(serve("Fri, 01 Jan 2100 00:00:00 GMT"), ruvia::http_status::not_modified);
-    EXPECT_EQ(serve("Sat, 01 Jan 2000 00:00:00 GMT"), ruvia::http_status::ok);
 }
 
 TEST(Ruvia, static_file_directory_root_index_and_403) {

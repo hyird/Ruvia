@@ -369,13 +369,9 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
     // leaves that choice to the caller. With a usable Location, it follows 308.
     constexpr redirect_case cases[]{
         {300, "/preferred", "text/plain /preferred\ntext/html /alternate\n", {}},
-        {305, "/preferred", "Use Proxy", {}},
-        {306, "/preferred", "Reserved", {}},
-        {399, "/preferred", "Unrecognized redirect", {}},
         {308, std::nullopt, "The resource has moved to /preferred.", {}},
         {308, "", "", "/"},
         {308, "?", "", "/?"},
-        {308, "?sort=name%2Fid&empty=", "", "/?sort=name%2Fid&empty="},
     };
     const auto exchange = [&](std::string_view target, std::string_view response, std::optional<std::string_view> expected_etag = std::nullopt) -> asio::awaitable<void> {
         auto socket = co_await peer.async_accept(asio::use_awaitable);

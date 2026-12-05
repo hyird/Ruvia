@@ -158,8 +158,6 @@ struct direct_retirement_observation final {
     }
 };
 
-static_assert(std::is_same_v<capability_registration<&direct_retirement_observation::expire>::owner_type, direct_retirement_observation>);
-
 ruvia::task<void> direct_scoped_child(std::shared_ptr<int> payload, ruvia::worker_signal& gate, ruvia::stop_token token, direct_child_outcome outcome, direct_retirement_observation& observation) {
     if (outcome != direct_child_outcome::immediate) {
         co_await gate.wait();

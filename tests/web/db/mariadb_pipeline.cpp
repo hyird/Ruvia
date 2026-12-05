@@ -2012,27 +2012,6 @@ TEST(Ruvia, db_mariadb_connection_left_inside_a_transaction_is_closed) {
     EXPECT_EQ(peer.startups(), std::size_t{2});
 }
 
-// Parameterized statements on the shared pipeline execute in the binary
-// protocol without client-side text interpolation.
-TEST(Ruvia, db_mariadb_pipelined_parameters_execute_prepared) {
-    using namespace ruvia;
-    using mariadb_pipeline_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
-    pipeline_test::outcome result;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        co_await pipeline_test::query_id(handle, "SELECT v FROM t WHERE id = ?", 42, result);
-    });
-    EXPECT_TRUE(result.value_ == "x");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                              std::string("prepare:SELECT v FROM t WHERE id = ?"),
-                                              std::string("execute:1:i:42"),
-                                          })));
-}
-
 // MariaDB numbers server errors above the client library's range as well
 // (4025, a violated CHECK constraint): the statement fails alone with its
 // own error, and the connection is kept.

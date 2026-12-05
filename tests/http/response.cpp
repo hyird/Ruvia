@@ -24,10 +24,6 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
-#if defined(RUVIA_ENABLE_HTTP2)
-#include "ruvia/http2_connection.h"
-#endif
-
 namespace {
 
 using ruvia::http_header_view;
@@ -120,7 +116,6 @@ TEST(Ruvia, representation_response_plan_resolves_supported_range_outcomes) {
     EXPECT_TRUE(multi.multipart_ranges() != nullptr);
     EXPECT_EQ(multi.status(), ruvia::http_status::partial_content);
     if (const auto* ranges = multi.multipart_ranges()) {
-        static_assert(std::is_same_v<decltype(ranges), const ruvia::http_representation_response_plan::multipart_type*>);
         EXPECT_EQ(ranges->size(), std::size_t{2});
     }
 }
@@ -420,16 +415,6 @@ TEST(Ruvia, representation_response_plan_compares_condition_dates_with_last_modi
     EXPECT_EQ(planned_status("GET", "If-Unmodified-Since", representation_date, later), ruvia::http_status::precondition_failed);
 }
 
-TEST(Ruvia, representation_response_plan_folds_repeated_entity_tag_lines) {
-    auto req = request("GET");
-    add(req, "If-None-Match", R"("v1")");
-    add(req, "If-None-Match", R"("stale")");
-    EXPECT_EQ(ruvia::plan_http_representation_response(req, representation).status(), ruvia::http_status::not_modified);
-
-    // A wildcard If-Match matches any current representation.
-    EXPECT_EQ(planned_status("GET", "If-Match", "*", {.length_ = 10}), ruvia::http_status::ok);
-}
-
 TEST(Ruvia, representation_response_plan_keeps_resolved_values_after_input_lifetimes_end) {
     const auto plan = [] {
         std::string range = "bytes=2-4";
@@ -509,23 +494,6 @@ TEST(Ruvia, representation_response_plan_rejects_unknown_policy) {
     EXPECT_TRUE(threw);
 }
 
-TEST(Ruvia, representation_response_plan_accepts_named_owner_etag_and_evaluates_preconditions) {
-    std::string std_etag(R"("named-etag")");
-    std::string pmr_etag(R"(W/"named-etag")");
-    const ruvia::http_selected_representation_metadata std_metadata{
-        .length_ = 10,
-        .etag_ = std_etag,
-    };
-    const ruvia::http_selected_representation_metadata pmr_metadata{
-        .length_ = 10,
-        .etag_ = pmr_etag,
-    };
-    EXPECT_TRUE(std_metadata.etag_.data() == std_etag.data());
-    EXPECT_TRUE(pmr_metadata.etag_.data() == pmr_etag.data());
-    EXPECT_EQ(planned_status("GET", "If-None-Match", R"("named-etag")", std_metadata), ruvia::http_status::not_modified);
-    EXPECT_EQ(planned_status("GET", "If-None-Match", R"("named-etag")", pmr_metadata), ruvia::http_status::not_modified);
-}
-
 namespace {
 
 using ruvia::http_response;
@@ -565,17 +533,6 @@ TEST(Ruvia, response_header_append_preserves_multiplicity_across_table_spill) {
     response.header("X-Repeated", "replacement");
     EXPECT_EQ(response.headers().size(), std::size_t{8});
     EXPECT_EQ(response.header("X-Repeated"), std::string_view("replacement"));
-}
-
-TEST(Ruvia, response_status_is_version_neutral_code_only) {
-    auto response = make_response();
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-    response.status(ruvia::http_status::not_found);
-    EXPECT_EQ(response.status(), ruvia::http_status::not_found);
-    response.status(ruvia::http_status_code(599));
-    EXPECT_EQ(response.status(), ruvia::http_status_code(599));
-    response.status(ruvia::http_status_code(299));
-    EXPECT_EQ(response.status(), ruvia::http_status_code(299));
 }
 
 TEST(Ruvia, response_header_distinguishes_missing_from_present_empty) {
@@ -626,31 +583,6 @@ TEST(Ruvia, interim_response_head_owns_the_non_switching_1xx_status_space) {
             (void)ruvia::http_interim_response_head(status);
         }));
     }
-}
-
-TEST(Ruvia, response_header_replace_append_and_remove) {
-    auto response = make_response();
-
-    // A plain set replaces: the latest value wins as a single header.
-    response.header("X-Test", "first");
-    response.header("X-Test", "second");
-    EXPECT_EQ(response.header("X-Test"), std::string_view("second"));
-
-    // append emits an additional header line (needed for multi-valued fields
-    // like Set-Cookie).
-    response.header("Set-Cookie", "a=1");
-    response.header("Set-Cookie", "b=2", http_response_header_options{.mode_ = ruvia::http_response_header_mode::append});
-    std::size_t set_cookie_count = 0;
-    for (const auto& header : response.headers()) {
-        if (header.name() == std::string_view("Set-Cookie")) {
-            ++set_cookie_count;
-        }
-    }
-    EXPECT_EQ(set_cookie_count, std::size_t{2});
-
-    // Passing nullopt removes the header entirely.
-    response.remove_header("X-Test");
-    EXPECT_TRUE(!response.header("X-Test").has_value());
 }
 
 TEST(Ruvia, response_header_rejects_invalid_write_mode) {
@@ -1061,76 +993,6 @@ TEST(Ruvia, response_take_headers_preserves_field_storage_and_order) {
     }
 }
 
-#if defined(RUVIA_ENABLE_HTTP2)
-TEST(Ruvia, http2_head_preserves_localized_representation_metadata_without_data) {
-    ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client();
-    auto server = ruvia::http2_connection::server();
-    relay.transfer(client, server);
-    relay.transfer(server, client);
-
-    constexpr std::string_view body = R"({"title":"Bonjour"})";
-    constexpr std::array accept{http_header_view{"Accept-Language", "fr-CA"}};
-    constexpr std::array metadata{
-        http_header_view{"Content-Type", "application/json"},
-        http_header_view{"Content-Language", "fr-CA"},
-        http_header_view{"Content-Location", "/guides/fr-CA.json"},
-        http_header_view{"Vary", "Accept-Language"},
-        http_header_view{"ETag", R"("guide-fr-ca-v3")"},
-    };
-    http_response response;
-    response.body(body);
-    for (const auto& field : metadata) {
-        response.header(field.name(), field.value());
-    }
-
-    // RFC 9110 §9.3.2: HEAD exposes the already available metadata of
-    // the same selected GET representation, but ends at the response head.
-    for (const std::string_view method : {"GET", "HEAD"}) {
-        SCOPED_TRACE(method);
-        const auto opened = client.submit_request_head({.method_ = method, .authority_ = "example.test", .target_ = "/guides", .headers_ = accept});
-        const auto* stream_id = std::get_if<ruvia::http_stream_id>(&opened);
-        ASSERT_NE(stream_id, nullptr);
-        relay.transfer(client, server);
-        const auto incoming = server.next_event();
-        ASSERT_TRUE(incoming && incoming->request_head());
-        const auto request_end = server.next_event();
-        ASSERT_TRUE(request_end && request_end->message_end());
-
-        const auto plan = ruvia::plan_buffered_http_response_write(incoming->request_head()->build_request().known_method(), response);
-        const auto submitted = server.submit_response_head(*stream_id, response, plan);
-        const auto* committed = std::get_if<ruvia::http_buffered_response_write_plan>(&submitted);
-        ASSERT_NE(committed, nullptr);
-        if (committed->send_body()) {
-            const auto data = server.submit_data(*stream_id, response.body(), ruvia::http2_end_stream::end_stream, body.size());
-            ASSERT_EQ(data.status_, ruvia::http_data_submit_status::complete);
-        }
-
-        relay.transfer(server, client);
-        const auto received = client.next_event();
-        ASSERT_TRUE(received && received->response_head());
-        const auto& head = *received->response_head();
-        EXPECT_EQ(head.head().status(), ruvia::http_status::ok);
-        for (const auto& field : metadata) {
-            const auto actual = head.head().unique_header(field.name());
-            EXPECT_EQ(actual.status_, ruvia::unique_lookup_status::found) << field.name();
-            EXPECT_EQ(actual.value_, field.value()) << field.name();
-        }
-
-        EXPECT_EQ(head.stream_ended(), method == "HEAD");
-        if (method == "GET") {
-            const auto data = client.next_event();
-            ASSERT_TRUE(data && data->data());
-            EXPECT_EQ(data->data()->bytes(), body);
-        }
-        const auto end = client.next_event();
-        ASSERT_TRUE(end && end->message_end());
-        EXPECT_EQ(end->message_end()->stream_id(), *stream_id);
-        EXPECT_FALSE(client.next_event());
-    }
-}
-#endif
-
 TEST(Ruvia, response_public_body_owns_its_source) {
     http_response response;
     std::string source_value = "owned copy";
@@ -1197,19 +1059,6 @@ TEST(Ruvia, response_take_body_rejects_file_plan_without_retiring_it) {
     EXPECT_EQ(extracted.data(), storage);
     EXPECT_FALSE(response.has_file_representation());
     EXPECT_TRUE(std::move(response).take_body().empty());
-}
-
-TEST(Ruvia, public_response_file_view_exposes_read_only_descriptor) {
-    const std::filesystem::path path("public-fixture.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({1, 2, 3, 4});
-    const ruvia::http_response_file_view file(path.c_str(), 16, 3, 7, identity);
-
-    EXPECT_TRUE(file.to_path() == path);
-    EXPECT_EQ(file.size(), std::uint64_t{16});
-    EXPECT_EQ(file.offset(), std::uint64_t{3});
-    EXPECT_EQ(file.length(), std::uint64_t{7});
-    EXPECT_TRUE(file.identity().requires_validation());
-    EXPECT_TRUE(file.identity() == identity);
 }
 
 TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_replacement) {
@@ -1446,25 +1295,6 @@ TEST(Ruvia, file_response_adopts_native_path_storage) {
         EXPECT_EQ(file->native_path_c_str(), storage);
         EXPECT_EQ(file->identity(), identity);
         EXPECT_EQ(response.has_multipart_file_body(), multipart);
-    }
-}
-
-TEST(Ruvia, response_file_body_move_preserves_owned_path_and_identity) {
-    http_response source_value;
-    const auto path = std::filesystem::path("moved-response.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({9, 8, 7, 6});
-    source_value.file_body(path.native(), 23, 4, 9, identity);
-
-    http_response target;
-    target = std::move(source_value);
-    const auto file = target.file_body();
-    EXPECT_TRUE(file.has_value());
-    if (file) {
-        EXPECT_TRUE(file->to_path() == path);
-        EXPECT_EQ(file->size(), std::uint64_t{23});
-        EXPECT_EQ(file->offset(), std::uint64_t{4});
-        EXPECT_EQ(file->length(), std::uint64_t{9});
-        EXPECT_TRUE(file->identity() == identity);
     }
 }
 

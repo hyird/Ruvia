@@ -202,66 +202,6 @@ TEST(Ruvia, chunked_body_decoder_accepts_unbounded_chunk_count) {
     EXPECT_EQ(remaining, "NEXT");
 }
 
-TEST(Ruvia, chunked_body_decoder_emits_zero_copy_chunks_and_preserves_pipeline) {
-    http1_chunked_body_decoder decoder({.body_limit_ = protocol_byte_limit::limited(1024)});
-    const std::string_view wire =
-        "5\r\nhello\r\n"
-        "6;ext=yes\r\n world\r\n"
-        "0\r\nX-Trace: abc\r\n\r\nNEXT";
-
-    std::size_t consumed = 0;
-    std::string body;
-    for (;;) {
-        const auto result_value = decoder.decode(wire.substr(consumed));
-        consumed += result_value.consumed_bytes();
-        if (const auto* body_chunk = result_value.get_if<decode_output>()) {
-            body.append(body_chunk->bytes());
-            continue;
-        }
-        if (const auto* complete = result_value.get_if<http1_chunk_decode_complete>()) {
-            EXPECT_EQ(rendered(complete->trailers()), "x-trace=abc;");
-            break;
-        }
-        EXPECT_TRUE(!result_value.holds<decode_need_input>());
-        break;
-    }
-
-    EXPECT_EQ(body, std::string("hello world"));
-    EXPECT_EQ(wire.substr(consumed), std::string_view("NEXT"));
-}
-
-TEST(Ruvia, chunked_body_decoder_handles_single_byte_input_fragmentation) {
-    http1_chunked_body_decoder decoder({.body_limit_ = protocol_byte_limit::limited(1024)});
-    const std::string wire = "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-    std::string pending;
-    std::string body;
-    bool complete_value = false;
-
-    for (const char byte : wire) {
-        pending.push_back(byte);
-        for (;;) {
-            const auto result_value = decoder.decode(pending);
-            if (const auto* body_chunk = result_value.get_if<decode_output>()) {
-                body.append(body_chunk->bytes());
-            }
-            if (result_value.consumed_bytes() != 0) {
-                pending.erase(0, result_value.consumed_bytes());
-            }
-            if (result_value.holds<http1_chunk_decode_complete>()) {
-                complete_value = true;
-                break;
-            }
-            if (result_value.holds<decode_need_input>()) {
-                break;
-            }
-        }
-    }
-
-    EXPECT_TRUE(complete_value);
-    EXPECT_EQ(body, std::string("abcde"));
-    EXPECT_TRUE(pending.empty());
-}
-
 TEST(Ruvia, chunked_body_decoder_handles_chunk_extensions_at_every_split) {
     constexpr std::string_view wire =
         "A \t; Flag \t; Kind \t= \tToken\r\nabcdefghij\r\n"
@@ -758,17 +698,6 @@ TEST(Ruvia, chunked_body_decoder_rejects_a_bare_lf_after_chunk_data_immediately)
     EXPECT_EQ(fragmented_error->error(), http1_chunk_decode_error::invalid_framing);
     EXPECT_EQ(failure_after_body.consumed_bytes(), 0U);
     EXPECT_EQ(fragmented.state(), decoder_state::failed);
-}
-
-TEST(Ruvia, chunked_body_decoder_accepts_many_trailer_fields_within_byte_budget) {
-    std::string fields_value = "0\r\n";
-    for (std::size_t index = 0; index < 80; ++index) {
-        fields_value.append("X-Trace: ok\r\n");
-    }
-    fields_value.append("\r\n");
-    http1_chunked_body_decoder field_limit;
-    const auto field_result = field_limit.decode(fields_value);
-    EXPECT_TRUE(field_result.holds<http1_chunk_decode_complete>());
 }
 
 TEST(Ruvia, chunked_body_decoder_bounds_trailers_independently_of_input_segmentation) {

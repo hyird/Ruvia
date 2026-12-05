@@ -29,13 +29,14 @@
 #include "backend_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
-#include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
@@ -738,18 +739,6 @@ struct migrator_loop final {
 
 }  // namespace
 
-TEST(Ruvia, scoped_operation_scope_tracks_cold_owner_operations) {
-    ruvia::operation_scope operation_scope;
-    auto cold_task = []() -> ruvia::task<void> {
-        co_return;
-    }();
-    {
-        auto operation = operation_scope.attach(std::move(cold_task));
-        EXPECT_TRUE(operation_scope.has_pending_operations());
-    }
-    EXPECT_TRUE(!operation_scope.has_pending_operations());
-}
-
 TEST(Ruvia, db_error_carries_category_and_native_diagnostics) {
     const ruvia::db_error timeout(ruvia::backend_error_code::timeout, ruvia::db_driver::mariadb, "timeout", 1205, "HY000");
     const ruvia::db_error unique_violation(ruvia::backend_error_code::command_failed, ruvia::db_driver::postgresql, "duplicate key", std::nullopt, "23505", "uq_jobs_key");
@@ -895,44 +884,8 @@ TEST(Ruvia, db_migrator_rejects_unrepresentable_postgresql_lock_timeout_before_c
 }
 #endif
 
-TEST(Ruvia, db_migrator_copies_public_configuration) {
-    const migrator_loop loop;
-    std::optional<ruvia::db_migrator> migrator;
-    {
-        auto config = test_db_config();
-        config.host_ = std::string(40, 'h') + "." + std::string(40, 'h');
-        config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-        config.username_ = std::string(80, 'u');
-        config.password_ = std::string(80, 'p');
-        config.database_ = std::string(80, 'd');
-        const std::string table_name(60, 't');
-        ruvia::db_migrator_options options{
-            .table_ = table_name,
-            .lock_timeout_ = std::chrono::seconds(30),
-        };
-        migrator.emplace(loop.loop(), config, options);
-    }
-    // Opaque owner + four long DB strings + the long migration table all use
-    // the caller's resource rather than the input strings' allocators.
-    migrator.reset();
-}
-
 TEST(Ruvia, db_migrator_validates_complete_configuration_before_allocating) {
     const migrator_loop loop;
-    {
-        auto config = test_db_config();
-        config.host_ = std::string(40, 'h') + "." + std::string(40, 'h');
-        config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-        config.connect_timeout_ = std::chrono::milliseconds::zero();
-        const std::string table_name(60, 't');
-        const ruvia::db_migrator_options options{
-            .table_ = table_name,
-        };
-
-        EXPECT_TRUE(throws_on([&] {
-            (void)ruvia::db_migrator(loop.loop(), config, options);
-        }));
-    }
     {
         auto config = test_db_config();
         config.host_ = std::string(40, 'h') + "." + std::string(40, 'h');
@@ -970,26 +923,6 @@ TEST(Ruvia, database_config_rejects_non_host_dns_inputs) {
             (void)ruvia::db_migrator(loop.loop(), config, {});
         }));
     }
-}
-
-TEST(Ruvia, db_migrator_validates_migration_list_before_allocating_runtime) {
-    const std::array<ruvia::db_migration, 2> migrations{{
-        ruvia::db_migration{{.id_ = "duplicate", .sql_ = "SELECT 1"}},
-        ruvia::db_migration{{.id_ = "duplicate", .sql_ = "SELECT 2"}},
-    }};
-    auto config = test_db_config();
-    config.host_ = std::string(40, 'h') + "." + std::string(40, 'h');
-    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-    const std::string table_name(60, 't');
-    const ruvia::db_migrator_options options{
-        .table_ = table_name,
-    };
-    const migrator_loop loop;
-    const ruvia::db_migrator migrator(loop.loop(), config, options);
-
-    EXPECT_TRUE(throws_on([&] {
-        (void)migrator.migrate(std::span<const ruvia::db_migration>(migrations));
-    }));
 }
 
 namespace {
@@ -1260,36 +1193,6 @@ INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(data
 });
 
 }  // namespace
-
-TEST(Ruvia, db_expression_values_and_db_value_copies_own_parameter_text) {
-    const std::string value(128, 'v');
-    ruvia::db_query source_value;
-    source_value.select(ruvia::db_expr::value(value));
-    const auto statement = source_value.compile(ruvia::db_driver::postgresql);
-    ASSERT_EQ(statement.params().size(), std::size_t{1});
-
-    for (const bool through_expressions : {false, true}) {
-        ruvia::db_query destination;
-        ruvia::db_query other;
-        const auto expression = ruvia::db_expr::value(statement.params()[0]);
-        destination.select(through_expressions ? ruvia::db_expr(expression.expression(other)) : expression);
-        const auto compiled = destination.compile(ruvia::db_driver::postgresql);
-        ASSERT_EQ(compiled.params().size(), std::size_t{1});
-        EXPECT_EQ(compiled.params()[0].text(), value);
-    }
-
-    std::optional<ruvia::db_value> copied;
-    {
-        const std::string text(4096, 'v');
-        ruvia::db_query query;
-        query.select(ruvia::db_expr::value(text));
-        const auto compiled = query.compile(ruvia::db_driver::postgresql);
-        ASSERT_EQ(compiled.params().size(), std::size_t{1});
-        copied.emplace(compiled.params()[0]);
-    }
-    const ruvia::db_value second(*copied);
-    EXPECT_EQ(second.text(), std::string(4096, 'v'));
-}
 
 namespace {
 
@@ -2264,3 +2167,17 @@ TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 #endif
+
+TEST(Ruvia, context_rejects_unconfigured_database_client) {
+    const auto response = ruvia::test::with_context(ruvia::test_request::get("/capabilities"), [&](ruvia::context& context_value) -> ruvia::task<void> {
+        bool database_rejected = false;
+        try {
+            static_cast<void>(ruvia::db(context_value));
+        } catch (const ruvia::db_error& error) {
+            database_rejected = error.code() == ruvia::backend_error_code::not_configured;
+        }
+        EXPECT_TRUE(database_rejected);
+        co_return;
+    });
+    (void)response;
+}

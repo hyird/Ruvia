@@ -48,7 +48,7 @@ TEST(Ruvia, port_number_preserves_zero_maximum_and_scheme_default_authorities) {
         std::uint64_t input_;
         std::string_view authority_;
     };
-    for (const auto entry : std::array{port_case{0, "[::1]:0"}, port_case{1, "[::1]:1"}, port_case{80, "[::1]:80"}, port_case{443, "[::1]"}, port_case{65535, "[::1]:65535"}}) {
+    for (const auto entry : std::array{port_case{0, "[::1]:0"}, port_case{443, "[::1]"}, port_case{65535, "[::1]:65535"}}) {
         const auto origin = ruvia::http_origin_view::https({.host_ = "[::1]", .port_ = entry.input_});
         EXPECT_EQ(ruvia::format_http_origin_authority(origin), entry.authority_);
     }

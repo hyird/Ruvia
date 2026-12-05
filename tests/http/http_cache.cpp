@@ -362,6 +362,10 @@ TEST(RuviaHttpPublicApi, vary_names_sort_folded_ascii_and_own_only_distinct_name
     EXPECT_EQ(names[4], "x-cache-variation-namez");
 }
 
+TEST(RuviaHttpPublicApi, vary_wildcard_is_found_past_an_unclosed_quote) {
+    EXPECT_TRUE(ruvia::parse_http_vary("\"unclosed, Accept-Encoding, *").is_wildcard());
+}
+
 TEST(RuviaHttpPublicApi, targeted_cache_control_selects_first_valid_targeted_field) {
     // RFC 9213 §2.1: a targeted field is an SF-Dictionary; the first valid one in priority order wins.
     const auto cdn_cc = ruvia::parse_targeted_cache_control("max-age=60, max-age=300, stale-while-revalidate=45; param=1, no-store=?0, must-revalidate=?1");
@@ -668,14 +672,6 @@ TEST(RuviaHttpPublicApi, cache_control_take_resets_response_freshness) {
     EXPECT_FALSE(second.is_public());
 }
 
-TEST(Ruvia, parse_cache_control_no_store_and_private) {
-    const auto cc = ruvia::parse_cache_control("no-store, private, must-revalidate");
-    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::no_store));
-    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::private_));
-    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::must_revalidate));
-    EXPECT_TRUE(!cc.max_age().has_value());
-}
-
 TEST(Ruvia, parse_cache_control_no_transform_is_bare_and_quote_aware) {
     const auto present = ruvia::parse_cache_control("NO-TRANSFORM");
     EXPECT_TRUE(present.has(ruvia::cache_control_directive::no_transform));
@@ -687,26 +683,12 @@ TEST(Ruvia, parse_cache_control_no_transform_is_bare_and_quote_aware) {
     EXPECT_TRUE(!qualified.has(ruvia::cache_control_directive::no_transform));
 }
 
-TEST(Ruvia, parse_cache_control_quoted_and_case_insensitive_and_unknown) {
-    // Directive names are case-insensitive; a quoted delta-seconds is accepted; unknown ignored.
-    const auto cc = ruvia::parse_cache_control("Max-Age=\"45\" , surrogate-control=foo, No-Cache");
-    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::no_cache));
-    EXPECT_TRUE(cc.max_age().has_value());
-    EXPECT_EQ(*cc.max_age(), std::uint64_t{45});
-}
-
 TEST(Ruvia, parse_cache_control_decodes_quoted_pairs_in_delta_seconds) {
     const auto cc = ruvia::parse_cache_control(R"(max-age="6\0", s-maxage="1\20", stale-while-revalidate="\30", stale-if-error="4\5")");
     EXPECT_EQ(cc.max_age().value_or(0), std::uint64_t{60});
     EXPECT_EQ(cc.s_maxage().value_or(0), std::uint64_t{120});
     EXPECT_EQ(cc.stale_while_revalidate().value_or(0), std::uint64_t{30});
     EXPECT_EQ(cc.stale_if_error().value_or(0), std::uint64_t{45});
-}
-
-TEST(Ruvia, parse_cache_control_rejects_bad_delta_seconds) {
-    const auto cc = ruvia::parse_cache_control("max-age=abc, s-maxage=");
-    EXPECT_TRUE(!cc.max_age().has_value());
-    EXPECT_TRUE(!cc.s_maxage().has_value());
 }
 
 TEST(Ruvia, parse_cache_control_rejects_whitespace_around_equals) {
@@ -1376,20 +1358,6 @@ TEST(RuviaHttpPublicApi, cache_leap_second_counts_toward_validator_strength) {
     EXPECT_EQ(ruvia::match_http_cache_validators(cached, midnight_validator), http_cache_validator_match::weak);
     cached.header("Date", "Sun, 01 Jan 2017 00:01:00 GMT");
     EXPECT_EQ(ruvia::match_http_cache_validators(cached, midnight_validator), http_cache_validator_match::strong);
-}
-
-TEST(RuviaHttpPublicApi, cache_revalidation_matches_mixed_case_last_modified_dates) {
-    ruvia::http_response cached;
-    cached.header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT");
-    cached.header("Date", "SUN, 06 NOV 1994 08:50:37 GMT");
-    cached.header("Cache-Control", "max-age=30");
-    const std::array not_modified{
-        ruvia::http_header_view{"Last-Modified", "sun, 06 nov 1994 08:49:37 gmt"},
-        ruvia::http_header_view{"Cache-Control", "max-age=120"},
-    };
-    EXPECT_EQ(ruvia::match_http_cache_validators(cached, not_modified), ruvia::http_cache_validator_match::strong);
-    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, not_modified));
-    EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 120U);
 }
 
 TEST(RuviaHttpPublicApi, cache_etag_weakening_accepts_field_boundary_whitespace) {

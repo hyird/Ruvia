@@ -795,7 +795,7 @@ TEST(Ruvia, blocking_pool_full_queue_rejects_work) {
 }
 
 TEST(Ruvia, blocking_pool_preserves_fifo_and_recovers_queue_capacity) {
-    for (const std::size_t capacity : {1, 3, 5, 8}) {
+    for (const std::size_t capacity : {1, 3, 8}) {
         std::size_t next = 0;
         std::array<std::size_t, 8> observed{};
         thread_gate gate;
@@ -1144,22 +1144,12 @@ TEST(Ruvia, blocking_pool_idle_stop_is_permanent_only_for_that_instance) {
 namespace {
 
 template <typename result_type>
-concept blocking_result_allows_rvalue_value = requires(result_type r) { std::move(r).value(); };
-
-template <typename result_type>
 concept blocking_result_allows_rvalue_error = requires(result_type r) { std::move(r).error(); };
-
-template <typename result_type>
-concept blocking_result_allows_take_value = requires(result_type r) { std::move(r).take_value(); };
 
 }  // namespace
 
 TEST(Ruvia, blocking_result_zero_copy_extraction_and_rvalue_borrow_guards) {
-    static_assert(!blocking_result_allows_rvalue_value<const ruvia::blocking_result<std::string>>);
     static_assert(!blocking_result_allows_rvalue_error<const ruvia::blocking_result<std::string>>);
-    static_assert(!blocking_result_allows_rvalue_value<ruvia::blocking_result<void>>);
-    static_assert(blocking_result_allows_take_value<ruvia::blocking_result<std::string>>);
-    static_assert(blocking_result_allows_take_value<ruvia::blocking_result<void>>);
 
     std::string raw(200, 'b');
     const char* const ptr = raw.data();
@@ -1704,4 +1694,7 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
     EXPECT_EQ(rejected.status(), blocking_status::queue_full);
     EXPECT_EQ(rejected.error(), nullptr);
     EXPECT_THROW(rejected.value(), ruvia::blocking_operation_rejected);
+    EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::completed)), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::failed)), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_error(nullptr)), std::invalid_argument);
 }

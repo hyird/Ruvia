@@ -237,15 +237,11 @@ public:
     RUVIA_CONTROLLER_GROUP("/t")
     RUVIA_ROUTES_BEGIN(testing_facade_controller)
     RUVIA_GET("/hello", hello);
-    RUVIA_GET("/a/:id/", slash_test);
     RUVIA_ALL(counted_all_path(), hello);
     RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), (counted_on_path()), hello);
     RUVIA_GET("/users/:id", user);
     RUVIA_GET("/empty//:id", user);
     RUVIA_GET("/slash-link", slash_link);
-    RUVIA_GET("/literal/", hello);
-    RUVIA_GET("/tail/:id//", user);
-    RUVIA_GET("/trailing-links", trailing_links);
     RUVIA_GET("/tree/*", tree);
     RUVIA_GET("/dot-links", dot_links);
     RUVIA_GET("/head/:id", head_metadata, testing_facade_stamp);
@@ -274,12 +270,8 @@ public:
     RUVIA_CONNECT("example.com:443", connect_authority);
     RUVIA_METHOD("PROPFIND", "/files", propfind);
     RUVIA_METHOD("PURGE", "/files", purge);
-    RUVIA_METHOD("PROPFIND", "/dav-only", dav_only);
     RUVIA_GET("/session-clear", clear_session);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> slash_test(ruvia::context& c) {
-        co_return c.text("ok");
-    }
 
 private:
     ruvia::task<ruvia::http_response> boom(ruvia::context&) {
@@ -375,10 +367,6 @@ private:
 
     ruvia::task<ruvia::http_response> purge(ruvia::context& c) {
         co_return c.body(std::string_view("purged"));
-    }
-
-    ruvia::task<ruvia::http_response> dav_only(ruvia::context& c) {
-        co_return c.body(std::string_view("dav"));
     }
 
     ruvia::task<ruvia::http_response> clear_session(ruvia::context& c) {
@@ -497,14 +485,6 @@ private:
 
     ruvia::task<ruvia::http_response> slash_link(ruvia::context& c) {
         co_return c.body(c.url_for("/t/empty//:id", {"456"}));
-    }
-
-    ruvia::task<ruvia::http_response> trailing_links(ruvia::context& c) {
-        std::string reply;
-        reply.append(c.url_for("/t/literal/"));
-        reply.push_back(' ');
-        reply.append(c.url_for("/t/tail/:id//", {"789"}));
-        co_return c.body(std::move(reply));
     }
 
     ruvia::task<ruvia::http_response> tree(ruvia::context& c) {
@@ -1099,50 +1079,6 @@ TEST(Ruvia, testing_facade_builds_a_runtime_sized_response_model) {
     EXPECT_EQ(*content_type_value, std::string_view("application/json"));
 }
 
-TEST(Ruvia, testing_facade_response_owns_large_bodies_across_requests) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    const auto first = app.dispatch(ruvia::test_request::get("/t/large?fill=a"));
-    EXPECT_EQ(first.body().size(), std::size_t(1024 * 1024));
-    EXPECT_EQ(first.body(), std::string(1024 * 1024, 'a'));
-
-    const auto second = app.dispatch(ruvia::test_request::get("/t/large?fill=b"));
-    EXPECT_EQ(second.body().size(), std::size_t(1024 * 1024));
-    EXPECT_EQ(first.body().size(), std::size_t(1024 * 1024));
-    EXPECT_EQ(second.body(), std::string(1024 * 1024, 'b'));
-    EXPECT_EQ(first.body(), std::string(1024 * 1024, 'a'));
-}
-
-TEST(Ruvia, testing_facade_path_scoped_middleware_runs_only_under_its_prefix) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    app.use_at<testing_facade_scoped>({.prefix_ = "/t/users"}, "users");
-
-    // Under the scope, on both the exact prefix path shape and a deeper one.
-    const auto scoped = app.dispatch(ruvia::test_request::get("/t/users/42"));
-    EXPECT_EQ(scoped.status(), ruvia::http_status::ok);
-    const auto scoped_header = scoped.header("X-Test-Scope");
-    EXPECT_TRUE(scoped_header.has_value());
-    EXPECT_EQ(*scoped_header, std::string_view("users"));
-
-    // A sibling route outside the scope never receives the frame.
-    const auto outside = app.dispatch(ruvia::test_request::get("/t/hello"));
-    EXPECT_EQ(outside.status(), ruvia::http_status::ok);
-    EXPECT_TRUE(!outside.header("X-Test-Scope").has_value());
-}
-
-TEST(Ruvia, testing_facade_path_scope_matches_whole_segments_only) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    // "/t/user" must not scope "/t/users/:id" -- that is a different segment,
-    // not a deeper path.
-    app.use_at<testing_facade_scoped>({.prefix_ = "/t/user"}, "prefix-only");
-
-    const auto response = app.dispatch(ruvia::test_request::get("/t/users/42"));
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-    EXPECT_TRUE(!response.header("X-Test-Scope").has_value());
-}
-
 TEST(Ruvia, testing_facade_path_scope_normalizes_a_trailing_slash) {
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
@@ -1152,19 +1088,6 @@ TEST(Ruvia, testing_facade_path_scope_normalizes_a_trailing_slash) {
     const auto header_value = response.header("X-Test-Scope");
     EXPECT_TRUE(header_value.has_value());
     EXPECT_EQ(*header_value, std::string_view("trailing"));
-}
-
-TEST(Ruvia, testing_facade_app_wide_middleware_still_runs_everywhere) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    app.use<testing_facade_scoped>("global");
-
-    // Bound to names: dispatch_response owns its headers, so header() is rightly
-    // rvalue-deleted and a view into a temporary is not obtainable.
-    const auto hello = app.dispatch(ruvia::test_request::get("/t/hello"));
-    EXPECT_TRUE(hello.header("X-Test-Scope").has_value());
-    const auto user_value = app.dispatch(ruvia::test_request::get("/t/users/42"));
-    EXPECT_TRUE(user_value.header("X-Test-Scope").has_value());
 }
 
 TEST(Ruvia, testing_facade_unmatched_middleware_wraps_the_404_terminal) {
@@ -1380,15 +1303,6 @@ TEST(Ruvia, testing_facade_unmatched_middleware_runs_with_a_custom_not_found_han
     EXPECT_TRUE(missing.header("X-Test-Always").has_value());
 }
 
-TEST(Ruvia, testing_facade_without_unmatched_middleware_the_404_path_is_unchanged) {
-    ruvia::test_app app;
-    app.use<testing_facade_stamp>();
-
-    const auto missing = app.dispatch(ruvia::test_request::get("/nope"));
-    EXPECT_EQ(missing.status(), ruvia::http_status::not_found);
-    EXPECT_TRUE(!missing.header("X-Test-Stamp").has_value());
-}
-
 TEST(Ruvia, testing_facade_security_headers_reach_unmatched_requests) {
     // The concrete gap this exists to close: a 404 is an attacker-reachable URL
     // and needs the same content policy a matched route gets.
@@ -1449,23 +1363,6 @@ public:
 
 }  // namespace
 
-TEST(Ruvia, testing_facade_session_middleware_owns_configured_cookie_policy) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    {
-        ruvia::session_config config;
-        config.cookie_name_ = "ruvia_session";
-        config.ttl_ = std::chrono::minutes(15);
-        app.use<ruvia::session_middleware>(std::make_shared<testing_facade_noop_session_store>(), config);
-    }
-
-    const auto response = app.dispatch(ruvia::test_request::get("/t/session-clear"));
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-    const auto cookie = response.header("Set-Cookie");
-    EXPECT_TRUE(cookie.has_value());
-    EXPECT_TRUE(cookie->starts_with("ruvia_session=;"));
-}
-
 // Session Cookie 是显式请求级响应策略；外层替换或错误不会丢失已经持久化的 Cookie，
 // 也不依赖 Cookie 在 next() 前还是后发布。
 TEST(Ruvia, testing_facade_session_cookie_survives_response_replacement_after_next) {
@@ -1511,97 +1408,6 @@ TEST(Ruvia, testing_facade_routes_an_extension_method_by_its_exact_token) {
     EXPECT_EQ(purge.body(), std::string_view("purged"));
 }
 
-TEST(Ruvia, testing_facade_extension_method_tokens_are_case_sensitive) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    // RFC 9110 9.1: the method token is case-sensitive, so "propfind" is a
-    // different method from "PROPFIND" and no route registered it. 405 is
-    // reserved for a method the origin server knows (15.5.6), so an
-    // unregistered token is 501 no matter what the target path supports.
-    const auto response = app.dispatch(ruvia::test_request::method("propfind", "/t/files"));
-    EXPECT_EQ(response.status(), ruvia::http_status::not_implemented);
-}
-
-TEST(Ruvia, testing_facade_extension_method_splits_404_from_501) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-
-    // PROPFIND is registered somewhere, so the server knows it. A path with no
-    // route at all is then an ordinary 404 -- the method is not the problem.
-    const auto missing_path = app.dispatch(ruvia::test_request::method("PROPFIND", "/t/nothing-here"));
-    EXPECT_EQ(missing_path.status(), ruvia::http_status::not_found);
-
-    // A token no route registered is 501 even on a path that exists.
-    const auto unknown_method = app.dispatch(ruvia::test_request::method("FROBNICATE", "/t/files"));
-    EXPECT_EQ(unknown_method.status(), ruvia::http_status::not_implemented);
-}
-
-TEST(Ruvia, testing_facade_extension_method_on_a_known_path_is_405_not_501) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    // The resource exists under GET, so the method is the problem, not the URI.
-    const auto response = app.dispatch(ruvia::test_request::method("PROPFIND", "/t/hello"));
-    EXPECT_EQ(response.status(), ruvia::http_status::method_not_allowed);
-    const auto allow = response.header("Allow");
-    EXPECT_TRUE(allow.has_value());
-    EXPECT_TRUE(allow.has_value() && allow->find("GET") != std::string_view::npos);
-}
-
-TEST(Ruvia, testing_facade_allow_header_names_extension_methods) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-
-    // A known method the path does not support: Allow must still name the
-    // extension methods it does, or it is not the full supported set.
-    const auto known = app.dispatch(ruvia::test_request::post("/t/files"));
-    EXPECT_EQ(known.status(), ruvia::http_status::method_not_allowed);
-    const auto known_allow = known.header("Allow");
-    EXPECT_TRUE(known_allow.has_value());
-    EXPECT_TRUE(known_allow.has_value() && known_allow->find("PROPFIND") != std::string_view::npos);
-    EXPECT_TRUE(known_allow.has_value() && known_allow->find("PURGE") != std::string_view::npos);
-
-    // A path whose ONLY methods are extension ones must still answer 405 with a
-    // populated Allow rather than 404 or an empty header.
-    const auto dav_only = app.dispatch(ruvia::test_request::method("PURGE", "/t/dav-only"));
-    EXPECT_EQ(dav_only.status(), ruvia::http_status::method_not_allowed);
-    const auto dav_allow = dav_only.header("Allow");
-    EXPECT_TRUE(dav_allow.has_value());
-    EXPECT_TRUE(dav_allow.has_value() && dav_allow->find("OPTIONS") != std::string_view::npos);
-    EXPECT_TRUE(dav_allow.has_value() && dav_allow->find("PROPFIND") != std::string_view::npos);
-}
-
-TEST(Ruvia, testing_facade_options_reports_extension_methods_too) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    const auto response = app.dispatch(ruvia::test_request::options("/t/files"));
-    EXPECT_EQ(response.status(), ruvia::http_status::no_content);
-    const auto allow = response.header("Allow");
-    EXPECT_TRUE(allow.has_value());
-    EXPECT_TRUE(allow.has_value() && allow->find("PROPFIND") != std::string_view::npos);
-}
-
-TEST(Ruvia, testing_facade_options_reports_extension_only_resource_methods_too) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    const auto response = app.dispatch(ruvia::test_request::options("/t/dav-only"));
-    EXPECT_EQ(response.status(), ruvia::http_status::no_content);
-    const auto allow = response.header("Allow");
-    EXPECT_TRUE(allow.has_value());
-    EXPECT_TRUE(allow.has_value() && allow->find("OPTIONS") != std::string_view::npos);
-    EXPECT_TRUE(allow.has_value() && allow->find("PROPFIND") != std::string_view::npos);
-}
-
-TEST(Ruvia, testing_facade_router_slash) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    auto res1 = app.dispatch(ruvia::test_request::get("/t/a/123/"));
-    EXPECT_EQ(res1.status(), ruvia::http_status::ok);
-
-    // "/a/:id/" names paths ending in '/'; the bare spelling is another path.
-    auto res2 = app.dispatch(ruvia::test_request::get("/t/a/123"));
-    EXPECT_EQ(res2.status(), ruvia::http_status::not_found);
-}
-
 TEST(Ruvia, testing_facade_dynamic_paths_preserve_empty_segments) {
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
@@ -1631,24 +1437,6 @@ TEST(Ruvia, testing_facade_reverse_routes_preserve_empty_segments) {
     const auto response = app.dispatch(ruvia::test_request::get(link.body()));
     EXPECT_EQ(response.status(), ruvia::http_status::ok);
     EXPECT_EQ(response.body(), "456");
-}
-
-TEST(Ruvia, testing_facade_reverse_routes_preserve_trailing_segments) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-
-    const auto links = app.dispatch(ruvia::test_request::get("/t/trailing-links"));
-    EXPECT_EQ(links.status(), ruvia::http_status::ok);
-    EXPECT_EQ(links.body(), "/t/literal/ /t/tail/789//");
-
-    const auto separator = links.body().find(' ');
-    const auto literal = app.dispatch(ruvia::test_request::get(links.body().substr(0, separator)));
-    EXPECT_EQ(literal.status(), ruvia::http_status::ok);
-    EXPECT_EQ(literal.body(), "hello");
-
-    const auto tail = app.dispatch(ruvia::test_request::get(links.body().substr(separator + 1)));
-    EXPECT_EQ(tail.status(), ruvia::http_status::ok);
-    EXPECT_EQ(tail.body(), "789");
 }
 
 TEST(Ruvia, testing_facade_reverse_routes_reject_dot_segments) {

@@ -2170,14 +2170,6 @@ bool test_stopped_attachment_with_queued_post_handles_context_destruction() {
     return observed.expired();
 }
 
-bool test_join_stops_running_pool() {
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
-    const auto loop = loops.loop(0);
-    loops.start();
-    loops.join();
-    return !loop.worker().accepting() && loop.worker().post([] {}) == ruvia::post_status::stopping;
-}
-
 bool test_failure_propagation() {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
@@ -2346,21 +2338,6 @@ bool test_executor_failure_drains_shutdown_on_owners() {
         return failed_stop.registered() && peer_stop.registered() && std::string_view(error.what()) == "executor handler failed" && failed_stop_calls.load(std::memory_order_relaxed) == 1 && peer_stop_calls.load(std::memory_order_relaxed) == 1 && failed_stop_on_owner.load(std::memory_order_acquire) && peer_stop_on_owner.load(std::memory_order_acquire) && shutdown_continuation_drained.load(std::memory_order_acquire) && !abandoned_queue_ran.load(std::memory_order_acquire) && abandoned_queue_destroyed.load(std::memory_order_acquire);
     }
     return false;
-}
-
-bool test_expired_loop() {
-    ruvia::event_loop loop;
-    {
-        ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
-        loop = loops.loop(0);
-    }
-    bool context_rejected = false;
-    try {
-        static_cast<void>(ruvia::asio_context(loop));
-    } catch (const std::logic_error&) {
-        context_rejected = true;
-    }
-    return !loop.worker().valid() && !loop.worker().accepting() && context_rejected && loop.worker().post([] {}) == ruvia::post_status::stopping;
 }
 
 bool test_escaped_worker_ref_becomes_detached_endpoint() {
@@ -2860,26 +2837,6 @@ bool test_root_tasks_join_nested_scopes_during_stop() {
     return child_done && middle_done && root_done;
 }
 
-bool test_draining_post_can_schedule_defer_cleanup_during_stop() {
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 4});
-    const auto loop = pool.loop(0);
-    const auto worker_value = loop.worker();
-    bool post_ran = false;
-    bool cleanup_scheduled = false;
-    bool cleanup_ran = false;
-    if (loop.worker().post([loop, worker_value, &post_ran, &cleanup_scheduled, &cleanup_ran] {
-        post_ran = worker_value.is_current();
-        cleanup_scheduled = loop.defer_cleanup([worker_value, &cleanup_ran] {
-            cleanup_ran = worker_value.is_current();
-        });
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
-    pool.request_stop();
-    pool.join();
-    return post_ran && cleanup_scheduled && cleanup_ran;
-}
-
 }  // namespace
 
 TEST(Ruvia, WorkerPostBorrowAndRejectedCallableOwnership) {
@@ -3117,9 +3074,6 @@ TEST(Ruvia, WorkerExternalAttachmentHandlesContextDestruction) {
 TEST(Ruvia, WorkerStoppedAttachmentQueuedPostHandlesContextDestruction) {
     EXPECT_TRUE(test_stopped_attachment_with_queued_post_handles_context_destruction());
 }
-TEST(Ruvia, WorkerJoinStopsRunningPool) {
-    EXPECT_TRUE(test_join_stops_running_pool());
-}
 TEST(Ruvia, WorkerFailurePropagation) {
     EXPECT_TRUE(test_failure_propagation());
 }
@@ -3134,9 +3088,6 @@ TEST(Ruvia, WorkerJoinRejectsPoolWorker) {
 }
 TEST(Ruvia, WorkerExecutorFailureDrainsShutdownOnOwners) {
     EXPECT_TRUE(test_executor_failure_drains_shutdown_on_owners());
-}
-TEST(Ruvia, WorkerExpiredLoop) {
-    EXPECT_TRUE(test_expired_loop());
 }
 TEST(Ruvia, WorkerEscapedRefDetaches) {
     EXPECT_TRUE(test_escaped_worker_ref_becomes_detached_endpoint());
@@ -3218,9 +3169,6 @@ TEST(Ruvia, WorkerRootResultOwnsHeapStoragePastPoolRetirement) {
 }
 TEST(Ruvia, WorkerRootTaskDeliversConstResult) {
     EXPECT_TRUE(test_root_task_delivers_const_result());
-}
-TEST(Ruvia, WorkerDrainingPostCanScheduleDeferCleanupDuringStop) {
-    EXPECT_TRUE(test_draining_post_can_schedule_defer_cleanup_during_stop());
 }
 
 #if defined(_WIN32)

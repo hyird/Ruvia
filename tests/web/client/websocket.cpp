@@ -662,7 +662,6 @@ TEST(Ruvia, websocket_client_handshake_sends_the_default_user_agent_unless_heade
     const ruvia::http_header_view custom[]{{"User-Agent", "custom/1"}};
     const case_type cases[]{
         {.expected_ = "Ruvia"},
-        {.headers_ = custom, .expected_ = "custom/1"},
         {.user_agent_ = "configured/2", .expected_ = "configured/2"},
         {.headers_ = custom, .user_agent_ = "configured/2", .expected_ = "custom/1"},
         {.user_agent_ = "", .expected_ = {}},

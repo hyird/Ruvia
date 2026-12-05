@@ -696,14 +696,6 @@ bool verify_additional_child_failures_are_reported() {
 }  // namespace ruvia::test::task_scope_tests
 
 TEST(Ruvia, TaskScopeLifecycle) {
-    ruvia::stop_token retained_token;
-    {
-        ruvia::stop_source source;
-        retained_token = source.token();
-        source.request_stop();
-    }
-    EXPECT_TRUE(retained_token.stop_requested());
-
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();

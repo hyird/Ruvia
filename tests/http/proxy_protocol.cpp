@@ -182,11 +182,6 @@ void expect_byte_by_byte(std::string_view input, check_type check) {
 
 }  // namespace
 
-TEST(Ruvia, proxy_protocol_v1_tcp4_yields_endpoints) {
-    proxy_protocol_parser parser;
-    expect_v1_tcp4(parse_whole(parser, v1_tcp4));
-}
-
 TEST(Ruvia, proxy_protocol_v1_tcp6_yields_endpoints) {
     proxy_protocol_parser parser;
     const auto& header = parse_whole(parser, "PROXY TCP6 2001:db8::1 ::ffff:192.0.2.1 0 65535\r\n");
@@ -221,12 +216,6 @@ TEST(Ruvia, proxy_protocol_v1_unknown_keeps_real_endpoints) {
         EXPECT_FALSE(header.destination());
         EXPECT_TRUE(header.tlvs().empty());
     }
-}
-
-TEST(Ruvia, proxy_protocol_v2_proxy_inet_exposes_tlvs_in_wire_order) {
-    proxy_protocol_parser parser;
-    const auto input = v2_inet_with_tlvs();
-    expect_v2_inet_with_tlvs(parse_whole(parser, input));
 }
 
 TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
@@ -342,44 +331,6 @@ TEST(Ruvia, proxy_protocol_byte_by_byte) {
     expect_byte_by_byte(v1_tcp4, expect_v1_tcp4);
     const auto input = v2_inet_with_tlvs();
     expect_byte_by_byte(input, expect_v2_inet_with_tlvs);
-}
-
-TEST(Ruvia, proxy_protocol_consumed_bytes_exclude_payload) {
-    {
-        proxy_protocol_parser parser;
-        const auto input = std::string(v1_tcp4) + std::string(http_request_line);
-        const auto result = parser.parse(wire(input));
-        EXPECT_TRUE(result.holds<decode_complete>());
-        EXPECT_EQ(result.consumed_bytes(), v1_tcp4.size());
-        expect_v1_tcp4(parser.header());
-    }
-    {
-        // The CR of the CRLF ends one chunk; the LF and the payload follow.
-        proxy_protocol_parser parser;
-        const auto first = parser.parse(wire(v1_tcp4.substr(0, v1_tcp4.size() - 1)));
-        EXPECT_FALSE(first.holds<decode_complete>());
-        const auto rest = std::string("\n") + std::string(http_request_line);
-        const auto second = parser.parse(wire(rest));
-        EXPECT_TRUE(second.holds<decode_complete>());
-        EXPECT_EQ(second.consumed_bytes(), 1U);
-    }
-    {
-        proxy_protocol_parser parser;
-        const auto header = v2_inet_with_tlvs();
-        const auto input = header + std::string(http_request_line);
-        const auto result = parser.parse(wire(input));
-        EXPECT_TRUE(result.holds<decode_complete>());
-        EXPECT_EQ(result.consumed_bytes(), header.size());
-        expect_v2_inet_with_tlvs(parser.header());
-    }
-    {
-        // A zero-length v2 header ends with its fixed part.
-        proxy_protocol_parser parser;
-        const auto input = v2_header(0x20, 0x00, "") + std::string(http_request_line);
-        const auto result = parser.parse(wire(input));
-        EXPECT_TRUE(result.holds<decode_complete>());
-        EXPECT_EQ(result.consumed_bytes(), 16U);
-    }
 }
 
 TEST(Ruvia, proxy_protocol_rejects_invalid_signature_immediately) {

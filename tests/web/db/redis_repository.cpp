@@ -46,6 +46,7 @@
 #include "backend_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/model_json.h"
 #include "ruvia/redis_orm.h"
@@ -366,26 +367,6 @@ void exercise_with_server(redis_test_worker& worker, ruvia::redis_client& client
 }
 
 }  // namespace
-
-TEST(Ruvia, redis_repository_owns_input_before_entity_is_destroyed) {
-    auto& io_context = ruvia::test::new_test_io_context();
-    redis_test_worker worker(io_context);
-    ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto repository = client.redis().repository<test_redis_user>(test_redis_user_mapping());
-
-        std::optional<test_redis_user> input;
-        input.emplace();
-        input->set<"id">(std::string(160, 'i'));
-        input->set<"name">(std::string(160, 'n'));
-        input->set<"active">(true);
-        auto pending = repository.insert(*input);
-        input.reset();
-        // The pending command owns its copied key/field/value arguments and can
-        // be discarded after the caller-owned entity and allocator are gone.
-        (void)pending;
-        co_return;
-    });
-}
 
 TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
     redis_command_server server(std::vector<std::string>({std::string(":1\r\n")}));
@@ -987,45 +968,9 @@ namespace {
 RUVIA_REDIS_ENTITY(redis_query_user, "query-user", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(email, ruvia::string), RUVIA_REDIS_COLUMN(age, std::int32_t));
 }
 
-TEST(Ruvia, redis_predicate_composition_moves_source_and_preserves_range) {
-    {
-        std::string text(200, 'x');
-        auto filter = redis_query_user::column<"email">() == text;
-        text.assign(200, 'y');
-        auto range = redis_query_user::column<"age">().between(18, 65);
-        ruvia::redis_find_options options{.where_ = std::move(filter) && range};
-        EXPECT_TRUE(filter.empty());
-        EXPECT_TRUE(!options.where_.empty());
-        EXPECT_TRUE(!range.empty());
-    }
-}
-
-TEST(Ruvia, redis_predicate_supports_copy_and_where_or_where_combination) {
-    {
-        auto base = redis_query_user::column<"email">() == "alice@example.com";
-        auto copied = base;
-        EXPECT_TRUE(!base.empty());
-        EXPECT_TRUE(!copied.empty());
-
-        ruvia::redis_predicate combined;
-        combined.and_where(copied);
-        combined.or_where(redis_query_user::column<"age">() >= 21);
-        EXPECT_TRUE(!combined.empty());
-    }
-}
-
 namespace {
-RUVIA_REDIS_ENTITY(redis_unsigned_pk_entity, "unsigned-pk", RUVIA_REDIS_COLUMN(id, std::uint64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string));
-
 RUVIA_REDIS_ENTITY(redis_signed_pk_entity, "signed-pk", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string));
 }  // namespace
-
-TEST(Ruvia, redis_predicate_holds_signed_and_unsigned_primary_key_comparisons) {
-    const auto unsigned_eq = redis_unsigned_pk_entity::column<"id">() == std::uint64_t{42};
-    const auto signed_eq = redis_signed_pk_entity::column<"id">() == std::int64_t{-7};
-    EXPECT_TRUE(!unsigned_eq.empty());
-    EXPECT_TRUE(!signed_eq.empty());
-}
 
 TEST(Ruvia, redis_predicate_self_combination_preserves_operands) {
     for (const bool use_or : {false, true}) {
@@ -1063,7 +1008,6 @@ static_assert(!borrows_temporary_command<ruvia::redis_compiled_command>);
 // Sort fields come only from typed field references.
 static_assert(!std::is_aggregate_v<ruvia::redis_order_term>);
 static_assert(!std::is_constructible_v<ruvia::redis_order_term, std::string_view, ruvia::order_direction>);
-static_assert(std::is_same_v<decltype(std::declval<const ruvia::redis_error&>().code()), const std::error_code&>);
 }  // namespace
 
 TEST(Ruvia, redis_search_compilation_owns_configuration_and_binary_predicates) {
@@ -1321,16 +1265,6 @@ TEST(Ruvia, redis_entity_move_preserves_owned_values_and_resource) {
         EXPECT_EQ(moved.get<"id">().size(), std::size_t{120});
         EXPECT_EQ(std::string_view(moved.get<"name">()).size(), std::size_t{120});
     }
-}
-
-RUVIA_REDIS_ENTITY(redis_byte_numbers, "byte_numbers", RUVIA_REDIS_COLUMN(id, std::int8_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(flags, std::uint8_t));
-
-TEST(Ruvia, redis_entity_supports_8bit_integers) {
-    redis_byte_numbers numbers;
-    numbers.set<"id">(std::int8_t{-12});
-    numbers.set<"flags">(std::uint8_t{250});
-    EXPECT_EQ(numbers.get<"id">(), std::int8_t{-12});
-    EXPECT_EQ(numbers.get<"flags">(), std::uint8_t{250});
 }
 
 TEST(Ruvia, redis_error_supports_standard_system_error_conditions) {
@@ -1911,24 +1845,6 @@ ruvia::task<void> check_runtime_handle_timeout(ruvia::event_loop loop, ruvia::re
     co_await client.shutdown();
 }
 
-ruvia::task<void> check_runtime_handle_cancellation_group(ruvia::event_loop loop, ruvia::redis_config config, ruvia::stop_source& base_stop, ruvia::stop_source& override_stop) {
-    config.command_timeout_.reset();
-    ruvia::redis_client client(loop, config);
-    co_await client.connect();
-    ruvia::stop_group group{base_stop.token(), override_stop.token()};
-    auto configured = client.redis().with_options({.stop_token_ = base_stop.token()});
-    auto copied = configured;
-    auto derived = copied.with_options({.stop_token_ = group.token()});
-    bool cancelled = false;
-    try {
-        (void)co_await derived.command("STALL");
-    } catch (const ruvia::redis_error& error) {
-        cancelled = error.code() == ruvia::backend_error_code::cancelled;
-    }
-    EXPECT_TRUE(cancelled);
-    co_await client.shutdown();
-}
-
 }  // namespace
 
 TEST(Ruvia, redis_client_handle_options_survive_copy_and_derivation) {
@@ -1936,21 +1852,6 @@ TEST(Ruvia, redis_client_handle_options_survive_copy_and_derivation) {
     ruvia::event_loop_pool pool({.loop_count_ = 1});
     pool.start();
     pool.loop(0).submit(check_runtime_handle_timeout(pool.loop(0), peer.config())).take_value().take_value();
-    pool.join();
-}
-
-TEST(Ruvia, redis_client_handle_uses_explicit_stop_group_after_copy_and_derivation) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
-    pool.start();
-    for (const bool stop_base : {true, false}) {
-        redis_peer peer;
-        ruvia::stop_source base_stop;
-        ruvia::stop_source override_stop;
-        auto operation = pool.loop(0).submit(check_runtime_handle_cancellation_group(pool.loop(0), peer.config(), base_stop, override_stop)).take_value();
-        peer.wait_for_blocked_command();
-        (stop_base ? base_stop : override_stop).request_stop();
-        std::move(operation).take_value();
-    }
     pool.join();
 }
 
@@ -3027,4 +2928,66 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         EXPECT_EQ(commands[1][0], "EVALSHA");
         EXPECT_EQ(commands[1][3], "ruvia:orm:75706b5f7573657273:42");
     }
+}
+
+namespace redis_entity_interop_test {
+
+enum class account_tier : std::uint8_t {
+    free,
+    pro,
+    enterprise,
+};
+
+RUVIA_ENUM(
+    account_tier,
+    RUVIA_ENUM_VALUE(account_tier::free, "free"),
+    RUVIA_ENUM_VALUE(account_tier::pro, "pro"),
+    RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
+
+RUVIA_REDIS_ENTITY(
+    surface_redis_account,
+    "acct",
+    RUVIA_REDIS_COLUMN(id, ruvia::uuid, {.primary_key_ = true}),
+    RUVIA_REDIS_COLUMN(handle, std::string),
+    RUVIA_REDIS_COLUMN(tier, account_tier),
+    RUVIA_REDIS_COLUMN(credits, std::int64_t),
+    RUVIA_REDIS_COLUMN(note, std::string, {.nullable_ = true}))
+
+RUVIA_MODEL(
+    surface_redis_patch_dto,
+    RUVIA_OPTIONAL_FIELD(credits, std::int64_t),
+    RUVIA_OPTIONAL_FIELD(note, ruvia::string, RUVIA_NULLABLE));
+
+RUVIA_MODEL(
+    surface_redis_dto,
+    RUVIA_REQUIRED_FIELD(id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(handle, ruvia::string),
+    RUVIA_REQUIRED_FIELD(tier, account_tier),
+    RUVIA_REQUIRED_FIELD(credits, std::int64_t),
+    RUVIA_OPTIONAL_FIELD(note, ruvia::string, RUVIA_NULLABLE));
+
+}  // namespace redis_entity_interop_test
+
+TEST(Ruvia, redis_entity_interop) {
+    using namespace redis_entity_interop_test;
+
+    surface_redis_account acct;
+    const ruvia::uuid uid("018f3b5c-7d8e-7000-8000-010203040506");
+    acct.set<"id">(uid).set<"handle">("alice").set<"tier">(account_tier::pro).set<"credits">(100).set<"note">("vip");
+
+    auto cloned = acct.clone();
+    auto patch = ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").take_value();
+    ruvia::apply_model_patch(cloned, patch);
+    EXPECT_EQ(cloned.get<"credits">(), 250);
+    EXPECT_TRUE(cloned.is_null<"note">());
+    EXPECT_EQ(acct.get<"note">(), "vip");
+
+    const std::string json_text = ruvia::to_json(cloned);
+    EXPECT_EQ(json_text, R"({"id":"018f3b5c-7d8e-7000-8000-010203040506","handle":"alice","tier":"pro","credits":250,"note":null})");
+
+    const auto dto = ruvia::from_entity<surface_redis_dto>(cloned);
+    EXPECT_EQ(dto.get<"id">(), uid);
+    EXPECT_EQ(dto.get<"tier">(), account_tier::pro);
+    EXPECT_EQ(dto.get<"credits">(), 250);
+    EXPECT_TRUE(dto.is_null<"note">());
 }

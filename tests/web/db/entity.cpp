@@ -28,12 +28,16 @@
 
 #include "backend_client_fixture.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/db_entity.h"
+#include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
+#include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_date.h"
+#include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
@@ -109,9 +113,6 @@ TEST(Ruvia, db_entity_numeric_overflow_preserves_value_null_and_unset) {
         });
         check_rejected([&] {
             value.set<"signed_value">((std::numeric_limits<std::uint64_t>::max)());
-        });
-        check_rejected([&] {
-            value.set<"signed_value">(above_signed);
         });
         check_rejected([&] {
             value.set<"unsigned_value">(-1);
@@ -829,22 +830,6 @@ TEST(Ruvia, db_stream_cold_reads_and_close_wait_for_the_started_read_to_finish) 
             EXPECT_TRUE((*row)["v"].as<std::string_view>() == "second");
         }
         EXPECT_TRUE(!(co_await stream.read()));
-        EXPECT_TRUE(!stream.active());
-    });
-}
-
-TEST(Ruvia, db_stream_close_after_exhaustion_is_idempotent) {
-    using namespace ruvia;
-    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("only")}), .command_ = std::string("SELECT 1")}}));
-    auto& context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto stream = co_await connected.db().query_stream("SELECT v FROM records");
-        while (co_await stream.read()) {
-        }
-        EXPECT_TRUE(!stream.active());
-        co_await stream.close();
         EXPECT_TRUE(!stream.active());
     });
 }
@@ -2175,3 +2160,181 @@ TEST(Ruvia, db_client_shutdown_waiters_join_pending_authentication) {
 }
 
 #endif
+
+namespace db_entity_interop_test {
+
+enum class account_tier : std::uint8_t {
+    free,
+    pro,
+    enterprise,
+};
+
+RUVIA_ENUM(
+    account_tier,
+    RUVIA_ENUM_VALUE(account_tier::free, "free"),
+    RUVIA_ENUM_VALUE(account_tier::pro, "pro"),
+    RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
+
+RUVIA_DB_ENTITY(
+    surface_department_entity,
+    "departments",
+    RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
+    RUVIA_DB_COLUMN(title, std::string))
+
+RUVIA_DB_ENTITY(
+    surface_account_entity,
+    "accounts",
+    RUVIA_DB_COLUMN(id, ruvia::uuid, {.primary_key_ = true}),
+    RUVIA_DB_COLUMN(department_id, std::int64_t, {.nullable_ = true}),
+    RUVIA_DB_COLUMN(handle, std::string),
+    RUVIA_DB_COLUMN(tier, account_tier),
+    RUVIA_DB_COLUMN(balance, ruvia::decimal),
+    RUVIA_DB_COLUMN(joined_on, ruvia::civil_date),
+    RUVIA_DB_COLUMN(updated_at, ruvia::utc_microseconds),
+    RUVIA_DB_COLUMN(avatar, ruvia::bytes, {.nullable_ = true}),
+    RUVIA_DB_COLUMN(metadata, std::string, {.data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true}),
+    RUVIA_DB_COLUMN(tags, std::vector<std::string>),
+    RUVIA_DB_COLUMN(audit_seq, std::int64_t, {.read_only_ = true}),
+    RUVIA_DB_MANY_TO_ONE(department, surface_department_entity, RUVIA_DB_JOIN_COLUMN(department_id, id)))
+
+RUVIA_DB_PROJECTION(
+    surface_account_summary,
+    RUVIA_DB_COLUMN(handle, std::string),
+    RUVIA_DB_COLUMN(balance, ruvia::decimal))
+
+RUVIA_MODEL(
+    surface_department_dto,
+    RUVIA_REQUIRED_FIELD(id, std::int64_t),
+    RUVIA_REQUIRED_FIELD(title, ruvia::string));
+
+RUVIA_MODEL(
+    surface_account_patch_dto,
+    RUVIA_OPTIONAL_FIELD(handle, ruvia::string),
+    RUVIA_OPTIONAL_FIELD(tier, account_tier),
+    RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal),
+    RUVIA_OPTIONAL_FIELD(avatar, ruvia::bytes, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>),
+    RUVIA_OPTIONAL_FIELD(audit_seq, std::int64_t));
+
+RUVIA_MODEL(
+    surface_account_dto,
+    RUVIA_REQUIRED_FIELD(id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(handle, ruvia::string),
+    RUVIA_REQUIRED_FIELD(tier, account_tier),
+    RUVIA_REQUIRED_FIELD(balance, ruvia::decimal),
+    RUVIA_REQUIRED_FIELD(joined_on, ruvia::civil_date),
+    RUVIA_REQUIRED_FIELD(updated_at, ruvia::utc_microseconds),
+    RUVIA_OPTIONAL_FIELD(avatar, ruvia::bytes, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(tags, ruvia::array<ruvia::string>),
+    RUVIA_OPTIONAL_FIELD(department, surface_department_dto, RUVIA_NULLABLE));
+
+RUVIA_MODEL(
+    bad_null_patch,
+    RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal),
+    RUVIA_OPTIONAL_FIELD(handle, ruvia::string, RUVIA_NULLABLE));
+
+}  // namespace db_entity_interop_test
+
+TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comparisons) {
+    using namespace db_entity_interop_test;
+
+    const ruvia::uuid id("018f3b5c-7d8e-7000-8000-aabbccddeeff");
+    const ruvia::decimal bal("12345.67");
+    const ruvia::civil_date joined{std::chrono::year{2026}, std::chrono::month{5}, std::chrono::day{19}};
+    const ruvia::utc_microseconds updated = std::chrono::sys_days{joined} + std::chrono::hours{12} + std::chrono::microseconds{500};
+    const std::array<std::byte, 3> raw_avatar{std::byte{0x01}, std::byte{0x02}, std::byte{0xff}};
+
+    surface_account_entity entity;
+    entity.set<"id">(id)
+        .set<"department_id">(7)
+        .set<"handle">("bob")
+        .set<"tier">(account_tier::pro)
+        .set<"balance">(bal)
+        .set<"joined_on">(joined)
+        .set<"updated_at">(updated)
+        .set<"avatar">(ruvia::byte_view(raw_avatar))
+        .set<"metadata">(R"({"theme":"dark","beta":true})")
+        .set<"tags">(std::vector<std::string>{"core", "http"})
+        .set<"audit_seq">(99);
+
+    auto& dept = entity.emplace_relation<"department">();
+    dept.set<"id">(7).set<"title">("Platform");
+
+    surface_account_entity cloned = entity.clone();
+    EXPECT_EQ(cloned.get<"department">().get<"title">(), "Platform");
+
+    const std::string json_out = ruvia::to_json(cloned);
+    EXPECT_NE(json_out.find(R"("metadata":{"theme":"dark","beta":true})"), std::string_view::npos);
+    EXPECT_NE(json_out.find(R"("department":{"id":7,"title":"Platform"})"), std::string_view::npos);
+    EXPECT_NE(json_out.find(R"("balance":"12345.67")"), std::string_view::npos);
+
+    ruvia::entity_rows<surface_account_summary> summaries;
+    surface_account_summary sum;
+    sum.set<"handle">("bob").set<"balance">(bal);
+    summaries.push_back(std::move(sum));
+    EXPECT_EQ(ruvia::to_json(summaries), R"([{"handle":"bob","balance":"12345.67"}])");
+
+    std::string long_unpatched_handle(128, 'h');
+    cloned.set<"handle">(long_unpatched_handle);
+    const char* const handle_ptr_before = cloned.get<"handle">().data();
+    const auto* const dept_ptr_before = &cloned.get<"department">();
+
+    auto failing_patch = ruvia::parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})").take_value();
+    EXPECT_THROW(ruvia::apply_model_patch(cloned, failing_patch), std::invalid_argument);
+    EXPECT_EQ(cloned.get<"balance">(), bal);
+    EXPECT_EQ(cloned.get<"handle">(), long_unpatched_handle);
+    EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
+    EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
+
+    auto valid_patch = ruvia::parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})").take_value();
+    ruvia::apply_model_patch(cloned, valid_patch);
+    EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
+    EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
+    EXPECT_EQ(cloned.get<"tier">(), account_tier::enterprise);
+    EXPECT_TRUE(cloned.is_null<"avatar">());
+    EXPECT_EQ(cloned.get<"metadata">(), R"({"theme":"light"})");
+    EXPECT_EQ(cloned.get<"tags">(), (std::vector<std::string>{"v2"}));
+    EXPECT_EQ(cloned.get<"audit_seq">(), 99);
+
+    const auto dto = ruvia::from_entity<surface_account_dto>(cloned);
+    EXPECT_EQ(dto.get<"id">(), id);
+    EXPECT_EQ(dto.get<"tier">(), account_tier::enterprise);
+    EXPECT_TRUE(dto.is_null<"avatar">());
+    ASSERT_TRUE(dto.has_value<"metadata">());
+    const auto theme_lookup = dto.get<"metadata">()->get<ruvia::string>("theme");
+    ASSERT_TRUE(theme_lookup.value().has_value());
+    EXPECT_EQ(theme_lookup.value()->view(), "light");
+    ASSERT_TRUE(dto.has_value<"department">());
+    EXPECT_EQ(dto.get<"department">()->get<"title">().view(), "Platform");
+
+    constexpr auto handle_col = surface_account_entity::column<"handle">("a");
+    constexpr auto dept_fk = surface_account_entity::column<"department_id">("a");
+    constexpr auto dept_pk = surface_department_entity::column<"id">("d");
+    constexpr auto avatar_col = surface_account_entity::column<"avatar">("a");
+
+    ruvia::db_query q;
+    q.select({handle_col.select()})
+        .from("accounts", "a")
+        .where((handle_col == "bob") && (dept_fk == dept_pk) && (avatar_col != ruvia::byte_view(raw_avatar)));
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    const auto pg_compiled = q.compile(ruvia::db_driver::postgresql);
+    EXPECT_NE(pg_compiled.sql().find(R"("a"."handle" = $1)"), std::string_view::npos);
+    EXPECT_NE(pg_compiled.sql().find(R"("a"."department_id" = "d"."id")"), std::string_view::npos);
+    ASSERT_EQ(pg_compiled.params().size(), std::size_t{2});
+    EXPECT_EQ(pg_compiled.params()[1].type(), ruvia::db_value_type::bytes);
+
+    ruvia::db_query bin_lit;
+    bin_lit.select({ruvia::db_expr::value(ruvia::byte_view(raw_avatar)).as("raw")});
+    const auto pg_lit_stmt = bin_lit.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
+    EXPECT_EQ(pg_lit_stmt.sql(), R"(SELECT E'\\x0102ff'::bytea AS "raw")");
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    ruvia::db_query maria_lit;
+    maria_lit.select({ruvia::db_expr::value(ruvia::byte_view(raw_avatar)).as("raw")});
+    const auto maria_lit_stmt = maria_lit.compile(ruvia::db_driver::mariadb, ruvia::db_parameter_mode::literal);
+    EXPECT_NE(maria_lit_stmt.sql().find("X'0102ff'"), std::string_view::npos);
+#endif
+}

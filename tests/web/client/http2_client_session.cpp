@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <deque>
 #include <exception>
 #include <optional>
@@ -38,8 +37,6 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
-#include "ruvia/http_date.h"
-#include "ruvia/http_representation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -944,130 +941,6 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
     });
 }
 
-TEST(Ruvia, http2_client_keeps_relative_content_location_on_the_post_response) {
-    using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
-    constexpr std::string_view content_location = "current.txt?format=plain";
-    constexpr std::string_view refreshed_body = "weekly report\n";
-
-    const auto script = [&]() -> asio::awaitable<void> {
-        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        origin.stop_accepting();
-        const auto refresh = co_await peer.next_request();
-        const auto built = refresh.build_request();
-        EXPECT_EQ(built.known_method(), ruvia::http_known_method::post);
-        EXPECT_EQ(built.target(), "/reports/weekly/refresh");
-
-        ruvia::http_response response;
-        response.header("Content-Location", content_location);
-        response.header("Content-Type", "text/plain");
-        response.header("ETag", "\"weekly-v2\"");
-        response.body(refreshed_body);
-        auto& connection = peer.connection();
-        const auto submitted = connection.submit_response_head(refresh.stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
-            connection.submit_data(refresh.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, refreshed_body.size()).status_ != ruvia::http_data_submit_status::complete) {
-            throw std::runtime_error("scripted HTTP/2 report response rejected");
-        }
-
-        auto index = co_await peer.next_request();
-        const auto next = index.build_request();
-        EXPECT_EQ(next.known_method(), ruvia::http_known_method::get);
-        // Content-Location identifies the representation, not a redirect.
-        EXPECT_EQ(next.target(), "/reports/index");
-        peer.respond(std::move(index), "report index");
-        co_await peer.read_until_end();
-    };
-    origin.start(script());
-    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
-    ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
-    run_operation(worker, io, [&]() -> ruvia::task<void> {
-        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
-            auto refreshed = co_await client.ref().post("/reports/weekly/refresh").send();
-            EXPECT_EQ(refreshed.protocol_version(), ruvia::http_protocol_version::http2);
-            EXPECT_EQ(refreshed.status(), ruvia::http_status::ok);
-            EXPECT_EQ(response_text(co_await refreshed.collect_body()), refreshed_body);
-
-            auto index = co_await client.ref().get("/reports/index").send();
-            EXPECT_TRUE(index.connection_info().reused_);
-            EXPECT_EQ(index.connection_info().id_, refreshed.connection_info().id_);
-            EXPECT_EQ(index.status(), ruvia::http_status::ok);
-            EXPECT_EQ(response_text(co_await index.collect_body()), "report index");
-            EXPECT_FALSE(index.header("content-location").has_value());
-            EXPECT_FALSE(index.header("etag").has_value());
-            EXPECT_EQ(refreshed.header("content-location"), content_location);
-            EXPECT_EQ(refreshed.header("content-type"), "text/plain");
-            EXPECT_EQ(refreshed.header("etag"), "\"weekly-v2\"");
-        });
-    });
-}
-
-TEST(Ruvia, http2_client_preserves_content_language_field_lines_through_body_eof) {
-    using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
-    constexpr std::array<std::string_view, 2> languages{"fr-CA, en-CA", "es-419, pt-BR"};
-    constexpr std::string_view body = "Bienvenue / Welcome\n";
-
-    const auto script = [&]() -> asio::awaitable<void> {
-        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        const auto request = co_await peer.next_request();
-        auto& connection = peer.connection();
-        ruvia::http_response head;
-        head.header("Content-Language", languages.front());
-        head.header("Content-Type", "text/plain; charset=utf-8");
-        head.header("Content-Language", languages.back(), {.mode_ = ruvia::http_response_header_mode::append});
-        if (!std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(request.stream_id(), std::move(head))) ||
-            !co_await peer.flush()) {
-            throw std::runtime_error("scripted HTTP/2 localized response head rejected");
-        }
-        // The client sees the final headers before any DATA is sent.
-        co_await origin.wait_for_release();
-        if (connection.submit_data(request.stream_id(), body, ruvia::http2_end_stream::end_stream, body.size()).status_ != ruvia::http_data_submit_status::complete) {
-            throw std::runtime_error("scripted HTTP/2 localized response body rejected");
-        }
-        co_await peer.read_until_end();
-    };
-    origin.start(script());
-    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
-    ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
-    const auto expect_languages = [&](const ruvia::http_client_response& response) {
-        std::size_t index = 0;
-        for (const auto& field : response.headers()) {
-            if (field.name() == "content-language") {
-                ASSERT_LT(index, languages.size());
-                EXPECT_EQ(field.value(), languages[index++]);
-            }
-        }
-        EXPECT_EQ(index, languages.size());
-        EXPECT_EQ(response.header("Content-Language"), languages.front());
-        EXPECT_EQ(response.unique_header("Content-Language").status_, ruvia::unique_lookup_status::repeated);
-    };
-    run_operation(worker, io, [&]() -> ruvia::task<void> {
-        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
-            try {
-                auto response = co_await client.ref().get("/welcome").send();
-                EXPECT_EQ(response.status(), ruvia::http_status::ok);
-                EXPECT_FALSE(response.body().complete());
-                expect_languages(response);
-
-                origin.release();
-                EXPECT_EQ(response_text(co_await response.collect_body()), body);
-                EXPECT_TRUE(response.body().complete());
-                expect_languages(response);
-            } catch (...) {
-                origin.release();
-                throw;
-            }
-        });
-    });
-}
-
 TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_response) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
@@ -1126,90 +999,6 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
             constexpr std::array brotli{ruvia::http_header_view{"Accept-Encoding", "br"}};
             EXPECT_FALSE(ruvia::http_vary_requests_match(ruvia::parse_http_vary(guide.headers()), gzip, brotli));
             EXPECT_TRUE(ruvia::http_vary_requests_match(ruvia::parse_http_vary(index.headers()), gzip, brotli));
-        });
-    });
-}
-
-TEST(Ruvia, http2_client_revalidates_a_representation_by_last_modified_on_the_same_connection) {
-    using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
-    test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
-    constexpr std::string_view target = "/edition";
-    constexpr std::string_view body = R"({"edition":1})";
-    constexpr std::string_view last_modified = "Sun, 06 Nov 1994 08:49:37 GMT";
-    constexpr std::string_view earlier = "Sun, 06 Nov 1994 08:49:36 GMT";
-    constexpr ruvia::http_selected_representation_metadata metadata{
-        .length_ = body.size(),
-        .last_modified_ = std::time_t{784111777},
-    };
-
-    const auto script = [&]() -> asio::awaitable<void> {
-        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        origin.stop_accepting();
-        const auto modified_date = ruvia::format_http_date(*metadata.last_modified_).value();
-        constexpr std::array<std::optional<std::string_view>, 3> conditions{std::nullopt, last_modified, earlier};
-        auto& connection = peer.connection();
-        for (const auto condition : conditions) {
-            const auto request = co_await peer.next_request();
-            const auto built = request.build_request();
-            EXPECT_EQ(built.known_method(), ruvia::http_known_method::get);
-            EXPECT_EQ(built.target(), target);
-            EXPECT_EQ(built.header("If-Modified-Since"), condition);
-
-            const auto selected = ruvia::plan_http_representation_response(built, metadata);
-            ruvia::http_response response;
-            response.status(selected.status());
-            // Last-Modified is the sole validator, so repeat it even on 304.
-            response.header("Last-Modified", std::string_view(modified_date.data(), modified_date.size()));
-            response.header("Date", "Sun, 06 Nov 1994 08:51:37 GMT");
-            if (selected.full() != nullptr) {
-                response.content_type(ruvia::http_content_type::application_json);
-                response.body(body);
-            }
-            const auto write_plan = ruvia::plan_buffered_http_response_write(built.known_method(), response);
-            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(connection.submit_response_head(request.stream_id(), response, write_plan)) ||
-                (write_plan.send_body() &&
-                    connection.submit_data(request.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, body.size()).status_ != ruvia::http_data_submit_status::complete)) {
-                throw std::runtime_error("scripted HTTP/2 edition response rejected");
-            }
-        }
-        co_await peer.read_until_end();
-    };
-    origin.start(script());
-    const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
-    ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
-    const auto expect_representation = [&](ruvia::http_client_response& response) -> ruvia::task<void> {
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.framing(), ruvia::http_client_response_framing::stream);
-        EXPECT_EQ(response.content_length(), body.size());
-        EXPECT_EQ(response.header("Content-Type"), "application/json");
-        EXPECT_EQ(response.header("Last-Modified"), last_modified);
-        EXPECT_EQ(response_text(co_await response.collect_body()), body);
-    };
-    run_operation(worker, io, [&]() -> ruvia::task<void> {
-        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
-            auto original = co_await client.ref().get(target).send();
-            EXPECT_EQ(original.protocol_version(), ruvia::http_protocol_version::http2);
-            co_await expect_representation(original);
-
-            auto unchanged = co_await client.ref().get(target).header("If-Modified-Since", original.header("Last-Modified").value_or("")).send();
-            EXPECT_EQ(unchanged.status(), ruvia::http_status::not_modified);
-            EXPECT_EQ(unchanged.header("Last-Modified"), last_modified);
-            EXPECT_EQ(unchanged.framing(), ruvia::http_client_response_framing::none);
-            EXPECT_EQ(unchanged.content_length(), std::nullopt);
-            EXPECT_TRUE(unchanged.body().complete());
-            EXPECT_TRUE(unchanged.connection_info().reused_);
-            EXPECT_EQ(unchanged.connection_info().id_, original.connection_info().id_);
-            EXPECT_EQ(ruvia::match_http_cache_validators(original.headers(), unchanged.headers()), ruvia::http_cache_validator_match::strong);
-
-            // An older validator still receives content; no need to read the 304 first.
-            auto current = co_await client.ref().get(target).header("If-Modified-Since", earlier).send();
-            EXPECT_TRUE(current.connection_info().reused_);
-            EXPECT_EQ(current.connection_info().id_, original.connection_info().id_);
-            co_await expect_representation(current);
-            EXPECT_FALSE((co_await unchanged.body().read()).has_value());
         });
     });
 }

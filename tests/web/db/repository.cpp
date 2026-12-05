@@ -2308,7 +2308,6 @@ concept db_find_options_accepts_order = requires(order_type&& order) { ruvia::db
 
 static_assert(db_find_options_accepts_order<const std::array<ruvia::db_order_term, 1>&>);
 static_assert(!db_find_options_accepts_order<const std::array<ruvia::borrowed_text, 1>&>);
-static_assert(std::is_same_v<decltype(std::declval<const ruvia::db_error&>().code()), const std::error_code&>);
 
 template <typename columns_type>
 concept db_conflict_options_accepts_conflict_target = requires(columns_type&& columns) { ruvia::db_conflict_options{.conflict_target_ = std::forward<columns_type>(columns)}; };
@@ -2344,11 +2343,6 @@ static_assert(db_cache_allows_const_clear<ruvia::db_query_result_cache>);
 static_assert(db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::span<const ruvia::db_value>>);
 static_assert(!db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
 static_assert(!db_command_set_allows_execute<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
-static_assert(std::same_as<decltype(std::declval<const ruvia::db_executor&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
-static_assert(std::same_as<decltype(std::declval<ruvia::db_transaction&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
-static_assert(std::same_as<decltype(std::declval<const ruvia::db_transaction_operations&>().repository<db_repository_test::entity_type>()), ruvia::db_repository<db_repository_test::entity_type>>);
-static_assert(std::same_as<decltype(std::declval<const ruvia::db_repository<db_repository_test::entity_type>&>().query_builder()), ruvia::db_query_builder<db_repository_test::entity_type>>);
-static_assert(std::same_as<decltype(std::declval<const ruvia::db_repository<db_repository_test::entity_type>&>().update_builder()), ruvia::db_write_query_builder<db_repository_test::entity_type>>);
 }  // namespace
 
 #ifdef RUVIA_ENABLE_POSTGRESQL

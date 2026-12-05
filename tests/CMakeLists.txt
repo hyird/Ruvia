@@ -290,7 +290,6 @@ if(RUVIA_BUILD_WEB)
         web/http/crypto.cpp
         web/http/model_json.cpp
         web/http/model_values.cpp
-        web/http/public_api_surface.cpp
         web/http/response_stream.cpp
         web/http/security_headers.cpp
         web/http/static_file_serving.cpp
@@ -311,9 +310,7 @@ if(RUVIA_BUILD_WEB)
 endif()
 
 if(RUVIA_BUILD_DB)
-    set(_ruvia_db_unit_sources
-        web/db/public_api_surface.cpp
-    )
+    set(_ruvia_db_unit_sources)
     if(RUVIA_ENABLE_REDIS)
         list(APPEND _ruvia_db_unit_sources
             web/db/redis_client.cpp

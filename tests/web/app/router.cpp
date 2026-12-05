@@ -26,11 +26,14 @@
 #include "ruvia/http_client.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/model_binding.h"
+#include "ruvia/model_json.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/session.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 #include "ruvia/worker_signal.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
@@ -968,4 +971,121 @@ TEST(Ruvia, public_router_runs_on_error_and_retains_state_during_post_dispatch_4
     auto root = attachment.loop().submit(run()).take_value();
     attachment.run();
     std::move(root).take_value();
+}
+
+namespace standalone_router_test {
+
+RUVIA_MODEL(
+    patch_item_input,
+    RUVIA_REQUIRED_FIELD(title, ruvia::string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
+
+class public_surface_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/public-api-surface")
+
+    RUVIA_ROUTES_BEGIN(public_surface_controller)
+    RUVIA_GET("/ping", ping);
+    RUVIA_GET("/proxy", proxy);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::task<ruvia::http_response> ping(ruvia::context& c) {
+        co_return c.text(ruvia::static_text("standalone-pong"));
+    }
+
+    ruvia::task<ruvia::http_response> proxy(ruvia::context& c) {
+        auto upstream = co_await c.http_client("upstream").get("/backend").send();
+        const auto body = co_await upstream.collect_body();
+        co_return c.text(body.text());
+    }
+};
+
+}  // namespace standalone_router_test
+
+TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_worker_loop) {
+    using namespace standalone_router_test;
+
+    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 64});
+    pool.start();
+    const auto server_loop = pool.loop(0);
+
+    std::unique_ptr<ruvia::router> standalone_router;
+    std::unique_ptr<ruvia::http_server> standalone_server;
+    asio::io_context reservation_io;
+    ruvia::test::tcp_port_reservation port_lease(reservation_io);
+    const std::uint16_t bound_port = port_lease.endpoint().port();
+
+    auto boot = [&]() -> ruvia::task<void> {
+        standalone_router = std::make_unique<ruvia::router>(server_loop.worker());
+        standalone_router->controllers<public_surface_controller>();
+        standalone_router->get("/backend", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("from-standalone-router");
+        });
+        standalone_router->get<ruvia::query_model<patch_item_input>>("/typed", [](ruvia::context& c, const patch_item_input& input) -> ruvia::task<ruvia::http_response> {
+            co_return c.text(input.get<"title">().view());
+        });
+        standalone_router->freeze();
+
+        standalone_server = std::make_unique<ruvia::http_server>(
+            server_loop,
+            ruvia::http_server_callbacks{
+                .request_stream_ = [&](ruvia::request_stream& stream) {
+            return standalone_router->dispatch(stream);
+        },
+            });
+        standalone_server->listen({.address_ = "127.0.0.1", .http_ = bound_port, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        co_await standalone_server->start();
+    };
+    server_loop.submit(boot()).take_value().take_value();
+
+    // Exercise test_app::loop(), test_app::worker(), and bind_http_client() calling the standalone router!
+    {
+        ruvia::test_app app;
+        EXPECT_TRUE(app.loop().valid());
+        EXPECT_TRUE(app.worker().valid());
+
+        const std::string base_url = "http://127.0.0.1:" + std::to_string(bound_port);
+        ruvia::http_client_config client_cfg;
+        client_cfg.alias_ = "upstream";
+        client_cfg.base_url_ = base_url;
+        client_cfg.tls_.mode_ = ruvia::client_tls_mode::disabled;
+        ruvia::http_client upstream_client(app.loop(), client_cfg);
+        app.controllers<public_surface_controller>();
+        app.bind_http_client("upstream", upstream_client);
+
+        const auto ping_resp = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
+        EXPECT_EQ(ping_resp.status(), ruvia::http_status::ok);
+        EXPECT_EQ(ping_resp.body(), "standalone-pong");
+
+        const auto proxy_resp = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));
+        EXPECT_EQ(proxy_resp.status(), ruvia::http_status::ok);
+        EXPECT_EQ(proxy_resp.body(), "from-standalone-router");
+
+        // Also verify macro-mounted controller directly on standalone_router via upstream_client.
+        auto check_macro_on_router = [&]() -> ruvia::task<std::string> {
+            auto resp = co_await upstream_client.ref("upstream").get("/public-api-surface/ping").send();
+            const auto body = co_await resp.collect_body();
+            auto text = std::string(body.text());
+            auto typed = co_await upstream_client.ref("upstream").get("/typed?title=received").send();
+            EXPECT_EQ(typed.status(), ruvia::http_status::ok);
+            const auto typed_body = co_await typed.collect_body();
+            EXPECT_EQ(typed_body.text(), "received");
+            co_await upstream_client.shutdown();
+            co_return text;
+        };
+        auto task_handle = app.loop().submit(check_macro_on_router()).take_value();
+        while (!task_handle.ready()) {
+            (void)app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
+        }
+        EXPECT_EQ(std::move(task_handle).take_value(), "standalone-pong");
+    }
+
+    auto teardown = [&]() -> ruvia::task<void> {
+        co_await standalone_server->shutdown();
+        standalone_server.reset();
+        standalone_router.reset();
+    };
+    server_loop.submit(teardown()).take_value().take_value();
+    pool.join();
 }

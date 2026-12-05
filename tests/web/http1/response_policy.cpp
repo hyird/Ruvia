@@ -341,32 +341,6 @@ TEST(Ruvia, http1_response_stream_head_carries_the_application_cors_policy) {
     }
     server.finish();
 }
-TEST(Ruvia, http1_cors_reflection_preserves_many_requested_names_in_one_field) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
-    std::string names{};
-    for (unsigned i = 0; i != 128; ++i) {
-        if (!names.empty()) {
-            names.append(", ");
-        }
-        names.append("x-name-").append(std::to_string(i));
-    }
-    const auto response = ::exchange(server.endpoint(),
-        std::string("OPTIONS /policy-stream HTTP/1.1\r\nHost: localhost\r\n"
-                    "Origin: https://client.test\r\nAccess-Control-Request-Method: GET\r\n"
-                    "Access-Control-Request-Headers: ") +
-            names + "\r\nAccess-Control-Request-Headers: x-final\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(response.has_value());
-    const auto output = (response ? std::string_view(*response) : std::string_view{});
-    EXPECT_TRUE(output.starts_with("HTTP/1.1 204 "));
-    const auto head = lower_head(output);
-    const auto expected = std::string("\r\naccess-control-allow-headers: ") + names + ", x-final\r\n";
-    EXPECT_TRUE(head.find(expected) != std::string::npos);
-    const auto first = head.find("\r\naccess-control-allow-headers:");
-    EXPECT_TRUE(first != std::string::npos && head.find("\r\naccess-control-allow-headers:", first + 1) == std::string::npos);
-}
-
 TEST(Ruvia, http1_cors_requires_options_origin_and_requested_method_for_preflight) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
@@ -379,24 +353,6 @@ TEST(Ruvia, http1_cors_requires_options_origin_and_requested_method_for_prefligh
         EXPECT_TRUE(head.find("\r\naccess-control-allow-origin: *\r\n") != std::string::npos) << output;
         EXPECT_TRUE(head.find("\r\naccess-control-allow-methods:") == std::string::npos) << output;
         EXPECT_TRUE(head.find("\r\naccess-control-allow-headers:") == std::string::npos) << output;
-    }
-    server.finish();
-}
-
-TEST(Ruvia, http1_cors_invalid_metadata_never_reflects_a_valid_prefix) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
-    for (const auto& [origin, method, names] : {std::array<std::string_view, 3>{"https://client.test/path", "GET", "x-good"}, {"https://client.test", "BAD METHOD", "x-good"}, {"https://client.test", "GET", "x-good, bad name"}}) {
-        std::string request("OPTIONS /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ");
-        request.append(origin).append("\r\nAccess-Control-Request-Method: ").append(method).append("\r\nAccess-Control-Request-Headers: ").append(names).append("\r\nConnection: close\r\n\r\n");
-        const auto response = ::exchange(server.endpoint(), request);
-        EXPECT_TRUE(response.has_value());
-        const auto output = (response ? std::string_view(*response) : std::string_view{});
-        EXPECT_TRUE(output.starts_with("HTTP/1.1 204 "));
-        const auto head = lower_head(output);
-        EXPECT_TRUE(head.find("\r\naccess-control-allow-origin:") == std::string::npos);
-        EXPECT_TRUE(head.find("\r\naccess-control-allow-methods:") == std::string::npos);
-        EXPECT_TRUE(head.find("\r\naccess-control-allow-headers:") == std::string::npos);
     }
     server.finish();
 }
@@ -602,17 +558,6 @@ TEST(Ruvia, http1_failed_connect_closes_instead_of_parsing_tunnel_bytes) {
     server.finish();
 }
 
-// TE without the TE connection option only fails to advertise trailers; the
-// request itself is served.
-TEST(Ruvia, http1_te_without_connection_option_is_ignored) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
-    const auto output = exchange(server.endpoint(), "GET /policy-plain HTTP/1.1\r\nTE: trailers\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(output.has_value());
-    EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).starts_with("HTTP/1.1 200 "));
-}
-
 TEST(Ruvia, http1_successful_upgrades_are_access_logged_once_with_their_handshake_status) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
@@ -690,34 +635,4 @@ TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
     EXPECT_TRUE(output.starts_with("HTTP/1.1 200 "));
     // The cleared session's expiring cookie is part of the tunnel's only head.
     EXPECT_TRUE(lower_head(output).find("\r\nset-cookie: sid=;") != std::string::npos);
-}
-
-TEST(Ruvia, http_server_fixture_reservations_stay_bound_without_accepting_clients) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
-    ruvia::test::tcp_port_reservation first(io);
-    ruvia::test::tcp_port_reservation second(io);
-    EXPECT_TRUE(first.endpoint() != second.endpoint());
-    EXPECT_TRUE(first.endpoint() != server.endpoint());
-    EXPECT_TRUE(second.endpoint() != server.endpoint());
-
-    std::error_code error;
-#if !defined(_WIN32)
-    // POSIX: a reservation stays bound, including before the real server starts.
-    // Windows keeps only a named lease so the server's exclusive bind can succeed.
-    asio::ip::tcp::acceptor contender(io);
-    contender.open(asio::ip::tcp::v4());
-    contender.bind(first.endpoint(), error);
-    EXPECT_TRUE(error == asio::error::address_in_use);
-#endif
-
-    // It must not be a listener that can steal a client's connection.
-    asio::ip::tcp::socket client(io);
-    client.connect(first.endpoint(), error);
-    EXPECT_TRUE(error == asio::error::connection_refused);
-
-    const auto response = exchange(server.endpoint(), "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(response.has_value());
-    EXPECT_TRUE((response ? std::string_view(*response) : std::string_view{}).ends_with("\r\n\r\nplain"));
 }

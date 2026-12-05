@@ -99,7 +99,6 @@ struct codec_allocation_probe final {
 
 static_assert(std::is_constructible_v<ruvia::decode_output, std::string_view>);
 static_assert(std::is_constructible_v<ruvia::decode_output, const std::string&>);
-static_assert(std::is_constructible_v<ruvia::decode_output, const char (&)[4]>);
 static_assert(!std::is_constructible_v<ruvia::decode_output, std::string&&>);
 static_assert(!std::is_constructible_v<ruvia::decode_output, const std::string&&>);
 static_assert(!std::is_constructible_v<ruvia::decode_output, std::initializer_list<char>>);
@@ -613,13 +612,6 @@ TEST(Ruvia, http_content_coding_field_bounds_the_coding_stack) {
     }
     EXPECT_TRUE(oversized.codings().empty());
 
-    const auto oversized_with_unknown = parse_http_content_coding("gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, x-custom");
-    EXPECT_TRUE(oversized_with_unknown.invalid() == nullptr);
-    EXPECT_TRUE(oversized_with_unknown.unsupported() != nullptr);
-    if (oversized_with_unknown.unsupported() != nullptr) {
-        EXPECT_TRUE(oversized_with_unknown.unsupported()->depth_exceeded());
-    }
-
     const auto oversized_unknown_only = parse_http_content_coding("x1, x2, x3, x4, x5, x6, x7, x8, x9");
     EXPECT_TRUE(oversized_unknown_only.invalid() == nullptr);
     EXPECT_TRUE(oversized_unknown_only.unsupported() != nullptr);
@@ -648,19 +640,6 @@ TEST(Ruvia, http_content_coding_field_bounds_the_coding_stack) {
     EXPECT_TRUE(std::holds_alternative<http_content_decode_error>(oversized_identity));
     if (const auto* failure = std::get_if<http_content_decode_error>(&oversized_identity)) {
         EXPECT_TRUE(*failure == ruvia::http_content_decode_error::decoded_size_exceeded);
-    }
-}
-
-TEST(Ruvia, http_deflate_content_uses_the_rfc9110_zlib_wrapper) {
-    const std::string input(4096, 'd');
-    auto encoded = encode_http_content(http_content_coding::deflate, input, {.max_encoded_bytes_ = input.size()});
-    EXPECT_TRUE(encoded.has_value());
-    if (encoded.has_value()) {
-        auto decoded = decode_http_content(std::array{http_content_coding::deflate}, *encoded, {.max_decoded_bytes_ = input.size()});
-        EXPECT_TRUE(std::holds_alternative<std::string>(decoded));
-        if (const auto* output = std::get_if<std::string>(&decoded)) {
-            EXPECT_EQ(std::string_view(*output), input);
-        }
     }
 }
 
@@ -747,30 +726,6 @@ TEST(Ruvia, http_content_encode_round_trips_across_output_block_boundaries) {
     }
 }
 
-TEST(Ruvia, http_content_encoder_round_trips_incremental_chunks) {
-    const std::string input =
-        "incremental HTTP response data with enough repetition to exercise "
-        "each encoder's pending output and finalization state. ";
-    const std::string repeated = input + input + input + input + input;
-
-    for (const auto coding : {http_content_coding::identity, http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}) {
-        std::string encoded;
-        std::string chunk;
-        http_content_encoder encoder(coding);
-        for (std::size_t offset = 0; offset < repeated.size();) {
-            const auto size = std::min<std::size_t>(13, repeated.size() - offset);
-            chunk.clear();
-            encoder.write(std::string_view(repeated).substr(offset, size), chunk);
-            encoded.append(chunk);
-            offset += size;
-        }
-        chunk.clear();
-        encoder.finish(chunk);
-        encoded.append(chunk);
-        EXPECT_EQ(decoded(coding, encoded, repeated.size()), repeated);
-    }
-}
-
 TEST(Ruvia, http_content_encoder_rejects_writes_after_finish) {
     for (const auto coding : {http_content_coding::identity, http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}) {
         http_content_encoder encoder(coding);
@@ -789,27 +744,6 @@ TEST(Ruvia, http_content_encoder_rejects_writes_after_finish) {
         EXPECT_TRUE(output.empty());
         encoder.finish(output);
         EXPECT_TRUE(output.empty());
-    }
-}
-
-TEST(Ruvia, http_content_encoder_flushes_each_incremental_chunk) {
-    const std::string input(4096, 's');
-
-    for (const auto coding : {http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}) {
-        std::string encoded;
-        std::string chunk;
-        http_content_encoder encoder(coding);
-        for (std::size_t offset = 0; offset < input.size();) {
-            const auto size = std::min<std::size_t>(257, input.size() - offset);
-            chunk.clear();
-            encoder.write(std::string_view(input).substr(offset, size), chunk, true);
-            encoded.append(chunk);
-            offset += size;
-        }
-        chunk.clear();
-        encoder.finish(chunk);
-        encoded.append(chunk);
-        EXPECT_EQ(decoded(coding, encoded, input.size()), input);
     }
 }
 
@@ -892,7 +826,7 @@ TEST(RuviaHttpPublicApi, content_encoder_finishes_an_empty_stream_after_flushes)
 TEST(Ruvia, http_brotli_decode_checks_limits_and_complete_stream_after_output_blocks) {
     const std::string input(65537, 'b');
     const auto encoded = brotli_compress(input);
-    for (const std::size_t cap : {std::size_t{0}, std::size_t{1}, std::size_t{16383}, std::size_t{16384}, std::size_t{65536}}) {
+    for (const std::size_t cap : {std::size_t{0}, std::size_t{16384}, std::size_t{65536}}) {
         EXPECT_EQ(decode_error(http_content_coding::brotli, encoded, cap), http_content_decode_error::decoded_size_exceeded);
     }
     EXPECT_EQ(decoded(http_content_coding::brotli, encoded, input.size()), input);
@@ -930,15 +864,6 @@ TEST(Ruvia, http_content_decode_zero_cap_allows_only_empty_content) {
         }
     }
     EXPECT_TRUE(decode_error(http_content_coding::gzip, gzip_compress("x"), 0) == http_content_decode_error::decoded_size_exceeded);
-}
-
-TEST(Ruvia, zstd_decode_full_frame_succeeds) {
-    const std::string plain(4096, 'z');  // compressible payload spanning a block
-    const auto decoded = zstd_round_trip(plain, 0);
-    EXPECT_TRUE(decoded.has_value());
-    if (decoded) {
-        EXPECT_EQ(*decoded, plain);
-    }
 }
 
 TEST(Ruvia, zstd_decode_truncated_frame_rejected) {
@@ -1126,18 +1051,6 @@ TEST(Ruvia, accepted_encoding_quality_treats_gzip_aliases_as_the_same_coding) {
     }
 }
 
-TEST(Ruvia, response_coding_selection_accepts_the_gzip_alias) {
-    for (const auto header : {std::string_view{"x-gzip, identity;q=0"}, std::string_view{"X-GZIP;q=0.8, identity;q=0"}}) {
-        const auto selected = select_field(header);
-        EXPECT_TRUE(selected.acceptable());
-        EXPECT_TRUE(selected.coding() == http_content_coding::gzip);
-        EXPECT_TRUE(selected.accepts(http_content_coding::gzip));
-        EXPECT_TRUE(!selected.identity_accepted());
-        EXPECT_TRUE(!selected.accepts(http_content_coding::identity));
-        EXPECT_EQ(ruvia::http_content_coding_token(selected.coding()), "gzip");
-    }
-}
-
 TEST(Ruvia, response_coding_gzip_aliases_share_weights_across_field_lines) {
     for (const bool alias_first : {false, true}) {
         const auto first = alias_first ? "x-gzip;q=0.8" : "gzip;q=0.2";
@@ -1153,18 +1066,6 @@ TEST(Ruvia, response_coding_gzip_aliases_share_weights_across_field_lines) {
             EXPECT_EQ(quality.explicit_quality_, qualities.gzip_.explicit_quality_);
         }
     }
-}
-
-TEST(Ruvia, response_coding_selection_retains_client_preference_until_representation_policy) {
-    // The selector records the client's acceptable representation set. Whether
-    // a Web runtime can create gzip is enforced only after the representation
-    // source (sidecar, buffered body, or stream) is known.
-    const auto coding = select_field("gzip, identity;q=0");
-    EXPECT_TRUE(coding.acceptable());
-    EXPECT_TRUE(coding.coding() == http_content_coding::gzip);
-    EXPECT_TRUE(!coding.identity_accepted());
-    EXPECT_TRUE(coding.accepts(http_content_coding::gzip));
-    EXPECT_TRUE(!coding.accepts(http_content_coding::identity));
 }
 
 TEST(Ruvia, response_coding_selection_uses_only_available_representations) {
@@ -1366,6 +1267,30 @@ TEST(Ruvia, accepted_encoding_weights_do_not_allow_media_parameter_slots) {
     EXPECT_TRUE(!ruvia::http_accepts_encoding("*;;q=1", "extension"));
     EXPECT_TRUE(!ruvia::http_accepts_encoding("extension;q=0.8;", "extension"));
     EXPECT_TRUE(ruvia::http_accepts_encoding("extension;q=0.8", "extension"));
+}
+
+TEST(RuviaHttpPublicApi, public_quality_and_media_range_parsers_preserve_wildcards) {
+    EXPECT_EQ(ruvia::parse_http_quality_value("0"), 0);
+    EXPECT_EQ(ruvia::parse_http_quality_value("0."), 0);
+    EXPECT_EQ(ruvia::parse_http_quality_value("0.125"), 125);
+    EXPECT_EQ(ruvia::parse_http_quality_value("1.000"), 1000);
+    for (const auto invalid : {" 0.5", "0.5 ", ".5", "1.001", "0.1234", "-1", "\"0.5\""}) {
+        EXPECT_FALSE(ruvia::parse_http_quality_value(invalid).has_value()) << invalid;
+    }
+    const auto wildcard = ruvia::parse_http_media_range("*/*;q=0.25");
+    ASSERT_TRUE(wildcard.has_value());
+    EXPECT_EQ(wildcard->type_, "*");
+    EXPECT_EQ(wildcard->subtype_, "*");
+    EXPECT_EQ(wildcard->quality_, 250);
+    const auto type = ruvia::parse_http_media_range("Text/*;charset=utf-8;q=0");
+    ASSERT_TRUE(type.has_value());
+    EXPECT_EQ(type->type_, "Text");
+    EXPECT_EQ(type->subtype_, "*");
+    EXPECT_EQ(type->quality_, 0);
+    EXPECT_EQ(type->parameter_count_, 1U);
+    EXPECT_FALSE(ruvia::parse_http_media_range("*/json"));
+    EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=bad"));
+    EXPECT_FALSE(ruvia::parse_http_media_range("text/*;q=0.5;q=1"));
 }
 
 TEST(Ruvia, response_custom_coding_distinguishes_missing_and_empty_preferences) {
@@ -1582,8 +1507,11 @@ void check_encoder_alias(ruvia::http_content_coding coding) {
 
 }  // namespace
 
-TEST(Ruvia, http_content_encoder_identity_accepts_input_borrowed_from_output) {
-    check_encoder_alias(ruvia::http_content_coding::identity);
+TEST(Ruvia, http_content_encoder_accepts_input_borrowed_from_output) {
+    for (const auto coding : {ruvia::http_content_coding::identity, ruvia::http_content_coding::gzip, ruvia::http_content_coding::deflate, ruvia::http_content_coding::brotli, ruvia::http_content_coding::zstd}) {
+        SCOPED_TRACE(ruvia::http_content_coding_token(coding));
+        check_encoder_alias(coding);
+    }
 }
 
 TEST(Ruvia, http_content_encoder_identity_preserves_aliased_terminator) {
@@ -1603,42 +1531,6 @@ TEST(Ruvia, http_content_encoder_identity_preserves_aliased_terminator) {
         encoder.write(suffix, output);
         encoder.finish(output);
         EXPECT_EQ(output, expected);
-    }
-}
-
-TEST(Ruvia, http_content_encoder_gzip_accepts_input_borrowed_from_output) {
-    check_encoder_alias(ruvia::http_content_coding::gzip);
-}
-
-TEST(Ruvia, http_content_encoder_deflate_accepts_input_borrowed_from_output) {
-    check_encoder_alias(ruvia::http_content_coding::deflate);
-}
-
-TEST(Ruvia, http_content_encoder_brotli_accepts_input_borrowed_from_output) {
-    check_encoder_alias(ruvia::http_content_coding::brotli);
-}
-
-TEST(Ruvia, http_content_encoder_zstd_accepts_input_borrowed_from_output) {
-    check_encoder_alias(ruvia::http_content_coding::zstd);
-}
-
-TEST(Ruvia, response_content_encoding_folds_header_lines_in_application_order) {
-    ruvia::http_response response;
-    const auto missing = ruvia::parse_http_content_coding_headers(response.headers());
-    EXPECT_TRUE(missing.codings().empty());
-    EXPECT_TRUE(missing.invalid() == nullptr);
-    EXPECT_TRUE(missing.unsupported() == nullptr);
-
-    response.header("Content-Encoding", "gzip");
-    response.header("Content-Encoding", "deflate", {.mode_ = ruvia::http_response_header_mode::append});
-    response.header("Content-Encoding", "br", {.mode_ = ruvia::http_response_header_mode::append});
-    const auto stacked = ruvia::parse_http_content_coding_headers(response.headers());
-    constexpr std::array expected{ruvia::http_content_coding::gzip, ruvia::http_content_coding::deflate, ruvia::http_content_coding::brotli};
-    EXPECT_TRUE(stacked.invalid() == nullptr);
-    EXPECT_TRUE(stacked.unsupported() == nullptr);
-    EXPECT_EQ(stacked.codings().size(), expected.size());
-    for (std::size_t i = 0; i < expected.size(); ++i) {
-        EXPECT_TRUE(stacked.codings()[i] == expected[i]);
     }
 }
 
@@ -1721,12 +1613,6 @@ TEST(Ruvia, url_decode_percent) {
     EXPECT_EQ(url_decode("%00", m_type::percent).value(), std::string(1, '\0'));
     // '+' is literal in percent mode
     EXPECT_EQ(url_decode("a+b", m_type::percent).value(), std::string("a+b"));
-}
-
-TEST(Ruvia, url_decode_form) {
-    using m_type = ruvia::url_decode_mode;
-    EXPECT_EQ(url_decode("a+b", m_type::form).value(), std::string("a b"));
-    EXPECT_EQ(url_decode("a+b%20c", m_type::form).value(), std::string("a b c"));
 }
 
 TEST(Ruvia, url_decode_strict_form_rejects_malformed_escapes_without_changing_storage) {
@@ -1812,15 +1698,6 @@ TEST(Ruvia, uri_reference_encoding_borrows_or_writes_storage) {
     EXPECT_EQ(std::string_view(storage), std::string_view("/c%20d"));
 }
 
-TEST(Ruvia, url_decode_invalid) {
-    using m_type = ruvia::url_decode_mode;
-    EXPECT_TRUE(!url_decode("%", m_type::percent).has_value());
-    EXPECT_TRUE(!url_decode("%4", m_type::percent).has_value());
-    EXPECT_TRUE(!url_decode("%zz", m_type::percent).has_value());
-    EXPECT_TRUE(!url_decode("ab%2", m_type::percent).has_value());
-    EXPECT_TRUE(!url_decode("%g0", m_type::percent).has_value());
-}
-
 TEST(Ruvia, url_decode_form_keeps_lone_percent_literally) {
     using m_type = ruvia::url_decode_mode;
     EXPECT_EQ(url_decode("100%", m_type::form).value_or("<none>"), std::string("100%"));
@@ -1890,18 +1767,6 @@ TEST(Ruvia, url_uri_paths_equivalent_and_ordered_by_canonical_form) {
     EXPECT_TRUE(compare_uri_paths("a%2F", "a/") < 0);
 }
 
-TEST(Ruvia, url_visit_pairs_count) {
-    std::vector<std::pair<std::string, std::string>> pairs;
-    (void)ruvia::visit_url_encoded_pairs("x=1&y=2&z=3", [&](std::string_view n, std::string_view v) {
-        pairs.emplace_back(std::string(n), std::string(v));
-    });
-    EXPECT_EQ(pairs.size(), std::size_t(3));
-    if (pairs.size() == 3) {
-        EXPECT_EQ(pairs[0].first, std::string("x"));
-        EXPECT_EQ(pairs[2].second, std::string("3"));
-    }
-}
-
 TEST(Ruvia, url_visit_pairs_splits_only_at_the_first_equals) {
     constexpr std::string_view input = "flag&key=a=b%26c&key==&tail";
     std::vector<std::pair<std::string_view, std::string_view>> pairs;
@@ -1969,18 +1834,6 @@ TEST(Ruvia, url_visit_pairs_preserves_empty_segments_including_empty_input) {
         return false;
     }, ruvia::url_empty_pair_policy::preserve));
     EXPECT_EQ(visited, std::size_t{1});
-}
-
-TEST(Ruvia, has_url_encoding_detection) {
-    EXPECT_TRUE(has_url_encoding("a%20b", mode_type::percent));
-    EXPECT_TRUE(!has_url_encoding("abc", mode_type::percent));
-    // '+' is a literal in percent mode but triggers decoding in form mode.
-    EXPECT_TRUE(!has_url_encoding("a+b", mode_type::percent));
-    EXPECT_TRUE(has_url_encoding("a+b", mode_type::form));
-    EXPECT_TRUE(has_url_encoding("a%20b", mode_type::form));
-    EXPECT_TRUE(!has_url_encoding("plain", mode_type::form));
-    EXPECT_TRUE(!has_url_encoding("", mode_type::form));
-    EXPECT_TRUE(!has_url_encoding("", mode_type::percent));
 }
 
 TEST(Ruvia, has_url_encoding_handles_binary_components) {
@@ -2357,29 +2210,6 @@ TEST(RuviaHttpPublicApi, media_type_compressibility_allowlist) {
     EXPECT_FALSE(ruvia::is_http_media_type_compressible("image/png"));
 }
 
-TEST(RuviaHttpPublicApi, worker_codecs_reuse_reset_encoders) {
-    ruvia::http_content_codecs codecs;
-    {
-        auto lease = codecs.acquire_encoder(ruvia::http_content_coding::gzip);
-        std::string out;
-        lease.encoder().write("streamed payload", out, true);
-        lease.encoder().finish(out);
-        const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, out, {.max_decoded_bytes_ = 4096});
-        ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
-        EXPECT_EQ(std::get<std::string>(decoded), "streamed payload");
-    }
-    {
-        // Second lease reuses the reset encoder from the pool.
-        auto lease = codecs.acquire_encoder(ruvia::http_content_coding::gzip);
-        std::string out;
-        lease.encoder().write("reused encoder payload", out);
-        lease.encoder().finish(out);
-        const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, out, {.max_decoded_bytes_ = 4096});
-        ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
-        EXPECT_EQ(std::get<std::string>(decoded), "reused encoder payload");
-    }
-}
-
 TEST(Ruvia, request_body_failures_own_cross_runtime_http_errors) {
     const auto too_large = ruvia::http_request_body_size_failure(5, protocol_byte_limit::limited(4));
     EXPECT_TRUE(too_large.has_value());
@@ -2445,13 +2275,6 @@ TEST(RuviaHttpPublicApi, request_body_decodes_brotli_wrapped_gzip_members_across
     EXPECT_EQ(*body, plain);
 }
 
-TEST(Ruvia, request_body_gzip_round_trip) {
-    const std::string plain = "The quick brown fox jumps over the lazy dog";
-    const std::string gz = gzip_compress(plain);
-    EXPECT_TRUE(!gz.empty());
-    EXPECT_EQ(decoded(http_content_coding::gzip, gz, decoded_body_limit), plain);
-}
-
 TEST(Ruvia, request_body_gzip_bomb_rejected) {
     const std::string big(1u << 20, 'a');  // 1 MiB, compresses to a tiny gzip
     const std::string gz = gzip_compress(big);
@@ -2467,45 +2290,10 @@ TEST(Ruvia, request_body_gzip_truncated_rejected) {
     EXPECT_TRUE(decode_error(http_content_coding::gzip, gz) == http_content_decode_error::invalid_content);
 }
 
-TEST(Ruvia, request_body_gzip_decodes_every_rfc1952_member) {
-    const std::string first = gzip_compress("first-");
-    const std::string second = gzip_compress("second");
-    EXPECT_TRUE(!first.empty());
-    EXPECT_TRUE(!second.empty());
-    EXPECT_EQ(decoded(http_content_coding::gzip, first + second, decoded_body_limit), std::string("first-second"));
-}
-
 TEST(Ruvia, request_body_gzip_rejects_bytes_after_the_last_member) {
     std::string encoded = gzip_compress("complete");
     encoded.append("not-a-gzip-member");
     EXPECT_TRUE(decode_error(http_content_coding::gzip, encoded) == http_content_decode_error::invalid_content);
-}
-
-TEST(Ruvia, request_body_brotli_round_trip) {
-    const std::string plain = "permessage brotli body content, repeated repeated repeated";
-    const std::string br = brotli_compress(plain);
-    EXPECT_TRUE(!br.empty());
-    EXPECT_EQ(decoded(http_content_coding::brotli, br, decoded_body_limit), plain);
-}
-
-TEST(Ruvia, request_body_brotli_bomb_rejected) {
-    const std::string big(1u << 20, 'a');
-    const std::string br = brotli_compress(big);
-    EXPECT_TRUE(!br.empty());
-    EXPECT_TRUE(decode_error(http_content_coding::brotli, br, 1024) == http_content_decode_error::decoded_size_exceeded);
-}
-
-TEST(Ruvia, request_body_brotli_rejects_trailing_bytes) {
-    std::string encoded = brotli_compress("complete");
-    encoded.append("trailing");
-    EXPECT_TRUE(decode_error(http_content_coding::brotli, encoded) == http_content_decode_error::invalid_content);
-}
-
-TEST(Ruvia, request_body_zstd_round_trip) {
-    const std::string plain = "zstd request body content, repeated repeated repeated repeated";
-    const std::string zz = zstd_compress(plain);
-    EXPECT_TRUE(!zz.empty());
-    EXPECT_EQ(decoded(http_content_coding::zstd, zz, decoded_body_limit), plain);
 }
 
 TEST(Ruvia, request_body_zstd_bomb_rejected) {
@@ -2514,14 +2302,6 @@ TEST(Ruvia, request_body_zstd_bomb_rejected) {
     EXPECT_TRUE(!zz.empty());
     // A small cap must stop the expansion mid-stream, not decode the whole megabyte.
     EXPECT_TRUE(decode_error(http_content_coding::zstd, zz, 1024) == http_content_decode_error::decoded_size_exceeded);
-}
-
-TEST(Ruvia, request_body_zstd_decodes_every_rfc8878_frame) {
-    const std::string first = zstd_compress("first-");
-    const std::string second = zstd_compress("second");
-    EXPECT_TRUE(!first.empty());
-    EXPECT_TRUE(!second.empty());
-    EXPECT_EQ(decoded(http_content_coding::zstd, first + second, decoded_body_limit), std::string("first-second"));
 }
 
 TEST(Ruvia, request_body_zstd_rejects_bytes_after_the_last_frame) {

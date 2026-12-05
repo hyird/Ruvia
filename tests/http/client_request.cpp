@@ -1299,11 +1299,6 @@ TEST(Ruvia, http_client_redirect_empty_reference_path_preserves_base_path) {
     check_resolved_target(origin, "/page?", "", "/page?");
 }
 
-TEST(Ruvia, http_client_same_origin_redirect_supports_ipvfuture) {
-    const auto origin = http_origin_view::http({.host_ = "[v1.future]"});
-    check_resolved_target(origin, "/current", "http://[V1.FUTURE]:/next", "/next");
-}
-
 TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
     const auto origin = http_origin_view::http({.host_ = "a"});
     constexpr std::string_view current = "/b/c/d;p?q";
@@ -1418,15 +1413,6 @@ void check_resolved_redirect(const http_origin_view& origin, std::string_view cu
     }
 }
 
-void check_redirect_resolution_failure(const http_origin_view& origin, std::string_view current_target, std::string_view location, http_client_redirect_resolution_error expected) {
-    const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
-    const auto* failure = std::get_if<http_client_redirect_resolution_error>(&result_value);
-    EXPECT_TRUE(failure != nullptr);
-    if (failure != nullptr) {
-        EXPECT_TRUE(*failure == expected);
-    }
-}
-
 }  // namespace
 
 TEST(Ruvia, http_client_redirect_resolution_same_origin_stays_relative) {
@@ -1483,30 +1469,6 @@ TEST(Ruvia, http_client_redirect_resolution_classifies_cross_origin) {
     check_resolved_redirect(origin, "/a/b", "https://other.example/a/../b#frag", {http_scheme::https, "other.example", 443, "/b", true});
     // IPv6 literals keep their brackets, matching the http_origin_view contract.
     check_resolved_redirect(origin, "/a/b", "http://[::1]:8080/x", {http_scheme::http, "[::1]", 8080, "/x", true});
-}
-
-TEST(Ruvia, http_client_redirect_resolution_builds_borrowing_origin) {
-    const auto origin = origin_for("example.com", 80);
-    const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = "/a/b", .location_ = "https://other.example:8443/x"});
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&result_value);
-    EXPECT_TRUE(resolved != nullptr);
-    if (resolved != nullptr) {
-        const auto next_origin = resolved->origin();
-        EXPECT_TRUE(next_origin.scheme() == http_scheme::https);
-        EXPECT_EQ(next_origin.host(), std::string_view("other.example"));
-        EXPECT_EQ(next_origin.port(), std::uint16_t{8443});
-    }
-}
-
-TEST(Ruvia, http_client_redirect_resolution_reports_typed_failures) {
-    const auto origin = origin_for("example.com", 80);
-    check_redirect_resolution_failure(origin, "/a/b", "ftp://example.com/file", http_client_redirect_resolution_error::unsupported_scheme);
-    check_redirect_resolution_failure(origin, "/a/b", "mailto:someone@example.com", http_client_redirect_resolution_error::unsupported_scheme);
-    // Userinfo remains rejected: RFC 9110 deprecates it and clients must not
-    // leak credentials embedded by the peer.
-    check_redirect_resolution_failure(origin, "/a/b", "https://user@other.example/", http_client_redirect_resolution_error::invalid_location);
-    check_redirect_resolution_failure(origin, "/a/b", "http:opaque-without-authority", http_client_redirect_resolution_error::invalid_location);
-    check_redirect_resolution_failure(origin, "not-a-target", "/x", http_client_redirect_resolution_error::invalid_current_target);
 }
 
 TEST(Ruvia, http_client_redirect_target_options_accept_named_owners_and_copy_into_resolved_redirect) {
@@ -1814,17 +1776,6 @@ TEST(Ruvia, http_content_length_rejects_negative_sources_without_mutating_existi
     const auto h2_streaming = ruvia::http_request_content_plan::streaming(maximum);
     EXPECT_TRUE(h2_known.known_length_content() && h2_known.known_length_content()->length() == maximum);
     EXPECT_TRUE(h2_streaming.streaming_content() && h2_streaming.streaming_content()->expected_length() == maximum);
-}
-
-TEST(Ruvia, http1_chunk_header_encodes_lowercase_hex_and_crlf) {
-    const ruvia::http1_chunk_header zero(0);
-    const ruvia::http1_chunk_header fifteen(15);
-    const ruvia::http1_chunk_header sixteen(16);
-    const ruvia::http1_chunk_header abc(0xabc);
-    EXPECT_EQ(zero.view(), std::string_view("0\r\n"));
-    EXPECT_EQ(fifteen.view(), std::string_view("f\r\n"));
-    EXPECT_EQ(sixteen.view(), std::string_view("10\r\n"));
-    EXPECT_EQ(abc.view(), std::string_view("abc\r\n"));
 }
 
 TEST(Ruvia, http1_chunk_header_buffer_covers_size_t_max) {

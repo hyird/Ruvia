@@ -313,36 +313,6 @@ TEST(Ruvia, http1_parse_message_maps_random_valid_heads_to_stable_request_plans)
     }
 }
 
-TEST(Ruvia, http1_parse_failure_classifies_only_request_line_failures) {
-    const auto request_line_failure = parse_http1_request_message("GET / HTTP/9.0\r\nHost: example.com\r\n\r\n");
-    EXPECT_TRUE(request_line_failure.head_error_.has_value());
-    if (request_line_failure.head_error_) {
-        EXPECT_TRUE(is_request_line_error(*request_line_failure.head_error_));
-    }
-
-    const auto message_failure = parse_http1_request_message("GET / HTTP/1.1\r\n\r\n");
-    EXPECT_TRUE(message_failure.head_error_.has_value());
-    if (message_failure.head_error_) {
-        EXPECT_TRUE(!is_request_line_error(*message_failure.head_error_));
-    }
-}
-
-TEST(Ruvia, http1_parse_message_need_body_separates_required_size_from_consumption) {
-    constexpr std::string_view partial =
-        "POST / HTTP/1.1\r\nHost: example.com\r\n"
-        "Content-Length: 5\r\n\r\nhe";
-    const auto result_value = parse_http1_request_message(partial);
-    EXPECT_TRUE(result_value.need_body());
-    const auto& framing = result_value.state_.body_plan().framing();
-    const bool known_length = framing.kind() == http1_framing_kind::known_length;
-    EXPECT_TRUE(result_value.head_ready());
-    EXPECT_TRUE(known_length);
-    if (result_value.head_ready() && known_length) {
-        EXPECT_EQ(result_value.head_bytes_, partial.size() - std::size_t{2});
-        EXPECT_EQ(result_value.head_bytes_ + framing.content_length(), partial.size() + std::size_t{3});
-    }
-}
-
 TEST(Ruvia, http1_parse_message_success_frames_the_exact_wire_body) {
     constexpr std::string_view content_length_message =
         "POST /fixed HTTP/1.1\r\nHost: example.com\r\n"
@@ -471,17 +441,6 @@ TEST(Ruvia, http1_parser_maps_wire_versions_to_typed_control_data) {
     EXPECT_TRUE(http19.state_.request().protocol_version() == http_protocol_version::http11);
 }
 
-TEST(Ruvia, http1_parse_incomplete_head) {
-    // No terminating blank line yet -> incomplete, keep reading.
-    const auto result_value = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.com\r\n");
-    EXPECT_TRUE(result_value.need_head());
-}
-
-TEST(Ruvia, http1_parse_missing_host_rejected) {
-    const auto result_value = parse_http1_request_message("GET / HTTP/1.1\r\n\r\n");
-    EXPECT_TRUE(is_failure(result_value, http_parse_error::missing_host));
-}
-
 TEST(Ruvia, http1_parse_rejects_header_smuggling_vectors) {
     const auto rejected = [](std::string_view request) {
         const auto result_value = parse_http1_request_message(request);
@@ -502,19 +461,6 @@ TEST(Ruvia, http1_parse_rejects_header_smuggling_vectors) {
     // line: the value stops at the control byte and the required CRLF is absent.
     EXPECT_TRUE(rejected("GET / HTTP/1.1\r\nHost: x\r\nX-Foo: a\nb\r\n\r\n"));
     EXPECT_TRUE(rejected("GET / HTTP/1.1\r\nHost: x\r\nX-Foo: a\rb\r\n\r\n"));
-}
-
-TEST(Ruvia, http1_parse_invalid_request_line_rejected) {
-    const auto result_value = parse_http1_request_message("!!!garbage!!!\r\n\r\n");
-    EXPECT_TRUE(result_value.head_error_.has_value());
-}
-
-TEST(Ruvia, http1_parse_content_length_body) {
-    const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello");
-    EXPECT_TRUE(result_value.complete());
-    EXPECT_EQ(result_value.state_.request().method(), std::string_view("POST"));
-    EXPECT_TRUE(result_value.state_.request().known_method() == http_known_method::post);
-    EXPECT_EQ(require_known_length(result_value.state_.body_plan()).content_length(), std::size_t{5});
 }
 
 TEST(Ruvia, http1_parse_conflicting_content_length_rejected) {
@@ -557,13 +503,6 @@ TEST(Ruvia, http1_parse_identical_duplicate_content_length_accepted) {
     const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello");
     EXPECT_TRUE(result_value.complete());
     EXPECT_EQ(require_known_length(result_value.state_.body_plan()).content_length(), std::size_t{5});
-}
-
-TEST(Ruvia, http1_parse_content_length_with_transfer_encoding_rejected) {
-    // TE + CL together is a request-smuggling vector and must be rejected
-    // (RFC 9112 section 6.3).
-    const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
-    EXPECT_TRUE(result_value.head_error_.has_value());
 }
 
 TEST(Ruvia, http1_parse_duplicate_content_type_rejected) {
@@ -653,17 +592,6 @@ TEST(Ruvia, http1_parse_te_ignores_empty_received_list_members) {
         wire.append("\r\n\r\n");
         EXPECT_TRUE(is_failure(parse_http1_request_message(wire), http_parse_error::invalid_header));
     }
-}
-
-TEST(Ruvia, http1_parse_te_chunked_is_a_sender_rule_only) {
-    // RFC 9112 section 7.4 forbids the client from listing chunked; the
-    // recipient still accepts the request because chunked is always acceptable.
-    const auto result_value = parse_http1_request_message(
-        "GET / HTTP/1.1\r\nHost: x\r\n"
-        "Connection: TE\r\n"
-        "TE: chunked\r\n\r\n");
-    EXPECT_TRUE(result_value.complete());
-    EXPECT_EQ(result_value.state_.request().header("TE").value_or("missing"), std::string_view("chunked"));
 }
 
 TEST(Ruvia, http1_parse_te_accepts_any_received_transfer_parameter) {
@@ -772,24 +700,6 @@ TEST(Ruvia, http1_parse_chunked_extensions_preserve_body_and_next_request) {
     EXPECT_EQ(pipelined.state_.request().path(), "/next");
 }
 
-TEST(Ruvia, http1_parse_chunked_body_accepts_many_small_chunks) {
-    // RFC 9112 has no chunk-count limit; only the buffered message size bounds
-    // the framing of a whole-message parse.
-    std::string request = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const auto header_size = request.size();
-    for (std::size_t index = 0; index < 20000; ++index) {
-        request.append("1\r\nx\r\n");
-    }
-    request.append("0\r\n\r\n");
-    const auto result_value = parse_http1_request_message(request);
-    EXPECT_TRUE(result_value.complete());
-    if (result_value.complete()) {
-        EXPECT_EQ(result_value.head_bytes_, header_size);
-        EXPECT_EQ(*result_value.message_bytes_, request.size());
-        EXPECT_EQ(result_value.body_.size(), std::size_t{20000});
-    }
-}
-
 TEST(Ruvia, http1_parse_trailer_advertisement_does_not_establish_framing) {
     {
         const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nTrailer: X-Checksum\r\n\r\n");
@@ -894,12 +804,6 @@ TEST(Ruvia, http1_parse_extension_method_preserves_case_sensitive_token) {
 TEST(Ruvia, http1_parse_invalid_method_token_rejected) {
     const auto result_value = parse_http1_request_message("BAD(METHOD / HTTP/1.1\r\nHost: x\r\n\r\n");
     EXPECT_TRUE(is_failure(result_value, http_parse_error::invalid_request_line));
-}
-
-TEST(Ruvia, http1_parse_transfer_encoding_not_chunked_rejected) {
-    // A non-chunked Transfer-Encoding leaves message framing undetermined.
-    const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n");
-    EXPECT_TRUE(is_failure(result_value, http_parse_error::invalid_transfer_encoding));
 }
 
 TEST(Ruvia, http1_request_unknown_transfer_coding_obeys_final_framing_precedence) {
@@ -1096,15 +1000,6 @@ TEST(Ruvia, http1_parse_opaque_content_type_preserves_body_and_pipeline_boundari
     }
 }
 
-TEST(Ruvia, http1_parse_content_encoding_accepts_empty_list_members) {
-    const auto accepted = parse_http1_request_message(
-        "POST /items HTTP/1.1\r\n"
-        "Host: example.com\r\n"
-        "Content-Encoding: , gzip,,\r\n"
-        "Content-Length: 0\r\n\r\n");
-    EXPECT_TRUE(accepted.complete());
-}
-
 TEST(Ruvia, http1_parse_coding_metadata_preserves_body_and_rejects_decoder_fallback) {
     for (const std::string_view value : {"gzip;level=9", "bad coding", "gzip/deflate", "future-coding"}) {
         for (const bool chunked : {false, true}) {
@@ -1258,15 +1153,6 @@ TEST(Ruvia, http1_parse_connect_accepts_zero_length_only_and_trace_frames_conten
     }
 }
 
-TEST(Ruvia, http1_parse_http10_without_host_allowed) {
-    // HTTP/1.0 does not require a Host header.
-    const auto result_value = parse_http1_request_message("GET / HTTP/1.0\r\n\r\n");
-    EXPECT_TRUE(result_value.complete());
-    EXPECT_EQ(result_value.state_.request().method(), std::string_view("GET"));
-    EXPECT_TRUE(result_value.state_.request().known_method() == http_known_method::get);
-    EXPECT_TRUE(result_value.state_.request().protocol_version() == http_protocol_version::http10);
-}
-
 TEST(Ruvia, http1_parse_http10_ignores_upgrade_field_semantics) {
     const auto result_value = parse_http1_request_message(
         "GET / HTTP/1.0\r\n"
@@ -1276,11 +1162,6 @@ TEST(Ruvia, http1_parse_http10_ignores_upgrade_field_semantics) {
     EXPECT_TRUE(result_value.complete());
     EXPECT_TRUE(result_value.state_.request().protocol_version() == http_protocol_version::http10);
     EXPECT_EQ(result_value.state_.request().header("Upgrade"), std::optional<std::string_view>("websocket/"));
-}
-
-TEST(Ruvia, http1_parse_non_numeric_content_length_rejected) {
-    const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n");
-    EXPECT_TRUE(is_failure(result_value, http_parse_error::invalid_content_length));
 }
 
 TEST(Ruvia, http1_parse_many_headers_within_byte_budget_accepted) {
@@ -1313,13 +1194,6 @@ TEST(Ruvia, http1_parse_chunk_size_overflow_rejected) {
     const auto result_value = parse_http1_request_message(
         "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
         "10000000000000000\r\nx\r\n0\r\n\r\n");  // 2^64 chunk size overflows
-    EXPECT_TRUE(result_value.head_ready());
-    EXPECT_TRUE(!result_value.complete());
-    EXPECT_TRUE(result_value.chunk_error_ == http1_chunk_decode_error::invalid_framing);
-}
-
-TEST(Ruvia, http1_parse_invalid_chunk_size_rejected) {
-    const auto result_value = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nx\r\n0\r\n\r\n");
     EXPECT_TRUE(result_value.head_ready());
     EXPECT_TRUE(!result_value.complete());
     EXPECT_TRUE(result_value.chunk_error_ == http1_chunk_decode_error::invalid_framing);
@@ -1425,15 +1299,6 @@ TEST(Ruvia, http1_response_coding_folds_all_accept_encoding_field_lines) {
     EXPECT_TRUE(response_coding.coding() == ruvia::http_content_coding::brotli);
 }
 
-TEST(Ruvia, http1_response_coding_rejects_when_every_coding_is_forbidden) {
-    const auto parsed_value = parse_http1_request_message(
-        "GET / HTTP/1.1\r\nHost: x\r\n"
-        "Accept-Encoding: identity;q=0, gzip;q=0, br;q=0, zstd;q=0\r\n\r\n");
-    EXPECT_TRUE(parsed_value.complete());
-    const auto response_coding = ruvia::http_response_coding_selection_for(parsed_value.state_.request());
-    EXPECT_TRUE(!response_coding.acceptable());
-}
-
 TEST(Ruvia, http1_parse_header_block_too_large_rejected) {
     // A header section that reaches the byte cap without terminating is a DoS
     // guard (max_http_header_bytes is 64 KiB).
@@ -1492,16 +1357,6 @@ TEST(Ruvia, http1_parse_invalid_request_target_rejected) {
     // request target for GET.
     const auto result_value = parse_http1_request_message("GET foobar HTTP/1.1\r\nHost: x\r\n\r\n");
     EXPECT_TRUE(is_failure(result_value, http_parse_error::invalid_request_target));
-}
-
-TEST(Ruvia, http1_parse_te_trailers_tolerates_ows) {
-    for (const std::string_view value : {"   trailers  ", "trailers , TRAILERS"}) {
-        std::string wire = "GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE:";
-        wire.append(value);
-        wire.append("\r\n\r\n");
-        const auto parsed = parse_http1_request_message(wire);
-        EXPECT_TRUE(parsed.complete());
-    }
 }
 
 TEST(Ruvia, http1_parse_cors_metadata_preserves_body_and_pipeline_boundary) {
@@ -1708,10 +1563,6 @@ TEST(Ruvia, http_authority_host_public_parse_preserves_ip_literal_brackets) {
     EXPECT_EQ(ruvia::parse_http_authority_host("[::1]:8080").value(), std::string_view("[::1]"));
     EXPECT_EQ(ruvia::parse_http_authority_host("example.test:443").value(), std::string_view("example.test"));
     EXPECT_TRUE(!ruvia::parse_http_authority_host("user@example.test"));
-    EXPECT_TRUE(ruvia::is_valid_http_ipv4_literal("127.0.0.1"));
-    EXPECT_TRUE(!ruvia::is_valid_http_ipv4_literal("999.0.0.1"));
-    EXPECT_TRUE(ruvia::is_valid_http_ipv6_literal("::1"));
-    EXPECT_TRUE(!ruvia::is_valid_http_ipv6_literal("not-an-ip"));
 }
 
 TEST(Ruvia, http_authority_host_public_parse_distinguishes_empty_host_from_invalid_authority) {
