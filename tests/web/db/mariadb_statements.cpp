@@ -278,15 +278,20 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     using namespace mariadb_statement_test;
     const std::vector<double> doubles{0.1, 1e20, -0.000123, 2.5e300, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
     const std::vector<float> floats{0.1F, 3.1415927F, -1.17549435e-38F, 2.5F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+    constexpr double limit = std::numeric_limits<float>::max();
+    constexpr double tiny = std::numeric_limits<float>::denorm_min();
+    const double above = std::nextafter(limit, std::numeric_limits<double>::infinity());
+    const std::array<double, 6> boundaries{limit, -limit, tiny, above, -above, tiny / 4};
     std::vector<binary_row> rows{};
     for (std::size_t index = 0; index < doubles.size(); ++index) {
-        rows.push_back(binary_row({real(doubles[index]), single(floats[index])}));
+        rows.push_back(binary_row({real(doubles[index]), single(floats[index]), real(boundaries[index])}));
     }
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({
                        {.rows_ = std::vector<std::string>({std::string("x")})},
                        {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>({
                             {.name_ = std::string("d"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
                             {.name_ = std::string("f"), .type_ = type_float, .decimals_ = not_fixed, .length_ = 12},
+                            {.name_ = std::string("edge"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
                         }),
                            .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)},
                    }),
@@ -297,7 +302,7 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     std::optional<db_rows> text_rows;
     std::optional<db_rows> prepared_rows;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f FROM reals", text_rows, prepared_rows);
+        co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f, edge FROM reals", text_rows, prepared_rows);
     });
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), doubles.size());
@@ -313,6 +318,19 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     for (std::size_t index = 4; index < doubles.size(); ++index) {
         EXPECT_THROW((void)(*prepared_rows)[index]["d"].as<double>(), conversion_error);
         EXPECT_THROW((void)(*prepared_rows)[index]["f"].as<float>(), conversion_error);
+    }
+    for (std::size_t index = 0; index < boundaries.size(); ++index) {
+        const auto& field = (*prepared_rows)[index]["edge"];
+        if (index < 3) {
+            EXPECT_EQ(field.as<float>(), static_cast<float>(boundaries[index]));
+        } else {
+            try {
+                (void)field.as<float>();
+                ADD_FAILURE() << "Accepted out-of-range double " << boundaries[index];
+            } catch (const conversion_error& error) {
+                EXPECT_EQ(error.code(), conversion_error::code_type::out_of_range);
+            }
+        }
     }
 }
 

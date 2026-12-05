@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -469,7 +470,8 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             .private_key_pem_ = client_key_pem,
         };
 
-        ruvia::tcp_client client(loop, cfg);
+        auto owner = std::make_unique<ruvia::tcp_client>(loop, cfg);
+        auto& client = *owner;
         co_await client.connect();
         EXPECT_EQ(client.peer_endpoint().port().value(), server_port);
         EXPECT_NE(client.local_endpoint().port().value(), std::uint16_t{0});
@@ -486,7 +488,10 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             reply.append(*part);
         }
         EXPECT_EQ(reply, "ack:hello-mtls");
+        auto cold_text = client.read_text();
         co_await client.shutdown();
+        owner.reset();
+        EXPECT_THROW((void)co_await std::move(cold_text), std::logic_error);
 
         while (!server_done) {
             (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(1));

@@ -569,25 +569,8 @@ class route_entry;
 
 class route_match final {
 public:
-    route_match() noexcept = default;
-
-    route_match(const route_match& other) noexcept :
-        param_count_(other.param_count_) {
-        for (std::size_t i = 0; i < param_count_; ++i) {
-            std::construct_at(&storage_.views_[i], other.storage_.views_[i]);
-        }
-    }
-
-    route_match& operator=(const route_match& other) noexcept {
-        param_count_ = other.param_count_;
-        for (std::size_t i = 0; i < param_count_; ++i) {
-            std::construct_at(&storage_.views_[i], other.storage_.views_[i]);
-        }
-        return *this;
-    }
-
     [[nodiscard]] std::span<const std::string_view> values() const& noexcept {
-        return param_count_ == 0 ? std::span<const std::string_view>{} : std::span<const std::string_view>(storage_.views_.data(), param_count_);
+        return std::span(views_).first(param_count_);
     }
     [[nodiscard]] std::span<const std::string_view> values() const&& = delete;
 
@@ -608,17 +591,12 @@ public:
             return false;
         }
 
-        std::construct_at(&storage_.views_[param_count_++], value);
+        views_[param_count_++] = value;
         return true;
     }
 
 private:
-    union storage_type {
-        char empty_{};
-        std::array<std::string_view, max_route_params> views_;
-    };
-
-    storage_type storage_{};
+    std::array<std::string_view, max_route_params> views_{};
     std::size_t param_count_{0};
 };
 

@@ -130,7 +130,7 @@ public:
     bool changed_{false};
     bool verify_{false};
     std::vector<unsigned int> types_;
-    std::vector<std::max_align_t> binds_;
+    std::vector<st_mysql_bind> binds_;
     std::vector<mariadb_param_value> values_;
     std::vector<mariadb_column> columns_;
     std::size_t column_bytes_{0};

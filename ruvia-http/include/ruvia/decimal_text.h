@@ -31,7 +31,36 @@ concept parsed_integer = std::integral<t_type> && !std::same_as<std::remove_cv_t
 // exactly 1*DIGIT.
 template <detail::parsed_integer t_type>
 [[nodiscard]] constexpr std::optional<t_type> parse_integer(std::string_view text) noexcept {
-    t_type value{};
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    using value_type = std::remove_cv_t<t_type>;
+    if (std::is_constant_evaluated()) {
+        // Integer from_chars is not constexpr in C++20. Accumulate the
+        // magnitude so the most negative signed value never needs negating.
+        const bool negative = std::is_signed_v<value_type> && text.front() == '-';
+        if (negative) {
+            text.remove_prefix(1);
+            if (text.empty()) {
+                return std::nullopt;
+            }
+        }
+        using magnitude_type = std::make_unsigned_t<value_type>;
+        const magnitude_type limit = static_cast<magnitude_type>((std::numeric_limits<value_type>::max)()) + negative;
+        magnitude_type magnitude = 0;
+        for (const char c : text) {
+            if (c < '0' || c > '9') {
+                return std::nullopt;
+            }
+            const auto digit = static_cast<magnitude_type>(c - '0');
+            if (magnitude > (limit - digit) / 10) {
+                return std::nullopt;
+            }
+            magnitude = static_cast<magnitude_type>(magnitude * 10 + digit);
+        }
+        return static_cast<value_type>(negative ? magnitude_type{0} - magnitude : magnitude);
+    }
+    value_type value{};
     const auto* last = text.data() + text.size();
     const auto [end, error] = std::from_chars(text.data(), last, value, 10);
     if (error != std::errc{} || end != last) {

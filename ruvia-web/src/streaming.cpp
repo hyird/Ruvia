@@ -32,6 +32,7 @@
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
+#include "transport_stream_end.h"
 namespace {
 
 constexpr const char* response_stream_lane_in_progress = "response stream output operation is already in progress";
@@ -103,6 +104,14 @@ websocket& context::websocket() & {
         throw std::logic_error("websocket is not available");
     }
     return output->get_websocket();
+}
+
+task<std::optional<std::string_view>> detail::read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
+    const auto chunk = co_await std::move(read);
+    if (!chunk) {
+        co_return std::nullopt;
+    }
+    co_return as_chars(*chunk);
 }
 
 namespace {

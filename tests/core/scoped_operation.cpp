@@ -625,6 +625,40 @@ TEST(Ruvia, scoped_operation_direct_spawn_retires_frame_before_join_and_capabili
     loops.join();
 }
 
+TEST(Ruvia, scoped_operation_nested_creation_during_parameter_move_keeps_frames_independent) {
+    struct frame_input final {
+        frame_input(tracked_payload outer, payload_counter& inner, std::optional<ruvia::task<void>>& sibling) :
+            outer_(std::move(outer)),
+            inner_(inner),
+            sibling_(sibling) {
+            sibling_.emplace(cold_with_payload(tracked_payload(32, 'i', &inner_)));
+        }
+        frame_input(frame_input&& other) :
+            frame_input(std::move(other.outer_), other.inner_, other.sibling_) {}
+
+        tracked_payload outer_;
+        payload_counter& inner_;
+        std::optional<ruvia::task<void>>& sibling_;
+    };
+    const auto make_outer = [](frame_input input) -> ruvia::task<void> {
+        static_cast<void>(input);
+        co_return;
+    };
+    payload_counter outer, inner;
+    std::optional<ruvia::task<void>> sibling;
+    ruvia::operation_scope scope;
+    auto task = scope.attach(make_outer(frame_input(tracked_payload(64, 'o', &outer), inner, sibling)));
+    ASSERT_TRUE(task.valid());
+    EXPECT_EQ(outer.live_bytes(), 64U);
+    scope.close();
+    EXPECT_FALSE(task.valid());
+    EXPECT_EQ(outer.live_bytes(), 0U);
+    ASSERT_TRUE(sibling && sibling->valid());
+    EXPECT_EQ(inner.live_bytes(), 32U);
+    sibling.reset();
+    EXPECT_EQ(inner.live_bytes(), 0U);
+}
+
 TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
     ruvia::operation_scope scope;
     payload_counter resource;

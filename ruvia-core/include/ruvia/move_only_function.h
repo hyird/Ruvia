@@ -70,8 +70,7 @@ public:
             }
         }
         if constexpr (detail::move_only_function_fits_inline<stored_type>) {
-            ::new (storage_) stored_type(std::forward<fn_type>(fn));
-            object_ = storage_;
+            object_ = ::new (storage_) stored_type(std::forward<fn_type>(fn));
             operations_ = &inline_operations<stored_type>;
         } else {
             object_ = new stored_type(std::forward<fn_type>(fn));
@@ -142,7 +141,7 @@ private:
     struct operations final {
         invoke_type invoke_ = nullptr;
         void (*destroy_)(void*) noexcept = nullptr;
-        void (*move_)(void*, void*) noexcept = nullptr;
+        void* (*move_)(void*, void*) noexcept = nullptr;
     };
 
     template <typename stored_type>
@@ -156,10 +155,11 @@ private:
     }
 
     template <typename stored_type>
-    static void move_inline(void* source_value, void* destination) noexcept {
+    static void* move_inline(void* source_value, void* destination) noexcept {
         auto* stored = static_cast<stored_type*>(source_value);
-        ::new (destination) stored_type(std::move(*stored));
+        auto* moved = ::new (destination) stored_type(std::move(*stored));
         stored->~stored_type();
+        return moved;
     }
 
     template <typename stored_type>
@@ -174,10 +174,6 @@ private:
     template <typename stored_type>
     static inline constexpr operations heap_operations{&invoke<stored_type>, &destroy_heap<stored_type>, nullptr};
 
-    [[nodiscard]] bool is_inline() const noexcept {
-        return object_ == static_cast<const void*>(storage_);
-    }
-
     void reset() noexcept {
         // User destruction may reset or destroy this wrapper again.
         const auto* const operations_value = std::exchange(operations_, nullptr);
@@ -189,16 +185,12 @@ private:
 
     void move_from(move_only_function& other) noexcept {
         // Moving or retiring the target may destroy its source wrapper.
-        const bool inline_storage = other.is_inline();
         const auto* const operations_value = std::exchange(other.operations_, nullptr);
         void* const object_value = std::exchange(other.object_, nullptr);
         if (operations_value == nullptr) {
             return;
         }
-        if (inline_storage) {
-            operations_value->move_(object_value, storage_);
-        }
-        object_ = inline_storage ? storage_ : object_value;
+        object_ = operations_value->move_ ? operations_value->move_(object_value, storage_) : object_value;
         operations_ = operations_value;
     }
 

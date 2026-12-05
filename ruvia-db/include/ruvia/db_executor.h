@@ -560,11 +560,18 @@ public:
                 if (!std::isfinite(double_val->value_)) {
                     throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number");
                 }
-                const auto narrowed = static_cast<t_type>(double_val->value_);
-                if (!std::isfinite(narrowed) || (narrowed == 0 && double_val->value_ != 0)) {
-                    throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                if constexpr (std::same_as<t_type, float>) {
+                    if (double_val->value_ < std::numeric_limits<float>::lowest() || double_val->value_ > std::numeric_limits<float>::max()) {
+                        throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                    }
+                    const auto narrowed = static_cast<float>(double_val->value_);
+                    if (narrowed == 0 && double_val->value_ != 0) {
+                        throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
+                    }
+                    return narrowed;
+                } else {
+                    return static_cast<t_type>(double_val->value_);
                 }
-                return narrowed;
             }
         } else if (const auto* bool_val = std::get_if<bool>(&storage_)) {
             if constexpr (std::is_same_v<t_type, bool>) {

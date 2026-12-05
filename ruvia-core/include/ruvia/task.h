@@ -41,11 +41,9 @@ class task_completion_state;
 template <typename t_type>
 concept asio_task_result = std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>;
 
-// Fixed-address prefix block allocated in the same mimalloc block right before
-// the compiler coroutine frame. Keeping both lifetime refcounting and optional
-// operation_scope linkage here keeps ruvia::task<T> pointer-sized (8 bytes),
-// eliminates O(1) list relinking on every move, and lets operation_scope::close()
-// destroy cold coroutine locals without leaving a surviving task handle dangling.
+// Usually a prefix of the coroutine allocation; independently allocated if the
+// compiler embeds the frame. Its fixed address lets scope retirement destroy
+// a cold coroutine while leaving a valid control block for the task owner.
 class alignas(alignof(std::max_align_t)) task_frame_header final {
 public:
     enum class scope_phase : std::uint8_t {
@@ -58,8 +56,8 @@ public:
         expired,
     };
 
-    explicit task_frame_header(std::uint32_t prefix_offset) noexcept :
-        prefix_offset_(prefix_offset) {}
+    explicit task_frame_header(void* allocation) noexcept :
+        allocation_(allocation) {}
 
     ~task_frame_header() {
         if (scope_ != nullptr || phase_ == scope_phase::running || phase_ == scope_phase::retiring) [[unlikely]] {
@@ -92,11 +90,6 @@ public:
         return phase_ == scope_phase::unscoped && coroutine_address_ != nullptr && !started_;
     }
 
-    void attach_coroutine(void* address) noexcept {
-        coroutine_address_ = address;
-        ++refs_;
-    }
-
     void mark_started() noexcept {
         if (started_) [[unlikely]] {
             terminate_contract_violation();
@@ -120,8 +113,7 @@ public:
 
 private:
     friend class ::ruvia::operation_scope;
-    friend task_frame_header* claim_pending_task_frame_header() noexcept;
-    friend void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment);
+    friend task_frame_header* acquire_task_frame_header(void* coroutine_address);
     friend void task_frame_deallocate_with_header(void* pointer) noexcept;
 
     void inc_ref() noexcept {
@@ -135,17 +127,15 @@ private:
     operation_scope* scope_{nullptr};
     task_frame_header* previous_{nullptr};
     task_frame_header* next_{nullptr};
-    task_frame_header* next_pending_{nullptr};
-    std::uint32_t prefix_offset_{0};
+    void* allocation_;
     scope_phase phase_{scope_phase::unscoped};
     bool started_{false};
     std::uint8_t refs_{1};
-    std::uint8_t reserved_{0};
 };
 
 [[nodiscard]] void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment);
 void task_frame_deallocate_with_header(void* pointer) noexcept;
-[[nodiscard]] task_frame_header* claim_pending_task_frame_header() noexcept;
+[[nodiscard]] task_frame_header* acquire_task_frame_header(void* coroutine_address);
 
 template <std::size_t t_alignment>
 [[nodiscard]] void* task_frame_allocate(std::size_t bytes_value) {
@@ -160,16 +150,11 @@ inline void task_frame_deallocate(void* pointer) noexcept {
 // Both promise signatures compose this exact control state; it never moves.
 class task_frame_control final {
 public:
-    task_frame_control() noexcept :
-        header_(claim_pending_task_frame_header()) {}
+    task_frame_control() noexcept = default;
     task_frame_control(const task_frame_control&) = delete;
     task_frame_control& operator=(const task_frame_control&) = delete;
     task_frame_control(task_frame_control&&) = delete;
     task_frame_control& operator=(task_frame_control&&) = delete;
-
-    [[nodiscard]] task_frame_header* header() const noexcept {
-        return header_;
-    }
 
     void set_continuation(std::coroutine_handle<> continuation) noexcept {
         continuation_ = continuation;
@@ -193,7 +178,6 @@ public:
     }
 
 private:
-    task_frame_header* header_{nullptr};
     std::coroutine_handle<> continuation_{std::noop_coroutine()};
     void* completion_state_{nullptr};
     void (*completion_)(void*) noexcept {nullptr};
@@ -308,7 +292,7 @@ public:
         task_frame_deallocate(pointer);
     }
 
-    [[nodiscard]] task<t_type> get_return_object() noexcept;
+    [[nodiscard]] task<t_type> get_return_object();
     [[nodiscard]] std::suspend_always initial_suspend() const noexcept {
         return {};
     }
@@ -462,10 +446,8 @@ private:
 namespace ruvia::detail {
 
 template <typename t_type>
-[[nodiscard]] task<t_type> task_promise<t_type>::get_return_object() noexcept {
-    auto* header = control_.header();
-    header->attach_coroutine(std::coroutine_handle<task_promise<t_type>>::from_promise(*this).address());
-    return task<t_type>{header};
+[[nodiscard]] task<t_type> task_promise<t_type>::get_return_object() {
+    return task<t_type>{acquire_task_frame_header(std::coroutine_handle<task_promise>::from_promise(*this).address())};
 }
 
 }  // namespace ruvia::detail

@@ -241,7 +241,11 @@ auto prepare_model_value(const void* destination, argument_types&&... arguments)
         } else if constexpr (sizeof...(argument_types) == 1 && is_model_floating<value_type> && (std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
             return checked_model_float<value_type>(std::forward<argument_types>(arguments)...);
         } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool>) {
-            static_assert((std::same_as<std::remove_cvref_t<argument_types>, bool> && ...), "bool model elements require an exact bool value");
+            static_assert(((std::same_as<std::remove_cvref_t<argument_types>, bool> ||
+                               std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
+                               std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
+                              ...),
+                "bool model elements require a bool value");
             return value_type(std::forward<argument_types>(arguments)...);
         } else {
             return value_type(std::forward<argument_types>(arguments)...);
@@ -879,6 +883,14 @@ inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type
             return 0;
         }
     }();
+    if constexpr (!std::same_as<duration_type, std::chrono::microseconds>) {
+        // Compare in the source precision before scaling an untrusted count to microseconds.
+        constexpr auto first = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
+        constexpr auto end = std::chrono::sys_days{std::chrono::year{10000} / 1 / 1};
+        if (tp < first || tp >= end) {
+            throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
+        }
+    }
     append_model_rfc3339_utc(out, utc_microseconds(tp), subsecond_digits);
 }
 
@@ -898,8 +910,8 @@ public:
     using value_type = t_type;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
-    using reference = t_type&;
-    using const_reference = const t_type&;
+    using reference = typename std::vector<t_type>::reference;
+    using const_reference = std::conditional_t<std::same_as<t_type, bool>, bool, const t_type&>;
     using iterator = typename std::vector<t_type>::iterator;
     using const_iterator = typename std::vector<t_type>::const_iterator;
 
@@ -1036,7 +1048,9 @@ public:
     }
     void resize(size_type, const t_type&) && = delete;
 
-    [[nodiscard]] std::span<const t_type> items() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::span<const t_type> items() const& noexcept RUVIA_LIFETIMEBOUND
+        requires(!std::same_as<t_type, bool>)
+    {
         return items_;
     }
     std::span<const t_type> items() const&& = delete;
@@ -1054,11 +1068,11 @@ public:
     }
 
     template <typename... args_type>
-    t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
+    reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         return items_.emplace_back(detail::prepare_model_value<t_type>(this, std::forward<args_type>(args)...));
     }
     template <typename... args_type>
-    t_type& emplace_back(args_type&&...) && = delete;
+    reference emplace_back(args_type&&...) && = delete;
 
     void push_back(const t_type& value) & {
         (void)emplace_back(value);
@@ -1078,15 +1092,15 @@ private:
     friend struct detail::model_value_factory;
     friend struct detail::model_value_rebind_access;
 
-    t_type& emplace_parsed(t_type&& value) {
-        return items_.emplace_back(std::move(value));
+    void emplace_parsed(t_type&& value) {
+        items_.emplace_back(std::move(value));
     }
 
     [[nodiscard]] array rebind_for_model() const& {
         array rebound;
         rebound.reserve(size());
-        for (const auto& value : items_) {
-            (void)rebound.emplace_parsed(detail::rebind_model_value(value));
+        for (const t_type& value : items_) {
+            rebound.emplace_parsed(detail::rebind_model_value(value));
         }
         return rebound;
     }
@@ -1108,8 +1122,10 @@ private:
     }
 
     [[nodiscard]] bool owns_for_model(const void* address) const noexcept {
-        if (detail::address_within_range(address, items_.data(), items_.size() * sizeof(t_type))) {
-            return true;
+        if constexpr (!std::same_as<t_type, bool>) {
+            if (detail::address_within_range(address, items_.data(), items_.size() * sizeof(t_type))) {
+                return true;
+            }
         }
         if constexpr (detail::model_value_rebind_access::can_own<t_type>()) {
             for (const auto& value : items_) {

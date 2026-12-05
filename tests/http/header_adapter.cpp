@@ -333,6 +333,34 @@ TEST(RuviaHttpPublicApi, editable_headers_collapse_and_remove_with_borrowed_fiel
     edit(block);
 }
 
+TEST(RuviaHttpPublicApi, response_header_clone_and_move_preserve_fields_across_spill) {
+    constexpr std::array<std::string_view, 7> names{"X-A", "X-B", "X-C", "X-D", "X-E", "X-F", "X-G"};
+    ruvia::http_response_headers headers;
+    headers.content_type(ruvia::http_content_type::application_json);
+    for (const auto name : names) {
+        headers.header(name, {});
+    }
+    headers.header("x-a", {});
+    auto copy = headers.clone();
+    ruvia::http_response_headers moved(std::move(copy));
+    EXPECT_TRUE(copy.empty());
+    copy.header("Content-Type", "text/custom");
+    moved.header("X-H", {}, {.mode_ = ruvia::http_response_header_mode::append});
+    ruvia::http_response_headers spilled(std::move(moved));
+    EXPECT_TRUE(moved.empty());
+    EXPECT_EQ(copy.header("Content-Type"), "text/custom");
+    EXPECT_EQ(spilled.header("Content-Type"), "application/json");
+    ASSERT_EQ(spilled.end() - spilled.begin(), 9);
+    EXPECT_EQ(spilled.begin()[1].name(), "x-a");
+    EXPECT_EQ(spilled.begin()[8].name(), "X-H");
+    for (const auto& field : std::span(spilled.begin() + 1, spilled.end())) {
+        EXPECT_TRUE(field.value().empty());
+    }
+    headers.header("X-B", "changed");
+    EXPECT_EQ(spilled.header("X-B"), "");
+    EXPECT_FALSE(headers.header("X-H"));
+}
+
 TEST(RuviaHttpPublicApi, transferred_header_block_keeps_list_and_cookie_lines_independent) {
     ruvia::http_response_headers destination;
     destination.header("Vary", "Accept-Encoding");

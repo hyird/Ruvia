@@ -527,6 +527,9 @@ public:
         if (worker_.is_current()) {
             throw std::logic_error("cannot join a worker runtime from its owner");
         }
+        if (dispatcher_->notifying_shutdown_on_current_thread()) {
+            throw std::logic_error("cannot join a worker runtime while notifying its shutdown observers");
+        }
         request_stop();
         detail::runtime_thread joining_thread;
         bool drain_unstarted = false;

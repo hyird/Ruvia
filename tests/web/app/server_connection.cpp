@@ -167,6 +167,7 @@ void record_failure(const ruvia::connection_failure_record& record) noexcept {
 
 struct unstarted_connection_operations final {
     std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> read_;
+    std::optional<ruvia::task<std::optional<std::string_view>>> read_text_;
     std::optional<ruvia::task<void>> write_;
     std::optional<ruvia::task<void>> finish_;
 };
@@ -636,6 +637,7 @@ TEST(Ruvia, raw_connection_return_expires_unstarted_read_write_and_finish) {
     }).callbacks({.connection_ = [pending](ruvia::server_connection& connection) -> ruvia::task<void> {
         if (!pending->read_) {
             pending->read_.emplace(connection.read());
+            pending->read_text_.emplace(connection.read_text());
             pending->write_.emplace(connection.write(bytes_of("must-not-be-sent")));
             pending->finish_.emplace(connection.finish());
             co_return;
@@ -643,6 +645,11 @@ TEST(Ruvia, raw_connection_return_expires_unstarted_read_write_and_finish) {
         unsigned expired = 0;
         try {
             (void)co_await std::move(*pending->read_);
+        } catch (const std::logic_error&) {
+            ++expired;
+        }
+        try {
+            (void)co_await std::move(*pending->read_text_);
         } catch (const std::logic_error&) {
             ++expired;
         }
@@ -657,9 +664,10 @@ TEST(Ruvia, raw_connection_return_expires_unstarted_read_write_and_finish) {
             ++expired;
         }
         pending->read_.reset();
+        pending->read_text_.reset();
         pending->write_.reset();
         pending->finish_.reset();
-        co_await connection.write(bytes_of(expired == 3 ? "expired" : "invalid"));
+        co_await connection.write(bytes_of(expired == 4 ? "expired" : "invalid"));
     }});
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));

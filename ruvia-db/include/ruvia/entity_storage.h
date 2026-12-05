@@ -1103,7 +1103,7 @@ void assign_patch_value(target_type& out, const source_type& value) {
         using element_type = typename is_std_vector<target_type>::value_type;
         target_type converted;
         converted.reserve(value.size());
-        for (const auto& item : value) {
+        for (const typename source_type::value_type& item : value) {
             auto elem = entity_value_slot<element_type>::make_value();
             assign_patch_value(elem, item);
             converted.push_back(std::move(elem));

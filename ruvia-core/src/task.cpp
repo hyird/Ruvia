@@ -4,7 +4,6 @@
 #include <cassert>
 #include <coroutine>
 #include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <limits>
 #include <new>
@@ -39,7 +38,13 @@ namespace ruvia {
 
 namespace {
 
-thread_local detail::task_frame_header* g_pending_frame_header = nullptr;
+// An optional, one-use fast path. Parameter construction can create another
+// task and displace this hint; frame construction must also work without it.
+thread_local void* g_pending_frame_allocation = nullptr;
+
+[[nodiscard]] detail::task_frame_header* prefix_of_allocation(void* frame) noexcept {
+    return std::launder(reinterpret_cast<detail::task_frame_header*>(static_cast<std::byte*>(frame) - sizeof(detail::task_frame_header)));
+}
 
 [[nodiscard]] void* allocate_mimalloc(std::size_t bytes_value, std::size_t alignment) {
 #if RUVIA_SANITIZER_ALLOCATOR
@@ -96,24 +101,33 @@ static_assert(sizeof(task_frame_header) % alignof(std::max_align_t) == 0);
 void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment) {
     const std::size_t effective_align = (std::max)(alignment, alignof(std::max_align_t));
     const std::size_t prefix_offset = (sizeof(task_frame_header) + effective_align - 1) & ~(effective_align - 1);
-    if (prefix_offset > (std::numeric_limits<std::uint32_t>::max)() || bytes_value > (std::numeric_limits<std::size_t>::max)() - prefix_offset) [[unlikely]] {
+    if (bytes_value > (std::numeric_limits<std::size_t>::max)() - prefix_offset) [[unlikely]] {
         throw std::bad_alloc();
     }
     const std::size_t total_bytes = prefix_offset + bytes_value;
     void* raw_block = effective_align > alignof(std::max_align_t) ? allocate_mimalloc(total_bytes, effective_align) : allocate_default_mimalloc(total_bytes);
-    auto* frame_bytes = static_cast<std::byte*>(raw_block) + prefix_offset;
+    auto* bytes = ::new (raw_block) std::byte[total_bytes];
+    auto* frame_bytes = bytes + prefix_offset;
     auto* header_bytes = frame_bytes - sizeof(task_frame_header);
-    auto* header = ::new (static_cast<void*>(header_bytes)) task_frame_header(static_cast<std::uint32_t>(prefix_offset));
-    header->next_pending_ = g_pending_frame_header;
-    g_pending_frame_header = header;
+    ::new (static_cast<void*>(header_bytes)) task_frame_header(raw_block);
+    g_pending_frame_allocation = frame_bytes;
     return frame_bytes;
 }
 
-task_frame_header* claim_pending_task_frame_header() noexcept {
-    auto* header = g_pending_frame_header;
-    assert(header != nullptr);
-    g_pending_frame_header = header->next_pending_;
-    header->next_pending_ = nullptr;
+task_frame_header* acquire_task_frame_header(void* coroutine_address) {
+    auto* allocation = std::exchange(g_pending_frame_allocation, nullptr);
+    if (allocation == coroutine_address) [[likely]] {
+        auto* header = prefix_of_allocation(allocation);
+        header->coroutine_address_ = coroutine_address;
+        header->inc_ref();  // One ref for the allocation, one for the task.
+        return header;
+    }
+    // No matching allocation (e.g. the compiler embedded this frame). Never
+    // look behind an opaque coroutine address. This block belongs solely to
+    // the task; it can survive frame destruction, with no operator delete hook.
+    auto* block = allocate_default_mimalloc(sizeof(task_frame_header));
+    auto* header = ::new (block) task_frame_header(block);
+    header->coroutine_address_ = coroutine_address;
     return header;
 }
 
@@ -121,10 +135,9 @@ void task_frame_deallocate_with_header(void* pointer) noexcept {
     if (pointer == nullptr) {
         return;
     }
-    auto* header = std::launder(reinterpret_cast<task_frame_header*>(static_cast<std::byte*>(pointer) - sizeof(task_frame_header)));
-    if (g_pending_frame_header == header) [[unlikely]] {
-        g_pending_frame_header = header->next_pending_;
-        header->next_pending_ = nullptr;
+    auto* header = prefix_of_allocation(pointer);
+    if (g_pending_frame_allocation == pointer) [[unlikely]] {
+        g_pending_frame_allocation = nullptr;
     }
     header->dec_ref();
 }
@@ -132,8 +145,7 @@ void task_frame_deallocate_with_header(void* pointer) noexcept {
 void task_frame_header::dec_ref() noexcept {
     assert(refs_ > 0);
     if (--refs_ == 0) {
-        auto* header_bytes = reinterpret_cast<std::byte*>(this);
-        auto* raw_block = header_bytes + sizeof(task_frame_header) - prefix_offset_;
+        void* raw_block = allocation_;
         this->~task_frame_header();
         free_mimalloc(raw_block);
     }

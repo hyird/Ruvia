@@ -1191,11 +1191,10 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
             throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
         }
         const auto field_count = static_cast<std::size_t>(stmt->field_count);
-        const auto* binds = reinterpret_cast<const MYSQL_BIND*>(statements.binds_.data());
         fields.clear();
         fields.reserve(field_count);
         for (std::size_t i = 0; i < field_count; ++i) {
-            fields.push_back(decode_mariadb_stmt_field(*stmt, i, stmt->fields[i], binds[i], statements.columns_[i]));
+            fields.push_back(decode_mariadb_stmt_field(*stmt, i, stmt->fields[i], statements.binds_[i], statements.columns_[i]));
         }
         co_return db_result_access::borrowed_row(fields.data(), fields.size(), column_names.data(), column_names.size());
     }

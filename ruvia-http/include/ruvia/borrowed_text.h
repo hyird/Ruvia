@@ -174,7 +174,7 @@ public:
 
     template <typename traits_type, typename allocator_type>
     constexpr borrowed_text(const std::basic_string<char, traits_type, allocator_type>& value) noexcept :
-        value_(value) {}
+        value_(value.data(), value.size()) {}
 
     template <detail::http_temporary_owning_char_string string>
     borrowed_text(string&&) = delete;
@@ -191,7 +191,7 @@ public:
 
     template <typename traits_type, typename allocator_type>
     constexpr borrowed_text& operator=(const std::basic_string<char, traits_type, allocator_type>& value) noexcept {
-        value_ = std::string_view(value);
+        value_ = std::string_view(value.data(), value.size());
         return *this;
     }
 
@@ -232,7 +232,7 @@ public:
 
     template <typename traits_type, typename allocator_type>
     friend constexpr bool operator==(borrowed_text left, const std::basic_string<char, traits_type, allocator_type>& right) noexcept {
-        return left.value_ == std::string_view(right);
+        return left.value_ == std::string_view(right.data(), right.size());
     }
 
 private:

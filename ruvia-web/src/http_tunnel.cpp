@@ -23,6 +23,7 @@
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
+#include "transport_stream_end.h"
 namespace ruvia::detail {
 class http_capsule_stream_state final {
 public:
@@ -277,16 +278,6 @@ private:
 }  // namespace ruvia::detail
 
 namespace ruvia {
-namespace {
-task<std::optional<std::string_view>> read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
-    const auto chunk = co_await std::move(read);
-    if (!chunk) {
-        co_return std::nullopt;
-    }
-    co_return as_chars(*chunk);
-}
-}  // namespace
-
 void http_tunnel::require_unadapted() const {
     if (adapted_) {
         throw std::logic_error("HTTP tunnel is already adapted to a capsule stream");
@@ -297,7 +288,7 @@ task<std::optional<std::span<const std::byte>>> http_tunnel::read(operation_opti
     return read_(target_, std::move(operation));
 }
 task<std::optional<std::string_view>> http_tunnel::read_text(operation_options operation) & {
-    return read_text_chunk(read(std::move(operation)));
+    return detail::read_text_chunk(read(std::move(operation)));
 }
 task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
     require_unadapted();

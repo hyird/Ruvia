@@ -32,6 +32,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
+#include "transport_stream_end.h"
 
 namespace ruvia::detail {
 
@@ -343,11 +344,7 @@ task<std::optional<std::span<const std::byte>>> tcp_client::read(operation_optio
 }
 
 task<std::optional<std::string_view>> tcp_client::read_text(operation_options operation) & {
-    const auto chunk = co_await read(std::move(operation));
-    if (!chunk) {
-        co_return std::nullopt;
-    }
-    co_return as_chars(*chunk);
+    return detail::read_text_chunk(read(std::move(operation)));
 }
 
 task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {

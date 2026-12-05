@@ -180,7 +180,7 @@ flowchart LR
 | `test_app` | 构造即可用 | 无 socket，内存内分发 | [14.1](#api-test-app-h) |
 
 - **左值宿主**：配置 setter、执行器 / 客户端入口均 `&` 限定并 `= delete` 右值重载，防止在临时宿主上配置或借出句柄。
-- **宿主异步入口返回 `task<T>`**：请求上下文、请求流、流式读写、WebSocket、HTTP 隧道、原始连接、`router::dispatch` 与出站客户端的宿主绑定异步操作统一通过 [`operation_scope::attach`](ruvia-core.md#api-operation-scope-h) 在协程帧前缀挂接宿主 `operation_scope`，返回 8 字节 `task<T>` 并在宿主退役时自动取消汇合。
+- **宿主异步入口返回 `task<T>`**：请求上下文、请求流、流式读写、WebSocket、HTTP 隧道、原始连接、`router::dispatch` 与出站客户端的宿主绑定异步操作统一通过 [`operation_scope::attach`](ruvia-core.md#api-operation-scope-h) 注册到宿主操作域，返回单指针 `task<T>` 并在宿主退役时汇合。
 - **可选数据后端与能力扩展**：链接 [`ruvia::db`](ruvia-db.md) 后，可通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))`（或直接自由函数调用）在 `application` / `test_app` 上注册 Worker 本地连接池，并在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器句柄；脱离应用时用 `db_client` / `redis_client` 并经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借用挂载（示例 [event_loop_backends.cpp](../examples/event_loop_backends.cpp)）。下游自定义 Worker 能力同样可基于 [`worker_capability_extension`](#api-worker-capability-h) 零侵入接入。
 - **钩子**：`on_start` / `on_stop` 的运行时机与失败语义见 [4.1](#api-app-h)。
 - **配置值**：配置结构体字段以 `_` 结尾、支持指定初始化器；`borrowed_text` / `borrowed_span` 字段借用调用方存储，各入口复制所借内容的时机在其所有者小节注明。

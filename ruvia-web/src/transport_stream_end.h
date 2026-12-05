@@ -1,10 +1,16 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <system_error>
 
 #include <asio/error.hpp>
 #include <asio/ssl/error.hpp>
+
+#include "ruvia/task.h"
 
 // How a transport stream's input ends, and which inbound transport errors end
 // a connection rather than report a fault.
@@ -12,6 +18,9 @@ namespace ruvia::detail {
 
 enum class http_stream_end : std::uint8_t { keep_open,
     end };
+
+// Convert only the chunk view; the issued read owns the operation, including EOF.
+[[nodiscard]] task<std::optional<std::string_view>> read_text_chunk(task<std::optional<std::span<const std::byte>>> read);
 
 // Whether a read error marks the end of input rather than a read failure: a
 // TCP FIN or TLS close_notify (eof), or a TLS peer that closed TCP without

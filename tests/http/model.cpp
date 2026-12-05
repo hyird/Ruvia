@@ -95,7 +95,69 @@ RUVIA_MODEL(form_array_model,
 
 RUVIA_MODEL(uuid_text_model, RUVIA_REQUIRED_FIELD(value, ruvia::uuid));
 
+RUVIA_MODEL(enabled_flags_model,
+    RUVIA_REQUIRED_FIELD(flags, ruvia::array<bool>,
+        RUVIA_MIN(char{2}, "at least two flags"),
+        RUVIA_EACH(RUVIA_CUSTOM([](bool enabled) {
+            return enabled;
+        }, "flag must be enabled"))));
+
+template <typename t_type>
+concept has_array_items = requires(const t_type& value) { value.items(); };
+
 }  // namespace ruvia::test_model_ns
+
+TEST(RuviaHttpModel, boolean_arrays_preserve_bits_through_access_clone_and_json) {
+    using flags = ruvia::array<bool>;
+    static_assert(!ruvia::test_model_ns::has_array_items<flags>);
+    static_assert(std::is_same_v<decltype(std::declval<const flags&>()[0]), bool>);
+    static_assert(std::is_same_v<decltype(std::declval<const flags&>().front()), bool>);
+    static_assert(std::is_same_v<decltype(std::declval<const flags&>().back()), bool>);
+
+    auto parsed = ruvia::parse_json<flags>("[false,true]");
+    ASSERT_TRUE(parsed.has_value());
+    auto bits = std::move(parsed).take_value();
+    bits.emplace_back(bits.front()) = true;
+    auto copy = bits.clone();
+    *(bits.begin() + 1) = false;
+    bits.front() = true;
+    bits.back() = false;
+    EXPECT_EQ(ruvia::to_json(bits), "[true,false,false]");
+    EXPECT_EQ(ruvia::to_json(copy), "[false,true,true]");
+    bits = std::move(copy);
+    EXPECT_EQ(std::move(bits).take_items(), (std::vector<bool>{false, true, true}));
+}
+
+TEST(RuviaHttpModel, boolean_array_fields_validate_promoted_size_bounds_and_each_element) {
+    using ruvia::test_model_ns::enabled_flags_model;
+    const auto good = ruvia::parse_form<enabled_flags_model>("flags=true&flags=true");
+    ASSERT_TRUE(good.has_value());
+    EXPECT_EQ(ruvia::to_json(good.value()), R"({"flags":[true,true]})");
+
+    const auto short_flags = ruvia::parse_json<enabled_flags_model>(R"({"flags":[true]})");
+    ASSERT_FALSE(short_flags.has_value());
+    ASSERT_EQ(short_flags.error().issues().size(), 1U);
+    EXPECT_EQ(short_flags.error().issues()[0].code(), "too_small");
+
+    const auto bad_flag = ruvia::parse_json<enabled_flags_model>(R"({"flags":[true,false]})");
+    ASSERT_FALSE(bad_flag.has_value());
+    ASSERT_EQ(bad_flag.error().issues().size(), 1U);
+    EXPECT_EQ(bad_flag.error().issues()[0].field(), "flags[1]");
+}
+
+TEST(RuviaHttpModel, rfc3339_checks_year_range_before_scaling_to_microseconds) {
+    using namespace std::chrono;
+    constexpr auto first = sys_days{year{0} / January / 1};
+    constexpr auto end = sys_days{year{10000} / January / 1};
+    EXPECT_EQ(ruvia::to_json(ruvia::utc_seconds{first}), R"("0000-01-01T00:00:00Z")");
+    EXPECT_EQ(ruvia::to_json(end - milliseconds{1}), R"("9999-12-31T23:59:59.999Z")");
+    EXPECT_THROW((void)ruvia::to_json(first - seconds{1}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds{end}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::utc_seconds::min()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::utc_seconds::max()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds::min()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds::max()), std::invalid_argument);
+}
 
 TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_bytes_roundtrip) {
     using namespace ruvia::test_model_ns;

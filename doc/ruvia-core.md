@@ -188,7 +188,7 @@ flowchart LR
 
 - **协作式取消**：取消只能经停止令牌、`task_scope::request_stop()` 或 `operation_options::stop_token_` 请求；请求后仍必须 `co_await` 或 `join` 等待任务退出。
 - **放弃根任务**：析构未 `take_value()` 的 `root_task` 不销毁挂起帧。事件循环继续拥有任务直到完成，并在停机退役前销毁仍由循环独占的结果，使结果析构提交的 `defer_cleanup` 得以执行。未观察的失败交给循环失败出口。
-- **宿主绑定任务**：Web 请求、客户端、数据库与 Redis 等宿主通过 [`operation_scope::attach`](#api-operation-scope-h) 在协程帧前缀挂接操作域并返回同一 `task<T>`，保持全库统一单指针任务句柄（`sizeof(task<T>) == sizeof(void*)`）。
+- **宿主绑定任务**：Web 请求、客户端、数据库与 Redis 等宿主通过 [`operation_scope::attach`](#api-operation-scope-h) 将任务控制块挂接到操作域并返回同一 `task<T>`，保持全库统一单指针任务句柄（`sizeof(task<T>) == sizeof(void*)`）。
 - **冷操作等待物**：`task_scope::join_operation`、`sleep_operation`、`channel_receiver::receive_operation`、`channel_send_operation`、`one_shot_receiver::wait_operation`、`worker_signal::wait_operation`、`pool_lease_acquire_operation` 遵循同一规则：
   - **单次**：只能 `co_await` 一次，第二次抛 `std::logic_error`。
   - **移动**：仅启动前可移动；移动已启动的等待物触发 `std::terminate()`。
@@ -289,7 +289,7 @@ flowchart LR
 ### 2.8 内存与分配器
 
 - **原生分配**：全库使用标准容器，不设 `std::pmr` 包装层、`mi_heap_t`、Worker 级池、尺寸类、空闲块或协程帧缓存；分配直接落在调用线程的 mimalloc 线程堆，可在任意线程释放。
-- **协程帧**：调用协程函数时分配帧，失败在返回 `task` 前抛 `std::bad_alloc`；支持过对齐结果类型。
+- **协程帧**：调用协程时建立帧；编译器可省略独立的帧分配。控制块通常与帧共用一次分配，无法复用时单独分配。分配失败在返回 `task` 前抛 `std::bad_alloc`；支持过对齐结果类型。
 - **停止状态**：`stop_state` 来自进程生命周期的 mimalloc 资源，最后一个持有者可在任意线程（含分配线程退出后）释放。
 - **小对象内联**：`move_only_function` 内联不超过 `3 * sizeof(void*)` 的目标；内部取消、定时与唤醒回调均落在内联存储内，注册不分配。
 - **非 Windows 接管**：mimalloc 普通 `override` 接管 `malloc` / `free` 与全局 `new` / `delete`，不得叠加另一套全局分配器替换；Windows 保持静态 CRT 与普通 mimalloc 依赖。
@@ -459,14 +459,14 @@ flowchart LR
 <a id="api-operation-scope-h"></a>
 ### 3.4 `operation_scope.h`
 
-源码：[../ruvia-core/include/ruvia/operation_scope.h](../ruvia-core/include/ruvia/operation_scope.h)。Worker 亲和的宿主操作域：在协程帧前缀上直接挂接单个宿主（请求、客户端、会话、数据库/Redis 等）签发的 `task<T>` 与借用能力句柄，无需平行的任务包装模板，不含运行期子任务调度（运行中子任务归 [`task_scope`](#api-task-scope-h)）。
+源码：[../ruvia-core/include/ruvia/operation_scope.h](../ruvia-core/include/ruvia/operation_scope.h)。Worker 亲和的宿主操作域：跟踪单个宿主（请求、客户端、会话、数据库/Redis 等）签发的 `task<T>` 与借用能力句柄，无需平行的任务包装模板，不含运行期子任务调度（运行中子任务归 [`task_scope`](#api-task-scope-h)）。
 
 **`class operation_scope final`**（不可复制、不可移动）
 
 | 声明 | 契约 |
 | --- | --- |
 | `operation_scope() noexcept = default;`、`~operation_scope();` | 构造空作用域；析构自动关闭，但不得在冷帧清理尚未退役时析构。 |
-| `void close() noexcept;` | 封闭作用域并提前销毁仍处于冷态的协程体（帧前缀保留至外部 `task<T>` 析构）。冷帧清理可重入 `close()`；作用域必须存活到该帧退役。若仍有已启动未完成的绑定操作则 `std::terminate()`。 |
+| `void close() noexcept;` | 封闭作用域并提前销毁仍处于冷态的协程体（控制块保留至外部 `task<T>` 析构）。冷帧清理可重入 `close()`；作用域必须存活到该帧退役。若仍有已启动未完成的绑定操作则 `std::terminate()`。 |
 | `void seal() noexcept;` | 封闭新准入并丢弃冷帧，允许已启动操作继续运行，能力链接保持有效直到它们结束 |
 | `[[nodiscard]] join_operation close_and_join() & noexcept;` | 单次调用（右值 `&& = delete`）：`seal()` 后挂起等待全部已启动操作与能力清理退役（支持清理回调重入）；在非绑定 Worker 上 `co_await` 抛 `std::logic_error` |
 | `[[nodiscard]] bool active() const noexcept;`、`[[nodiscard]] bool has_pending_operations() const noexcept;` | 是否仍活跃 / 是否有挂接操作 |

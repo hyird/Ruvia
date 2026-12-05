@@ -154,9 +154,6 @@ private:
 
     static constexpr std::size_t known_header_count = 22;
     static constexpr std::size_t inline_capacity = 8;
-    struct inline_storage_type {
-        alignas(http_response_header) std::byte bytes_[sizeof(http_response_header)];
-    };
 
     // Stages up to three owned descriptors without touching the table and
     // publishes them later without allocation or failure.
@@ -204,8 +201,6 @@ private:
     [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view wire_prefix, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept;
     void erase_later_set_cookie_headers(http_response_header& retained, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept;
     // Descriptor storage.
-    [[nodiscard]] http_response_header* inline_data() noexcept;
-    [[nodiscard]] const http_response_header* inline_data() const noexcept;
     [[nodiscard]] http_response_header* data() noexcept;
     [[nodiscard]] const http_response_header* data() const noexcept;
     [[nodiscard]] http_response_header make_owned_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
@@ -227,11 +222,11 @@ private:
     void move_from(http_response_headers&& other) noexcept;
 
     std::vector<http_response_header> heap_;
-    std::array<inline_storage_type, inline_capacity> inline_;
+    std::array<http_response_header, inline_capacity> inline_{};
     std::size_t size_{0};
     bool spilled_{false};
     std::uint32_t known_header_bits_{0};
-    std::array<std::int16_t, known_header_count> known_header_indexes_;
+    std::array<std::int16_t, known_header_count> known_header_indexes_{};
 };
 
 }  // namespace ruvia

@@ -31,7 +31,7 @@ struct operation_scope::drain_guard final {
         scope->finish_retirement_if_idle();
     }
 
-    detail::task_frame_header sentinel_{0};
+    detail::task_frame_header sentinel_{nullptr};
 };
 
 operation_scope::join_operation::join_operation(join_operation&& other) noexcept :

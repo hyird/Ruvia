@@ -3,12 +3,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -41,6 +43,39 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #endif
+
+static_assert(ruvia::parse_integer<std::int64_t>("-9223372036854775808") == (std::numeric_limits<std::int64_t>::min)());
+static_assert(ruvia::parse_integer<std::uint64_t>("18446744073709551615") == (std::numeric_limits<std::uint64_t>::max)());
+static_assert(!ruvia::parse_integer<std::int64_t>("-9223372036854775809"));
+static_assert(!ruvia::parse_integer<std::uint64_t>("18446744073709551616"));
+static_assert(ruvia::parse_integer<std::int8_t>("-00128") == -128);
+static_assert(!ruvia::parse_integer<std::int8_t>("128"));
+static_assert(ruvia::parse_integer<int>("-0") == 0);
+static_assert(!ruvia::parse_integer<unsigned>("-0"));
+static_assert(!ruvia::parse_integer<int>(std::string_view{}));
+static_assert(!ruvia::parse_integer<int>("-"));
+static_assert(!ruvia::parse_integer<int>("+1"));
+static_assert(!ruvia::parse_integer<int>(" 1"));
+static_assert(!ruvia::parse_integer<int>(std::string_view("1\0", 2)));
+
+TEST(RuviaHttpPrimitives, borrowed_text_preserves_custom_traits_string_bytes) {
+    struct traits : std::char_traits<char> {};
+    using string_type = std::basic_string<char, traits>;
+    static_assert(!std::is_constructible_v<ruvia::borrowed_text, string_type&&>);
+    static_assert(!std::is_assignable_v<ruvia::borrowed_text&, string_type&&>);
+
+    const string_type first("a\0b", 3);
+    const string_type second("a\0c", 3);
+    ruvia::borrowed_text text(first);
+    EXPECT_EQ(text.view(), std::string_view("a\0b", 3));
+    EXPECT_EQ(text.data(), first.data());
+    EXPECT_TRUE(text == first);
+    EXPECT_FALSE(text == second);
+    text = second;
+    EXPECT_EQ(text.data(), second.data());
+    EXPECT_TRUE(second == text);
+    EXPECT_FALSE(first == text);
+}
 
 TEST(RuviaHttpPrimitives, static_text_bytes_borrow_literal_without_terminator) {
     static constexpr char literal[] = "a\0b";

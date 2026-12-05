@@ -37,8 +37,6 @@ constexpr std::size_t mariadb_column_bytes_kept = 64 * 1024;
 constexpr std::size_t mariadb_unbuffered_initial_bytes = 256;
 
 static_assert(std::is_same_v<my_bool, char>);
-static_assert(alignof(std::max_align_t) >= alignof(MYSQL_BIND));
-static_assert(std::is_trivially_copyable_v<MYSQL_BIND>);
 
 struct sql_token final {
     enum class kind : std::uint8_t {
@@ -190,10 +188,9 @@ template <typename integer_type>
     }
 }
 
-[[nodiscard]] MYSQL_BIND* reserve_binds(std::vector<std::max_align_t>& storage, std::size_t count) {
-    const std::size_t units = (count * sizeof(MYSQL_BIND) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
-    storage.resize(units);
-    return reinterpret_cast<MYSQL_BIND*>(storage.data());
+[[nodiscard]] MYSQL_BIND* reset_binds(std::vector<MYSQL_BIND>& storage, std::size_t count) {
+    storage.assign(count, MYSQL_BIND{});
+    return storage.data();
 }
 
 [[noreturn]] void throw_connection_failure(MYSQL& connection, MYSQL_STMT& statement, std::string_view operation) {
@@ -566,11 +563,10 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
     if (mysql_stmt_param_count(&statement) != params.size()) {
         return std::make_exception_ptr(std::invalid_argument("SQL parameter count does not match placeholders"));
     }
-    auto* binds = reserve_binds(cache.binds_, params.size());
+    auto* binds = reset_binds(cache.binds_, params.size());
     cache.values_.resize(params.size());
     for (std::size_t index = 0; index < params.size(); ++index) {
         auto& bind = binds[index];
-        std::memset(&bind, 0, sizeof(bind));
         auto& value = cache.values_[index];
         const auto& param = params[index];
         switch (param.type()) {
@@ -622,7 +618,7 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
 }
 
 MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQL_FIELD* fields, std::size_t count, bool unbuffered) {
-    auto* binds = reserve_binds(cache.binds_, count);
+    auto* binds = reset_binds(cache.binds_, count);
     while (cache.columns_.size() < count) {
         cache.columns_.emplace_back(mariadb_column{std::vector<char>()});
     }
@@ -630,7 +626,6 @@ MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQ
         auto& bind = binds[index];
         auto& column = cache.columns_[index];
         const auto& field = fields[index];
-        std::memset(&bind, 0, sizeof(bind));
         std::size_t size = 0;
         switch (field.type) {
             case MYSQL_TYPE_TINY:

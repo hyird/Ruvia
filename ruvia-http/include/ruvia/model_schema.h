@@ -726,7 +726,7 @@ template <typename item_type>
 template <auto bound_type>
 [[nodiscard]] consteval bool valid_model_size_bound() {
     if constexpr (std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>) {
-        return std::in_range<std::size_t>(bound_type);
+        return std::in_range<std::size_t>(+bound_type);
     } else {
         return false;
     }
@@ -884,7 +884,7 @@ void validate_rule(const value_type& value, const model_path& path, validator_ty
     static_assert((is_validation_rule<inner_rule_types>() && ... && true), "RUVIA_EACH arguments must be validation rules");
     if constexpr (detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type>) {
         std::size_t index = 0;
-        for (const auto& element : value) {
+        for (const typename value_type::value_type& element : value) {
             const model_path item_path(path, index++);
             (validate_rule(element, item_path, validator_value, inner_rule_types{}), ...);
         }

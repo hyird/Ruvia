@@ -710,6 +710,48 @@ TEST(RuviaDeathTest, worker_runtime_aborts_pending_phases_before_stop_notificati
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(RuviaDeathTest, worker_runtime_rejects_join_from_concurrent_shutdown_notification) {
+    const auto verify = [] {
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            std::_Exit(2);
+        }).detach();
+        struct observer final {
+            const ruvia::worker_ref& worker() const noexcept {
+                return worker_;
+            }
+            void worker_stopping() noexcept {
+                notify_();
+            }
+
+            ruvia::worker_ref worker_;
+            ruvia::move_only_function<void()> notify_;
+            ruvia::worker_shutdown_registration shutdown_registration_{};
+        };
+        ruvia::worker_runtime first, second;
+        ruvia::worker_group group;
+        group.add(first);
+        group.add(second);
+        bool notified = false;
+        const auto joining = ruvia::make_worker_wait_state<observer>(second.worker(), [&] {
+            notified = true;
+            EXPECT_THROW(second.join(), std::logic_error);
+        });
+        const auto racing = ruvia::make_worker_wait_state<observer>(first.worker(), [&] {
+            // The group stop hasn't reached second's dispatcher yet. This
+            // caller notifies its observers, but didn't win its lifecycle stop.
+            std::thread([&] {
+                second.request_stop();
+            }).join();
+        });
+        second.request_stop();
+        EXPECT_TRUE(notified);
+        EXPECT_EQ(group.join(), nullptr);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 struct group_join_observer final {
     group_join_observer(ruvia::worker_group& group, ruvia::worker_ref worker) :
         group_(group),

@@ -227,10 +227,8 @@ http_response_header& http_response_headers::append_prepared_header(http_respons
         if (size_ == inline_capacity) {
             std::terminate();
         }
-        auto* const target = inline_data() + size_;
-        *target = header_value;
-        ++size_;
-        return *target;
+        inline_[size_] = header_value;
+        return inline_[size_++];
     }
 
     if (heap_.size() == heap_.capacity()) {
@@ -240,20 +238,12 @@ http_response_header& http_response_headers::append_prepared_header(http_respons
     return heap_.back();
 }
 
-http_response_header* http_response_headers::inline_data() noexcept {
-    return reinterpret_cast<http_response_header*>(inline_.data());
-}
-
-const http_response_header* http_response_headers::inline_data() const noexcept {
-    return reinterpret_cast<const http_response_header*>(inline_.data());
-}
-
 http_response_header* http_response_headers::data() noexcept {
-    return spilled_ ? heap_.data() : inline_data();
+    return spilled_ ? heap_.data() : inline_.data();
 }
 
 const http_response_header* http_response_headers::data() const noexcept {
-    return spilled_ ? heap_.data() : inline_data();
+    return spilled_ ? heap_.data() : inline_.data();
 }
 
 void http_response_headers::clear() noexcept {
@@ -271,10 +261,7 @@ void http_response_headers::clear() noexcept {
 void http_response_headers::spill(std::size_t min_capacity) {
     heap_.clear();
     heap_.reserve(std::max<std::size_t>(inline_capacity * 2, min_capacity));
-    auto* items = inline_data();
-    for (std::size_t i = 0; i < size_; ++i) {
-        heap_.push_back(items[i]);
-    }
+    heap_.insert(heap_.end(), inline_.begin(), inline_.begin() + size_);
     size_ = heap_.size();
     spilled_ = true;
 }
@@ -293,23 +280,17 @@ void http_response_headers::move_from(http_response_headers&& other) noexcept {
         return;
     }
 
-    if (other.size_ > 0) {
-        std::memcpy(inline_.data(), other.inline_.data(), other.size_ * sizeof(inline_storage_type));
-    }
+    std::copy_n(other.inline_.begin(), other.size_, inline_.begin());
     size_ = other.size_;
     other.size_ = 0;
 }
 
 http_response_header http_response_headers::make_owned_header(std::string_view name, std::string_view value, std::uint32_t known_bit) {
-    detail::validate_response_header_storage_size(name.size(), value.size());
-    const auto total = name.size() + value.size();
-    char* bytes_value = nullptr;
-    if (total > 0) {
-        bytes_value = new char[total];
-        std::memcpy(bytes_value, name.data(), name.size());
-        std::memcpy(bytes_value + name.size(), value.data(), value.size());
+    auto header_value = make_uninitialized_header(name, value.size(), known_bit);
+    if (!value.empty()) {
+        std::memcpy(detail::http_response_header_access::value_begin(header_value), value.data(), value.size());
     }
-    return detail::http_response_header_access::make(bytes_value, static_cast<std::uint32_t>(name.size()), static_cast<std::uint32_t>(value.size()), known_bit, true);
+    return header_value;
 }
 
 http_response_header http_response_headers::make_uninitialized_header(std::string_view name, std::size_t value_size, std::uint32_t known_bit) {
@@ -351,7 +332,7 @@ void http_response_headers::truncate(iterator new_end) noexcept {
         heap_.erase(heap_.begin() + (new_end - heap_.data()), heap_.end());
         return;
     }
-    size_ = static_cast<std::size_t>(new_end - inline_data());
+    size_ = static_cast<std::size_t>(new_end - inline_.data());
 }
 
 http_response_header& http_response_headers::append_header(http_response_header header_value) {
@@ -361,14 +342,12 @@ http_response_header& http_response_headers::append_header(http_response_header 
     // allocation leaks the response header and leaves the next retry with a
     // different ownership picture.
     try {
-        if (!spilled_ && size_ == inline_capacity) {
-            spill(size_ + 1);
-        }
         if (!spilled_) {
-            auto* target = inline_data() + size_;
-            *target = header_value;
-            ++size_;
-            return *target;
+            if (size_ < inline_capacity) {
+                inline_[size_] = header_value;
+                return inline_[size_++];
+            }
+            spill(size_ + 1);
         }
         heap_.push_back(header_value);
         return heap_.back();
@@ -416,7 +395,9 @@ bool http_response_headers::try_assign_owned_in_place(http_response_header& head
     }
     auto* const bytes_value = const_cast<char*>(header_value.bytes_);
     std::memcpy(bytes_value, name.data(), name.size());
-    std::memcpy(bytes_value + name.size(), value.data(), value.size());
+    if (!value.empty()) {
+        std::memcpy(bytes_value + name.size(), value.data(), value.size());
+    }
     header_value.name_size_ = static_cast<std::uint32_t>(name.size());
     header_value.value_size_ = static_cast<std::uint32_t>(value.size());
     header_value.known_bit_ = known_bit;
@@ -983,10 +964,8 @@ void detail::http_response_default_headers_access::set_plain_text(http_response&
     static constexpr auto nosniff_header = detail::static_response_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff", 0);
     auto& headers = response.headers_;
     if (headers.empty()) {
-        auto* const items = headers.inline_data();
-        items[0] = detail::content_type_headers[0];
-        items[1] = nosniff_header;
-        headers.size_ = 2;
+        (void)headers.append_prepared_header(detail::content_type_headers[0]);
+        (void)headers.append_prepared_header(nosniff_header);
         headers.record_known_header_index(detail::response_header_content_type, 0);
         return;
     }
