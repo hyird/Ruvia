@@ -734,8 +734,9 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             std::optional<std::string> fallback_path_storage;
             const auto fallback_probe = resolution.rejected() != nullptr || document_root.root() == nullptr ? document_root_probe{} : probe_document_root_resource(document_root, request, decoded_fallback_path, fallback_path_storage);
             const auto method = request.known_method();
+            std::optional<scoped_route_context> unmatched_scoped;
             if (fallback_probe.entry_.has_value() && (method == http_known_method::get || method == http_known_method::head)) {
-                auto context_value = detail::context_access::make(request, services);
+                auto& context_value = unmatched_scoped.emplace(request, services).context_;
                 detail::context_access::services(context_value).bind_routes(*this);
                 const auto terminal = [&](context& terminal_context) {
                     return detail::context_access::static_file_resolved(terminal_context, *document_root.root(), fallback_probe.relative_, {}, *fallback_probe.entry_, static_file_mode, http_response{});
@@ -789,7 +790,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     response = std::move(*unmatched_response);
                     co_return;
                 }
-                auto context_value = detail::context_access::make(request, services);
+                auto& context_value = unmatched_scoped.emplace(request, services).context_;
                 detail::context_access::services(context_value).bind_routes(*this);
                 auto terminal = [&unmatched_response](context&) -> task<http_response> {
                     co_return std::move(*unmatched_response);
@@ -954,7 +955,8 @@ task<http_response> detail::route_table::respond_error(const http_request& reque
         co_return response;
     }
 
-    auto context_value = detail::context_access::make(request, services);
+    scoped_route_context scoped(request, services);
+    auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     auto terminal = [error, error_handler](context& terminal_context) {
         return invoke_error_handler(terminal_context, error, error_handler);
@@ -986,7 +988,8 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
         co_return std::move(answer.response_);
     }
 
-    auto context_value = detail::context_access::make(request, services);
+    scoped_route_context scoped(request, services);
+    auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     auto response = co_await respond_exception(context_value, exception, error_handler);
     detail::context_access::apply_response_policy(context_value, response);
@@ -999,7 +1002,8 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
         co_return make_route_not_found_response();
     }
 
-    auto context_value = detail::context_access::make(request, services);
+    scoped_route_context scoped(request, services);
+    auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     // The handler's own failure keeps going through respond_exception, exactly as
     // before; wrapping it in the chain must not change which layer answers it.

@@ -51,17 +51,17 @@ task<void> ignore_expired_next(detail::next_state) {
 class next_control_scope final {
 public:
     explicit next_control_scope(detail::next_state::control_type& control) noexcept :
-        control_(&control) {}
+        control_(control) {}
 
     next_control_scope(const next_control_scope&) = delete;
     next_control_scope& operator=(const next_control_scope&) = delete;
 
     ~next_control_scope() {
-        control_->expire();
+        control_.expire();
     }
 
 private:
-    detail::next_state::control_type* control_;
+    detail::next_state::control_type& control_;
 };
 
 task<void> run_chain_hop(detail::next_state state_value);

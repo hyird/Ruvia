@@ -266,7 +266,8 @@ public:
         const auto native_scid = to_native_cid(options.source_connection_id_);
         const auto native_dcid = to_native_cid(options.destination_connection_id_);
         const native_path_buffer initial_path(options.initial_path_);
-        const int result = server ? ngtcp2_conn_server_new(&connection_, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this) : ngtcp2_conn_client_new(&connection_, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this);
+        ngtcp2_conn* raw_connection = nullptr;
+        const int result = server ? ngtcp2_conn_server_new(&raw_connection, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this) : ngtcp2_conn_client_new(&raw_connection, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this);
         if (result != 0) {
             if (result == NGTCP2_ERR_NOMEM) {
                 memory_.rethrow_allocation_failure();
@@ -274,12 +275,11 @@ public:
             memory_.rethrow_if_failed();
             throw std::invalid_argument("ngtcp2 rejected HTTP/3 connection options");
         }
+        connection_.reset(raw_connection);
     }
 
     ~impl() {
-        if (connection_ != nullptr) {
-            ngtcp2_conn_del(std::exchange(connection_, nullptr));
-        }
+        connection_.reset();
     }
 
     void extend_receive_windows(http_stream_id stream_id, std::size_t bytes) noexcept {
@@ -287,8 +287,8 @@ public:
         if (bytes == 0 || !native_id || state_ != close_state::open || connection_ == nullptr) {
             return;
         }
-        ngtcp2_conn_extend_max_stream_offset(connection_, *native_id, bytes);
-        ngtcp2_conn_extend_max_offset(connection_, bytes);
+        ngtcp2_conn_extend_max_stream_offset(connection_.get(), *native_id, bytes);
+        ngtcp2_conn_extend_max_offset(connection_.get(), bytes);
     }
 
     static void return_received_data_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept {
@@ -310,7 +310,7 @@ public:
             return closed_result();
         }
         if (error == NGTCP2_ERR_CRYPTO) {
-            ngtcp2_ccerr_set_tls_alert(&close_error_, ngtcp2_conn_get_tls_alert2(connection_), nullptr, 0);
+            ngtcp2_ccerr_set_tls_alert(&close_error_, ngtcp2_conn_get_tls_alert2(connection_.get()), nullptr, 0);
         } else {
             ngtcp2_ccerr_set_liberr(&close_error_, error, nullptr, 0);
         }
@@ -339,7 +339,7 @@ public:
 
     http3_quic_result enter_peer_draining() noexcept {
         if (!transport_error_ && !application_error_ && !stateless_reset_received_) {
-            const auto* received = ngtcp2_conn_get_ccerr2(connection_);
+            const auto* received = ngtcp2_conn_get_ccerr2(connection_.get());
             if (received->type == NGTCP2_CCERR_TYPE_APPLICATION) {
                 application_error_ = static_cast<http3_error_code>(received->error_code);
             } else if (received->type == NGTCP2_CCERR_TYPE_TRANSPORT) {
@@ -501,6 +501,12 @@ public:
         return 0;
     }
 
+    struct conn_deleter final {
+        void operator()(ngtcp2_conn* conn) const noexcept {
+            ngtcp2_conn_del(conn);
+        }
+    };
+
     http_connection_role role_;
     void* callback_context_;
     std::size_t max_udp_payload_size_;
@@ -509,7 +515,7 @@ public:
     ngtcp2_mem memory_table_;
     ngtcp2_callbacks callbacks_{};
     http3_quic_owner_callbacks owner_callbacks_{};
-    ngtcp2_conn* connection_{nullptr};
+    std::unique_ptr<ngtcp2_conn, conn_deleter> connection_;
     ngtcp2_ccerr close_error_{};
     http3_connection_options http3_options_;
     http3_connection http3_;
@@ -548,11 +554,11 @@ http_connection_role http3_quic_connection::role() const noexcept {
 }
 
 ngtcp2_conn* http3_quic_connection::native() & noexcept {
-    return impl_->connection_;
+    return impl_->connection_.get();
 }
 
 const ngtcp2_conn* http3_quic_connection::native() const& noexcept {
-    return impl_->connection_;
+    return impl_->connection_.get();
 }
 
 void* http3_quic_connection::callback_context() const noexcept {
@@ -560,15 +566,15 @@ void* http3_quic_connection::callback_context() const noexcept {
 }
 
 void http3_quic_connection::set_tls_session(void* tls_session) noexcept {
-    ngtcp2_conn_set_tls_native_handle(impl_->connection_, tls_session);
+    ngtcp2_conn_set_tls_native_handle(impl_->connection_.get(), tls_session);
 }
 
 bool http3_quic_connection::handshake_completed() const noexcept {
-    return ngtcp2_conn_get_handshake_completed2(impl_->connection_) != 0;
+    return ngtcp2_conn_get_handshake_completed2(impl_->connection_.get()) != 0;
 }
 
 bool http3_quic_connection::after_retry() const noexcept {
-    return ngtcp2_conn_after_retry2(impl_->connection_) != 0;
+    return ngtcp2_conn_after_retry2(impl_->connection_.get()) != 0;
 }
 
 bool http3_quic_connection::stateless_reset_received() const noexcept {
@@ -583,12 +589,12 @@ http3_quic_status http3_quic_connection::start_http3() {
         return http3_quic_status::accepted;
     }
     const auto needed = impl_->control_stream_ids_.size() - impl_->control_stream_count_;
-    if (ngtcp2_conn_get_streams_uni_left2(impl_->connection_) < needed) {
+    if (ngtcp2_conn_get_streams_uni_left2(impl_->connection_.get()) < needed) {
         return http3_quic_status::would_block;
     }
     while (impl_->control_stream_count_ < impl_->control_stream_ids_.size()) {
         auto& stream_id = impl_->control_stream_ids_[impl_->control_stream_count_];
-        const int result = ngtcp2_conn_open_uni_stream(impl_->connection_, &stream_id, nullptr);
+        const int result = ngtcp2_conn_open_uni_stream(impl_->connection_.get(), &stream_id, nullptr);
         if (result != 0) {
             impl_->rethrow_if_failed(result);
             impl_->fail_transport(result);
@@ -610,11 +616,11 @@ bool http3_quic_connection::http3_started() const noexcept {
 }
 
 std::optional<http_stream_id> http3_quic_connection::open_request_stream() {
-    if (impl_->role_ != http_connection_role::client || !impl_->http3_started_ || impl_->state_ != impl::close_state::open || impl_->http3_.draining() || ngtcp2_conn_get_streams_bidi_left2(impl_->connection_) == 0) {
+    if (impl_->role_ != http_connection_role::client || !impl_->http3_started_ || impl_->state_ != impl::close_state::open || impl_->http3_.draining() || ngtcp2_conn_get_streams_bidi_left2(impl_->connection_.get()) == 0) {
         return std::nullopt;
     }
     std::int64_t stream_id = -1;
-    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_, &stream_id, nullptr);
+    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_.get(), &stream_id, nullptr);
     if (result == NGTCP2_ERR_STREAM_ID_BLOCKED) {
         return std::nullopt;
     }
@@ -630,7 +636,7 @@ http3_quic_status http3_quic_connection::start_early_http3(byte_view transport_p
     if (impl_->role_ != http_connection_role::client || impl_->http3_started_ || handshake_completed() || impl_->state_ != impl::close_state::open || transport_parameters.empty()) {
         return http3_quic_status::invalid_state;
     }
-    const auto result = ngtcp2_conn_decode_and_set_0rtt_transport_params(impl_->connection_, reinterpret_cast<const std::uint8_t*>(transport_parameters.data()), transport_parameters.size());
+    const auto result = ngtcp2_conn_decode_and_set_0rtt_transport_params(impl_->connection_.get(), reinterpret_cast<const std::uint8_t*>(transport_parameters.data()), transport_parameters.size());
     if (result != 0) {
         impl_->rethrow_if_failed(result);
         return http3_quic_status::invalid_state;
@@ -650,8 +656,8 @@ http3_quic_status http3_quic_connection::reject_early_data() {
     if (!impl_->early_http3_) {
         return http3_quic_status::accepted;
     }
-    if (!ngtcp2_conn_get_tls_early_data_rejected2(impl_->connection_)) {
-        const auto result = ngtcp2_conn_tls_early_data_rejected(impl_->connection_);
+    if (!ngtcp2_conn_get_tls_early_data_rejected2(impl_->connection_.get())) {
+        const auto result = ngtcp2_conn_tls_early_data_rejected(impl_->connection_.get());
         if (result != 0) {
             impl_->rethrow_if_failed(result);
             return impl_->fail_transport(result).status_;
@@ -662,14 +668,14 @@ http3_quic_status http3_quic_connection::reject_early_data() {
 }
 
 bool http3_quic_connection::early_data_rejected() const noexcept {
-    return ngtcp2_conn_get_tls_early_data_rejected2(impl_->connection_) != 0;
+    return ngtcp2_conn_get_tls_early_data_rejected2(impl_->connection_.get()) != 0;
 }
 
 std::optional<std::size_t> http3_quic_connection::encode_early_transport_parameters(mutable_byte_view output) const noexcept {
-    if (impl_->role_ == http_connection_role::client && ngtcp2_conn_get_remote_transport_params2(impl_->connection_) == nullptr) {
+    if (impl_->role_ == http_connection_role::client && ngtcp2_conn_get_remote_transport_params2(impl_->connection_.get()) == nullptr) {
         return std::nullopt;
     }
-    const auto size = ngtcp2_conn_encode_0rtt_transport_params2(impl_->connection_, reinterpret_cast<std::uint8_t*>(output.data()), output.size());
+    const auto size = ngtcp2_conn_encode_0rtt_transport_params2(impl_->connection_.get(), reinterpret_cast<std::uint8_t*>(output.data()), output.size());
     if (size < 0) {
         return std::nullopt;
     }
@@ -677,7 +683,7 @@ std::optional<std::size_t> http3_quic_connection::encode_early_transport_paramet
 }
 
 http3_quic_path http3_quic_connection::current_path() const noexcept {
-    return from_native_path(*ngtcp2_conn_get_path2(impl_->connection_));
+    return from_native_path(*ngtcp2_conn_get_path2(impl_->connection_.get()));
 }
 
 http3_quic_result http3_quic_connection::migrate(const http3_quic_path& path, quic_timestamp timestamp) {
@@ -685,7 +691,7 @@ http3_quic_result http3_quic_connection::migrate(const http3_quic_path& path, qu
         return {.status_ = http3_quic_status::invalid_state};
     }
     const native_path_buffer native_path(path);
-    const auto result = ngtcp2_conn_initiate_migration(impl_->connection_, &native_path.path_, timestamp);
+    const auto result = ngtcp2_conn_initiate_migration(impl_->connection_.get(), &native_path.path_, timestamp);
     impl_->rethrow_if_failed(result);
     if (result == 0) {
         return {};
@@ -701,7 +707,7 @@ http3_quic_result http3_quic_connection::migrate(const http3_quic_path& path, qu
 
 std::size_t http3_quic_connection::max_datagram_payload_size(http_stream_id stream_id) const noexcept {
     const auto prefix = impl_->http3_.datagram_prefix(stream_id);
-    const auto* remote = ngtcp2_conn_get_remote_transport_params2(impl_->connection_);
+    const auto* remote = ngtcp2_conn_get_remote_transport_params2(impl_->connection_.get());
     constexpr std::size_t packet_overhead = 96;
     constexpr std::uint64_t frame_overhead = 9;
     if (!prefix || remote == nullptr || impl_->state_ != impl::close_state::open || impl_->max_udp_payload_size_ <= packet_overhead + prefix->size_ || remote->max_datagram_frame_size <= frame_overhead + prefix->size_) {
@@ -747,14 +753,14 @@ http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path&
     packet_info.ecn = static_cast<std::uint8_t>(ecn);
     impl_->packet_input_ = true;
     impl_->http3_.begin_packet_input();
-    const int result = ngtcp2_conn_read_pkt(impl_->connection_, &native_path.path_, &packet_info, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), timestamp);
+    const int result = ngtcp2_conn_read_pkt(impl_->connection_.get(), &native_path.path_, &packet_info, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), timestamp);
     impl_->http3_.end_packet_input();
     impl_->packet_input_ = false;
     impl_->rethrow_if_failed(result);
     switch (result) {
         case 0:
             if (const auto settings = impl_->http3_.peer_settings(); settings && settings->h3_datagram_) {
-                const auto* params = ngtcp2_conn_get_remote_transport_params2(impl_->connection_);
+                const auto* params = ngtcp2_conn_get_remote_transport_params2(impl_->connection_.get());
                 if (params == nullptr || params->max_datagram_frame_size == 0) {
                     return impl_->fail_application(http3_error_code::settings_error);
                 }
@@ -803,7 +809,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
     try {
         if (impl_->state_ == impl::close_state::close_pending) {
             ngtcp2_pkt_info packet_info{};
-            const auto written = ngtcp2_conn_write_connection_close(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &impl_->close_error_, timestamp);
+            const auto written = ngtcp2_conn_write_connection_close(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &impl_->close_error_, timestamp);
             impl_->state_ = impl::close_state::closing;
             impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
             if (written <= 0) {
@@ -841,7 +847,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                 auto& datagram = impl_->datagrams_->front().bytes_;
                 const ngtcp2_vec vector{reinterpret_cast<std::uint8_t*>(datagram.data()), datagram.size()};
                 int accepted = 0;
-                written = ngtcp2_conn_writev_datagram(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
+                written = ngtcp2_conn_writev_datagram(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
                 if (accepted != 0) {
                     impl_->pending_datagram_bytes_ -= datagram.size();
                     impl_->datagrams_->pop_front();
@@ -852,7 +858,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                     return fail_transport_pkt(static_cast<int>(written));
                 }
                 if (written > 0) {
-                    ngtcp2_conn_update_pkt_tx_time(impl_->connection_, timestamp);
+                    ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
                     output.ecn_ = packet_info.ecn;
                     output.path_ = from_native_path(path_storage.path);
                     commit_written_packet(static_cast<std::size_t>(written));
@@ -874,7 +880,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                 }
                 ngtcp2_ssize accepted = -1;
                 const std::uint32_t flags = stream_output.fin_ ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
-                written = ngtcp2_conn_writev_stream(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, *native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
+                written = ngtcp2_conn_writev_stream(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, *native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
                 impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
                 if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                     if (impl_->http3_.block_stream(stream_output.stream_id_) != http3_transport_status::accepted) {
@@ -895,7 +901,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                     return fail_app_pkt();
                 }
             } else if (pending.status_ == http3_transport_status::would_block) {
-                written = ngtcp2_conn_write_pkt(impl_->connection_, &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
+                written = ngtcp2_conn_write_pkt(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
                 impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
                 if (written < 0) {
                     return fail_transport_pkt(static_cast<int>(written));
@@ -908,7 +914,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
                 output.bytes_.clear();
                 return {.status_ = http3_quic_status::would_block};
             }
-            ngtcp2_conn_update_pkt_tx_time(impl_->connection_, timestamp);
+            ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
             output.ecn_ = packet_info.ecn;
             output.path_ = from_native_path(path_storage.path);
             commit_written_packet(static_cast<std::size_t>(written));
@@ -924,7 +930,7 @@ http3_quic_result http3_quic_connection::expire_timers(quic_timestamp timestamp)
     if (const auto closed = impl_->check_open()) {
         return *closed;
     }
-    const int result = ngtcp2_conn_handle_expiry(impl_->connection_, timestamp);
+    const int result = ngtcp2_conn_handle_expiry(impl_->connection_.get(), timestamp);
     impl_->rethrow_if_failed(result);
     if (result == 0) {
         return {};
@@ -936,7 +942,7 @@ http3_quic_result http3_quic_connection::expire_timers(quic_timestamp timestamp)
 }
 
 quic_timestamp http3_quic_connection::expiry() const noexcept {
-    return ngtcp2_conn_get_expiry(impl_->connection_);
+    return ngtcp2_conn_get_expiry(impl_->connection_.get());
 }
 
 void http3_quic_connection::reset_stream(http_stream_id stream_id, http3_error_code error) noexcept {
@@ -949,7 +955,7 @@ void http3_quic_connection::reset_stream(http_stream_id stream_id, http3_error_c
     }
     (void)impl_->http3_.shutdown_stream_write(stream_id);
     (void)impl_->http3_.shutdown_stream_read(stream_id);
-    const int result = ngtcp2_conn_shutdown_stream(impl_->connection_, 0, *native_id, static_cast<std::uint64_t>(error));
+    const int result = ngtcp2_conn_shutdown_stream(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
         (void)impl_->fail_transport(result);
     }
@@ -964,7 +970,7 @@ void http3_quic_connection::reset_send_stream(http_stream_id stream_id, http3_er
         return;
     }
     (void)impl_->http3_.shutdown_stream_write(stream_id);
-    const int result = ngtcp2_conn_shutdown_stream_write(impl_->connection_, 0, *native_id, static_cast<std::uint64_t>(error));
+    const int result = ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
         (void)impl_->fail_transport(result);
     }
@@ -978,7 +984,7 @@ void http3_quic_connection::stop_receiving(http_stream_id stream_id, http3_error
     if (!native_id) {
         return;
     }
-    const int result = ngtcp2_conn_shutdown_stream_read(impl_->connection_, 0, *native_id, static_cast<std::uint64_t>(error));
+    const int result = ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
         (void)impl_->fail_transport(result);
         return;
@@ -1000,7 +1006,7 @@ bool http3_quic_connection::closed() const noexcept {
 }
 
 std::chrono::nanoseconds http3_quic_connection::close_period() const noexcept {
-    const auto pto = ngtcp2_conn_get_pto2(impl_->connection_);
+    const auto pto = ngtcp2_conn_get_pto2(impl_->connection_.get());
     const auto clamped = pto > UINT64_MAX / 3 ? UINT64_MAX : 3 * pto;
     return std::chrono::nanoseconds(static_cast<std::int64_t>((std::min)(clamped, static_cast<ngtcp2_duration>(INT64_MAX))));
 }
@@ -1018,7 +1024,7 @@ std::optional<http3_event> http3_quic_connection::next_event() & {
         if (const auto* action = event->transport_action(); action != nullptr && action->origin() == http3_transport_action_origin::local) {
             if (const auto native_id = try_quic_stream_id(action->stream_id())) {
                 const auto error = static_cast<std::uint64_t>(action->error());
-                const int result = action->action() == http3_transport_action::stop_sending ? ngtcp2_conn_shutdown_stream_read(impl_->connection_, 0, *native_id, error) : ngtcp2_conn_shutdown_stream_write(impl_->connection_, 0, *native_id, error);
+                const int result = action->action() == http3_transport_action::stop_sending ? ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, *native_id, error) : ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, error);
                 if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
                     impl_->fail_transport(result);
                 }

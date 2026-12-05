@@ -87,13 +87,22 @@ public:
     [[nodiscard]] bool present(ssl_st& connection) const noexcept;
 
 private:
+    struct certificate_deleter final {
+        void operator()(x509_st* certificate) const noexcept;
+    };
+    struct chain_deleter final {
+        void operator()(stack_st_X509* chain) const noexcept;
+    };
+    struct private_key_deleter final {
+        void operator()(evp_pkey_st* private_key) const noexcept;
+    };
+
     tls_certificate(x509_st* certificate, stack_st_X509* chain, evp_pkey_st* private_key);
     [[nodiscard]] static tls_certificate adopt_loaded(ssl_ctx_st& scratch);
-    void release() noexcept;
 
-    x509_st* certificate_{};
-    stack_st_X509* chain_{};
-    evp_pkey_st* private_key_{};
+    std::unique_ptr<x509_st, certificate_deleter> certificate_;
+    std::unique_ptr<stack_st_X509, chain_deleter> chain_;
+    std::unique_ptr<evp_pkey_st, private_key_deleter> private_key_;
 };
 
 // A certificate trust store parsed once at startup and shared read-only by
@@ -113,10 +122,13 @@ public:
     void install(ssl_ctx_st& context) const noexcept;
 
 private:
-    explicit tls_trust_store(x509_store_st* store) noexcept :
-        store_(store) {}
+    struct store_deleter final {
+        void operator()(x509_store_st* store) const noexcept;
+    };
 
-    x509_store_st* store_{};
+    explicit tls_trust_store(x509_store_st* store) noexcept;
+
+    std::unique_ptr<x509_store_st, store_deleter> store_;
 };
 
 using tls_file_name = std::u8string;

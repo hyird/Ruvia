@@ -173,7 +173,7 @@ template <typename stream_type, std::size_t buffer_count>
 class connection_gather_write final {
 public:
     connection_gather_write(stream_type& stream, std::array<asio::const_buffer, buffer_count> buffers) noexcept :
-        stream_(&stream),
+        stream_(stream),
         buffers_(buffers) {}
 
     connection_gather_write(const connection_gather_write&) = delete;
@@ -182,9 +182,9 @@ public:
     [[nodiscard]] bool await_ready() noexcept {
         if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>) {
             if constexpr (buffer_count == 1) {
-                return try_plain_tcp_sync_write(*stream_, buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
+                return try_plain_tcp_sync_write(stream_, buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
             } else {
-                return try_plain_tcp_sync_write(*stream_, buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
+                return try_plain_tcp_sync_write(stream_, buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
             }
         } else {
             return false;
@@ -192,7 +192,7 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
-        return remainder_.emplace(remainder_initiation{this}).await_suspend(handle);
+        return remainder_.emplace(remainder_initiation{*this}).await_suspend(handle);
     }
 
     [[nodiscard]] connection_write_outcome await_resume() {
@@ -206,15 +206,15 @@ public:
 
 private:
     struct remainder_initiation final {
-        connection_gather_write* owner_;
+        connection_gather_write& owner_;
 
         template <typename handler_type>
         void operator()(handler_type&& handler) const {
-            async_write_after(*owner_->stream_, owner_->buffers_, owner_->written_.bytes_, std::forward<handler_type>(handler));
+            async_write_after(owner_.stream_, owner_.buffers_, owner_.written_.bytes_, std::forward<handler_type>(handler));
         }
     };
 
-    stream_type* stream_;
+    stream_type& stream_;
     std::array<asio::const_buffer, buffer_count> buffers_;
     connection_write_outcome written_;
     std::optional<asio_completion_awaiter<std::size_t, remainder_initiation>> remainder_;

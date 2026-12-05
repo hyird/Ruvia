@@ -53,40 +53,31 @@ brotli_decoder_stream::brotli_decoder_stream(std::size_t max_decoded_bytes, std:
     }
 }
 
-brotli_decoder_stream::~brotli_decoder_stream() {
-    if (state_ != nullptr) {
-        BrotliDecoderDestroyInstance(state_);
-    }
-}
+brotli_decoder_stream::~brotli_decoder_stream() = default;
 
 brotli_encoder_stream::brotli_encoder_stream(int window_bits, std::size_t max_memory_bytes, http_codec_memory* memory, int quality) :
     allocation_(max_memory_bytes, max_memory_bytes != (std::numeric_limits<std::size_t>::max)(), memory),
     state_(BrotliEncoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_)),
     window_bits_(window_bits) {
-    if (state_ != nullptr && (BrotliEncoderSetParameter(state_, BROTLI_PARAM_QUALITY, static_cast<std::uint32_t>(quality)) != BROTLI_TRUE || BrotliEncoderSetParameter(state_, BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(window_bits)) != BROTLI_TRUE)) {
-        BrotliEncoderDestroyInstance(state_);
-        state_ = nullptr;
+    if (state_ != nullptr && (BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_QUALITY, static_cast<std::uint32_t>(quality)) != BROTLI_TRUE || BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(window_bits)) != BROTLI_TRUE)) {
+        state_.reset();
     }
     if (state_ == nullptr) {
         allocation_.rethrow_if_failed();
     }
 }
 
-brotli_encoder_stream::~brotli_encoder_stream() {
-    if (state_ != nullptr) {
-        BrotliEncoderDestroyInstance(state_);
-    }
-}
+brotli_encoder_stream::~brotli_encoder_stream() = default;
 
 bool brotli_encoder_stream::encode(std::string_view input, std::string& output, BrotliEncoderOperation operation, std::size_t max_encoded_bytes) {
     if (!frame_started_) {
         frame_started_ = true;
         if (operation == BROTLI_OPERATION_FINISH) {
             const auto hint = static_cast<std::uint32_t>((std::min)(input.size(), static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)())));
-            (void)BrotliEncoderSetParameter(state_, BROTLI_PARAM_SIZE_HINT, hint);
+            (void)BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_SIZE_HINT, hint);
             const int effective_lgwin = std::clamp<int>(static_cast<int>(std::bit_width(input.size() | std::size_t{1})), BROTLI_MIN_WINDOW_BITS, window_bits_);
             if (effective_lgwin < window_bits_) {
-                (void)BrotliEncoderSetParameter(state_, BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(effective_lgwin));
+                (void)BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(effective_lgwin));
             }
         }
     }
@@ -95,13 +86,13 @@ bool brotli_encoder_stream::encode(std::string_view input, std::string& output, 
     for (;;) {
         const auto before_input = available_input;
         std::size_t available_output = 0;
-        const auto compressed = BrotliEncoderCompressStream(state_, operation, &available_input, &next_input, &available_output, nullptr, nullptr);
+        const auto compressed = BrotliEncoderCompressStream(state_.get(), operation, &available_input, &next_input, &available_output, nullptr, nullptr);
         allocation_.rethrow_if_failed();
         if (compressed != BROTLI_TRUE) {
             throw http_content_codec_error("brotli encoding failed");
         }
         std::size_t produced = 0;
-        const auto* bytes_value = BrotliEncoderTakeOutput(state_, &produced);
+        const auto* bytes_value = BrotliEncoderTakeOutput(state_.get(), &produced);
         if (output.size() > max_encoded_bytes || produced > max_encoded_bytes - output.size()) {
             return false;
         }
@@ -111,10 +102,10 @@ bool brotli_encoder_stream::encode(std::string_view input, std::string& output, 
             output.append(reinterpret_cast<const char*>(bytes_value), produced);
         }
         if (operation == BROTLI_OPERATION_FINISH) {
-            if (BrotliEncoderIsFinished(state_) == BROTLI_TRUE) {
+            if (BrotliEncoderIsFinished(state_.get()) == BROTLI_TRUE) {
                 return true;
             }
-        } else if (available_input == 0 && BrotliEncoderHasMoreOutput(state_) != BROTLI_TRUE) {
+        } else if (available_input == 0 && BrotliEncoderHasMoreOutput(state_.get()) != BROTLI_TRUE) {
             return true;
         }
         if (produced == 0 && available_input == before_input) {

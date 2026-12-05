@@ -169,7 +169,7 @@ template <std::size_t buffer_count>
 class server_byte_stream_gather_write final {
 public:
     server_byte_stream_gather_write(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers) noexcept :
-        stream_(&stream),
+        stream_(stream),
         buffers_(buffers) {}
 
     server_byte_stream_gather_write(const server_byte_stream_gather_write&) = delete;
@@ -179,19 +179,19 @@ public:
     void operator&() const = delete;
 
     [[nodiscard]] bool await_ready() noexcept {
-        if (stream_->is_tls()) {
+        if (stream_.is_tls()) {
             return false;
         }
         if constexpr (buffer_count == 1) {
-            return try_plain_tcp_sync_write(stream_->plain(), buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
+            return try_plain_tcp_sync_write(stream_.plain(), buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
         } else {
-            return try_plain_tcp_sync_write(stream_->plain(), buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
+            return try_plain_tcp_sync_write(stream_.plain(), buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
         }
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
         continuation_ = continuation;
-        stream_->async_write_after(buffers_, written_.bytes_, server_byte_stream_completion{this, &complete});
+        stream_.async_write_after(buffers_, written_.bytes_, server_byte_stream_completion{this, &complete});
         return state_.suspend(continuation);
     }
 
@@ -213,7 +213,7 @@ private:
         }
     }
 
-    server_byte_stream* stream_;
+    server_byte_stream& stream_;
     std::array<asio::const_buffer, buffer_count> buffers_;
     connection_write_outcome written_;
     std::coroutine_handle<> continuation_{};
@@ -669,7 +669,7 @@ public:
     class write_remaining_awaiter final {
     public:
         explicit write_remaining_awaiter(http1_response_output& owner) noexcept :
-            owner_(&owner) {}
+            owner_(owner) {}
         write_remaining_awaiter(const write_remaining_awaiter&) = delete;
         write_remaining_awaiter& operator=(const write_remaining_awaiter&) = delete;
         write_remaining_awaiter(write_remaining_awaiter&&) = delete;
@@ -682,7 +682,7 @@ public:
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             continuation_ = continuation;
-            owner_->write_remaining(server_byte_stream_completion{this, &complete});
+            owner_.write_remaining(server_byte_stream_completion{this, &complete});
             return state_.suspend(continuation);
         }
 
@@ -699,24 +699,24 @@ public:
             }
         }
 
-        http1_response_output* owner_;
+        http1_response_output& owner_;
         std::coroutine_handle<> continuation_{};
         suspend_race_state<asio_completion<std::size_t>> state_;
     };
 
     http1_response_output(server_byte_stream& stream, http_response_head_buffer& output, http1_deferred_access_log& deferred_access, const access_log_sink& access_log, ip_address remote_address, connection_scanner::entry& progress) noexcept :
-        stream_(&stream),
-        output_(&output),
-        deferred_access_(&deferred_access),
-        access_log_(&access_log),
+        stream_(stream),
+        output_(output),
+        deferred_access_(deferred_access),
+        access_log_(access_log),
         remote_address_(remote_address),
-        progress_(&progress) {}
+        progress_(progress) {}
 
     http1_response_output(const http1_response_output&) = delete;
     http1_response_output& operator=(const http1_response_output&) = delete;
 
     [[nodiscard]] bool empty() const noexcept {
-        return output_->view().empty();
+        return output_.view().empty();
     }
 
     // Begins writing the output followed by `body`, which stays borrowed until
@@ -732,8 +732,8 @@ public:
     // Initiates what start() left; the native stream reports each actual
     // transport write, keeping inactivity separate from completion time.
     void write_remaining(server_byte_stream_completion completion) {
-        progress_->set_phase(connection_scanner::phase::writing);
-        stream_->async_write_after(std::array<asio::const_buffer, 2>{asio::buffer(output_->view()), asio::buffer(body_)}, written_.bytes_, completion);
+        progress_.set_phase(connection_scanner::phase::writing);
+        stream_.async_write_after(std::array<asio::const_buffer, 2>{asio::buffer(output_.view()), asio::buffer(body_)}, written_.bytes_, completion);
     }
 
     [[nodiscard]] write_remaining_awaiter async_write_remaining() & noexcept {
@@ -756,12 +756,12 @@ public:
     [[nodiscard]] task<std::error_code> flush();
 
 private:
-    server_byte_stream* stream_;
-    http_response_head_buffer* output_;
-    http1_deferred_access_log* deferred_access_;
-    const access_log_sink* access_log_;
+    server_byte_stream& stream_;
+    http_response_head_buffer& output_;
+    http1_deferred_access_log& deferred_access_;
+    const access_log_sink& access_log_;
     ip_address remote_address_{};
-    connection_scanner::entry* progress_;
+    connection_scanner::entry& progress_;
     std::string_view body_;
     connection_write_outcome written_;
 };

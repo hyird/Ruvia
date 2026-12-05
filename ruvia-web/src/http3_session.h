@@ -7,6 +7,7 @@
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -308,7 +309,98 @@ public:
     [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, std::span<const std::byte> payload);
 
 private:
-    using stream_pointer = std::unique_ptr<http3_stream>;
+    // Address-stable stream table: 8 inline slots avoid per-stream heap
+    // allocation for typical HTTP/3 concurrency, spilling into an address-stable
+    // unordered_map only above 8 concurrent streams.
+    class http3_stream_table final {
+    public:
+        [[nodiscard]] http3_stream* find(http_stream_id stream_id) noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    return &*inline_[idx];
+                }
+            }
+            const auto found = overflow_.find(stream_id);
+            return found == overflow_.end() ? nullptr : &found->second;
+        }
+
+        template <typename... args_type>
+        [[nodiscard]] http3_stream& emplace(http_stream_id stream_id, args_type&&... args) {
+            if (inline_active_mask_ != 0xFFU) {
+                const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
+                inline_[idx].emplace(std::forward<args_type>(args)...);
+                inline_ids_[idx] = stream_id;
+                inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
+                ++size_;
+                return *inline_[idx];
+            }
+            auto [position, inserted] = overflow_.try_emplace(stream_id, std::forward<args_type>(args)...);
+            if (inserted) {
+                ++size_;
+            }
+            return position->second;
+        }
+
+        bool erase(http_stream_id stream_id) noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
+                    inline_ids_[idx] = 0;
+                    inline_[idx].reset();
+                    --size_;
+                    return true;
+                }
+            }
+            if (overflow_.erase(stream_id) != 0) {
+                --size_;
+                return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] bool empty() const noexcept {
+            return size_ == 0;
+        }
+
+        template <typename fn_type>
+        void for_each(fn_type&& fn) {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                fn(inline_ids_[idx], *inline_[idx]);
+            }
+            for (auto& [stream_id, stream] : overflow_) {
+                fn(stream_id, stream);
+            }
+        }
+
+        template <typename fn_type>
+        void for_each_removable(fn_type&& fn) {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if ((inline_active_mask_ & static_cast<std::uint8_t>(1U << idx)) != 0) {
+                    fn(inline_ids_[idx], *inline_[idx]);
+                }
+            }
+            for (auto it = overflow_.begin(); it != overflow_.end();) {
+                const auto stream_id = it->first;
+                auto& stream = it->second;
+                ++it;
+                fn(stream_id, stream);
+            }
+        }
+
+    private:
+        static constexpr std::size_t inline_capacity = 8;
+        static_assert(inline_capacity == 8);
+
+        std::array<http_stream_id, inline_capacity> inline_ids_{};
+        std::uint8_t inline_active_mask_{0};
+        std::array<std::optional<http3_stream>, inline_capacity> inline_{};
+        std::unordered_map<http_stream_id, http3_stream> overflow_;
+        std::size_t size_{0};
+    };
 
     enum class lifecycle_type : std::uint8_t {
         open,
@@ -399,7 +491,7 @@ private:
     worker_signal write_signal_;
     worker_signal handler_finished_;
     // Declared after the inbound buffers their bodies borrow.
-    std::unordered_map<http_stream_id, stream_pointer> streams_;
+    http3_stream_table streams_;
     http3_buffered_response_writer buffered_response_writer_;
     std::size_t active_handler_tasks_{0};
     std::size_t accepted_request_heads_{0};

@@ -831,10 +831,6 @@ private:
     template <typename t_type>
     friend detail::request_binding_guard<t_type> detail::bind_validated_model(context& context_value, const t_type& model);
 
-    context(const http_request& request, const detail::context_services& services);
-
-    context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, const detail::context_services& services);
-
     context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, detail::context_request_storage& borrowed_storage);
 
 public:
@@ -960,7 +956,7 @@ private:
     [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, std::string body, std::vector<http_header> headers, ::ruvia::stop_token stop);
 
     [[nodiscard]] std::string& decoded_body() const;
-    [[nodiscard]] detail::context_request_storage& request_storage() const;
+    [[nodiscard]] detail::context_request_storage& request_storage() const noexcept;
     [[nodiscard]] ruvia::worker_services services() const noexcept;
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
     [[nodiscard]] const detail::context_services& runtime_services() const noexcept;
@@ -976,12 +972,9 @@ private:
     const std::string_view* param_values_{nullptr};
     std::size_t param_count_{0};
     std::uintptr_t route_rate_limit_scope_{0};
-    using request_storage_owner_type = std::unique_ptr<detail::context_request_storage>;
-    // Owns or borrows request caches, response/session state, and bindings.
-    // Destroyed after operation_scope_ so outstanding operations still see
-    // request-owned objects.
-    mutable request_storage_owner_type owned_request_storage_;
-    mutable detail::context_request_storage* request_storage_{nullptr};
+    // Borrows request-local caches, response/session state, and bindings owned
+    // by the enclosing scoped_route_context (destroyed after operation_scope_).
+    detail::context_request_storage& request_storage_;
     std::exception_ptr error_;
     mutable bool body_decoded_ : 1 {false};
     // Content-Encoding was parsed and is empty: request_body() returns the raw

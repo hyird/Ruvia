@@ -948,7 +948,7 @@ class http2_sans_io_tunnel_transport final : public multiplexed_tunnel_transport
 public:
     http2_sans_io_tunnel_transport(http2_sans_io_session_engine& engine, ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_request_body_queue& body_queue, multiplexed_stream_signal& signal, worker_signal& write_signal, http2_data_output_budget& output_budget) noexcept :
         multiplexed_tunnel_transport_base(signal),
-        engine_(&engine),
+        engine_(engine),
         connection_(connection),
         stream_id_(stream_id),
         body_queue_(body_queue),
@@ -961,7 +961,7 @@ public:
         switch (status) {
             case http2_stream_data_write_status::completed:
                 if (disposition == http_stream_end::end) {
-                    engine_->mark_stream_response_ended(stream_id_);
+                    engine_.mark_stream_response_ended(stream_id_);
                 }
                 co_return std::error_code{};
             case http2_stream_data_write_status::local_aborted:
@@ -984,7 +984,7 @@ public:
             return;
         }
         aborted_ = true;
-        engine_->reset_stream_no_throw(stream_id_, malformed ? http2_error_code::protocol_error : http2_error_code::cancel);
+        engine_.reset_stream_no_throw(stream_id_, malformed ? http2_error_code::protocol_error : http2_error_code::cancel);
         signal_.wake();
     }
 
@@ -1031,7 +1031,7 @@ private:
         write_signal_.notify();
     }
 
-    http2_sans_io_session_engine* engine_;
+    http2_sans_io_session_engine& engine_;
     ruvia::http2_connection& connection_;
     http_stream_id stream_id_;
     multiplexed_request_body_queue& body_queue_;

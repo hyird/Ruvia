@@ -74,20 +74,21 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
     auto& stream = *static_cast<stream_state*>(stream_user_data);
     std::size_t count = 0;
     bool all_provided = true;
-    for (auto& chunk : stream.body_) {
+    stream.body_.for_each([&](body_chunk& chunk) noexcept {
         if (chunk.provided_) {
-            continue;
+            return true;
         }
         if (count == vector_count) {
             all_provided = false;
-            break;
+            return false;
         }
         vectors[count++] = {
             const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(chunk.bytes_.bytes().data())),
             chunk.bytes_.size(),
         };
         chunk.provided_ = true;
-    }
+        return true;
+    });
     if (stream.body_finished() && all_provided) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
         if (stream.send_phase_ == send_phase::trailers_ended) {
@@ -112,14 +113,8 @@ http_submit_status http3_connection::impl::submit_head(std::int64_t stream_id, c
     if (!request && field_count > max_http_header_fields + 1) {
         return http_submit_status::invalid_message;
     }
-    auto position = streams_.find(stream_id);
-    bool inserted = false;
-    if (position == streams_.end()) {
-        auto result = streams_.try_emplace(stream_id);
-        position = result.first;
-        inserted = result.second;
-    }
-    auto& stream = position->second;
+    auto [stream_ptr, inserted] = streams_.try_emplace(stream_id);
+    auto& stream = *stream_ptr;
     if (stream.head_submitted() || stream.write_aborted_) {
         return http_submit_status::invalid_state;
     }
@@ -133,10 +128,10 @@ http_submit_status http3_connection::impl::submit_head(std::int64_t stream_id, c
         stream.local_content_.begin_unbounded();
     }
     const nghttp3_data_reader reader{.read_data = read_body_callback};
-    const int result = request ? nghttp3_conn_submit_request(connection_, stream_id, fields, field_count, end_stream ? nullptr : &reader, &stream) : nghttp3_conn_submit_response(connection_, stream_id, fields, field_count, end_stream ? nullptr : &reader);
+    const int result = request ? nghttp3_conn_submit_request(connection_.get(), stream_id, fields, field_count, end_stream ? nullptr : &reader, &stream) : nghttp3_conn_submit_response(connection_.get(), stream_id, fields, field_count, end_stream ? nullptr : &reader);
     if (result != 0) {
         if (inserted) {
-            streams_.erase(position);
+            streams_.erase(stream_id);
         } else {
             stream.send_phase_ = send_phase::head_pending;
             stream.local_content_ = previous_content;
@@ -185,14 +180,14 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
     const auto parsed = parse_http_priority(response.headers());
     if (const auto* fields = std::get_if<http_priority_fields>(&parsed); fields != nullptr && (fields->urgency_ || fields->incremental_)) {
         nghttp3_pri priority{};
-        if (nghttp3_conn_get_stream_priority2(connection_, &priority, stream_id) == 0) {
+        if (nghttp3_conn_get_stream_priority2(connection_.get(), &priority, stream_id) == 0) {
             if (fields->urgency_) {
                 priority.urgency = fields->urgency_->value();
             }
             if (fields->incremental_) {
                 priority.inc = *fields->incremental_ ? 1 : 0;
             }
-            (void)nghttp3_conn_set_server_stream_priority(connection_, stream_id, &priority);
+            (void)nghttp3_conn_set_server_stream_priority(connection_.get(), stream_id, &priority);
         }
     }
     return std::nullopt;
@@ -236,17 +231,17 @@ http_finish_status http3_connection::impl::finish_status_from(int result) noexce
 }
 
 int http3_connection::impl::resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept {
-    const int result = nghttp3_conn_resume_stream(connection_, stream_id);
+    const int result = nghttp3_conn_resume_stream(connection_.get(), stream_id);
     if (result == 0 && stream.transport_write_blocked_) {
         // nghttp3 can schedule queued frames when the body reader resumes,
         // even without transport credit. Leave the queue intact for unblock.
-        nghttp3_conn_block_stream(connection_, stream_id);
+        nghttp3_conn_block_stream(connection_.get(), stream_id);
     }
     return result;
 }
 
 http_finish_status http3_connection::impl::submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count) {
-    const int result = nghttp3_conn_submit_trailers(connection_, stream_id, nv, count);
+    const int result = nghttp3_conn_submit_trailers(connection_.get(), stream_id, nv, count);
     if (result != 0) {
         throw_if_no_memory(result);
         return finish_status_from(result);
@@ -493,13 +488,13 @@ std::size_t http3_connection::unacknowledged_data_bytes(http_stream_id stream_id
     if (!native_id) {
         return 0;
     }
-    const auto position = impl_->streams_.find(*native_id);
-    return position == impl_->streams_.end() ? 0 : position->second.pending_bytes_;
+    const auto* stream = impl_->find_stream(*native_id);
+    return stream == nullptr ? 0 : stream->pending_bytes_;
 }
 
 bool http3_connection::output_flushed(http_stream_id stream_id) const noexcept {
     const auto native_id = detail::try_http3_stream_id(stream_id);
-    return !native_id || nghttp3_conn_is_stream_flushed(impl_->connection_, *native_id) != 0;
+    return !native_id || nghttp3_conn_is_stream_flushed(impl_->connection_.get(), *native_id) != 0;
 }
 
 std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) const noexcept {
@@ -507,12 +502,12 @@ std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) c
     if (!native_id) {
         return 0;
     }
-    const auto position = impl_->streams_.find(*native_id);
-    if (impl_->connection_error_ || position == impl_->streams_.end() || !position->second.body_open() || position->second.local_content_.forbidden() != nullptr) {
+    const auto* stream = impl_->find_stream(*native_id);
+    if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || stream->local_content_.forbidden() != nullptr) {
         return 0;
     }
     const auto limit = impl_->max_stream_output_bytes_;
-    return limit - (std::min)(limit, position->second.pending_bytes_);
+    return limit - (std::min)(limit, stream->pending_bytes_);
 }
 
 http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {
@@ -644,7 +639,7 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
         return http_submit_status::invalid_message;
     }
     const auto nv = impl_->fields_.nv();
-    const int result = nghttp3_conn_submit_info(impl_->connection_, *native_id, nv.data(), nv.size());
+    const int result = nghttp3_conn_submit_info(impl_->connection_.get(), *native_id, nv.data(), nv.size());
     impl_->throw_if_no_memory(result);
     return impl_->submit_status_from(result);
 }
@@ -784,7 +779,7 @@ http_submit_status http3_connection::submit_priority_update(http_stream_id strea
     if (size.index() != 0) {
         return http_submit_status::invalid_message;
     }
-    const int result = nghttp3_conn_set_client_stream_priority(impl_->connection_, *native_id, reinterpret_cast<const std::uint8_t*>(encoded.data()), std::get<0>(size));
+    const int result = nghttp3_conn_set_client_stream_priority(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(encoded.data()), std::get<0>(size));
     impl_->throw_if_no_memory(result);
     return impl_->submit_status_from(result);
 }
@@ -795,7 +790,7 @@ std::optional<http_priority> http3_connection::stream_priority(http_stream_id st
         return std::nullopt;
     }
     nghttp3_pri pri{};
-    if (nghttp3_conn_get_stream_priority2(impl_->connection_, &pri, *native_id) != 0) {
+    if (nghttp3_conn_get_stream_priority2(impl_->connection_.get(), &pri, *native_id) != 0) {
         return std::nullopt;
     }
     const auto urgency = http_priority_urgency::try_from_value(pri.urgency);

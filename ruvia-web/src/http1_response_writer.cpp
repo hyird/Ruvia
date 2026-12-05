@@ -350,12 +350,12 @@ std::optional<http_response_file_view> http1_file_response_body::transmit_candid
 bool http1_response_output::start(std::string_view body, bool finish_connection) noexcept {
     body_ = body;
     written_ = {};
-    if (!stream_->is_tls()) {
+    if (!stream_.is_tls()) {
         const auto flags = finish_connection ? final_plain_tcp_send_flags : 0;
-        const auto output = output_->view();
-        const bool completed = body.empty() ? try_plain_tcp_sync_write(stream_->plain(), asio::buffer(output), output.size(), flags, written_.error_, written_.bytes_) : try_plain_tcp_sync_write(stream_->plain(), std::array<asio::const_buffer, 2>{asio::buffer(output), asio::buffer(body)}, output.size() + body.size(), flags, written_.error_, written_.bytes_);
+        const auto output = output_.view();
+        const bool completed = body.empty() ? try_plain_tcp_sync_write(stream_.plain(), asio::buffer(output), output.size(), flags, written_.error_, written_.bytes_) : try_plain_tcp_sync_write(stream_.plain(), std::array<asio::const_buffer, 2>{asio::buffer(output), asio::buffer(body)}, output.size() + body.size(), flags, written_.error_, written_.bytes_);
         if (completed && !written_.error_ && finish_connection) {
-            shutdown_http_connection_send(stream_->raw_socket());
+            shutdown_http_connection_send(stream_.raw_socket());
         }
         return completed;
     }
@@ -363,8 +363,8 @@ bool http1_response_output::start(std::string_view body, bool finish_connection)
 }
 
 connection_write_outcome http1_response_output::complete() noexcept {
-    deferred_access_->complete(*access_log_, remote_address_, written_.bytes_);
-    output_->reset();
+    deferred_access_.complete(access_log_, remote_address_, written_.bytes_);
+    output_.reset();
     body_ = {};
     return written_;
 }
@@ -374,7 +374,7 @@ task<std::error_code> http1_response_output::flush() {
         co_return std::error_code{};
     }
     if (!start()) {
-        const connection_scanner::entry::phase_scope caller_phase(*progress_);
+        const connection_scanner::entry::phase_scope caller_phase(progress_);
         const auto completion = co_await async_write_remaining();
         finish(completion.code(), completion.value());
     }

@@ -937,6 +937,10 @@ struct scoped_route_context final {
     detail::context_request_storage storage_;
     context context_;
 
+    scoped_route_context(const http_request& request, const detail::context_services& services) :
+        storage_(services),
+        context_(detail::context_access::make_borrowed(request, storage_)) {}
+
     scoped_route_context(const http_request& request, const detail::resolved_route& resolved, const detail::context_services& services) :
         storage_(services),
         context_(detail::context_access::make_borrowed(request, resolved.route().path(), resolved.route().param_names().data(), resolved.match().values().data(), resolved.match().values().size(), reinterpret_cast<std::uintptr_t>(&resolved.route()), storage_)) {}

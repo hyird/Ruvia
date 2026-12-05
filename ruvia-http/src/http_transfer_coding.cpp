@@ -67,12 +67,10 @@ http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(std::span
     if (codings.empty() || codings.size() > max_content_codings) {
         throw std::invalid_argument("invalid transfer-coding stack length");
     }
-    impl_ = new impl_type(codings, decoded_limit, memory);
+    impl_ = std::make_unique<impl_type>(codings, decoded_limit, memory);
 }
 
-http_transfer_coding_stack_decoder::~http_transfer_coding_stack_decoder() {
-    delete impl_;
-}
+http_transfer_coding_stack_decoder::~http_transfer_coding_stack_decoder() = default;
 
 http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(std::string_view input, std::span<char> output_buffer) & {
     const auto failed = [this](std::size_t consumed) {

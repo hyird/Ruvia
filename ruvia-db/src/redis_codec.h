@@ -88,9 +88,9 @@ private:
 
     struct root_slot final {
         root_slot(redis_reply_builder& owner, redis_value&& value) noexcept :
-            owner_(&owner),
+            owner_(owner),
             value_(std::move(value)) {}
-        redis_reply_builder* owner_;
+        redis_reply_builder& owner_;
         redis_value value_;
     };
 

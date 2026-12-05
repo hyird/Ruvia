@@ -231,7 +231,7 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
             }
         }
         const auto data_kind = stream->tunnel_active_ ? http_stream_data_kind::tunnel : http_stream_data_kind::message;
-        self.publish(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, std::string_view(reinterpret_cast<const char*>(data), size), self.own_data_events_, detail::http_received_data_credit_access::make(self.credit_ledger_.ledger_, public_stream_id, size)));
+        self.publish(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, std::string_view(reinterpret_cast<const char*>(data), size), self.own_data_events_, detail::http_received_data_credit_access::make(&self.credit_ledger_.ledger_, public_stream_id, size)));
     });
 }
 
@@ -450,9 +450,9 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     std::array<std::int64_t, 32> inline_ids{};
     std::size_t inline_count = 0;
     std::vector<std::int64_t> overflow_ids;
-    for (const auto& [stream_id, stream] : streams_) {
+    streams_.for_each([&](std::int64_t stream_id, const stream_state& stream) {
         if ((stream_id & 3) != 0 || stream_id < goaway_id || !stream.head_submitted() || stream.unprocessed_) {
-            continue;
+            return;
         }
         if (!overflow_ids.empty()) {
             overflow_ids.push_back(stream_id);
@@ -463,11 +463,11 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
             overflow_ids.assign(inline_ids.begin(), inline_ids.end());
             overflow_ids.push_back(stream_id);
         }
-    }
+    });
     const std::span<std::int64_t> ids = overflow_ids.empty() ? std::span<std::int64_t>(inline_ids.data(), inline_count) : std::span<std::int64_t>(overflow_ids);
     std::sort(ids.begin(), ids.end());
     for (const auto stream_id : ids) {
-        auto& stream = streams_.find(stream_id)->second;
+        auto& stream = *streams_.find(stream_id);
         report_unprocessed(stream_id, stream, !stream.read_aborted_, !stream.write_aborted_);
     }
 }

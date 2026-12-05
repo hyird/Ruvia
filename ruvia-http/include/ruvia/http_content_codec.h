@@ -7,6 +7,7 @@
 #include <exception>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -95,7 +96,7 @@ public:
 
 private:
     struct impl_type;
-    impl_type* impl_;
+    std::unique_ptr<impl_type> impl_;
 };
 
 struct http_content_encoder_options final {
@@ -169,7 +170,7 @@ private:
         failed,
     };
     http_content_coding coding_;
-    impl_type* impl_{nullptr};
+    std::unique_ptr<impl_type> impl_;
     phase phase_{phase::fresh};
 };
 
@@ -188,7 +189,7 @@ public:
     http_content_encoder_lease& operator=(const http_content_encoder_lease&) = delete;
     http_content_encoder_lease(http_content_encoder_lease&& other) noexcept :
         codecs_(std::exchange(other.codecs_, nullptr)),
-        encoder_(std::exchange(other.encoder_, nullptr)),
+        encoder_(std::move(other.encoder_)),
         uncaught_exceptions_(other.uncaught_exceptions_) {}
     ~http_content_encoder_lease() {
         if (std::uncaught_exceptions() != uncaught_exceptions_) {
@@ -208,15 +209,15 @@ public:
 private:
     friend class http_content_codecs;
 
-    http_content_encoder_lease(http_content_codecs& codecs, http_content_encoder& encoder) noexcept :
+    http_content_encoder_lease(http_content_codecs& codecs, std::unique_ptr<http_content_encoder> encoder) noexcept :
         codecs_(&codecs),
-        encoder_(&encoder),
+        encoder_(std::move(encoder)),
         uncaught_exceptions_(std::uncaught_exceptions()) {}
 
     void release() noexcept;
 
     http_content_codecs* codecs_{nullptr};
-    http_content_encoder* encoder_{nullptr};
+    std::unique_ptr<http_content_encoder> encoder_;
     int uncaught_exceptions_{0};
 };
 
@@ -239,13 +240,12 @@ private:
     static constexpr std::size_t max_pooled_encoders = 8;
 
     struct encoder_pool_type final {
-        std::array<http_content_encoder*, max_pooled_encoders> free_{};
+        std::array<std::unique_ptr<http_content_encoder>, max_pooled_encoders> free_{};
         std::size_t count_{0};
     };
 
     [[nodiscard]] encoder_pool_type& pool(http_content_coding coding);
-    void release_encoder(http_content_encoder& encoder) noexcept;
-    static void destroy_encoder(http_content_encoder& encoder) noexcept;
+    void release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept;
 
     http_content_encoder_options options_{};
     encoder_pool_type gzip_;
@@ -257,15 +257,13 @@ private:
 inline void http_content_encoder_lease::release() noexcept {
     if (encoder_ != nullptr) {
         auto* const codecs = std::exchange(codecs_, nullptr);
-        codecs->release_encoder(*std::exchange(encoder_, nullptr));
+        codecs->release_encoder(std::move(encoder_));
     }
 }
 
 inline void http_content_encoder_lease::discard() noexcept {
-    if (encoder_ != nullptr) {
-        codecs_ = nullptr;
-        http_content_codecs::destroy_encoder(*std::exchange(encoder_, nullptr));
-    }
+    codecs_ = nullptr;
+    encoder_.reset();
 }
 
 }  // namespace ruvia

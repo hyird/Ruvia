@@ -33,17 +33,13 @@ public:
         requires std::is_nothrow_invocable_v<function_type&>
     explicit runtime_thread(function_type&& function) {
         using callable_type = std::decay_t<function_type>;
-        auto* const callable = new callable_type(std::forward<function_type>(function));
-        try {
-            start([](void* state) noexcept -> void* {
-                const std::unique_ptr<callable_type> running(static_cast<callable_type*>(state));
-                (*running)();
-                return nullptr;
-            }, callable);
-        } catch (...) {
-            delete callable;
-            throw;
-        }
+        auto callable = std::make_unique<callable_type>(std::forward<function_type>(function));
+        start([](void* state) noexcept -> void* {
+            const std::unique_ptr<callable_type> running(static_cast<callable_type*>(state));
+            (*running)();
+            return nullptr;
+        }, callable.get());
+        (void)callable.release();
     }
 
     runtime_thread(const runtime_thread&) = delete;

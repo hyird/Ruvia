@@ -459,22 +459,22 @@ private:
 event_loop_state::event_loop_state(std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = blocking_pool_.get()}),
-    io_context_(&asio_context(owned_runtime())),
-    executor_(io_context_->get_executor()),
+    io_context_(asio_context(owned_runtime())),
+    executor_(io_context_.get_executor()),
     dispatcher_(owned_runtime().dispatcher()),
     worker_(owned_runtime().worker()) {}
 
 event_loop_state::event_loop_state(worker_runtime& runtime) :
-    context_ownership_(std::in_place_type<borrowed_runtime>, &runtime),
-    io_context_(&asio_context(runtime)),
-    executor_(io_context_->get_executor()),
+    context_ownership_(std::in_place_type<borrowed_runtime>, runtime),
+    io_context_(asio_context(runtime)),
+    executor_(io_context_.get_executor()),
     dispatcher_(runtime.dispatcher()),
     worker_(runtime.worker()) {}
 
 event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool, move_only_function<void(std::exception_ptr)> failure) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, blocking_pool_.get(), std::move(failure)),
-    io_context_(std::addressof(external_context)),
+    io_context_(external_context),
     executor_(external_context.get_executor()),
     dispatcher_(*std::get_if<attached_context>(&context_ownership_)->dispatcher_),
     worker_(std::get_if<attached_context>(&context_ownership_)->worker_) {}
@@ -580,7 +580,7 @@ void event_loop_state::stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.request_stop();
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        borrowed->runtime_->request_stop();
+        borrowed->runtime_.request_stop();
     } else {
         owned_runtime().request_stop();
     }
@@ -627,7 +627,7 @@ void event_loop_state::finalize_stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.finalize();
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        borrowed->runtime_->finish_loop_stop_admission();
+        borrowed->runtime_.finish_loop_stop_admission();
     } else {
         owned_runtime().finalize();
     }
@@ -695,7 +695,7 @@ struct event_loop_access final {
 }  // namespace detail
 
 asio::io_context& asio_context(const event_loop& loop) {
-    return *detail::event_loop_access::require_attached(loop).io_context_;
+    return detail::event_loop_access::require_attached(loop).io_context_;
 }
 
 asio::io_context::executor_type asio_executor(const event_loop& loop) {

@@ -1161,7 +1161,7 @@ void redis_connection::close() noexcept {
     transport_.close();
     connected_ = false;
     reader_.reset();
-    if (reply_builder_ != nullptr) {
+    if (reply_builder_.has_value()) {
         reply_builder_->clear();
     }
     reply_bytes_ = 0;
@@ -1181,8 +1181,8 @@ void redis_connection::throw_if_aborted() const {
 }
 
 void redis_connection::ensure_reader() {
-    if (reply_builder_ == nullptr) {
-        reply_builder_ = std::make_unique<redis_reply_builder>(config_.max_reply_bytes_, config_.max_array_depth_);
+    if (!reply_builder_.has_value()) {
+        reply_builder_.emplace(config_.max_reply_bytes_, config_.max_array_depth_);
     }
     if (reader_ == nullptr) {
         reader_.reset(reply_builder_->create_reader());

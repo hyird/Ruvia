@@ -760,21 +760,6 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
 
 namespace ruvia {
 
-context::context(const http_request& request, const detail::context_services& services) :
-    context(request, {}, nullptr, nullptr, 0, 0, services) {}
-
-context::context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, const detail::context_services& services) :
-    request_(request),
-    route_path_(route_path),
-    param_names_(param_names),
-    param_values_(param_values),
-    param_count_(param_count < detail::max_route_params ? param_count : detail::max_route_params),
-    route_rate_limit_scope_(route_rate_limit_scope),
-    owned_request_storage_(std::make_unique<detail::context_request_storage>(services)),
-    request_storage_(owned_request_storage_.get()) {
-    operation_scope_.bind_worker(services.worker());
-}
-
 context::context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, detail::context_request_storage& borrowed_storage) :
     request_(request),
     route_path_(route_path),
@@ -782,7 +767,7 @@ context::context(const http_request& request, std::string_view route_path, const
     param_values_(param_values),
     param_count_(param_count < detail::max_route_params ? param_count : detail::max_route_params),
     route_rate_limit_scope_(route_rate_limit_scope),
-    request_storage_(&borrowed_storage) {
+    request_storage_(borrowed_storage) {
     operation_scope_.bind_worker(borrowed_storage.services_.worker());
 }
 context::~context() = default;
@@ -847,8 +832,8 @@ std::string& context::decoded_body() const {
     return *storage.decoded_body_;
 }
 
-detail::context_request_storage& context::request_storage() const {
-    return *request_storage_;
+detail::context_request_storage& context::request_storage() const noexcept {
+    return request_storage_;
 }
 
 const detail::context_request_body_source& context::request_body_source() const noexcept {

@@ -60,10 +60,10 @@ public:
         return stream_is_sse_;
     }
     [[nodiscard]] http_response* final() noexcept {
-        return final_.get();
+        return final_ ? &*final_ : nullptr;
     }
     [[nodiscard]] const http_response* final() const noexcept {
-        return final_.get();
+        return final_ ? &*final_ : nullptr;
     }
     [[nodiscard]] http_response& policy() {
         auto& s = ensure_staging();
@@ -114,12 +114,8 @@ public:
         }
     }
 
-    void finalize(http_response&& response) {
-        if (final_) {
-            *final_ = std::move(response);
-        } else {
-            final_ = std::make_unique<http_response>(std::move(response));
-        }
+    void finalize(http_response&& response) noexcept {
+        final_.emplace(std::move(response));
     }
 
     [[nodiscard]] http_response&& take_final() & {
@@ -191,7 +187,7 @@ private:
     }
 
     std::unique_ptr<staging_state> staging_;
-    std::unique_ptr<http_response> final_;
+    std::optional<http_response> final_;
     std::optional<http_status_code> policy_status_;
     bool defer_buffered_policy_{false};
     bool omit_strict_transport_security_{false};
@@ -204,9 +200,9 @@ private:
 class before_commit_registration final {
 public:
     before_commit_registration(context_response_state& state, void* target, context_before_commit_hook::try_sync_type try_sync, context_before_commit_hook::commit_async_type commit_async) noexcept :
-        state_(&state),
+        state_(state),
         hook_{.target_ = target, .try_sync_ = try_sync, .commit_async_ = commit_async} {
-        state_->register_before_commit(hook_);
+        state_.register_before_commit(hook_);
     }
 
     before_commit_registration(const before_commit_registration&) = delete;
@@ -215,13 +211,11 @@ public:
     before_commit_registration& operator=(before_commit_registration&&) = delete;
 
     ~before_commit_registration() {
-        if (state_ != nullptr) {
-            state_->unregister_before_commit(hook_);
-        }
+        state_.unregister_before_commit(hook_);
     }
 
 private:
-    context_response_state* state_;
+    context_response_state& state_;
     context_before_commit_hook hook_;
 };
 

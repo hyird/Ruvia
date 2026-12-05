@@ -518,8 +518,7 @@ const worker_ref& http3_session::worker() const noexcept {
 }
 
 http3_stream* http3_session::find_stream(http_stream_id stream_id) noexcept {
-    const auto found = streams_.find(stream_id);
-    return found == streams_.end() ? nullptr : found->second.get();
+    return streams_.find(stream_id);
 }
 
 void http3_session::wake_writer() noexcept {
@@ -625,13 +624,13 @@ void http3_session::dispatch_events(bool refresh_priorities) {
         // server never sends.
     }
     if (refresh_priorities) {
-        for (auto& [stream_id, stream] : streams_) {
-            if (!stream->aborted() && !stream->handler_done()) {
+        streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
+            if (!stream.aborted() && !stream.handler_done()) {
                 if (const auto priority = codec().stream_priority(stream_id)) {
-                    stream->set_priority(priority);
+                    stream.set_priority(priority);
                 }
             }
-        }
+        });
     }
     set_inactivity_phase();
     if (drain_begun_) {
@@ -666,24 +665,21 @@ void http3_session::start_application() {
         wake_writer();
     }
     // Authenticate the connection before releasing its bounded 0-RTT requests.
-    for (auto it = streams_.begin(); it != streams_.end();) {
-        const auto stream_id = it->first;
-        auto& stream = *it->second;
-        ++it;
+    streams_.for_each_removable([this](http_stream_id stream_id, http3_stream& stream) {
         if (stream.aborted()) {
-            continue;
+            return;
         }
         if (stream.take_continue_pending() && !stream.request_ended() && !stream.body_failure().has_value()) {
             if (codec().submit_interim_response_head(stream_id, http_interim_response_head(ruvia::http_status::continue_)) != http_submit_status::accepted) {
                 reset_stream(stream_id, http3_error_code::internal_error);
-                continue;
+                return;
             }
             wake_writer();
         }
         if (stream.dispatch_pending() && !admit_stream(stream_id)) {
             reset_stream(stream_id, http3_error_code::internal_error);
         }
-    }
+    });
 }
 
 void http3_session::on_request_head(http3_request_head_event& event) {
@@ -706,10 +702,8 @@ void http3_session::on_request_head(http3_request_head_event& event) {
     const bool resolved_route = resolution.resolved() != nullptr && !connect;
     const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
     const bool ended = head.stream_ended();
-    auto stream_value = std::make_unique<http3_stream>(std::move(head), std::move(resolution), body_mode, &inbound_buffers_);
-    auto& stream = *stream_value;
+    auto& stream = streams_.emplace(stream_id, std::move(head), std::move(resolution), body_mode, &inbound_buffers_);
     stream.set_priority(codec().stream_priority(stream_id));
-    streams_.emplace(stream_id, std::move(stream_value));
     // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
     if (ended) {
@@ -843,17 +837,17 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
 }
 
 void http3_session::wake_output_waiters() noexcept {
-    for (auto& [stream_id, stream] : streams_) {
-        stream->wake_output_waiter();
-    }
+    streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
+        stream.wake_output_waiter();
+    });
 }
 
 void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
-    const auto found = streams_.find(stream_id);
-    if (found == streams_.end()) {
+    auto* stream_ptr = streams_.find(stream_id);
+    if (stream_ptr == nullptr) {
         return;
     }
-    auto& stream = *found->second;
+    auto& stream = *stream_ptr;
     // A dispatched handler still borrows the stream until it finishes.
     if (stream.dispatched() ? !stream.handler_done() : (!stream.closed() && !stream.aborted())) {
         return;
@@ -864,7 +858,7 @@ void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
     if (stream.tunnel()) {
         --tunnel_streams_;
     }
-    streams_.erase(found);
+    streams_.erase(stream_id);
     set_inactivity_phase();
     finish_drain_if_ready();
 }
@@ -906,12 +900,9 @@ void http3_session::set_inactivity_phase() noexcept {
 
 void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
     const auto& server = services_.options_.server_;
-    for (auto it = streams_.begin(); it != streams_.end();) {
-        const auto stream_id = it->first;
-        auto& stream = *it->second;
-        ++it;
+    streams_.for_each_removable([this, now_ms, &server](http_stream_id stream_id, http3_stream& stream) noexcept {
         if (stream.aborted()) {
-            continue;
+            return;
         }
         const auto expiry = check_multiplexed_stream_deadlines(stream, now_ms, server);
         if (expiry == multiplexed_stream_deadline_expiry::request_body) {
@@ -920,7 +911,7 @@ void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
         } else if (expiry == multiplexed_stream_deadline_expiry::output_wait) {
             reset_stream(stream_id, http3_error_code::request_cancelled);
         }
-    }
+    });
 }
 
 bool http3_session::admit_stream(http_stream_id stream_id) {
@@ -1332,11 +1323,11 @@ void http3_session::terminate(std::error_code error) noexcept {
     if (!termination_.terminate(error)) {
         return;
     }
-    for (auto& [stream_id, stream] : streams_) {
-        if (auto* signal = stream->signal()) {
+    streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
+        if (auto* signal = stream.signal()) {
             signal->stop();
         }
-    }
+    });
     wake_writer();
 }
 

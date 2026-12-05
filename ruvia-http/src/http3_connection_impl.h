@@ -2,10 +2,13 @@
 
 #include <nghttp3/nghttp3.h>
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -87,6 +90,78 @@ public:
         bool provided_{false};
     };
 
+    // One inline slot covers the common single-chunk buffered response with
+    // zero heap allocation; additional chunks spill to std::deque without
+    // relocating already-provided chunks (nghttp3 retains pointers into them
+    // until acked_stream_data_callback).
+    class body_chunk_queue final {
+    public:
+        [[nodiscard]] bool empty() const noexcept {
+            return !head_.has_value() && (!tail_.has_value() || tail_->empty());
+        }
+
+        [[nodiscard]] body_chunk& front() noexcept {
+            return head_.has_value() ? *head_ : tail_->front();
+        }
+
+        [[nodiscard]] body_chunk& back() noexcept {
+            return (tail_.has_value() && !tail_->empty()) ? tail_->back() : *head_;
+        }
+
+        template <typename... args_type>
+        void emplace_back(args_type&&... args) {
+            if (!head_.has_value() && (!tail_.has_value() || tail_->empty())) {
+                head_.emplace(std::forward<args_type>(args)...);
+                return;
+            }
+            if (!tail_.has_value()) {
+                tail_.emplace();
+            }
+            tail_->emplace_back(std::forward<args_type>(args)...);
+        }
+
+        void pop_front() noexcept {
+            if (head_.has_value()) {
+                head_.reset();
+            } else if (tail_.has_value() && !tail_->empty()) {
+                tail_->pop_front();
+            }
+        }
+
+        void pop_back() noexcept {
+            if (tail_.has_value() && !tail_->empty()) {
+                tail_->pop_back();
+            } else {
+                head_.reset();
+            }
+        }
+
+        void clear() noexcept {
+            head_.reset();
+            if (tail_.has_value()) {
+                tail_->clear();
+            }
+        }
+
+        template <typename fn_type>
+        void for_each(fn_type&& fn) {
+            if (head_.has_value() && !fn(*head_)) {
+                return;
+            }
+            if (tail_.has_value()) {
+                for (auto& chunk : *tail_) {
+                    if (!fn(chunk)) {
+                        return;
+                    }
+                }
+            }
+        }
+
+    private:
+        std::optional<body_chunk> head_;
+        std::optional<std::deque<body_chunk>> tail_;
+    };
+
     enum class send_phase : std::uint8_t {
         head_pending,
         head_ended,
@@ -99,7 +174,7 @@ public:
         stream_state() noexcept :
             building_header_size_(0) {}
 
-        std::deque<body_chunk> body_;
+        body_chunk_queue body_;
         // The section being decoded; server requests pack into contiguous arena.
         std::optional<std::vector<http_header>> building_fields_;
         std::optional<std::vector<http3_request_head::field_slice>> building_request_slices_;
@@ -152,18 +227,122 @@ public:
         }
     };
 
+    // Address-stable stream table: 8 inline slots avoid per-stream heap
+    // allocation for typical concurrency while keeping stream_state* pointers
+    // passed to nghttp3 stable until erase().
+    class stream_table final {
+    public:
+        [[nodiscard]] stream_state* find(std::int64_t stream_id) noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    return &*inline_[idx];
+                }
+            }
+            const auto found = overflow_.find(stream_id);
+            return found == overflow_.end() ? nullptr : &found->second;
+        }
+
+        [[nodiscard]] const stream_state* find(std::int64_t stream_id) const noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    return &*inline_[idx];
+                }
+            }
+            const auto found = overflow_.find(stream_id);
+            return found == overflow_.end() ? nullptr : &found->second;
+        }
+
+        [[nodiscard]] bool contains(std::int64_t stream_id) const noexcept {
+            return find(stream_id) != nullptr;
+        }
+
+        [[nodiscard]] std::pair<stream_state*, bool> try_emplace(std::int64_t stream_id) {
+            if (auto* existing = find(stream_id)) {
+                return {existing, false};
+            }
+            if (inline_active_mask_ != 0xFFU) {
+                const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
+                inline_[idx].emplace();
+                inline_ids_[idx] = stream_id;
+                inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
+                ++size_;
+                return {&*inline_[idx], true};
+            }
+            auto [position, inserted] = overflow_.try_emplace(stream_id);
+            if (inserted) {
+                ++size_;
+            }
+            return {&position->second, inserted};
+        }
+
+        bool erase(std::int64_t stream_id) noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
+                    inline_ids_[idx] = 0;
+                    inline_[idx].reset();
+                    --size_;
+                    return true;
+                }
+            }
+            if (overflow_.erase(stream_id) != 0) {
+                --size_;
+                return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] bool empty() const noexcept {
+            return size_ == 0;
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            return size_;
+        }
+
+        template <typename fn_type>
+        void for_each(fn_type&& fn) const {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                fn(inline_ids_[idx], *inline_[idx]);
+            }
+            for (const auto& [stream_id, stream] : overflow_) {
+                fn(stream_id, stream);
+            }
+        }
+
+    private:
+        static constexpr std::size_t inline_capacity = 8;
+        static_assert(inline_capacity == 8);
+
+        std::array<std::int64_t, inline_capacity> inline_ids_{};
+        std::uint8_t inline_active_mask_{0};
+        std::array<std::optional<stream_state>, inline_capacity> inline_{};
+        std::unordered_map<std::int64_t, stream_state> overflow_;
+        std::size_t size_{0};
+    };
+
+    struct conn_deleter final {
+        void operator()(nghttp3_conn* conn) const noexcept {
+            nghttp3_conn_del(conn);
+        }
+    };
+
     // The codec's reference to its credit ledger, released even when the
     // constructor fails after acquiring it.
     struct credit_ledger_reference final {
-        explicit credit_ledger_reference(detail::http3_received_data_ledger* ledger) noexcept :
+        explicit credit_ledger_reference(detail::http3_received_data_ledger& ledger) noexcept :
             ledger_(ledger) {}
         credit_ledger_reference(const credit_ledger_reference&) = delete;
         credit_ledger_reference& operator=(const credit_ledger_reference&) = delete;
         ~credit_ledger_reference() {
-            ledger_->detach();
-            ledger_->release();
+            ledger_.detach();
+            ledger_.release();
         }
-        detail::http3_received_data_ledger* ledger_;
+        detail::http3_received_data_ledger& ledger_;
     };
 
     impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit);
@@ -199,14 +378,15 @@ public:
     }
 
     [[nodiscard]] stream_state& ensure_stream(std::int64_t stream_id) {
-        auto [position, inserted] = streams_.try_emplace(stream_id);
-        (void)inserted;
-        return position->second;
+        return *streams_.try_emplace(stream_id).first;
     }
 
     [[nodiscard]] stream_state* find_stream(std::int64_t stream_id) noexcept {
-        const auto position = streams_.find(stream_id);
-        return position == streams_.end() ? nullptr : &position->second;
+        return streams_.find(stream_id);
+    }
+
+    [[nodiscard]] const stream_state* find_stream(std::int64_t stream_id) const noexcept {
+        return streams_.find(stream_id);
     }
 
     void abandon_header_block(stream_state& stream) noexcept;
@@ -281,11 +461,11 @@ public:
     credit_ledger_reference credit_ledger_;
     std::optional<http3_peer_settings> peer_settings_;
     std::optional<http3_peer_settings> remembered_settings_;
-    nghttp3_conn* connection_{nullptr};
+    std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
     detail::http3_field_list fields_;
     std::vector<http3_event> events_;
     std::size_t event_offset_{0};
-    std::unordered_map<std::int64_t, stream_state> streams_;
+    stream_table streams_;
     // Per received stream, only with a frame observer.
     struct stream_frame_scanner final {
         std::int64_t stream_id_{0};

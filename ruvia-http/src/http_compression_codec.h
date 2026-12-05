@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,16 +32,15 @@ namespace ruvia::detail {
 // The slot's codec, created on first use. A codec that failed to initialize is
 // not kept, so the next use retries; nullptr reports that failure.
 template <typename codec_type, typename... args_type>
-[[nodiscard]] codec_type* acquire_codec(codec_type*& slot, args_type&&... args) {
+[[nodiscard]] codec_type* acquire_codec(std::unique_ptr<codec_type>& slot, args_type&&... args) {
     if (slot == nullptr) {
-        auto* created = new codec_type(std::forward<args_type>(args)...);
+        auto created = std::make_unique<codec_type>(std::forward<args_type>(args)...);
         if (!created->initialized()) {
-            delete created;
             return nullptr;
         }
-        slot = created;
+        slot = std::move(created);
     }
-    return slot;
+    return slot.get();
 }
 
 // Returns an acquired slot's codec to its initial state when the scope ends
@@ -49,7 +49,7 @@ template <typename codec_type, typename... args_type>
 template <typename codec_type>
 class codec_reset_guard final {
 public:
-    explicit codec_reset_guard(codec_type*& slot) noexcept :
+    explicit codec_reset_guard(std::unique_ptr<codec_type>& slot) noexcept :
         slot_(slot),
         uncaught_exceptions_(std::uncaught_exceptions()) {}
     codec_reset_guard(const codec_reset_guard&) = delete;
@@ -57,12 +57,12 @@ public:
 
     ~codec_reset_guard() {
         if (std::uncaught_exceptions() != uncaught_exceptions_ || !slot_->reset()) {
-            delete std::exchange(slot_, nullptr);
+            slot_.reset();
         }
     }
 
 private:
-    codec_type*& slot_;
+    std::unique_ptr<codec_type>& slot_;
     int uncaught_exceptions_;
 };
 
@@ -198,7 +198,7 @@ public:
         return state_ != nullptr;
     }
     [[nodiscard]] BrotliDecoderState* native() const noexcept {
-        return state_;
+        return state_.get();
     }
     void rethrow_allocation_failure() const {
         allocation_.rethrow_if_failed();
@@ -208,8 +208,14 @@ public:
     }
 
 private:
+    struct state_deleter final {
+        void operator()(BrotliDecoderState* state) const noexcept {
+            BrotliDecoderDestroyInstance(state);
+        }
+    };
+
     http_c_library_memory allocation_;
-    BrotliDecoderState* state_;
+    std::unique_ptr<BrotliDecoderState, state_deleter> state_;
 };
 
 // LZ77 window exponent of every HTTP Brotli encoder: Pingora's 512 KiB window,
@@ -233,8 +239,14 @@ public:
     [[nodiscard]] bool encode(std::string_view input, std::string& output, BrotliEncoderOperation operation, std::size_t max_encoded_bytes);
 
 private:
+    struct state_deleter final {
+        void operator()(BrotliEncoderState* state) const noexcept {
+            BrotliEncoderDestroyInstance(state);
+        }
+    };
+
     http_c_library_memory allocation_;
-    BrotliEncoderState* state_;
+    std::unique_ptr<BrotliEncoderState, state_deleter> state_;
     int window_bits_;
     bool frame_started_{false};
 };
@@ -259,7 +271,7 @@ public:
         return stream_ != nullptr;
     }
     [[nodiscard]] ZSTD_DStream* native() const noexcept {
-        return stream_;
+        return stream_.get();
     }
     void rethrow_allocation_failure() const {
         allocation_.rethrow_if_failed();
@@ -267,8 +279,14 @@ public:
     [[nodiscard]] bool reset() noexcept;
 
 private:
+    struct stream_deleter final {
+        void operator()(ZSTD_DStream* stream) const noexcept {
+            (void)ZSTD_freeDStream(stream);
+        }
+    };
+
     http_c_library_memory allocation_;
-    ZSTD_DStream* stream_;
+    std::unique_ptr<ZSTD_DStream, stream_deleter> stream_;
 };
 
 // Encoder with the selected compression level and that level's own window.
@@ -294,8 +312,14 @@ public:
     [[nodiscard]] bool encode(std::string_view input, std::string& output, ZSTD_EndDirective operation, std::size_t max_encoded_bytes);
 
 private:
+    struct context_deleter final {
+        void operator()(ZSTD_CCtx* context) const noexcept {
+            (void)ZSTD_freeCCtx(context);
+        }
+    };
+
     http_c_library_memory allocation_;
-    ZSTD_CCtx* context_;
+    std::unique_ptr<ZSTD_CCtx, context_deleter> context_;
     bool frame_started_{false};
 };
 

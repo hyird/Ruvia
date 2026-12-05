@@ -88,40 +88,13 @@ void free_postgresql_result(void* result_value) noexcept {
     PQclear(static_cast<PGresult*>(result_value));
 }
 
-class postgresql_result_owner final {
-public:
-    explicit postgresql_result_owner(PGresult* result_value) noexcept :
-        result_(result_value) {}
-
-    ~postgresql_result_owner() {
-        reset();
+struct postgresql_result_deleter final {
+    void operator()(PGresult* result_value) const noexcept {
+        PQclear(result_value);
     }
-
-    postgresql_result_owner(const postgresql_result_owner&) = delete;
-    postgresql_result_owner& operator=(const postgresql_result_owner&) = delete;
-
-    [[nodiscard]] PGresult* get() const noexcept {
-        return result_;
-    }
-
-    [[nodiscard]] PGresult& operator*() const noexcept {
-        return *result_;
-    }
-
-    [[nodiscard]] PGresult* release() noexcept {
-        return std::exchange(result_, nullptr);
-    }
-
-    void reset(PGresult* result_value = nullptr) noexcept {
-        if (result_ != nullptr) {
-            PQclear(result_);
-        }
-        result_ = result_value;
-    }
-
-private:
-    PGresult* result_;
 };
+
+using postgresql_result_owner = std::unique_ptr<PGresult, postgresql_result_deleter>;
 
 void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
     const int raw_rows = PQntuples(&result_value);

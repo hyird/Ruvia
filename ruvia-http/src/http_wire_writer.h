@@ -65,14 +65,14 @@ private:
 class http_string_wire_sink final {
 public:
     explicit http_string_wire_sink(std::string& output) noexcept :
-        out_(&output) {}
+        out_(output) {}
 
     void append(std::string_view value) {
-        out_->append(value);
+        out_.append(value);
     }
 
 private:
-    std::string* out_;
+    std::string& out_;
 };
 
 // RFC 9110 section 6.2: a server sends the highest version it conforms to

@@ -215,12 +215,8 @@ void websocket_deflate::discard_compression() {
 
 namespace ruvia {
 
-websocket_deflate_codecs::~websocket_deflate_codecs() {
-    for (auto* codec : deflaters_) {
-        delete codec;
-    }
-    delete inflater_;
-}
+websocket_deflate_codecs::websocket_deflate_codecs() noexcept = default;
+websocket_deflate_codecs::~websocket_deflate_codecs() = default;
 
 bool websocket_deflate_codecs::deflate_message(std::string_view payload, std::string& out, int compression_level, int window_bits) {
     if (window_bits < min_window_bits || window_bits > max_window_bits) {

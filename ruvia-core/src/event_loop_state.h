@@ -213,7 +213,7 @@ struct attached_context final {
 // A standalone worker_runtime that exposes its loop through
 // worker_runtime::loop(); the runtime outlives every handle to the loop.
 struct borrowed_runtime final {
-    worker_runtime* runtime_;
+    worker_runtime& runtime_;
 };
 
 // One loop's runtime and retirement. A pool loop owns a worker_runtime; an
@@ -264,7 +264,7 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     // Declared before the runtime so the pool outlives the worker that uses it.
     std::shared_ptr<blocking_pool> blocking_pool_;
     context_ownership_type context_ownership_;
-    asio::io_context* const io_context_;
+    asio::io_context& io_context_;
     asio::io_context::executor_type executor_;
     worker_dispatcher& dispatcher_;
     const worker_ref& worker_;

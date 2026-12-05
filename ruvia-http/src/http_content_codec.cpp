@@ -163,13 +163,11 @@ http_content_encoder::http_content_encoder(http_content_coding coding, http_cont
     coding_(coding) {
     validate_encoder_options(coding_, options);
     if (coding_ != http_content_coding::identity) {
-        impl_ = new impl_type(coding_, options);
+        impl_ = std::make_unique<impl_type>(coding_, options);
     }
 }
 
-http_content_encoder::~http_content_encoder() {
-    delete impl_;
-}
+http_content_encoder::~http_content_encoder() = default;
 
 void http_content_encoder::write(std::string_view input, std::string& output, bool flush) {
     if (phase_ == phase::finished || phase_ == phase::failed) {
@@ -259,14 +257,7 @@ void http_content_encoder::reset() {
     phase_ = phase::fresh;
 }
 
-http_content_codecs::~http_content_codecs() {
-    for (auto* encoders : {&gzip_, &deflate_, &brotli_, &zstd_}) {
-        for (std::size_t i = 0; i < encoders->count_; ++i) {
-            destroy_encoder(*encoders->free_[i]);
-        }
-        encoders->count_ = 0;
-    }
-}
+http_content_codecs::~http_content_codecs() = default;
 
 http_content_codecs::encoder_pool_type& http_content_codecs::pool(http_content_coding coding) {
     switch (coding) {
@@ -287,26 +278,21 @@ http_content_codecs::encoder_pool_type& http_content_codecs::pool(http_content_c
 http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_coding coding) {
     auto& encoders = pool(coding);
     if (encoders.count_ != 0) {
-        return http_content_encoder_lease(*this, *encoders.free_[--encoders.count_]);
+        return http_content_encoder_lease(*this, std::move(encoders.free_[--encoders.count_]));
     }
-    return http_content_encoder_lease(*this, *(new http_content_encoder(coding, options_)));
+    return http_content_encoder_lease(*this, std::make_unique<http_content_encoder>(coding, options_));
 }
 
-void http_content_codecs::release_encoder(http_content_encoder& encoder) noexcept {
-    auto& encoders = pool(encoder.coding());
+void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept {
+    auto& encoders = pool(encoder->coding());
     if (encoders.count_ < encoders.free_.size()) {
         try {
-            encoder.reset();
-            encoders.free_[encoders.count_++] = &encoder;
+            encoder->reset();
+            encoders.free_[encoders.count_++] = std::move(encoder);
             return;
         } catch (...) {
         }
     }
-    destroy_encoder(encoder);
-}
-
-void http_content_codecs::destroy_encoder(http_content_encoder& encoder) noexcept {
-    delete &encoder;
 }
 
 namespace {

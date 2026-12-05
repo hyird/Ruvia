@@ -451,7 +451,7 @@ class server_byte_stream;
 class server_byte_stream_read_awaiter final {
 public:
     server_byte_stream_read_awaiter(server_byte_stream& stream, std::span<char> buffer, asio::cancellation_slot slot = {}) noexcept :
-        stream_(&stream),
+        stream_(stream),
         buffer_(buffer),
         slot_(slot) {}
     server_byte_stream_read_awaiter(const server_byte_stream_read_awaiter&) = delete;
@@ -479,7 +479,7 @@ private:
         }
     }
 
-    server_byte_stream* stream_;
+    server_byte_stream& stream_;
     std::span<char> buffer_;
     asio::cancellation_slot slot_;
     std::coroutine_handle<> continuation_{};
@@ -489,7 +489,7 @@ private:
 class server_byte_stream_write_awaiter final {
 public:
     server_byte_stream_write_awaiter(server_byte_stream& stream, asio::const_buffer buffer) noexcept :
-        stream_(&stream),
+        stream_(stream),
         buffer_(buffer) {}
     server_byte_stream_write_awaiter(const server_byte_stream_write_awaiter&) = delete;
     server_byte_stream_write_awaiter& operator=(const server_byte_stream_write_awaiter&) = delete;
@@ -516,7 +516,7 @@ private:
         }
     }
 
-    server_byte_stream* stream_;
+    server_byte_stream& stream_;
     asio::const_buffer buffer_;
     std::coroutine_handle<> continuation_{};
     suspend_race_state<asio_completion<std::size_t>> state_;
@@ -525,7 +525,7 @@ private:
 class server_byte_stream_write_buffers_awaiter final {
 public:
     server_byte_stream_write_buffers_awaiter(server_byte_stream& stream, std::span<const asio::const_buffer> buffers) noexcept :
-        stream_(&stream),
+        stream_(stream),
         buffers_(buffers) {}
     server_byte_stream_write_buffers_awaiter(const server_byte_stream_write_buffers_awaiter&) = delete;
     server_byte_stream_write_buffers_awaiter& operator=(const server_byte_stream_write_buffers_awaiter&) = delete;
@@ -552,7 +552,7 @@ private:
         }
     }
 
-    server_byte_stream* stream_;
+    server_byte_stream& stream_;
     std::span<const asio::const_buffer> buffers_;
     std::coroutine_handle<> continuation_{};
     suspend_race_state<asio_completion<std::size_t>> state_;
@@ -656,19 +656,19 @@ private:
 
 inline bool server_byte_stream_read_awaiter::await_suspend(std::coroutine_handle<> continuation) {
     continuation_ = continuation;
-    stream_->async_read_some(buffer_, server_byte_stream_completion{this, &complete}, slot_);
+    stream_.async_read_some(buffer_, server_byte_stream_completion{this, &complete}, slot_);
     return state_.suspend(continuation);
 }
 
 inline bool server_byte_stream_write_awaiter::await_suspend(std::coroutine_handle<> continuation) {
     continuation_ = continuation;
-    stream_->async_write(buffer_, server_byte_stream_completion{this, &complete});
+    stream_.async_write(buffer_, server_byte_stream_completion{this, &complete});
     return state_.suspend(continuation);
 }
 
 inline bool server_byte_stream_write_buffers_awaiter::await_suspend(std::coroutine_handle<> continuation) {
     continuation_ = continuation;
-    stream_->async_write(buffers_, server_byte_stream_completion{this, &complete});
+    stream_.async_write(buffers_, server_byte_stream_completion{this, &complete});
     return state_.suspend(continuation);
 }
 

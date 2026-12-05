@@ -595,75 +595,59 @@ tls_certificate tls_certificate::adopt_loaded(SSL_CTX& scratch) {
     return tls_certificate(SSL_CTX_get0_certificate(&scratch), chain, SSL_CTX_get0_privatekey(&scratch));
 }
 
+void tls_certificate::certificate_deleter::operator()(x509_st* certificate) const noexcept {
+    X509_free(certificate);
+}
+
+void tls_certificate::chain_deleter::operator()(stack_st_X509* chain) const noexcept {
+    OSSL_STACK_OF_X509_free(chain);
+}
+
+void tls_certificate::private_key_deleter::operator()(evp_pkey_st* private_key) const noexcept {
+    EVP_PKEY_free(private_key);
+}
+
 tls_certificate::tls_certificate(X509* certificate, STACK_OF(X509) * chain, EVP_PKEY* private_key) {
     if (certificate == nullptr || private_key == nullptr) {
         throw std::invalid_argument("TLS certificate and private key must not be null");
     }
     if (chain != nullptr) {
-        chain_ = X509_chain_up_ref(chain);
+        chain_.reset(X509_chain_up_ref(chain));
         if (chain_ == nullptr) {
             throw std::bad_alloc();
         }
     }
     if (X509_up_ref(certificate) != 1) {
-        OSSL_STACK_OF_X509_free(chain_);
-        chain_ = nullptr;
         throw std::bad_alloc();
     }
-    certificate_ = certificate;
+    certificate_.reset(certificate);
     if (EVP_PKEY_up_ref(private_key) != 1) {
-        X509_free(certificate_);
-        certificate_ = nullptr;
-        OSSL_STACK_OF_X509_free(chain_);
-        chain_ = nullptr;
         throw std::bad_alloc();
     }
-    private_key_ = private_key;
+    private_key_.reset(private_key);
 }
 
 tls_certificate::tls_certificate(const tls_certificate& other) :
-    tls_certificate(other.certificate_, other.chain_, other.private_key_) {}
+    tls_certificate(other.certificate_.get(), other.chain_.get(), other.private_key_.get()) {}
 
-tls_certificate::tls_certificate(tls_certificate&& other) noexcept :
-    certificate_(std::exchange(other.certificate_, nullptr)),
-    chain_(std::exchange(other.chain_, nullptr)),
-    private_key_(std::exchange(other.private_key_, nullptr)) {}
+tls_certificate::tls_certificate(tls_certificate&& other) noexcept = default;
 
-tls_certificate& tls_certificate::operator=(tls_certificate&& other) noexcept {
-    if (this != &other) {
-        release();
-        certificate_ = std::exchange(other.certificate_, nullptr);
-        chain_ = std::exchange(other.chain_, nullptr);
-        private_key_ = std::exchange(other.private_key_, nullptr);
-    }
-    return *this;
-}
+tls_certificate& tls_certificate::operator=(tls_certificate&& other) noexcept = default;
 
-tls_certificate::~tls_certificate() {
-    release();
-}
-
-void tls_certificate::release() noexcept {
-    X509_free(certificate_);
-    OSSL_STACK_OF_X509_free(chain_);
-    EVP_PKEY_free(private_key_);
-    certificate_ = nullptr;
-    chain_ = nullptr;
-    private_key_ = nullptr;
-}
+tls_certificate::~tls_certificate() = default;
 
 void tls_certificate::install(SSL_CTX& context) const {
     using namespace detail;
     ::ERR_clear_error();
-    if (::SSL_CTX_use_certificate(&context, certificate_) != 1) {
+    if (::SSL_CTX_use_certificate(&context, certificate_.get()) != 1) {
         throw_tls_credential_error("use_certificate");
     }
     ::ERR_clear_error();
-    if (::SSL_CTX_use_PrivateKey(&context, private_key_) != 1) {
+    if (::SSL_CTX_use_PrivateKey(&context, private_key_.get()) != 1) {
         throw_tls_credential_error("use_private_key");
     }
     ::ERR_clear_error();
-    if (chain_ != nullptr && SSL_CTX_set1_chain(&context, chain_) != 1) {
+    if (chain_ != nullptr && SSL_CTX_set1_chain(&context, chain_.get()) != 1) {
         throw_tls_credential_error("set1_chain");
     }
     ::ERR_clear_error();
@@ -674,7 +658,7 @@ void tls_certificate::install(SSL_CTX& context) const {
 
 bool tls_certificate::present(SSL& connection) const noexcept {
     // Override the whole slot: an absent chain_ clears any earlier chain.
-    return ::SSL_use_cert_and_key(&connection, certificate_, private_key_, chain_, 1) == 1;
+    return ::SSL_use_cert_and_key(&connection, certificate_.get(), private_key_.get(), chain_.get(), 1) == 1;
 }
 
 tls_trust_store tls_trust_store::load_file(const char* file) {
@@ -855,16 +839,23 @@ tls_trust_store tls_trust_store::load_default() {
     return tls_trust_store(snapshot.release());
 }
 
-tls_trust_store::tls_trust_store(const tls_trust_store& other) :
-    store_(other.store_) {
-    if (store_ != nullptr && X509_STORE_up_ref(store_) != 1) {
-        store_ = nullptr;
-        throw std::bad_alloc();
+void tls_trust_store::store_deleter::operator()(x509_store_st* store) const noexcept {
+    X509_STORE_free(store);
+}
+
+tls_trust_store::tls_trust_store(x509_store_st* store) noexcept :
+    store_(store) {}
+
+tls_trust_store::tls_trust_store(const tls_trust_store& other) {
+    if (other.store_ != nullptr) {
+        if (X509_STORE_up_ref(other.store_.get()) != 1) {
+            throw std::bad_alloc();
+        }
+        store_.reset(other.store_.get());
     }
 }
 
-tls_trust_store::tls_trust_store(tls_trust_store&& other) noexcept :
-    store_(std::exchange(other.store_, nullptr)) {}
+tls_trust_store::tls_trust_store(tls_trust_store&& other) noexcept = default;
 
 tls_trust_store& tls_trust_store::operator=(const tls_trust_store& other) {
     if (this != &other) {
@@ -873,20 +864,12 @@ tls_trust_store& tls_trust_store::operator=(const tls_trust_store& other) {
     return *this;
 }
 
-tls_trust_store& tls_trust_store::operator=(tls_trust_store&& other) noexcept {
-    if (this != &other) {
-        X509_STORE_free(store_);
-        store_ = std::exchange(other.store_, nullptr);
-    }
-    return *this;
-}
+tls_trust_store& tls_trust_store::operator=(tls_trust_store&& other) noexcept = default;
 
-tls_trust_store::~tls_trust_store() {
-    X509_STORE_free(store_);
-}
+tls_trust_store::~tls_trust_store() = default;
 
 void tls_trust_store::install(SSL_CTX& context) const noexcept {
-    SSL_CTX_set1_cert_store(&context, store_);
+    SSL_CTX_set1_cert_store(&context, store_.get());
 }
 
 }  // namespace ruvia

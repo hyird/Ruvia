@@ -44,9 +44,11 @@ bool compute_sha256(byte_view bytes, std::span<std::byte, sha256_digest_size> di
     return EVP_Digest(bytes.data(), bytes.size(), reinterpret_cast<unsigned char*>(digest.data()), &size, EVP_sha256(), nullptr) == 1 && size == digest.size();
 }
 
-sha256::~sha256() {
-    EVP_MD_CTX_free(context_);
+void sha256::context_deleter::operator()(::evp_md_ctx_st* context) const noexcept {
+    EVP_MD_CTX_free(context);
 }
+
+sha256::~sha256() = default;
 
 void sha256::update(byte_view bytes) {
     if (state_ != state_type::active) {
@@ -61,13 +63,13 @@ void sha256::update(byte_view bytes) {
             buffered_ += bytes.size();
             return;
         }
-        context_ = EVP_MD_CTX_new();
-        if (context_ == nullptr || EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1 || (buffered_ != 0 && EVP_DigestUpdate(context_, buffer_.data(), buffered_) != 1)) {
+        context_.reset(EVP_MD_CTX_new());
+        if (context_ == nullptr || EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1 || (buffered_ != 0 && EVP_DigestUpdate(context_.get(), buffer_.data(), buffered_) != 1)) {
             state_ = state_type::failed;
             throw_digest_failure();
         }
     }
-    if (EVP_DigestUpdate(context_, bytes.data(), bytes.size()) != 1) {
+    if (EVP_DigestUpdate(context_.get(), bytes.data(), bytes.size()) != 1) {
         state_ = state_type::failed;
         throw_digest_failure();
     }
@@ -95,7 +97,7 @@ sha256_digest sha256::finish() {
         return digest;
     }
     unsigned int size = 0;
-    if (EVP_DigestFinal_ex(context_, reinterpret_cast<unsigned char*>(digest.data()), &size) != 1 || size != digest.size()) {
+    if (EVP_DigestFinal_ex(context_.get(), reinterpret_cast<unsigned char*>(digest.data()), &size) != 1 || size != digest.size()) {
         state_ = state_type::failed;
         throw_digest_failure();
     }
@@ -107,9 +109,9 @@ void sha256::reset() noexcept {
     buffered_ = 0;
     state_ = state_type::active;
     if (context_ != nullptr) {
-        if (EVP_MD_CTX_reset(context_) != 1 || EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1) {
+        if (EVP_MD_CTX_reset(context_.get()) != 1 || EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1) {
             ERR_clear_error();
-            EVP_MD_CTX_free(std::exchange(context_, nullptr));
+            context_.reset();
         }
     }
 }

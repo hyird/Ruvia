@@ -241,9 +241,9 @@ void redis_reply_builder::clear() noexcept {
 
 redis_value redis_reply_builder::take(void* reply) noexcept {
     auto* root = static_cast<root_slot*>(reply);
-    auto* owner = root->owner_;
+    auto& owner = root->owner_;
     redis_value value(std::move(root->value_));
-    owner->root_.reset();
+    owner.root_.reset();
     return value;
 }
 
@@ -338,7 +338,8 @@ void* redis_reply_builder::create_bool(const redisReadTask* task_value, int valu
 
 void redis_reply_builder::free_object(void* reply) noexcept {
     auto* root = static_cast<root_slot*>(reply);
-    root->owner_->root_.reset();
+    auto& owner = root->owner_;
+    owner.root_.reset();
 }
 
 namespace {

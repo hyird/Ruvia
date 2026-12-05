@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -224,7 +225,7 @@ public:
 
 private:
     struct impl_type;
-    impl_type* impl_{nullptr};
+    std::unique_ptr<impl_type> impl_;
 };
 
 }  // namespace ruvia

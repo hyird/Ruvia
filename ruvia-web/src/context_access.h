@@ -481,12 +481,8 @@ struct context_access final {
         std::uintptr_t scope_;
     };
 
-    [[nodiscard]] static context make(const http_request& request, const context_services& services) {
-        return context(request, services);
-    }
-
-    [[nodiscard]] static context make(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, const context_services& services) {
-        return context(request, route_path, param_names, param_values, param_count, route_rate_limit_scope, services);
+    [[nodiscard]] static context make_borrowed(const http_request& request, context_request_storage& borrowed_storage) {
+        return context(request, {}, nullptr, nullptr, 0, 0, borrowed_storage);
     }
 
     [[nodiscard]] static context make_borrowed(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, context_request_storage& borrowed_storage) {
@@ -557,7 +553,7 @@ struct context_access final {
         if (!context_value.body_decoded_) {
             return std::nullopt;
         }
-        return std::string_view(*context_value.request_storage_->decoded_body_);
+        return std::string_view(*context_value.request_storage_.decoded_body_);
     }
 
     [[nodiscard]] static bool body_identity(const context& context_value) noexcept {
@@ -699,7 +695,7 @@ private:
 class context_websocket_binding final {
 public:
     context_websocket_binding(context& context_value, websocket& websocket_value) noexcept :
-        context_(&context_value),
+        context_(context_value),
         previous_(context_access::bind_websocket(context_value, websocket_value)) {}
 
     context_websocket_binding(const context_websocket_binding&) = delete;
@@ -708,11 +704,11 @@ public:
     context_websocket_binding& operator=(context_websocket_binding&&) = delete;
 
     ~context_websocket_binding() {
-        context_access::restore_response_output(*context_, previous_);
+        context_access::restore_response_output(context_, previous_);
     }
 
 private:
-    context* context_;
+    context& context_;
     context_response_output previous_;
 };
 

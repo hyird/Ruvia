@@ -21,6 +21,7 @@ struct redisReader;
 
 #include "client_support.h"
 #include "config_validation.h"
+#include "redis_codec.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/operation_interrupt.h"
@@ -132,8 +133,6 @@ struct redis_reader_deleter {
     void operator()(redisReader* reader) const noexcept;
 };
 
-class redis_reply_builder;
-
 inline constexpr std::size_t redis_read_buffer_bytes = 8192;
 // Serialized request capacity retained after a write's transport borrow ends.
 // Larger buffers are released, including on failure.
@@ -230,7 +229,7 @@ private:
     std::array<char, redis_read_buffer_bytes> read_buffer_;
     // Created on first connect; the reader's object functions address the
     // builder, so it outlives every reader.
-    std::unique_ptr<redis_reply_builder> reply_builder_;
+    std::optional<redis_reply_builder> reply_builder_;
     std::unique_ptr<redisReader, redis_reader_deleter> reader_;
     std::size_t reply_bytes_{0};
     bool reply_in_progress_{false};

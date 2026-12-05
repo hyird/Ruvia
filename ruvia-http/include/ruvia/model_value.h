@@ -1155,9 +1155,7 @@ public:
         return *this;
     }
 
-    ~boxed_array() {
-        clear();
-    }
+    ~boxed_array() = default;
 
     [[nodiscard]] boxed_array clone() const {
         return rebind_for_model();
@@ -1212,9 +1210,6 @@ public:
     void end() const&& = delete;
 
     void clear() & noexcept {
-        for (auto* value : items_) {
-            delete value;
-        }
         items_.clear();
     }
     void clear() && = delete;
@@ -1227,11 +1222,7 @@ public:
     void resize(std::size_t count) & {
         const auto old_size = size();
         if (count < old_size) {
-            while (size() > count) {
-                auto* value = items_.back();
-                items_.pop_back();
-                delete value;
-            }
+            items_.resize(count);
             return;
         }
         reserve(count);
@@ -1240,11 +1231,7 @@ public:
                 emplace_back();
             }
         } catch (...) {
-            while (size() > old_size) {
-                auto* value = items_.back();
-                items_.pop_back();
-                delete value;
-            }
+            items_.resize(old_size);
             throw;
         }
     }
@@ -1286,7 +1273,7 @@ private:
     template <bool const_value>
     class iterator_type final {
     public:
-        using inner_iterator_type = std::conditional_t<const_value, typename std::vector<t_type*>::const_iterator, typename std::vector<t_type*>::iterator>;
+        using inner_iterator_type = std::conditional_t<const_value, typename std::vector<std::unique_ptr<t_type>>::const_iterator, typename std::vector<std::unique_ptr<t_type>>::iterator>;
         using difference_type = typename inner_iterator_type::difference_type;
         using value_type = t_type;
         using reference = std::conditional_t<const_value, const t_type&, t_type&>;
@@ -1303,7 +1290,7 @@ private:
         }
 
         pointer operator->() const noexcept {
-            return *current_;
+            return current_->get();
         }
 
         iterator_type& operator++() noexcept {
@@ -1334,9 +1321,10 @@ private:
             const auto growth = std::min(std::max(size(), std::size_t{1}), items_.max_size() - size());
             items_.reserve(size() + growth);
         }
-        auto* const stored = new t_type(std::forward<input_type>(value));
-        items_.push_back(stored);
-        return *stored;
+        auto stored = std::make_unique<t_type>(std::forward<input_type>(value));
+        auto& ref = *stored;
+        items_.push_back(std::move(stored));
+        return ref;
     }
 
     [[nodiscard]] boxed_array rebind_for_model() const& {
@@ -1350,7 +1338,7 @@ private:
 
     void own_for_model() {
         if constexpr (detail::model_value_rebind_access::has_rebind_for_model<t_type>()) {
-            for (auto* value : items_) {
+            for (const auto& value : items_) {
                 detail::model_value_rebind_access::own_in_place(*value);
             }
         }
@@ -1365,8 +1353,8 @@ private:
     }
 
     [[nodiscard]] bool owns_for_model(const void* address) const noexcept {
-        for (const auto* value : items_) {
-            if (detail::address_within_range(address, value, sizeof(t_type))) {
+        for (const auto& value : items_) {
+            if (detail::address_within_range(address, value.get(), sizeof(t_type))) {
                 return true;
             }
             if constexpr (detail::model_value_rebind_access::can_own<t_type>()) {
@@ -1378,7 +1366,7 @@ private:
         return false;
     }
 
-    std::vector<t_type*> items_;
+    std::vector<std::unique_ptr<t_type>> items_;
 };
 
 // Move-only insertion-ordered string-keyed map for dynamic JSON dictionaries

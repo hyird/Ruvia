@@ -246,11 +246,9 @@ struct http_content_decoder::impl_type final {
 };
 
 http_content_decoder::http_content_decoder(http_content_coding coding, http_content_decode_options options) :
-    impl_(new impl_type(coding, options)) {}
+    impl_(std::make_unique<impl_type>(coding, options)) {}
 
-http_content_decoder::~http_content_decoder() {
-    delete impl_;
-}
+http_content_decoder::~http_content_decoder() = default;
 
 http_content_decode_result http_content_decoder::decode(std::string_view input, std::span<char> output) & {
     auto& stream = impl_->stream_;

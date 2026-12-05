@@ -441,7 +441,7 @@ enum class websocket_inflate_status : std::uint8_t {
 // window. Not thread-safe; the address is stable for the borrowers.
 class websocket_deflate_codecs final {
 public:
-    websocket_deflate_codecs() noexcept = default;
+    websocket_deflate_codecs() noexcept;
     ~websocket_deflate_codecs();
     websocket_deflate_codecs(const websocket_deflate_codecs&) = delete;
     websocket_deflate_codecs& operator=(const websocket_deflate_codecs&) = delete;
@@ -467,8 +467,8 @@ private:
     static constexpr int max_window_bits = 15;
     static constexpr int compression_levels = 10;
 
-    std::array<detail::zlib_deflate_stream*, static_cast<std::size_t>((max_window_bits - min_window_bits + 1) * compression_levels)> deflaters_{};
-    detail::zlib_inflate_stream* inflater_{nullptr};
+    std::array<std::unique_ptr<detail::zlib_deflate_stream>, static_cast<std::size_t>((max_window_bits - min_window_bits + 1) * compression_levels)> deflaters_{};
+    std::unique_ptr<detail::zlib_inflate_stream> inflater_;
 };
 
 enum class websocket_feed_status : std::uint8_t { accepted,

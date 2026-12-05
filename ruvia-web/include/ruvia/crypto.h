@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -64,11 +65,15 @@ private:
         failed,
     };
 
+    struct context_deleter final {
+        void operator()(::evp_md_ctx_st* context) const noexcept;
+    };
+
     [[noreturn]] static void throw_digest_failure();
 
     std::array<std::byte, 512> buffer_{};
     std::size_t buffered_{0};
-    ::evp_md_ctx_st* context_{nullptr};
+    std::unique_ptr<::evp_md_ctx_st, context_deleter> context_;
     state_type state_{state_type::active};
 };
 
