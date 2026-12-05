@@ -339,11 +339,10 @@ template <typename state_type, typename... arg_types>
     return state_value;
 }
 
-namespace detail {
-
 // FIFO of suspended operations linked through their own previous_/next_/queued_
 // members; it never allocates. The owner's lock guards every call, and a
-// waiter must be removed before it is destroyed.
+// waiter must be removed before it is destroyed. A waiter type that keeps
+// those members private befriends `intrusive_waiter_fifo<waiter_type>`.
 template <typename waiter_type>
 class intrusive_waiter_fifo final {
 public:
@@ -388,7 +387,5 @@ private:
     waiter_type* head_{nullptr};
     waiter_type* tail_{nullptr};
 };
-
-}  // namespace detail
 
 }  // namespace ruvia

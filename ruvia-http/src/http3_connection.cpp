@@ -339,16 +339,13 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
 }
 
 http3_transport_status http3_connection::commit_output(http_stream_id stream_id, std::size_t bytes) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
     int result = 0;
     try {
-        if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
+        if (impl_->control_stream_id_ == *native_id) {
             result = impl_->control_output_.commit(impl_->connection_.get(), *native_id, bytes);
         } else {
             result = nghttp3_conn_add_write_offset(impl_->connection_.get(), *native_id, bytes);
@@ -363,14 +360,11 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
 }
 
 http3_transport_status http3_connection::acknowledge_output(http_stream_id stream_id, std::uint64_t bytes) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
-    const int result = impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_
+    const int result = impl_->control_stream_id_ == *native_id
         ? impl_->control_output_.acknowledge(impl_->connection_.get(), *native_id, bytes)
         : nghttp3_conn_add_ack_offset(impl_->connection_.get(), *native_id, bytes);
     impl_->rethrow_callback_error();
@@ -379,14 +373,11 @@ http3_transport_status http3_connection::acknowledge_output(http_stream_id strea
 }
 
 http3_transport_status http3_connection::block_stream(http_stream_id stream_id) noexcept {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
-    if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
+    if (impl_->control_stream_id_ == *native_id) {
         impl_->control_output_.block();
     }
     if (auto* stream = impl_->find_stream(*native_id)) {
@@ -397,14 +388,11 @@ http3_transport_status http3_connection::block_stream(http_stream_id stream_id) 
 }
 
 http3_transport_status http3_connection::unblock_stream(http_stream_id stream_id) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
-    if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
+    if (impl_->control_stream_id_ == *native_id) {
         impl_->control_output_.unblock();
     }
     if (auto* stream = impl_->find_stream(*native_id)) {
@@ -465,12 +453,9 @@ void http3_connection::remember_peer_settings(http3_peer_settings settings) noex
 }
 
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
     std::uint32_t flags = 0;
     if (receive_error) {
@@ -577,12 +562,9 @@ bool http3_connection::events_pending() const noexcept {
 }
 
 http3_transport_status http3_connection::shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
     bool write_open = false;
     if (auto* stream = impl_->find_stream(*native_id)) {
@@ -605,14 +587,11 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
 }
 
 http3_transport_status http3_connection::shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
-    if (impl_->connection_error_) {
-        return http3_transport_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
-        return http3_transport_status::invalid_state;
+        return native_id.error();
     }
-    if (impl_->control_stream_id_.has_value() && *native_id == *impl_->control_stream_id_) {
+    if (impl_->control_stream_id_ == *native_id) {
         impl_->control_output_.shutdown();
     }
     bool read_open = false;

@@ -151,16 +151,9 @@ template <typename field_type>
 struct json_schema_field_codec<field_type> final {
     [[nodiscard]] static std::optional<field_type> parse(std::string_view& remaining, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, bool* element_had_issue) {
         if constexpr (is_ruvia_enum<field_type>) {
-            std::string decoded;
-            bool started = false;
-            const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-                const bool first = !std::exchange(started, true);
-                return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
+            return parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+                return try_parse_enum<field_type>(text);
             });
-            if (!token) {
-                return std::nullopt;
-            }
-            return try_parse_enum<field_type>(json_string_text(*token, decoded));
         } else if constexpr (is_tagged_variant<field_type>) {
             return parse_json_tagged_variant<field_type>(remaining, depth, string_storage, budget, element_had_issue);
         } else {

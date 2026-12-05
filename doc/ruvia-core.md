@@ -465,7 +465,7 @@ flowchart LR
 | `void seal() noexcept;` | 封闭新准入并丢弃冷帧，允许已启动操作继续运行，能力链接保持有效直到它们结束 |
 | `[[nodiscard]] join_operation close_and_join() & noexcept;` | 单次调用（右值 `&& = delete`）：`seal()` 后挂起等待全部已启动操作与能力清理退役（支持清理回调重入）；在非绑定 Worker 上 `co_await` 抛 `std::logic_error` |
 | `[[nodiscard]] bool active() const noexcept;`、`[[nodiscard]] bool has_pending_operations() const noexcept;` | 是否仍活跃 / 是否有挂接操作 |
-| `void bind_worker(const worker_ref& worker) &;` | 在注册任何操作前固定单个 Worker（临时 `worker_ref` 与右值作用域重载 `= delete`）；无效 `worker_ref`、重复绑定或已有注册时抛 `std::logic_error`。绑定后，跨错 Worker 启动、join 或向已关闭作用域附加任务均抛 `std::logic_error`，不可恢复的析构或完成违约触发 `std::terminate()` |
+| `void bind_worker(const worker_ref& worker) &;` | 在注册任何操作前固定单个 Worker（临时 `worker_ref` 与右值作用域重载 `= delete`）；无效 `worker_ref` 抛 `std::invalid_argument`，重复绑定或已有注册时抛 `std::logic_error`。绑定后，跨错 Worker 启动、join 或向已关闭作用域附加任务均抛 `std::logic_error`，不可恢复的析构或完成违约触发 `std::terminate()` |
 | `template <typename T> [[nodiscard]] task<T> attach(task<T> task_value) &;` | 把冷任务挂入本作用域并原样返回 8 字节 `task<T>`（右值作用域 `&& = delete`）；作用域关闭时提前销毁冷帧，之后 `co_await` 抛 `std::logic_error` |
 
 **`class capability_link final` 与 `template <auto expire_member> class capability_registration final`**
@@ -1414,6 +1414,7 @@ flowchart LR
 | `template <typename state_type> concept worker_shutdown_registered` | 满足 [`worker_shutdown_observer`](#api-worker-ref-h)，且有类型为 [`worker_shutdown_registration`](#api-worker-ref-h)、名为 `shutdown_registration_` 的数据成员 |
 | `template <typename state_type, typename T> concept worker_wait_state` | `T` 可平凡移动构造；满足 `worker_shutdown_registered`；`const_state.worker()` 返回 `const worker_ref&`；`state.lock_state()` 可调用；`state.wait_slot()` 返回 `worker_wait_slot<T, state_type>&` |
 | `template <typename state_type, typename... arg_types> [[nodiscard]] std::shared_ptr<state_type> make_worker_wait_state(arg_types&&... args);` | 以 `args` 构造状态（其构造须绑定 `worker()` 返回的 Worker），并把 `shutdown_registration_` 链入 Worker 停机登记；Worker 已停止接收抛 `std::runtime_error` |
+| `template <typename waiter_type> class intrusive_waiter_fifo final` | 不分配的等待者 FIFO，经等待者自身的 `previous_` / `next_` / `queued_` 成员串链；成员为 `waiter_type* front() const noexcept`、`void push_back(waiter_type&) noexcept`、`bool remove(waiter_type&) noexcept`（未在队列中返回 `false`）。全部调用由属主的锁保护，等待者析构前须先移除；私有链接成员的等待者类型须声明其为友元 |
 
 - **停机路由**：状态的 `worker_stopping()` 应持锁以 `wait_slot().complete(wait_status::worker_stopping)` 结束挂起等待；`shutdown_registration_` 应为状态首个数据成员，使其在其他成员析构后才摘链。
 

@@ -17,10 +17,8 @@ namespace ruvia {
 
 class pool_lease_acquire_operation;
 
-namespace detail {
 template <typename waiter_type>
 class intrusive_waiter_fifo;
-}  // namespace detail
 
 // Single-worker owner of pool slot leases and their asynchronous wait queue.
 // The worker endpoint is retained once by the scheduler. Acquires copy
@@ -74,7 +72,7 @@ public:
 
 private:
     friend class pool_lease_scheduler;
-    friend class detail::intrusive_waiter_fifo<pool_lease_acquire_operation>;
+    friend class intrusive_waiter_fifo<pool_lease_acquire_operation>;
 
     pool_lease_acquire_operation(pool_lease_scheduler::impl_type& owner_value, operation_options options) noexcept;
     void cancel_registrations() noexcept;

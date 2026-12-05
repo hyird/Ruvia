@@ -24,8 +24,6 @@ struct event_loop_state;
 // hold a pending count; finalize runs once the gate is sealed and drained.
 class event_loop_retirement final {
 public:
-    event_loop_retirement() = default;
-
     // At most once. The callable moves in after the slot is reserved and is
     // claimed here when the gate sealed and drained in between.
     [[nodiscard]] bool begin_stop(move_only_function<void() noexcept> finalize) noexcept {
@@ -57,13 +55,13 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool try_begin() noexcept {
+    // A stop callback joins the gate only before it is sealed.
+    void begin() noexcept {
         const std::lock_guard lock(mutex_);
         if (sealed_ || finalized_) {
-            return false;
+            std::terminate();
         }
         ++pending_;
-        return true;
     }
 
     [[nodiscard]] bool try_begin_cleanup() noexcept {
@@ -73,12 +71,6 @@ public:
         }
         ++pending_;
         return true;
-    }
-
-    void begin() noexcept {
-        if (!try_begin()) {
-            std::terminate();
-        }
     }
 
     [[nodiscard]] bool try_begin_root() noexcept {

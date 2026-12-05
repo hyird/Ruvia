@@ -34,17 +34,8 @@ public:
     db_client_state(const db_client_state&) = delete;
     db_client_state& operator=(const db_client_state&) = delete;
 
-    void bind_stop() {
-        lifecycle_.bind_stop();
-    }
-    [[nodiscard]] task<void> connect(operation_options options) {
-        return lifecycle_.connect(std::move(options));
-    }
-    void request_close() noexcept {
-        lifecycle_.request_close();
-    }
-    [[nodiscard]] task<void> shutdown() {
-        return lifecycle_.shutdown();
+    [[nodiscard]] client_lifecycle<db_client_state>& lifecycle() noexcept {
+        return lifecycle_;
     }
     [[nodiscard]] db_executor db();
 
@@ -101,27 +92,27 @@ namespace ruvia {
 
 db_client::db_client(event_loop loop, const db_config& config) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config)) {
-    state_->bind_stop();
+    state_->lifecycle().bind_stop();
 }
 
 db_client::db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config, std::move(cache_store), cache_policy)) {
-    state_->bind_stop();
+    state_->lifecycle().bind_stop();
 }
 
 #ifdef RUVIA_ENABLE_REDIS
 db_client::db_client(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config, cache_store, cache_policy)) {
-    state_->bind_stop();
+    state_->lifecycle().bind_stop();
 }
 #endif
 
 db_client::~db_client() {
-    state_->request_close();
+    state_->lifecycle().request_close();
 }
 
 task<void> db_client::connect(operation_options options) & {
-    return state_->connect(std::move(options));
+    return state_->lifecycle().connect(std::move(options));
 }
 
 db_executor db_client::db() const& {
@@ -129,11 +120,11 @@ db_executor db_client::db() const& {
 }
 
 void db_client::request_stop() noexcept {
-    state_->request_close();
+    state_->lifecycle().request_close();
 }
 
 task<void> db_client::shutdown() & {
-    return state_->shutdown();
+    return state_->lifecycle().shutdown();
 }
 
 const worker_ref& db_client::worker() const& noexcept {

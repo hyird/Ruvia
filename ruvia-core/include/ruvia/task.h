@@ -121,6 +121,8 @@ private:
     }
     void dec_ref() noexcept;
     void destroy_coroutine_frame() noexcept;
+    // Unlinks from the bound scope, if any, and lets it finish retirement.
+    void leave_scope() noexcept;
     RUVIA_TASK_NOINLINE void retire_scoped_owner() noexcept;
 
     void* coroutine_address_{nullptr};
@@ -136,15 +138,6 @@ private:
 [[nodiscard]] void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t alignment);
 void task_frame_deallocate_with_header(void* pointer) noexcept;
 [[nodiscard]] task_frame_header* acquire_task_frame_header(void* coroutine_address);
-
-template <std::size_t t_alignment>
-[[nodiscard]] void* task_frame_allocate(std::size_t bytes_value) {
-    return task_frame_allocate_with_header(bytes_value, t_alignment);
-}
-
-inline void task_frame_deallocate(void* pointer) noexcept {
-    task_frame_deallocate_with_header(pointer);
-}
 
 // The frame is linear: cold frames may be discarded, started frames must finish.
 // Both promise signatures compose this exact control state; it never moves.
@@ -286,10 +279,10 @@ public:
     task_promise() noexcept = default;
 
     static void* operator new(std::size_t size) {
-        return task_frame_allocate<alignof(task_promise)>(size);
+        return task_frame_allocate_with_header(size, alignof(task_promise));
     }
     static void operator delete(void* pointer, std::size_t) noexcept {
-        task_frame_deallocate(pointer);
+        task_frame_deallocate_with_header(pointer);
     }
 
     [[nodiscard]] task<t_type> get_return_object();

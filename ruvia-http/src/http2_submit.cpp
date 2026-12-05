@@ -351,11 +351,8 @@ http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::sp
             return http_finish_status::backpressured;
         }
     } else {
-        binary_field_section_size size(max_http_header_bytes);
-        for (const auto& field : trailers) {
-            if (!http_binary_is_valid_outbound_regular_header(field.name(), field.value()) || is_forbidden_http_request_trailer_name(field.name()) || !size.add(field.name(), field.value())) {
-                return http_finish_status::invalid_message;
-            }
+        if (!http_binary_are_valid_outbound_request_trailers(trailers, max_http_header_bytes)) {
+            return http_finish_status::invalid_message;
         }
         fields_.clear();
         fields_.reserve(trailers.size());
@@ -382,11 +379,8 @@ http_finish_status http2_engine::finish_response(std::uint32_t stream_id, const 
         }
     } else {
         const auto trailer_fields = trailers.fields();
-        binary_field_section_size size(max_http_header_bytes);
-        for (const auto& field : trailer_fields) {
-            if (!size.add(field.name(), field.value())) {
-                return http_finish_status::invalid_message;
-            }
+        if (!http_binary_fields_fit(trailer_fields, max_http_header_bytes)) {
+            return http_finish_status::invalid_message;
         }
         fields_.clear();
         fields_.reserve(trailer_fields.size());
@@ -650,12 +644,7 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
 }
 
 tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
-    binary_field_section_size section_size(max_http_header_bytes);
-    request_field_state fields{request_field_framing::binary};
-    if (!is_valid_http_connect_authority(authority) || !section_size.add(":method", "CONNECT") || !section_size.add(":authority", authority) ||
-        !http_binary_are_valid_outbound_request_headers(authority, 0, headers,
-            /*allow_host=*/false,
-            /*allow_trailers=*/false, section_size, fields, source)) {
+    if (!http_binary_is_valid_outbound_connect_request(authority, headers, source, max_http_header_bytes)) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
 

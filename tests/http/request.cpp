@@ -256,10 +256,10 @@ TEST(Ruvia, request_header_blocks_reclaim_repeated_parses_and_preserve_retained_
 
 TEST(Ruvia, request_public_reset_clears_borrowed_views_and_owned_headers) {
     const http_header_view headers[]{{"Host", "example.test"}};
-    auto request = ruvia::make_http_request("GET", "https://example.test/path?key=value", headers, {});
+    auto request = ruvia::make_http_request("GET", "https://example.test/path?key=value", headers, {}).value();
     {
         const http_header_view conflicting_host[]{{"Host", "conflicting.example"}};
-        auto rebound_req = ruvia::make_http_request("GET", "https://example.test/path", conflicting_host, {});
+        auto rebound_req = ruvia::make_http_request("GET", "https://example.test/path", conflicting_host, {}).value();
         EXPECT_EQ(rebound_req.header("Host").value_or(""), std::string_view("example.test"));
     }
     request.reset();
@@ -279,7 +279,7 @@ TEST(Ruvia, request_public_reset_clears_borrowed_views_and_owned_headers) {
 
 TEST(Ruvia, request_header_distinguishes_missing_from_present_empty) {
     const http_header_view headers[]{{"X-Empty", ""}, {"Host", ""}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
     EXPECT_TRUE(!request.header("X-Missing").has_value());
     const auto present_empty = request.header("x-empty");
     EXPECT_TRUE(present_empty.has_value());
@@ -295,22 +295,12 @@ TEST(Ruvia, request_target_rejects_encoded_nul_in_path) {
     EXPECT_TRUE(ruvia::is_valid_http_origin_form_target("/a%01b"));
     for (const auto target : {std::string_view("/a%00b"), std::string_view("/%00"), std::string_view("/a/%00/b?q=1")}) {
         EXPECT_TRUE(!ruvia::is_valid_http_origin_form_target(target));
-        bool rejected = false;
-        try {
-            (void)ruvia::make_http_request("GET", target, {}, {});
-        } catch (const ruvia::http_protocol_error& error) {
-            rejected = error.status() == ruvia::http_status::bad_request;
-        }
-        EXPECT_TRUE(rejected);
+        const auto rejected = ruvia::make_http_request("GET", target, {}, {});
+        EXPECT_TRUE(!rejected && ruvia::make_http_protocol_error(rejected.error()).status() == ruvia::http_status::bad_request);
     }
-    bool absolute_rejected = false;
-    try {
-        (void)ruvia::make_http_request("GET", "http://example.com/a%00b", {}, {});
-    } catch (const ruvia::http_protocol_error& error) {
-        absolute_rejected = error.status() == ruvia::http_status::bad_request;
-    }
-    EXPECT_TRUE(absolute_rejected);
-    const auto request = ruvia::make_http_request("GET", "/a%41b", {}, {});
+    const auto absolute_rejected = ruvia::make_http_request("GET", "http://example.com/a%00b", {}, {});
+    EXPECT_TRUE(!absolute_rejected && ruvia::make_http_protocol_error(absolute_rejected.error()).status() == ruvia::http_status::bad_request);
+    const auto request = ruvia::make_http_request("GET", "/a%41b", {}, {}).value();
     EXPECT_EQ(request.path(), std::string_view("/a%41b"));
 }
 
@@ -321,23 +311,18 @@ TEST(Ruvia, parsed_request_applies_recipient_field_rules_like_wire_parsers) {
     const http_header_view duplicate_if_range[]{{"If-Range", "\"y\""}, {"If-Range", "\"x\""}};
     const http_header_view duplicate_host[]{{"Host", "a.example"}, {"Host", "b.example"}};
     for (const auto headers : {std::span<const http_header_view>(duplicate_range), std::span<const http_header_view>(duplicate_if_range), std::span<const http_header_view>(duplicate_host)}) {
-        bool rejected = false;
-        try {
-            (void)ruvia::make_http_request("GET", "/", headers, {});
-        } catch (const ruvia::http_protocol_error& error) {
-            rejected = error.status() == ruvia::http_status::bad_request;
-        }
-        EXPECT_TRUE(rejected);
+        const auto rejected = ruvia::make_http_request("GET", "/", headers, {});
+        EXPECT_TRUE(!rejected && ruvia::make_http_protocol_error(rejected.error()).status() == ruvia::http_status::bad_request);
     }
 
     const http_header_view repeated_list[]{{"Accept", "text/plain"}, {"Accept", "text/html"}, {"User-Agent", "first/1"}, {"User-Agent", "second/2"}};
-    const auto request = ruvia::make_http_request("GET", "/", repeated_list, {});
+    const auto request = ruvia::make_http_request("GET", "/", repeated_list, {}).value();
     EXPECT_EQ(request.headers().size(), std::size_t{4});
 }
 
 TEST(Ruvia, request_content_coding_combines_field_lines_with_list_semantics) {
     const http_header_view headers[]{{"Content-Encoding", ","}, {"Content-Encoding", "gzip"}};
-    const auto request = ruvia::make_http_request("POST", "/", headers, {});
+    const auto request = ruvia::make_http_request("POST", "/", headers, {}).value();
 
     const auto coding = parse_http_request_content_coding(request);
     EXPECT_TRUE(coding.invalid() == nullptr);
@@ -349,7 +334,7 @@ TEST(Ruvia, request_content_coding_combines_field_lines_with_list_semantics) {
 }
 
 TEST(Ruvia, request_access_raw_query_lookup_preserves_encoding_and_uses_last_match) {
-    const auto request = ruvia::make_http_request("GET", "/?a=first&b=2&a=second+value&encoded%20key=raw%2Fvalue", {}, {});
+    const auto request = ruvia::make_http_request("GET", "/?a=first&b=2&a=second+value&encoded%20key=raw%2Fvalue", {}, {}).value();
 
     const auto value = request.last_raw_query_value("a");
     EXPECT_TRUE(value.has_value());
@@ -360,7 +345,7 @@ TEST(Ruvia, request_access_raw_query_lookup_preserves_encoding_and_uses_last_mat
 
 TEST(Ruvia, request_access_cookie_lookup_scans_repeated_cookie_fields) {
     const http_header_view headers[]{{"Cookie", "a=1"}, {"Cookie", "b=2"}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
 
     const auto first = request.cookie("a");
     EXPECT_TRUE(first.has_value());
@@ -373,7 +358,7 @@ TEST(Ruvia, request_access_cookie_lookup_scans_repeated_cookie_fields) {
 TEST(Ruvia, request_access_cookie_lookup_preserves_distinct_fields_with_shared_storage) {
     constexpr std::string_view shared = "sid=old; sid=new; token=present";
     const http_header_view headers[]{{"Cookie", shared}, {"Cookie", shared.substr(0, 7)}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
     EXPECT_EQ(request.headers().size(), std::size_t{2});
     EXPECT_EQ(request.header("Cookie").value_or("missing"), shared);
     EXPECT_EQ(request.cookie("sid").value_or("missing"), std::string_view("old"));
@@ -393,7 +378,7 @@ TEST(Ruvia, request_unique_header_distinguishes_absent_found_and_repeated) {
         {"X-Empty", ""},
         {"Content-Type", "text/plain"},
     };
-    const auto request = ruvia::make_http_request("POST", "/", headers, {});
+    const auto request = ruvia::make_http_request("POST", "/", headers, {}).value();
 
     // Known singleton field accepted as recipient-tolerant when repeated.
     EXPECT_TRUE(request.unique_header("user-agent").status_ == unique_lookup_status::repeated);
@@ -428,7 +413,7 @@ TEST(Ruvia, request_trailers_singular_lookup_uses_first_match) {
 
 TEST(Ruvia, request_body_string_view_and_known_method_bits_match_contracts) {
     const std::array<std::byte, 4> payload{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
-    const auto request = ruvia::make_http_request("POST", "/", {}, payload);
+    const auto request = ruvia::make_http_request("POST", "/", {}, payload).value();
     EXPECT_EQ(request.body(), std::string_view("data"));
     EXPECT_EQ(request.body_bytes().size(), std::size_t{4});
     static_assert(ruvia::http_known_method_bit(http_known_method::unknown) == 0U);
@@ -480,7 +465,7 @@ struct target_origin_snapshot final {
 
 [[nodiscard]] target_origin_snapshot decide(std::string_view method, std::string_view target, std::string_view host, http_target_origin_connection connection) {
     const std::array headers{ruvia::http_header_view("Host", host)};
-    const auto request = ruvia::make_http_request(method, target, headers, {});
+    const auto request = ruvia::make_http_request(method, target, headers, {}).value();
     const auto origin = ruvia::plan_http_target_origin(request, connection);
     const auto addr = origin.address();
     return {origin.action(), origin.host_kind(), std::string(origin.host()), std::vector<std::uint8_t>(addr.begin(), addr.end())};

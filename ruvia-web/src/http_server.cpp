@@ -165,6 +165,25 @@ void require_caller_accepting(const worker_ref& caller) {
     }
 }
 
+// Posts one receipt-completing command and joins it. Every closure owns its
+// receipt, including a spawned coroutine callback; a failed post is joined as
+// well, before any borrowed command state dies.
+template <typename post_type, typename command_type>
+task<void> run_posted_control(worker_ref caller, post_type post, command_type command, const char* stopped_message) {
+    runtime_control_completion completion(std::move(caller));
+    bool posted = false;
+    std::exception_ptr posting_failure;
+    try {
+        posted = post(completion.make_command(std::move(command)));
+    } catch (...) {
+        posting_failure = std::current_exception();
+    }
+    co_await completion.wait();
+    if (auto failure = listener_control_round_failure(completion, posted, 1, stopped_message, posting_failure)) {
+        std::rethrow_exception(failure);
+    }
+}
+
 }  // namespace
 
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept;
@@ -364,31 +383,17 @@ private:
 #if defined(_WIN32)
     template <typename callable_type>
     static task<void> on_acceptor(std::shared_ptr<http_server_state> self, callable_type callable) {
-        runtime_control_completion completion(self->worker_);
-        bool posted = false;
-        std::exception_ptr posting_failure;
-        try {
-            posted = self->acceptor_->post_control(completion.make_command([self, callable = std::move(callable)](const auto& receipt) mutable {
-                try {
-                    callable();
-                    receipt.complete();
-                } catch (...) {
-                    receipt.complete(std::current_exception());
-                }
-            }));
-        } catch (...) {
-            posting_failure = std::current_exception();
-        }
-        co_await completion.wait();
-        if (const auto failure = completion.failure()) {
-            std::rethrow_exception(failure);
-        }
-        if (posting_failure) {
-            std::rethrow_exception(posting_failure);
-        }
-        if (!posted || completion.completed() != 1) {
-            throw std::logic_error("HTTP server acceptor is stopping");
-        }
+        return run_posted_control(
+            self->worker_, [self](auto command) {
+            return self->acceptor_->post_control(std::move(command));
+        }, [self, callable = std::move(callable)](const auto& receipt) mutable {
+            try {
+                callable();
+                receipt.complete();
+            } catch (...) {
+                receipt.complete(std::current_exception());
+            }
+        }, "HTTP server acceptor is stopping");
     }
 #endif
 #if defined(_WIN32)
@@ -1051,77 +1056,47 @@ private:
             std::rethrow_exception(failure);
         }
     }
-    // Every closure owns its receipt, including the spawned coroutine callback.
-    // A failed post is joined as well, before any borrowed command state dies.
     template <typename function_type>
     static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function) {
-        runtime_control_completion completion(caller);
-        bool posted = false;
-        std::exception_ptr posting_failure;
-        try {
-            posted = worker->loop_.defer_cleanup(completion.make_command([worker, function = std::move(function)](const auto& receipt) mutable {
-                try {
-                    function(*worker);
-                    receipt.complete();
-                } catch (...) {
-                    receipt.complete(std::current_exception());
-                }
-            }));
-        } catch (...) {
-            posting_failure = std::current_exception();
-        }
-        co_await completion.wait();
-        if (const auto failure = completion.failure()) {
-            std::rethrow_exception(failure);
-        }
-        if (posting_failure) {
-            std::rethrow_exception(posting_failure);
-        }
-        if (!posted || completion.completed() != 1) {
-            throw std::logic_error("HTTP server group worker has retired");
-        }
+        return run_posted_control(
+            std::move(caller), [worker](auto command) {
+            return worker->loop_.defer_cleanup(std::move(command));
+        }, [worker, function = std::move(function)](const auto& receipt) mutable {
+            try {
+                function(*worker);
+                receipt.complete();
+            } catch (...) {
+                receipt.complete(std::current_exception());
+            }
+        }, "HTTP server group worker has retired");
     }
     template <typename function_type>
     static task<void> async_control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function) {
-        runtime_control_completion completion(caller);
-        bool posted = false;
-        std::exception_ptr posting_failure;
-        try {
-            posted = worker->loop_.defer_cleanup(completion.make_command([worker, function = std::move(function)](const auto& receipt) mutable {
+        return run_posted_control(
+            std::move(caller), [worker](auto command) {
+            return worker->loop_.defer_cleanup(std::move(command));
+        }, [worker, function = std::move(function)](const auto& receipt) mutable {
+            try {
+                // Keep the callable address-stable until the task and
+                // its completion callback have both been reclaimed.
+                auto operation = std::make_shared<function_type>(std::move(function));
+                auto finish = receipt;
+                ++worker->controls_;
                 try {
-                    // Keep the callable address-stable until the task and
-                    // its completion callback have both been reclaimed.
-                    auto operation = std::make_shared<function_type>(std::move(function));
-                    auto finish = receipt;
-                    ++worker->controls_;
-                    try {
-                        ruvia::async_start((*operation)(worker), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker, operation](const auto& done, std::exception_ptr failure) {
-                            --worker->controls_;
-                            worker->changed_.notify();
-                            done.complete(failure);
-                        })));
-                    } catch (...) {
+                    ruvia::async_start((*operation)(worker), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker, operation](const auto& done, std::exception_ptr failure) {
                         --worker->controls_;
                         worker->changed_.notify();
-                        throw;
-                    }
+                        done.complete(failure);
+                    })));
                 } catch (...) {
-                    receipt.complete(std::current_exception());
+                    --worker->controls_;
+                    worker->changed_.notify();
+                    throw;
                 }
-            }));
-        } catch (...) {
-            posting_failure = std::current_exception();
-        }
-        co_await completion.wait();
-        if (const auto failure = completion.failure()) {
-            std::rethrow_exception(failure);
-        }
-        if (posting_failure) {
-            std::rethrow_exception(posting_failure);
-        }
-        if (!posted || completion.completed() != 1) {
-            throw std::logic_error("HTTP server group worker has retired");
-        }
+            } catch (...) {
+                receipt.complete(std::current_exception());
+            }
+        }, "HTTP server group worker has retired");
     }
     static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t first) {
         runtime_control_completion completion(caller);

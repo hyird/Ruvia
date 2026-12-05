@@ -213,8 +213,6 @@ private:
     std::optional<http_client_route> route_;
 };
 
-struct client_received_cookie;
-
 struct client_prepared_request_scratch final {
     static constexpr std::size_t inline_header_capacity = 16;
     static constexpr std::size_t inline_cookie_capacity = 256;

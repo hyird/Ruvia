@@ -559,10 +559,6 @@ void worker_dispatcher::fail_timers(std::string_view context_value, std::excepti
     stop_timers();
 }
 
-bool worker_dispatcher::has_timer(std::size_t slot, std::uint64_t generation) const noexcept {
-    return generation != 0 && slot < timer_slots_.size() && timer_slots_[slot].active_generation_.load(std::memory_order_acquire) == generation;
-}
-
 bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept {
     return generation != 0 && slot < timer_slots_.size() && timer_slots_[slot].occupied_ && timer_slots_[slot].generation_ == generation;
 }

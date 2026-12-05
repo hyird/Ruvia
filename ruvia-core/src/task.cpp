@@ -182,20 +182,8 @@ void task_frame_header::retire_scoped_owner() noexcept {
         phase_ = scope_phase::retiring;
         destroy_coroutine_frame();
         phase_ = scope_phase::expired;
-        if (scope_ != nullptr) {
-            auto* scope = scope_;
-            scope->unlink(*this);
-            // Resuming the joiner may retire the scope owner; keep dec_ref independent.
-            scope->finish_retirement_if_idle();
-        }
-        dec_ref();
-        return;
     }
-    if (scope_ != nullptr) {
-        auto* scope = scope_;
-        scope->unlink(*this);
-        scope->finish_retirement_if_idle();
-    }
+    leave_scope();
     dec_ref();
 }
 

@@ -929,41 +929,26 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 run.step_ = run_step::close;
                 continue;
             }
-            case run_step::close: {
-                if (!run.started_) {
-                    if (cache.verify_ && run.cached_entry_.has_value()) {
-                        run.step_ = run_step::verifying;
-                        continue;
-                    }
-                    if (cache.retired_.empty()) {
-                        run.step_ = current_statement(cache, run) == nullptr ? run_step::prepare : run_step::execute;
-                        if (run.step_ == run_step::execute) {
-                            return 0;
-                        }
-                        continue;
-                    }
-                    run.closing_ = cache.retired_.back();
-                }
-                my_bool failed = 0;
-                const int status = run.started_ ? mysql_stmt_close_cont(&failed, run.closing_, ready) : mysql_stmt_close_start(&failed, run.closing_);
-                run.started_ = true;
-                if (status != 0) {
-                    return status;
-                }
-                run.started_ = false;
-                ready = 0;
-                cache.retired_.pop_back();
-                run.closing_ = nullptr;
-                if (failed != 0) {
-                    throw mysql_error(connection, "mysql_stmt_close", backend_error_code::io_error);
-                }
-                continue;
-            }
+            case run_step::close:
             case run_step::close_transient: {
                 if (!run.started_) {
-                    if (cache.retired_.empty()) {
-                        run.step_ = run_step::done;
-                        return 0;
+                    if (run.step_ == run_step::close_transient) {
+                        if (cache.retired_.empty()) {
+                            run.step_ = run_step::done;
+                            return 0;
+                        }
+                    } else {
+                        if (cache.verify_ && run.cached_entry_.has_value()) {
+                            run.step_ = run_step::verifying;
+                            continue;
+                        }
+                        if (cache.retired_.empty()) {
+                            run.step_ = current_statement(cache, run) == nullptr ? run_step::prepare : run_step::execute;
+                            if (run.step_ == run_step::execute) {
+                                return 0;
+                            }
+                            continue;
+                        }
                     }
                     run.closing_ = cache.retired_.back();
                 }

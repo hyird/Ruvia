@@ -24,7 +24,6 @@ namespace ruvia::detail {
 class worker_codecs final {
 public:
     worker_codecs() noexcept = default;
-    ~worker_codecs() = default;
     worker_codecs(const worker_codecs&) = delete;
     worker_codecs& operator=(const worker_codecs&) = delete;
 

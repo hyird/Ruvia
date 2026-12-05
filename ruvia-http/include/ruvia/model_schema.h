@@ -1491,10 +1491,6 @@ public:
 
     constexpr model_field() noexcept = default;
 
-    [[nodiscard]] static constexpr std::string_view static_wire_name() noexcept {
-        return field_wire_name.view();
-    }
-
     [[nodiscard]] constexpr std::string_view wire_name() const noexcept {
         return field_wire_name.view();
     }
@@ -1769,11 +1765,6 @@ struct model_field_descriptor final {
     }();
 
     template <naming_convention model_naming>
-    static constexpr auto effective_wire_name() noexcept {
-        return effective_wire_name_value<model_naming>;
-    }
-
-    template <naming_convention model_naming>
     using field_for_naming = model_field<field_value_type, is_required, options_type, effective_wire_name_value<model_naming>>;
 
     static constexpr auto source_name = field_source_name;
@@ -1888,30 +1879,6 @@ template <naming_convention model_naming, typename... descriptor_types>
         }
     }
     return true;
-}
-
-template <naming_convention model_naming, typename... descriptor_types>
-[[nodiscard]] consteval bool unique_model_wire_names_ignore_ascii_case_for(model_schema<descriptor_types...>) {
-    std::vector<std::string_view> all;
-    ((all.push_back(descriptor_types::template effective_wire_name_value<model_naming>.view()),
-         descriptor_types::options_type::for_each_alias([&](std::string_view alias) {
-        all.push_back(alias);
-    })),
-        ...);
-    for (std::size_t left = 0; left < all.size(); ++left) {
-        for (std::size_t right = left + 1; right < all.size(); ++right) {
-            if (http_ascii_equals_ignore_case(all[left], all[right])) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-template <typename model_type>
-[[nodiscard]] consteval bool unique_model_wire_names_ignore_ascii_case() {
-    using clean_type = std::remove_cvref_t<model_type>;
-    return unique_model_wire_names_ignore_ascii_case_for<clean_type::ruvia_model_naming>(typename clean_type::ruvia_model_schema_type{});
 }
 
 [[nodiscard]] constexpr std::uint64_t hash_model_wire_key(std::string_view key) noexcept {

@@ -2,7 +2,6 @@
 
 #include <array>
 #include <chrono>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -59,11 +58,6 @@ struct redis_config_storage final {
     redis_config_storage(const redis_config& source_value) :
         redis_config_storage(validated_config_tag_type{}, validate(source_value)) {}
 
-    redis_config_storage(const redis_config_storage& source_value) :
-        redis_config_storage(validated_config_tag_type{}, source_value) {}
-
-    redis_config_storage(redis_config_storage&&) noexcept = default;
-
     std::string host_;
     std::uint16_t port_;
     std::string username_;
@@ -88,33 +82,12 @@ private:
         return source_value;
     }
 
-    [[nodiscard]] static std::uint16_t resolved_port(const redis_config& source) noexcept {
-        return source.port_.value();
-    }
-    [[nodiscard]] static std::uint16_t resolved_port(const redis_config_storage& source) noexcept {
-        return source.port_;
-    }
-
-    // Owning copies share asynchronous credential preparation.
-    template <typename source_type>
-    [[nodiscard]] static client_tls_config_storage tls_storage(const source_type& source_value) {
-        if constexpr (std::same_as<source_type, redis_config>) {
-            return client_tls_config_storage(source_value.tls_);
-        } else {
-            return {source_value.tls_};
-        }
-    }
-
-    // Public configuration validation and normalized copies enter the same
-    // owning construction path; no intermediate string copies or views.
-    template <typename source_type>
-        requires(std::same_as<source_type, redis_config> || std::same_as<source_type, redis_config_storage>)
-    redis_config_storage(validated_config_tag_type, const source_type& source_value) :
+    redis_config_storage(validated_config_tag_type, const redis_config& source_value) :
         host_(source_value.host_),
-        port_(resolved_port(source_value)),
+        port_(source_value.port_.value()),
         username_(source_value.username_),
         password_(source_value.password_),
-        tls_(tls_storage(source_value)),
+        tls_(source_value.tls_),
         database_(source_value.database_),
         pool_size_per_worker_(source_value.pool_size_per_worker_),
         blocking_pool_size_per_worker_(source_value.blocking_pool_size_per_worker_),
@@ -343,8 +316,7 @@ private:
     std::vector<connection_owner_type> connections_;
     std::vector<std::unique_ptr<shared_slot_group>> shared_groups_;
     std::uint64_t arrivals_{0};
-    exclusive_wait* oldest_exclusive_{nullptr};
-    exclusive_wait* newest_exclusive_{nullptr};
+    intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
     shared_member* parked_head_{nullptr};
     shared_member* parked_tail_{nullptr};
     shared_member* shared_members_{nullptr};

@@ -61,7 +61,7 @@ operation_deadline happy_eyeballs_endpoint_sequence::wave_deadline(const operati
     const auto waves = (remaining + live_attempts + width - 1) / width;
     if (const auto left = bound.remaining()) {
         const auto divisor = static_cast<std::int64_t>((std::min)(waves, static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)())));
-        const auto slice = (std::max)(client_connection_attempt_delay, *left / (std::max)(divisor, std::int64_t{1}));
+        const auto slice = (std::max)(happy_eyeballs_attempt_delay, *left / (std::max)(divisor, std::int64_t{1}));
         return bound.constrained_by(slice);
     }
     return bound;

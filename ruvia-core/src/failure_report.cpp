@@ -12,6 +12,7 @@
 #include <string_view>
 #include <system_error>
 #include <typeinfo>
+#include <utility>
 
 #ifdef _WIN32
 #include <charconv>
@@ -96,29 +97,29 @@ void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, st
     sink(context_value, detail);
 }
 
-void dispatch_to_sink(unhandled_failure_sink sink, std::string_view context_value, std::exception_ptr exception, std::size_t occurrences) noexcept {
+// Rethrowing is the only way to read the exception's message. A
+// std::system_error is described by system_error_text, so the text stays UTF-8
+// on Windows; if formatting it fails to allocate, its native what() still
+// reports it. `deliver` must not throw.
+template <typename deliver_type>
+void describe_failure(const std::exception_ptr& exception, deliver_type deliver) noexcept {
     try {
         std::rethrow_exception(exception);
     } catch (const std::system_error& error) {
         try {
-            const auto text = system_error_text(error);
-            invoke_sink(sink, context_value, text, occurrences);
+            deliver(std::string_view(system_error_text(error)));
         } catch (...) {
-            invoke_sink(sink, context_value, error.what(), occurrences);
+            deliver(std::string_view(error.what()));
         }
     } catch (const std::exception& error) {
-        invoke_sink(sink, context_value, error.what(), occurrences);
+        deliver(std::string_view(error.what()));
     } catch (...) {
-        invoke_sink(sink, context_value, "unknown exception", occurrences);
+        deliver(std::string_view("unknown exception"));
     }
 }
 
-std::mutex& rate_mutex() noexcept {
-    static std::mutex mutex;
-    return mutex;
-}
-
 struct rate_state final {
+    std::mutex mutex_;
     std::chrono::steady_clock::time_point window_start_{};
     std::size_t emitted_{0};
     std::size_t suppressed_{0};
@@ -139,8 +140,8 @@ struct rate_decision final {
 
 [[nodiscard]] rate_decision admit(std::size_t occurrences) noexcept {
     const auto now = std::chrono::steady_clock::now();
-    const std::lock_guard guard(rate_mutex());
     auto& state_value = get_rate_state();
+    const std::lock_guard guard(state_value.mutex_);
 
     if (!state_value.started_ || now - state_value.window_start_ >= window) {
         state_value.started_ = true;
@@ -153,11 +154,7 @@ struct rate_decision final {
         return {};
     }
     ++state_value.emitted_;
-    rate_decision decision;
-    decision.emit_ = true;
-    decision.suppressed_ = state_value.suppressed_;
-    state_value.suppressed_ = 0;
-    return decision;
+    return {.emit_ = true, .suppressed_ = std::exchange(state_value.suppressed_, 0)};
 }
 
 // Holds the stdio lock of stderr, so the pieces of one line reach it together,
@@ -275,33 +272,18 @@ void report_unhandled_failure(std::string_view context_value, std::exception_ptr
         return;
     }
     if (const auto sink = g_unhandled_failure_sink.load(std::memory_order_acquire); sink != nullptr) {
-        dispatch_to_sink(sink, context_value, std::move(exception), occurrences);
+        describe_failure(exception, [&](std::string_view detail) noexcept {
+            invoke_sink(sink, context_value, detail, occurrences);
+        });
         return;
     }
     const auto decision = admit(occurrences);
     if (!decision.emit_) {
         return;
     }
-    // Rethrowing is the only way to read the exception's message. A nested
-    // failure here (a what() that allocates and fails) still leaves the
-    // unknown-exception line below, so the report never disappears entirely.
-    try {
-        std::rethrow_exception(exception);
-    } catch (const std::system_error& error) {
-        // On Windows what() carries a system-category message in the ANSI code
-        // page; the line must stay UTF-8.
-        try {
-            const auto text = system_error_text(error);
-            write_line(context_value, text, occurrences, decision.suppressed_);
-        } catch (...) {
-            // Formatting failed to allocate; the native text still reports it.
-            write_line(context_value, error.what(), occurrences, decision.suppressed_);
-        }
-    } catch (const std::exception& error) {
-        write_line(context_value, error.what(), occurrences, decision.suppressed_);
-    } catch (...) {
-        write_line(context_value, "unknown exception", occurrences, decision.suppressed_);
-    }
+    describe_failure(exception, [&](std::string_view what) noexcept {
+        write_line(context_value, what, occurrences, decision.suppressed_);
+    });
 }
 
 bool equivalent_failures(const std::exception_ptr& left, const std::exception_ptr& right) noexcept {

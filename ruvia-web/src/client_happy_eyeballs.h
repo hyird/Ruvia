@@ -20,14 +20,6 @@
 
 namespace ruvia::detail {
 
-inline constexpr auto client_connection_attempt_delay = ::ruvia::happy_eyeballs_attempt_delay;
-
-template <typename results_type>
-using client_address_sequence = ::ruvia::address_family_interleaver<results_type>;
-
-using client_happy_eyeballs_result = ::ruvia::happy_eyeballs_result;
-using client_happy_eyeballs = ::ruvia::happy_eyeballs_dialer;
-
 // Outcome of asking a transport adapter to launch the next Happy Eyeballs attempt.
 enum class happy_eyeballs_launch_status : std::uint8_t {
     // Launched an attempt and more candidate endpoints remain; arm the stagger delay.
@@ -173,7 +165,7 @@ struct happy_eyeballs_race_state final {
                             if (minimum_delay.count() != 0) {
                                 earliest_launch = deadline_after(launched_at, minimum_delay);
                             }
-                            schedule_launch(deadline_after(launched_at, client_connection_attempt_delay), on_cancel);
+                            schedule_launch(deadline_after(launched_at, happy_eyeballs_attempt_delay), on_cancel);
                         } else if (status == happy_eyeballs_launch_status::slots_full) {
                             launch_ready_ = true;
                         } else if (status == happy_eyeballs_launch_status::stopped) {

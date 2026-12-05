@@ -69,12 +69,6 @@ struct http2_header_decode_context final {
     request_field_state request_fields_{request_field_framing::binary};
 };
 
-// Call only after authority admission (or validated local push submission).
-// HTTP(S) already uses Host syntax; other schemes can contain URI userinfo.
-[[nodiscard]] inline bool http2_request_synthesizes_host(const http2_stream_state& stream) noexcept {
-    return binary_request_synthesizes_host(stream.has_host(), stream.has_authority(), stream.request_scheme(), stream.request_authority());
-}
-
 [[nodiscard]] inline std::string_view http2_request_host_field(const http2_stream_state& stream) noexcept {
     if (!stream.has_host()) {
         return {};
@@ -87,12 +81,6 @@ struct http2_header_decode_context final {
         }
     }
     return {};
-}
-
-// Wire :authority if present; otherwise the Host field of a translated
-// origin-form request (RFC 9113 §8.3.1).
-[[nodiscard]] inline std::string_view http2_effective_request_authority(const http2_stream_state& stream) noexcept {
-    return stream.has_authority() ? stream.request_authority() : http2_request_host_field(stream);
 }
 
 [[nodiscard]] inline bool http2_has_required_request_authority(const http2_stream_state& stream) noexcept {
@@ -227,7 +215,7 @@ struct http2_header_decode_context final {
     if (!http2_is_valid_regular_header(name, value) || (name == "te" && !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
         return false;
     }
-    return is_forbidden_http_request_trailer_name(name) || context_value.stream_.append_remote_trailer(name, value);
+    return is_forbidden_http_request_trailer_field_name(name) || context_value.stream_.append_remote_trailer(name, value);
 }
 
 [[nodiscard]] inline bool http2_is_pending_websocket_connect(const http2_stream_state& stream) noexcept {
@@ -665,7 +653,8 @@ private:
         const std::size_t desired = std::bit_ceil((std::max)(std::size_t{16}, count * 2));
         try {
             overflow_hash_.assign(desired, 0);
-        } catch (...) {
+        } catch (const std::bad_alloc&) {
+            // The index is optional: lookups fall back to the linear scan.
             overflow_hash_.clear();
             overflow_tombstones_ = 0;
             return;

@@ -1546,9 +1546,9 @@ TEST(Ruvia, http_connect_udp_upgrade_handshake_requires_capsule_negotiation) {
     const std::array bad_resp{ruvia::http_header_view{"Upgrade", "websocket"}};
     const auto resp_err = ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, bad_resp);
     EXPECT_EQ(resp_err, ruvia::http_connect_udp_status::invalid_response);
-    const auto abs_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/", fields, {});
+    const auto abs_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/", fields, {}).value();
     EXPECT_EQ(ruvia::validate_http_connect_udp_request(abs_req), ruvia::http_connect_udp_status::valid);
-    const auto abs_query_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1", fields, {});
+    const auto abs_query_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1", fields, {}).value();
     EXPECT_EQ(ruvia::validate_http_connect_udp_request(abs_query_req), ruvia::http_connect_udp_status::valid);
 }
 TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
@@ -1775,7 +1775,7 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
         ruvia::http_header_view{"Upgrade", ", connect-udp, fallback"},
         ruvia::http_header_view{"Capsule-Protocol", "?1"},
     };
-    const auto parsed_req = ruvia::make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_fields, {});
+    const auto parsed_req = ruvia::make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_fields, {}).value();
     EXPECT_TRUE(ruvia::is_http_connect_udp_upgrade_request(parsed_req));
     EXPECT_EQ(ruvia::validate_http_connect_udp_request(parsed_req), ruvia::http_connect_udp_status::valid);
 

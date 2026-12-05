@@ -48,11 +48,9 @@ public:
                 throw std::logic_error("worker signal wait cannot be awaited");
             }
             started_ = true;
-            try {
-                signal_->require_current_worker();
-            } catch (...) {
+            if (!signal_->worker_.is_current()) {
                 release_reservation();
-                throw;
+                throw std::logic_error("worker signal operation must run on its worker");
             }
             if (!signal_->pending_) {
                 return false;
@@ -89,9 +87,6 @@ public:
         bool started_{false};
         friend class worker_signal;
     };
-
-private:
-    using awaiter_type = wait_operation;
 
 public:
     explicit worker_signal(const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
@@ -144,12 +139,12 @@ private:
         }
     }
 
-    void resume_scheduled(awaiter_type* waiter, std::coroutine_handle<> continuation) noexcept;
+    void resume_scheduled(wait_operation* waiter, std::coroutine_handle<> continuation) noexcept;
 
     // The owning session/connection keeps its stable worker_ref alive until
     // every signal waiter and scheduled resumption has joined.
     const worker_ref& worker_;
-    awaiter_type* waiters_{nullptr};
+    wait_operation* waiters_{nullptr};
     std::size_t scheduled_waiters_{0};
     std::size_t reserved_waits_{0};
     bool pending_{false};
@@ -180,7 +175,7 @@ inline void worker_signal::notify() & {
     }
 }
 
-inline void worker_signal::resume_scheduled(awaiter_type* waiter, std::coroutine_handle<> continuation) noexcept {
+inline void worker_signal::resume_scheduled(wait_operation* waiter, std::coroutine_handle<> continuation) noexcept {
     if (!worker_.is_current() || waiter->state_ != await_state_type::scheduled || waiter->continuation_ != continuation || scheduled_waiters_ == 0) {
         std::terminate();
     }

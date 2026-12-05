@@ -438,13 +438,14 @@ private:
 
     private:
         friend class db_pool;
+        friend class intrusive_waiter_fifo<exclusive_wait>;
 
         db_pool& pool_;
         const stop_token& stop_;
         std::uint64_t arrival_;
         exclusive_wait* previous_{nullptr};
         exclusive_wait* next_{nullptr};
-        bool linked_{false};
+        bool queued_{false};
     };
 
     // The pool's only wait for a lease: stamped before the lease scheduler
@@ -527,8 +528,7 @@ private:
     std::vector<std::unique_ptr<slot_type>> slots_;
     leases_type leases_;
     std::uint64_t arrivals_{0};
-    exclusive_wait* oldest_exclusive_{nullptr};
-    exclusive_wait* newest_exclusive_{nullptr};
+    intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
     // Declared after the lease pool, whose leases it borrows.
     [[no_unique_address]] typename driver_type::state_type state_;
 };

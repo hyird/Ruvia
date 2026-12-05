@@ -456,7 +456,7 @@ task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, oper
     }
 }
 
-task<void> finish_tunnel_session_core(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
+task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
     if (failure != nullptr) {
         session_value.abort();
     } else if (!session_value.aborted()) {

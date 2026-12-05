@@ -298,24 +298,14 @@ public:
         body_limit_(other.body_limit_),
         endpoint_(other.endpoint_),
         udp_tunnel_(other.udp_tunnel_) {
-        if (services_.io_metrics() == &other.tail_.io_metrics()) {
-            services_.bind_io_metrics(&tail_.io_metrics());
-        }
-        if (services_.router_scope() == &other.tail_.router_scope()) {
-            services_.bind_router_scope(&tail_.router_scope());
-        }
+        rebind_own_tail(other.tail_);
     }
 
     http_request_admission& operator=(const http_request_admission& other) noexcept {
         if (this != &other) {
             tail_ = other.tail_;
             services_ = other.services_;
-            if (services_.io_metrics() == &other.tail_.io_metrics()) {
-                services_.bind_io_metrics(&tail_.io_metrics());
-            }
-            if (services_.router_scope() == &other.tail_.router_scope()) {
-                services_.bind_router_scope(&tail_.router_scope());
-            }
+            rebind_own_tail(other.tail_);
             rejection_ = other.rejection_;
             resolved_ = other.resolved_;
             body_limit_ = other.body_limit_;
@@ -333,24 +323,14 @@ public:
         body_limit_(other.body_limit_),
         endpoint_(other.endpoint_),
         udp_tunnel_(other.udp_tunnel_) {
-        if (services_.io_metrics() == &other.tail_.io_metrics()) {
-            services_.bind_io_metrics(&tail_.io_metrics());
-        }
-        if (services_.router_scope() == &other.tail_.router_scope()) {
-            services_.bind_router_scope(&tail_.router_scope());
-        }
+        rebind_own_tail(other.tail_);
     }
 
     http_request_admission& operator=(http_request_admission&& other) noexcept {
         if (this != &other) {
             tail_ = std::move(other.tail_);
             services_ = other.services_;
-            if (services_.io_metrics() == &other.tail_.io_metrics()) {
-                services_.bind_io_metrics(&tail_.io_metrics());
-            }
-            if (services_.router_scope() == &other.tail_.router_scope()) {
-                services_.bind_router_scope(&tail_.router_scope());
-            }
+            rebind_own_tail(other.tail_);
             rejection_ = std::move(other.rejection_);
             resolved_ = other.resolved_;
             body_limit_ = other.body_limit_;
@@ -361,6 +341,16 @@ public:
     }
 
 private:
+    // Copied services that borrowed the source's tail borrow this tail instead.
+    void rebind_own_tail(const http_response_tail& source) noexcept {
+        if (services_.io_metrics() == &source.io_metrics()) {
+            services_.bind_io_metrics(&tail_.io_metrics());
+        }
+        if (services_.router_scope() == &source.router_scope()) {
+            services_.bind_router_scope(&tail_.router_scope());
+        }
+    }
+
     friend http_request_admission admit_http_request(const http_request_admission_input& input, const http_request_admission_policy& policy, const context_services& services);
 
     http_request_admission(const http_request& request, http_response_coding_policy coding_policy, std::chrono::steady_clock::time_point start, const context_services& services) noexcept :

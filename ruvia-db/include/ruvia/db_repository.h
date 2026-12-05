@@ -473,7 +473,7 @@ private:
             using target_type = typename relation_type::target_entity_type;
             const auto key = make_key<target_type>(row, node_value.offset_, scope, node_index);
             if constexpr (relation_type::is_collection) {
-                auto& collection_value = db_entity_access<entity_type>::template ensure_relation_collection<relation_type::name>(entity);
+                auto& collection_value = db_entity_access<entity_type>::storage(entity).template ensure_relation_collection<relation_type::name>();
                 if (!key) {
                     return;
                 }
@@ -494,7 +494,7 @@ private:
                     if (entity.template is_set<relation_type::name>() && !entity.template is_null<relation_type::name>()) {
                         throw conversion_error(conversion_error::code_type::unexpected_row_count, "inconsistent to-one rows in a relation query");
                     }
-                    db_entity_access<entity_type>::template set_relation_null<relation_type::name>(entity);
+                    db_entity_access<entity_type>::storage(entity).template set_relation_null<relation_type::name>();
                     return;
                 }
                 auto position = identities_.find(*key);
@@ -504,7 +504,7 @@ private:
                         throw conversion_error(conversion_error::code_type::unexpected_row_count, "to-one relation returned more than one target");
                     }
                     identity = {0, next_scope_++};
-                    auto& child_value = db_entity_access<entity_type>::template emplace_relation<relation_type::name>(entity);
+                    auto& child_value = db_entity_access<entity_type>::storage(entity).template emplace_relation<relation_type::name>();
                     decode_columns(child_value, row, node_value.offset_);
                     store_identity<target_type>(*key, identity);
                 } else {

@@ -61,9 +61,6 @@ struct timer_slot final {
 // mutex once they know they run on their own worker.
 [[nodiscard]] const worker_dispatcher* current_worker_dispatcher() noexcept;
 
-// The process-wide worker id source.
-[[nodiscard]] worker_id_type next_worker_dispatcher_id() noexcept;
-
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -235,7 +232,6 @@ private:
     void arm_timer();
     void fire_timers();
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
-    [[nodiscard]] bool has_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept {
         return entry.deadline_ <= timer_round_deadline_ && entry.sequence_ < timer_round_sequence_limit_;

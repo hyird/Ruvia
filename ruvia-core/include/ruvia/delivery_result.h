@@ -13,11 +13,6 @@
 #include "ruvia/move_only_function.h"
 
 namespace ruvia::detail {
-template <typename t_type>
-inline constexpr bool is_move_only_function = false;
-template <typename signature_type>
-inline constexpr bool is_move_only_function<::ruvia::move_only_function<signature_type>> = true;
-
 struct delivery_access;
 }  // namespace ruvia::detail
 
@@ -66,17 +61,7 @@ public:
         requires(!std::is_void_v<self_type>)
     [[nodiscard]] self_type take_value() && {
         auto& accepted_value = require_accepted();
-        struct clear_accepted final {
-            storage_type& storage_;
-            const int exceptions_{std::is_nothrow_move_constructible_v<accepted_storage_type> ? 0 : std::uncaught_exceptions()};
-            ~clear_accepted() {
-                if constexpr (std::is_nothrow_move_constructible_v<accepted_storage_type>) {
-                    storage_.template emplace<0>();
-                } else if (std::uncaught_exceptions() == exceptions_) {
-                    storage_.template emplace<0>();
-                }
-            }
-        } clear{storage_};
+        const consume_on_return<accepted_storage_type> consumed{storage_};
         return std::move(accepted_value);
     }
 
@@ -93,17 +78,7 @@ public:
         if (status_ == accepted_status || rejected_value == nullptr) {
             throw std::logic_error("delivery result has no rejected value");
         }
-        struct clear_rejected final {
-            storage_type& storage_;
-            const int exceptions_{std::is_nothrow_move_constructible_v<t_type> ? 0 : std::uncaught_exceptions()};
-            ~clear_rejected() {
-                if constexpr (std::is_nothrow_move_constructible_v<t_type>) {
-                    storage_.template emplace<0>();
-                } else if (std::uncaught_exceptions() == exceptions_) {
-                    storage_.template emplace<0>();
-                }
-            }
-        } clear{storage_};
+        const consume_on_return<t_type> consumed{storage_};
         return std::move(*rejected_value);
     }
 
@@ -145,15 +120,23 @@ private:
     }
 
     [[nodiscard]] accepted_storage_type& require_accepted() {
-        if constexpr (!std::is_void_v<accepted_type>) {
-            if (status_ == accepted_status) {
-                if (auto* const value_ptr = std::get_if<2>(&storage_)) {
-                    return *value_ptr;
-                }
+        return const_cast<accepted_storage_type&>(std::as_const(*this).require_accepted());
+    }
+
+    // Empties the storage once the return value is constructed; a throwing
+    // move leaves the payload in place, in the state its move left it.
+    template <typename moved_type>
+    struct consume_on_return final {
+        storage_type& storage_;
+        const int exceptions_{std::is_nothrow_move_constructible_v<moved_type> ? 0 : std::uncaught_exceptions()};
+        ~consume_on_return() {
+            if constexpr (std::is_nothrow_move_constructible_v<moved_type>) {
+                storage_.template emplace<0>();
+            } else if (std::uncaught_exceptions() == exceptions_) {
+                storage_.template emplace<0>();
             }
         }
-        throw std::logic_error("delivery result has no accepted value");
-    }
+    };
 
     status_type status_;
     storage_type storage_;

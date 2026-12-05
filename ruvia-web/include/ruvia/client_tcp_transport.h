@@ -356,13 +356,6 @@ public:
         return tls_duration_;
     }
     [[nodiscard]] std::string_view alpn() noexcept;
-    [[nodiscard]] bool alpn_allows_http11() noexcept {
-        if (!secure()) {
-            return true;
-        }
-        const auto selected = alpn();
-        return selected.empty() || selected == "http/1.1";
-    }
     [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout);
     [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout);
     [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout);

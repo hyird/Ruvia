@@ -139,7 +139,7 @@ TEST(RuviaHttpPublicApi, proxy_target_from_request_preserves_empty_query) {
              {"http://example.com", "*"},
          }}) {
         SCOPED_TRACE(target);
-        const auto request = ruvia::make_http_request("OPTIONS", target);
+        const auto request = ruvia::make_http_request("OPTIONS", target).value();
         EXPECT_EQ(ruvia::normalize_http_proxy_request_target(request), expected);
     }
 }
@@ -160,7 +160,7 @@ TEST(RuviaHttpPublicApi, proxy_asterisk_form_applies_only_to_options_with_no_pat
     for (const auto& [method, absolute, forwarded] : cases) {
         SCOPED_TRACE(absolute);
         EXPECT_EQ(ruvia::normalize_http_proxy_request_target(method, absolute), forwarded);
-        const auto request = ruvia::make_http_request(method, absolute);
+        const auto request = ruvia::make_http_request(method, absolute).value();
         EXPECT_EQ(ruvia::normalize_http_proxy_request_target(request), forwarded);
     }
 }

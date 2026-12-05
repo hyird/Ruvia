@@ -87,7 +87,7 @@ private:
 };
 
 std::string_view http_response::body() const& noexcept {
-    return detail::response_body(*this).bytes();
+    return body_.bytes();
 }
 
 std::string http_response::take_body() && {
@@ -101,15 +101,15 @@ std::string http_response::take_body() && {
 }
 
 std::optional<http_response_file_view> http_response::file_body() const& noexcept {
-    return detail::response_body(*this).file();
+    return body_.file();
 }
 
 bool http_response::has_multipart_file_body() const noexcept {
-    return detail::response_body(*this).multipart_body() != nullptr;
+    return body_.multipart_body() != nullptr;
 }
 
 bool http_response::has_file_representation() const noexcept {
-    return detail::response_body(*this).file_representation();
+    return body_.file_representation();
 }
 
 void http_response::mark_head_metadata_only() noexcept {
@@ -121,16 +121,14 @@ bool http_response::has_head_metadata_only() const noexcept {
 }
 
 std::size_t http_response::body_segment_count() const noexcept {
-    const auto& body = detail::response_body(*this);
-    if (const auto* multipart = body.multipart_body()) {
+    if (const auto* multipart = body_.multipart_body()) {
         return multipart->segment_count();
     }
-    return body.file().has_value() || body.size() != 0 ? 1 : 0;
+    return body_.file().has_value() || body_.size() != 0 ? 1 : 0;
 }
 
 http_response_body_segment_view http_response::body_segment(std::size_t index) const& {
-    const auto& body = detail::response_body(*this);
-    if (const auto* multipart = body.multipart_body()) {
+    if (const auto* multipart = body_.multipart_body()) {
         if (index >= multipart->segment_count()) {
             throw std::out_of_range("response body segment index is out of range");
         }
@@ -139,17 +137,17 @@ http_response_body_segment_view http_response::body_segment(std::size_t index) c
     if (index != 0) {
         throw std::out_of_range("response body segment index is out of range");
     }
-    if (const auto file = body.file()) {
+    if (const auto file = body_.file()) {
         return {.file_ = file};
     }
-    return {.bytes_ = body.bytes()};
+    return {.bytes_ = body_.bytes()};
 }
 
 std::uint64_t http_response_body_plan::buffered_representation_length(const http_response& response) const noexcept {
     if (!status_allows_body() || content_semantics() == http_response_content_semantics::connect_tunnel) {
         return 0;
     }
-    return static_cast<std::uint64_t>(detail::response_body(response).size());
+    return static_cast<std::uint64_t>(detail::http_response_body_access::body(response).size());
 }
 
 bool http_buffered_response_write_plan::matches_response(const http_response& response) const noexcept {

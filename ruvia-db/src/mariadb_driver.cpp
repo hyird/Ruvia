@@ -390,8 +390,6 @@ void start_mysql_store(mariadb_pipeline_io::group_state& state_value, MYSQL& con
     start_mysql_operation(state_value, mariadb_operation::store, status);
 }
 
-void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection);
-
 [[nodiscard]] constexpr db_exec_result make_mysql_exec_result(std::uint64_t affected_rows, std::uint64_t insert_id) noexcept {
     return db_result_access::make_exec_result(affected_rows, insert_id == 0 ? std::nullopt : std::optional<std::uint64_t>(insert_id));
 }
@@ -443,13 +441,10 @@ void complete_mysql_prepared_head(mariadb_pipeline_io::state_type& state, std::s
     state.complete_head(index, reader, std::move(outcome));
 }
 
-void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
-    auto& data = state.group(index).io_;
-    if (mysql_field_count(&connection) != 0) {
-        start_mysql_store(data, connection);
-        return;
-    }
+// Starts the head statement's next result, or completes the head when none remains.
+void advance_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
     if (mysql_more_results(&connection) != 0) {
+        auto& data = state.group(index).io_;
         int next_result = 0;
         const int status = mysql_next_result_start(&next_result, &connection);
         data.result_ = next_result;
@@ -457,6 +452,14 @@ void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t ind
         return;
     }
     complete_mysql_head(state, index, reader);
+}
+
+void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
+    if (mysql_field_count(&connection) != 0) {
+        start_mysql_store(state.group(index).io_, connection);
+        return;
+    }
+    advance_mysql_head(state, index, reader, connection);
 }
 
 void take_mysql_row_set(mariadb_group& group, MYSQL_RES* stored) {
@@ -520,14 +523,7 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
                 complete_mysql_head(state, index, reader);
                 return;
             }
-            if (mysql_more_results(&connection) != 0) {
-                int next_result = 0;
-                const int status = mysql_next_result_start(&next_result, &connection);
-                data.result_ = next_result;
-                start_mysql_operation(data, mariadb_operation::next_result, status);
-                return;
-            }
-            complete_mysql_head(state, index, reader);
+            advance_mysql_head(state, index, reader, connection);
             return;
         case mariadb_operation::next_result:
             if (data.result_ != 0) {

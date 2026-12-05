@@ -284,16 +284,6 @@ inline void http_visit_comma_separated_tokens(std::string_view value, visitor_ty
     }
 }
 
-[[nodiscard]] inline bool http_has_token(std::string_view value, std::string_view expected) noexcept {
-    if (expected.empty()) {
-        return false;
-    }
-    const auto expected_first = http_ascii_to_lower(static_cast<unsigned char>(expected.front()));
-    return !http_find_header_token(value, [expected, expected_first](std::string_view token) noexcept {
-        return token.size() == expected.size() && http_ascii_to_lower(static_cast<unsigned char>(token.front())) == expected_first && http_ascii_equals_ignore_case(token, expected);
-    }).empty();
-}
-
 [[nodiscard]] inline std::string_view http_header_token_before_parameters(std::string_view value RUVIA_LIFETIMEBOUND) noexcept {
     const auto semicolon = value.find(';');
     return http_trim_ows(semicolon == std::string_view::npos ? value : value.substr(0, semicolon));

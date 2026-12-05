@@ -640,53 +640,13 @@ struct db_entity_access final {
     }
     template <fixed_string name>
     static auto& relation(e_type& entity) {
-        auto& slot = relation_slot<name, false>(entity);
+        using owner_type = std::remove_reference_t<decltype(storage(entity))>;
+        static_assert(!std::tuple_element_t<owner_type::template relation_index<name>(), typename e_type::relations_type>::is_collection, "to-one relation operation is not valid on a collection relation");
+        auto& slot = storage(entity).template relation_slot<name>();
         if (slot.state_ != decltype(slot.state_)::value) {
             throw std::logic_error("database entity relation is not loaded");
         }
         return *slot.value_;
-    }
-
-    template <fixed_string name>
-    static auto& emplace_relation(e_type& entity) {
-        auto& slot = relation_slot<name, false>(entity);
-        using stored_type = typename std::remove_reference_t<decltype(slot)>::stored_type;
-        slot.value_ = std::make_unique<stored_type>();
-        slot.state_ = decltype(slot.state_)::value;
-        return *slot.value_;
-    }
-
-    template <fixed_string name>
-    static auto& ensure_relation_collection(e_type& entity) {
-        auto& slot = relation_slot<name, true>(entity);
-        if (slot.state_ != decltype(slot.state_)::value) {
-            using stored_type = typename std::remove_reference_t<decltype(slot)>::stored_type;
-            slot.value_ = std::make_unique<stored_type>();
-            slot.state_ = decltype(slot.state_)::value;
-        }
-        return *slot.value_;
-    }
-
-    template <fixed_string name>
-    static void set_relation_null(e_type& entity) {
-        auto& slot = relation_slot<name, false>(entity);
-        slot.reset();
-        slot.state_ = decltype(slot.state_)::null;
-    }
-
-private:
-    template <fixed_string name, bool expected_collection>
-    static auto& relation_slot(e_type& entity) noexcept {
-        auto& owner_value = storage(entity);
-        using owner_type = std::remove_reference_t<decltype(owner_value)>;
-        static_assert(owner_type::template is_relation<name>());
-        using relation_type = std::tuple_element_t<owner_type::template relation_index<name>(), typename e_type::relations_type>;
-        if constexpr (expected_collection) {
-            static_assert(relation_type::is_collection, "ensure_relation_collection requires a collection relation");
-        } else {
-            static_assert(!relation_type::is_collection, "to-one relation operation is not valid on a collection relation");
-        }
-        return owner_value.template relation_slot<name>();
     }
 };
 

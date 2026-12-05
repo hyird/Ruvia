@@ -36,13 +36,13 @@ static_assert(!static_body_binds<ruvia::borrowed_text> && !static_body_binds<std
 static_assert(!static_body_binds<std::string> && !static_body_binds<std::string&> && !static_body_binds<const std::string&>);
 
 http_request request(std::string_view method) {
-    return ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", {}, {});
+    return ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", {}, {}).value();
 }
 
 void add(http_request& req, std::string_view name, std::string_view value) {
     std::vector<http_header_view> fields(req.headers().begin(), req.headers().end());
     fields.emplace_back(name, value);
-    req = ruvia::make_http_request(req.method(), req.target(), fields, req.body_bytes());
+    req = ruvia::make_http_request(req.method(), req.target(), fields, req.body_bytes()).value();
 }
 
 constexpr ruvia::http_selected_representation_metadata representation{

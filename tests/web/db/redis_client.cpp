@@ -298,7 +298,7 @@ TEST(Ruvia, redis_absolute_expiration_and_persist_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr auto key = "ruvia:absolute-expiration:\0key"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:absolute-expiration:\0key"sv);
         constexpr auto binary = "a\0b"sv;
         const auto now = std::chrono::floor<std::chrono::seconds>(redis_time_milliseconds(co_await redis.command("TIME")));
         const auto future = now + 1h;
@@ -355,8 +355,8 @@ TEST(Ruvia, redis_rename_preserves_source_expiration_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view source = "ruvia:rename-expiration:source";
-        constexpr std::string_view destination = "ruvia:rename-expiration:destination";
+        const auto source = ruvia::test::isolated_name("ruvia:rename-expiration:source");
+        const auto destination = ruvia::test::isolated_name("ruvia:rename-expiration:destination");
         const auto deadline = redis_time_milliseconds(co_await redis.command("TIME")) + 1h;
         const std::optional<std::string> source_value("source value");
         const std::optional<std::string> destination_value("destination value");
@@ -384,7 +384,7 @@ TEST(Ruvia, redis_set_expiration_replacement_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:set-expiration:replacement";
+        const auto key = ruvia::test::isolated_name("ruvia:set-expiration:replacement");
         const auto now = redis_time_milliseconds(co_await redis.command("TIME"));
         const auto first_deadline = now + 24h + 123ms;
         const auto second_deadline = first_deadline + 48h + 456ms;
@@ -415,7 +415,7 @@ TEST(Ruvia, redis_relative_expiration_units_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:relative-expiration:units";
+        const auto key = ruvia::test::isolated_name("ruvia:relative-expiration:units");
         (void)co_await redis.del(key);
         EXPECT_FALSE(co_await redis.expire(key, 3601s));
         EXPECT_FALSE(co_await redis.pexpire(key, 7200123ms));
@@ -545,13 +545,14 @@ TEST(Ruvia, redis_scan_family_continues_empty_filtered_batches_against_live_redi
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr auto hash = "ruvia:cursor-scan:hash"sv;
-        constexpr auto set = "ruvia:cursor-scan:set"sv;
-        constexpr auto sorted = "ruvia:cursor-scan:sorted"sv;
-        constexpr auto match = "ruvia:cursor-scan:match:\0*"sv;
-        constexpr auto first = "ruvia:cursor-scan:match:\0a"sv;
-        constexpr auto second = "ruvia:cursor-scan:match:\0b"sv;
-        constexpr auto decoy = "ruvia:cursor-scan:match:text"sv;
+        const auto hash = ruvia::test::isolated_name("ruvia:cursor-scan:hash"sv);
+        const auto set = ruvia::test::isolated_name("ruvia:cursor-scan:set"sv);
+        const auto sorted = ruvia::test::isolated_name("ruvia:cursor-scan:sorted"sv);
+        // The shared suffix keeps the pattern from matching other processes' keys.
+        const auto match = ruvia::test::isolated_name("ruvia:cursor-scan:match:\0*"sv);
+        const auto first = ruvia::test::isolated_name("ruvia:cursor-scan:match:\0a"sv);
+        const auto second = ruvia::test::isolated_name("ruvia:cursor-scan:match:\0b"sv);
+        const auto decoy = ruvia::test::isolated_name("ruvia:cursor-scan:match:text"sv);
         constexpr auto first_value = "value\0tail"sv;
         constexpr auto second_value = ""sv;
 
@@ -572,7 +573,7 @@ TEST(Ruvia, redis_scan_family_continues_empty_filtered_batches_against_live_redi
             if (sparse) {
                 // Long entries put the collections beyond the default compact encodings.
                 auto pad = redis.pipeline();
-                const auto filler = "ruvia:cursor-scan:filler:" + std::string(64, 'x');
+                const auto filler = ruvia::test::isolated_name("ruvia:cursor-scan:filler"sv) + ":" + std::string(64, 'x');
                 for (int index = 0; index < 64; ++index) {
                     const auto name = filler + std::to_string(index);
                     pad.set(name, "").hset(hash, name, "").sadd(set, name).zadd(sorted, 0, name);
@@ -602,10 +603,10 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view other = "ruvia:list:other";
-        constexpr std::string_view queue = "ruvia:list:queue";
-        constexpr std::string_view traffic = "ruvia:list:traffic";
-        constexpr std::string_view missing = "ruvia:list:missing";
+        const auto other = ruvia::test::isolated_name("ruvia:list:other");
+        const auto queue = ruvia::test::isolated_name("ruvia:list:queue");
+        const auto traffic = ruvia::test::isolated_name("ruvia:list:traffic");
+        const auto missing = ruvia::test::isolated_name("ruvia:list:missing");
         constexpr std::string_view binary("a\0b", 3);
         const std::optional<std::string> empty("");
         const auto wait = ruvia::redis_block_wait::for_duration(25ms);
@@ -711,7 +712,7 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
 TEST(Ruvia, redis_list_indices_and_binary_membership_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view key("ruvia:list:indices\0source", 25);
+        const auto key = ruvia::test::isolated_name(std::string_view("ruvia:list:indices\0source", 25));
         constexpr std::string_view binary("item\0a", 6);
         constexpr std::string_view neighbor("item\0b", 6);
         constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
@@ -754,10 +755,10 @@ TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr auto left = "ruvia:set:algebra:\0left"sv;
-        constexpr auto right = "ruvia:set:algebra:right"sv;
-        constexpr auto drained = "ruvia:set:algebra:drained"sv;
-        constexpr auto absent = "ruvia:set:algebra:absent"sv;
+        const auto left = ruvia::test::isolated_name("ruvia:set:algebra:\0left"sv);
+        const auto right = ruvia::test::isolated_name("ruvia:set:algebra:right"sv);
+        const auto drained = ruvia::test::isolated_name("ruvia:set:algebra:drained"sv);
+        const auto absent = ruvia::test::isolated_name("ruvia:set:algebra:absent"sv);
         constexpr auto binary = "a\0"sv;
         constexpr auto high_byte = "a\x80"sv;
         (void)co_await redis.del(left, right, drained, absent);
@@ -794,7 +795,7 @@ TEST(Ruvia, redis_set_algebra_and_store_to_source_against_live_redis) {
         EXPECT_TRUE((co_await redis.sinter(left, absent)).empty());
         expect_raw_members(co_await redis.command("SINTER", left, drained), {});
 
-        const std::array union_keys{absent, left, right, left};
+        const std::array<std::string_view, 4> union_keys{absent, left, right, left};
         expect_members(co_await redis.sunion(union_keys), {"", binary, "a", high_byte});
         expect_raw_members(co_await redis.command("SUNION", absent, left, right, left), {"", binary, "a", high_byte});
         EXPECT_TRUE((co_await redis.sunion(absent, drained)).empty());
@@ -830,7 +831,7 @@ TEST(Ruvia, redis_typed_set_membership_distinguishes_absent_and_removed_members_
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr auto key = "ruvia:set:typed-membership"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:set:typed-membership"sv);
         constexpr auto member = "active\0pending"sv;
         constexpr auto other = "active"sv;
         (void)co_await redis.del(key);
@@ -854,7 +855,7 @@ TEST(Ruvia, redis_typed_set_membership_distinguishes_absent_and_removed_members_
 TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();
-        constexpr std::string_view key = "ruvia:zset:boundaries";
+        const auto key = ruvia::test::isolated_name("ruvia:zset:boundaries");
         constexpr auto infinity = std::numeric_limits<double>::infinity();
         constexpr auto max_finite = (std::numeric_limits<double>::max)();
         constexpr auto min_subnormal = std::numeric_limits<double>::denorm_min();
@@ -906,7 +907,7 @@ TEST(Ruvia, redis_sorted_set_score_boundaries_and_tie_order_against_live_redis) 
 TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redis) {
     using namespace std::chrono_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr std::string_view stream = "ruvia:stream:saturated-block";
+        const auto stream = ruvia::test::isolated_name("ruvia:stream:saturated-block");
         constexpr std::string_view entry_id = "1-0";
         constexpr std::string_view group = "readers";
         const auto redis = connected.redis().with_options({.timeout_ = 3s});
@@ -940,7 +941,7 @@ TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redi
 TEST(Ruvia, redis_stream_group_history_and_acknowledgement_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto stream = "ruvia:stream:group-history"sv;
+        const auto stream = ruvia::test::isolated_name("ruvia:stream:group-history"sv);
         constexpr auto group = "readers"sv;
         constexpr auto consumer = "alice"sv;
         constexpr auto field = "field\0\r\n\xff"sv;
@@ -1019,8 +1020,8 @@ TEST(Ruvia, redis_stream_group_history_and_acknowledgement_against_live_redis) {
 TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto stream = "ruvia:transaction:nested:events"sv;
-        constexpr auto missing = "ruvia:transaction:nested:missing"sv;
+        const auto stream = ruvia::test::isolated_name("ruvia:transaction:nested:events"sv);
+        const auto missing = ruvia::test::isolated_name("ruvia:transaction:nested:missing"sv);
         constexpr auto binary_field = "note\0raw"sv;
         const auto redis = connected.redis();
         (void)co_await redis.del(stream, missing);
@@ -1040,7 +1041,7 @@ TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) 
             ASSERT_EQ(streams.size(), 1U);
             const auto read = streams[0].array();
             ASSERT_EQ(read.size(), 2U);
-            EXPECT_EQ(read[0].as<std::string_view>(), std::optional(stream));
+            EXPECT_EQ(read[0].as<std::string_view>(), std::optional<std::string_view>(stream));
             const auto entries = read[1].array();
             ASSERT_EQ(entries.size(), 1U);
             const auto entry = entries[0].array();
@@ -1084,10 +1085,10 @@ TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) 
 TEST(Ruvia, redis_mget_owns_span_keys_and_preserves_non_string_positions) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto key = "ruvia:mget:span:\0binary"sv;
-        constexpr auto hash = "ruvia:mget:span:hash"sv;
-        constexpr auto missing = "ruvia:mget:span:missing"sv;
-        constexpr auto empty = "ruvia:mget:span:empty"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:mget:span:\0binary"sv);
+        const auto hash = ruvia::test::isolated_name("ruvia:mget:span:hash"sv);
+        const auto missing = ruvia::test::isolated_name("ruvia:mget:span:missing"sv);
+        const auto empty = ruvia::test::isolated_name("ruvia:mget:span:empty"sv);
         constexpr auto payload = "a\0b"sv;
         const auto redis = connected.redis();
         (void)co_await redis.del(key, hash, missing, empty);
@@ -1129,7 +1130,7 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         using hash_field = std::pair<std::string_view, std::string_view>;
-        constexpr auto key = "ruvia:hash:typed"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:hash:typed"sv);
         constexpr auto field = "field\0with a binary suffix\r\n\xff"sv;
         constexpr auto payload = "value\0with a binary suffix\r\n\xff"sv;
         const auto redis = connected.redis();
@@ -1201,8 +1202,8 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
 TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_live_redis) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         using hash_values = std::vector<std::optional<std::string>>;
-        constexpr std::string_view key = "ruvia:hash:pipeline:target";
-        constexpr std::string_view neighbor = "ruvia:hash:pipeline:neighbor";
+        const auto key = ruvia::test::isolated_name("ruvia:hash:pipeline:target");
+        const auto neighbor = ruvia::test::isolated_name("ruvia:hash:pipeline:neighbor");
         const auto redis = connected.redis();
         (void)co_await redis.del(key, neighbor);
         EXPECT_EQ(co_await redis.hset(neighbor, "", "neighbor", "blank", "", "keeper", "untouched"), 3);
@@ -1236,7 +1237,7 @@ TEST(Ruvia, redis_hash_pipeline_distinguishes_empty_fields_and_values_against_li
 TEST(Ruvia, redis_hash_transaction_replies_convert_stored_numbers) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr auto key = "ruvia:hash:numeric"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:hash:numeric"sv);
         const auto redis = connected.redis();
         (void)co_await redis.del(key);
         auto transaction = redis.transaction();
@@ -1261,7 +1262,7 @@ TEST(Ruvia, redis_hash_arithmetic_tracks_one_binary_field_across_transaction_rep
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         using optional_string = std::optional<std::string>;
         using ruvia::redis_value;
-        constexpr auto key = "ruvia:hash:arithmetic"sv;
+        const auto key = ruvia::test::isolated_name("ruvia:hash:arithmetic"sv);
         constexpr auto field = "balance\0cents"sv;
         constexpr auto binary = "value\0suffix\r\n\xff"sv;
         constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
@@ -1308,8 +1309,8 @@ TEST(Ruvia, redis_hash_arithmetic_tracks_one_binary_field_across_transaction_rep
 TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
     with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
         using optional_string = std::optional<std::string>;
-        constexpr std::string_view key = "ruvia:transaction:conditional";
-        constexpr std::string_view marker = "ruvia:transaction:marker";
+        const auto key = ruvia::test::isolated_name("ruvia:transaction:conditional");
+        const auto marker = ruvia::test::isolated_name("ruvia:transaction:marker");
         const auto redis = connected.redis();
         const auto peer = connected_peer.redis();
         (void)co_await redis.del(key, marker);
@@ -3190,10 +3191,11 @@ TEST(Ruvia, redis_subscription_typed_events_against_live_redis) {
     redis_client_test::with_live_redis_commands([](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto redis = client.redis().with_options({.timeout_ = 2s});
         auto subscription = redis.subscription();
-        constexpr auto channel = "ruvia:pubsub:news:\0direct"sv;
-        constexpr auto news = "ruvia:pubsub:news:*"sv;
-        constexpr auto notes = "ruvia:pubsub:[mn]otes:?"sv;
-        constexpr auto notes_channel = "ruvia:pubsub:notes:a"sv;
+        // The shared suffix keeps both patterns from matching other processes' channels.
+        const auto channel = ruvia::test::isolated_name("ruvia:pubsub:news:\0direct"sv);
+        const auto news = ruvia::test::isolated_name("ruvia:pubsub:news:*"sv);
+        const auto notes = ruvia::test::isolated_name("ruvia:pubsub:[mn]otes:?"sv);
+        const auto notes_channel = ruvia::test::isolated_name("ruvia:pubsub:notes:a"sv);
         constexpr auto binary = "pay\0load\r\n\xff"sv;
 
         co_await subscription.subscribe(channel, channel, "");
@@ -3241,7 +3243,7 @@ TEST(Ruvia, redis_subscription_cancellation_and_reuse_against_live_redis) {
     redis_client_test::with_live_redis_commands([](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto redis = client.redis().with_options({.timeout_ = 2s});
         auto subscription = redis.subscription();
-        constexpr auto channel = "ruvia:pubsub:cancellation"sv;
+        const auto channel = ruvia::test::isolated_name("ruvia:pubsub:cancellation"sv);
         co_await subscription.subscribe(channel);
         const auto expect_cancelled_read = [&](ruvia::stop_token token) -> ruvia::task<void> {
             std::optional<std::error_code> code;

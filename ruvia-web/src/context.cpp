@@ -27,6 +27,7 @@
 #include "context_access.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
+#include "operation_steps.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
@@ -690,19 +691,17 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         active_headers.push_back(http_header_view(header.name(), header.value()));
     }
     active_headers.push_back(http_header_view("Content-Length", content_length));
-    const auto request = [&]() {
-        try {
-            return make_http_request({
-                .method_ = method,
-                .target_ = target,
-                .headers_ = active_headers.view(),
-                .body_ = std::as_bytes(std::span(body.data(), body.size())),
-                .request_target_policy_ = runtime_services().request_target_policy(),
-            });
-        } catch (const http_protocol_error&) {
-            throw std::invalid_argument("invalid subrequest");
-        }
-    }();
+    const auto parsed = make_http_request({
+        .method_ = method,
+        .target_ = target,
+        .headers_ = active_headers.view(),
+        .body_ = std::as_bytes(std::span(body.data(), body.size())),
+        .request_target_policy_ = runtime_services().request_target_policy(),
+    });
+    if (!parsed) {
+        throw std::invalid_argument("invalid subrequest");
+    }
+    const auto& request = *parsed;
     const auto& routes = *runtime_services().routes();
     const auto resolution = routes.resolve(request);
     if (const auto* resolved = resolution.resolved()) {
@@ -996,6 +995,28 @@ void ensure_request_query(const http_request& request, detail::context_request_s
     rollback.slot_ = nullptr;
 }
 
+// Visits the raw values of `name` while `visit` returns true. False when an
+// encoded name or value of interest requires the decoded query cache instead.
+template <typename visitor_type>
+[[nodiscard]] bool visit_unencoded_query_values(std::string_view raw_query, std::string_view name, const visitor_type& visit) {
+    bool unencoded = true;
+    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
+        if (has_url_encoding(key, url_decode_mode::form)) {
+            unencoded = false;
+            return false;
+        }
+        if (key != name) {
+            return true;
+        }
+        if (has_url_encoding(value, url_decode_mode::form)) {
+            unencoded = false;
+            return false;
+        }
+        return visit(value);
+    });
+    return unencoded;
+}
+
 // Counts encoded captures only; decoding validates them once, in ensure_route_params.
 [[nodiscard]] std::size_t count_encoded_route_params(const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage) {
     if (request_storage.route_params_unencoded_) {
@@ -1251,14 +1272,7 @@ task<void> discard_request_body(const context& context_value, operation_options 
     }
     if (const auto* streaming = body_source.streaming()) {
         const ruvia::operation_steps steps(std::move(operation));
-        for (;;) {
-            auto step = steps.try_next();
-            if (!step.has_value()) {
-                ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
-            }
-            if (!co_await streaming->reader().read(std::move(*step))) {
-                break;
-            }
+        while (co_await streaming->reader().read(ruvia::detail::next_step_or_timeout(steps, "request body read"))) {
         }
     }
 }
@@ -1366,23 +1380,10 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
         return storage.query_->fields().get(name);
     }
     std::optional<std::string_view> matched;
-    bool requires_materialization = false;
-    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
-        if (has_url_encoding(key, url_decode_mode::form)) {
-            requires_materialization = true;
-            return false;
-        }
-        if (key != name) {
-            return true;
-        }
-        if (has_url_encoding(value, url_decode_mode::form)) {
-            requires_materialization = true;
-            return false;
-        }
+    if (visit_unencoded_query_values(raw_query, name, [&](std::string_view value) noexcept {
         matched = value;
         return false;
-    });
-    if (!requires_materialization) {
+    })) {
         return matched;
     }
     ensure_request_query(context_->request_, storage);
@@ -1408,23 +1409,10 @@ http_unique_field_lookup context_request::unique_query(std::string_view name) co
         return storage.query_->fields().unique(name);
     }
     http_unique_field_lookup result;
-    bool requires_materialization = false;
-    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
-        if (has_url_encoding(key, url_decode_mode::form)) {
-            requires_materialization = true;
-            return false;
-        }
-        if (key != name) {
-            return true;
-        }
-        if (has_url_encoding(value, url_decode_mode::form)) {
-            requires_materialization = true;
-            return false;
-        }
+    if (visit_unencoded_query_values(raw_query, name, [&](std::string_view value) noexcept {
         result.add_occurrence(value);
         return result.status_ != unique_lookup_status::repeated;
-    });
-    if (!requires_materialization) {
+    })) {
         return result;
     }
     ensure_request_query(context_->request_, storage);

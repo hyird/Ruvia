@@ -110,7 +110,7 @@ bool http3_connection::impl::validate_received_response_trailers(stream_state& s
         }
     }
     std::erase_if(fields, [](const http_header& field) {
-        return detail::is_forbidden_response_trailer_name(field.name());
+        return is_forbidden_http_response_trailer_field_name(field.name());
     });
     return true;
 }

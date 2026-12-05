@@ -187,8 +187,7 @@ public:
     }
 
     void invoke() noexcept {
-        auto callback = take();
-        invoke(std::move(callback));
+        invoke(take());
     }
 
 private:
@@ -231,7 +230,8 @@ public:
                 continue;
             }
             if (phase_.compare_exchange_weak(phase, registration_phase_type::resetting, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                clear_registration();
+                // Unlink waits for an invocation on another thread before retiring its state.
+                callback_.reset();
                 phase_.store(registration_phase_type::idle, std::memory_order_release);
                 return;
             }
@@ -275,11 +275,6 @@ private:
         if (previous_phase != registration_phase_type::reset_pending && state->stop_requested()) {
             detail::stop_callback_node::invoke(std::move(callback));
         }
-    }
-
-    // Unlink waits for an invocation on another thread before retiring its state.
-    void clear_registration() noexcept {
-        callback_.reset();
     }
 
     std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
@@ -386,7 +381,6 @@ public:
     explicit stop_group(std::span<const stop_token> parents);
     stop_group(std::initializer_list<stop_token> parents) :
         stop_group(std::span<const stop_token>(parents.begin(), parents.size())) {}
-    ~stop_group() = default;
 
     stop_group(const stop_group&) = delete;
     stop_group& operator=(const stop_group&) = delete;

@@ -562,7 +562,7 @@ TEST(RuviaHttpPublicApi, cookie_round_trip_preserves_quotes_delimiters_and_name_
     EXPECT_EQ(cookie_header, R"(ID="=Ab%2F=="; empty=; id="")");
 
     const ruvia::http_header_view headers[]{{"Cookie", cookie_header}};
-    const auto request = ruvia::make_http_request("GET", "/account/receipt", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/account/receipt", headers, {}).value();
     EXPECT_EQ(request.cookie("ID"), R"("=Ab%2F==")");
     EXPECT_EQ(request.cookie("empty"), std::string_view{});
     EXPECT_EQ(request.cookie("id"), R"("")");

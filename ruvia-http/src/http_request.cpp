@@ -138,21 +138,16 @@ template <typename field_type>
     }
 }
 
+// Appends copies of `fields`, reserving `appended_count` slots: received fields
+// keep their names and skip forbidden trailers; local fields are lower-cased.
+// `fields` may alias `retained`, so aliased fields are re-read by offset once
+// the reserve has settled the storage. An exception removes every field
+// appended here.
 template <typename field_type>
-[[nodiscard]] http_request_trailer_status append_trailer_fields(std::vector<http_header>& retained, http_field_section_budget& retained_budget, std::span<const field_type> fields) {
-    auto budget = retained_budget;
-    for (const auto& field : fields) {
-        if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
-            return status;
-        }
-    }
-    if (fields.empty()) {
-        return http_request_trailer_status::accepted;
-    }
+void append_trailer_copies(std::vector<http_header>& retained, std::span<const field_type> fields, std::size_t appended_count, bool received) {
     const auto alias_offset = trailer_alias_offset(fields, retained);
-    const auto count = fields.size();
     const auto checkpoint = retained.size();
-    detail::reserve_geometric(retained, checkpoint + count);
+    detail::reserve_geometric(retained, checkpoint + appended_count);
     struct rollback_guard final {
         std::vector<http_header>& retained_;
         std::size_t checkpoint_;
@@ -163,17 +158,27 @@ template <typename field_type>
             }
         }
     } rollback{retained, checkpoint};
-    if (alias_offset.has_value()) {
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto& field = retained[*alias_offset + i];
-            retained.push_back(http_header::with_lowercase_name(field.name(), field.value()));
-        }
-    } else {
-        for (const auto& field : fields) {
-            retained.push_back(http_header::with_lowercase_name(field.name(), field.value()));
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto name = alias_offset.has_value() ? retained[*alias_offset + i].name() : fields[i].name();
+        const auto value = alias_offset.has_value() ? retained[*alias_offset + i].value() : fields[i].value();
+        if (!received) {
+            retained.push_back(http_header::with_lowercase_name(name, value));
+        } else if (!is_forbidden_http_request_trailer_field_name(name)) {
+            retained.emplace_back(name, value);
         }
     }
     rollback.active_ = false;
+}
+
+template <typename field_type>
+[[nodiscard]] http_request_trailer_status append_trailer_fields(std::vector<http_header>& retained, http_field_section_budget& retained_budget, std::span<const field_type> fields) {
+    auto budget = retained_budget;
+    for (const auto& field : fields) {
+        if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
+            return status;
+        }
+    }
+    append_trailer_copies(retained, fields, fields.size(), false);
     retained_budget = budget;
     return http_request_trailer_status::accepted;
 }
@@ -189,7 +194,7 @@ template <typename field_type>
         if (!budget.add_field(name, value)) {
             return http_request_trailer_status::section_too_large;
         }
-        if (!detail::is_forbidden_http_request_trailer_name(name)) {
+        if (!is_forbidden_http_request_trailer_field_name(name)) {
             ++retained_count;
         }
     }
@@ -221,35 +226,7 @@ http_request_trailer_status http_request_trailers::append_received(std::span<con
         budget_ = budget;
         return http_request_trailer_status::accepted;
     }
-    const auto alias_offset = trailer_alias_offset(fields, fields_);
-    const auto count = fields.size();
-    const auto checkpoint = fields_.size();
-    detail::reserve_geometric(fields_, checkpoint + retained_count);
-    struct rollback_guard final {
-        std::vector<http_header>& retained_;
-        std::size_t checkpoint_;
-        bool active_{true};
-        ~rollback_guard() {
-            if (active_) {
-                retained_.erase(retained_.begin() + static_cast<std::ptrdiff_t>(checkpoint_), retained_.end());
-            }
-        }
-    } rollback{fields_, checkpoint};
-    if (alias_offset.has_value()) {
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto& field = fields_[*alias_offset + i];
-            if (!detail::is_forbidden_http_request_trailer_name(field.name())) {
-                fields_.emplace_back(field.name(), field.value());
-            }
-        }
-    } else {
-        for (const auto& field : fields) {
-            if (!detail::is_forbidden_http_request_trailer_name(field.name())) {
-                fields_.emplace_back(field.name(), field.value());
-            }
-        }
-    }
-    rollback.active_ = false;
+    append_trailer_copies(fields_, fields, retained_count, true);
     budget_ = budget;
     return http_request_trailer_status::accepted;
 }
@@ -265,7 +242,7 @@ http_request_trailer_status http_request_trailers::append_received_owned(std::ve
         return http_request_trailer_status::accepted;
     }
     std::erase_if(fields, [](const http_header& field) noexcept {
-        return detail::is_forbidden_http_request_trailer_name(field.name());
+        return is_forbidden_http_request_trailer_field_name(field.name());
     });
     if (fields_.empty()) {
         fields_ = std::move(fields);

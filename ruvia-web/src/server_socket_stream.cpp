@@ -103,34 +103,10 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
 
 template <std::size_t buffer_count>
 void start_byte_stream_write_after(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers, std::size_t written, server_byte_stream_completion completion) {
-    for (auto& buffer : buffers) {
-        if (written == 0) {
-            break;
-        }
-        if (written >= buffer.size()) {
-            written -= buffer.size();
-            buffer = {};
-        } else {
-            buffer += written;
-            written = 0;
-        }
-    }
     if (stream.is_tls()) {
-        auto& target = stream.tls();
-        const auto completion_executor = target.next_layer().immediate_executor();
-        if constexpr (buffer_count == 1) {
-            asio::async_write(target, buffers[0], asio::bind_immediate_executor(completion_executor, completion));
-        } else {
-            asio::async_write(target, buffers, asio::bind_immediate_executor(completion_executor, completion));
-        }
+        async_write_after(stream.tls(), buffers, written, completion);
     } else {
-        auto& target = stream.plain();
-        const auto completion_executor = target.immediate_executor();
-        if constexpr (buffer_count == 1) {
-            asio::async_write(target, buffers[0], asio::bind_immediate_executor(completion_executor, completion));
-        } else {
-            asio::async_write(target, buffers, asio::bind_immediate_executor(completion_executor, completion));
-        }
+        async_write_after(stream.plain(), buffers, written, completion);
     }
 }
 

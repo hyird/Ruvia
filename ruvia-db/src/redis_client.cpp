@@ -147,17 +147,8 @@ public:
     redis_client_state(const redis_client_state&) = delete;
     redis_client_state& operator=(const redis_client_state&) = delete;
 
-    void bind_stop() {
-        lifecycle_.bind_stop();
-    }
-    [[nodiscard]] task<void> connect(operation_options options) {
-        return lifecycle_.connect(std::move(options));
-    }
-    void request_close() noexcept {
-        lifecycle_.request_close();
-    }
-    [[nodiscard]] task<void> shutdown() {
-        return lifecycle_.shutdown();
+    [[nodiscard]] client_lifecycle<redis_client_state>& lifecycle() noexcept {
+        return lifecycle_;
     }
     [[nodiscard]] redis_executor redis();
 
@@ -204,15 +195,15 @@ namespace ruvia {
 
 redis_client::redis_client(event_loop loop, const redis_config& config) :
     state_(std::make_shared<detail::redis_client_state>(std::move(loop), config)) {
-    state_->bind_stop();
+    state_->lifecycle().bind_stop();
 }
 
 redis_client::~redis_client() {
-    state_->request_close();
+    state_->lifecycle().request_close();
 }
 
 task<void> redis_client::connect(operation_options options) & {
-    return state_->connect(std::move(options));
+    return state_->lifecycle().connect(std::move(options));
 }
 
 redis_executor redis_client::redis() const& {
@@ -220,11 +211,11 @@ redis_executor redis_client::redis() const& {
 }
 
 void redis_client::request_stop() noexcept {
-    state_->request_close();
+    state_->lifecycle().request_close();
 }
 
 task<void> redis_client::shutdown() & {
-    return state_->shutdown();
+    return state_->lifecycle().shutdown();
 }
 
 const worker_ref& redis_client::worker() const& noexcept {

@@ -216,8 +216,8 @@ public:
             }
             mark_query(current.query_);
         }
-        node_count_ = number(nodes_, s.nodes_.size());
-        query_count_ = number(queries_, s.queries_.size());
+        number(nodes_, s.nodes_.size());
+        number(queries_, s.queries_.size());
     }
 
     // The copy's index for a source index, or no_db_node if unreachable.
@@ -226,12 +226,6 @@ public:
     }
     [[nodiscard]] std::size_t query(std::size_t index) const noexcept {
         return index == no_db_node ? no_db_node : queries_[index];
-    }
-    [[nodiscard]] std::size_t node_count() const noexcept {
-        return node_count_;
-    }
-    [[nodiscard]] std::size_t query_count() const noexcept {
-        return query_count_;
     }
 
 private:
@@ -258,21 +252,18 @@ private:
         mark_node(source_value.expression_);
         mark_query(source_value.query_);
     }
-    [[nodiscard]] static std::size_t number(node_index_map& map, std::size_t count) noexcept {
+    static void number(node_index_map& map, std::size_t count) noexcept {
         std::size_t next = 0;
         for (std::size_t index = 0; index < count; ++index) {
             if (map[index] != no_db_node) {
                 map[index] = next++;
             }
         }
-        return next;
     }
 
     node_index_map nodes_;
     node_index_map queries_;
     std::vector<std::size_t> pending_;
-    std::size_t node_count_{0};
-    std::size_t query_count_{0};
 };
 
 struct qualified_expression_importer final {
@@ -485,12 +476,9 @@ struct db_expr_tree final {
     db_expr_tree() = default;
 
     db_expr_tree(const db_expr_tree& other) :
+        nodes_(other.nodes_),
         table_(other.table_),
         root_(other.root_) {
-        nodes_.reserve(other.nodes_.size());
-        for (const auto& node : other.nodes_) {
-            nodes_.emplace_back(node);
-        }
         queries_.reserve(other.queries_.size());
         for (const auto& query : other.queries_) {
             queries_.push_back(query.clone());

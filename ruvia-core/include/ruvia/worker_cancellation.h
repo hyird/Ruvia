@@ -203,7 +203,7 @@ public:
 private:
     static target_type& require_target(const std::shared_ptr<target_type>& target) {
         if (!target) {
-            throw std::logic_error("worker cancellation registration requires a valid target");
+            throw std::invalid_argument("worker cancellation registration requires a valid target");
         }
         return *target;
     }
@@ -212,7 +212,7 @@ private:
             throw std::logic_error("worker cancellation registration must run on its bound worker");
         }
         if (operation_id == 0) {
-            throw std::logic_error("worker cancellation operation id must be non-zero");
+            throw std::invalid_argument("worker cancellation operation id must be non-zero");
         }
         return operation_id;
     }

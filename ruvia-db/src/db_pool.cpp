@@ -56,17 +56,13 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     return worker_value;
 }
 
-[[noreturn]] void rethrow_db_wait_failure(db_driver driver, std::exception_ptr failure) {
+[[noreturn]] void rethrow_db_wait_failure(db_driver driver, const std::exception_ptr& failure) {
     try {
-        std::rethrow_exception(std::move(failure));
+        std::rethrow_exception(failure);
     } catch (const db_error&) {
-        throw;
-    } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::system_error& error) {
         throw db_error(backend_error_code::io_error, driver, system_error_text(error), error.code().value());
-    } catch (const std::exception& error) {
-        throw db_error(backend_error_code::io_error, driver, error.what());
     }
 }
 
@@ -388,7 +384,7 @@ void db_pool<driver_type>::retire_dead_idle_connection(std::size_t index) noexce
 
 template <typename driver_type>
 std::optional<std::uint64_t> db_pool<driver_type>::oldest_exclusive_arrival() const noexcept {
-    for (const auto* waiting = oldest_exclusive_; waiting != nullptr; waiting = waiting->next_) {
+    for (const auto* waiting = exclusive_waits_.front(); waiting != nullptr; waiting = waiting->next_) {
         if (!waiting->stop_.stop_requested()) {
             return waiting->arrival_;
         }
@@ -406,39 +402,16 @@ db_pool<driver_type>::exclusive_wait::exclusive_wait(db_pool& pool, const stop_t
 
 template <typename driver_type>
 void db_pool<driver_type>::exclusive_wait::enter() noexcept {
-    if (linked_) {
-        return;
+    if (!queued_) {
+        pool_.exclusive_waits_.push_back(*this);
     }
-    previous_ = pool_.newest_exclusive_;
-    next_ = nullptr;
-    if (previous_ != nullptr) {
-        previous_->next_ = this;
-    } else {
-        pool_.oldest_exclusive_ = this;
-    }
-    pool_.newest_exclusive_ = this;
-    linked_ = true;
 }
 
 template <typename driver_type>
 void db_pool<driver_type>::exclusive_wait::leave() noexcept {
-    if (!linked_) {
-        return;
+    if (pool_.exclusive_waits_.remove(*this)) {
+        pool_.state_.exclusive_waiter_left();
     }
-    linked_ = false;
-    if (previous_ != nullptr) {
-        previous_->next_ = next_;
-    } else {
-        pool_.oldest_exclusive_ = next_;
-    }
-    if (next_ != nullptr) {
-        next_->previous_ = previous_;
-    } else {
-        pool_.newest_exclusive_ = previous_;
-    }
-    previous_ = nullptr;
-    next_ = nullptr;
-    pool_.state_.exclusive_waiter_left();
 }
 
 template <typename driver_type>

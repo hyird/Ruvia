@@ -120,19 +120,12 @@ const worker_dispatcher* current_worker_dispatcher() noexcept {
     return g_current_worker;
 }
 
-worker_id_type next_worker_dispatcher_id() noexcept {
-    return g_next_worker_id.fetch_add(1, std::memory_order_relaxed);
-}
-
 worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
     timer_(std::make_unique<asio::steady_timer>(io_context)),
     capacity_(checked_queue_capacity(capacity)),
     blocking_pool_(pool),
-    nodes_(),
-    worker_id_(next_worker_dispatcher_id()),
-    timers_(),
-    timer_slots_() {
+    worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)) {
     // At most `capacity_` nodes are pending (reserved or ready) and at most
     // `capacity_` belong to the batch drain() is running, since a batch is
     // the ready list it spliced. Twice the capacity therefore keeps the

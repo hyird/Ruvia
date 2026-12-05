@@ -360,11 +360,11 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
 
 namespace {
 
-[[nodiscard]] http_request make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
+[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
     const auto method_view = method.view();
     const auto target_text = target.view();
     if (!is_valid_http_method_token(method_view)) {
-        throw make_http_protocol_error(http_parse_error::invalid_request_line);
+        return tl::unexpected(http_parse_error::invalid_request_line);
     }
     auto request = http_request_access::make();
     http_request_access::set_method(request, method_view);
@@ -373,28 +373,28 @@ namespace {
 
     const bool binary_framing = protocol_version == http_protocol_version::http2 || protocol_version == http_protocol_version::http3;
     if (!explicit_protocol.empty() && (!binary_framing || request.known_method() != http_known_method::connect || !is_valid_http_header_name(explicit_protocol.view()))) {
-        throw make_http_protocol_error(http_parse_error::invalid_request_line);
+        return tl::unexpected(http_parse_error::invalid_request_line);
     }
 
     http_request_target_view target_view;
     if (!explicit_protocol.empty()) {
         if (!detail::split_origin_form_target(target_text, target_view.path_, target_view.query_, target_policy)) {
-            throw make_http_protocol_error(http_parse_error::invalid_request_target);
+            return tl::unexpected(http_parse_error::invalid_request_target);
         }
         target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
     } else if (!parse_request_target(request.known_method(), target_text, target_view, target_policy)) {
-        throw make_http_protocol_error(http_parse_error::invalid_request_target);
+        return tl::unexpected(http_parse_error::invalid_request_target);
     }
     if (!explicit_scheme.empty()) {
         if (!detail::is_valid_uri_scheme(explicit_scheme.view())) {
-            throw make_http_protocol_error(http_parse_error::invalid_request_target);
+            return tl::unexpected(http_parse_error::invalid_request_target);
         }
         target_view.scheme_ = explicit_scheme.view();
     }
     if (!explicit_authority.empty()) {
         const bool http_or_default_scheme = target_view.scheme_.empty() || http_ascii_equals_ignore_case(target_view.scheme_, "http") || http_ascii_equals_ignore_case(target_view.scheme_, "https");
         if (http_or_default_scheme ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
-            throw make_http_protocol_error(http_parse_error::invalid_host);
+            return tl::unexpected(http_parse_error::invalid_host);
         }
         target_view.authority_ = explicit_authority.view();
     }
@@ -413,20 +413,20 @@ namespace {
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& header = headers[i];
         if (!is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value())) {
-            throw make_http_protocol_error(http_parse_error::invalid_header);
+            return tl::unexpected(http_parse_error::invalid_header);
         }
         if (!budget.add_field(header.name(), header.value())) {
-            throw make_http_protocol_error(http_parse_error::header_too_large);
+            return tl::unexpected(http_parse_error::header_too_large);
         }
         const auto kind = detail::classify_http_field(header.name());
         if (i < inline_kind_capacity) {
             inline_kinds[i] = kind;
         }
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
-            throw make_http_protocol_error(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
+            return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
         if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, http_trim_ows(header.value()), detail::http_uri_scheme_default_port(target_view.scheme_))) {
-            throw make_http_protocol_error(http_parse_error::invalid_host);
+            return tl::unexpected(http_parse_error::invalid_host);
         }
     }
 
@@ -442,7 +442,7 @@ namespace {
             field = http_header_view{field.name(), target_view.authority_};
         }
         if (!http_request_access::add_header(request, field, kind)) {
-            throw make_http_protocol_error(http_parse_error::header_too_large);
+            return tl::unexpected(http_parse_error::header_too_large);
         }
     }
     http_request_access::set_body(request, body.view());
@@ -451,11 +451,11 @@ namespace {
 
 }  // namespace
 
-http_request make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers, borrowed_span<std::byte> body) {
+tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers, borrowed_span<std::byte> body) {
     return make_http_request_impl(method, target, http_protocol_version::http11, {}, {}, {}, headers.span(), body);
 }
 
-http_request make_http_request(const http_request_options& options) {
+tl::expected<http_request, http_parse_error> make_http_request(const http_request_options& options) {
     return make_http_request_impl(options.method_, options.target_, options.protocol_version_, options.scheme_, options.authority_, options.protocol_, options.headers_.view(), options.body_, options.request_target_policy_);
 }
 

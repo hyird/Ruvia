@@ -388,7 +388,7 @@ bool http1_chunked_body_decoder::publish_trailers(std::string_view trailers) {
     // merged (RFC 9112 section 7.1.2), so framing validity depends only on
     // field syntax and the section budget.
     const auto discarded = [message = trailer_message_](std::string_view name) noexcept {
-        return message == http1_trailer_message::request ? detail::is_forbidden_http_request_trailer_name(name) : detail::is_forbidden_response_trailer_name(name);
+        return message == http1_trailer_message::request ? is_forbidden_http_request_trailer_field_name(name) : is_forbidden_http_response_trailer_field_name(name);
     };
     std::string unfolded;
     const auto publish = [this, &discarded, &unfolded](std::string_view name, std::string_view value) {

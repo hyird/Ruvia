@@ -460,12 +460,10 @@ struct blocking_pool_access final {
     [[nodiscard]] static post_status post_factory(blocking_pool& pool, move_only_function<move_only_function<void()>()> factory);
 };
 
-// A completed payload always holds a value or an error.
+// A delivered payload already holds its value, its non-null error, or its
+// rejection status.
 template <typename t_type>
 [[nodiscard]] blocking_result<t_type> completed_blocking_result(blocking_payload<t_type>&& payload_value) {
-    if (auto* const err = std::get_if<1>(&payload_value.outcome_)) {
-        return blocking_result<t_type>::from_error(std::move(*err));
-    }
     return blocking_result<t_type>(std::move(payload_value));
 }
 
@@ -582,14 +580,7 @@ template <blocking_callable fn_type>
     }
     if (waited->has_value()) {
         try {
-            auto payload_value = std::move(*waited).take_value();
-            if (auto* const err = std::get_if<1>(&payload_value.outcome_)) {
-                co_return outcome_type::from_error(std::move(*err));
-            }
-            if (const auto* const rejected_status = std::get_if<2>(&payload_value.outcome_)) {
-                co_return outcome_type::from_status(*rejected_status);
-            }
-            co_return completed_blocking_result(std::move(payload_value));
+            co_return completed_blocking_result(std::move(*waited).take_value());
         } catch (...) {
             co_return outcome_type::from_error(std::current_exception());
         }

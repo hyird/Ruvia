@@ -110,11 +110,22 @@ public:
     }
 
     [[nodiscard]] task<void> connect(operation_options options) {
-        return connect_transport(std::move(options));
-    }
-
-    [[nodiscard]] std::string_view alpn() noexcept {
-        return transport_.alpn();
+        operation_deadline timeout(override_operation_options({.timeout_ = connect_timeout_}, options).timeout_);
+        worker_cancellation_registration cancellation(cancellation_, connect_id_);
+        cancellation.arm(options.stop_token_);
+        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
+        if (tls_config_.mode_ != client_tls_mode::disabled) {
+            auto prepared = co_await prepare_client_tls_config(worker_, tls_config_, linked.options());
+            if (transport_.abort_reason() != client_abort_reason::none) {
+                throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = transport_.abort_reason()});
+            }
+            configure_client_tls_context(*tls_context_.native_handle(), prepared);
+            tls_config_ = std::move(prepared);
+        }
+        const auto result = co_await transport_.connect(timeout);
+        if (!result.ok()) {
+            throw_transport_error(result);
+        }
     }
 
     void close_now() noexcept {
@@ -136,24 +147,6 @@ public:
 
 private:
     friend class tcp_client_state;
-    [[nodiscard]] task<void> connect_transport(operation_options options) {
-        operation_deadline timeout(override_operation_options({.timeout_ = connect_timeout_}, options).timeout_);
-        worker_cancellation_registration cancellation(cancellation_, connect_id_);
-        cancellation.arm(options.stop_token_);
-        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
-        if (tls_config_.mode_ != client_tls_mode::disabled) {
-            auto prepared = co_await prepare_client_tls_config(worker_, tls_config_, linked.options());
-            if (transport_.abort_reason() != client_abort_reason::none) {
-                throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = transport_.abort_reason()});
-            }
-            configure_client_tls_context(*tls_context_.native_handle(), prepared);
-            tls_config_ = std::move(prepared);
-        }
-        const auto result = co_await transport_.connect(timeout);
-        if (!result.ok()) {
-            throw_transport_error(result);
-        }
-    }
 
     std::string host_;
     std::vector<unsigned char> alpn_;
@@ -193,7 +186,7 @@ public:
     }
     [[nodiscard]] std::string_view alpn() {
         lifecycle_.require_ready();
-        return backend_.alpn();
+        return backend_.transport_.alpn();
     }
     [[nodiscard]] ip_endpoint local_endpoint() {
         lifecycle_.require_ready();

@@ -344,16 +344,6 @@ public:
         return stopped_ || termination_.terminated();
     }
 
-    [[nodiscard]] stop_token terminal_stop_token() {
-        if (!stop_source_) {
-            stop_source_.emplace();
-        }
-        if (stopped()) {
-            stop_source_->request_stop();
-        }
-        return stop_source_->token();
-    }
-
     [[nodiscard]] const stop_token& combined_stop_token(const stop_token& base_token) noexcept {
         if (!combined_token_) {
             try {

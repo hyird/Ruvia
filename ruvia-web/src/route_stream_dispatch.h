@@ -626,7 +626,7 @@ struct tunnel_upgrade_session_operation final {
             transport->abort();
             throw;
         }
-        session_->watch_idle(scanner_entry_, config_.idle_timeout_);
+        session_->core().watch_idle(scanner_entry_, config_.idle_timeout_);
         // A synchronous commit leaves no co_await in this instantiation;
         // co_return keeps the body a coroutine for every transport.
         co_return;
@@ -684,7 +684,7 @@ struct tunnel_upgrade_session_operation final {
             // exactly as the route handler's stack facade does.
             websocket_.reset();
             if (websocket_session_) {
-                co_await finish_websocket_session(*websocket_session_, failure, options_.connection_failure_, services_.remote_address());
+                co_await finish_websocket_session(websocket_session_->core(), failure, options_.connection_failure_, services_.remote_address());
             } else if (failure) {
                 std::rethrow_exception(failure);
             }
@@ -697,7 +697,7 @@ struct tunnel_upgrade_session_operation final {
     }
 
     [[nodiscard]] task<void> operator()(session_type& session_value, std::exception_ptr failure) const {
-        return finish_tunnel_session(session_value, std::move(failure), options_.connection_failure_, services_.remote_address(), scanner_entry_, config_.peer_transport_fin_timeout_);
+        return finish_tunnel_session(session_value.core(), std::move(failure), options_.connection_failure_, services_.remote_address(), scanner_entry_, config_.peer_transport_fin_timeout_);
     }
 };
 
@@ -757,7 +757,7 @@ struct websocket_upgrade_session_operation final {
     }
 
     [[nodiscard]] task<void> operator()(session_type& session_value, std::exception_ptr failure) const {
-        return finish_websocket_session(session_value, std::move(failure), options_.connection_failure_, services_.remote_address());
+        return finish_websocket_session(session_value.core(), std::move(failure), options_.connection_failure_, services_.remote_address());
     }
 };
 

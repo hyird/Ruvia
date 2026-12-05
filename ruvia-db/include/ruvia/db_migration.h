@@ -62,14 +62,6 @@ public:
         sql_(std::move(options.sql_)),
         atomicity_(options.atomicity_) {}
 
-    db_migration(const db_migration& other) :
-        id_(other.id_),
-        sql_(other.sql_),
-        atomicity_(other.atomicity_) {}
-    db_migration(db_migration&&) noexcept = default;
-    db_migration& operator=(const db_migration&) = default;
-    db_migration& operator=(db_migration&&) noexcept = default;
-
     [[nodiscard]] std::string_view id() const& noexcept RUVIA_LIFETIMEBOUND {
         return id_;
     }

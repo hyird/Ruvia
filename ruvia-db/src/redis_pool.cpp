@@ -216,38 +216,15 @@ public:
     }
 
     void enter() noexcept {
-        if (linked_) {
-            return;
+        if (!queued_) {
+            pool_.exclusive_waits_.push_back(*this);
         }
-        previous_ = pool_.newest_exclusive_;
-        next_ = nullptr;
-        if (previous_ != nullptr) {
-            previous_->next_ = this;
-        } else {
-            pool_.oldest_exclusive_ = this;
-        }
-        pool_.newest_exclusive_ = this;
-        linked_ = true;
     }
 
     void leave() noexcept {
-        if (!linked_) {
-            return;
+        if (pool_.exclusive_waits_.remove(*this)) {
+            pool_.dispatch_shareable();
         }
-        linked_ = false;
-        if (previous_ != nullptr) {
-            previous_->next_ = next_;
-        } else {
-            pool_.oldest_exclusive_ = next_;
-        }
-        if (next_ != nullptr) {
-            next_->previous_ = previous_;
-        } else {
-            pool_.newest_exclusive_ = previous_;
-        }
-        previous_ = nullptr;
-        next_ = nullptr;
-        pool_.dispatch_shareable();
     }
 
     static void on_leave(void* context) noexcept {
@@ -259,7 +236,7 @@ public:
     std::uint64_t arrival_;
     exclusive_wait* previous_{nullptr};
     exclusive_wait* next_{nullptr};
-    bool linked_{false};
+    bool queued_{false};
 };
 
 class redis_pool::exclusive_acquire final {
@@ -491,7 +468,7 @@ task<redis_value> redis_pool::execute_exclusive_wire(std::string wire, operation
 }
 
 std::optional<std::uint64_t> redis_pool::oldest_exclusive_arrival() const noexcept {
-    for (const auto* waiting = oldest_exclusive_; waiting != nullptr; waiting = waiting->next_) {
+    for (const auto* waiting = exclusive_waits_.front(); waiting != nullptr; waiting = waiting->next_) {
         if (!waiting->stop_.stop_requested()) {
             return waiting->arrival_;
         }

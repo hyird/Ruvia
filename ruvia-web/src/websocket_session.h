@@ -458,49 +458,6 @@ public:
         }
     }
 
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {}) {
-        return core_.read(std::move(options));
-    }
-    [[nodiscard]] task<void> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options) {
-        return core_.write(opcode, payload, compress, extent, std::move(options));
-    }
-    [[nodiscard]] task<void> close(::ruvia::websocket_close_options options = {}, operation_options operation = {}) {
-        return core_.close(options, std::move(operation));
-    }
-    void abort() noexcept {
-        core_.abort();
-    }
-    void heartbeat_tick(std::int64_t now) noexcept {
-        core_.heartbeat_tick(now);
-    }
-    [[nodiscard]] bool liveness_active() const noexcept {
-        return core_.liveness_active();
-    }
-
-    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return core_.worker();
-    }
-    const worker_ref& worker() const&& = delete;
-
-    [[nodiscard]] std::string_view subprotocol() const& noexcept RUVIA_LIFETIMEBOUND {
-        return core_.subprotocol();
-    }
-    std::string_view subprotocol() const&& = delete;
-
-    [[nodiscard]] std::optional<std::uint16_t> peer_close_code() const noexcept {
-        return core_.peer_close_code();
-    }
-
-    [[nodiscard]] std::string_view peer_close_reason() const& noexcept RUVIA_LIFETIMEBOUND {
-        return core_.peer_close_reason();
-    }
-    std::string_view peer_close_reason() const&& = delete;
-
-    [[nodiscard]] const websocket_connection& protocol() const& noexcept RUVIA_LIFETIMEBOUND {
-        return core_.protocol();
-    }
-    const websocket_connection& protocol() const&& = delete;
-
     [[nodiscard]] stream_type& transport() & noexcept RUVIA_LIFETIMEBOUND {
         return transport_.underlying();
     }
@@ -510,13 +467,6 @@ public:
         return core_;
     }
     websocket_session_core& core() && = delete;
-
-    [[nodiscard]] task<void> detach_and_drain_writes() {
-        return core_.detach_and_drain_writes();
-    }
-    [[nodiscard]] std::exception_ptr take_background_failure() noexcept {
-        return core_.take_background_failure();
-    }
 
 private:
     // Declared before core_ so the transport remains alive while core_
@@ -529,18 +479,9 @@ private:
 
 template <typename connection_type>
 [[nodiscard]] websocket make_websocket_facade(connection_type& connection) {
-    if constexpr (std::is_same_v<connection_type, websocket_session_core>) {
-        return websocket(create_websocket_state(connection));
-    } else {
-        return websocket(create_websocket_state(connection.core()));
-    }
+    return websocket(create_websocket_state(connection.core()));
 }
 
-[[nodiscard]] task<void> finish_websocket_session_core(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address);
-
-template <typename stream_type>
-[[nodiscard]] task<void> finish_websocket_session(websocket_session_connection<stream_type>& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
-    return finish_websocket_session_core(connection.core(), std::move(exception), connection_failure, remote_address);
-}
+[[nodiscard]] task<void> finish_websocket_session(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address);
 
 }  // namespace ruvia::detail

@@ -137,6 +137,12 @@ struct event_loop_pool::impl_type final {
         return failure;
     }
 
+    [[nodiscard]] bool on_loop_worker() const noexcept {
+        return std::ranges::any_of(loops_, [](const auto& loop) {
+            return loop->worker_.is_current();
+        });
+    }
+
     std::shared_ptr<blocking_pool> owned_blocking_pool_;
     std::vector<std::shared_ptr<detail::event_loop_state>> loops_;
     worker_group group_;
@@ -154,9 +160,7 @@ event_loop_pool::event_loop_pool(event_loop_pool_options options) :
 }
 
 event_loop_pool::~event_loop_pool() {
-    if (std::ranges::any_of(impl_->loops_, [](const auto& loop) {
-        return loop->worker_.is_current();
-    })) {
+    if (impl_->on_loop_worker()) {
         std::terminate();
     }
     impl_->request_stop();
@@ -186,9 +190,7 @@ void event_loop_pool::request_stop() noexcept {
 }
 
 void event_loop_pool::join() {
-    if (std::ranges::any_of(impl_->loops_, [](const auto& loop) {
-        return loop->worker_.is_current();
-    })) {
+    if (impl_->on_loop_worker()) {
         throw std::logic_error("cannot join an event loop pool from one of its workers");
     }
     impl_->request_stop();
@@ -236,20 +238,6 @@ event_loop event_loop_pool::loop_for(std::string_view key) const noexcept {
     return loop_for(worker_selection_hash(key));
 }
 
-namespace {
-
-// Routes through the loop while it is alive, or to the unhandled-failure
-// diagnostic under `context` once it has retired.
-void report_through_loop(const std::weak_ptr<detail::event_loop_state>& loop, std::exception_ptr failure, const char* context) noexcept {
-    if (const auto state_value = loop.lock()) {
-        state_value->route_failure(std::move(failure), context);
-        return;
-    }
-    report_unhandled_failure(context, std::move(failure));
-}
-
-}  // namespace
-
 namespace detail {
 
 class external_context_attachment_service final : public asio::execution_context::service {
@@ -290,7 +278,6 @@ public:
             abandoned = std::move(state_);
             claimed_ = false;
         }
-        abandoned.reset();
     }
 
 private:
@@ -636,7 +623,11 @@ void event_loop_state::finalize_stop() noexcept {
 }
 
 void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::exception_ptr failure) noexcept {
-    report_through_loop(loop, std::move(failure), "unobserved event-loop root task");
+    if (const auto state_value = loop.lock()) {
+        state_value->route_failure(std::move(failure), "unobserved event-loop root task");
+        return;
+    }
+    report_unhandled_failure("unobserved event-loop root task", std::move(failure));
 }
 
 }  // namespace detail
@@ -684,11 +675,11 @@ namespace detail {
 
 struct event_loop_access final {
     static detail::event_loop_state& require_attached(const event_loop& loop) {
-        if (!loop.state_ || !loop.state_->worker_.valid()) {
-            if (loop.state_) {
-                throw std::logic_error("event loop execution context is detached");
-            }
+        if (!loop.state_) {
             throw std::logic_error("cannot access a default-constructed event loop");
+        }
+        if (!loop.state_->worker_.valid()) {
+            throw std::logic_error("event loop execution context is detached");
         }
         return *loop.state_;
     }
@@ -747,12 +738,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
 
         explicit cleanup_control(std::shared_ptr<detail::event_loop_state> state_value) noexcept :
             state_(std::move(state_value)) {}
-        cleanup_control(const cleanup_control&) = delete;
-        cleanup_control& operator=(const cleanup_control&) = delete;
-        cleanup_control(cleanup_control&& other) noexcept :
-            state_(std::move(other.state_)),
-            task_(std::move(other.task_)) {}
-        cleanup_control& operator=(cleanup_control&&) = delete;
+        cleanup_control(cleanup_control&&) noexcept = default;
         ~cleanup_control() {
             if (state_) {
                 task_ = nullptr;
@@ -793,9 +779,6 @@ event_loop_attachment::event_loop_attachment(asio::io_context& io_context, event
 event_loop_attachment::~event_loop_attachment() {
     request_stop();
 }
-
-event_loop_attachment::event_loop_attachment(event_loop_attachment&& other) noexcept :
-    state_(std::move(other.state_)) {}
 
 bool event_loop_attachment::valid() const noexcept {
     return state_ != nullptr && state_->worker_.valid();

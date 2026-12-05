@@ -341,24 +341,6 @@ public:
     [[nodiscard]] http_tunnel& tunnel() noexcept {
         return facade_;
     }
-    void abort(bool malformed = false) noexcept {
-        core_.abort(malformed);
-    }
-    [[nodiscard]] task<void> finish(operation_options operation = {}) {
-        return core_.finish(std::move(operation));
-    }
-    [[nodiscard]] bool aborted() const noexcept {
-        return core_.aborted();
-    }
-    void watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
-        core_.watch_idle(scanner, timeout);
-    }
-    [[nodiscard]] task<void> drain() {
-        return core_.drain();
-    }
-    [[nodiscard]] operation_scope::join_operation join() {
-        return core_.join();
-    }
     [[nodiscard]] http_tunnel_session_core& core() & noexcept RUVIA_LIFETIMEBOUND {
         return core_;
     }
@@ -371,11 +353,6 @@ private:
     http_tunnel facade_;
 };
 
-[[nodiscard]] task<void> finish_tunnel_session_core(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout);
-
-template <typename transport_type>
-[[nodiscard]] task<void> finish_tunnel_session(http_tunnel_session<transport_type>& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
-    return finish_tunnel_session_core(session_value.core(), std::move(failure), sink_value, remote, scanner, timeout);
-}
+[[nodiscard]] task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout);
 
 }  // namespace ruvia::detail

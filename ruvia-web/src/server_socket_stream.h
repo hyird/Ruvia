@@ -14,6 +14,7 @@
 
 #include <asio/associator.hpp>
 #include <asio/bind_cancellation_slot.hpp>
+#include <asio/bind_immediate_executor.hpp>
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <asio/error.hpp>
@@ -22,6 +23,7 @@
 #include <asio/post.hpp>
 #include <asio/require.hpp>
 #include <asio/ssl/stream.hpp>
+#include <asio/write.hpp>
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
@@ -557,6 +559,39 @@ private:
     std::coroutine_handle<> continuation_{};
     suspend_race_state<asio_completion<std::size_t>> state_;
 };
+
+// Initiates the async_write of what follows the first `written` bytes.
+// The native stream reports each transfer's progress. A transfer that
+// completes within its initiation continues inline under the stream's
+// cooperative budget and nesting bound, rather than taking a turn of the
+// worker queue; TLS reaches the socket through the same stream.
+template <typename stream_type, std::size_t buffer_count, typename handler_type>
+void async_write_after(stream_type& stream, std::array<asio::const_buffer, buffer_count> buffers, std::size_t written, handler_type&& handler) {
+    for (auto& buffer : buffers) {
+        if (written == 0) {
+            break;
+        }
+        if (written >= buffer.size()) {
+            written -= buffer.size();
+            buffer = {};
+        } else {
+            buffer += written;
+            written = 0;
+        }
+    }
+    const auto completion_executor = [&stream] {
+        if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>) {
+            return stream.immediate_executor();
+        } else {
+            return stream.next_layer().immediate_executor();
+        }
+    }();
+    if constexpr (buffer_count == 1) {
+        asio::async_write(stream, buffers[0], asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
+    } else {
+        asio::async_write(stream, buffers, asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
+    }
+}
 
 // Lightweight non-owning byte-stream handle over either a plain accepted TCP
 // stream or a server TLS stream. Compiles Asio read/write initiations once in

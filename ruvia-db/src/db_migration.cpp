@@ -437,7 +437,7 @@ public:
         if (failure != nullptr) {
             std::rethrow_exception(failure);
         }
-        co_return std::move(report);
+        co_return report;
     }
 
 private:

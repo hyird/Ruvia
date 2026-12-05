@@ -441,7 +441,8 @@ std::string_view format_rate_limit_address_key(const ip_address& address, std::s
 }
 
 std::string_view format_rate_limit_address_key(std::string_view address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    return detail::rate_limit_key_for(address, buffer);
+    const auto parsed = ip_address::try_parse(address);
+    return parsed ? detail::rate_limit_key_for(*parsed, buffer) : address;
 }
 
 // A refusal reports Remaining 0: the refusal itself shows the estimate has no

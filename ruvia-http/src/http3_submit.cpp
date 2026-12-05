@@ -297,9 +297,7 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
 }
 
 http_submit_status http3_connection::impl::submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
-    detail::binary_field_section_size budget(outbound_field_limit());
-    detail::request_field_state fields(detail::request_field_framing::binary);
-    if (!is_valid_http_connect_authority(authority) || !budget.add(":method", "CONNECT") || !budget.add(":authority", authority) || !detail::http_binary_are_valid_outbound_request_headers(authority, 0, headers, false, false, budget, fields, source)) {
+    if (!detail::http_binary_is_valid_outbound_connect_request(authority, headers, source, outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};
@@ -545,11 +543,8 @@ http_finish_status http3_connection::finish_request(http_stream_id stream_id, st
         return validated.error();
     }
     auto* stream = *validated;
-    detail::binary_field_section_size budget(impl_->outbound_field_limit());
-    for (const auto& field : trailers) {
-        if (!detail::http_binary_is_valid_outbound_regular_header(field.name(), field.value()) || detail::is_forbidden_http_request_trailer_name(field.name()) || !budget.add(field.name(), field.value())) {
-            return http_finish_status::invalid_message;
-        }
+    if (!detail::http_binary_are_valid_outbound_request_trailers(trailers, impl_->outbound_field_limit())) {
+        return http_finish_status::invalid_message;
     }
     impl::field_release_guard guard{impl_->fields_};
     impl_->fields_.clear();
@@ -654,11 +649,8 @@ http_finish_status http3_connection::finish_response(http_stream_id stream_id, c
     }
     auto* stream = *validated;
     const auto fields = trailers.fields();
-    detail::binary_field_section_size budget(impl_->outbound_field_limit());
-    for (const auto& field : fields) {
-        if (!budget.add(field.name(), field.value())) {
-            return http_finish_status::invalid_message;
-        }
+    if (!detail::http_binary_fields_fit(fields, impl_->outbound_field_limit())) {
+        return http_finish_status::invalid_message;
     }
     impl::field_release_guard guard{impl_->fields_};
     impl_->fields_.clear();

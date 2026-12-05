@@ -28,6 +28,7 @@
 #include "context_access.h"
 #include "document_root_publisher.h"
 #include "inbound_buffer_ops.h"
+#include "operation_steps.h"
 #include "rate_limit.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
@@ -102,11 +103,7 @@ public:
     task<std::string_view> read_all(operation_options operation) {
         const operation_steps steps(std::move(operation));
         for (;;) {
-            auto step = steps.try_next();
-            if (!step.has_value()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
-            }
-            auto chunk = co_await read(std::move(*step));
+            auto chunk = co_await read(detail::next_step_or_timeout(steps, "request body read"));
             if (!chunk) {
                 break;
             }
@@ -117,14 +114,7 @@ public:
 
     task<void> discard(operation_options operation) {
         const operation_steps steps(std::move(operation));
-        for (;;) {
-            auto step = steps.try_next();
-            if (!step.has_value()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
-            }
-            if (!co_await read(std::move(*step))) {
-                break;
-            }
+        while (co_await read(detail::next_step_or_timeout(steps, "request body read"))) {
         }
     }
 

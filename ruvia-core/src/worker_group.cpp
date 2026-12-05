@@ -13,8 +13,6 @@
 
 namespace ruvia {
 
-worker_group::worker_group() = default;
-
 worker_group::~worker_group() {
     for (auto* member : members_) {
         member->unbind_group(*this);

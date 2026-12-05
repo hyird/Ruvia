@@ -3,8 +3,8 @@
 
 #include "ruvia/db_executor.h"
 
+#include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -49,13 +49,18 @@ template <bool exec_statement>
     });
 }
 
-[[nodiscard]] constexpr bool has_sql_non_whitespace(std::string_view sql) noexcept {
-    for (const auto character : sql) {
-        if (!detail::is_sql_whitespace(character)) {
-            return true;
+// Calls `fn` with the runner's target; a borrowed transaction is dereferenced.
+template <typename variant_type, typename fn_type>
+decltype(auto) visit_runner_target(const variant_type& target, fn_type&& fn) {
+    return std::visit(
+        [&](const auto& value) -> decltype(auto) {
+        if constexpr (std::is_pointer_v<std::remove_cvref_t<decltype(value)>>) {
+            return fn(*value);
+        } else {
+            return fn(value);
         }
-    }
-    return false;
+    },
+        target);
 }
 
 }  // namespace
@@ -273,70 +278,34 @@ db_statement_runner::db_statement_runner(const db_transaction_operations& transa
     target_(std::in_place_type<db_transaction_operations>, transaction) {}
 
 db_driver db_statement_runner::query_driver() const {
-    return std::visit(
-        [](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->query_driver();
-        } else {
-            return target.query_driver();
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [](auto& target) {
+        return target.query_driver();
+    });
 }
 
 task<db_rows> db_statement_runner::query(const db_query& query) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->query(query);
-        } else {
-            return target.query(query);
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        return target.query(query);
+    });
 }
 
 task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->execute(query);
-        } else {
-            return target.execute(query);
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        return target.execute(query);
+    });
 }
 
 task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            target->registration_.require_active();
-            return target->start_execute(std::move(sql), {});
-        } else {
-            target.registration_.require_active();
-            return target.start_execute(std::move(sql), {});
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        target.registration_.require_active();
+        return target.start_execute(std::move(sql), {});
+    });
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_statement_runner::query_and_count(const db_query& query, const db_query& count) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->query_and_count(query, count);
-        } else {
-            return target.query_and_count(query, count);
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        return target.query_and_count(query, count);
+    });
 }
 
 void db_statement_runner::require_streamable() const {
@@ -348,60 +317,32 @@ void db_statement_runner::require_streamable() const {
 }
 
 task<db_stream_result> db_statement_runner::query_stream_prepared(std::string sql, std::vector<db_value> params) const {
-    const auto* executor = std::get_if<db_executor>(&target_);
-    if (executor == nullptr) {
-        throw std::logic_error("query streaming requires a pooled database executor");
-    }
-    executor->registration_.require_active();
-    auto& scope = executor->registration_.scope();
-    return executor->registration_.attach(db_executor::query_stream_prepared(executor->client_, std::move(sql), std::move(params), scope, executor->io_metrics_, executor->options_, executor->request_stop_));
+    require_streamable();
+    const auto& executor = std::get<db_executor>(target_);
+    auto& scope = executor.registration_.scope();
+    return executor.registration_.attach(db_executor::query_stream_prepared(executor.client_, std::move(sql), std::move(params), scope, executor.io_metrics_, executor.options_, executor.request_stop_));
 }
 
 task<db_rows> db_statement_runner::start_query_task(const db_query& query) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->query_task(query);
-        } else {
-            return target.query_task(query);
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        return target.query_task(query);
+    });
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_statement_runner::start_query_and_count_task(const db_query& query, const db_query& count) const {
-    return std::visit(
-        [&](const auto& target) {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->query_and_count_task(query, count);
-        } else {
-            return target.query_and_count_task(query, count);
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [&](auto& target) {
+        return target.query_and_count_task(query, count);
+    });
 }
 
 ::ruvia::operation_scope& db_statement_runner::operation_scope() const {
-    return std::visit(
-        [](const auto& target) -> ::ruvia::operation_scope& {
-        using target_type = std::remove_cvref_t<decltype(target)>;
-        if constexpr (std::same_as<target_type, db_transaction*>) {
-            return target->registration_.scope();
-        } else {
-            return target.registration_.scope();
-        }
-    },
-        target_);
+    return visit_runner_target(target_, [](auto& target) -> ::ruvia::operation_scope& {
+        return target.registration_.scope();
+    });
 }
 
-}  // namespace ruvia
-
-namespace ruvia {
-
 void validate_db_sql_text(std::string_view sql) {
-    if (!has_sql_non_whitespace(sql)) {
+    if (std::ranges::all_of(sql, detail::is_sql_whitespace)) {
         throw std::invalid_argument("SQL must not be empty");
     }
     if (sql.find('\0') != std::string_view::npos) {

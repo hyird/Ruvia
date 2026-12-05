@@ -216,8 +216,8 @@ public:
         }
         stop_registration.reset();
         self->stop_liveness_timer();
-        co_await self->connection_.detach_and_drain_writes();
-        if (const auto failure = self->connection_.take_background_failure()) {
+        co_await self->connection_.core().detach_and_drain_writes();
+        if (const auto failure = self->connection_.core().take_background_failure()) {
             report_unhandled_failure("WebSocket client session", failure);
         }
     }
@@ -250,7 +250,7 @@ private:
         return any ? std::optional(interval) : std::nullopt;
     }
     void arm_liveness_timer() noexcept {
-        if (liveness_stopped_ || !check_interval_.has_value() || !connection_.liveness_active()) {
+        if (liveness_stopped_ || !check_interval_.has_value() || !connection_.core().liveness_active()) {
             return;
         }
         try {
@@ -258,11 +258,11 @@ private:
                 if (outcome != worker_timer_status::expired || liveness_stopped_) {
                     return;
                 }
-                connection_.heartbeat_tick(steady_now_ms());
+                connection_.core().heartbeat_tick(steady_now_ms());
                 arm_liveness_timer();
             });
         } catch (...) {
-            connection_.abort();
+            connection_.core().abort();
         }
     }
     void stop_liveness_timer() noexcept {

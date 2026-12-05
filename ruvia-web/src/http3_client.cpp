@@ -190,14 +190,7 @@ public:
             ++owner_.borrowed_operations_;
         }
         ~operation_lease() {
-            --owner_.borrowed_operations_;
-            owner_.changed_.notify();
-            if (owner_.race_signal_) {
-                owner_.race_signal_->notify();
-            }
-            if (owner_.borrowed_operations_ == 0) {
-                owner_.pool_.connection_retired();
-            }
+            owner_.release_work(owner_.borrowed_operations_);
         }
         session& owner_;
     };
@@ -361,6 +354,18 @@ public:
         wake();
         if (race_signal_) {
             race_signal_->notify();
+        }
+    }
+    // One I/O task or borrowed operation ended: wake waiters, the address
+    // race, and the pool once the connection holds no work.
+    void release_work(std::size_t& count) {
+        --count;
+        changed_.notify();
+        if (race_signal_) {
+            race_signal_->notify();
+        }
+        if (count == 0) {
+            pool_.connection_retired();
         }
     }
     void begin_idle() noexcept {
@@ -706,15 +711,8 @@ public:
             session& owner_;
             http_client_response_state* response_;
             ~callback_guard() {
-                --owner_.borrowed_operations_;
                 response_->release_reference();
-                owner_.changed_.notify();
-                if (owner_.race_signal_) {
-                    owner_.race_signal_->notify();
-                }
-                if (owner_.borrowed_operations_ == 0) {
-                    owner_.pool_.connection_retired();
-                }
+                owner_.release_work(owner_.borrowed_operations_);
             }
         } guard{*this, response};
         std::exception_ptr failure;
@@ -881,14 +879,7 @@ public:
                 close();
             }
         }
-        --io_tasks_;
-        changed_.notify();
-        if (race_signal_) {
-            race_signal_->notify();
-        }
-        if (io_tasks_ == 0) {
-            pool_.connection_retired();
-        }
+        release_work(io_tasks_);
     }
     void arm_expiry() {
         const auto time = quic_->expiry();
@@ -972,14 +963,7 @@ public:
                 close();
             }
         }
-        --io_tasks_;
-        changed_.notify();
-        if (race_signal_) {
-            race_signal_->notify();
-        }
-        if (io_tasks_ == 0) {
-            pool_.connection_retired();
-        }
+        release_work(io_tasks_);
     }
     task<void> connect(stream& item, std::string_view host, bool allow_early, const operation_deadline& acquire_timeout, stop_token stop) {
         const auto slot = co_await connect_slots_.acquire({.timeout_ = acquire_timeout.timeout(), .stop_token_ = std::move(stop)});

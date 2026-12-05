@@ -954,7 +954,7 @@ protected:
     ruvia::db_migration_report migrate(std::span<const ruvia::db_migration> plan) const {
         // DDL on the real server may wait on storage; the test checks migration
         // order and persistence, not the latency of an uncontended statement.
-        return ruvia::db_migrator::run(config_, plan, {.table_ = "ruvia_test_lifecycle_history", .lock_timeout_ = std::chrono::seconds(2)}, {.timeout_ = std::chrono::seconds(30)});
+        return ruvia::db_migrator::run(config_, plan, {.table_ = history_, .lock_timeout_ = std::chrono::seconds(2)}, {.timeout_ = std::chrono::seconds(30)});
     }
 
     void expect_report(std::span<const ruvia::db_migration> plan, std::initializer_list<std::string_view> applied, std::initializer_list<std::string_view> skipped) const {
@@ -966,7 +966,7 @@ protected:
 
     void expect_amounts(std::initializer_list<int> amounts) const {
         use_database([&](ruvia::db_executor& db) -> ruvia::task<void> {
-            const auto rows = co_await db.query("SELECT amount FROM ruvia_test_lifecycle_items ORDER BY id");
+            const auto rows = co_await db.query("SELECT amount FROM " + items_ + " ORDER BY id");
             EXPECT_EQ(rows.size(), amounts.size());
             if (rows.size() == amounts.size()) {
                 std::size_t index = 0;
@@ -993,33 +993,40 @@ protected:
         });
     }
 
-    void reset_tables(std::string_view drop_sql) {
-        drop_sql_ = drop_sql;
+    void reset_tables(std::string drop_sql) {
+        drop_sql_ = std::move(drop_sql);
         use_database([&](ruvia::db_executor& db) -> ruvia::task<void> {
-            (void)co_await db.execute(drop_sql);
+            (void)co_await db.execute(drop_sql_);
         });
     }
 
+    void reset_lifecycle_tables() {
+        reset_tables("DROP TABLE IF EXISTS " + items_ + ", " + history_);
+    }
+
     ruvia::db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .database_ = "ruvia"};
+    // Permanent objects shared by every process using the same database.
+    const std::string items_ = ruvia::test::isolated_name("ruvia_test_lifecycle_items");
+    const std::string history_ = ruvia::test::isolated_name("ruvia_test_lifecycle_history");
 
 private:
-    std::string_view drop_sql_;
+    std::string drop_sql_;
 };
 
 TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeated_startups) {
     using namespace ruvia;
-    reset_tables("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
+    reset_lifecycle_tables();
     const std::array plan{
-        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE ruvia_test_lifecycle_items (id INT PRIMARY KEY, amount INT NOT NULL)"}},
-        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (1, 10)"}},
-        db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (2, 20)"}},
-        db_migration{{.id_ = "c_finalize", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (3, 30)"}},
+        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE " + items_ + " (id INT PRIMARY KEY, amount INT NOT NULL)"}},
+        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO " + items_ + " VALUES (1, 10)"}},
+        db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO " + items_ + " VALUES (2, 20)"}},
+        db_migration{{.id_ = "c_finalize", .sql_ = "INSERT INTO " + items_ + " VALUES (3, 30)"}},
     };
     expect_report({}, {}, {});
     expect_report(std::span(plan).first(2), {"z_create", "a_seed"}, {});
 
     auto failed_plan = plan;
-    failed_plan[2] = db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (2, 20), (1, 99)"}};
+    failed_plan[2] = db_migration{{.id_ = "b_extend", .sql_ = "INSERT INTO " + items_ + " VALUES (2, 20), (1, 99)"}};
     try {
         (void)migrate(failed_plan);
         FAIL() << "A migration violating a primary key unexpectedly succeeded";
@@ -1033,7 +1040,7 @@ TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeat
     expect_report({}, {}, {});
     expect_report(plan, {}, {"z_create", "a_seed", "b_extend", "c_finalize"});
 
-    const db_migration added{{.id_ = "d_new", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (4, 40)"}};
+    const db_migration added{{.id_ = "d_new", .sql_ = "INSERT INTO " + items_ + " VALUES (4, 40)"}};
     const std::array too_early{plan[0], added, plan[1], plan[2], plan[3]};
     EXPECT_THROW((void)migrate(too_early), std::runtime_error);
     const std::array incomplete_plan{plan[0], plan[2], plan[3], added};
@@ -1044,17 +1051,17 @@ TEST_P(migration_live_test, preserves_committed_batches_across_failed_and_repeat
 
 TEST_P(migration_live_test, preserves_successful_ddl_before_a_rejected_migration) {
     using namespace ruvia;
-    reset_tables("DROP TABLE IF EXISTS ruvia_test_lifecycle_items, ruvia_test_lifecycle_history");
+    reset_lifecycle_tables();
     std::array plan{
-        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE ruvia_test_lifecycle_items (id INT PRIMARY KEY, amount INT NOT NULL)"}},
-        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO ruvia_test_lifecycle_items VALUES (1, 10)"}},
-        db_migration{{.id_ = "z_add_total", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ADD COLUMN total INT NOT NULL DEFAULT 20"}},
-        db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ADD COLUMN total INT"}},
-        db_migration{{.id_ = "b_append", .sql_ = "INSERT INTO ruvia_test_lifecycle_items (id, amount) VALUES (2, 40)"}},
+        db_migration{{.id_ = "z_create", .sql_ = "CREATE TABLE " + items_ + " (id INT PRIMARY KEY, amount INT NOT NULL)"}},
+        db_migration{{.id_ = "a_seed", .sql_ = "INSERT INTO " + items_ + " VALUES (1, 10)"}},
+        db_migration{{.id_ = "z_add_total", .sql_ = "ALTER TABLE " + items_ + " ADD COLUMN total INT NOT NULL DEFAULT 20"}},
+        db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE " + items_ + " ADD COLUMN total INT"}},
+        db_migration{{.id_ = "b_append", .sql_ = "INSERT INTO " + items_ + " (id, amount) VALUES (2, 40)"}},
     };
     const auto expect_rows = [&](std::initializer_list<std::array<int, 3>> expected) {
         use_database([&](db_executor& db) -> task<void> {
-            const auto rows = co_await db.query("SELECT id, amount, total FROM ruvia_test_lifecycle_items ORDER BY id");
+            const auto rows = co_await db.query("SELECT id, amount, total FROM " + items_ + " ORDER BY id");
             EXPECT_EQ(rows.size(), expected.size());
             if (rows.size() == expected.size()) {
                 std::size_t index = 0;
@@ -1090,31 +1097,41 @@ TEST_P(migration_live_test, preserves_successful_ddl_before_a_rejected_migration
     expect_rows({{1, 10, 20}});
     expect_report(std::span(plan).first(3), {}, {"z_create", "a_seed", "z_add_total"});
 
-    plan[3] = db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE ruvia_test_lifecycle_items ALTER COLUMN total SET DEFAULT 30"}};
+    plan[3] = db_migration{{.id_ = "a_set_default", .sql_ = "ALTER TABLE " + items_ + " ALTER COLUMN total SET DEFAULT 30"}};
     expect_report(plan, {"a_set_default", "b_append"}, {"z_create", "a_seed", "z_add_total"});
     expect_report(plan, {}, {"z_create", "a_seed", "z_add_total", "a_set_default", "b_append"});
     expect_rows({{1, 10, 20}, {2, 40, 30}});
 }
 
 struct migration_gate_sql final {
-    std::string_view acquire_;
-    std::string_view migration_;
-    std::string_view waiters_;
+    std::string acquire_;
+    std::string migration_;
+    std::string waiters_;
 };
 
-constexpr migration_gate_sql postgres_migration_gate{
-    "SELECT pg_advisory_lock(86745932)",
-    "DO $$ BEGIN PERFORM pg_advisory_lock(86745932); END $$",
-    "SELECT COUNT(*), COUNT(CASE WHEN query = 'DO $$ BEGIN PERFORM pg_advisory_lock(86745932); END $$' THEN 1 END) "
-    "FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'",
-};
-
-constexpr migration_gate_sql mariadb_migration_gate{
-    "SELECT GET_LOCK('ruvia_test_lifecycle_gate', 5)",
-    "DO GET_LOCK('ruvia_test_lifecycle_gate', 5)",
-    "SELECT COUNT(*), COUNT(CASE WHEN INFO = 'DO GET_LOCK(''ruvia_test_lifecycle_gate'', 5)' THEN 1 END) "
-    "FROM information_schema.PROCESSLIST WHERE DB = DATABASE() AND STATE = 'User lock'",
-};
+// The gate is named for this process. The PostgreSQL total counts only the
+// first deployer (waiting on the gate) and sessions blocked by it, so other
+// processes' advisory waits on the same server stay out of the count.
+// MariaDB scopes the migration lock to the database, so its total still
+// counts every user-lock waiter in that database.
+[[nodiscard]] migration_gate_sql make_migration_gate(bool postgres) {
+    const auto gate = ruvia::test::isolated_name("ruvia_test_lifecycle_gate");
+    if (postgres) {
+        auto migration = "DO $$ BEGIN PERFORM pg_advisory_lock(hashtext($g$" + gate + "$g$)); END $$";
+        auto waiters = "SELECT COUNT(*), COUNT(CASE WHEN query = '" + migration +
+            "' THEN 1 END) "
+            "FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory' AND (query = '" +
+            migration + "' OR pg_blocking_pids(pid) && ARRAY(SELECT pid FROM pg_stat_activity WHERE query = '" + migration + "'))";
+        return {.acquire_ = "SELECT pg_advisory_lock(hashtext($g$" + gate + "$g$))", .migration_ = std::move(migration), .waiters_ = std::move(waiters)};
+    }
+    return {
+        .acquire_ = "SELECT GET_LOCK('" + gate + "', 5)",
+        .migration_ = "DO GET_LOCK('" + gate + "', 5)",
+        .waiters_ = "SELECT COUNT(*), COUNT(CASE WHEN INFO = 'DO GET_LOCK(''" + gate +
+            "'', 5)' THEN 1 END) "
+            "FROM information_schema.PROCESSLIST WHERE DB = DATABASE() AND STATE = 'User lock'",
+    };
+}
 
 [[nodiscard]] ruvia::task<std::optional<std::uint64_t>> count_migration_gate_waiters(ruvia::db_executor& db, std::string_view sql, std::uint64_t total) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
@@ -1130,10 +1147,12 @@ constexpr migration_gate_sql mariadb_migration_gate{
 
 TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
     using namespace ruvia;
-    reset_tables("DROP TABLE IF EXISTS ruvia_test_queue_history, ruvia_test_independent_history");
+    const auto queue_history = ruvia::test::isolated_name("ruvia_test_queue_history");
+    const auto independent_history = ruvia::test::isolated_name("ruvia_test_independent_history");
+    reset_tables("DROP TABLE IF EXISTS " + queue_history + ", " + independent_history);
     const bool postgres = GetParam() == db_driver::postgresql;
-    const auto& sql = postgres ? postgres_migration_gate : mariadb_migration_gate;
-    const std::array plan{db_migration{{.id_ = "take_gate", .sql_ = std::string(sql.migration_)}}};
+    const auto sql = make_migration_gate(postgres);
+    const std::array plan{db_migration{{.id_ = "take_gate", .sql_ = sql.migration_}}};
     auto first_config = config_;
     first_config.command_timeout_ = std::chrono::seconds(5);
     auto second_config = first_config;
@@ -1142,7 +1161,7 @@ TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
         second_config.database_.clear();
     }
     const auto migrate_plan = [&](const db_config& config) {
-        return db_migrator::run(config, plan, {.table_ = "ruvia_test_queue_history", .lock_timeout_ = std::chrono::seconds(5)}, {.timeout_ = std::chrono::seconds(6)});
+        return db_migrator::run(config, plan, {.table_ = queue_history, .lock_timeout_ = std::chrono::seconds(5)}, {.timeout_ = std::chrono::seconds(6)});
     };
     const auto acquire_gate = [&](db_executor& db) -> task<void> {
         const auto rows = co_await db.query(sql.acquire_);
@@ -1170,7 +1189,7 @@ TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
             // session releases the gate; it must not queue behind either run.
             const auto independent = std::async(std::launch::async, [&] {
                 const std::array other_plan{db_migration{{.id_ = "independent", .sql_ = "CREATE TEMP TABLE independent (id int)"}}};
-                return db_migrator::run(first_config, other_plan, {.table_ = "ruvia_test_independent_history", .lock_timeout_ = std::chrono::seconds(1)});
+                return db_migrator::run(first_config, other_plan, {.table_ = independent_history, .lock_timeout_ = std::chrono::seconds(1)});
             }).get();
             EXPECT_TRUE(std::ranges::equal(independent.applied(), std::array{std::string_view("independent")}));
         }

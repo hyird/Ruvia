@@ -2180,7 +2180,7 @@ namespace ruvia {
 [[nodiscard]] bool is_valid_http_request_application_field(std::string_view name, std::string_view value) noexcept;
 [[nodiscard]] constexpr std::string_view http_canonical_extended_connect_protocol(borrowed_text protocol) noexcept;
 
-[[nodiscard]] http_request make_http_request(borrowed_text method, borrowed_text target,
+[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method, borrowed_text target,
     std::span<const http_header_view> headers, borrowed_span<std::byte> body = {});
 
 [[nodiscard]] bool is_valid_http_connect_authority(std::string_view authority) noexcept;
@@ -2352,16 +2352,16 @@ public:
 `make_http_request(method, target, headers, body = {})` 不解析线格式请求头，直接构造语义请求：
 
 - 首部名称 / 值与正文字节借用调用方；按 `headers` 的精确数量分配描述符。调用方必须在返回的请求使用期间保持所有文本与正文存储存活。`method` / `target` 为 `borrowed_text`，`body` 为 `borrowed_span<std::byte>`，二者都拒绝临时拥有型容器。
-- 方法、目标或首部字段非法时抛 [`http_protocol_error`](#api-http-protocol-h)。首部字段经过与 HTTP/1、HTTP/2 解析器相同的接收方字段规则，因此重复的 singleton 字段（如 `Range`、`If-Range`）抛出异常，而不是解析为其中一行。
-- 首部节超出 `http_field_section_budget` 规则（`max_http_header_bytes`、`max_http_header_fields`）时抛出 `431 header_too_large` 错误。
+- 方法、目标或首部字段非法时返回对应的 `http_parse_error`（需要 HTTP 状态时用 `make_http_protocol_error` 映射）。首部字段经过与 HTTP/1、HTTP/2 解析器相同的接收方字段规则，因此重复的 singleton 字段（如 `Range`、`If-Range`）被拒绝，而不是解析为其中一行。
+- 首部节超出 `http_field_section_budget` 规则（`max_http_header_bytes`、`max_http_header_fields`）时返回 `header_too_large`。
 - 不解释正文分帧字段，因为此 API 表示已经解析完毕的请求。
 
 ```cpp
 const std::array headers{ruvia::http_header_view{"host", "example.test"},
                          ruvia::http_header_view{"content-type", "text/plain"}};
 const auto request = ruvia::make_http_request("POST", "/items?id=1", headers);
-// request.path() == "/items", request.query_string() == "id=1"
-// request.header("Content-Type") == "text/plain"
+// request->path() == "/items", request->query_string() == "id=1"
+// request->header("Content-Type") == "text/plain"
 ```
 
 ### 5.4 `"ruvia/http_request_expectation.h"`

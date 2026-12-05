@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -124,10 +123,6 @@ struct db_config_storage final {
     db_config_storage(validated_db_config_view source_value) :
         db_config_storage(validated_config_tag_type{}, source_value.get()) {}
 
-    db_config_storage(db_config_storage&&) noexcept = default;
-    db_config_storage(const db_config_storage& source_value) :
-        db_config_storage(validated_config_tag_type{}, source_value) {}
-
     db_driver driver_{db_driver::unspecified};
     std::string host_;
     std::uint16_t port_{0};
@@ -151,34 +146,13 @@ struct db_config_storage final {
 private:
     struct validated_config_tag_type final {};
 
-    [[nodiscard]] static std::uint16_t resolved_port(const db_config& source) noexcept {
-        return configured_db_port(source);
-    }
-    [[nodiscard]] static std::uint16_t resolved_port(const db_config_storage& source) noexcept {
-        return source.port_;
-    }
-    [[nodiscard]] static bool resolved_reconnect(const db_config&) noexcept {
-        return true;
-    }
-    [[nodiscard]] static bool resolved_reconnect(const db_config_storage& source) noexcept {
-        return source.reconnect_;
-    }
-    [[nodiscard]] static client_tls_config_storage tls_storage(const db_config& source) {
-        return client_tls_config_storage(source.tls_);
-    }
-    [[nodiscard]] static client_tls_config_storage tls_storage(const db_config_storage& source) {
-        return {source.tls_};
-    }
-
-    template <typename source_type>
-        requires(std::same_as<source_type, db_config> || std::same_as<source_type, db_config_storage>)
-    db_config_storage(validated_config_tag_type, const source_type& source_value) :
+    db_config_storage(validated_config_tag_type, const db_config& source_value) :
         driver_(source_value.driver_),
         host_(source_value.host_),
-        port_(resolved_port(source_value)),
+        port_(configured_db_port(source_value)),
         username_(source_value.username_),
         password_(source_value.password_),
-        tls_(tls_storage(source_value)),
+        tls_(source_value.tls_),
         database_(source_value.database_),
         pool_size_per_worker_(source_value.pool_size_per_worker_),
         connect_timeout_(source_value.connect_timeout_),
@@ -186,8 +160,7 @@ private:
         write_timeout_(source_value.write_timeout_),
         command_timeout_(source_value.command_timeout_),
         acquire_timeout_(source_value.acquire_timeout_),
-        transaction_timeout_(source_value.transaction_timeout_),
-        reconnect_(resolved_reconnect(source_value)) {}
+        transaction_timeout_(source_value.transaction_timeout_) {}
 };
 
 struct db_query_cache_registration_storage final {

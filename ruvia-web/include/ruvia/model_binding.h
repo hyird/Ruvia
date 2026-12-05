@@ -37,16 +37,6 @@ struct request_model_parse_options final {
 
 namespace detail {
 
-[[nodiscard]] inline constexpr std::string_view trim_http_ows(std::string_view value) noexcept {
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-        value.remove_prefix(1);
-    }
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-        value.remove_suffix(1);
-    }
-    return value;
-}
-
 // Validates optional Content-Type parameters: if a `charset` parameter is
 // present, only UTF-8 is accepted (RFC 8259 §8.1 / WHATWG URL form encoding).
 [[nodiscard]] inline bool content_type_parameters_allow_utf8(std::string_view content_type) noexcept {
@@ -75,7 +65,7 @@ namespace detail {
             }
             ++idx;
         }
-        const auto param = trim_http_ows(rest.substr(0, idx));
+        const auto param = http_trim_ows(rest.substr(0, idx));
         rest = idx < rest.size() ? rest.substr(idx + 1) : std::string_view{};
         if (param.empty()) {
             continue;

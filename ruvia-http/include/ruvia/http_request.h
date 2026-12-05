@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
 #include <vector>
 
@@ -408,12 +409,12 @@ private:
 // Header names/values and body bytes are borrowed from the caller; the exact
 // header span count is used to allocate descriptors. The caller must keep all
 // supplied text/body storage alive while the returned request is in use.
-// Invalid method, target, or header fields throw http_protocol_error. Header
-// fields pass the same recipient field rules as the HTTP/1 and HTTP/2 parsers,
-// so a repeated singleton field such as Range or If-Range throws instead of
-// resolving to one of its lines. A header section outside the
+// An invalid method, target, or header field returns its http_parse_error.
+// Header fields pass the same recipient field rules as the HTTP/1 and HTTP/2
+// parsers, so a repeated singleton field such as Range or If-Range is rejected
+// instead of resolving to one of its lines. A header section outside the
 // http_field_section_budget rule (max_http_header_bytes, max_http_header_fields)
-// throws the 431 header_too_large error. Body framing fields are intentionally
+// returns header_too_large. Body framing fields are intentionally
 // not interpreted because this API represents an already-parsed request.
 struct http_request_options final {
     borrowed_text method_{};
@@ -427,8 +428,8 @@ struct http_request_options final {
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
-[[nodiscard]] http_request make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers = {}, borrowed_span<std::byte> body = {});
-[[nodiscard]] http_request make_http_request(const http_request_options& options);
+[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers = {}, borrowed_span<std::byte> body = {});
+[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(const http_request_options& options);
 
 // RFC 9110 CONNECT authority-form requires a nonempty host and explicit port.
 [[nodiscard]] bool is_valid_http_connect_authority(std::string_view authority) noexcept;

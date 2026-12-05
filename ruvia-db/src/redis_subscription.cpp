@@ -134,6 +134,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
         throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
     }
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
+    bool buffered_reply = false;
     try {
         for (;;) {
             // The previous event's views end here; its storage returns to the
@@ -148,71 +149,66 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
             }
             current_reply_ = std::move(*buffered);
             if (pending_pings_ == 0 || !is_redis_subscription_pong(current_reply_)) {
-                if (current_reply_.kind() == redis_value::kind_type::error) {
-                    throw redis_error(backend_error_code::command_failed, current_reply_.error());
-                }
-                co_return decode_redis_pubsub_event(current_reply_);
-            }
-            --pending_pings_;
-        }
-    } catch (const redis_error& error) {
-        if (error.code() != backend_error_code::command_failed) {
-            fail();
-        }
-        throw;
-    } catch (...) {
-        fail();
-        throw;
-    }
-    std::exception_ptr failure;
-    task_scope ping_writes(owner_.worker_);
-    begin_idle_probe(ping_writes, timeout_value);
-    try {
-        for (;;) {
-            // The previous event's views end here; its storage returns to the
-            // pool before the next reply is allocated.
-            current_reply_ = redis_types_access::null_value();
-            current_reply_ = co_await connection_.read_reply(timeout_value, &last_input_);
-            if (pending_pings_ == 0 || !is_redis_subscription_pong(current_reply_)) {
+                buffered_reply = true;
                 break;
             }
             --pending_pings_;
         }
     } catch (...) {
-        failure = std::current_exception();
-    }
-    end_idle_probe();
-    // A failed read closes first so an in-flight PING write wakes at once.
-    if (failure != nullptr) {
         fail();
+        throw;
     }
-    // A PING write never outlives its read: its deadline is the earlier of
-    // one interval and this read's own deadline, and any close ends it sooner.
-    co_await ping_writes.join();
-    // An internal probe failure (allocation, timer) closed the connection; it
-    // outranks the closed-connection error the read observed.
-    if (probe_failure_ != nullptr) {
-        std::rethrow_exception(std::exchange(probe_failure_, nullptr));
-    }
-    // An unanswered idle probe closed the connection; whatever the pending
-    // read observed, the subscription failed by timing out.
-    if (closed_ && closed_reason_ == client_abort_reason::timeout) {
-        throw redis_error(backend_error_code::timeout, "redis subscription idle probe timed out");
-    }
-    // This read's own stop request closed the connection: unlike the
-    // subscription's token, it is a failed read, not the end of the stream.
-    if (read_stop->interrupted() && closed_reason_ == client_abort_reason::cancelled) {
-        throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
-    }
-    if (failure != nullptr) {
+    if (!buffered_reply) {
+        std::exception_ptr failure;
+        task_scope ping_writes(owner_.worker_);
+        begin_idle_probe(ping_writes, timeout_value);
         try {
-            std::rethrow_exception(failure);
-        } catch (const redis_error& error) {
-            // The owner ended the subscription: a normal end of the event stream.
-            if (error.code() == backend_error_code::cancelled || error.code() == backend_error_code::closing) {
-                co_return std::nullopt;
+            for (;;) {
+                // The previous event's views end here; its storage returns to the
+                // pool before the next reply is allocated.
+                current_reply_ = redis_types_access::null_value();
+                current_reply_ = co_await connection_.read_reply(timeout_value, &last_input_);
+                if (pending_pings_ == 0 || !is_redis_subscription_pong(current_reply_)) {
+                    break;
+                }
+                --pending_pings_;
             }
-            throw;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        end_idle_probe();
+        // A failed read closes first so an in-flight PING write wakes at once.
+        if (failure != nullptr) {
+            fail();
+        }
+        // A PING write never outlives its read: its deadline is the earlier of
+        // one interval and this read's own deadline, and any close ends it sooner.
+        co_await ping_writes.join();
+        // An internal probe failure (allocation, timer) closed the connection; it
+        // outranks the closed-connection error the read observed.
+        if (probe_failure_ != nullptr) {
+            std::rethrow_exception(std::exchange(probe_failure_, nullptr));
+        }
+        // An unanswered idle probe closed the connection; whatever the pending
+        // read observed, the subscription failed by timing out.
+        if (closed_ && closed_reason_ == client_abort_reason::timeout) {
+            throw redis_error(backend_error_code::timeout, "redis subscription idle probe timed out");
+        }
+        // This read's own stop request closed the connection: unlike the
+        // subscription's token, it is a failed read, not the end of the stream.
+        if (read_stop->interrupted() && closed_reason_ == client_abort_reason::cancelled) {
+            throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+        }
+        if (failure != nullptr) {
+            try {
+                std::rethrow_exception(failure);
+            } catch (const redis_error& error) {
+                // The owner ended the subscription: a normal end of the event stream.
+                if (error.code() == backend_error_code::cancelled || error.code() == backend_error_code::closing) {
+                    co_return std::nullopt;
+                }
+                throw;
+            }
         }
     }
     // A rejected command (for example a denied channel) leaves the stream in

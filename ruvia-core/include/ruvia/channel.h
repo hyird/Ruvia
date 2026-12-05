@@ -432,7 +432,7 @@ private:
 
     friend class channel_sender<t_type>;
     friend struct detail::channel_state<t_type>;
-    friend class detail::intrusive_waiter_fifo<channel_send_operation>;
+    friend class intrusive_waiter_fifo<channel_send_operation>;
 
     struct outcome_type final {
         channel_send_status status_;

@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -323,35 +324,6 @@ private:
         worker_timer_registration deadline_timer_;
     };
 
-    class slot_array final {
-    public:
-        explicit slot_array(std::size_t slot_count) :
-            entries_(std::make_unique<slot_state[]>(slot_count)),
-            size_(slot_count) {}
-        slot_array(const slot_array&) = delete;
-        slot_array& operator=(const slot_array&) = delete;
-
-        [[nodiscard]] std::size_t size() const noexcept {
-            return size_;
-        }
-        [[nodiscard]] slot_state& operator[](std::size_t index) noexcept {
-            return entries_[index];
-        }
-        [[nodiscard]] const slot_state& operator[](std::size_t index) const noexcept {
-            return entries_[index];
-        }
-        [[nodiscard]] slot_state* begin() noexcept {
-            return entries_.get();
-        }
-        [[nodiscard]] slot_state* end() noexcept {
-            return entries_.get() + size_;
-        }
-
-    private:
-        std::unique_ptr<slot_state[]> entries_;
-        std::size_t size_;
-    };
-
     [[nodiscard]] static std::size_t checked_slot_count(std::size_t slot_count) {
         if (slot_count > max_slot_count) {
             throw std::invalid_argument("slot pool size exceeds maximum addressable slot count");
@@ -370,7 +342,8 @@ private:
 
     owner_type& owner_;
     const worker_ref& worker_;
-    slot_array slots_;
+    // Default-constructed in place and never resized: slot_state is pinned.
+    std::vector<slot_state> slots_;
     pool_lease_scheduler scheduler_;
     std::shared_ptr<cancellation_target_type> cancellation_target_;
     std::uint64_t next_cancellation_generation_{0};

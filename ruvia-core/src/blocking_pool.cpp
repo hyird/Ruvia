@@ -29,12 +29,9 @@ namespace {
 template <typename pointer_type>
 class local_ring_queue final {
 public:
+    // The pool resolves a nonzero queue capacity.
     explicit local_ring_queue(std::size_t capacity) :
-        slots_(capacity) {
-        if (capacity == 0) {
-            throw std::invalid_argument("ring queue capacity must be nonzero");
-        }
-    }
+        slots_(capacity) {}
 
     local_ring_queue(const local_ring_queue&) = delete;
     local_ring_queue& operator=(const local_ring_queue&) = delete;
@@ -156,9 +153,7 @@ struct blocking_pool::impl_type final {
     explicit impl_type(const blocking_pool_options& options) :
         thread_count_(resolve_thread_count(options.thread_count_)),
         queue_capacity_(resolve_queue_capacity(options.queue_capacity_, thread_count_)),
-        queue_(queue_capacity_),
-        nodes_(),
-        threads_() {
+        queue_(queue_capacity_) {
         // Reserved/queued posts occupy at most queue_capacity_ nodes;
         // each thread may also hold one node while moving its callable out.
         nodes_.resize(queue_capacity_ + thread_count_);
@@ -279,10 +274,6 @@ struct blocking_pool::impl_type final {
         condition_.notify_all();
     }
 
-    [[nodiscard]] bool is_current_thread() const noexcept {
-        return g_current_blocking_pool == this;
-    }
-
     void join_threads() {
         for (auto& thread : threads_) {
             if (thread.joinable()) {
@@ -292,7 +283,7 @@ struct blocking_pool::impl_type final {
     }
 
     void join() {
-        if (is_current_thread()) {
+        if (g_current_blocking_pool == this) {
             throw std::logic_error("cannot join a blocking pool from one of its threads");
         }
         if (reserved_post_scope::contains(*this)) {

@@ -51,40 +51,37 @@ void text(std::string& out, std::string_view value) {
     number(out, value.size());
     out.append(value);
 }
-[[noreturn]] void invalid_cache() {
-    throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
-}
+// A cache entry comes from an external store, so a truncated or malformed
+// entry is an ordinary outcome: every read reports it as std::nullopt.
 struct reader {
     std::string_view bytes_;
-    std::uint64_t number() {
-        if (bytes_.size() < 8) {
-            invalid_cache();
+    template <typename integer_type>
+    std::optional<integer_type> number() noexcept {
+        if (bytes_.size() < sizeof(integer_type)) {
+            return std::nullopt;
         }
-        std::uint64_t value = 0;
-        for (unsigned index = 0; index < 8; ++index) {
-            value |= std::uint64_t(static_cast<unsigned char>(bytes_[index])) << (index * 8);
+        integer_type value = 0;
+        for (unsigned index = 0; index < sizeof(integer_type); ++index) {
+            value |= integer_type(static_cast<unsigned char>(bytes_[index])) << (index * 8);
         }
-        bytes_.remove_prefix(8);
+        bytes_.remove_prefix(sizeof(integer_type));
         return value;
     }
-    std::uint32_t number32() {
-        if (bytes_.size() < 4) {
-            invalid_cache();
+    std::optional<char> byte() noexcept {
+        if (bytes_.empty()) {
+            return std::nullopt;
         }
-        std::uint32_t value = 0;
-        for (unsigned index = 0; index < 4; ++index) {
-            value |= std::uint32_t(static_cast<unsigned char>(bytes_[index])) << (index * 8);
-        }
-        bytes_.remove_prefix(4);
+        const char value = bytes_.front();
+        bytes_.remove_prefix(1);
         return value;
     }
-    std::string_view text() {
-        const auto size = number();
-        if (size > bytes_.size()) {
-            invalid_cache();
+    std::optional<std::string_view> text() noexcept {
+        const auto size = number<std::uint64_t>();
+        if (!size.has_value() || *size > bytes_.size()) {
+            return std::nullopt;
         }
-        auto result_value = bytes_.substr(0, static_cast<std::size_t>(size));
-        bytes_.remove_prefix(static_cast<std::size_t>(size));
+        auto result_value = bytes_.substr(0, static_cast<std::size_t>(*size));
+        bytes_.remove_prefix(static_cast<std::size_t>(*size));
         return result_value;
     }
 };
@@ -149,7 +146,7 @@ constexpr char db_cache_row_marker = '\2';
     }
     for (const auto& row : rows) {
         if (row.size() != names.size()) {
-            invalid_cache();
+            throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
         }
         total_bytes += 1U + row.size();
         for (std::size_t index = 0; index < row.size(); ++index) {
@@ -231,104 +228,116 @@ void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, s
     }
 }
 
-std::string encode_db_cache_rows(const db_rows& rows) {
-    const auto total_bytes = encoded_db_cache_rows_size(rows);
-    std::string out;
-    write_encoded_db_cache_rows(rows, total_bytes, out);
-    return out;
+namespace {
+
+[[nodiscard]] std::optional<db_field> read_cached_field(reader& reader_value) {
+    const auto present = reader_value.byte();
+    if (!present.has_value()) {
+        return std::nullopt;
+    }
+    switch (*present) {
+        case '\0':
+            return db_result_access::null_field();
+        case '\1':
+            if (const auto value = reader_value.text()) {
+                return db_result_access::borrowed_field(*value);
+            }
+            break;
+        case '\2':
+            if (const auto value = reader_value.number<std::uint64_t>()) {
+                return db_result_access::signed_field(static_cast<std::int64_t>(*value));
+            }
+            break;
+        case '\3':
+            if (const auto value = reader_value.number<std::uint64_t>()) {
+                return db_result_access::unsigned_field(*value);
+            }
+            break;
+        case '\4':
+            if (const auto value = reader_value.number<std::uint64_t>()) {
+                return db_result_access::double_field(std::bit_cast<double>(*value));
+            }
+            break;
+        case '\5':
+            if (const auto value = reader_value.number<std::uint32_t>()) {
+                return db_result_access::float_field(std::bit_cast<float>(*value));
+            }
+            break;
+        case '\6':
+            if (const auto flag = reader_value.byte(); flag == '\0' || flag == '\1') {
+                return db_result_access::bool_field(flag == '\1');
+            }
+            break;
+        case '\7':
+            if (const auto value = reader_value.text()) {
+                return db_result_access::bytes_field(as_bytes(*value));
+            }
+            break;
+        default:
+            break;
+    }
+    return std::nullopt;
 }
+
+// The decoded rows, or std::nullopt for a malformed entry.
 template <typename attach_storage_type>
-db_rows decode_db_cache_rows_impl(std::string_view raw_bytes, attach_storage_type&& attach_storage) {
+std::optional<db_rows> decode_db_cache_rows_impl(std::string_view raw_bytes, attach_storage_type&& attach_storage) {
     if (!raw_bytes.starts_with(db_cache_entry_magic)) {
-        invalid_cache();
+        return std::nullopt;
     }
     reader reader_value{raw_bytes.substr(db_cache_entry_magic.size())};
-    const auto count = reader_value.number();
-    const auto columns = reader_value.number();
-    if (!std::in_range<std::size_t>(columns) || !std::in_range<std::size_t>(count) || columns > reader_value.bytes_.size() / 8) {
-        invalid_cache();
+    const auto count = reader_value.number<std::uint64_t>();
+    const auto columns = reader_value.number<std::uint64_t>();
+    if (!count.has_value() || !columns.has_value() || !std::in_range<std::size_t>(*columns) || !std::in_range<std::size_t>(*count) || *columns > reader_value.bytes_.size() / 8) {
+        return std::nullopt;
     }
     auto result_value = db_result_access::make_result();
     auto& names = db_result_access::column_names(result_value);
-    names.reserve(static_cast<std::size_t>(columns));
-    for (std::uint64_t index = 0; index < columns; ++index) {
-        names.emplace_back(reader_value.text());
+    names.reserve(static_cast<std::size_t>(*columns));
+    for (std::uint64_t index = 0; index < *columns; ++index) {
+        const auto name = reader_value.text();
+        if (!name.has_value()) {
+            return std::nullopt;
+        }
+        names.emplace_back(*name);
     }
     // Every row takes at least its marker and one presence byte per field,
     // which also bounds count * columns by the remaining entry size.
-    if (count > reader_value.bytes_.size() / (columns + 1)) {
-        invalid_cache();
+    if (*count > reader_value.bytes_.size() / (*columns + 1)) {
+        return std::nullopt;
     }
     // Only fields can borrow the encoded storage. Empty results and
     // zero-column rows need no backing allocation after decoding.
-    if (count != 0 && columns != 0) {
+    if (*count != 0 && *columns != 0) {
         const auto consumed = raw_bytes.size() - reader_value.bytes_.size();
         reader_value.bytes_ = attach_storage(result_value, consumed);
     }
     auto& fields_value = db_result_access::fields(result_value);
     auto& rows = db_result_access::rows(result_value);
-    fields_value.reserve(static_cast<std::size_t>(count * columns));
-    rows.reserve(static_cast<std::size_t>(count));
-    for (std::uint64_t row_index = 0; row_index < count; ++row_index) {
-        if (reader_value.bytes_.empty() || reader_value.bytes_.front() != db_cache_row_marker) {
-            invalid_cache();
+    fields_value.reserve(static_cast<std::size_t>(*count * *columns));
+    rows.reserve(static_cast<std::size_t>(*count));
+    for (std::uint64_t row_index = 0; row_index < *count; ++row_index) {
+        if (reader_value.byte() != db_cache_row_marker) {
+            return std::nullopt;
         }
-        reader_value.bytes_.remove_prefix(1);
         const auto row_start = fields_value.size();
-        for (std::uint64_t index = 0; index < columns; ++index) {
-            if (reader_value.bytes_.empty()) {
-                invalid_cache();
+        for (std::uint64_t index = 0; index < *columns; ++index) {
+            auto field = read_cached_field(reader_value);
+            if (!field.has_value()) {
+                return std::nullopt;
             }
-            const char present = reader_value.bytes_.front();
-            reader_value.bytes_.remove_prefix(1);
-            switch (present) {
-                case '\0':
-                    fields_value.push_back(db_result_access::null_field());
-                    break;
-                case '\1':
-                    fields_value.push_back(db_result_access::borrowed_field(reader_value.text()));
-                    break;
-                case '\2':
-                    fields_value.push_back(db_result_access::signed_field(static_cast<std::int64_t>(reader_value.number())));
-                    break;
-                case '\3':
-                    fields_value.push_back(db_result_access::unsigned_field(reader_value.number()));
-                    break;
-                case '\4':
-                    fields_value.push_back(db_result_access::double_field(std::bit_cast<double>(reader_value.number())));
-                    break;
-                case '\5':
-                    fields_value.push_back(db_result_access::float_field(std::bit_cast<float>(reader_value.number32())));
-                    break;
-                case '\6': {
-                    if (reader_value.bytes_.empty()) {
-                        invalid_cache();
-                    }
-                    const char flag = reader_value.bytes_.front();
-                    reader_value.bytes_.remove_prefix(1);
-                    if (flag != '\0' && flag != '\1') {
-                        invalid_cache();
-                    }
-                    fields_value.push_back(db_result_access::bool_field(flag == '\1'));
-                    break;
-                }
-                case '\7':
-                    fields_value.push_back(db_result_access::bytes_field(as_bytes(reader_value.text())));
-                    break;
-                default:
-                    invalid_cache();
-            }
+            fields_value.push_back(std::move(*field));
         }
         // The field storage was reserved up front, so borrowed rows stay valid.
-        rows.push_back(db_result_access::borrowed_row(fields_value.data() + row_start, static_cast<std::size_t>(columns), names.data(), names.size()));
+        rows.push_back(db_result_access::borrowed_row(fields_value.data() + row_start, static_cast<std::size_t>(*columns), names.data(), names.size()));
     }
     if (!reader_value.bytes_.empty()) {
-        invalid_cache();
+        return std::nullopt;
     }
     return result_value;
 }
 
-db_rows decode_db_cache_rows(std::string bytes_value) {
+std::optional<db_rows> decode_db_cache_rows(std::string bytes_value) {
     return decode_db_cache_rows_impl(bytes_value, [&](db_rows& result_value, std::size_t consumed) {
         auto storage = std::make_unique<std::string>(std::move(bytes_value));
         const auto remaining = std::string_view(*storage).substr(consumed);
@@ -337,12 +346,15 @@ db_rows decode_db_cache_rows(std::string bytes_value) {
     });
 }
 
-db_rows decode_db_cache_rows_shared(shared_cache_bytes& shared) {
+std::optional<db_rows> decode_db_cache_rows_shared(shared_cache_bytes& shared) {
     return decode_db_cache_rows_impl(shared.bytes_, [&](db_rows& result_value, std::size_t consumed) {
         db_result_access::own_raw_result(result_value, shared.retain(), &shared_cache_bytes::release);
         return std::string_view(shared.bytes_).substr(consumed);
     });
 }
+
+}  // namespace
+
 std::string db_cache_prefix(std::string_view name_space, std::string_view alias, const db_config_storage& config) {
     const auto server_name = config.tls_.server_name_ ? std::string_view(*config.tls_.server_name_) : std::string_view{};
     sha256 identity;
@@ -432,50 +444,22 @@ namespace {
     return code == backend_error_code::cancelled || code == backend_error_code::closing || code == std::errc::operation_canceled;
 }
 
-void rethrow_unless_ignorable_cache_store_error(std::exception_ptr failure, const operation_deadline& deadline, bool ignore_errors) {
+// redis_error and db_error are both system_errors; any other runtime_error a
+// store throws is a store failure as well.
+void rethrow_unless_ignorable_cache_store_error(const std::exception_ptr& failure, const operation_deadline& deadline, bool ignore_errors) {
     try {
         std::rethrow_exception(failure);
-    }
-#ifdef RUVIA_ENABLE_REDIS
-    catch (const redis_error& error) {
-        if (is_fatal_cache_error_code(error.code())) {
-            throw;
-        }
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!ignore_errors) {
-            throw;
-        }
-    }
-#endif
-    catch (const db_error& error) {
-        if (is_fatal_cache_error_code(error.code())) {
-            throw;
-        }
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!ignore_errors) {
-            throw;
-        }
     } catch (const std::system_error& error) {
         if (is_fatal_cache_error_code(error.code())) {
             throw;
         }
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!ignore_errors) {
-            throw;
-        }
     } catch (const std::runtime_error&) {
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!ignore_errors) {
-            throw;
-        }
+    }
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    if (!ignore_errors) {
+        std::rethrow_exception(failure);
     }
 }
 
@@ -484,23 +468,16 @@ void rethrow_unless_ignorable_cache_store_error(std::exception_ptr failure, cons
 template <typename source_type>
 [[nodiscard]] std::optional<db_rows> decode_cached_rows(source_type&& source_value, const operation_deadline& deadline, bool ignore_errors) {
     std::optional<db_rows> rows;
-    try {
-        if constexpr (std::is_same_v<std::remove_cvref_t<source_type>, shared_cache_bytes>) {
-            rows.emplace(decode_db_cache_rows_shared(source_value));
-        } else {
-            rows.emplace(decode_db_cache_rows(std::forward<source_type>(source_value)));
-        }
-    } catch (const conversion_error&) {
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!ignore_errors) {
-            throw;
-        }
-        return std::nullopt;
+    if constexpr (std::is_same_v<std::remove_cvref_t<source_type>, shared_cache_bytes>) {
+        rows = decode_db_cache_rows_shared(source_value);
+    } else {
+        rows = decode_db_cache_rows(std::forward<source_type>(source_value));
     }
     if (deadline.expired()) {
         throw_db_cache_timeout();
+    }
+    if (!rows.has_value() && !ignore_errors) {
+        throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
     }
     return rows;
 }

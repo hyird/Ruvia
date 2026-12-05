@@ -86,10 +86,7 @@ void operation_scope::close_scope(bool destroying) noexcept {
         }
     }
     // Cold-frame cleanup may close the scope, but must keep it alive through retirement.
-    if (!active_) {
-        return;
-    }
-    expire_for_join();
+    seal();
 }
 
 void operation_scope::seal() noexcept {
@@ -154,7 +151,7 @@ bool operation_scope::on_bound_worker() const noexcept {
 
 void operation_scope::bind_worker(const worker_ref& worker) & {
     if (!worker.valid()) {
-        throw std::logic_error("operation scope worker must be valid");
+        throw std::invalid_argument("operation scope worker must be valid");
     }
     if (worker_ != nullptr || head_ != nullptr || capability_head_ != nullptr || !active_) {
         throw std::logic_error("operation scope worker can only be bound once before use");
@@ -349,11 +346,7 @@ void task_frame_header::finish_completion() noexcept {
     }
     destroy_coroutine_frame();
     phase_ = scope_phase::complete;
-    if (scope_ != nullptr) {
-        auto* scope = scope_;
-        scope->unlink(*this);
-        scope->finish_retirement_if_idle();
-    }
+    leave_scope();
     dec_ref();
 }
 
@@ -367,12 +360,17 @@ void task_frame_header::retire_from_scope() noexcept {
     phase_ = scope_phase::retiring;
     destroy_coroutine_frame();
     phase_ = scope_phase::expired;
+    leave_scope();
+    dec_ref();
+}
+
+void task_frame_header::leave_scope() noexcept {
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);
+        // Resuming the joiner may retire the scope owner; the caller's dec_ref stays independent.
         scope->finish_retirement_if_idle();
     }
-    dec_ref();
 }
 
 }  // namespace detail

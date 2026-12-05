@@ -2034,10 +2034,10 @@ TEST(Ruvia, redis_pipeline_owns_binary_input_and_retains_ordered_replies) {
 
 TEST(Ruvia, redis_live_pipeline_preserves_nested_replies_and_shared_mget_order) {
     with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
-        constexpr std::string_view first_key = "ruvia:qa:pipeline:first";
-        constexpr std::string_view second_key = "ruvia:qa:pipeline:second";
-        constexpr std::string_view empty_key = "ruvia:qa:pipeline:empty";
-        constexpr std::string_view missing_key = "ruvia:qa:pipeline:missing";
+        const auto first_key = ruvia::test::isolated_name("ruvia:qa:pipeline:first");
+        const auto second_key = ruvia::test::isolated_name("ruvia:qa:pipeline:second");
+        const auto empty_key = ruvia::test::isolated_name("ruvia:qa:pipeline:empty");
+        const auto missing_key = ruvia::test::isolated_name("ruvia:qa:pipeline:missing");
         constexpr std::string_view binary_value("a\0b", 3);
         auto redis = connected.redis();
         auto batch = redis.pipeline();

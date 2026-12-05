@@ -210,7 +210,7 @@ TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_meta
     for (const auto field : {"bytes=0-", "bytes=-10"}) {
         SCOPED_TRACE(field);
         const ruvia::http_header_view headers[]{{"Range", field}};
-        const auto request = ruvia::make_http_request("GET", "/", headers, {});
+        const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
         const auto plan = ruvia::plan_http_representation_response(request, {.length_ = payload.size()}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
         ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
         const auto* range = plan.partial();
@@ -379,7 +379,7 @@ TEST(RuviaHttpPublicApi, multipart_response_keeps_satisfiable_parts_in_request_o
     // The client needs the later part first (RFC 9110 §14.2). The two
     // satisfiable ranges are too far apart for optional small-gap coalescing.
     const ruvia::http_header_view headers[]{{"Range", "bytes=400-402, 600-602, 4-8"}};
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
     const auto response = ruvia::plan_http_representation_response(request, {.length_ = payload.size()},
         {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
     ASSERT_EQ(response.status(), ruvia::http_status::partial_content);
@@ -520,7 +520,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
 
     const ruvia::http_header_view single_headers[]{{"Range", "bytes=1-2"}};
-    const auto single_request = ruvia::make_http_request("GET", "/", single_headers, {});
+    const auto single_request = ruvia::make_http_request("GET", "/", single_headers, {}).value();
     const auto single_plan = ruvia::plan_http_representation_response(single_request, representation, options);
     ASSERT_EQ(single_plan.status(), ruvia::http_status::partial_content);
     ASSERT_NE(single_plan.partial(), nullptr);
@@ -535,7 +535,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     EXPECT_EQ(single.content_length(), single_body.size());
 
     const ruvia::http_header_view multipart_headers[]{{"Range", "bytes=1-2,5-6"}};
-    const auto multipart_request = ruvia::make_http_request("GET", "/", multipart_headers, {});
+    const auto multipart_request = ruvia::make_http_request("GET", "/", multipart_headers, {}).value();
     const auto multipart_plan = ruvia::plan_http_representation_response(multipart_request, representation, options);
     ASSERT_EQ(multipart_plan.status(), ruvia::http_status::partial_content);
     ASSERT_NE(multipart_plan.multipart_ranges(), nullptr);
@@ -624,7 +624,7 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
         {"Range", "ByTeS=18446744073709551613-"},
         {"If-Range", etag},
     };
-    const auto request = ruvia::make_http_request("GET", "/", headers, {});
+    const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
     const auto plan = ruvia::plan_http_representation_response(request, {.length_ = size, .etag_ = etag}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
     ASSERT_EQ(plan.status(), ruvia::http_status::partial_content);
     ASSERT_NE(plan.partial(), nullptr);

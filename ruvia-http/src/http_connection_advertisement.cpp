@@ -53,12 +53,22 @@ tl::expected<http_origin_advertisement, http_connection_advertisement_error> dec
     return result;
 }
 
+// Shared RFC 8336 §2 / RFC 9412 §2 ORIGIN payload validator.
 tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes) noexcept {
-    return detail::http_origin_payload_size(origins, max_payload_bytes);
+    std::size_t remaining = max_payload_bytes;
+    for (const auto origin : origins) {
+        if (!is_valid_http_serialized_origin(origin)) {
+            return tl::unexpected(http_connection_advertisement_error::invalid_origin);
+        }
+        if (!detail::reserve_http_prefixed_origin(remaining, origin)) {
+            return tl::unexpected(http_connection_advertisement_error::limit);
+        }
+    }
+    return max_payload_bytes - remaining;
 }
 
 tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes) noexcept {
-    const auto payload_size = detail::http_origin_payload_size(origins, max_payload_bytes);
+    const auto payload_size = http_origin_payload_size(origins, max_payload_bytes);
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
@@ -71,7 +81,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origi
 }
 
 tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t maximum) {
-    const auto payload_size = detail::http_origin_payload_size(origins, std::min(maximum, detail::http2_max_frame_payload_size));
+    const auto payload_size = http_origin_payload_size(origins, std::min(maximum, detail::http2_max_frame_payload_size));
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
@@ -108,11 +118,24 @@ tl::expected<http_alternative_service_advertisement, http_connection_advertiseme
 }
 
 tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
-    return detail::http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
+    if (!detail::is_valid_alternative_service_stream(stream_id, !origin.empty())) {
+        return tl::unexpected(http_connection_advertisement_error::invalid_stream);
+    }
+    if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
+        return tl::unexpected(http_connection_advertisement_error::invalid_origin);
+    }
+    if (!is_valid_http_header_value(field_value)) {
+        return tl::unexpected(http_connection_advertisement_error::invalid_field);
+    }
+    std::size_t remaining = std::min(max_frame_size, detail::http2_max_frame_payload_size);
+    if (!detail::reserve_http_prefixed_origin(remaining, origin) || field_value.size() > remaining) {
+        return tl::unexpected(http_connection_advertisement_error::limit);
+    }
+    return std::size_t{2} + origin.size() + field_value.size();
 }
 
 tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
-    const auto payload_size = detail::http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
+    const auto payload_size = http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
@@ -125,7 +148,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alte
 }
 
 tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view value, std::uint32_t maximum) {
-    const auto payload_size = detail::http2_alternative_service_payload_size(stream_id, origin, value, maximum);
+    const auto payload_size = http2_alternative_service_payload_size(stream_id, origin, value, maximum);
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }

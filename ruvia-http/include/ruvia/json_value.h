@@ -851,6 +851,27 @@ struct json_sequence_value_traits<boxed_array<element_type>> {
     }
 };
 
+// An element that failed to parse is kept as an issue when it recorded its
+// own; otherwise, when the budget collects issues, it is skipped and reported
+// as `expected`. False stops the container parse.
+[[nodiscard]] inline bool recover_invalid_json_element(json_parse_budget& budget, std::string_view& input, std::size_t depth, std::size_t checkpoint, bool inner_issue, const model::model_path& path, std::string_view expected) {
+    if (budget.exhausted()) {
+        return false;
+    }
+    if (inner_issue) {
+        return true;
+    }
+    if (!budget.has_issue_sink()) {
+        return false;
+    }
+    budget.restore_elements(checkpoint);
+    if (!budget.skip_value(input, depth)) {
+        return false;
+    }
+    budget.add_issue(path, "invalid_type", expected);
+    return true;
+}
+
 template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64>
 [[nodiscard]] std::optional<sequence_type> parse_json_sequence_value(std::string_view& input, std::size_t depth, model_string_storage string_storage, json_parse_budget& budget, bool* element_had_issue) {
     using traits_type = json_sequence_value_traits<std::remove_cvref_t<sequence_type>>;
@@ -879,32 +900,14 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
             traits_type::emplace(value, std::move(*element));
             return true;
         }
-        if (budget.exhausted()) {
-            return false;
-        }
-        if (inner_issue) {
-            any_elem_issue = true;
-            return true;
-        }
-        if (!budget.has_issue_sink()) {
-            return false;
-        }
-        budget.restore_elements(elem_checkpoint);
-        if (!budget.skip_value(element_input, depth + 1)) {
-            return false;
-        }
-        budget.add_issue(item_path, "invalid_type", model::expected_type_name<element_type, bin_encoding>());
         any_elem_issue = true;
-        return true;
+        return recover_invalid_json_element(budget, element_input, depth + 1, elem_checkpoint, inner_issue, item_path, model::expected_type_name<element_type, bin_encoding>());
     });
-    if (!consumed) {
+    if (!consumed || (any_elem_issue && element_had_issue == nullptr)) {
         return std::nullopt;
     }
-    if (element_had_issue != nullptr && any_elem_issue) {
+    if (any_elem_issue) {
         *element_had_issue = true;
-    }
-    if (any_elem_issue && element_had_issue == nullptr) {
-        return std::nullopt;
     }
     return value;
 }
@@ -942,23 +945,8 @@ template <typename map_type>
         bool inner_issue = false;
         auto parsed_val = parse_json_value<v_type>(val_input, depth + 1, string_storage, budget, &inner_issue);
         if (!parsed_val.has_value()) {
-            if (budget.exhausted()) {
-                return false;
-            }
-            if (inner_issue) {
-                any_elem_issue = true;
-                return true;
-            }
-            if (!budget.has_issue_sink()) {
-                return false;
-            }
-            budget.restore_elements(elem_checkpoint);
-            if (!budget.skip_value(val_input, depth + 1)) {
-                return false;
-            }
-            budget.add_issue(entry_path, "invalid_type", model::expected_type_name<v_type>());
             any_elem_issue = true;
-            return true;
+            return recover_invalid_json_element(budget, val_input, depth + 1, elem_checkpoint, inner_issue, entry_path, model::expected_type_name<v_type>());
         }
         if (inner_issue) {
             any_elem_issue = true;
@@ -970,16 +958,29 @@ template <typename map_type>
         return true;
     }, consume_key_allocation);
 
-    if (!consumed) {
+    if (!consumed || (any_elem_issue && element_had_issue == nullptr)) {
         return std::nullopt;
     }
-    if (element_had_issue != nullptr && any_elem_issue) {
+    if (any_elem_issue) {
         *element_had_issue = true;
     }
-    if (any_elem_issue && element_had_issue == nullptr) {
+    return value;
+}
+
+// Decodes one JSON string, charging each owned chunk `copies` times, and
+// converts its text with `parse`, which returns a std::optional.
+template <typename parse_type>
+[[nodiscard]] auto parse_json_string_as(std::string_view& input, json_parse_budget& budget, std::size_t copies, parse_type&& parse) -> decltype(parse(std::string_view{})) {
+    std::string decoded;
+    bool started = false;
+    const auto token = parse_json_string(input, &decoded, [&](std::size_t chunk_bytes) noexcept {
+        const bool first = !std::exchange(started, true);
+        return budget.consume_owned_text_chunk(chunk_bytes, copies, first);
+    });
+    if (!token) {
         return std::nullopt;
     }
-    return value;
+    return parse(json_string_text(*token, decoded));
 }
 
 template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_int64>
@@ -1042,16 +1043,9 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         input = remaining;
         return value;
     } else if constexpr (is_ruvia_uuid<field_type>) {
-        std::string decoded;
-        bool started = false;
-        const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-            const bool first = !std::exchange(started, true);
-            return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
+        const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            return uuid::try_parse(text);
         });
-        if (!token) {
-            return std::nullopt;
-        }
-        const auto parsed = uuid::try_parse(json_string_text(*token, decoded));
         if (!parsed) {
             return std::nullopt;
         }
@@ -1060,16 +1054,9 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
     } else if constexpr (is_ruvia_decimal<field_type>) {
         skip_json_whitespace(remaining);
         if (!remaining.empty() && remaining.front() == '"') {
-            std::string decoded;
-            bool started = false;
-            const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-                const bool first = !std::exchange(started, true);
-                return budget.consume_owned_text_chunk(chunk_bytes, 1, first);
+            const auto parsed = parse_json_string_as(remaining, budget, 1, [](std::string_view text) noexcept {
+                return decimal::try_parse(text);
             });
-            if (!token) {
-                return std::nullopt;
-            }
-            const auto parsed = decimal::try_parse(json_string_text(*token, decoded));
             if (!parsed) {
                 return std::nullopt;
             }
@@ -1088,32 +1075,18 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         input = remaining;
         return *parsed;
     } else if constexpr (is_chrono_timestamp<field_type>) {
-        std::string decoded;
-        bool started = false;
-        const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-            const bool first = !std::exchange(started, true);
-            return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
+        const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            return try_parse_rfc3339<typename field_type::duration>(text);
         });
-        if (!token) {
-            return std::nullopt;
-        }
-        const auto parsed = try_parse_rfc3339<typename field_type::duration>(json_string_text(*token, decoded));
         if (!parsed) {
             return std::nullopt;
         }
         input = remaining;
         return *parsed;
     } else if constexpr (is_civil_date<field_type>) {
-        std::string decoded;
-        bool started = false;
-        const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-            const bool first = !std::exchange(started, true);
-            return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
+        const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            return try_parse_civil_date(text);
         });
-        if (!token) {
-            return std::nullopt;
-        }
-        const auto parsed = try_parse_civil_date(json_string_text(*token, decoded));
         if (!parsed) {
             return std::nullopt;
         }
@@ -1149,16 +1122,9 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         if constexpr (allow_stringified_int64) {
             skip_json_whitespace(remaining);
             if (!remaining.empty() && remaining.front() == '"') {
-                std::string decoded;
-                bool started = false;
-                const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-                    const bool first = !std::exchange(started, true);
-                    return budget.consume_owned_text_chunk(chunk_bytes, 1, first);
+                const auto parsed_int = parse_json_string_as(remaining, budget, 1, [](std::string_view text) noexcept {
+                    return parse_integer<field_type>(text);
                 });
-                if (!token) {
-                    return std::nullopt;
-                }
-                const auto parsed_int = parse_integer<field_type>(json_string_text(*token, decoded));
                 if (!parsed_int) {
                     return std::nullopt;
                 }

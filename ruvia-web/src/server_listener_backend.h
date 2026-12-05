@@ -16,6 +16,7 @@
 #include <asio/ip/tcp.hpp>
 
 #include "connection_lifecycle.h"
+#include "operation_steps.h"
 #include "runtime_control.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -298,9 +299,7 @@ protected:
 #endif
 
         std::exception_ptr posting_failure;
-        bool posted = dispatch_worker_listener_controls(prepare_controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-            return self->post_worker_control(pin, worker_index, std::move(command));
-        }, posting_failure);
+        bool posted = post_worker_controls(*self, pin, prepare_controls, posting_failure);
 #if defined(_WIN32)
         if (acceptor != nullptr) {
             if (posted) {
@@ -320,9 +319,7 @@ protected:
         }
         if (!failure) {
             posting_failure = nullptr;
-            posted = self->backend_running(pin) && dispatch_worker_listener_controls(open_controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-                return self->post_worker_control(pin, worker_index, std::move(command));
-            }, posting_failure);
+            posted = self->backend_running(pin) && post_worker_controls(*self, pin, open_controls, posting_failure);
             open_controls.clear();
             co_await opened_completion.wait();
             failure = listener_control_round_failure(opened_completion, posted, worker_count, "the host began stopping before every worker accepted the listeners", posting_failure);
@@ -347,9 +344,7 @@ protected:
         }
         if (failure) {
             std::exception_ptr ignored_posting;
-            (void)dispatch_worker_listener_controls(discard_controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-                return self->post_worker_control(pin, worker_index, std::move(command));
-            }, ignored_posting);
+            (void)post_worker_controls(*self, pin, discard_controls, ignored_posting);
 #if defined(_WIN32)
             if (acceptor != nullptr) {
                 (void)acceptor->post_control(std::move(discard_acceptor));
@@ -379,6 +374,13 @@ private:
     }
     [[nodiscard]] const derived_type& derived() const noexcept {
         return static_cast<const derived_type&>(*this);
+    }
+
+    template <typename pin_type>
+    [[nodiscard]] static bool post_worker_controls(derived_type& self, pin_type& pin, listener_control_list& controls, std::exception_ptr& posting_failure) noexcept {
+        return dispatch_worker_listener_controls(controls, [&](std::size_t worker_index, move_only_function<void()> command) {
+            return self.post_worker_control(pin, worker_index, std::move(command));
+        }, posting_failure);
     }
 
     static task<void> run_remove(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
@@ -412,9 +414,7 @@ private:
             self->remove_worker_listener(pin, worker_index, slot, receipt, options);
         });
         std::exception_ptr posting_failure;
-        const bool posted = self->backend_running(pin) && dispatch_worker_listener_controls(controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-            return self->post_worker_control(pin, worker_index, std::move(command));
-        }, posting_failure);
+        const bool posted = self->backend_running(pin) && post_worker_controls(*self, pin, controls, posting_failure);
         controls.clear();
         co_await completion.wait();
         if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker removed the listener", posting_failure)) {
@@ -436,11 +436,7 @@ private:
         }
         stop_group stopping(stops);
         for (const auto& count : counts) {
-            auto step = steps.try_next();
-            if (!step.has_value()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "wait_connections_closed");
-            }
-            co_await connection_count::wait(count, caller, std::move(*step), stopping.token());
+            co_await connection_count::wait(count, caller, detail::next_step_or_timeout(steps, "wait_connections_closed"), stopping.token());
         }
     }
 
@@ -461,9 +457,7 @@ private:
             self->adopt_worker_tls(pin, worker_index, slot, identities);
         });
         std::exception_ptr posting_failure;
-        const bool posted = dispatch_worker_listener_controls(controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-            return self->post_worker_control(pin, worker_index, std::move(command));
-        }, posting_failure);
+        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
         co_await completion.wait();
         if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker adopted the TLS identities", posting_failure)) {
             std::rethrow_exception(failure);
@@ -485,9 +479,7 @@ private:
             }
         });
         std::exception_ptr posting_failure;
-        const bool posted = dispatch_worker_listener_controls(controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-            return self->post_worker_control(pin, worker_index, std::move(command));
-        }, posting_failure);
+        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
         co_await completion.wait();
         if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker accepted the connection control", posting_failure)) {
             std::rethrow_exception(failure);
@@ -509,9 +501,7 @@ private:
             duplicates[worker_index] = self->duplicate_worker_listener(pin, worker_index, slot);
         });
         std::exception_ptr posting_failure;
-        const bool posted = dispatch_worker_listener_controls(controls, [&](std::size_t worker_index, move_only_function<void()> command) {
-            return self->post_worker_control(pin, worker_index, std::move(command));
-        }, posting_failure);
+        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
         co_await completion.wait();
 
         listener_sockets result;

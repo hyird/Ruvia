@@ -292,8 +292,7 @@ public:
     root_task(const root_task&) = delete;
     root_task& operator=(const root_task&) = delete;
 
-    root_task(root_task&& other) noexcept :
-        state_(std::move(other.state_)) {}
+    root_task(root_task&&) noexcept = default;
 
     root_task& operator=(root_task&& other) noexcept {
         if (this != &other) {
@@ -337,6 +336,22 @@ public:
     [[nodiscard]] t_type take_value() &&
         requires(!std::is_void_v<t_type>)
     {
+        return take_result();
+    }
+    void take_value() &&
+        requires std::is_void_v<t_type>
+    {
+        take_result();
+    }
+    void take_value() & = delete;
+    void take_value() const& = delete;
+    void take_value() const&& = delete;
+
+private:
+    explicit root_task(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
+        state_(std::move(state_value)) {}
+
+    t_type take_result() {
         if (!state_) {
             throw std::logic_error("root task has no result");
         }
@@ -352,31 +367,6 @@ public:
         } retire{state_, state_value};
         return state_value->take_value();
     }
-    void take_value() &&
-        requires std::is_void_v<t_type>
-    {
-        if (!state_) {
-            throw std::logic_error("root task has no result");
-        }
-        auto state_value = state_;
-        struct retire_state final {
-            std::shared_ptr<detail::root_task_state<t_type>>& state_;
-            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
-            ~retire_state() {
-                if (state_ == expected_ && !expected_->completion().valid()) {
-                    state_.reset();
-                }
-            }
-        } retire{state_, state_value};
-        state_value->take_value();
-    }
-    void take_value() & = delete;
-    void take_value() const& = delete;
-    void take_value() const&& = delete;
-
-private:
-    explicit root_task(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
-        state_(std::move(state_value)) {}
 
     [[nodiscard]] const detail::root_task_state<t_type>& require_state() const {
         if (!state_) {
@@ -396,6 +386,8 @@ private:
 };
 
 namespace detail {
+// event_loop::submit and the web worker runtime both adopt a completed
+// launch's state into its public handle.
 struct root_task_access final {
     template <typename t_type>
     [[nodiscard]] static root_task<t_type> make(std::shared_ptr<root_task_state<t_type>> state) noexcept {

@@ -76,10 +76,6 @@ enum class db_source_kind : std::uint8_t { table,
 
 struct db_stored_type final {
     db_stored_type() = default;
-    db_stored_type(const db_stored_type&) = default;
-    db_stored_type& operator=(const db_stored_type&) = default;
-    db_stored_type(db_stored_type&&) noexcept = default;
-    db_stored_type& operator=(db_stored_type&&) noexcept = default;
     db_stored_type(const db_type_definition& source_value) :
         data_type_(source_value.data_type_),
         custom_name_(source_value.custom_name_),
@@ -114,30 +110,6 @@ struct db_query_node final {
     db_query_node(db_node_kind kind, db_value&& value) :
         kind_(kind),
         value_(std::move(value)) {}
-    db_query_node(const db_query_node& source_value) :
-        kind_(source_value.kind_),
-        value_(db_value(source_value.value_)),
-        text_(source_value.text_),
-        qualifier_(source_value.qualifier_),
-        args_(source_value.args_),
-        orders_(source_value.orders_),
-        type_(source_value.type_),
-        binary_(source_value.binary_),
-        unary_(source_value.unary_),
-        date_part_(source_value.date_part_),
-        left_(source_value.left_),
-        right_(source_value.right_),
-        query_(source_value.query_),
-        flag_(source_value.flag_),
-        explicit_alias_(source_value.explicit_alias_),
-        frame_(source_value.frame_) {
-        named_.reserve(source_value.named_.size());
-        for (const auto& argument : source_value.named_) {
-            named_.emplace_back(argument.name_, argument.expression_);
-        }
-    }
-    db_query_node(db_query_node&&) noexcept = default;
-    db_query_node& operator=(db_query_node&&) = delete;
     db_node_kind kind_;
     db_value value_;
     std::string text_;
@@ -170,19 +142,10 @@ struct db_stored_source_column final {
     db_stored_source_column(const db_source_column& source_value) :
         name_(source_value.name_),
         type_(source_value.type_) {}
-    db_stored_source_column(const db_stored_source_column&) = default;
-    db_stored_source_column& operator=(const db_stored_source_column&) = default;
-    db_stored_source_column(db_stored_source_column&&) noexcept = default;
-    db_stored_source_column& operator=(db_stored_source_column&&) noexcept = default;
     std::string name_;
     db_stored_type type_;
 };
 struct db_query_source final {
-    db_query_source() = default;
-    db_query_source(const db_query_source&) = default;
-    db_query_source& operator=(const db_query_source&) = default;
-    db_query_source(db_query_source&&) noexcept = default;
-    db_query_source& operator=(db_query_source&&) noexcept = default;
     db_source_kind kind_{db_source_kind::table};
     std::string name_;
     std::string alias_;
@@ -206,12 +169,6 @@ struct db_stored_join final {
         type_(type),
         source_(std::move(source_value)),
         on_(on) {}
-    db_stored_join(const db_stored_join& source_value) :
-        type_(source_value.type_),
-        source_(source_value.source_),
-        on_(source_value.on_),
-        using_columns_(source_value.using_columns_) {}
-    db_stored_join(db_stored_join&&) noexcept = default;
     db_join_type type_;
     db_query_source source_;
     std::size_t on_{no_db_node};
@@ -236,13 +193,6 @@ struct db_stored_cte final {
             columns_.emplace_back(std::string_view(column));
         }
     }
-    db_stored_cte(const db_stored_cte& source_value) :
-        name_(source_value.name_),
-        query_(source_value.query_),
-        recursive_(source_value.recursive_),
-        materialization_(source_value.materialization_),
-        columns_(source_value.columns_) {}
-    db_stored_cte(db_stored_cte&&) noexcept = default;
     std::string name_;
     std::size_t query_;
     bool recursive_{false};
@@ -254,11 +204,6 @@ struct db_stored_set_operation final {
     std::size_t query_;
 };
 struct db_stored_conflict final {
-    db_stored_conflict() = default;
-    db_stored_conflict(const db_stored_conflict&) = default;
-    db_stored_conflict& operator=(const db_stored_conflict&) = default;
-    db_stored_conflict(db_stored_conflict&&) noexcept = default;
-    db_stored_conflict& operator=(db_stored_conflict&&) noexcept = default;
     std::vector<std::string> columns_;
     std::string constraint_;
     std::size_t index_predicate_{no_db_node};
@@ -277,10 +222,6 @@ struct db_stored_lock final {
             tables_.emplace_back(table);
         }
     }
-    db_stored_lock(const db_stored_lock&) = default;
-    db_stored_lock& operator=(const db_stored_lock&) = default;
-    db_stored_lock(db_stored_lock&&) noexcept = default;
-    db_stored_lock& operator=(db_stored_lock&&) noexcept = default;
     db_row_lock mode_;
     bool nowait_{false};
     bool skip_locked_{false};

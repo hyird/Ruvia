@@ -1190,7 +1190,7 @@ std::shared_ptr<websocket_state> create_websocket_state(websocket_session_core& 
 // here, since nothing after this frame holds any of them. The sink classifies
 // each: a peer that resets instead of answering the Close, or a close-handshake
 // timeout that aborted the transport, ends the connection normally.
-task<void> finish_websocket_session_core(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
+task<void> finish_websocket_session(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
     connection_failure.invoke(remote_address, exception);
     try {
         if (exception != nullptr) {

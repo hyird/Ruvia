@@ -189,21 +189,19 @@ struct test_app::impl_type final {
         if (!request.cookies_.empty()) {
             active_headers.push_back(http_header_view("Cookie", request.cookies_));
         }
+        auto parsed = make_http_request({
+            .method_ = request.method_,
+            .target_ = request.target_,
+            .headers_ = active_headers.view(),
+            .body_ = std::as_bytes(std::span(request.body_.data(), request.body_.size())),
+            .request_target_policy_ = options_.server_.request_target_policy_,
+        });
         std::optional<http_protocol_error> parse_error;
-        auto parsed_value = [&]() {
-            try {
-                return make_http_request({
-                    .method_ = request.method_,
-                    .target_ = request.target_,
-                    .headers_ = active_headers.view(),
-                    .body_ = std::as_bytes(std::span(request.body_.data(), request.body_.size())),
-                    .request_target_policy_ = options_.server_.request_target_policy_,
-                });
-            } catch (const http_protocol_error& error) {
-                parse_error = error;
-                return make_http_request("GET", "/", {}, {});
-            }
-        }();
+        if (!parsed) {
+            parse_error = make_http_protocol_error(parsed.error());
+            parsed = make_http_request("GET", "/");
+        }
+        auto& parsed_value = *parsed;
 
         const auto& routes_value = *routes_;
         const auto resolution = routes_value.resolve(parsed_value);

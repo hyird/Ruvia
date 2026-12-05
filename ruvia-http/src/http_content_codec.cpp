@@ -291,6 +291,7 @@ void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> 
             encoders.free_[encoders.count_++] = std::move(encoder);
             return;
         } catch (...) {
+            // An encoder that cannot reset is destroyed instead of pooled.
         }
     }
 }

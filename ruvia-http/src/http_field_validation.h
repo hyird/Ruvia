@@ -10,6 +10,7 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 
@@ -55,12 +56,6 @@ private:
 // its replacement; the setter owns the separate append/replace policy.
 [[nodiscard]] response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept;
 
-[[nodiscard]] bool is_forbidden_response_trailer_name(std::string_view name) noexcept;
-
-// Trailer advertisements and actual request sections use the same policy.
-// Accept-Ranges is permitted in response trailers, not request trailers.
-[[nodiscard]] bool is_forbidden_http_request_trailer_name(std::string_view name) noexcept;
-
 // The single rule for one generated request trailer field: valid field syntax
 // (RFC 9110 section 5), a name a sender may place in request trailers (RFC 9110
 // section 6.5.1), and a charge to the section `budget`, which is unchanged on
@@ -69,7 +64,7 @@ private:
     if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
         return http_request_trailer_status::invalid_field;
     }
-    if (is_forbidden_http_request_trailer_name(name)) {
+    if (is_forbidden_http_request_trailer_field_name(name)) {
         return http_request_trailer_status::forbidden_field;
     }
     if (!budget.add_field(name, value)) {
@@ -147,10 +142,6 @@ std::string_view http_trim_weak_etag_prefix(value_type&&) = delete;
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {
     return value.size() >= 2 && value[0] == 'W' && value[1] == '/';
-}
-
-[[nodiscard]] inline bool http_is_strong_etag(std::string_view value) noexcept {
-    return !value.empty() && value.front() == '"';
 }
 
 [[nodiscard]] inline bool http_strong_etag_equals(std::string_view left, std::string_view right) noexcept {

@@ -200,7 +200,7 @@ private:
 // belong to one lifecycle thread.
 class worker_group final {
 public:
-    worker_group();
+    worker_group() = default;
     ~worker_group();
 
     worker_group(const worker_group&) = delete;

@@ -45,7 +45,7 @@ public:
             return false;
         }
         if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-            const auto continuation = suspended->continuation();
+            const auto continuation = suspended->continuation_;
             try {
                 state_.template emplace<ready_after_suspend_type>(continuation, std::move(value));
             } catch (...) {
@@ -65,8 +65,7 @@ public:
             return false;
         }
         if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-            const auto continuation = suspended->continuation();
-            state_.template emplace<ready_after_suspend_type>(continuation);
+            state_.template emplace<ready_after_suspend_type>(suspended->continuation_);
             return true;
         }
         std::terminate();
@@ -77,23 +76,15 @@ public:
         if (ready == nullptr) {
             std::terminate();
         }
-        return ready->continuation();
+        return ready->continuation_;
     }
 
     t_type take_value() & noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-        struct mark_consumed final {
-            state_type& state_;
-            ~mark_consumed() {
-                state_.template emplace<consumed_type>();
-            }
-        };
         if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
-            const mark_consumed consumed{state_};
-            return std::move(*ready).take_value();
+            return consume(ready->value_);
         }
         if (auto* ready = std::get_if<ready_after_suspend_type>(&state_)) {
-            const mark_consumed consumed{state_};
-            return std::move(*ready).take_value();
+            return consume(ready->value_);
         }
         std::terminate();
     }
@@ -112,7 +103,7 @@ public:
             return false;
         } else {
             if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
-                std::optional<t_type> extracted(std::move(*ready).take_value());
+                std::optional<t_type> extracted(std::move(ready->value_));
                 state_.template emplace<consumed_type>();
                 return extracted;
             }
@@ -127,69 +118,33 @@ private:
     struct unit_type final {};
     using storage_type = std::conditional_t<std::is_void_v<t_type>, unit_type, t_type>;
 
-    class suspended_type final {
-    public:
-        explicit suspended_type(std::coroutine_handle<> continuation) noexcept :
-            continuation_(continuation) {}
-
-        [[nodiscard]] std::coroutine_handle<> continuation() const noexcept {
-            return continuation_;
-        }
-
-    private:
+    struct suspended_type final {
         std::coroutine_handle<> continuation_;
     };
 
-    class ready_before_suspend_type final {
-    public:
-        ready_before_suspend_type() noexcept
-            requires std::is_void_v<t_type>
-        = default;
-
-        template <typename u_type = t_type>
-            requires(!std::is_void_v<u_type>)
-        explicit ready_before_suspend_type(u_type&& value) noexcept(std::is_nothrow_move_constructible_v<u_type>) :
-            value_(std::move(value)) {}
-
-        t_type take_value() && noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-            if constexpr (!std::is_void_v<t_type>) {
-                return std::move(value_);
-            }
-        }
-
-    private:
+    struct ready_before_suspend_type final {
         [[no_unique_address]] storage_type value_{};
     };
 
-    class ready_after_suspend_type final {
-    public:
-        explicit ready_after_suspend_type(std::coroutine_handle<> continuation) noexcept
-            requires std::is_void_v<t_type>
-            :
-            continuation_(continuation) {}
-
-        template <typename u_type = t_type>
-            requires(!std::is_void_v<u_type>)
-        ready_after_suspend_type(std::coroutine_handle<> continuation, u_type&& value) noexcept(std::is_nothrow_move_constructible_v<u_type>) :
-            value_(std::move(value)),
-            continuation_(continuation) {}
-
-        [[nodiscard]] std::coroutine_handle<> continuation() const noexcept {
-            return continuation_;
-        }
-
-        t_type take_value() && noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-            if constexpr (!std::is_void_v<t_type>) {
-                return std::move(value_);
-            }
-        }
-
-    private:
-        [[no_unique_address]] storage_type value_{};
+    struct ready_after_suspend_type final {
         std::coroutine_handle<> continuation_;
+        [[no_unique_address]] storage_type value_{};
     };
 
     using state_type = std::variant<pending_type, suspended_type, ready_before_suspend_type, ready_after_suspend_type, consumed_type>;
+
+    // Marks the state consumed once the return value is constructed.
+    t_type consume([[maybe_unused]] storage_type& value) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
+        struct mark_consumed final {
+            state_type& state_;
+            ~mark_consumed() {
+                state_.template emplace<consumed_type>();
+            }
+        } consumed{state_};
+        if constexpr (!std::is_void_v<t_type>) {
+            return std::move(value);
+        }
+    }
 
     state_type state_;
 };

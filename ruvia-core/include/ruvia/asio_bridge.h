@@ -243,7 +243,7 @@ public:
     // Move construction transfers one attachment without touching its context.
     // Move assignment would implicitly stop the target attachment, so it stays
     // deleted and ownership transfer remains explicit.
-    event_loop_attachment(event_loop_attachment&& other) noexcept;
+    event_loop_attachment(event_loop_attachment&&) noexcept = default;
     event_loop_attachment& operator=(event_loop_attachment&& other) = delete;
 
     [[nodiscard]] bool valid() const noexcept;

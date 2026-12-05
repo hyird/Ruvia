@@ -21,6 +21,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/ip/tcp.hpp>
@@ -1398,6 +1404,24 @@ private:
     std::future<void> done_;
     std::thread thread_;
 };
+
+// Live backend tests share one server between concurrent test processes. A
+// permanent object (table, lock, Redis key) named through this helper belongs
+// to the calling process only: the suffix is stable for the process lifetime
+// and differs between processes running at the same time. Short ASCII bases
+// stay valid unquoted SQL identifiers within PostgreSQL's 63-byte limit.
+[[nodiscard]] inline std::string isolated_name(std::string_view base) {
+#ifdef _WIN32
+    static const auto suffix = "_" + std::to_string(_getpid());
+#else
+    static const auto suffix = "_" + std::to_string(getpid());
+#endif
+    std::string name;
+    name.reserve(base.size() + suffix.size());
+    name.append(base);
+    name.append(suffix);
+    return name;
+}
 
 inline task<void> observe_backend_completion(task<void> operation, bool& completed) {
     try {

@@ -34,9 +34,7 @@ template <typename forbidden_name_type>
 }
 
 [[nodiscard]] bool is_valid_http_request_trailer_field_value(std::string_view value, http_field_list_role role) noexcept {
-    return is_valid_http_trailer_field_value(value, role, [](std::string_view name) noexcept {
-        return is_forbidden_http_request_trailer_name(name);
-    });
+    return is_valid_http_trailer_field_value(value, role, is_forbidden_http_request_trailer_field_name);
 }
 
 [[nodiscard]] bool is_valid_http_cors_request_header_names(std::string_view value) noexcept {
@@ -222,14 +220,6 @@ std::optional<std::uint64_t> parse_http_content_length(std::string_view field_va
     }
     return state.value();
 }
-
-bool is_forbidden_http_request_trailer_field_name(std::string_view field_name) noexcept {
-    return detail::is_forbidden_http_request_trailer_name(field_name);
-}
-
-bool is_forbidden_http_response_trailer_field_name(std::string_view field_name) noexcept {
-    return detail::is_forbidden_response_trailer_name(field_name);
-}
 }  // namespace ruvia
 
 namespace ruvia::detail {
@@ -294,26 +284,32 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_f
 }
 
 }  // namespace
+}  // namespace ruvia::detail
 
-bool is_forbidden_http_request_trailer_name(std::string_view name) noexcept {
-    const auto kind = classify_http_field(name);
-    if (is_forbidden_trailer_name_in_either_direction(name, kind)) {
+namespace ruvia {
+
+// Trailer advertisements and actual request sections use the same policy.
+// Accept-Ranges is permitted in response trailers, not request trailers.
+bool is_forbidden_http_request_trailer_field_name(std::string_view name) noexcept {
+    using detail::http_field_kind;
+    const auto kind = detail::classify_http_field(name);
+    if (detail::is_forbidden_trailer_name_in_either_direction(name, kind)) {
         return true;
     }
     return kind == http_field_kind::access_control_request_headers || kind == http_field_kind::access_control_request_method || kind == http_field_kind::origin || http_ascii_equals_ignore_case(name, "Accept-Ranges");
 }
 
-bool is_forbidden_response_trailer_name(std::string_view name) noexcept {
+bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexcept {
     // The response header classifier is the authoritative set of standardized
     // fields Ruvia manages. RFC 9110 explicitly permits only ETag (section
     // 8.8.3) and Accept-Ranges (section 14.3) from that set in trailers; every
     // other known field lacks trailer permission or controls framing,
     // representation handling, caching, routing, cookies, methods, or CORS.
-    if (const auto known = classify_response_header_name(name); known != 0 && known != response_header_etag && known != response_header_accept_ranges) {
+    if (const auto known = detail::classify_response_header_name(name); known != 0 && known != detail::response_header_etag && known != detail::response_header_accept_ranges) {
         return true;
     }
 
-    if (is_forbidden_trailer_name_in_either_direction(name, classify_http_field(name))) {
+    if (detail::is_forbidden_trailer_name_in_either_direction(name, detail::classify_http_field(name))) {
         return true;
     }
 
@@ -348,18 +344,20 @@ bool is_forbidden_response_trailer_name(std::string_view name) noexcept {
     }
 }
 
+}  // namespace ruvia
+
+namespace ruvia::detail {
+
 bool is_forbidden_http_binary_response_field(std::string_view name) noexcept {
     return is_forbidden_http_binary_connection_field(name) || http_ascii_equals_ignore_case(name, "te");
 }
 
 [[nodiscard]] bool is_valid_http_response_trailer_field_value(std::string_view value, http_field_list_role role) noexcept {
-    return is_valid_http_trailer_field_value(value, role, [](std::string_view name) noexcept {
-        return is_forbidden_response_trailer_name(name);
-    });
+    return is_valid_http_trailer_field_value(value, role, is_forbidden_http_response_trailer_field_name);
 }
 
 [[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value) noexcept {
-    return is_valid_http_header_name(name) && !is_forbidden_response_trailer_name(name) && is_valid_http_header_value(value);
+    return is_valid_http_header_name(name) && !is_forbidden_http_response_trailer_field_name(name) && is_valid_http_header_value(value);
 }
 
 response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept {

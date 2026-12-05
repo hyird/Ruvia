@@ -12,6 +12,7 @@
 
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
+#include "operation_steps.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
@@ -209,11 +210,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
     output.relay_stop_ = &downstream_stop;
     const ruvia::operation_steps steps(operation);
     const auto next_step = [&steps] {
-        auto step = steps.try_next();
-        if (!step.has_value()) {
-            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body forwarding");
-        }
-        return std::move(*step);
+        return ruvia::detail::next_step_or_timeout(steps, "request body forwarding");
     };
     for (;;) {
         if (output.stopped_) {

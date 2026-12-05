@@ -1,7 +1,5 @@
 #ifdef RUVIA_ENABLE_REDIS
 
-#include <memory>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -21,6 +19,7 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
+#include "worker_capability_registration.h"
 
 namespace ruvia::detail {
 
@@ -72,58 +71,19 @@ constexpr erased_capability_ops redis_capability_ops{
     .join_ = &redis_registry_join,
 };
 
-[[nodiscard]] worker_capability_extension* find_redis_extension(std::vector<worker_capability_extension>& extensions) noexcept {
-    const void* const key = redis_capability_key();
-    for (auto& ext : extensions) {
-        if (ext.key_ == key) {
-            return &ext;
-        }
-    }
-    return nullptr;
-}
-
 template <typename host_type>
 host_type& register_redis_capability(host_type& host, redis_registration_config config, const char* running_message) {
     host.require_stopped(running_message);
     validate_capability_alias(config.alias_.view(), "redis alias must not be empty");
     redis_definition_type replacement{std::string(config.alias_.view()), redis_config_storage(config.config_)};
-    std::optional<redis_definition_type> retired;
-    return host.edit_capability_extension(
-        [&replacement, &retired](std::vector<worker_capability_extension>& extensions) {
-        auto* const ext = find_redis_extension(extensions);
-        if (ext == nullptr) {
-            auto definitions = std::make_shared<std::vector<redis_definition_type>>();
-            definitions->push_back(std::move(replacement));
-            extensions.push_back(worker_capability_extension{
-                .key_ = redis_capability_key(),
-                .start_order_ = redis_capability_start_order,
-                .app_config_ = std::move(definitions),
-                .create_ = &create_redis_registry,
-                .ops_ = redis_capability_ops,
-            });
-            return;
-        }
-        auto& definitions = *static_cast<std::vector<redis_definition_type>*>(ext->app_config_.get());
-        upsert_named_capability_definition(definitions, std::move(replacement), retired);
-    },
-        running_message);
-}
-
-template <typename host_type>
-host_type& clear_redis_capability(host_type& host, const char* running_message) {
-    std::shared_ptr<void> retired;
-    return host.edit_capability_extension(
-        [&retired](std::vector<worker_capability_extension>& extensions) {
-        const void* const key = redis_capability_key();
-        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
-            if (it->key_ == key) {
-                retired = std::move(it->app_config_);
-                extensions.erase(it);
-                break;
-            }
-        }
-    },
-        running_message);
+    return register_capability_definition(host,
+        worker_capability_extension{
+            .key_ = redis_capability_key(),
+            .start_order_ = redis_capability_start_order,
+            .create_ = &create_redis_registry,
+            .ops_ = redis_capability_ops,
+        },
+        std::move(replacement), running_message);
 }
 
 }  // namespace
@@ -175,7 +135,7 @@ application& use_redis(application& app, redis_config config) {
 }
 
 application& use_redis(application& app, std::nullptr_t) {
-    return detail::clear_redis_capability(app, "cannot configure redis while app is running");
+    return detail::clear_capability_extension(app, detail::redis_capability_key(), "cannot configure redis while app is running");
 }
 
 test_app& use_redis(test_app& app, redis_registration_config config) {
@@ -187,7 +147,7 @@ test_app& use_redis(test_app& app, redis_config config) {
 }
 
 test_app& use_redis(test_app& app, std::nullptr_t) {
-    return detail::clear_redis_capability(app, "cannot configure redis after test_app first dispatch()");
+    return detail::clear_capability_extension(app, detail::redis_capability_key(), "cannot configure redis after test_app first dispatch()");
 }
 
 router& bind_redis(router& target, std::string_view alias, const redis_client& client) {

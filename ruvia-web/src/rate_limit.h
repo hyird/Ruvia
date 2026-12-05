@@ -55,22 +55,6 @@ namespace ruvia::detail {
     return std::string_view(buffer.data(), 19);
 }
 
-[[nodiscard]] inline std::string_view rate_limit_key_for(const ip_address& address, char (&buffer)[rate_limit_key_buffer_bytes]) noexcept {
-    return rate_limit_key_for(address, std::span<char, rate_limit_key_buffer_bytes>(buffer));
-}
-
-[[nodiscard]] inline std::string_view rate_limit_key_for(std::string_view remote_address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    const auto parsed = ip_address::try_parse(remote_address);
-    if (!parsed.has_value()) {
-        return remote_address;
-    }
-    return rate_limit_key_for(*parsed, buffer);
-}
-
-[[nodiscard]] inline std::string_view rate_limit_key_for(std::string_view remote_address, char (&buffer)[rate_limit_key_buffer_bytes]) noexcept {
-    return rate_limit_key_for(remote_address, std::span<char, rate_limit_key_buffer_bytes>(buffer));
-}
-
 enum class route_rate_limit_presence : std::uint8_t {
     absent,
     present,

@@ -202,20 +202,6 @@ public:
         }
     }
 
-    void note_data_submitted(http_stream_id stream_id, std::size_t bytes_value) noexcept {
-        if (bytes_value == 0) {
-            return;
-        }
-        for (auto position = admission_order_size_; position != 0; --position) {
-            const auto i = admission_order_[position - 1];
-            if (held_[i] == stream_id && progress_[i].queued_ == 0 && progress_[i].in_flight_ == 0) {
-                progress_[i].queued_ = bytes_value;
-                return;
-            }
-        }
-        std::terminate();
-    }
-
     void note_data_output(http_stream_id stream_id, std::size_t bytes_value) noexcept {
         // DATA bytes retain their order within each stream, even when other
         // streams' frames interleave or one batch contains several reservations.

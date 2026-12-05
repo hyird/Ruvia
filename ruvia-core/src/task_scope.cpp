@@ -63,10 +63,7 @@ void task_scope::spawn(task<void> task_value) & {
     if (!worker_.is_current()) {
         throw std::logic_error("task scope spawn must run on its bound worker");
     }
-    const auto join_started = [this] {
-        return std::holds_alternative<task_scope_joining_type>(lifecycle_) || std::holds_alternative<task_scope_joined_type>(lifecycle_);
-    };
-    if (join_started()) {
+    if (!std::holds_alternative<task_scope_open_type>(lifecycle_)) {
         throw std::logic_error("cannot spawn a task after task scope join started");
     }
     task_value.prepare_direct_start();
@@ -76,7 +73,7 @@ void task_scope::spawn(task<void> task_value) & {
     node_type* node_value = nullptr;
     try {
         auto pending = std::make_unique<node_type>(*this, std::move(task_value));
-        if (join_started()) {
+        if (!std::holds_alternative<task_scope_open_type>(lifecycle_)) {
             throw std::logic_error("cannot spawn a task after task scope join started");
         }
         // Node allocation can reenter and retire a scoped cold frame.
@@ -133,7 +130,7 @@ bool task_scope::join_operation::await_ready() {
     if (!scope_->worker_.is_current()) {
         throw std::logic_error("task scope join must run on its bound worker");
     }
-    if (std::holds_alternative<task_scope_joining_type>(scope_->lifecycle_) || std::holds_alternative<task_scope_joined_type>(scope_->lifecycle_)) {
+    if (!std::holds_alternative<task_scope_open_type>(scope_->lifecycle_)) {
         throw std::logic_error("task scope can only be joined once");
     }
     started_ = true;
@@ -154,7 +151,9 @@ void task_scope::join_operation::await_resume() {
         std::terminate();
     }
     scope_->lifecycle_.template emplace<task_scope_joined_type>();
-    scope_->rethrow_failure();
+    if (scope_->failure_ != nullptr) {
+        std::rethrow_exception(std::exchange(scope_->failure_, {}));
+    }
 }
 
 void task_scope::resume_join_if_idle() noexcept {
@@ -202,12 +201,6 @@ void task_scope::finish(node_type* node_value) noexcept {
         }
     }
     resume_join_if_idle();
-}
-
-void task_scope::rethrow_failure() {
-    if (failure_ != nullptr) {
-        std::rethrow_exception(std::exchange(failure_, {}));
-    }
 }
 
 }  // namespace ruvia

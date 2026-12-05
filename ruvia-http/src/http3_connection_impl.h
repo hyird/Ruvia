@@ -353,6 +353,18 @@ public:
     // --- lifecycle & status mapping (http3_connection.cpp) --------------------
     [[nodiscard]] http3_transport_result fail(int library_error) noexcept;
     [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
+    // The native ID for a transport stream operation, or the status it reports
+    // on a failed connection or an out-of-range ID.
+    [[nodiscard]] tl::expected<std::int64_t, http3_transport_status> transport_stream_id(http_stream_id stream_id) const noexcept {
+        if (connection_error_) {
+            return tl::unexpected(http3_transport_status::closed);
+        }
+        const auto native_id = detail::try_http3_stream_id(stream_id);
+        if (!native_id) {
+            return tl::unexpected(http3_transport_status::invalid_state);
+        }
+        return *native_id;
+    }
     [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
     void throw_if_no_memory(int result);
     void rethrow_callback_error();

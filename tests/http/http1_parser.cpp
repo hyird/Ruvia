@@ -1322,20 +1322,15 @@ TEST(Ruvia, http1_parse_caps_header_field_count) {
         }
         request.append("\r\n");
         const auto result_value = parse_http1_request_message(request);
-        bool constructed_rejected = false;
-        try {
-            const auto constructed = ruvia::make_http_request("GET", "/", fields, {});
-            EXPECT_EQ(constructed.headers().size(), field_count);
-        } catch (const ruvia::http_protocol_error& error) {
-            constructed_rejected = error.status() == ruvia::http_status::request_header_fields_too_large;
-        }
+        const auto constructed = ruvia::make_http_request("GET", "/", fields, {});
         if (excess == 0) {
             EXPECT_TRUE(result_value.complete());
             EXPECT_EQ(result_value.state_.request().headers().size(), field_count);
-            EXPECT_TRUE(!constructed_rejected);
+            ASSERT_TRUE(constructed.has_value());
+            EXPECT_EQ(constructed->headers().size(), field_count);
         } else {
             EXPECT_TRUE(is_failure(result_value, http_parse_error::header_too_large));
-            EXPECT_TRUE(constructed_rejected);
+            EXPECT_TRUE(!constructed && constructed.error() == http_parse_error::header_too_large);
         }
     }
 }
@@ -1630,7 +1625,7 @@ TEST(Ruvia, http1_request_parser_honors_proxy_preserve_utf8_target_policy) {
         EXPECT_TRUE(is_failure(proxy_parser.parse(wire), http_parse_error::invalid_request_target)) << bad_target;
     }
 
-    const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}).value();
     EXPECT_EQ(built.path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
     EXPECT_EQ(built.query_string(), "k=\xE5\x80\xBC|2");
 }

@@ -17,6 +17,7 @@
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
 #include "inbound_buffer_ops.h"
+#include "operation_steps.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http1_connection_plan.h"
@@ -622,14 +623,7 @@ task<std::string_view> lazy_buffered_body::read_all(operation_options operation)
 
 task<void> lazy_buffered_body::discard(operation_options operation) {
     const operation_steps steps(std::move(operation));
-    for (;;) {
-        auto step = steps.try_next();
-        if (!step.has_value()) {
-            operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
-        }
-        if (!co_await reader_.read(std::move(*step))) {
-            break;
-        }
+    while (co_await reader_.read(detail::next_step_or_timeout(steps, "request body read"))) {
     }
 }
 

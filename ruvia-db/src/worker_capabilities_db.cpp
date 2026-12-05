@@ -1,6 +1,5 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,6 +21,7 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
+#include "worker_capability_registration.h"
 
 namespace ruvia::detail {
 
@@ -80,16 +80,6 @@ constexpr erased_capability_ops db_capability_ops{
 #endif
 };
 
-[[nodiscard]] worker_capability_extension* find_db_extension(std::vector<worker_capability_extension>& extensions) noexcept {
-    const void* const key = db_capability_key();
-    for (auto& ext : extensions) {
-        if (ext.key_ == key) {
-            return &ext;
-        }
-    }
-    return nullptr;
-}
-
 template <typename host_type>
 host_type& register_db_capability(host_type& host, db_registration_config config, const char* running_message) {
     host.require_stopped(running_message);
@@ -103,43 +93,14 @@ host_type& register_db_capability(host_type& host, db_registration_config config
 #endif
         replacement.query_cache_.emplace(*config.query_cache_);
     }
-    std::optional<db_definition> retired;
-    return host.edit_capability_extension(
-        [&replacement, &retired](std::vector<worker_capability_extension>& extensions) {
-        auto* const ext = find_db_extension(extensions);
-        if (ext == nullptr) {
-            auto definitions = std::make_shared<std::vector<db_definition>>();
-            definitions->push_back(std::move(replacement));
-            extensions.push_back(worker_capability_extension{
-                .key_ = db_capability_key(),
-                .start_order_ = db_capability_start_order,
-                .app_config_ = std::move(definitions),
-                .create_ = &create_db_registry,
-                .ops_ = db_capability_ops,
-            });
-            return;
-        }
-        auto& definitions = *static_cast<std::vector<db_definition>*>(ext->app_config_.get());
-        upsert_named_capability_definition(definitions, std::move(replacement), retired);
-    },
-        running_message);
-}
-
-template <typename host_type>
-host_type& clear_db_capability(host_type& host, const char* running_message) {
-    std::shared_ptr<void> retired;
-    return host.edit_capability_extension(
-        [&retired](std::vector<worker_capability_extension>& extensions) {
-        const void* const key = db_capability_key();
-        for (auto it = extensions.begin(); it != extensions.end(); ++it) {
-            if (it->key_ == key) {
-                retired = std::move(it->app_config_);
-                extensions.erase(it);
-                break;
-            }
-        }
-    },
-        running_message);
+    return register_capability_definition(host,
+        worker_capability_extension{
+            .key_ = db_capability_key(),
+            .start_order_ = db_capability_start_order,
+            .create_ = &create_db_registry,
+            .ops_ = db_capability_ops,
+        },
+        std::move(replacement), running_message);
 }
 
 }  // namespace
@@ -191,7 +152,7 @@ application& use_db(application& app, db_config config) {
 }
 
 application& use_db(application& app, std::nullptr_t) {
-    return detail::clear_db_capability(app, "cannot configure database while app is running");
+    return detail::clear_capability_extension(app, detail::db_capability_key(), "cannot configure database while app is running");
 }
 
 test_app& use_db(test_app& app, db_registration_config config) {
@@ -203,7 +164,7 @@ test_app& use_db(test_app& app, db_config config) {
 }
 
 test_app& use_db(test_app& app, std::nullptr_t) {
-    return detail::clear_db_capability(app, "cannot configure database after test_app first dispatch()");
+    return detail::clear_capability_extension(app, detail::db_capability_key(), "cannot configure database after test_app first dispatch()");
 }
 
 router& bind_db(router& target, std::string_view alias, const db_client& client) {

@@ -365,6 +365,25 @@ private:
     return is_valid_http_header_name(name) && is_valid_http_header_value(value) && !is_forbidden_http_binary_connection_field(name);
 }
 
+// The one outbound request trailer section check for HTTP/2 and HTTP/3:
+// regular field syntax, request trailer permission (RFC 9110 section 6.5.1)
+// and the section size against `limit`.
+[[nodiscard]] inline bool http_binary_are_valid_outbound_request_trailers(std::span<const http_header_view> trailers, std::uint64_t limit) noexcept {
+    binary_field_section_size section_size(limit);
+    return std::ranges::all_of(trailers, [&section_size](const http_header_view& field) noexcept {
+        return http_binary_is_valid_outbound_regular_header(field.name(), field.value()) && !is_forbidden_http_request_trailer_field_name(field.name()) && section_size.add(field.name(), field.value());
+    });
+}
+
+// Fields already validated by their section type only need the binary
+// section size check against `limit`.
+[[nodiscard]] inline bool http_binary_fields_fit(std::span<const http_header_view> fields, std::uint64_t limit) noexcept {
+    binary_field_section_size section_size(limit);
+    return std::ranges::all_of(fields, [&section_size](const http_header_view& field) noexcept {
+        return section_size.add(field.name(), field.value());
+    });
+}
+
 // Cross-field constraints only. Decoded :path syntax is already checked;
 // senders combine this predicate with the origin-form grammar below.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
@@ -425,6 +444,18 @@ private:
         }
     }
     return !websocket_connect || websocket_headers.client_offers_valid();
+}
+
+// The one outbound standard CONNECT request check for HTTP/2 (RFC 9113
+// section 8.5) and HTTP/3 (RFC 9114 section 4.4): an authority-form target
+// and application fields without Host or Trailer, sized against `limit`.
+[[nodiscard]] inline bool http_binary_is_valid_outbound_connect_request(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source, std::uint64_t limit) noexcept {
+    binary_field_section_size section_size(limit);
+    request_field_state fields{request_field_framing::binary};
+    return is_valid_http_connect_authority(authority) && section_size.add(":method", "CONNECT") && section_size.add(":authority", authority) &&
+        http_binary_are_valid_outbound_request_headers(authority, 0, headers,
+            /*allow_host=*/false,
+            /*allow_trailers=*/false, section_size, fields, source);
 }
 
 // The one outbound extended CONNECT request check for HTTP/2 (RFC 8441
@@ -657,7 +688,7 @@ template <typename sink_type>
 }
 
 [[nodiscard]] inline bool is_valid_http_binary_connect_response_head(const http_response& response) noexcept {
-    const auto& body = response_body(response);
+    const auto& body = http_response_body_access::body(response);
     if (!response.status().is_successful() || body.size() != 0 || body.file().has_value()) {
         return false;
     }

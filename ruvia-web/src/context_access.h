@@ -104,22 +104,10 @@ public:
     }
 
     [[nodiscard]] task<std::string_view> read_all(operation_options operation) {
-        switch (state_) {
-            case state_type::available:
-                state_ = state_type::consuming;
-                break;
-            case state_type::preread:
-                state_ = state_type::buffered;
-                co_return buffered_body_;
-            case state_type::buffered:
-                co_return buffered_body_;
-            case state_type::consuming:
-                throw std::logic_error("request body consumption is already in progress");
-            case state_type::discarded:
-                throw std::logic_error("request body was discarded");
-            case state_type::failed:
-                throw std::logic_error("request body consumption previously failed");
+        if (state_ != state_type::available) {
+            co_return read_sync();
         }
+        state_ = state_type::consuming;
         const operation_steps steps(operation);
         try {
             buffered_body_ = co_await read_all_(target_, std::move(operation));
@@ -132,21 +120,11 @@ public:
     }
 
     task<void> discard(operation_options operation) {
-        switch (state_) {
-            case state_type::available:
-                state_ = state_type::consuming;
-                break;
-            case state_type::preread:
-                state_ = state_type::discarded;
-                co_return;
-            case state_type::buffered:
-            case state_type::discarded:
-                co_return;
-            case state_type::consuming:
-                throw std::logic_error("request body consumption is already in progress");
-            case state_type::failed:
-                throw std::logic_error("request body consumption previously failed");
+        if (state_ != state_type::available) {
+            discard_sync();
+            co_return;
         }
+        state_ = state_type::consuming;
         const operation_steps steps(operation);
         try {
             co_await discard_(target_, std::move(operation));

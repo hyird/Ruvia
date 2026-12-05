@@ -100,7 +100,6 @@ private:
     static void child_complete(void* raw) noexcept;
     void finish(node_type* node) noexcept;
     void resume_join_if_idle() noexcept;
-    void rethrow_failure();
 
     using lifecycle_type = std::variant<task_scope_open_type, task_scope_joining_type, task_scope_joined_type>;
 

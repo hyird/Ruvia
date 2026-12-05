@@ -41,8 +41,6 @@ inline constexpr std::array<std::string_view, db_cache_shapes.size()> db_cache_s
 // TLS server name) digested into one key part.
 [[nodiscard]] std::string db_cache_prefix(std::string_view name_space, std::string_view alias, const db_config_storage& config);
 
-[[nodiscard]] std::string encode_db_cache_rows(const db_rows& rows);
-[[nodiscard]] db_rows decode_db_cache_rows(std::string bytes_value);
 // Key functions take the immutable prefix already built for this cache owner.
 // Append all result shapes for one id, sharing the id digest.
 void append_db_cache_id_keys(std::vector<std::string>& keys, std::string_view prefix, std::string_view id);

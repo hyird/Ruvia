@@ -104,7 +104,7 @@ namespace {
     if (!http2_is_valid_decoded_response_header(name, value)) {
         return false;
     }
-    return is_forbidden_response_trailer_name(name) || context_value.stream_.append_remote_trailer(name, value);
+    return is_forbidden_http_response_trailer_field_name(name) || context_value.stream_.append_remote_trailer(name, value);
 }
 
 [[nodiscard]] http_client_response_head response_head_from_stream(const http2_stream_state& stream) {

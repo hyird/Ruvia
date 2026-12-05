@@ -707,14 +707,15 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
         const auto db = connected.db();
-        constexpr fixed_string select = "SELECT t.id AS item_id, t.* FROM prepared_reparse AS t WHERE t.id >= ? ORDER BY t.id";
-        constexpr std::string_view drop_table = "DROP TABLE IF EXISTS prepared_reparse";
+        const auto table = test::isolated_name("prepared_reparse");
+        const auto select = "SELECT t.id AS item_id, t.* FROM " + table + " AS t WHERE t.id >= ? ORDER BY t.id";
+        const auto drop_table = "DROP TABLE IF EXISTS " + table;
         (void)co_await db.execute(drop_table);
-        (void)co_await db.execute("CREATE TABLE prepared_reparse (id INT PRIMARY KEY, amount INT NULL)");
+        (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, amount INT NULL)");
 
         std::exception_ptr failure;
         try {
-            (void)co_await db.execute("INSERT INTO prepared_reparse VALUES (1, 42), (2, NULL)");
+            (void)co_await db.execute("INSERT INTO " + table + " VALUES (1, 42), (2, NULL)");
             constexpr std::array<std::string_view, 3> initial_names{"item_id", "id", "amount"};
             constexpr std::array<std::string_view, 4> added_names{"item_id", "id", "note", "amount"};
             constexpr std::array<std::string_view, 4> retyped_names{"item_id", "id", "note", "quantity"};
@@ -741,7 +742,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
 
             const auto expect_width_change = [&]() -> task<void> {
                 try {
-                    (void)co_await db.query<select>(1);
+                    (void)co_await db.query(select, 1);
                     ADD_FAILURE() << "The cached statement accepted a different column count";
                 } catch (const db_error& error) {
                     EXPECT_EQ(error.code(), backend_error_code::command_failed);
@@ -749,23 +750,23 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
                 }
             };
             const auto session_before = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-            check_rows(co_await db.query<select>(1), initial_names, db_value_type::signed_value, 42);
+            check_rows(co_await db.query(select, 1), initial_names, db_value_type::signed_value, 42);
 
             // Keep the prepared handle on one session without a transaction
             // or a DDL-blocking metadata lock between calls.
-            (void)co_await db.execute("ALTER TABLE prepared_reparse ADD COLUMN note VARCHAR(12) NULL AFTER id");
-            (void)co_await db.execute("UPDATE prepared_reparse SET note = 'ready' WHERE id = 1");
+            (void)co_await db.execute("ALTER TABLE " + table + " ADD COLUMN note VARCHAR(12) NULL AFTER id");
+            (void)co_await db.execute("UPDATE " + table + " SET note = 'ready' WHERE id = 1");
             co_await expect_width_change();
-            const auto added = co_await db.query<select>(1);
+            const auto added = co_await db.query(select, 1);
             check_rows(added, added_names, db_value_type::signed_value, 42);
 
             const auto before = co_await db.query(
                 "SHOW STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare', 'Com_stmt_reprepare')");
-            (void)co_await db.execute("ALTER TABLE prepared_reparse CHANGE COLUMN amount quantity BIGINT UNSIGNED NULL");
-            (void)co_await db.execute("UPDATE prepared_reparse SET quantity = 9223372036854775808 WHERE id = 1");
+            (void)co_await db.execute("ALTER TABLE " + table + " CHANGE COLUMN amount quantity BIGINT UNSIGNED NULL");
+            (void)co_await db.execute("UPDATE " + table + " SET quantity = 9223372036854775808 WHERE id = 1");
             for (int use = 0; use < 3; ++use) {
                 SCOPED_TRACE(use);
-                check_rows(co_await db.query<select>(1), retyped_names, db_value_type::unsigned_value, large_quantity);
+                check_rows(co_await db.query(select, 1), retyped_names, db_value_type::unsigned_value, large_quantity);
             }
             const auto after = co_await db.query(
                 "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare', 'Com_stmt_reprepare')");
@@ -776,9 +777,9 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
             EXPECT_EQ(after[2].find("Value").value_->as<int>(), before[2].find("Value").value_->as<int>().value() + 1);
             check_rows(added, added_names, db_value_type::signed_value, 42);
 
-            (void)co_await db.execute("ALTER TABLE prepared_reparse DROP COLUMN note");
+            (void)co_await db.execute("ALTER TABLE " + table + " DROP COLUMN note");
             co_await expect_width_change();
-            check_rows(co_await db.query<select>(1), final_names, db_value_type::unsigned_value, large_quantity);
+            check_rows(co_await db.query(select, 1), final_names, db_value_type::unsigned_value, large_quantity);
             const auto session_after = co_await db.query("SELECT CONNECTION_ID() AS session_id");
             EXPECT_EQ(session_after[0].find("session_id").value_->as<std::uint64_t>(), session_before[0].find("session_id").value_->as<std::uint64_t>());
         } catch (...) {
@@ -795,18 +796,20 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
         const auto db = connected.db();
-        constexpr std::string_view drop_table = "DROP TABLE IF EXISTS prepared_retype";
-        constexpr fixed_string select =
+        const auto table = test::isolated_name("prepared_retype");
+        const auto drop_table = "DROP TABLE IF EXISTS " + table;
+        const auto select =
             "SELECT amount AS item, real_value AS fraction, data_value AS payload, instant AS moment, padded AS padded_item "
-            "FROM prepared_retype WHERE id >= ? ORDER BY id";
+            "FROM " +
+            table + " WHERE id >= ? ORDER BY id";
         (void)co_await db.execute(drop_table);
         (void)co_await db.execute(
-            "CREATE TABLE prepared_retype (id INT PRIMARY KEY, amount INT, real_value DECIMAL(8,3), data_value VARCHAR(12), instant DATETIME, padded INT)");
+            "CREATE TABLE " + table + " (id INT PRIMARY KEY, amount INT, real_value DECIMAL(8,3), data_value VARCHAR(12), instant DATETIME, padded INT)");
 
         std::exception_ptr failure;
         try {
             (void)co_await db.execute(
-                "INSERT INTO prepared_retype VALUES (1, 42, 1.250, 'hello', '2024-02-29 12:03:04', 42), (2, NULL, NULL, NULL, NULL, NULL)");
+                "INSERT INTO " + table + " VALUES (1, 42, 1.250, 'hello', '2024-02-29 12:03:04', 42), (2, NULL, NULL, NULL, NULL, NULL)");
             const auto check_rows = [](const db_rows& rows, bool retyped) {
                 constexpr std::array<std::string_view, 5> names{"item", "fraction", "payload", "moment", "padded_item"};
                 ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
@@ -826,16 +829,17 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
                     EXPECT_TRUE(rows[1].find(name).value_->is_null()) << name;
                 }
             };
-            check_rows(co_await db.query<select>(1), false);
+            check_rows(co_await db.query(select, 1), false);
             const auto before = co_await db.query(
                 "SHOW STATUS WHERE Variable_name IN ('Com_stmt_prepare', 'Com_stmt_reprepare', 'Resultset_metadata_skipped')");
             (void)co_await db.execute(
-                "ALTER TABLE prepared_retype MODIFY amount BIGINT UNSIGNED, MODIFY real_value DOUBLE, MODIFY data_value VARBINARY(12), "
+                "ALTER TABLE " + table +
+                " MODIFY amount BIGINT UNSIGNED, MODIFY real_value DOUBLE, MODIFY data_value VARBINARY(12), "
                 "MODIFY instant DATETIME(6), MODIFY padded INT(5) ZEROFILL");
-            (void)co_await db.execute("UPDATE prepared_retype SET amount = 9223372036854775808, instant = '2024-02-29 12:03:04.123000' WHERE id = 1");
+            (void)co_await db.execute("UPDATE " + table + " SET amount = 9223372036854775808, instant = '2024-02-29 12:03:04.123000' WHERE id = 1");
             for (int use = 0; use < 3; ++use) {
                 SCOPED_TRACE(use);
-                check_rows(co_await db.query<select>(1), true);
+                check_rows(co_await db.query(select, 1), true);
             }
             const auto after = co_await db.query(
                 "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_prepare', 'Com_stmt_reprepare', 'Resultset_metadata_skipped')");

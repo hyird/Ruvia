@@ -176,63 +176,37 @@ public:
         transport_(std::move(transport)) {}
 
     [[nodiscard]] task<bool> read_more_io_buffer(http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation) override {
-        if constexpr (requires { transport_.read_more(buffer, check, slot, reservation); }) {
-            return transport_.read_more(buffer, check, slot, reservation);
-        } else if constexpr (requires { transport_.read_more(buffer, check, slot); }) {
-            static_cast<void>(reservation);
-            return transport_.read_more(buffer, check, slot);
-        } else {
-            static_cast<void>(buffer);
-            static_cast<void>(check);
-            static_cast<void>(slot);
-            static_cast<void>(reservation);
-            std::terminate();
-        }
+        return read_more(buffer, check, slot, reservation);
     }
 
     [[nodiscard]] task<bool> read_more_string(std::string& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation) override {
-        if constexpr (requires { transport_.read_more(buffer, check, slot, reservation); }) {
-            return transport_.read_more(buffer, check, slot, reservation);
-        } else if constexpr (requires { transport_.read_more(buffer, check, slot); }) {
-            static_cast<void>(reservation);
-            return transport_.read_more(buffer, check, slot);
-        } else {
-            static_cast<void>(buffer);
-            static_cast<void>(check);
-            static_cast<void>(slot);
-            static_cast<void>(reservation);
-            std::terminate();
-        }
+        return read_more(buffer, check, slot, reservation);
     }
 
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end) override {
         return transport_.write_bytes(bytes, end);
     }
 
-    [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(duplex_read_check check, asio::cancellation_slot slot) override {
+    [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram([[maybe_unused]] duplex_read_check check, [[maybe_unused]] asio::cancellation_slot slot) override {
         if constexpr (requires { transport_.read_datagram(check, slot); }) {
             return transport_.read_datagram(check, slot);
         } else {
-            static_cast<void>(check);
-            static_cast<void>(slot);
             std::terminate();
         }
     }
 
-    [[nodiscard]] task<bool> write_datagram(std::string_view bytes) override {
+    [[nodiscard]] task<bool> write_datagram([[maybe_unused]] std::string_view bytes) override {
         if constexpr (requires { transport_.write_datagram(bytes); }) {
             return transport_.write_datagram(bytes);
         } else {
-            static_cast<void>(bytes);
             std::terminate();
         }
     }
 
-    void abort(bool malformed = false) noexcept override {
+    void abort([[maybe_unused]] bool malformed = false) noexcept override {
         if constexpr (requires { transport_.abort(malformed); }) {
             transport_.abort(malformed);
         } else {
-            static_cast<void>(malformed);
             transport_.abort();
         }
     }
@@ -249,6 +223,17 @@ public:
     transport_type& underlying() && = delete;
 
 private:
+    template <typename buffer_type>
+    [[nodiscard]] task<bool> read_more([[maybe_unused]] buffer_type& buffer, [[maybe_unused]] duplex_read_check check, [[maybe_unused]] asio::cancellation_slot slot, [[maybe_unused]] inbound_buffer_reservation* reservation) {
+        if constexpr (requires { transport_.read_more(buffer, check, slot, reservation); }) {
+            return transport_.read_more(buffer, check, slot, reservation);
+        } else if constexpr (requires { transport_.read_more(buffer, check, slot); }) {
+            return transport_.read_more(buffer, check, slot);
+        } else {
+            std::terminate();
+        }
+    }
+
     static constexpr duplex_byte_transport_traits make_traits() noexcept {
         return {
             .native_stream_ = false,

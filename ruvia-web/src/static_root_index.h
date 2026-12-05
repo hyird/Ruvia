@@ -542,20 +542,7 @@ template <typename char_value_type>
 }
 
 [[nodiscard]] inline std::string lower_static_file_extension_from_utf8(std::string_view utf8_path) {
-    const auto source_value = static_file_extension(utf8_path);
-    if (source_value.empty()) {
-        return {};
-    }
-    std::string extension;
-    extension.reserve(source_value.size());
-    for (const char c : source_value) {
-        auto out = c;
-        if (out >= 'A' && out <= 'Z') {
-            out = static_cast<char>(out + ('a' - 'A'));
-        }
-        extension.push_back(out);
-    }
-    return extension;
+    return http_ascii_lowercase(static_file_extension(utf8_path));
 }
 [[nodiscard]] inline std::string_view guess_static_file_content_type_from_extension(std::string_view lower_extension) noexcept {
     switch (lower_extension.size()) {
@@ -665,11 +652,7 @@ template <typename char_value_type>
         if (c < static_cast<char_value_type>(0) || c > static_cast<char_value_type>(0x7f)) {
             return "application/octet-stream";
         }
-        auto out = static_cast<char>(c);
-        if (out >= 'A' && out <= 'Z') {
-            out = static_cast<char>(out + ('a' - 'A'));
-        }
-        lower[i] = out;
+        lower[i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(c)));
     }
     return guess_static_file_content_type_from_extension(std::string_view(lower.data(), extension.size()));
 }

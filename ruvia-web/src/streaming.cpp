@@ -16,6 +16,7 @@
 #include "connection_lifecycle.h"
 #include "context_access.h"
 #include "inline_storage.h"
+#include "operation_steps.h"
 #include "route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -273,11 +274,7 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     }
     const ruvia::operation_steps steps(std::move(operation));
     const auto next_step = [&steps] {
-        auto step = steps.try_next();
-        if (!step.has_value()) {
-            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "multipart body read");
-        }
-        return std::move(*step);
+        return ruvia::detail::next_step_or_timeout(steps, "multipart body read");
     };
     read_guard_type read_guard_value(*this);
     try {

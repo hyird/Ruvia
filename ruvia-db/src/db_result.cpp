@@ -308,8 +308,7 @@ const db_field* db_row::begin() const& noexcept {
 }
 
 const db_field* db_row::end() const& noexcept {
-    const auto* first = begin();
-    return fields_.empty() ? first : first + fields_.size();
+    return begin() + fields_.size();
 }
 
 std::span<const std::string> db_row::column_names() const& noexcept {
@@ -364,8 +363,7 @@ const db_row* db_rows::begin() const& noexcept {
 }
 
 const db_row* db_rows::end() const& noexcept {
-    const auto* first = begin();
-    return rows_.empty() ? first : first + rows_.size();
+    return begin() + rows_.size();
 }
 
 const db_row& db_rows::front() const& noexcept {
