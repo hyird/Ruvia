@@ -1509,6 +1509,38 @@ TEST(Ruvia, ChannelCloseDrainsAcceptedMoveOnlyValues) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_close_drains_accepted_move_only_values(loop.worker()));
 }
 
+TEST(Ruvia, ChannelSenderAliasCannotRefillDuringCloseDrain) {
+    using namespace ruvia;
+    asio::io_context io_context;
+    auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto exercise = [](worker_ref worker) -> task<void> {
+        auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 2});
+        const auto closer = sender;
+        EXPECT_TRUE(sender.send(1).accepted());
+        EXPECT_TRUE(sender.send(2).accepted());
+        auto cold_send = sender.send_wait(3, {.timeout_ = std::chrono::seconds(1)});
+        closer.close();
+
+        const operation_options immediate{.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})};
+        const auto first = co_await receiver.receive(immediate);
+        EXPECT_EQ(first.has_value() ? first.value() : -1, 1);
+
+        // There is capacity now, but neither send may refill the closed buffer.
+        const auto cold_result = co_await std::move(cold_send);
+        EXPECT_EQ(cold_result.status(), channel_send_status::closed);
+        EXPECT_EQ(cold_result.rejected() != nullptr ? *cold_result.rejected() : -1, 3);
+        const auto direct_result = sender.send(4);
+        EXPECT_EQ(direct_result.status(), channel_send_status::closed);
+        EXPECT_EQ(direct_result.rejected() != nullptr ? *direct_result.rejected() : -1, 4);
+
+        const auto second = co_await receiver.receive(immediate);
+        EXPECT_EQ(second.has_value() ? second.value() : -1, 2);
+        EXPECT_EQ((co_await receiver.receive(immediate)).status(), wait_status::closed);
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
+}
+
 TEST(Ruvia, ChannelReceiverCloseReturnsEveryWaitingSend) {
     using namespace ruvia;
     using ruvia::test::channel_tests::buffered_payload;

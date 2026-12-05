@@ -1286,6 +1286,65 @@ TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_a
     });
 }
 
+TEST(Ruvia, db_mariadb_live_native_nullif_preserves_first_decimal_scale_and_nulls) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    auto& context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute(
+            "CREATE TEMPORARY TABLE nullif_samples (id INT PRIMARY KEY, amount DECIMAL(8,3), cutoff DECIMAL(8,4))");
+        (void)co_await db.execute(
+            "INSERT INTO nullif_samples VALUES (1, 7.25, 7.2500), (2, -7.25, -7.2501), "
+            "(3, NULL, 7.2500), (4, 0, NULL)");
+
+        constexpr std::string_view select =
+            "SELECT NULLIF(amount, cutoff) AS `Different Amount` FROM nullif_samples WHERE id >= ? ORDER BY id";
+        static constexpr std::array<std::string_view, 1> names{"Different Amount"};
+        static constexpr std::array<std::optional<std::string_view>, 4> expected{
+            std::nullopt,
+            "-7.250",
+            std::nullopt,
+            "0.000",
+        };
+        const auto check_row = [](const db_row& row, std::size_t index) {
+            SCOPED_TRACE(index);
+            ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
+            const auto& field = row[names[0]];
+            const auto value = expected[index];
+            EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(field.value(), value);
+        };
+
+        {
+            SCOPED_TRACE("buffered prepared");
+            const auto rows = co_await db.query(select, 1);
+            EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+            EXPECT_EQ(rows.size(), expected.size());
+            for (std::size_t index = 0; index < std::min(rows.size(), expected.size()); ++index) {
+                check_row(rows[index], index);
+            }
+        }
+        SCOPED_TRACE("streamed prepared");
+        auto stream = co_await db.query_stream(select, 1);
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Premature EOF before NULLIF row " << index;
+                co_return;
+            }
+            check_row(*row, index);
+        }
+        EXPECT_FALSE(co_await stream.read());
+    });
+}
+
 TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
     const auto live_config = mariadb_pipeline_test::live_config();

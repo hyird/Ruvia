@@ -71,6 +71,23 @@ TEST(RuviaHttpPublicApi, cache_age_counts_response_delay_and_residence_without_d
     EXPECT_EQ(ruvia::compute_http_cache_age(no_headers, sent, received, received + 4), 7U);
 }
 
+TEST(RuviaHttpPublicApi, cache_age_counts_a_pre_epoch_date_and_residence_across_the_epoch) {
+    const std::array headers{
+        ruvia::http_header_view{"Age", "3"},
+        ruvia::http_header_view{"Date", "Wed, 31 Dec 1969 23:59:52 GMT"},
+    };
+    const std::span without_date{headers.data(), 1};
+    constexpr std::time_t sent{-3};
+    constexpr std::time_t received{-1};
+    constexpr std::time_t now{4};
+
+    // At receipt, the apparent age of 7 wins over Age plus response delay (5).
+    // Both cases then gain 5 seconds of residence across the epoch.
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, sent, received, received), 7U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(headers, sent, received, now), 12U);
+    EXPECT_EQ(ruvia::compute_http_cache_age(without_date, sent, received, now), 10U);
+}
+
 TEST(RuviaHttpPublicApi, cache_age_keeps_elapsed_time_when_clock_samples_move_backward) {
     constexpr std::time_t received{784111777};
     const std::array headers{

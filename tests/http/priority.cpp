@@ -146,6 +146,7 @@ TEST(Ruvia, http_priority_roundtrip_preserves_explicit_and_omitted_defaults) {
     constexpr std::array cases{
         priority_case{"u=5, i", 5, true},
         priority_case{"i=?1, visible, u=5", 5, true},
+        priority_case{R"(preview=(image;u=2 "thumbnail");enabled, i=?1;source=origin, i.preview=thumbnail)", std::nullopt, true},
         priority_case{"i=?0, visible, u=3", 3, false},
         priority_case{"visible, u=3", 3, std::nullopt},
         priority_case{"visible, i=?0", std::nullopt, false},

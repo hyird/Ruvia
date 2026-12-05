@@ -2200,6 +2200,36 @@ TEST(Ruvia, redis_hash_commands_preserve_binary_fields_and_distinguish_nil_from_
     });
 }
 
+TEST(Ruvia, redis_hash_setnx_preserves_binary_and_empty_values_against_live_redis) {
+    using namespace std::string_view_literals;
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using optional_string = std::optional<std::string>;
+        constexpr auto key = "ruvia:hash:setnx"sv;
+        constexpr auto binary_field = "field\0binary"sv;
+        constexpr auto empty_field = "field\0empty"sv;
+        constexpr auto binary = "value\0\r\n\xff"sv;
+        const auto redis = connected.redis();
+        (void)co_await redis.del(key);
+
+        const auto inserted_binary = co_await redis.command("HSETNX", key, binary_field, binary);
+        const auto inserted_empty = co_await redis.command("HSETNX", key, empty_field, "");
+        const auto skipped_binary = co_await redis.command("HSETNX", key, binary_field, "");
+        const auto skipped_empty = co_await redis.command("HSETNX", key, empty_field, binary);
+        const auto stored_binary = co_await redis.hget(key, binary_field);
+        const auto stored_empty = co_await redis.hget(key, empty_field);
+        const auto missing = co_await redis.hget(key, "field");
+        EXPECT_EQ(co_await redis.del(key), 1);
+
+        EXPECT_EQ(inserted_binary.integer(), 1);
+        EXPECT_EQ(inserted_empty.integer(), 1);
+        EXPECT_EQ(skipped_binary.integer(), 0);
+        EXPECT_EQ(skipped_empty.integer(), 0);
+        EXPECT_EQ(stored_binary, optional_string(binary));
+        EXPECT_EQ(stored_empty, optional_string(""));
+        EXPECT_EQ(missing, std::nullopt);
+    });
+}
+
 TEST(Ruvia, redis_hash_field_lengths_count_bytes_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

@@ -2558,6 +2558,74 @@ TEST(Ruvia, db_postgresql_live_prepared_ranges_keep_canonical_native_text) {
     });
 }
 
+TEST(Ruvia, db_postgresql_live_prepared_daterange_distinguishes_infinite_dates_from_open_bounds) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    event_loop_attachment attachment(test::new_test_io_context());
+    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
+    constexpr std::string_view sql =
+        R"(SELECT span AS "Booking Dates" FROM (VALUES (0, $1::daterange), (1, NULL), )"
+        "(2, '[2024-02-28,2024-02-29]'::daterange)) AS samples(pos, span) ORDER BY pos";
+    constexpr std::array<std::string_view, 1> names{"Booking Dates"};
+    const auto check_row = [&](const db_row& row, std::optional<std::string_view> expected) {
+        ASSERT_EQ(row.size(), names.size());
+        EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
+        const auto& field = row[names.front()];
+        EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
+        EXPECT_EQ(field.as<std::string_view>(), expected);
+    };
+    const auto expected_rows = [](std::string_view first) {
+        return std::array<std::optional<std::string_view>, 3>{first, std::nullopt, "[2024-02-28,2024-03-01)"};
+    };
+    const auto check_buffered = [&](const db_rows& rows, std::string_view first) {
+        EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
+        const auto expected = expected_rows(first);
+        ASSERT_EQ(rows.size(), expected.size());
+        for (std::size_t pos = 0; pos < expected.size(); ++pos) {
+            SCOPED_TRACE(pos);
+            check_row(rows[pos], expected[pos]);
+        }
+    };
+
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
+        check_buffered(co_await db.query(sql, "[,)"), "(,)");
+        const auto typed = co_await db.query(sql, "[-infinity,infinity]");
+        check_buffered(typed, "[-infinity,infinity]");
+        check_buffered(co_await db.query(sql, "(,infinity)"), "(,infinity)");
+
+        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
+        EXPECT_EQ(plans.size(), 1U);
+        if (!plans.empty()) {
+            EXPECT_GE(plans.front()["executions"].as<std::int64_t>().value_or(0), 2);
+        }
+
+        auto stream = co_await db.query_stream(sql, "[-infinity,)");
+        EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
+        for (const auto expected : expected_rows("[-infinity,)")) {
+            const auto row = co_await stream.read();
+            if (!row) {
+                ADD_FAILURE() << "Missing streamed date range row";
+                co_return;
+            }
+            check_row(*row, expected);
+        }
+        EXPECT_FALSE(co_await stream.read());
+        check_buffered(typed, "[-infinity,infinity]");
+    });
+}
+
 TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
     const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");

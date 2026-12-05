@@ -563,6 +563,34 @@ TEST_P(pg_query_live_test, to_char_formats_direct_numeric_values_without_losing_
     });
 }
 
+TEST_P(pg_query_live_test, regexp_replace_distinguishes_bound_start_from_flags) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
+        const bool has_positions = version.front()["version"].as<int>().value() >= 150000;
+        const auto pattern = db_expr::value("a");
+        const auto replacement = db_expr::value("x");
+        db_query query;
+        query.select(db_expr::call("regexp_replace", {db_expr::value("a-a-a"), pattern, replacement, db_expr::value("g")}).as("flags"));
+        if (has_positions) {
+            query.add_select(db_expr::call("pg_catalog.regexp_replace", {db_expr::value("\xc3\xa9-a-a"), pattern, replacement, db_expr::value(4)}).as("start"));
+            query.add_select(db_expr::call("regexp_replace", {db_expr::value("A-a-A"), pattern, replacement, db_expr::value(1), db_expr::value(2U), db_expr::value("i")}).as("occurrence"));
+        }
+        for (const auto mode : {db_parameter_mode::bound, db_parameter_mode::literal}) {
+            const auto statement = query.compile(db_driver::postgresql, mode);
+            const auto rows = co_await db.query(statement.sql(), statement.params());
+            EXPECT_EQ(rows.size(), 1U);
+            if (!rows.empty()) {
+                const auto& row = rows.front();
+                EXPECT_EQ(row["flags"].value(), "x-x-x");
+                if (has_positions) {
+                    EXPECT_EQ(row["start"].value(), "\xc3\xa9-a-x");
+                    EXPECT_EQ(row["occurrence"].value(), "A-x-A");
+                }
+            }
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typed_inputs) {
     exercise([](db_executor& db) -> task<void> {
         const auto sample = db_expr::column("sample");

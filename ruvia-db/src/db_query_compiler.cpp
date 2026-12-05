@@ -310,6 +310,7 @@ constexpr std::array pg_function_parameter_cast_table{
     pg_function_parameter_casts{"pg_typeof", 0b1, 0},
     pg_function_parameter_casts{.name_ = "pow", .integer_prefix_cast_ = pg_parameter_cast::numeric},
     pg_function_parameter_casts{.name_ = "power", .integer_prefix_cast_ = pg_parameter_cast::numeric},
+    pg_function_parameter_casts{"regexp_replace", 0, 0b11000},
     pg_function_parameter_casts{"repeat", 0, 0b10},
     pg_function_parameter_casts{"right", 0, 0b10},
     pg_function_parameter_casts{.name_ = "round", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
