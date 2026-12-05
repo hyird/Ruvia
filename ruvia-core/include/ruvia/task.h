@@ -117,7 +117,6 @@ public:
     void finish_completion() noexcept;
     void retire_owner() noexcept;
     void retire_from_scope() noexcept;
-    void on_frame_deallocate() noexcept;
 
 private:
     friend class ::ruvia::operation_scope;

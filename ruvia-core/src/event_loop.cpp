@@ -119,10 +119,6 @@ struct event_loop_pool::impl_type final {
         request_stop();
     }
 
-    void start() {
-        group_.launch();
-    }
-
     void request_stop() noexcept {
         group_.request_stop();
         for (const auto& loop : loops_) {
@@ -184,7 +180,7 @@ event_loop_pool::~event_loop_pool() {
 }
 
 void event_loop_pool::start() {
-    impl_->start();
+    impl_->group_.launch();
 }
 
 void event_loop_pool::request_stop() noexcept {

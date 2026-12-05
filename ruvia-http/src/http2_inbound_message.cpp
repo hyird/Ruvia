@@ -53,7 +53,7 @@ namespace {
 // ':status' is first and unique; interim metadata is retained separately
 // without applying sender prohibitions.
 [[nodiscard]] bool accept_response_header(http2_header_decode_context& context, std::vector<http_header>& informational_fields, std::optional<http_received_status>& status_value, http_response_content_semantics& content_semantics, bool& saw_regular, std::string_view name, std::string_view value) {
-    if (!http2_accumulate_header_list_bytes(context, name, value)) {
+    if (!context.decoded_header_list_size_.add(name, value)) {
         return false;
     }
     auto& stream = context.stream_;
@@ -95,7 +95,7 @@ namespace {
 }
 
 [[nodiscard]] bool http2_on_decoded_response_trailer(http2_header_decode_context& context_value, std::string_view name, std::string_view value) {
-    if (!http2_accumulate_header_list_bytes(context_value, name, value)) {
+    if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
     }
     // Pseudo-header, connection-specific and TE fields are malformed (RFC 9113
@@ -348,7 +348,7 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
     }
     if (stream.has_protocol()) {
         // RFC 8441 §4: Extended CONNECT requires our SETTINGS_ENABLE_CONNECT_PROTOCOL.
-        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_origin_form_target(stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
+        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_http_origin_form_target(stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
         if (local_settings_.enable_connect_protocol_ == 0 || !peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !valid_path || !http2_connect_content_length_acceptable(stream)) {
             return false;
         }
@@ -361,8 +361,7 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
             return false;
         }
     } else if (stream.request_known_method() == http_known_method::connect) {
-        request_target_view connect_target;
-        if (!stream.has_authority() || stream.has_scheme() || stream.has_path() || !http2_connect_content_length_acceptable(stream) || !parse_request_target(http_known_method::connect, stream.request_authority(), connect_target)) {
+        if (!stream.has_authority() || stream.has_scheme() || stream.has_path() || !http2_connect_content_length_acceptable(stream) || !is_valid_http_connect_authority(stream.request_authority())) {
             return false;
         }
         if (!stream.begin_standard_connect()) {

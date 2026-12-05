@@ -126,7 +126,7 @@ void task_frame_deallocate_with_header(void* pointer) noexcept {
         g_pending_frame_header = header->next_pending_;
         header->next_pending_ = nullptr;
     }
-    header->on_frame_deallocate();
+    header->dec_ref();
 }
 
 void task_frame_header::dec_ref() noexcept {
@@ -137,10 +137,6 @@ void task_frame_header::dec_ref() noexcept {
         this->~task_frame_header();
         free_mimalloc(raw_block);
     }
-}
-
-void task_frame_header::on_frame_deallocate() noexcept {
-    dec_ref();
 }
 
 void task_frame_header::terminate_contract_violation() noexcept {

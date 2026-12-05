@@ -34,9 +34,6 @@ struct jwt_payload_access final {
     [[nodiscard]] static jwt_claim claim(std::string name, std::string value) noexcept {
         return jwt_claim(std::move(name), std::move(value));
     }
-    [[nodiscard]] static jwt_numeric_date numeric_date(std::string_view text) {
-        return jwt_numeric_date(text);
-    }
 
     [[nodiscard]] static bool decode_jwt_payload_claim(jwt_payload& payload_value, std::string_view key, std::string_view& value, std::uint8_t& seen_reserved_mask);
     [[nodiscard]] static std::optional<jwt_payload> decode_payload_json(std::string_view json);

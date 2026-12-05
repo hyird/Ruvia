@@ -297,10 +297,9 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
 }
 
 http_submit_status http3_connection::impl::submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
-    detail::request_target_view target;
     detail::binary_field_section_size budget(outbound_field_limit());
     detail::request_field_state fields(detail::request_field_framing::binary);
-    if (!detail::parse_request_target(http_known_method::connect, authority, target) || !budget.add(":method", "CONNECT") || !budget.add(":authority", authority) || !detail::http_binary_are_valid_outbound_request_headers(authority, 0, headers, false, false, budget, fields, source)) {
+    if (!is_valid_http_connect_authority(authority) || !budget.add(":method", "CONNECT") || !budget.add(":authority", authority) || !detail::http_binary_are_valid_outbound_request_headers(authority, 0, headers, false, false, budget, fields, source)) {
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};

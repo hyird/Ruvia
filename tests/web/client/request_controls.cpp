@@ -1221,8 +1221,8 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
             co_return context.text(representation);
         });
         routes.freeze();
-        ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }},
             {.compression_ = ruvia::compression_config{.min_bytes_ = 16}});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});

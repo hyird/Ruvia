@@ -20,9 +20,8 @@
 
 namespace ruvia {
 
-namespace {
-
-[[nodiscard]] std::string_view normalize_target_to_storage(http_known_method method, std::string_view target, std::string& storage) {
+std::string_view normalize_http_proxy_request_target(http_known_method method, borrowed_text target_text, std::string& storage) {
+    const auto target = target_text.view();
     if (target.empty() || target.front() == '/' || target == "*" || method == http_known_method::connect) {
         return target;
     }
@@ -61,7 +60,7 @@ namespace {
     return remainder.substr(slash_pos);
 }
 
-[[nodiscard]] std::string_view normalize_request_to_storage(const http_request& request, std::string& storage) {
+std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
     if (request.target_form() == http_request_target_form::authority) {
         return request.authority();
     }
@@ -96,23 +95,13 @@ namespace {
     return storage;
 }
 
-}  // namespace
-
 std::string_view normalize_http_proxy_request_target(std::string_view method, borrowed_text target, std::string& storage) {
-    return normalize_target_to_storage(classify_http_method(method), target, storage);
-}
-
-std::string_view normalize_http_proxy_request_target(http_known_method method, borrowed_text target, std::string& storage) {
-    return normalize_target_to_storage(method, target, storage);
-}
-
-std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
-    return normalize_request_to_storage(request, storage);
+    return normalize_http_proxy_request_target(classify_http_method(method), target, storage);
 }
 
 std::string normalize_http_proxy_request_target(http_known_method method, std::string_view target) {
     std::string storage;
-    const auto view = normalize_target_to_storage(method, target, storage);
+    const auto view = normalize_http_proxy_request_target(method, target, storage);
     if (!storage.empty() && view.data() == storage.data() && view.size() == storage.size()) {
         return storage;
     }
@@ -125,7 +114,7 @@ std::string normalize_http_proxy_request_target(std::string_view method, std::st
 
 std::string normalize_http_proxy_request_target(const http_request& request) {
     std::string storage;
-    const auto view = normalize_request_to_storage(request, storage);
+    const auto view = normalize_http_proxy_request_target(request, storage);
     if (!storage.empty() && view.data() == storage.data() && view.size() == storage.size()) {
         return storage;
     }

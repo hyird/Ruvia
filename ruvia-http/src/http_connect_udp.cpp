@@ -216,7 +216,7 @@ http_connect_udp_status validate_request(http_protocol_version version, const ht
     }
     const auto authority_text = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     const auto authority = parse_http_authority(authority_text);
-    if (!authority || authority->host().empty() || !detail::is_valid_origin_form_target(request.target_, target_policy)) {
+    if (!authority || authority->host().empty() || !is_valid_http_origin_form_target(request.target_, target_policy)) {
         return http_connect_udp_status::invalid_request;
     }
     const auto parsed_value = scan_handshake_fields(request.headers_.view(), sending ? handshake_message_role::request_sender : handshake_message_role::request_recipient, http_connect_udp_error::invalid_request);

@@ -1492,9 +1492,9 @@ struct http3_buffered_response_adapter final {
     [[nodiscard]] std::optional<std::size_t> available_send_capacity() const noexcept {
         return session_.codec().available_output_bytes(stream_id_);
     }
-    [[nodiscard]] task<void> finish_file_body() const {
+    void finish_file_body() const {
         if (stream_ended()) {
-            co_return;
+            return;
         }
         if (session_.codec().finish_stream(stream_id_) != http_finish_status::accepted) {
             reset_internal_error();
@@ -1504,8 +1504,11 @@ struct http3_buffered_response_adapter final {
     [[nodiscard]] bool stream_aborted_before_chunk() const noexcept {
         return false;
     }
-    [[nodiscard]] task<bool> write_file_chunk(std::string_view bytes) const {
-        co_return co_await write_http3_stream_data(session_, stream_id_, *signal_, bytes) == http3_data_write_status::completed;
+    [[nodiscard]] task<http3_data_write_status> write_file_chunk(std::string_view bytes) const {
+        return write_http3_stream_data(session_, stream_id_, *signal_, bytes);
+    }
+    [[nodiscard]] static bool file_chunk_written(http3_data_write_status status) noexcept {
+        return status == http3_data_write_status::completed;
     }
     [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) {
         const auto head_result = session_.codec().submit_response_head(stream_id_, response, std::move(write_plan));

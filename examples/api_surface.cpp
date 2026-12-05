@@ -123,8 +123,8 @@ public:
     RUVIA_ALL("/any", any_method);
     RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), ("/on-item/:id", "/on-legacy/:id"), on_item);
     RUVIA_GET("/manual/body", manual_body);
-    RUVIA_PUT("/upload/:id", stream_put, ruvia::stream_body);
-    RUVIA_PATCH("/upload/:id", stream_patch, ruvia::stream_body);
+    RUVIA_PUT("/upload/:id", count_streaming_body, ruvia::stream_body);
+    RUVIA_PATCH("/upload/:id", count_streaming_body, ruvia::stream_body);
     RUVIA_ROUTES_END
 
 private:
@@ -424,15 +424,7 @@ private:
         co_return response;
     }
 
-    ruvia::task<ruvia::http_response> stream_put(ruvia::context& c) {
-        co_return co_await count_streaming_body(c, "put");
-    }
-
-    ruvia::task<ruvia::http_response> stream_patch(ruvia::context& c) {
-        co_return co_await count_streaming_body(c, "patch");
-    }
-
-    static ruvia::task<ruvia::http_response> count_streaming_body(ruvia::context& c, std::string_view verb) {
+    ruvia::task<ruvia::http_response> count_streaming_body(ruvia::context& c) {
         std::uint64_t bytes_value = 0;
         auto& reader_value = c.request_body();
         while (auto chunk = co_await reader_value.read()) {
@@ -440,7 +432,7 @@ private:
         }
 
         std::string body;
-        body.append(verb);
+        body.append(c.request().known_method() == ruvia::http_known_method::put ? "put" : "patch");
         body.append(" stream id=");
         body.append(c.request().param("id").value_or(""));
         body.append(" bytes=");

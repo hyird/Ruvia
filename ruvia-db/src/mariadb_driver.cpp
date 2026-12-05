@@ -1112,9 +1112,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     co_return start;
 }
 
-namespace {
-
-task<void> finish_mysql_stream(mariadb_pool& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
+task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
     auto* stream = static_cast<mariadb_stream_state*>(result_value);
     if (stream->stmt_ != nullptr) {
         auto* stmt = stream->stmt_;
@@ -1166,8 +1164,6 @@ task<void> finish_mysql_stream(mariadb_pool& pool, std::size_t index, void*& res
         std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
     }
 }
-
-}  // namespace
 
 task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_t index, void*& result_value, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_deadline& deadline_value) {
     auto* stream = static_cast<mariadb_stream_state*>(result_value);
@@ -1228,10 +1224,6 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
     co_return db_result_access::materialize_stream_row(fields, column_names, field_count, [&](std::size_t i) -> std::optional<std::string_view> {
         return row[i] == nullptr ? std::nullopt : std::optional<std::string_view>(std::string_view(row[i], lengths[i]));
     });
-}
-
-task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
-    return finish_mysql_stream(pool, index, result_value, deadline_value);
 }
 
 void mariadb_driver::discard_stream(void* result) noexcept {

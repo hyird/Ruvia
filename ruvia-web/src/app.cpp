@@ -128,10 +128,6 @@ web_worker_ref application::worker_for(std::string_view key) const {
     return worker_for(ruvia::worker_selection_hash(key));
 }
 
-void application::run() & {
-    detail::run_app(*this, *state_);
-}
-
 void application::request_stop() & noexcept {
     auto& state_value = *state_;
     detail::app_runtime_graph* rollback = nullptr;

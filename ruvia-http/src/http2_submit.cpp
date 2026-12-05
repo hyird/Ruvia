@@ -653,10 +653,9 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
 }
 
 std::variant<std::uint32_t, http_submit_status> http2_engine::submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
-    request_target_view target;
     binary_field_section_size section_size(max_http_header_bytes);
     request_field_state fields{request_field_framing::binary};
-    if (!parse_request_target(http_known_method::connect, authority, target) || !section_size.add(":method", "CONNECT") || !section_size.add(":authority", authority) ||
+    if (!is_valid_http_connect_authority(authority) || !section_size.add(":method", "CONNECT") || !section_size.add(":authority", authority) ||
         !http_binary_are_valid_outbound_request_headers(authority, 0, headers,
             /*allow_host=*/false,
             /*allow_trailers=*/false, section_size, fields, source)) {

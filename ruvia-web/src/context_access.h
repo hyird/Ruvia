@@ -646,10 +646,6 @@ struct context_access final {
         return context_value.streaming_head();
     }
 
-    [[nodiscard]] static http_response& mutable_stream_head(context& context_value) {
-        return context_value.stream_head();
-    }
-
     // Runs pre-commit hooks, then builds the head a response stream sends before its first byte.
     [[nodiscard]] static task<http_response> commit_streaming_head(context& context_value);
 

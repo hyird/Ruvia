@@ -2488,8 +2488,8 @@ void check_request_cancellation_with_user_token(bool pipeline) {
             co_return context.text("done");
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         co_await server.start();
@@ -5000,6 +5000,11 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
         "+QUEUED\r\n",
         "+QUEUED\r\n",
         "*4\r\n$-1\r\n$0\r\n\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n:10\r\n",
+        "$-1\r\n",
+        "-WRONGTYPE raw reply\r\n",
+        "+OK\r\n",
+        "+QUEUED\r\n",
+        "*0\r\n",
     });
     ruvia::redis_client client(worker.loop(), {
                                                   .host_ = "127.0.0.1",
@@ -5051,5 +5056,23 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
         EXPECT_EQ(empty, std::optional<std::string>(""));
         EXPECT_TRUE(error.is_error() && error.error().starts_with("WRONGTYPE "));
         EXPECT_EQ(count, std::int64_t{10});
+
+        auto raw_pipe = redis.pipeline();
+        raw_pipe.get("missing").incr("wrong-type");
+        const auto raw = co_await std::move(raw_pipe).exec_each<ruvia::redis_value>();
+        EXPECT_EQ(raw.size(), 2U);
+        if (raw.size() == 2) {
+            EXPECT_TRUE(raw[0].is_null());
+            EXPECT_TRUE(raw[1].is_error() && raw[1].error() == "WRONGTYPE raw reply");
+        }
+
+        auto short_tx = redis.transaction();
+        short_tx.get("missing");
+        try {
+            (void)co_await std::move(short_tx).exec_each<ruvia::redis_value>();
+            ADD_FAILURE() << "accepted an EXEC array shorter than the queued commands";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+        }
     });
 }

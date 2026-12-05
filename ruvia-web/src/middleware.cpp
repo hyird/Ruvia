@@ -105,7 +105,7 @@ task<void> run_chain_hop(detail::next_state state_value) {
         exception = std::current_exception();
     }
     if (exception != nullptr) {
-        co_await chain.failure_(*chain.table_, context_value, exception);
+        co_await chain.table_.finalize_failure<void>(context_value, std::move(exception));
     }
 }
 
@@ -128,7 +128,7 @@ task<void> detail::run_chain(const middleware_chain& chain, context& context_val
 detail::middleware_chain detail::route_table::route_chain(const route_entry& route) const noexcept {
     const auto offset = route.middleware_offset();
     const auto count = route.middleware_count();
-    return middleware_chain{.table_ = this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(offset, count), .scopes_ = route.has_conditional_middleware() ? std::span<const std::string_view>(plan_->middleware_scopes_).subspan(offset, count) : std::span<const std::string_view>{}, .terminal_ = {}, .failure_ = &route_table::contain_failure};
+    return middleware_chain{.table_ = *this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(offset, count), .scopes_ = route.has_conditional_middleware() ? std::span<const std::string_view>(plan_->middleware_scopes_).subspan(offset, count) : std::span<const std::string_view>{}, .terminal_ = {}};
 }
 
 namespace {
@@ -177,15 +177,15 @@ task<http_response> detail::route_table::run_unmatched_chain(context& context_va
     if (plan_->unmatched_middleware_count_ == 0) {
         return terminal(context_value);
     }
-    return respond_through_chain(middleware_chain{.table_ = this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(plan_->unmatched_middleware_offset_, plan_->unmatched_middleware_count_), .scopes_ = {}, .terminal_ = {}, .failure_ = &route_table::contain_failure}, context_value, terminal);
+    return respond_through_chain(middleware_chain{.table_ = *this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(plan_->unmatched_middleware_offset_, plan_->unmatched_middleware_count_), .scopes_ = {}, .terminal_ = {}}, context_value, terminal);
 }
 
 template <typename result_type>
-task<result_type> detail::route_table::complete_failure(const route_table& table, context& context_value, std::exception_ptr exception) {
+task<result_type> detail::route_table::finalize_failure(context& context_value, std::exception_ptr exception) const {
     if (detail::context_access::output_committed(context_value)) {
         detail::context_access::set_error(context_value, std::move(exception));
     } else {
-        auto response = co_await table.respond_exception(context_value, exception);
+        auto response = co_await respond_exception(context_value, exception);
         detail::context_access::set_response(context_value, std::move(response));
     }
     if constexpr (!std::is_void_v<result_type>) {
@@ -193,12 +193,6 @@ task<result_type> detail::route_table::complete_failure(const route_table& table
     }
 }
 
-task<void> detail::route_table::contain_failure(const route_table& table, context& context_value, std::exception_ptr exception) {
-    return complete_failure<void>(table, context_value, std::move(exception));
-}
-
-task<http_response> detail::route_table::finalize_failure(context& context_value, std::exception_ptr exception) const {
-    return complete_failure<http_response>(*this, context_value, std::move(exception));
-}
+template task<http_response> detail::route_table::finalize_failure<http_response>(context&, std::exception_ptr) const;
 
 }  // namespace ruvia

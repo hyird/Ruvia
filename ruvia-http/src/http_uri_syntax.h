@@ -54,18 +54,10 @@ namespace ruvia::detail {
 [[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept;
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept;
 
-struct request_target_view {
-    std::string_view scheme_;
-    std::string_view path_;
-    std::string_view query_;
-    std::string_view authority_;
-    http_request_target_form form_{http_request_target_form::origin};
-};
-
 // Validates the byte repertoire shared by the four HTTP request-target forms.
 // Component-specific rules (for example, '[' and ']' being legal only in an
 // IP-literal authority) are applied by parse_request_target /
-// is_valid_origin_form_target.
+// is_valid_http_origin_form_target.
 [[nodiscard]] bool is_valid_request_target_bytes(std::string_view target) noexcept;
 
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -80,7 +72,7 @@ struct request_target_view {
 
 // Strict origin-form starts with '/'. Asterisk-form is a separate target form
 // and is exposed explicitly so callers cannot lose its OPTIONS-only contract.
-[[nodiscard]] bool is_valid_origin_form_target(std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] bool split_origin_form_target(borrowed_text target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept;
 [[nodiscard]] bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Validates non-empty path[?query] component bytes without requiring a leading
 // '/' (used when decoding binary :path before :scheme is known).
@@ -95,9 +87,7 @@ struct request_target_view {
 // reverted RFC 6874), while IPvFuture remains valid.
 [[nodiscard]] bool is_valid_http_host(std::string_view value) noexcept;
 [[nodiscard]] bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept;
-[[nodiscard]] bool parse_request_target(http_known_method method, std::string_view target, request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
-template <http_temporary_owning_char_string target_type>
-bool parse_request_target(http_known_method, target_type&&, request_target_view&, http_request_target_policy = http_request_target_policy::strict_rfc3986) = delete;
+[[nodiscard]] bool parse_request_target(http_known_method method, borrowed_text target, http_request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept;
 
 }  // namespace ruvia::detail

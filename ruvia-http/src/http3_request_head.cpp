@@ -189,7 +189,7 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
         }
         if (protocol_ != absent) {
             // RFC 9220 §3: only an extended CONNECT carries :protocol.
-            if (!connect_method || authority_ == absent || !detail::is_valid_origin_form_target(path_value, target_policy) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
+            if (!connect_method || authority_ == absent || !is_valid_http_origin_form_target(path_value, target_policy) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
                 return false;
             }
         } else if (!detail::is_valid_origin_or_asterisk_form_target(known_method, path_value, target_policy)) {

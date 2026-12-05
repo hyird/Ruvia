@@ -577,8 +577,8 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     std::unique_ptr<ruvia::http_server> server;
     loop.submit([&]() -> ruvia::task<void> {
         server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
-                                                                .request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await standalone_router->dispatch(stream);
+                                                                .request_stream_ = [&](ruvia::request_stream& stream) {
+            return standalone_router->dispatch(stream);
         },
                                                             });
         server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});

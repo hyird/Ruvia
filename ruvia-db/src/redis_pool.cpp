@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -66,10 +67,6 @@ void encode_and_release_redis_source(std::string& write_buffer, std::vector<redi
         write_buffer.append(exec_command);
     }
     release_redis_source_storage(source);
-}
-
-[[nodiscard]] redis_value identity_redis_reply(redis_value&& reply) noexcept {
-    return std::move(reply);
 }
 
 struct yield_worker_turn final {
@@ -426,18 +423,6 @@ void redis_pool::prepare_write_buffer(std::string& write_buffer, redis_owned_com
     source.inline_size_ = 0;
 }
 
-void redis_pool::prepare_write_buffer(std::string& write_buffer, std::vector<std::string>& source) {
-    append_resp_command(write_buffer, source);
-    release_redis_source_storage(source);
-}
-
-void redis_pool::prepare_write_buffer(std::string& write_buffer, std::string_view wire) {
-    if (wire.empty()) {
-        throw std::invalid_argument("redis command must not be empty");
-    }
-    write_buffer.assign(wire.data(), wire.size());
-}
-
 std::string redis_pool::take_command_wire(redis_owned_command& source) {
     const auto wire = source.view();
     if (wire.empty()) {
@@ -453,7 +438,8 @@ std::string redis_pool::take_command_wire(redis_owned_command& source) {
 
 std::string redis_pool::take_command_wire(std::vector<std::string>& source) {
     std::string out;
-    prepare_write_buffer(out, source);
+    append_resp_command(out, source);
+    release_redis_source_storage(source);
     return out;
 }
 
@@ -1005,15 +991,15 @@ task<redis_value> redis_pool::execute_shared_wire(std::string wire, operation_de
 }
 
 task<redis_value> redis_pool::execute(redis_owned_command command, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics, std::optional<operation_deadline> deadline) {
-    return execute_decoded<redis_value>(std::move(command), identity_redis_reply, std::move(options), reply_timeout, io_metrics, deadline);
+    return execute_decoded<redis_value>(std::move(command), std::identity{}, std::move(options), reply_timeout, io_metrics, deadline);
 }
 
 task<redis_value> redis_pool::execute(std::vector<std::string> args, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics, std::optional<operation_deadline> deadline) {
-    return execute_decoded<redis_value>(std::move(args), identity_redis_reply, std::move(options), reply_timeout, io_metrics, deadline);
+    return execute_decoded<redis_value>(std::move(args), std::identity{}, std::move(options), reply_timeout, io_metrics, deadline);
 }
 
 task<redis_value> redis_pool::execute_borrowed_wire(std::string_view wire, operation_options options, operation_deadline deadline) {
-    return execute_decoded<redis_value>(wire, identity_redis_reply, std::move(options), std::nullopt, nullptr, deadline);
+    return execute_decoded<redis_value>(wire, std::identity{}, std::move(options), std::nullopt, nullptr, deadline);
 }
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction) {

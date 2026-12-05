@@ -422,8 +422,8 @@ private:
 
 }  // namespace
 
-void detail::run_app(application& app, app_state& state_value) {
-    app_run_coordinator(app, state_value).run();
+void application::run() & {
+    app_run_coordinator(*this, *state_).run();
 }
 
 void detail::request_runtime_stop(app_runtime_graph& runtime) noexcept {

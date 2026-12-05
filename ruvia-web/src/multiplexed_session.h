@@ -1480,13 +1480,18 @@ template <typename adapter_type>
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status, .file_failure_ = *source.failure()};
         }
         if (chunk.kind() == response_body_chunk::kind_type::end) {
-            co_await adapter.finish_file_body();
+            if constexpr (std::is_void_v<decltype(adapter.finish_file_body())>) {
+                adapter.finish_file_body();
+            } else {
+                co_await adapter.finish_file_body();
+            }
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
         }
         if (adapter.stream_aborted_before_chunk()) {
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
         }
-        const bool ok = co_await adapter.write_file_chunk(chunk.bytes());
+        const auto status = co_await adapter.write_file_chunk(chunk.bytes());
+        const bool ok = adapter.file_chunk_written(status);
         source.release_buffer();
         if (!ok) {
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};

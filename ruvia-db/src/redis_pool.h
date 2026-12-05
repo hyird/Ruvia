@@ -293,8 +293,6 @@ private:
     class exclusive_wait;
     class exclusive_acquire;
 
-    static void prepare_write_buffer(std::string& write_buffer, std::vector<std::string>& source);
-    static void prepare_write_buffer(std::string& write_buffer, std::string_view wire);
     [[nodiscard]] static std::string take_command_wire(redis_owned_command& source);
     [[nodiscard]] static std::string take_command_wire(std::vector<std::string>& source);
     [[nodiscard]] static std::string take_command_wire(std::string_view wire);

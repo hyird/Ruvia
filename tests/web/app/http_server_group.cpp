@@ -1106,8 +1106,8 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
             co_return context.text(std::to_string(id));
         });
         routes->freeze();
-        return ruvia::http_server_callbacks{.request_stream_ = [routes = std::move(routes)](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes->dispatch(stream);
+        return ruvia::http_server_callbacks{.request_stream_ = [routes = std::move(routes)](ruvia::request_stream& stream) {
+            return routes->dispatch(stream);
         }};
     });
     const auto caller = runtime.loops_[0].worker();

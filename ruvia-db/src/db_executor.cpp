@@ -145,10 +145,7 @@ task<db_rows> db_executor::query_task(const db_query& query) const {
             return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), detail::db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value);
         });
     }
-    return start_linked_operation(options_, request_stop_, [backend, sql = std::move(plan.first_.sql_), params = std::move(plan.first_.params_)](const operation_options& options) mutable {
-        auto options_copy = options;
-        return detail::query_db_backend(backend, std::move(sql), std::move(params), options_copy);
-    });
+    return start_db_statement<false>(options_, request_stop_, client_, std::move(plan.first_.sql_), std::move(plan.first_.params_), io_metrics_);
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const db_query& query, const db_query& count) const {

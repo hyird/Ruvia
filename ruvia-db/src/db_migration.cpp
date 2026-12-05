@@ -414,7 +414,11 @@ public:
             // failed statement left; closing it below releases the lock in
             // every case, since both lock flavours end with their session.
             if (failure == nullptr) {
-                co_await release_lock(executor, driver, lock_name);
+                if (driver == db_driver::mariadb) {
+                    (void)co_await executor.execute("DO RELEASE_LOCK(?)", std::string_view(lock_name));
+                } else {
+                    (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || ':' || current_database()::text, 0))", std::string_view(lock_name));
+                }
             }
         } catch (...) {
             failure = std::current_exception();
@@ -475,15 +479,6 @@ private:
         std::array<db_value, 1> lock_params{db_value{lock_name}};
         (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || ':' || current_database()::text, 0))", std::span<const db_value>(lock_params));
         (void)co_await executor.execute("RESET lock_timeout");
-    }
-
-    [[nodiscard]] static task<void> release_lock(db_executor& executor, db_driver driver, std::string_view lock_name) {
-        std::array<db_value, 1> release_params{db_value{lock_name}};
-        if (driver == db_driver::mariadb) {
-            (void)co_await executor.execute("DO RELEASE_LOCK(?)", std::span<const db_value>(release_params));
-        } else {
-            (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || ':' || current_database()::text, 0))", std::span<const db_value>(release_params));
-        }
     }
 
     [[nodiscard]] static task<void> apply_migrations(db_executor& executor, db_driver driver, std::span<const db_migration> migrations, const db_migrator_options_storage& options, db_migration_report& report) {

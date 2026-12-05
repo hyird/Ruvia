@@ -1232,8 +1232,8 @@ TEST(Ruvia, proxy_source_is_the_router_rate_limit_key) {
             co_return context.text("allowed");
         });
         routes->freeze();
-        server = std::make_unique<ruvia::http_server>(runtime.loop_, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes->dispatch(stream);
+        server = std::make_unique<ruvia::http_server>(runtime.loop_, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) {
+            return routes->dispatch(stream);
         }});
         co_await start(*server, {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
     };

@@ -378,14 +378,14 @@ private:
     if (!is_valid_http_request_target_policy(target_policy)) {
         return false;
     }
-    return http_binary_request_path_matches_method_and_scheme(method, scheme, path) && (path.empty() || path == "*" || is_valid_origin_form_target(path, target_policy));
+    return http_binary_request_path_matches_method_and_scheme(method, scheme, path) && (path.empty() || path == "*" || is_valid_http_origin_form_target(path, target_policy));
 }
 
 [[nodiscard]] inline bool http_binary_is_valid_extended_connect_path(std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
     if (!is_valid_http_request_target_policy(target_policy)) {
         return false;
     }
-    return http_binary_request_path_matches_method_and_scheme(http_known_method::connect, scheme, path) && (path.empty() || is_valid_origin_form_target(path, target_policy));
+    return http_binary_request_path_matches_method_and_scheme(http_known_method::connect, scheme, path) && (path.empty() || is_valid_http_origin_form_target(path, target_policy));
 }
 
 [[nodiscard]] inline bool http_binary_is_valid_outbound_method(std::string_view method, http_known_method known_method) noexcept {

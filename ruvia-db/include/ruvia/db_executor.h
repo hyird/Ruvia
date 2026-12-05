@@ -1958,24 +1958,21 @@ public:
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
         auto prepared = start_query_task(query);
-        return attach_task(detail::map_db_query<result_type>(std::move(prepared), std::move(mapper)));
+        auto mapped = detail::map_db_query<result_type>(std::move(prepared), std::move(mapper));
+        return operation_scope().attach(std::move(mapped));
     }
 
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
         auto prepared = start_query_and_count_task(query, count);
-        return attach_task(detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper)));
+        auto mapped = detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper));
+        return operation_scope().attach(std::move(mapped));
     }
 
 private:
     [[nodiscard]] task<db_rows> start_query_task(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
     [[nodiscard]] ::ruvia::operation_scope& operation_scope() const;
-
-    template <typename result_type>
-    [[nodiscard]] task<result_type> attach_task(task<result_type> task_value) const {
-        return operation_scope().attach(std::move(task_value));
-    }
 
     std::variant<db_executor, db_transaction*, db_transaction_operations> target_;
 };

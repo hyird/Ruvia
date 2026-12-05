@@ -243,11 +243,6 @@ void destroy_controller(void* controller_value) noexcept {
     delete static_cast<controller_type*>(controller_value);
 }
 
-template <typename controller_type>
-void register_controller_routes(void* controller_value, router& router_value) {
-    controller_registration_access<controller_type>::register_routes(*static_cast<controller_type*>(controller_value), router_value);
-}
-
 // The one registrar a controller type contributes, shared by RUVIA_ROUTES_END
 // (process registry for application) and test_app::controllers<...>().
 template <typename controller_type>
@@ -255,7 +250,7 @@ template <typename controller_type>
     static_assert(std::is_final_v<controller_type>, "controller must be final");
     static_assert(std::is_default_constructible_v<controller_type>, "controller must be default constructible");
 
-    return {.create_ = &create_controller<controller_type>, .destroy_ = &destroy_controller<controller_type>, .register_routes_ = &register_controller_routes<controller_type>};
+    return {.create_ = &create_controller<controller_type>, .destroy_ = &destroy_controller<controller_type>, .register_routes_ = &controller_registration_access<controller_type>::register_routes};
 }
 
 // Only route and enclosing group validators supply typed arguments. Each
@@ -317,8 +312,7 @@ template <typename controller_type>
 class controller_registration_access final {
     friend controller_type;
 
-    template <typename t_type>
-    friend void register_controller_routes(void* controller_value, router& router_value);
+    friend controller_registrar controller_registrar_of<controller_type>() noexcept;
 
     using middleware_list_type = std::vector<controller_middleware_descriptor>;
 
@@ -399,8 +393,8 @@ class controller_registration_access final {
         return middlewares;
     }
 
-    static void register_routes(controller_type& controller_value, router& router_value) {
-        controller_value.register_routes(router_value);
+    static void register_routes(void* controller_value, router& router_value) {
+        static_cast<controller_type*>(controller_value)->register_routes(router_value);
     }
 };
 

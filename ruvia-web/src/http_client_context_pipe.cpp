@@ -131,7 +131,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (state.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
     }
-    auto& head = detail::context_access::mutable_stream_head(output.context_);
+    auto& head = detail::context_access::stream_head(output.context_);
     const auto fields = std::span<const http_header>(state.headers_);
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {

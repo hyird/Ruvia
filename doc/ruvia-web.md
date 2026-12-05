@@ -3060,7 +3060,7 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 ruvia::static_root assets("public/", {.cache_control_ = "public, max-age=3600"});
 
 ruvia::task<ruvia::http_response> serve_asset(ruvia::context& c) {
-    co_return co_await c.static_file(assets, {.relative_path_ = c.request().param("*").value_or("")});
+    return c.static_file(assets, {.relative_path_ = c.request().param("*").value_or("")});
 }
 ```
 

@@ -749,14 +749,10 @@ private:
 };
 
 struct middleware_chain final {
-    using terminal_type = route_stream_handler;
-    using failure_type = task<void> (*)(const route_table&, context&, std::exception_ptr);
-
-    const route_table* table_{nullptr};
+    const route_table& table_;
     std::span<const route_middleware> frames_;
     std::span<const std::string_view> scopes_;
-    terminal_type terminal_;
-    failure_type failure_{nullptr};
+    route_stream_handler terminal_;
 };
 
 [[nodiscard]] task<void> run_chain(const middleware_chain& chain, context& context_value);
@@ -859,7 +855,8 @@ public:
     // Failed buffered/stream invocations preserve only the explicit policy;
     // discarded representation fields never enter the replacement error.
     // If finalization fails, destroy the context before the request-only fallback.
-    [[nodiscard]] task<http_response> finalize_failure(context& context, std::exception_ptr exception) const;
+    template <typename result_type = http_response>
+    [[nodiscard]] task<result_type> finalize_failure(context& context, std::exception_ptr exception) const;
 
 private:
     friend class router;
@@ -908,9 +905,6 @@ private:
     // produces the 404/405/501 response. Falls straight through to the terminal
     // when nothing declared itself for unmatched requests.
     [[nodiscard]] task<http_response> run_unmatched_chain(context& context, route_handler terminal) const;
-    [[nodiscard]] static task<void> contain_failure(const route_table& table, context& context, std::exception_ptr exception);
-    template <typename result_type>
-    [[nodiscard]] static task<result_type> complete_failure(const route_table& table, context& context, std::exception_ptr exception);
     [[nodiscard]] task<http_response> respond_not_found(const http_request& request, const context_services& services) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception, http_error_handler_ref error_handler) const;

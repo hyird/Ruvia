@@ -1178,12 +1178,10 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         co_return std::move(response);
     }
 
-    // The middleware chain converts a handler exception into a buffered error
-    // response and records it via context.exception() (contain_failure
-    // -> respond_exception -> set_error), so a mid-request failure does not surface as
-    // a local exception above. Once the output is committed -- a started stream or
-    // a websocket/tunnel handshake -- that buffered response can no longer be sent,
-    // and finalizing the stream with a clean terminator would frame a truncated
+    // The middleware chain records the handler exception via context.exception()
+    // and selects a buffered error only before commit. Once a response stream
+    // or an upgrade handshake is committed, no replacement response can be
+    // sent, and a clean terminator would frame a truncated
     // body as complete. Rethrow so the driver closes the connection, exactly as
     // the no-middleware path does above. Middleware may
     // still replace an uncommitted response stream, or a websocket terminal that

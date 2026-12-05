@@ -517,17 +517,12 @@ private:
     std::size_t tunnel_count_{0};
 };
 
-enum class http2_send_window_wait_status : std::uint8_t {
-    ready,
-    aborted,
-};
-
 // Wait for payload window availability. Input processing wakes the Web-owned
 // signal even when SETTINGS/WINDOW_UPDATE produces no application event.
 // Stream existence, abort and session end are re-checked after every wake.
 // The session resets a stream whose wait outlasts write_timeout_ (Pingora
 // bounds the h2 capacity wait by its write timeout), which ends it as aborted.
-[[nodiscard]] task<http2_send_window_wait_status> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted = nullptr);
+[[nodiscard]] task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted = nullptr);
 
 enum class http2_stream_data_write_status : std::uint8_t {
     completed,
@@ -928,7 +923,7 @@ private:
             if (result_value == http_finish_status::invalid_message) {
                 throw std::invalid_argument("HTTP/2 response cannot end: incomplete Content-Length or oversized trailer section");
             }
-            if (result_value == http_finish_status::backpressured && co_await await_http2_send_window(connection_, stream_id_, &signal_) == http2_send_window_wait_status::ready) {
+            if (result_value == http_finish_status::backpressured && co_await await_http2_send_window(connection_, stream_id_, &signal_)) {
                 continue;
             }
             throw_if_terminated();
@@ -2008,20 +2003,20 @@ namespace {
 
 }  // namespace
 
-task<http2_send_window_wait_status> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted) {
+task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted) {
     // Marks the whole wait, across wakes that find no capacity, so the
     // session's write_timeout check sees one continuous stall.
     std::optional<multiplexed_stream_signal::output_wait_guard> wait_guard;
     for (;;) {
         if ((aborted != nullptr && *aborted) || connection.stream_aborted(stream_id) || signal == nullptr || signal->terminated()) {
-            co_return http2_send_window_wait_status::aborted;
+            co_return false;
         }
         const auto window = connection.send_window_state(stream_id);
         if (!window) {
-            co_return http2_send_window_wait_status::aborted;
+            co_return false;
         }
         if (window->available_ != 0) {
-            co_return http2_send_window_wait_status::ready;
+            co_return true;
         }
         if (!wait_guard.has_value()) {
             wait_guard.emplace(*signal);
@@ -2087,7 +2082,7 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
                 co_return classify_aborted_write(signal, aborted);
             }
             if (window->available_ == 0) {
-                if (co_await await_http2_send_window(connection, stream_id, signal, aborted) == http2_send_window_wait_status::aborted) {
+                if (!(co_await await_http2_send_window(connection, stream_id, signal, aborted))) {
                     co_return classify_aborted_write(signal, aborted);
                 }
                 const auto refreshed = connection.send_window_state(stream_id);
@@ -2190,7 +2185,7 @@ struct http2_buffered_response_writer::stream_adapter final {
     }
     [[nodiscard]] task<bool> await_send_capacity() const {
         auto* runtime = writer_.stream_runtimes_.find(stream_id_);
-        co_return co_await await_http2_send_window(writer_.connection_, stream_id_, runtime != nullptr ? runtime->signal() : nullptr) == http2_send_window_wait_status::ready;
+        return await_http2_send_window(writer_.connection_, stream_id_, runtime != nullptr ? runtime->signal() : nullptr);
     }
     [[nodiscard]] std::optional<std::size_t> available_send_capacity() const noexcept {
         const auto window = writer_.connection_.send_window_state(stream_id_);
@@ -2206,15 +2201,14 @@ struct http2_buffered_response_writer::stream_adapter final {
     [[nodiscard]] bool stream_aborted_before_chunk() const noexcept {
         return writer_.connection_.stream_aborted(stream_id_);
     }
-    [[nodiscard]] task<bool> write_file_chunk(std::string_view bytes) const {
-        const auto result_value = co_await writer_.write_data(stream_id_, bytes, http2_end_stream::keep_open);
-        if (result_value != http2_stream_data_write_status::completed) {
-            if (data_write_failed(result_value)) {
-                reset_internal_error();
-            }
-            co_return false;
+    [[nodiscard]] task<http2_stream_data_write_status> write_file_chunk(std::string_view bytes) const {
+        return writer_.write_data(stream_id_, bytes, http2_end_stream::keep_open);
+    }
+    [[nodiscard]] bool file_chunk_written(http2_stream_data_write_status status) const noexcept {
+        if (data_write_failed(status)) {
+            reset_internal_error();
         }
-        co_return true;
+        return status == http2_stream_data_write_status::completed;
     }
     [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) const {
         const auto head_result = writer_.connection_.submit_response_head(stream_id_, response, std::move(write_plan));

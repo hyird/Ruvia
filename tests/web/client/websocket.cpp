@@ -54,10 +54,6 @@ ruvia::task<bool> rejects_running_operation(ruvia::task<value_type>&& operation)
     co_return false;
 }
 
-ruvia::task<void> await_output(ruvia::task<void>&& operation) {
-    co_await std::move(operation);
-}
-
 ruvia::task<void> receive_payload(ruvia::task<std::optional<ruvia::websocket_message>>&& operation, std::string& payload) {
     const auto message = co_await std::move(operation);
     if (!message) {
@@ -141,9 +137,8 @@ void check_peer_exchange(bool reply_close, bool truncated_frame = false) {
                     EXPECT_EQ(greeting->payload(), std::string_view("hello"));
                 }
                 if (reply_close) {
-                    auto close_operation = websocket->close({});
                     ruvia::task_scope closing(client.worker());
-                    closing.spawn(websocket_client_test::await_output(std::move(close_operation)));
+                    closing.spawn(websocket->close({}));
                     const bool read_rejected = co_await websocket_client_test::rejects_running_operation(websocket->read());
                     const bool write_rejected = co_await websocket_client_test::rejects_running_operation(websocket->text("overlap"));
                     const bool close_rejected = co_await websocket_client_test::rejects_running_operation(websocket->close({}));
@@ -391,7 +386,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
         std::string first_payload{};
         {
             ruvia::task_scope writing(client.worker());
-            writing.spawn(websocket_client_test::await_output(std::move(first)));
+            writing.spawn(std::move(first));
             const bool write_rejected = co_await websocket_client_test::rejects_running_operation(handle.text("overlap"));
             const bool close_rejected = co_await websocket_client_test::rejects_running_operation(handle.close({}));
             // A failed close releases its read claim and leaves the running write claimed.

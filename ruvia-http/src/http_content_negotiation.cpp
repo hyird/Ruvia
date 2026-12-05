@@ -267,15 +267,6 @@ bool http_parse_media_type_parts(value_type&&, bool, http_media_type_parts&) = d
 template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
-[[nodiscard]] inline bool is_valid_http_content_type_field_value(std::string_view value) noexcept {
-    http_media_type_parts parts;
-    http_media_type_parameters parameters;
-    return http_parse_media_type(value, parts, parameters);
-}
-
-template <http_temporary_owning_char_string value_type>
-bool is_valid_http_content_type_field_value(value_type&&) = delete;
-
 namespace {
 
 enum class http_accept_token_match : int {
@@ -474,7 +465,9 @@ std::string_view http_media_type_only(borrowed_text value) noexcept {
 }
 
 bool is_valid_http_content_type_field_value(std::string_view value) noexcept {
-    return detail::is_valid_http_content_type_field_value(value);
+    detail::http_media_type_parts parts;
+    detail::http_media_type_parameters parameters;
+    return detail::http_parse_media_type(value, parts, parameters);
 }
 
 void http_accept_match::update_media_type(std::string_view field, std::string_view offered) noexcept {

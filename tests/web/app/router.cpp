@@ -206,8 +206,8 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
         routes.freeze();
         EXPECT_THROW(routes.add("GET", "/late", &parameter), std::logic_error);
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }, .connection_failure_ = [&](const ruvia::connection_failure_record&) noexcept {
             ++connection_failures;
         }});
@@ -411,8 +411,8 @@ TEST(Ruvia, public_router_applies_host_representation_policies_and_its_rate_limi
 
         ruvia::http_server server(attachment.loop(),
             {.request_stream_ =
-                    [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+                    [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }},
             {.compression_ = ruvia::compression_config{.min_bytes_ = 16}, .cors_ = ruvia::http_cors_policy_options{}});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
@@ -472,8 +472,8 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
         routes.connect_protocol<upgrade_marker>("connect-udp", "/.well-known/masque/udp/:host/:port/", &echo_udp);
         routes.freeze();
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
@@ -620,8 +620,8 @@ TEST(Ruvia, public_router_lends_borrowed_clients_and_state_to_session_middleware
             routes.freeze();
             EXPECT_THROW(ruvia::bind_redis(routes, "other", redis), std::logic_error);
 
-            ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-                co_await routes.dispatch(stream);
+            ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+                return routes.dispatch(stream);
             }});
             server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
             std::exception_ptr serving_failure;
@@ -736,8 +736,8 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
             co_return context.text(co_await request.body_text());
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = plain.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         ruvia::listen_config tls{.address_ = "127.0.0.1", .https_ = secure.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
@@ -835,8 +835,8 @@ TEST(Ruvia, public_router_binds_http_clients_by_its_own_unique_aliases) {
             co_return context.text(std::string(first.text()) + ":" + std::string(second.text()));
         });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
         std::exception_ptr failure;
@@ -944,8 +944,8 @@ TEST(Ruvia, public_router_runs_on_error_and_retains_state_during_post_dispatch_4
         });
         routes.freeze();
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
         std::exception_ptr failure;

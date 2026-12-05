@@ -191,11 +191,10 @@ application& mutate_stopped_app(application& app, app_state& state_value, const 
     return app;
 }
 
-void run_app(application& app, app_state& state_value);
 // The one stop chain for a published runtime: closes admission on the acceptor
 // and every worker, synchronously running their stop callbacks on the calling
 // thread. The caller must not hold app_state::mutex_ and must pin `runtime`
-// through app_state::runtime_controls_; run_app owns retirement.
+// through app_state::runtime_controls_; application::run owns retirement.
 void request_runtime_stop(app_runtime_graph& runtime) noexcept;
 // The application's listener_controls backend; shares the state's lifetime.
 [[nodiscard]] std::shared_ptr<listener_backend> make_app_listener_backend(std::shared_ptr<app_state> state);

@@ -105,10 +105,6 @@ struct http2_header_decode_context final {
     return is_valid_binary_request_authority(stream.request_scheme(), http2_request_host_field(stream));
 }
 
-[[nodiscard]] inline bool http2_accumulate_header_list_bytes(http2_header_decode_context& context_value, std::string_view name, std::string_view value) noexcept {
-    return context_value.decoded_header_list_size_.add(name, value);
-}
-
 [[nodiscard]] inline bool http2_append_cookie_header_value(http2_stream_state& stream, std::string_view value) {
     // RFC 9113 section 8.2.3 joins cookie-pairs with "; ". An empty crumb is
     // not a cookie-pair (RFC 6265 section 4.2.1) and would leave a leading or
@@ -124,7 +120,7 @@ struct http2_header_decode_context final {
 }
 
 [[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
-    if (!http2_accumulate_header_list_bytes(context_value, name, value)) {
+    if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
     }
 
@@ -220,7 +216,7 @@ struct http2_header_decode_context final {
 }
 
 [[nodiscard]] inline bool http2_on_decoded_request_trailer(http2_header_decode_context& context_value, std::string_view name, std::string_view value) {
-    if (!http2_accumulate_header_list_bytes(context_value, name, value)) {
+    if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
     }
 

@@ -7,20 +7,9 @@
 #include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
-namespace {
-
-[[nodiscard]] bool is_valid_connect_authority_form(std::string_view target) noexcept {
-    const auto authority = parse_http_authority(target);
-    if (!authority || authority->port_kind() != http_authority_port_kind::value) {
-        return false;
-    }
-    // RFC 9110 section 9.3.6 requires a non-empty, valid tunnel destination
-    // port. Port zero is reserved and cannot identify that destination.
-    return *authority->port() != 0;
-}
-
 // Splits origin-form = absolute-path [ "?" query ] and validates both parts.
-[[nodiscard]] bool split_origin_form_target(std::string_view target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
+bool split_origin_form_target(borrowed_text target_text, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
+    const auto target = target_text.view();
     if (target.empty() || target.front() != '/') {
         return false;
     }
@@ -29,8 +18,6 @@ namespace {
     query = separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
     return is_valid_uri_component(path, true, false, true, policy) && is_valid_uri_component(query, true, true, false, policy);
 }
-
-}  // namespace
 
 bool is_valid_request_target_bytes(std::string_view target) noexcept {
     if (target.empty()) {
@@ -57,17 +44,11 @@ bool is_valid_request_target_bytes(std::string_view target) noexcept {
     return true;
 }
 
-bool is_valid_origin_form_target(std::string_view target, http_request_target_policy policy) noexcept {
-    std::string_view path;
-    std::string_view query;
-    return split_origin_form_target(target, path, query, policy);
-}
-
 bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy) noexcept {
     if (!is_valid_http_request_target_policy(policy)) {
         return false;
     }
-    return target == "*" ? method == http_known_method::options : is_valid_origin_form_target(target, policy);
+    return target == "*" ? method == http_known_method::options : is_valid_http_origin_form_target(target, policy);
 }
 
 bool is_valid_binary_request_path_components(std::string_view target, http_request_target_policy policy) noexcept {
@@ -82,7 +63,7 @@ bool is_valid_binary_request_path_components(std::string_view target, http_reque
 
 namespace {
 
-[[nodiscard]] bool parse_absolute_target(http_known_method method, std::string_view target, request_target_view& output, http_request_target_policy policy) noexcept {
+[[nodiscard]] bool parse_absolute_target(http_known_method method, std::string_view target, http_request_target_view& output, http_request_target_policy policy) noexcept {
     const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = policy});
     if (!url || url->fragment() || (!http_ascii_equals_ignore_case(url->scheme(), "http") && !http_ascii_equals_ignore_case(url->scheme(), "https"))) {
         return false;
@@ -99,7 +80,8 @@ namespace {
 
 }  // namespace
 
-bool parse_request_target(http_known_method method, std::string_view target, request_target_view& output, http_request_target_policy policy) noexcept {
+bool parse_request_target(http_known_method method, borrowed_text target_text, http_request_target_view& output, http_request_target_policy policy) noexcept {
+    const auto target = target_text.view();
     if (!is_valid_http_request_target_policy(policy)) {
         return false;
     }
@@ -115,7 +97,7 @@ bool parse_request_target(http_known_method method, std::string_view target, req
         return true;
     }
     if (method == http_known_method::connect) {
-        if (!is_valid_connect_authority_form(target)) {
+        if (!is_valid_http_connect_authority(target)) {
             return false;
         }
         output.path_ = target;
@@ -149,26 +131,23 @@ bool parse_request_target(http_known_method method, std::string_view target, req
 namespace ruvia {
 
 std::optional<http_request_target_view> parse_http_request_target(http_known_method method, borrowed_text target, http_request_target_policy policy) noexcept {
-    detail::request_target_view parsed;
-    if (!detail::parse_request_target(method, target.view(), parsed, policy)) {
+    http_request_target_view parsed;
+    if (!detail::parse_request_target(method, target, parsed, policy)) {
         return std::nullopt;
     }
-    return http_request_target_view{
-        .scheme_ = parsed.scheme_,
-        .authority_ = parsed.authority_,
-        .path_ = parsed.path_,
-        .query_ = parsed.query_,
-        .form_ = parsed.form_,
-    };
+    return parsed;
 }
 
 bool is_valid_http_connect_authority(std::string_view authority) noexcept {
-    detail::request_target_view target;
-    return detail::parse_request_target(http_known_method::connect, authority, target);
+    const auto parsed = parse_http_authority(authority);
+    // RFC 9110 section 9.3.6: a tunnel needs an explicit, nonzero port.
+    return parsed && parsed->port_kind() == http_authority_port_kind::value && *parsed->port() != 0;
 }
 
 bool is_valid_http_origin_form_target(std::string_view target, http_request_target_policy policy) noexcept {
-    return detail::is_valid_origin_form_target(target, policy);
+    std::string_view path;
+    std::string_view query;
+    return detail::split_origin_form_target(target, path, query, policy);
 }
 
 }  // namespace ruvia

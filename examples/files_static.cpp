@@ -49,11 +49,11 @@ private:
     // file() and static_file() open the file on the blocking pool and
     // complete with the settled response (status, validators, framing).
     ruvia::task<ruvia::http_response> download(ruvia::context& c) {
-        co_return co_await c.file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
+        return c.file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::context& c) {
-        co_return co_await c.static_file(*g_assets, {.relative_path_ = c.request().param("*").value_or("index.html")});
+        return c.static_file(*g_assets, {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
 

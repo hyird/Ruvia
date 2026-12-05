@@ -98,7 +98,6 @@ using ruvia::detail::http_request_access;
 using ruvia::detail::parse_http_header_block;
 using ruvia::detail::parse_request_target;
 using ruvia::detail::parsed_request_header_block;
-using ruvia::detail::request_target_view;
 
 // The head cap hit before the request-line ended. Bytes past the method's SP
 // with no further SP or line end are all request-target, which RFC 9112
@@ -116,7 +115,7 @@ using ruvia::detail::request_target_view;
     return http_parse_error::uri_too_long;
 }
 
-void apply_parsed_request_target(http_request& request, const request_target_view& target_view) noexcept {
+void apply_parsed_request_target(http_request& request, const http_request_target_view& target_view) noexcept {
     http_request_access::set_path(request, target_view.path_);
     http_request_access::set_query_string(request, target_view.query_);
     http_request_access::set_scheme(request, target_view.scheme_);
@@ -128,7 +127,7 @@ void apply_parsed_request_target(http_request& request, const request_target_vie
 // absolute-form and authority-form. Host field lines bind to this value in
 // both headers() and the known-header cache so application code cannot
 // observe a conflicting Host value as a second routing truth.
-[[nodiscard]] std::string_view bound_host_field_value(const request_target_view& target_view, std::string_view value) noexcept {
+[[nodiscard]] std::string_view bound_host_field_value(const http_request_target_view& target_view, std::string_view value) noexcept {
     return target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority ? target_view.authority_ : value;
 }
 
@@ -283,7 +282,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // not oblige the recipient to reject. The server never acts on TE (it does
     // not condition trailers on it), so a bare TE is simply ignored.
 
-    request_target_view target_view;
+    http_request_target_view target_view;
     if (!parse_request_target(known_method, target, target_view, request_target_policy_)) {
         return fail(http_parse_error::invalid_request_target);
     }
@@ -377,14 +376,11 @@ namespace {
         throw make_http_protocol_error(http_parse_error::invalid_request_line);
     }
 
-    request_target_view target_view;
+    http_request_target_view target_view;
     if (!explicit_protocol.empty()) {
-        if (!detail::is_valid_origin_form_target(target_text, target_policy)) {
+        if (!detail::split_origin_form_target(target_text, target_view.path_, target_view.query_, target_policy)) {
             throw make_http_protocol_error(http_parse_error::invalid_request_target);
         }
-        const auto separator = target_text.find('?');
-        target_view.path_ = separator == std::string_view::npos ? target_text : target_text.substr(0, separator);
-        target_view.query_ = separator == std::string_view::npos ? std::string_view{} : target_text.substr(separator + 1);
         target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
     } else if (!parse_request_target(request.known_method(), target_text, target_view, target_policy)) {
         throw make_http_protocol_error(http_parse_error::invalid_request_target);

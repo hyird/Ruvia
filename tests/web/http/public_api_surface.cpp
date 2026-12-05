@@ -219,8 +219,8 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
         standalone_server = std::make_unique<ruvia::http_server>(
             server_loop,
             ruvia::http_server_callbacks{
-                .request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
-            co_await standalone_router->dispatch(stream);
+                .request_stream_ = [&](ruvia::request_stream& stream) {
+            return standalone_router->dispatch(stream);
         },
             });
         standalone_server->listen({.address_ = "127.0.0.1", .http_ = bound_port, .dispatch_ = ruvia::listener_dispatch::request_stream});

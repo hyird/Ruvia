@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/byte_view.h"
 #include "ruvia/http_io_buffer.h"
 
 namespace ruvia {
@@ -53,10 +54,6 @@ constexpr std::uint8_t af_unix = 0x3;
         default:
             return 0;
     }
-}
-
-[[nodiscard]] std::string_view as_text(std::span<const std::byte> bytes) noexcept {
-    return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
 // Spec §2.1: canonical address text of the announced family, without a zone.
@@ -373,7 +370,7 @@ std::size_t proxy_protocol_parser::consume_v2_block(std::span<const std::byte> i
 
 void proxy_protocol_parser::finish_v1() {
     // Without the signature and the CRLF.
-    const auto line = as_text(std::span<const std::byte>(buffer_)).substr(v1_signature.size(), buffer_.size() - v1_signature.size() - 2);
+    const auto line = as_chars(buffer_).substr(v1_signature.size(), buffer_.size() - v1_signature.size() - 2);
     header_.command_ = proxy_protocol_command::proxy;
     constexpr std::string_view unknown = "UNKNOWN";
     if (line.starts_with(unknown) && (line.size() == unknown.size() || line[unknown.size()] == ' ')) {

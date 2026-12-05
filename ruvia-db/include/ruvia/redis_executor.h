@@ -1048,12 +1048,16 @@ template <typename result_type>
     if (replies.size() != decoders.size()) {
         throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
     }
-    std::vector<slot_type> results;
-    results.reserve(replies.size());
-    for (std::size_t index = 0; index < replies.size(); ++index) {
-        results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move(replies[index])));
+    if constexpr (std::is_same_v<slot_type, redis_value>) {
+        co_return replies;
+    } else {
+        std::vector<slot_type> results;
+        results.reserve(replies.size());
+        for (std::size_t index = 0; index < replies.size(); ++index) {
+            results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move(replies[index])));
+        }
+        co_return results;
     }
-    co_return results;
 }
 
 }  // namespace detail
@@ -1123,6 +1127,11 @@ public:
     template <typename result_type>
     [[nodiscard]] task<std::vector<detail::redis_batch_slot_t<result_type>>> exec_each() && {
         using slot_type = detail::redis_batch_slot_t<result_type>;
+        // A pipeline reads one reply per command. Only EXEC takes its reply
+        // count from a server-supplied array and needs the size check below.
+        if constexpr (mode == redis_batch_mode::pipeline && std::is_same_v<slot_type, redis_value>) {
+            return std::move(*this).exec();
+        }
         require_ready();
         if constexpr (!std::is_same_v<slot_type, redis_value>) {
             for (const auto& entry : decoders_) {

@@ -510,18 +510,12 @@ task<void> completed_void_task() {
     co_return;
 }
 
-task<void> discard_redis_set_result(task<redis_set_result> op) {
+template <typename result_type>
+task<void> discard_redis_result(task<result_type> op) {
     (void)co_await std::move(op);
 }
 
-task<void> discard_redis_del_result(task<std::int64_t> op) {
-    (void)co_await std::move(op);
-}
-
-[[nodiscard]] std::optional<task<std::int64_t>> start_redis_delete_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
-    if (keys.empty()) {
-        return std::nullopt;
-    }
+[[nodiscard]] task<std::int64_t> start_redis_delete_batch(const redis_executor& redis, std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
     static constexpr std::size_t inline_capacity = 64;
     if (keys.size() <= inline_capacity) {
         std::array<std::string_view, inline_capacity> inline_views;
@@ -549,11 +543,11 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
             throw_db_cache_timeout();
         }
         cursor = result->next_cursor();
-        auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
-        // Preserve only the cursor while the owned DEL waits for its reply.
-        result.reset();
-        if (deletion) {
-            (void)co_await std::move(*deletion);
+        if (!result->entries().empty()) {
+            auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
+            // Preserve only the cursor while the owned DEL waits for its reply.
+            result.reset();
+            (void)co_await std::move(deletion);
             if (deadline_value.expired()) {
                 throw_db_cache_timeout();
             }
@@ -593,7 +587,7 @@ public:
 
     task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
         auto op = redis_.with_options(std::move(options)).set(key, value, {.expiration_ = redis_set_expiration::expires_after(ttl)});
-        return discard_redis_set_result(std::move(op));
+        return discard_redis_result(std::move(op));
     }
 
     task<void> remove(std::vector<std::string> keys, operation_options options) override {
@@ -601,8 +595,7 @@ public:
             return completed_void_task();
         }
         const operation_deadline deadline_value(options.timeout_);
-        auto deletion = start_redis_delete_batch(redis_, keys, options, deadline_value);
-        return deletion ? discard_redis_del_result(std::move(*deletion)) : completed_void_task();
+        return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
     }
 
     task<void> clear_prefix(std::string prefix, operation_options options) override {
