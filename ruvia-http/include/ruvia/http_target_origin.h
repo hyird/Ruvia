@@ -82,7 +82,7 @@ public:
         if (host.empty() || host.size() > max_dns_name_size) {
             return misdirected();
         }
-        http_target_origin origin(http_target_origin_action::verify_certificate);
+        auto origin = http_target_origin(http_target_origin_action::verify_certificate);
         origin.host_ = host;
         return origin;
     }
@@ -91,7 +91,7 @@ public:
         if (host.empty() || host.size() > max_dns_name_size) {
             return misdirected();
         }
-        http_target_origin origin(http_target_origin_action::verify_certificate);
+        auto origin = http_target_origin(http_target_origin_action::verify_certificate);
         origin.decoded_host_size_ = static_cast<std::uint8_t>(host.size());
         for (std::size_t i = 0; i < host.size(); ++i) {
             origin.decoded_host_[i] = host[i];
@@ -103,7 +103,7 @@ public:
         if ((kind == http_target_host_kind::ipv4 && address.size() != 4) || (kind == http_target_host_kind::ipv6 && address.size() != 16) || (kind != http_target_host_kind::ipv4 && kind != http_target_host_kind::ipv6)) {
             return misdirected();
         }
-        http_target_origin origin(http_target_origin_action::verify_certificate);
+        auto origin = http_target_origin(http_target_origin_action::verify_certificate);
         origin.host_kind_ = kind;
         origin.address_size_ = static_cast<std::uint8_t>(address.size());
         for (std::size_t i = 0; i < address.size(); ++i) {
@@ -113,6 +113,8 @@ public:
     }
 
 private:
+    // Factories copy-initialize from this constructor: MSVC 19.52 rejects
+    // direct-initializing through it while constant-evaluating a factory.
     explicit constexpr http_target_origin(http_target_origin_action action) noexcept :
         action_(action) {}
 

@@ -34,7 +34,7 @@ public:
 
     template <typename u_type = t_type>
         requires(!std::is_void_v<u_type> && std::same_as<u_type, t_type>)
-    [[nodiscard]] bool complete(u_type&& value) noexcept(std::is_nothrow_move_constructible_v<t_type>) {
+    [[nodiscard]] bool complete(u_type&& value) {
         if (std::holds_alternative<pending_type>(state_)) {
             try {
                 state_.template emplace<ready_before_suspend_type>(std::move(value));

@@ -319,27 +319,27 @@ TEST(Ruvia, tunnel_reads_count_against_the_worker_inbound_budget) {
 }
 
 TEST(Ruvia, inbound_buffer_accounts_charge_worker_and_connection_budgets) {
-    ruvia::inbound_buffer_budget worker_budget(1024);
-    ruvia::inbound_buffer_account conn_a(worker_budget, 600);
-    ruvia::inbound_buffer_account conn_b(worker_budget, 600);
+    ruvia::inbound_buffer_budget shared_budget(1024);
+    ruvia::inbound_buffer_account conn_a(shared_budget, 600);
+    ruvia::inbound_buffer_account conn_b(shared_budget, 600);
 
     auto res_a = conn_a.reserve(400);
     EXPECT_EQ(conn_a.used(), std::size_t{400});
-    EXPECT_EQ(worker_budget.used(), std::size_t{400});
+    EXPECT_EQ(shared_budget.used(), std::size_t{400});
     EXPECT_EQ(conn_a.available(), std::size_t{200});
 
     auto res_b = conn_b.reserve(500);
-    EXPECT_EQ(worker_budget.used(), std::size_t{900});
+    EXPECT_EQ(shared_budget.used(), std::size_t{900});
     // Worker budget has 124 left, tighter than conn_b's 100? conn_b has 100 left; conn_a has 200 own vs 124 worker -> 124!
     EXPECT_EQ(conn_a.available(), std::size_t{124});
     EXPECT_EQ(conn_b.available(), std::size_t{100});
 
     EXPECT_THROW(res_a.resize_to(550), ruvia::inbound_buffer_limit_error);
     EXPECT_EQ(res_a.bytes(), std::size_t{400});
-    EXPECT_EQ(worker_budget.used(), std::size_t{900});
+    EXPECT_EQ(shared_budget.used(), std::size_t{900});
 
     res_b.shrink_to(200);
-    EXPECT_EQ(worker_budget.used(), std::size_t{600});
+    EXPECT_EQ(shared_budget.used(), std::size_t{600});
     res_a.resize_to(550);
     EXPECT_EQ(conn_a.used(), std::size_t{550});
 
@@ -347,7 +347,7 @@ TEST(Ruvia, inbound_buffer_accounts_charge_worker_and_connection_budgets) {
     EXPECT_EQ(res_a.bytes(), std::size_t{0});
     moved.release();
     res_b.clear();
-    EXPECT_EQ(worker_budget.used(), std::size_t{0});
+    EXPECT_EQ(shared_budget.used(), std::size_t{0});
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
