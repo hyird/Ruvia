@@ -147,6 +147,12 @@ if(RUVIA_BUILD_WEB)
     # Process-singleton application fixtures run in separate test executables;
     # their sources are excluded from ruvia_web_unit_tests.
     ruvia_add_web_test(ruvia_app_startup 30 web/app/startup.cpp)
+    # /connection has no symbol reference from the executable; its route
+    # must reach the startup tests through static controller registration.
+    add_library(ruvia_test_connection_controller STATIC web/app/archived_connection_controller.cpp)
+    target_link_libraries(ruvia_test_connection_controller PRIVATE ruvia::web)
+    ruvia_apply_test_warnings(ruvia_test_connection_controller)
+    ruvia_link_controllers(ruvia_app_startup ruvia_test_connection_controller)
     ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     if(RUVIA_ENABLE_REDIS)
         target_link_libraries(ruvia_app_lifecycle PRIVATE ruvia::db)

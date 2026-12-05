@@ -93,6 +93,9 @@ target_link_libraries(ruvia-web
 target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 
 ruvia_install_component(ruvia-web web)
+include("${PROJECT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake")
+install(FILES "${PROJECT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/ruvia" COMPONENT web)
 
 set(ruvia_web_headers
     include/ruvia/app.h

@@ -49,7 +49,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 
 - **门槛单一来源**：安装头集合由 [`ruvia-web/CMakeLists.txt`](../ruvia-web/CMakeLists.txt) 的 `ruvia_install_public_headers(web ...)` 显式列出；未启用功能既不编译源码也不安装对应头。
 - **数据层分离**：`RUVIA_BUILD_DB`、`RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_REDIS` 及其对应宏均归属 [`ruvia::db`](ruvia-db.md)，不影响 `ruvia::web` 的编译与链接。
-- **静态库控制器**：控制器在静态初始化期自注册；控制器放在独立 `STATIC_LIBRARY` / `OBJECT_LIBRARY` 时，用包配置提供的 `ruvia_link_controllers(<app> <controller-targets>...)` 整档链接，避免目标文件被链接器丢弃（构建接入细节见 [README.md](README.md)）。
+- **静态库控制器**：用 `ruvia_link_controllers` 保留静态注册所需的目标文件；接入方式与示例见[控制器链接说明](README.md#静态库中的控制器链接ruvia_link_controllers)。
 
 <a id="web-headers"></a>
 

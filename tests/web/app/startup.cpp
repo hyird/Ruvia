@@ -72,7 +72,6 @@ class startup_controller final {
 public:
     RUVIA_ROUTES_BEGIN(startup_controller)
     RUVIA_GET("/ready", ready);
-    RUVIA_GET("/connection", connection);
     RUVIA_POST("/limited", limited, ruvia::body_limit<16>);
     RUVIA_GET_WS("/socket", read_websocket);
     RUVIA_ROUTES_END
@@ -85,14 +84,6 @@ public:
 
     ruvia::task<ruvia::http_response> limited(ruvia::context& context) {
         co_return context.text(std::string_view("accepted"));
-    }
-
-    ruvia::task<ruvia::http_response> connection(ruvia::context& context) {
-        const auto info = context.connection();
-        std::string result = info.client().address().to_string();
-        result += info.via_trusted_proxy() ? ":proxy" : ":direct";
-        result += info.scheme() == ruvia::http_scheme::https ? ":https" : ":http";
-        co_return context.text(std::string_view(result));
     }
 
     ruvia::task<void> read_websocket(ruvia::context& context) {
