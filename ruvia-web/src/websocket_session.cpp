@@ -822,9 +822,16 @@ task<std::optional<websocket_message>> websocket_session_core::read_owned(read_g
 
 task<bool> websocket_session_core::read_more() {
     throw_if_read_interrupted();
+    const bool between_frames = buffer_.empty();
+    // Return a large frame's storage between frames on every transport, so a
+    // long-lived session keeps only the retained watermark charged.
+    if (between_frames && buffer_.capacity() > websocket_retained_buffer_bytes) {
+        inbound_shrink_to(buffer_, buffer_reservation_, websocket_retained_buffer_bytes);
+    }
     if (!transport_.traits().native_stream_) {
         try {
-            const bool more = co_await transport_.read_more_io_buffer(buffer_, duplex_read_check{this, &throw_if_read_interrupted_thunk}, read_cancellation_.slot());
+            const bool more = co_await transport_.read_more_io_buffer(buffer_, duplex_read_check{this, &throw_if_read_interrupted_thunk}, read_cancellation_.slot(), &buffer_reservation_);
+            // Transports without an inbound budget grow uncharged; account here.
             buffer_reservation_.resize_to(buffer_.capacity());
             co_return more;
         } catch (const inbound_transport_error&) {
@@ -839,14 +846,10 @@ task<bool> websocket_session_core::read_more() {
 
     constexpr std::size_t min_read_bytes = 4096;
     constexpr std::size_t max_read_bytes = 64 * 1024;
-    const bool between_frames = buffer_.empty();
     std::span<char> read_space;
     if (between_frames) {
         // Preserve the native socket's small idle read allocation and
         // retained storage for steady mid-size messages.
-        if (buffer_.capacity() > websocket_retained_buffer_bytes) {
-            inbound_shrink_to(buffer_, buffer_reservation_, websocket_retained_buffer_bytes);
-        }
         const auto min_idle_bytes = small_frames_ ? websocket_idle_read_bytes : min_read_bytes;
         if (buffer_.capacity() < min_idle_bytes) {
             read_space = inbound_prepare(buffer_, buffer_reservation_, min_idle_bytes);

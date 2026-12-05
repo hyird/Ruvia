@@ -103,7 +103,7 @@ bool http_client_connection::idle() const noexcept {
 
 bool http_client_connection::reclaimable() const noexcept {
 #ifdef RUVIA_ENABLE_HTTP2
-    if (http2_.running() || !http2_streams_.empty() || state_waiters_ != nullptr) {
+    if (http2_.running() || !http2_streams_.empty() || state_waiters_ != nullptr || borrowed_operations_ != 0) {
         return false;
     }
 #endif

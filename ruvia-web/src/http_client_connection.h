@@ -195,7 +195,9 @@ public:
 
     // http2_client_session handler.
     void on_http2_event(http2_event& event);
-    [[nodiscard]] task<void> deliver_http2_informational(http_stream_id stream_id);
+    // Owns one borrowed_operations_ count and one response reference, both
+    // taken before spawn; the coroutine releases them when it ends.
+    [[nodiscard]] task<void> deliver_http2_informational(std::uint64_t request_id, http_client_response_state* state, operation_deadline timeout);
     [[nodiscard]] std::optional<timeout_duration> http2_write_timeout() const noexcept;
     void on_http2_failure(const client_transport_result& transport, std::exception_ptr failure) noexcept;
     // http2_client_session handler: request-stream capacity grew, or the last
@@ -290,6 +292,9 @@ private:
     // request's stream runs on a reused connection.
     std::size_t http2_session_requests_{0};
     http2_state_waiter* state_waiters_{};
+    // Spawned informational callbacks that still borrow *this: the connection
+    // is not reclaimable until each has ended.
+    std::size_t borrowed_operations_{0};
 #endif
     // Idle watch of an HTTP/1 connection: wanted between begin_idle() and
     // end_idle(); each end bumps idle_period_ so a late readiness of an

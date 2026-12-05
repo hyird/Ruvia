@@ -87,7 +87,8 @@ public:
     }
 
     // Tunnel / multiplexed / client stream boundary (valid when !native_stream_).
-    [[nodiscard]] virtual task<bool> read_more_io_buffer(http_io_buffer&, duplex_read_check, asio::cancellation_slot) {
+    // A transport that can charge `reservation` does so before growing `buffer`.
+    [[nodiscard]] virtual task<bool> read_more_io_buffer(http_io_buffer&, duplex_read_check, asio::cancellation_slot, inbound_buffer_reservation*) {
         std::terminate();
     }
 
@@ -174,13 +175,17 @@ public:
         duplex_byte_transport(make_traits()),
         transport_(std::move(transport)) {}
 
-    [[nodiscard]] task<bool> read_more_io_buffer(http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot) override {
-        if constexpr (requires { transport_.read_more(buffer, check, slot); }) {
+    [[nodiscard]] task<bool> read_more_io_buffer(http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation) override {
+        if constexpr (requires { transport_.read_more(buffer, check, slot, reservation); }) {
+            return transport_.read_more(buffer, check, slot, reservation);
+        } else if constexpr (requires { transport_.read_more(buffer, check, slot); }) {
+            static_cast<void>(reservation);
             return transport_.read_more(buffer, check, slot);
         } else {
             static_cast<void>(buffer);
             static_cast<void>(check);
             static_cast<void>(slot);
+            static_cast<void>(reservation);
             std::terminate();
         }
     }

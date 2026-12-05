@@ -215,7 +215,7 @@ client_transport_result client_tcp_transport::finish(lane_deadline& lane, const 
     return {.bytes_ = bytes};
 }
 
-task<client_transport_result> client_tcp_transport::connect(const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::connect(operation_deadline timeout) {
     const auto connect_started = std::chrono::steady_clock::now();
     connect_duration_ = {};
     tls_duration_ = {};
@@ -332,7 +332,7 @@ std::string_view client_tcp_transport::alpn() noexcept {
     return tls_started_ ? detail::tls_selected_alpn(*stream_->native_handle()) : std::string_view{};
 }
 
-task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, operation_deadline timeout) {
     if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }
@@ -388,7 +388,7 @@ task<client_transport_result> client_tcp_transport::read_some(std::span<char> by
 }
 
 template <typename buffers_type>
-task<client_transport_result> client_tcp_transport::write_buffers(buffers_type buffers, const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::write_buffers(buffers_type buffers, operation_deadline timeout) {
     if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }
@@ -502,15 +502,15 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     co_return result_value;
 }
 
-task<client_transport_result> client_tcp_transport::write(std::string_view bytes_value, const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::write(std::string_view bytes_value, operation_deadline timeout) {
     return write_buffers(asio::buffer(bytes_value), timeout);
 }
 
-task<client_transport_result> client_tcp_transport::write(std::span<const asio::const_buffer> buffers, const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::write(std::span<const asio::const_buffer> buffers, operation_deadline timeout) {
     return write_buffers(buffers, timeout);
 }
 
-task<client_transport_result> client_tcp_transport::shutdown_send(const operation_deadline& timeout) {
+task<client_transport_result> client_tcp_transport::shutdown_send(operation_deadline timeout) {
     if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }

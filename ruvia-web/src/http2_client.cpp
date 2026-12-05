@@ -684,22 +684,18 @@ void http_client_connection::finish_http2_message(http_stream_id stream_id, http
     }
 }
 
-task<void> http_client_connection::deliver_http2_informational(http_stream_id stream_id) {
-    auto* stream = find_http2_stream(stream_id);
-    if (stream == nullptr || stream->failed()) {
-        co_return;
-    }
-    auto* state = stream->state_;
-    const auto timeout = *stream->timeout_;
-    const auto request_id = stream->request_id_;
-    state->retain_reference();
-    struct response_pin final {
+task<void> http_client_connection::deliver_http2_informational(std::uint64_t request_id, http_client_response_state* state, operation_deadline timeout) {
+    struct callback_guard final {
+        http_client_connection& owner_;
         http_client_response_state* state_;
-        ~response_pin() {
+        ~callback_guard() {
+            --owner_.borrowed_operations_;
             state_->release_reference();
+            if (owner_.borrowed_operations_ == 0) {
+                owner_.pool_.connection_retired();
+            }
         }
-    } pin{state};
-    stream->timer_.read_deadline_.reset();
+    } guard{*this, state};
     std::exception_ptr failure;
     try {
         co_await state->dispatch_informational(timeout);
@@ -746,12 +742,20 @@ void http_client_connection::on_http2_event(http2_event& event) {
             auto head = std::move(*interim).take_head();
             stream->state_->retain_informational(head.status(), std::move(head).take_headers(), content_signal);
             if (stream->state_->informational_callback_ && !stream->state_->informational_active()) {
-                stream->state_->begin_informational();
+                auto& state_value = *stream->state_;
+                if (stream->timeout_ == nullptr) {
+                    std::terminate();
+                }
+                state_value.begin_informational();
                 stream->timer_.read_deadline_.reset();
+                state_value.retain_reference();
+                ++borrowed_operations_;
                 try {
-                    pool_.tasks().spawn(deliver_http2_informational(stream->stream_id_));
+                    pool_.tasks().spawn(deliver_http2_informational(stream->request_id_, &state_value, *stream->timeout_));
                 } catch (...) {
-                    stream->state_->finish_informational(std::current_exception());
+                    state_value.finish_informational(std::current_exception());
+                    --borrowed_operations_;
+                    state_value.release_reference();
                     throw;
                 }
             }

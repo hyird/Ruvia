@@ -337,7 +337,7 @@ public:
         return endpoint_;
     }
     const client_tcp_endpoint& endpoint() const&& = delete;
-    [[nodiscard]] task<client_transport_result> connect(const operation_deadline& timeout);
+    [[nodiscard]] task<client_transport_result> connect(operation_deadline timeout);
     void offer_alpn(client_alpn alpn) noexcept {
         endpoint_.alpn_ = client_alpn_bytes(alpn);
     }
@@ -363,10 +363,10 @@ public:
         const auto selected = alpn();
         return selected.empty() || selected == "http/1.1";
     }
-    [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, const operation_deadline& timeout);
-    [[nodiscard]] task<client_transport_result> write(std::string_view bytes, const operation_deadline& timeout);
-    [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, const operation_deadline& timeout);
-    [[nodiscard]] task<client_transport_result> shutdown_send(const operation_deadline& timeout);
+    [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> shutdown_send(operation_deadline timeout);
 
     [[nodiscard]] client_abort_reason abort_reason() const noexcept {
         return abort_reason_;
@@ -396,7 +396,7 @@ private:
     };
 
     template <typename buffers_type>
-    [[nodiscard]] task<client_transport_result> write_buffers(buffers_type buffers, const operation_deadline& timeout);
+    [[nodiscard]] task<client_transport_result> write_buffers(buffers_type buffers, operation_deadline timeout);
     void send_close_notify() noexcept;
     [[nodiscard]] bool arm(lane_deadline& lane, const operation_deadline& timeout);
     [[nodiscard]] bool clear(lane_deadline& lane) noexcept;
