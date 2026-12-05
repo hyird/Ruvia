@@ -31,7 +31,6 @@
 #include "http_client_pool.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
-#include "io_operation.h"
 #include "multiplexed_session.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
@@ -51,7 +50,9 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -580,7 +581,7 @@ inline constexpr std::size_t http2_file_read_slots = http2_data_output_credit_sl
 // while holding one of http2_file_read_slots through its DATA submission.
 class http2_buffered_response_writer final {
 public:
-    http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_sans_io_stream_runtime_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io) noexcept;
+    http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_sans_io_stream_runtime_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io);
 
     http2_buffered_response_writer(const http2_buffered_response_writer&) = delete;
     http2_buffered_response_writer& operator=(const http2_buffered_response_writer&) = delete;
@@ -864,14 +865,13 @@ private:
 
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent) {
         const auto head_result = connection_.submit_streaming_response_head(stream_id_, std::move(response), trailer_intent);
-        const auto* submitted_head = std::get_if<http_response_stream_commit_plan>(&head_result);
-        if (submitted_head != nullptr) {
-            if (submitted_head->head_disposition() == http_response_stream_head_disposition::message_ended) {
+        if (head_result) {
+            if (head_result->head_disposition() == http_response_stream_head_disposition::message_ended) {
                 stream_.mark_response_ended();
             }
-            return *submitted_head;
+            return *head_result;
         }
-        const auto head_error = std::get<ruvia::http_response_head_error>(head_result);
+        const auto head_error = head_result.error();
         if (head_error == ruvia::http_response_head_error::peer_stream_limit_reached) {
             // A promised push whose stream the client's concurrency limit
             // cannot admit is cancelled; the connection is unaffected.
@@ -1167,8 +1167,13 @@ void http2_sans_io_session_engine::begin_drain() noexcept {
     try {
         // closed: the connection already failed and its termination path runs.
         (void)connection_.begin_drain();
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
+        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
         terminate(std::make_error_code(std::errc::not_enough_memory));
+        return;
+    } catch (...) {
+        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
+        terminate(std::make_error_code(std::errc::io_error));
         return;
     }
     wake_writer();
@@ -1186,13 +1191,18 @@ void http2_sans_io_session_engine::arm_drain_timer() noexcept {
 }
 
 void http2_sans_io_session_engine::drain_timer_expired() noexcept {
-    drain_timer_.handle_expired(true, termination_.terminated(), [this]() noexcept {
+    drain_timer_.finish_expired_drain(true, termination_.terminated(), [this]() noexcept {
         try {
             // closed: the connection already failed and its termination path runs.
             (void)connection_.finish_drain();
             return true;
-        } catch (...) {
+        } catch (const std::bad_alloc&) {
+            session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
             terminate(std::make_error_code(std::errc::not_enough_memory));
+            return false;
+        } catch (...) {
+            session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
+            terminate(std::make_error_code(std::errc::io_error));
             return false;
         }
     }, [this]() noexcept {
@@ -1228,6 +1238,7 @@ void http2_sans_io_session_engine::peer_input_ended() noexcept {
         // closed: the connection already failed and its termination path runs.
         (void)connection_.finish_drain();
     } catch (...) {
+        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
         return;
     }
     wake_writer();
@@ -1317,8 +1328,12 @@ void http2_sans_io_session_engine::reset_stream_no_throw(http_stream_id stream_i
         if (auto* signal = stream_runtimes_.signal_for(stream_id)) {
             signal->stop();
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
+        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
         terminate(std::make_error_code(std::errc::not_enough_memory));
+    } catch (...) {
+        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
+        terminate(std::make_error_code(std::errc::io_error));
     }
     output_budget_.release_and_reconcile(stream_id, connection_);
     output_budget_.wake();
@@ -1336,13 +1351,13 @@ bool http2_sans_io_session_engine::push_request(http_stream_id associated_stream
         throw std::invalid_argument("push request must use its associated request origin");
     }
     auto promised = connection_.submit_push_request(associated_stream_id, request);
-    if ((promised.index() != 0)) {
-        if (std::get<1>(promised) == http2_push_submit_error::invalid_request) {
+    if (!promised) {
+        if (promised.error() == http2_push_submit_error::invalid_request) {
             throw std::invalid_argument("invalid HTTP/2 push request");
         }
         return false;
     }
-    auto& promised_event = std::get<0>(promised);
+    auto& promised_event = *promised;
     const auto id = promised_event.stream_id();
     http2_sans_io_stream_runtime* runtime = nullptr;
     try {
@@ -1483,7 +1498,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             [[nodiscard]] bool stream_aborted() const noexcept {
                 return engine_.connection_.stream_aborted(stream_id_);
             }
-            [[nodiscard]] bool handle_early_response(http_response&, http_response_tail&) const noexcept {
+            [[nodiscard]] bool reject_replay_unsafe_early_request(http_response&, http_response_tail&) const noexcept {
                 return false;
             }
             [[nodiscard]] bool can_accept_tunnel() const noexcept {
@@ -1502,11 +1517,10 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             }
             [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
                 const auto result = engine_.connection_.submit_websocket_handshake(stream_id_, req, validation, opts);
-                const auto* handshake = std::get_if<websocket_extended_connect_negotiation>(&result);
-                if (handshake == nullptr || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
+                if (!result || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
                     throw std::invalid_argument("HTTP/2 WebSocket handshake rejected");
                 }
-                return *handshake;
+                return *result;
             }
             [[nodiscard]] tunnel_transport_type finish_upgrade_commit(http_status_code status, context& context_value, http_response_tail& tail) const {
                 runtime_.mark_response_committed();
@@ -2143,7 +2157,7 @@ namespace {
 
 }  // namespace
 
-http2_buffered_response_writer::http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_sans_io_stream_runtime_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io) noexcept :
+http2_buffered_response_writer::http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_sans_io_stream_runtime_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io) :
     session_(session),
     connection_(connection),
     stream_runtimes_(stream_runtimes),
@@ -2212,9 +2226,8 @@ struct http2_buffered_response_writer::stream_adapter final {
     }
     [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) const {
         const auto head_result = writer_.connection_.submit_response_head(stream_id_, response, std::move(write_plan));
-        const auto* submitted_head = std::get_if<http_buffered_response_write_plan>(&head_result);
-        if (submitted_head == nullptr) {
-            const auto error = std::get<http_response_head_error>(head_result);
+        if (!head_result) {
+            const auto error = head_result.error();
             if (error != http_response_head_error::closed) {
                 // Invalid final metadata cannot leave an open peer stream waiting
                 // for a response that the transactional head submission rejected.
@@ -2226,8 +2239,8 @@ struct http2_buffered_response_writer::stream_adapter final {
             runtime->mark_response_committed();
         }
         return multiplexed_committed_head{
-            .status_ = submitted_head->body_plan().response_status(),
-            .send_body_ = submitted_head->send_body(),
+            .status_ = head_result->body_plan().response_status(),
+            .send_body_ = head_result->send_body(),
         };
     }
     void on_bodyless_committed() const noexcept {

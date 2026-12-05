@@ -421,9 +421,14 @@ void validate_session_ttl(std::chrono::seconds ttl) {
     }
 }
 
+constexpr std::size_t signed_session_cookie_size = detail::secure_token_size + 1 + cookie_signature_size;
+
 const session_config& validate_cookie_config(const session_config& source_value) {
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
         throw std::invalid_argument("session cookie name must be a valid HTTP token");
+    }
+    if (source_value.secret_.size() > hmac_max_input_size) {
+        throw std::length_error("session secret is too large");
     }
     validate_session_ttl(source_value.ttl_);
     const cookie_options check_attrs{
@@ -433,7 +438,10 @@ const session_config& validate_cookie_config(const session_config& source_value)
         .http_only_ = cookie_attribute_policy::emit,
         .secure_ = source_value.secure_.value_or(true) ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
     };
-    (void)set_cookie_plan(source_value.cookie_name_, "000000000000000000000000000000000000000000000000", check_attrs);
+    std::array<char, signed_session_cookie_size> sample_value{};
+    sample_value.fill('0');
+    const std::string_view sample(sample_value.data(), source_value.secret_.empty() ? detail::secure_token_size : signed_session_cookie_size);
+    (void)set_cookie_plan(source_value.cookie_name_, sample, check_attrs);
     return source_value;
 }
 
@@ -455,12 +463,16 @@ session_cookie_policy::session_cookie_policy(const session_config& config) :
     secure_(config.secure_),
     secret_(config.secret_) {}
 
-std::optional<std::string_view> session_cookie_policy::verify_cookie_id(std::string_view cookie_value) const noexcept {
-    const auto candidate = secret_.empty() ? std::optional<std::string_view>(cookie_value) : verify_signed_cookie_value(secret_, cookie_name_, cookie_value);
-    if (!candidate.has_value() || !detail::is_valid_session_id(*candidate)) {
+std::optional<std::string_view> session_cookie_policy::verify_cookie_id(std::string_view cookie_value) const {
+    if (secret_.empty()) {
+        return detail::is_valid_session_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
+    }
+    // Only the exact signed shape reaches the HMAC: an oversized or malformed
+    // cookie from the peer costs neither an allocation nor a signature.
+    if (cookie_value.size() != signed_session_cookie_size || !detail::is_valid_session_id(cookie_value.substr(0, detail::secure_token_size))) {
         return std::nullopt;
     }
-    return *candidate;
+    return verify_signed_cookie_value(secret_, cookie_name_, cookie_value);
 }
 
 std::string session_cookie_policy::format_cookie_value(std::string_view session_id) const {

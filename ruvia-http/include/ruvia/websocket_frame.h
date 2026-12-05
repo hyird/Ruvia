@@ -17,6 +17,8 @@
 #include <arm_neon.h>
 #endif
 
+#include <tl/expected.hpp>
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_io_buffer.h"
@@ -113,9 +115,9 @@ namespace detail {
     return static_cast<std::uint16_t>((std::to_integer<std::uint16_t>(data[0]) << 8) | std::to_integer<std::uint16_t>(data[1]));
 }
 
-[[nodiscard]] constexpr std::variant<std::uint64_t, websocket_protocol_failure> read_websocket_uint64(std::span<const std::byte, 8> data) noexcept {
+[[nodiscard]] constexpr tl::expected<std::uint64_t, websocket_protocol_failure> read_websocket_uint64(std::span<const std::byte, 8> data) noexcept {
     if ((std::to_integer<unsigned int>(data[0]) & 0x80U) != 0) {
-        return websocket_protocol_failure::protocol_error;
+        return tl::unexpected(websocket_protocol_failure::protocol_error);
     }
     std::uint64_t value = 0;
     for (const std::byte byte : data) {
@@ -262,6 +264,11 @@ private:
 
 class websocket_close_payload_encode_result final {
 public:
+    websocket_close_payload_encode_result(const websocket_close_payload_encode_result&) = default;
+    websocket_close_payload_encode_result& operator=(const websocket_close_payload_encode_result&) = delete;
+    websocket_close_payload_encode_result(websocket_close_payload_encode_result&&) noexcept = default;
+    websocket_close_payload_encode_result& operator=(websocket_close_payload_encode_result&&) = delete;
+
     [[nodiscard]] constexpr const websocket_encoded_close_payload* encoded() const& noexcept RUVIA_LIFETIMEBOUND {
         return (value_.index() == 0) ? &std::get<0>(value_) : nullptr;
     }
@@ -385,6 +392,11 @@ private:
 // one typed protocol failure.
 class websocket_frame_read_result final {
 public:
+    websocket_frame_read_result(const websocket_frame_read_result&) = default;
+    websocket_frame_read_result& operator=(const websocket_frame_read_result&) = delete;
+    websocket_frame_read_result(websocket_frame_read_result&&) noexcept = default;
+    websocket_frame_read_result& operator=(websocket_frame_read_result&&) = delete;
+
     [[nodiscard]] constexpr const websocket_frame_need_input* need_input() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<websocket_frame_need_input>(&value_);
     }
@@ -401,7 +413,7 @@ public:
     const websocket_frame_read_failure* failure() const&& = delete;
 
 private:
-    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, bool, bool);
+    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, bool, bool) noexcept;
 
     using value_type = std::variant<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
 
@@ -430,7 +442,7 @@ private:
 // It never performs I/O and never throws for peer bytes; callers append transport
 // input after need_input(), while failure() carries the Close reason. A returned
 // frame stays in the buffer, counted by `pending_consume`, until the next call.
-[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, bool permessage_deflate, bool expect_masked) {
+[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, bool permessage_deflate, bool expect_masked) noexcept {
     consume_websocket_read_frame(buffer, pending_consume);
     const auto raw = buffer.mutable_bytes();
     const auto available = raw.size();
@@ -458,10 +470,10 @@ private:
             return websocket_frame_read_result::make_need_input();
         }
         const auto decoded_length = detail::read_websocket_uint64(std::span<const std::byte, 8>(raw.data() + header_size, 8));
-        if ((decoded_length.index() != 0)) {
-            return websocket_frame_read_result::make_failure(std::get<1>(decoded_length));
+        if (!decoded_length) {
+            return websocket_frame_read_result::make_failure(decoded_length.error());
         }
-        length = std::get<0>(decoded_length);
+        length = *decoded_length;
         header_size += 8;
     }
 

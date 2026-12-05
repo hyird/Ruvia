@@ -5,8 +5,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -131,7 +131,7 @@ enum class websocket_handshake_error : std::uint8_t {
 void apply_websocket_handshake_error_headers(websocket_handshake_error error, http_response& response);
 
 // One-shot handshake validation: accepted, or the reason to refuse.
-using websocket_handshake_validation_result = std::variant<std::monostate, websocket_handshake_error>;
+using websocket_handshake_validation_result = tl::expected<void, websocket_handshake_error>;
 
 class http2_connection;
 class http3_connection;

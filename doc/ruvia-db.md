@@ -73,12 +73,14 @@ flowchart TB
 
 ### 1.2 CMake 编译开关与条件宏
 
-| CMake 选项 | 默认值 | 导出编译宏（`PUBLIC` on `ruvia::db`） | 说明 |
-| :--- | :---: | :--- | :--- |
-| `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装 `ruvia::db`；开启以下任一驱动时自动强制置为 `ON`；须同时启用 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE` | 启用 MariaDB 驱动（`libmariadb`）并安装全部 11 个 SQL/ORM 公开头 |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE` | 启用 PostgreSQL 驱动（`libpq`）并安装全部 11 个 SQL/ORM 公开头（含 `"ruvia/db_pg.h"`） |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS` | 启用 Redis 驱动（`hiredis`）并安装全部 4 个 Redis 公开头（含 `"ruvia/redis_session.h"`） |
+| CMake 选项 | 默认值 | 说明 |
+| :--- | :---: | :--- |
+| `RUVIA_BUILD_DB` | `OFF` | 构建并安装 `ruvia::db`；开启以下任一驱动时自动强制置为 `ON`；须同时启用 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | 启用 MariaDB 驱动（`libmariadb`）并安装全部 11 个 SQL/ORM 公开头 |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | 启用 PostgreSQL 驱动（`libpq`）并安装全部 11 个 SQL/ORM 公开头（含 `"ruvia/db_pg.h"`） |
+| `RUVIA_ENABLE_REDIS` | `OFF` | 启用 Redis 驱动（`hiredis`）并安装全部 4 个 Redis 公开头（含 `"ruvia/redis_session.h"`） |
+
+各选项导出的 PUBLIC 编译宏见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。
 
 <a id="db-header-index"></a>
 
@@ -413,7 +415,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 - **参数寿命**：每个入口在返回冷任务前校验 SQL 并把参数克隆进语句，实参临时量只需活过调用表达式，不必活到 `co_await`。
 - **专有入口**：`query_stream`、`begin_transaction`、`query_result_cache` 仅 `db_executor`；提交、回滚、保存点、咨询锁、游标仅 `db_transaction`。
 - **raw 借用路线**：`db_field::value()` 与 `as<std::string_view>()` 只在所属行存储存活期间有效；需要独立结果时用 `as<std::string>()` / `as<ruvia::string>()`。ORM 映射入口要求 `db_mapped_value`。
-- **按列名取值**：`row["name"]` 缺列抛 `conversion_error`（`missing_column`），重名列抛 `conversion_error`（`invalid_format`）；`row.find(name)` 不抛异常，重名报告 `repeated` 而不择一。
+- **按列名取值**：`row.find(name)` 不抛异常，返回 `unique_lookup`：缺列报告 `absent`，重名列报告 `repeated` 而不择一，仅 `found` 时 `value_` 指向该列；按位置取值用 `row[index]`。
 - **错误分类**：`db_error` 继承 `std::system_error`，`code()` 为 `std::error_code`，可与 [`backend_error_code`](#api-entity-storage-h) 或标准中断错误码比较；driver、原生错误码、SQLSTATE 与约束名独立保留。文本转换失败抛 `conversion_error`。
 - **连接准备**：构造／注册只拥有配置并做纯校验，不读取凭据。`connect()` 的绝对预算与取消范围覆盖 DNS、TLS 准备与全部原生启动；PostgreSQL / MariaDB 可能读取文件的原生 startup 调用逐步卸载至绑定 `blocking_pool`，连接准备状态独立转移所有权，网络就绪等待仍在所属 worker，不占阻塞线程等网络。已启动的不可抢占步骤须 join 后才返回超时／取消，过期结果不发布；数据库驱动不接受加密私钥。
 - **租约截止期**：`transaction_timeout_` 覆盖事务（从持有连接、`BEGIN` 之前起至 `commit()` / `rollback()`）与流（`query_stream()` 至读尽或关闭），操作之间的空闲时间也计入；每条语句取自身期限、`command_timeout_` 与租约剩余时间中最早者。语句执行中到期：该语句以 `timeout` 失败并结束事务/流；空闲时到期：立即关闭连接（服务端回滚并释放锁），下一次操作（含 `commit()`）以 `timeout` 失败。到期连接永不归还连接池。不要在事务中等待远程 I/O。
@@ -427,7 +429,9 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
     // 运行期 SQL + 参数包
     auto rows = co_await fast.query("SELECT id, name FROM users WHERE id = $1", id);
     for (const auto& row : rows) {
-        auto name = row["name"].as<std::string>();
+        if (const auto name = row.find("name"); name.status_ == ruvia::unique_lookup_status::found) {
+            auto text = name.value_->as<std::string>();
+        }
     }
 
     // 编译期校验占位符数量（$n → PostgreSQL）
@@ -554,9 +558,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `std::size_t size() const noexcept` | 字段数 |
 | `const db_field& operator[](std::size_t index) const& noexcept` | 按下标 |
 | `const db_field& operator[](std::size_t index) const&& = delete` | 禁止临时行 |
-| `const db_field& operator[](std::string_view column) const&` | 按列名；缺列抛 `conversion_error`（`missing_column`），重名抛 `conversion_error`（`invalid_format`） |
-| `const db_field& operator[](std::string_view column) const&& = delete` | 禁止临时行 |
-| `db_field_lookup find(std::string_view column) const& noexcept` | 不抛异常的唯一查找 |
+| `db_field_lookup find(std::string_view column) const& noexcept` | 按列名唯一查找，不抛异常：缺列 `absent`，重名 `repeated`（不择一），`found` 时 `value_` 指向字段 |
 | `db_field_lookup find(std::string_view column) const&& = delete` | 禁止临时行 |
 | `std::span<const std::string> column_names() const& noexcept` | 列名 |
 | `std::span<const std::string> column_names() const&& = delete` | 禁止临时行 |
@@ -681,7 +683,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `bool active() const noexcept` | 是否仍可用 |
 | `db_transaction_operations with_options(operation_options options) &` | 借用事务的选项视图；视图、其仓储与冷任务都不得超过事务寿命 |
 | `db_transaction_operations with_options(operation_options) && = delete` | 禁止临时事务 |
-| `template <typename entity_type> db_repository<entity_type> repository() &` | 事务内实体仓储 |
+| `template <typename entity_type> db_repository<entity_type> repository() & RUVIA_LIFETIMEBOUND` | 事务内实体仓储 |
 | `template <typename entity_type> db_repository<entity_type> repository() && = delete` | 禁止临时事务 |
 | `task<void> commit(operation_options options = {}) &` | 提交 |
 | `task<void> commit(operation_options = {}) && = delete` | 禁止在临时事务上提交：操作借用事务的地址稳定状态 |
@@ -776,7 +778,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `db_client& operator=(db_client&&) = delete` | 不可移动赋值 |
 | `task<void> connect(operation_options options = {}) &` | 惰性、Worker 亲和；选项在调用时拥有，超时随任务启动开始计时，覆盖 DNS、凭据准备、连接与原生初始化，只能收紧配置；仅第一个启动者可连接 |
 | `task<void> connect(operation_options = {}) && = delete` | 禁止临时客户端 |
-| `db_executor db() const&` | 取执行器；每次调用登记一个免分配能力，应保留句柄执行多条命令；句柄不带选项 |
+| `db_executor db() const& RUVIA_LIFETIMEBOUND` | 取执行器；每次调用登记一个免分配能力，应保留句柄执行多条命令；句柄不带选项 |
 | `db_executor db() const&& = delete` | 临时客户端会在完整表达式末尾开始关池 |
 | `void request_stop() noexcept` | 幂等、任意线程可调；池拆除在绑定循环上进行 |
 | `task<void> shutdown() &` | 请求取消、汇合 Worker 拥有的操作，并在拆除完成后于绑定循环上完成；挂起的池等待者报告 `closing`（区别于用户取消 `cancelled`） |
@@ -1974,7 +1976,7 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 ```cpp
 auto raw = co_await db.query("SELECT id, label FROM employees");
 auto rows = ruvia::decode_db_rows<employee_summary>(raw);        // entity_rows<employee_summary>
-auto first_id = ruvia::decode_db_field<std::int64_t>(raw.front()["id"]);
+auto first_id = ruvia::decode_db_field<std::int64_t>(raw.front()[0]);  // 按位置：SELECT 的第一列
 
 auto stream = co_await db.query_stream("SELECT id, label FROM employees");
 while (auto row = co_await stream.read()) {
@@ -3118,7 +3120,7 @@ for (;;) {
 | `redis_client& operator=(redis_client&&) = delete` | 不可移动赋值 |
 | `task<void> connect(operation_options options = {}) &` | 建立全部常规连接（DNS、TCP/TLS、`AUTH`、`SELECT`）；lazy、单次启动、worker 亲和；相对预算自被等待时开始 |
 | `task<void> connect(operation_options = {}) && = delete` | 禁止在临时客户端上建连 |
-| `redis_executor redis() const&` | 返回句柄（每次调用登记一个无分配能力）；不带操作选项，以客户端生命周期令牌作默认取消；未连接或不在绑定循环上抛 `std::logic_error` |
+| `redis_executor redis() const& RUVIA_LIFETIMEBOUND` | 返回句柄（每次调用登记一个无分配能力）；不带操作选项，以客户端生命周期令牌作默认取消；未连接或不在绑定循环上抛 `std::logic_error` |
 | `redis_executor redis() const&& = delete` | 禁止从临时客户端取句柄 |
 | `void request_stop() noexcept` | 立即、非阻塞、线程安全地请求停止 |
 | `task<void> shutdown() &` | 在绑定循环上等待：取消并等待全部已启动操作，退休能力作用域 |

@@ -489,8 +489,9 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
             results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value));
         } else {
             scoped_request_io_timer timer(backend.slot_.has_value() ? backend.io_metrics_ : nullptr, "db");
+            auto query_task = query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options);
             try {
-                results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options));
+                results[index].emplace(co_await std::move(query_task));
             } catch (...) {
                 if (backend.backend_failed_ != nullptr) {
                     *backend.backend_failed_ = true;

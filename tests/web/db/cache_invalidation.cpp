@@ -490,7 +490,7 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
                 EXPECT_TRUE(co_await read_many(handle) == many);
                 EXPECT_EQ(moved_rows.size(), many.size());
                 for (std::size_t index = 0; index < many.size(); ++index) {
-                    EXPECT_TRUE(moved_rows[index]["v"].value() == many[index]);
+                    EXPECT_TRUE(moved_rows[index].find("v").value_->value() == many[index]);
                 }
                 // A user id that spells another id plus a shape name is its own
                 // entry: it reads the database instead of the "one" result.
@@ -785,16 +785,16 @@ TEST(Ruvia, db_query_result_cache_expires_without_renewing_a_hit) {
         const auto hit = co_await query.get_raw_many();
         EXPECT_EQ(hit.size(), std::size_t{3});
         if (hit.size() == 3) {
-            EXPECT_EQ(hit[0]["v"].value(), original);
-            EXPECT_TRUE(hit[1]["v"].is_null());
-            EXPECT_EQ(hit[2]["v"].value(), "");
+            EXPECT_EQ(hit[0].find("v").value_->value(), original);
+            EXPECT_TRUE(hit[1].find("v").value_->is_null());
+            EXPECT_EQ(hit[2].find("v").value_->value(), "");
         }
 
         redis_peer.advance_time(cache_lifetime / 2);
         const auto fresh = co_await query.get_raw_many();
         EXPECT_EQ(fresh.size(), std::size_t{1});
         if (fresh.size() == 1) {
-            EXPECT_EQ(fresh[0]["v"].value(), "fresh");
+            EXPECT_EQ(fresh[0].find("v").value_->value(), "fresh");
         }
     };
     query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario);

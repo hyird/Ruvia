@@ -18,11 +18,12 @@
 #include <variant>
 #include <vector>
 
-#include "client_support.h"
 #include "config_validation.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/stop_token.h"
 
 namespace ruvia::detail {
@@ -55,15 +56,17 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     return worker_value;
 }
 
-[[nodiscard]] db_error db_wait_failure(db_driver driver, std::exception_ptr failure) {
+[[noreturn]] void rethrow_db_wait_failure(db_driver driver, std::exception_ptr failure) {
     try {
         std::rethrow_exception(std::move(failure));
-    } catch (const db_error& error) {
-        return error;
+    } catch (const db_error&) {
+        throw;
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::system_error& error) {
-        return db_error(backend_error_code::io_error, driver, system_error_text(error), error.code().value());
+        throw db_error(backend_error_code::io_error, driver, system_error_text(error), error.code().value());
     } catch (const std::exception& error) {
-        return db_error(backend_error_code::io_error, driver, error.what());
+        throw db_error(backend_error_code::io_error, driver, error.what());
     }
 }
 
@@ -646,7 +649,7 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
         throw pool_.timed_out();
     }
     if (wait_failure != nullptr) {
-        throw db_wait_failure(driver_type::driver, std::move(wait_failure));
+        rethrow_db_wait_failure(driver_type::driver, std::move(wait_failure));
     }
     return result_value;
 }

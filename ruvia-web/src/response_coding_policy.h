@@ -197,7 +197,7 @@ private:
 // incompressible media, or an existing file body can leave the response as
 // identity. If the client explicitly excluded identity, that policy fallback
 // is a 406 outcome; an encoder failure is surfaced separately as a 500.
-[[nodiscard]] inline bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response) noexcept {
+[[nodiscard]] inline bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response) {
     const auto* selection = policy.selection();
     if (selection == nullptr) {
         return false;
@@ -205,7 +205,7 @@ private:
     return http_response_coding_fallback_forbidden(*selection, request.known_method(), response, &request);
 }
 
-[[nodiscard]] inline std::optional<http_error_info> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) noexcept {
+[[nodiscard]] inline std::optional<http_error_info> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
     const auto* selection = policy.selection();
     if (selection != nullptr && selection->coding() != http_content_coding::identity && !selection->identity_accepted() && plan_http_response_body(request.known_method(), response.status()).status_allows_body()) {
         if (compression == http_response_compression_status::failed) {
@@ -242,7 +242,7 @@ public:
         return stage_ != stage::application;
     }
 
-    [[nodiscard]] buffered_response_recovery_step advance(http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) noexcept {
+    [[nodiscard]] buffered_response_recovery_step advance(http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
         if (stage_ == stage::terminal) {
             return {};
         }

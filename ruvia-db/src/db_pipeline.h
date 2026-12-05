@@ -321,7 +321,7 @@ private:
     [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept;
     // Places a statement whose turn it is: a free connection, else room in the
     // group with the most of it that is not stalled.
-    [[nodiscard]] db_pipeline_event place(member_type& member);
+    [[nodiscard]] db_pipeline_event place(member_type& member) noexcept;
     [[nodiscard]] std::optional<std::size_t> roomiest_group() const noexcept;
     void join(member_type& member, std::size_t slot) noexcept;
     void park(member_type& member, const operation_deadline& admission_deadline);
@@ -477,7 +477,7 @@ void db_pipeline_state<io_type>::join(member_type& member, std::size_t slot) noe
 }
 
 template <typename io_type>
-db_pipeline_event db_pipeline_state<io_type>::place(member_type& member) {
+db_pipeline_event db_pipeline_state<io_type>::place(member_type& member) noexcept {
     if (!may_share(member.arrival_)) {
         return db_pipeline_event::none;
     }

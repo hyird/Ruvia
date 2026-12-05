@@ -29,12 +29,6 @@ using route_handler = function_ref<task<http_response>(context&)>;
 using route_stream_handler = function_ref<task<void>(context&)>;
 using route_middleware = function_ref<task<void>(context&, next&)>;
 
-namespace detail {
-using ::ruvia::route_handler;
-using ::ruvia::route_middleware;
-using ::ruvia::route_stream_handler;
-}  // namespace detail
-
 }  // namespace ruvia
 
 namespace ruvia::detail {

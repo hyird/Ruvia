@@ -379,7 +379,7 @@ std::vector<std::optional<ruvia::http_stream_id>> goaway_ids(const std::list<ruv
 bool submit_buffered_response(ruvia::http3_connection& codec, ruvia::http_stream_id stream_id, ruvia::http_known_method method, const ruvia::http_response& response) {
     const auto plan = ruvia::plan_buffered_http_response_write(method, response);
     const auto head = codec.submit_response_head(stream_id, response, plan);
-    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head)) {
+    if (!head) {
         return false;
     }
     if (plan.send_body()) {
@@ -648,7 +648,7 @@ TEST(Ruvia, http3_quic_returned_stream_credit_does_not_reopen_admission_after_go
     response.body("admitted");
     const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
     auto& server = pair.server().http3();
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(server.submit_response_head(*id, response, plan)));
+    ASSERT_TRUE(server.submit_response_head(*id, response, plan).has_value());
     pair.exchange();
     ASSERT_TRUE(take_response_head(pair.client_events_, *id).has_value());
     ASSERT_FALSE(stream_ended(pair.client_events_, *id));
@@ -939,7 +939,7 @@ private:
         const auto known_method = method == "POST" ? ruvia::http_known_method::post : ruvia::http_known_method::get;
         const auto plan = ruvia::plan_buffered_http_response_write(known_method, response);
         const auto head = session_->connection().http3().submit_response_head(stream_id, response, plan);
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head)) {
+        if (!head) {
             throw std::runtime_error("server cannot submit a response head");
         }
         stream.responding_ = true;

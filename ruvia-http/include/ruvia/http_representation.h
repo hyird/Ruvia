@@ -185,8 +185,10 @@ private:
 
     template <typename alternative_type>
     explicit http_representation_response_plan(alternative_type alternative, bool authorized_by_if_range = false) noexcept :
-        value_(alternative),
-        authorized_by_if_range_(authorized_by_if_range) {}
+        value_(std::move(alternative)),
+        authorized_by_if_range_(authorized_by_if_range) {
+        static_assert(std::is_nothrow_move_constructible_v<alternative_type>);
+    }
 
     value_type value_;
     bool authorized_by_if_range_{false};

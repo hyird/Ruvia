@@ -10,9 +10,9 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -39,7 +39,7 @@ std::optional<http_udp_datagram_view> decode_http_udp_datagram(input_type&&) noe
 template <typename element_type>
     requires std::same_as<std::remove_cv_t<element_type>, std::byte>
 std::optional<http_udp_datagram_view> decode_http_udp_datagram(std::initializer_list<element_type>) noexcept = delete;
-[[nodiscard]] std::variant<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id = 0) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id = 0) noexcept;
 
 struct http_capsule_event final {
     std::uint64_t type_{0};
@@ -150,7 +150,7 @@ private:
     // Meaningful only while state_ is failed.
     http_capsule_decode_error error_{http_capsule_decode_error::truncated};
 };
-[[nodiscard]] std::variant<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept;
 enum class http_datagram_error : std::uint8_t {
     send_closed,
     payload_too_large,
@@ -198,25 +198,25 @@ public:
     void close_receive() noexcept {
         receive_open_ = false;
     }
-    [[nodiscard]] std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
     template <detail::temporary_owning_contiguous_range<std::byte> payload_type>
-    std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
+    tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, std::byte>
-    std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
+    tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
     // Capsule input is the complete DATAGRAM capsule value, excluding type/length.
     // Returns the payload within `input`. Empty optional means silently dropped:
     // the receive side is closed, or `connect_udp` saw an unknown Context ID.
     // Only `connect_udp` reports errors (malformed Context ID, oversized payload).
-    [[nodiscard]] std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
     template <detail::temporary_owning_contiguous_range<std::byte> input_type>
-    std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
+    tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, std::byte>
-    std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
+    tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
 
 private:
-    [[nodiscard]] static std::variant<http_datagram_write_plan, http_datagram_error> plan_datagram_capsule(byte_view payload RUVIA_LIFETIMEBOUND, byte_view context_prefix) noexcept;
+    [[nodiscard]] static tl::expected<http_datagram_write_plan, http_datagram_error> plan_datagram_capsule(byte_view payload RUVIA_LIFETIMEBOUND, byte_view context_prefix) noexcept;
 
     bool send_open_{true};
     bool receive_open_{true};

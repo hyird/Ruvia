@@ -15,11 +15,12 @@
 
 #include "http_client_pool.h"
 #include "inbound_buffer_ops.h"
-#include "io_operation.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
@@ -393,7 +394,7 @@ task<std::optional<http_capsule>> http_capsule_stream::read(operation_options op
 task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsule_state_pin pin, operation_options operation) {
     auto& state_value = pin.state();
     state_value.throw_if_stopped_before_start(operation, "capsule read");
-    const detail::operation_steps steps(std::move(operation));
+    const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
     if (state_value.receive_ended_) {
         co_return std::nullopt;
@@ -431,16 +432,16 @@ task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload
     }
     std::array<std::byte, 16> header{};
     const auto encoded = encode_http_capsule_header(header, type, payload_value.size());
-    if ((encoded.index() != 0) || payload_value.size() > state_->config_.max_capsule_bytes_) {
+    if (!encoded || payload_value.size() > state_->config_.max_capsule_bytes_) {
         throw std::length_error("invalid capsule type or payload length");
     }
-    return write_frame(as_chars(byte_view(header.data(), std::get<0>(encoded))), std::move(payload_value), false, std::move(operation));
+    return write_frame(as_chars(byte_view(header.data(), *encoded)), std::move(payload_value), false, std::move(operation));
 }
 task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
     const auto write = +[](detail::capsule_write_input input) -> task<void> {
         auto& state_value = input.pin_.state();
         state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
-        const detail::operation_steps steps(std::move(input.operation_));
+        const ruvia::operation_steps steps(std::move(input.operation_));
         detail::running_capsule_operation running(state_value, true);
         if (state_value.send_ended_) {
             throw std::logic_error("capsule sending direction is closed");
@@ -452,10 +453,10 @@ task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_by
                 }
                 std::array<std::byte, 16> header{};
                 const auto encoded = encode_http_capsule_header(header, http_datagram_capsule_type, input.bytes_.size());
-                if (encoded.index() != 0) {
+                if (!encoded) {
                     throw std::length_error("HTTP Datagram exceeds capsule bound");
                 }
-                input.bytes_.insert(0, as_chars(byte_view(header.data(), std::get<0>(encoded))));
+                input.bytes_.insert(0, as_chars(byte_view(header.data(), *encoded)));
             }
             const auto limit = state_value.write_limit(input.bytes_.size());
             if (input.bytes_.size() <= limit) {
@@ -521,7 +522,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read(operation_options 
 task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation) {
     auto& state_value = pin.state();
     state_value.throw_if_stopped_before_start(operation, "HTTP Datagram read");
-    const detail::operation_steps steps(std::move(operation));
+    const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
     try {
         for (;;) {
@@ -546,17 +547,17 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
             http_datagram_session datagrams;
             // Only CONNECT-UDP mode can report an error here.
             const auto decoded = datagrams.receive_datagram(mode, bytes_value);
-            if (decoded.index() != 0) {
+            if (!decoded) {
                 state_value.abort_malformed();
                 throw std::runtime_error("malformed CONNECT-UDP datagram");
             }
-            if (!std::get<0>(decoded)) {
+            if (!*decoded) {
                 if (!native) {
                     detail::inbound_clear_retaining_small(state_value.payload_, state_value.payload_reservation_);
                 }
                 continue;
             }
-            const std::size_t offset = bytes_value.size() - std::get<0>(decoded)->size();
+            const std::size_t offset = bytes_value.size() - (*decoded)->size();
             if (native && owned.size() > state_value.config_.max_capsule_bytes_) {
                 state_value.abort_malformed();
                 throw std::runtime_error("oversized HTTP Datagram");
@@ -594,12 +595,12 @@ task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_o
     const auto payload_view = as_bytes(payload_value.view());
     http_datagram_session session_value;
     const auto plan = session_value.prepare_datagram(mode_, payload_view);
-    if (plan.index() != 0) {
+    if (!plan) {
         throw std::length_error("HTTP Datagram payload exceeds its bound");
     }
     if (state_value.has_native_transport()) {
         return stream_.write_frame(udp ? std::string_view("\0", 1) : std::string_view{}, std::move(payload_value), true, std::move(operation));
     }
-    return stream_.write_frame(as_chars(std::get<0>(plan).prefix()), std::move(payload_value), false, std::move(operation));
+    return stream_.write_frame(as_chars(plan->prefix()), std::move(payload_value), false, std::move(operation));
 }
 }  // namespace ruvia

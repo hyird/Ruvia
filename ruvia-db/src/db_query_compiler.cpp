@@ -11,9 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "client_support.h"
 #include "db_query_storage.h"
 #include "db_sql_dialect.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_sql_scan.h"
@@ -82,7 +82,7 @@ void reject_pg_syntax_function(std::string_view name) {
         {"least", "PostgreSQL LEAST is SQL syntax; use db_expr::least()"},
     }};
     for (const auto& function : syntax_functions) {
-        if (client_ascii_equals_ignore_case(name, function.name_)) {
+        if (http_ascii_equals_ignore_case(name, function.name_)) {
             throw std::invalid_argument(function.error_);
         }
     }
@@ -999,7 +999,7 @@ private:
             auto field_key = index;
             for (const auto projection : s.projections_) {
                 const auto& node = s.nodes_[projection];
-                if ((node.kind_ != db_node_kind::alias && node.kind_ != db_node_kind::column) || !client_ascii_equals_ignore_case(node.text_, order.text_)) {
+                if ((node.kind_ != db_node_kind::alias && node.kind_ != db_node_kind::column) || !http_ascii_equals_ignore_case(node.text_, order.text_)) {
                     continue;
                 }
                 const auto key = node.kind_ == db_node_kind::alias ? node.left_ : projection;

@@ -15,7 +15,6 @@
 
 #include <asio/ssl/context.hpp>
 
-#include "io_operation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
@@ -26,8 +25,10 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
@@ -238,8 +239,8 @@ private:
         // Lane admission errors are caller errors, not transport failures.
         auto& backend = state->backend_;
         auto lease = claim_operation_lane(backend.read_active_, "TCP client read already in progress");
+        operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
         try {
-            operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
             worker_cancellation_registration cancellation(backend.cancellation_, backend.read_id_);
             cancellation.arm(options.stop_token_);
             if (backend.transport_.abort_reason() != client_abort_reason::none) {
@@ -257,7 +258,7 @@ private:
                 throw_transport_error(result);
             }
             co_return as_bytes(std::string_view(backend.buffer_.data(), result.bytes_));
-        } catch (const std::system_error&) {
+        } catch (...) {
             state->request_close();
             throw;
         }
@@ -269,15 +270,15 @@ private:
         if (backend.send_ended_) {
             throw std::logic_error("TCP client send direction has ended");
         }
+        operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
-            operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
             const auto result = co_await backend.transport_.write(bytes, timeout);
             if (!result.ok()) {
                 throw_transport_error(result);
             }
-        } catch (const std::system_error&) {
+        } catch (...) {
             state->request_close();
             throw;
         }
@@ -289,8 +290,8 @@ private:
         if (backend.send_ended_) {
             co_return;
         }
+        operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
-            operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
             const auto result = co_await backend.transport_.shutdown_send(timeout);
@@ -298,7 +299,7 @@ private:
                 throw_transport_error(result);
             }
             backend.send_ended_ = true;
-        } catch (const std::system_error&) {
+        } catch (...) {
             state->request_close();
             throw;
         }

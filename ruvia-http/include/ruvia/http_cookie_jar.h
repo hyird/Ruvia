@@ -113,7 +113,7 @@ public:
 
 private:
     struct stored_cookie final {
-        stored_cookie(std::string name, std::string value) noexcept :
+        stored_cookie(std::string name, std::string value) :
             stored_cookie(std::move(name), std::move(value), "/", {}) {}
         stored_cookie(std::string name, std::string value, std::string path, std::string domain) noexcept :
             name_(std::move(name)),

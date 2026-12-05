@@ -625,10 +625,10 @@ task<http_client_response> http_client_request::follow_redirects(http_client_req
         // projects to "/" when resolving a resource's origin-form target.
         const auto resolution_target = source_asterisk ? std::string_view("/") : source_target;
         auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = resolution_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
-        auto* next = std::get_if<http_client_resolved_redirect>(&resolved);
-        if (next == nullptr) {
+        if (!resolved) {
             co_return response;
         }
+        auto* next = &*resolved;
         const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
         const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
         const bool query_only = source_asterisk && reference.starts_with('?');
@@ -942,7 +942,7 @@ http_client_ref::http_client_ref(detail::http_client_pool& pool, ::ruvia::operat
     options_(std::move(options)),
     registration_(scope, *this) {}
 
-http_client_ref::http_client_ref(const http_client_ref& other) :
+http_client_ref::http_client_ref(const http_client_ref& other) noexcept :
     pool_(other.pool_),
     pool_owner_(other.pool_owner_),
     options_(other.options_),

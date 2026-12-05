@@ -110,7 +110,7 @@ struct operation_options final {
 // relative limits keep the shorter, two deadlines keep the earlier, and a
 // mixed pair resolves the relative limit against the merge time and keeps the
 // earlier deadline.
-[[nodiscard]] inline operation_options override_operation_options(const operation_options& base, operation_options overrides) {
+[[nodiscard]] inline operation_options override_operation_options(const operation_options& base, operation_options overrides) noexcept {
     // Keep the conditional non-const so the supplied token moves.
     operation_options merged{
         .timeout_ = base.timeout_,

@@ -406,7 +406,7 @@ TEST(RuviaHttpPublicApi, http1_round_trips_separate_set_cookie_lines_in_order) {
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
     const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
     ruvia::http_response_head_buffer wire;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan))));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection_plan)).has_value());
 
     // Check the serialized field lines independently of the client parser.
     std::vector<std::string_view> wire_values;
@@ -465,16 +465,15 @@ TEST(RuviaHttpPublicApi, http2_client_preserves_content_language_list_lines_in_w
     relay.transfer(server, client);
 
     const auto request = client.submit_request_head({.method_ = "HEAD", .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-    const auto* stream_id = std::get_if<ruvia::http_stream_id>(&request);
-    ASSERT_NE(stream_id, nullptr);
+    ASSERT_TRUE(request.has_value());
     relay.transfer(client, server);
 
     ruvia::http_response response;
     response.header("Content-Language", localized_response_fields[0].value());
     response.header("Content-Type", localized_response_fields[1].value());
     response.header("content-language", localized_response_fields[2].value(), {.mode_ = ruvia::http_response_header_mode::append});
-    const auto submitted = server.submit_response_head(*stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response));
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted));
+    const auto submitted = server.submit_response_head(*request, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response));
+    ASSERT_TRUE(submitted.has_value());
     relay.transfer(server, client);
 
     const auto event = client.next_event();

@@ -435,7 +435,7 @@ struct http_multipart_part_headers final {
     }
 };
 
-using http_multipart_part_header_parse_result = std::variant<http_multipart_part_headers, multipart_parse_error>;
+using http_multipart_part_header_parse_result = tl::expected<http_multipart_part_headers, multipart_parse_error>;
 
 [[nodiscard]] inline http_multipart_part_header_parse_result http_parse_multipart_part_headers(std::string_view headers) noexcept {
     std::optional<std::string_view> disposition;
@@ -446,18 +446,18 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
         const auto line = line_end == std::string_view::npos ? remaining_headers : remaining_headers.substr(0, line_end);
         const auto colon = line.find(':');
         if (colon == std::string_view::npos || !http_valid_mime_field_name(line.substr(0, colon)) || !is_valid_http_field_value_bytes(line.substr(colon + 1))) {
-            return multipart_parse_error::invalid_part_headers;
+            return tl::unexpected(multipart_parse_error::invalid_part_headers);
         }
         const auto key = line.substr(0, colon);
         const auto value = http_trim_ows(line.substr(colon + 1));
         if (http_ascii_equals_ignore_case(key, "Content-Disposition")) {
             if (disposition) {
-                return multipart_parse_error::invalid_content_disposition;
+                return tl::unexpected(multipart_parse_error::invalid_content_disposition);
             }
             disposition = value;
         } else if (http_ascii_equals_ignore_case(key, "Content-Type")) {
             if (content_type || !http_valid_mime_media_type(value)) {
-                return multipart_parse_error::invalid_part_headers;
+                return tl::unexpected(multipart_parse_error::invalid_part_headers);
             }
             content_type = value;
         }
@@ -468,7 +468,7 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
     }
 
     if (!disposition || !http_consume_mime_spacing(*disposition) || !http_ascii_equals_ignore_case(http_consume_mime_token(*disposition), "form-data")) {
-        return multipart_parse_error::invalid_content_disposition;
+        return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
 
     // name and filename keep their wire spelling (token or validated
@@ -485,10 +485,10 @@ using http_multipart_part_header_parse_result = std::variant<http_multipart_part
         }
     });
     if (!valid) {
-        return multipart_parse_error::invalid_content_disposition;
+        return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
     if (!name) {
-        return multipart_parse_error::missing_field_name;
+        return tl::unexpected(multipart_parse_error::missing_field_name);
     }
 
     return http_multipart_part_headers{
@@ -569,14 +569,14 @@ http_protocol_error make_http_protocol_error(multipart_boundary_error error) noe
     return http_protocol_error(http_status::bad_request, static_text{"multipart_invalid_boundary"}, "invalid multipart boundary");
 }
 
-std::variant<multipart_boundary, multipart_boundary_error> parse_multipart_boundary(std::string_view content_type_value) {
+tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_boundary(std::string_view content_type_value) noexcept {
     if (!http_ascii_equals_ignore_case(detail::http_header_token_before_parameters(content_type_value), "multipart/form-data")) {
-        return multipart_boundary_error::not_form_data;
+        return tl::unexpected(multipart_boundary_error::not_form_data);
     }
     std::optional<multipart_boundary> boundary;
     std::array<char, 70> decoded{};
     detail::http_mime_parameter_names parameter_names;
-    const bool valid = http_all_parameters(content_type_value, [&](std::string_view parameter) {
+    const bool valid = http_all_parameters(content_type_value, [&](std::string_view parameter) noexcept {
         if (parameter.empty()) {
             return true;
         }
@@ -595,7 +595,7 @@ std::variant<multipart_boundary, multipart_boundary_error> parse_multipart_bound
         return true;
     });
     if (!valid || !boundary) {
-        return multipart_boundary_error::invalid_boundary;
+        return tl::unexpected(multipart_boundary_error::invalid_boundary);
     }
     return std::move(*boundary);
 }
@@ -663,7 +663,7 @@ http_protocol_error make_http_protocol_error(multipart_parse_error error) noexce
     return http_protocol_error(http_status::bad_request, static_text{"multipart_invalid_body"}, "invalid multipart body");
 }
 
-multipart_parser::multipart_parser(multipart_parse_options options) :
+multipart_parser::multipart_parser(multipart_parse_options options) noexcept :
     boundary_(std::move(options.boundary_)),
     input_(std::in_place_type<http_io_buffer>),
     max_parts_(options.max_parts_),
@@ -671,7 +671,7 @@ multipart_parser::multipart_parser(multipart_parse_options options) :
     remaining_parts_(options.max_parts_),
     remaining_metadata_bytes_(options.max_metadata_bytes_) {}
 
-multipart_parser::multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) :
+multipart_parser::multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) noexcept :
     boundary_(std::move(options.boundary_)),
     input_(complete_body),
     max_parts_(options.max_parts_),
@@ -693,9 +693,9 @@ multipart_body_parse_result parse_multipart_body(std::string_view body, multipar
             return multipart_body_parse_result(std::move(parts));
         }
         if (const auto* failure = result_value.get_if<multipart_parse_failure>()) {
-            return failure->error();
+            return tl::unexpected(failure->error());
         }
-        return multipart_parse_error::incomplete_body;
+        return tl::unexpected(multipart_parse_error::incomplete_body);
     }
 }
 
@@ -924,10 +924,10 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
         headers = current_headers_;
     }
     const auto parsed_headers = detail::http_parse_multipart_part_headers(headers);
-    if (const auto* error = std::get_if<multipart_parse_error>(&parsed_headers)) {
-        return *error;
+    if (!parsed_headers) {
+        return parsed_headers.error();
     }
-    const auto* part_headers = std::get_if<detail::http_multipart_part_headers>(&parsed_headers);
+    const auto* part_headers = &*parsed_headers;
 
     const bool borrowed_headers = std::holds_alternative<std::string_view>(input_) && !unfolded;
     if (borrowed_headers && part_headers->name().find('\\') == std::string_view::npos) {

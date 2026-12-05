@@ -48,7 +48,7 @@ public:
         size_ = static_cast<std::uint8_t>(bytes.size());
     }
 
-    [[nodiscard]] static constexpr std::optional<quic_cid> try_from_bytes(byte_view bytes) noexcept {
+    [[nodiscard]] static constexpr std::optional<quic_cid> try_from_value(byte_view bytes) noexcept {
         if (bytes.size() > max_bytes) {
             return std::nullopt;
         }
@@ -63,9 +63,10 @@ public:
     }
     byte_view bytes() const&& = delete;
 
-    [[nodiscard]] constexpr const std::byte* data() const noexcept {
+    [[nodiscard]] constexpr const std::byte* data() const& noexcept RUVIA_LIFETIMEBOUND {
         return data_.data();
     }
+    const std::byte* data() const&& = delete;
     [[nodiscard]] constexpr std::size_t size() const noexcept {
         return size_;
     }

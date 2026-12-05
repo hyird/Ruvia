@@ -88,22 +88,22 @@ TEST_P(query_live_test, groups_aliases_and_preserves_null_aggregates) {
             co_return;
         }
         const auto& all_null = rows[0];
-        EXPECT_EQ(all_null["Group"].as<std::int64_t>(), 1);
-        EXPECT_EQ(all_null["rows_seen"].as<std::int64_t>(), 3);
-        EXPECT_EQ(all_null["non_null"].as<std::int64_t>(), 0);
+        EXPECT_EQ(all_null.find("Group").value_->as<std::int64_t>(), 1);
+        EXPECT_EQ(all_null.find("rows_seen").value_->as<std::int64_t>(), 3);
+        EXPECT_EQ(all_null.find("non_null").value_->as<std::int64_t>(), 0);
         for (const auto name : {"total", "mean", "smallest", "largest"}) {
-            EXPECT_TRUE(all_null[name].is_null()) << name;
+            EXPECT_TRUE(all_null.find(name).value_->is_null()) << name;
         }
-        EXPECT_EQ(all_null["total_or_default"].as<double>(), -1.0);
+        EXPECT_EQ(all_null.find("total_or_default").value_->as<double>(), -1.0);
         const auto& filled = rows[1];
-        EXPECT_EQ(filled["Group"].as<std::int64_t>(), 2);
-        EXPECT_EQ(filled["rows_seen"].as<std::int64_t>(), 3);
-        EXPECT_EQ(filled["non_null"].as<std::int64_t>(), 3);
-        EXPECT_EQ(filled["total"].as<double>(), 14.0);
-        EXPECT_NEAR(filled["mean"].as<double>().value(), 14.0 / 3.0, 0.0001);
-        EXPECT_EQ(filled["smallest"].as<std::int64_t>(), 2);
-        EXPECT_EQ(filled["largest"].as<std::int64_t>(), 10);
-        EXPECT_EQ(filled["total_or_default"].as<double>(), 14.0);
+        EXPECT_EQ(filled.find("Group").value_->as<std::int64_t>(), 2);
+        EXPECT_EQ(filled.find("rows_seen").value_->as<std::int64_t>(), 3);
+        EXPECT_EQ(filled.find("non_null").value_->as<std::int64_t>(), 3);
+        EXPECT_EQ(filled.find("total").value_->as<double>(), 14.0);
+        EXPECT_NEAR(filled.find("mean").value_->as<double>().value(), 14.0 / 3.0, 0.0001);
+        EXPECT_EQ(filled.find("smallest").value_->as<std::int64_t>(), 2);
+        EXPECT_EQ(filled.find("largest").value_->as<std::int64_t>(), 10);
+        EXPECT_EQ(filled.find("total_or_default").value_->as<double>(), 14.0);
     });
 }
 
@@ -139,12 +139,12 @@ TEST_P(query_live_test, preserves_case_and_coalesce_projection_types) {
             SCOPED_TRACE(i);
             const bool large = expected_ids[i] == 4;
             const std::string_view expected_day = large ? "2027-01-02" : "2000-01-01";
-            EXPECT_EQ(rows[i]["row_id"].as<std::int64_t>(), expected_ids[i]);
-            EXPECT_EQ(rows[i]["rank"].as<std::int64_t>(), expected_ranks[i]);
-            EXPECT_EQ(rows[i]["wide"].as<std::uint64_t>(), large ? wide_value : std::uint64_t{2});
-            EXPECT_EQ(rows[i]["above_ten"].as<bool>(), large);
-            EXPECT_EQ(rows[i]["day"].value(), expected_day);
-            EXPECT_EQ(rows[i]["weight"].as<double>(), 1.25);
+            EXPECT_EQ(rows[i].find("row_id").value_->as<std::int64_t>(), expected_ids[i]);
+            EXPECT_EQ(rows[i].find("rank").value_->as<std::int64_t>(), expected_ranks[i]);
+            EXPECT_EQ(rows[i].find("wide").value_->as<std::uint64_t>(), large ? wide_value : std::uint64_t{2});
+            EXPECT_EQ(rows[i].find("above_ten").value_->as<bool>(), large);
+            EXPECT_EQ(rows[i].find("day").value_->value(), expected_day);
+            EXPECT_EQ(rows[i].find("weight").value_->as<double>(), 1.25);
         }
     });
 }
@@ -153,7 +153,7 @@ void expect_row_ids(const db_rows& rows, std::initializer_list<std::int64_t> exp
     ASSERT_EQ(rows.size(), expected.size());
     std::size_t i = 0;
     for (const auto id : expected) {
-        EXPECT_EQ(rows[i++]["row_id"].as<std::int64_t>(), id);
+        EXPECT_EQ(rows[i++].find("row_id").value_->as<std::int64_t>(), id);
     }
 }
 
@@ -191,7 +191,7 @@ TEST_P(pg_query_live_test, types_bound_inputs_for_any_value_and_json_aggregate_v
     bool supported = false;
     exercise([&](db_executor& db) -> task<void> {
         const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
-        supported = version.front()["version"].as<int>().value() >= 160000;
+        supported = version.front().find("version").value_->as<int>().value() >= 160000;
         if (!supported) {
             co_return;
         }
@@ -216,12 +216,12 @@ TEST_P(pg_query_live_test, types_bound_inputs_for_any_value_and_json_aggregate_v
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["arbitrary"].as<std::uint64_t>(), wide);
-            EXPECT_EQ(row["arbitrary_type"].value(), "numeric");
-            EXPECT_EQ(row["signed_array"].value(), "[-7]");
-            EXPECT_EQ(row["boolean_array"].value(), "[false]");
+            EXPECT_EQ(row.find("arbitrary").value_->as<std::uint64_t>(), wide);
+            EXPECT_EQ(row.find("arbitrary_type").value_->value(), "numeric");
+            EXPECT_EQ(row.find("signed_array").value_->value(), "[-7]");
+            EXPECT_EQ(row.find("boolean_array").value_->value(), "[false]");
             for (const auto function : object_variants) {
-                EXPECT_EQ(row[function].value(), "7") << function;
+                EXPECT_EQ(row.find(function).value_->value(), "7") << function;
             }
         }
     });
@@ -251,11 +251,11 @@ TEST_P(pg_query_live_test, resolves_bound_sort_values_for_polymorphic_ordered_ag
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["bound_mode"].as<std::uint64_t>(), wide);
-            EXPECT_EQ(row["bound_percentile"].as<std::int64_t>(), -7);
-            EXPECT_EQ(row["score_mode"].as<std::int64_t>(), 2);
-            EXPECT_EQ(row["bound_mode_type"].value(), "numeric");
-            EXPECT_EQ(row["bound_percentile_type"].value(), "bigint");
+            EXPECT_EQ(row.find("bound_mode").value_->as<std::uint64_t>(), wide);
+            EXPECT_EQ(row.find("bound_percentile").value_->as<std::int64_t>(), -7);
+            EXPECT_EQ(row.find("score_mode").value_->as<std::int64_t>(), 2);
+            EXPECT_EQ(row.find("bound_mode_type").value_->value(), "numeric");
+            EXPECT_EQ(row.find("bound_percentile_type").value_->value(), "bigint");
         }
     });
 }
@@ -272,8 +272,8 @@ TEST_P(pg_query_live_test, preserves_type_context_when_casting_arrays_to_named_t
         const auto rows = co_await db.query(query);
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
-            EXPECT_EQ(rows.front()["domain_dates"].value(), "{2024-01-02,2024-02-29,NULL}");
-            EXPECT_EQ(rows.front()["named_dates"].value(), "{2024-01-02,2024-02-29,NULL}");
+            EXPECT_EQ(rows.front().find("domain_dates").value_->value(), "{2024-01-02,2024-02-29,NULL}");
+            EXPECT_EQ(rows.front().find("named_dates").value_->value(), "{2024-01-02,2024-02-29,NULL}");
         }
     });
 }
@@ -295,11 +295,11 @@ TEST_P(pg_query_live_test, infers_bound_boolean_arrays_and_preserves_unknown_com
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["array_type"].value(), "boolean[]");
-            EXPECT_EQ(row["any_match"].as<bool>(), true);
-            EXPECT_TRUE(row["any_unknown"].is_null());
-            EXPECT_EQ(row["all_false"].as<bool>(), false);
-            EXPECT_TRUE(row["all_unknown"].is_null());
+            EXPECT_EQ(row.find("array_type").value_->value(), "boolean[]");
+            EXPECT_EQ(row.find("any_match").value_->as<bool>(), true);
+            EXPECT_TRUE(row.find("any_unknown").value_->is_null());
+            EXPECT_EQ(row.find("all_false").value_->as<bool>(), false);
+            EXPECT_TRUE(row.find("all_unknown").value_->is_null());
         }
     });
 }
@@ -329,12 +329,12 @@ TEST_P(pg_query_live_test, infers_bound_numeric_arrays_without_overriding_explic
         const auto rows = co_await db.query(query);
         expect_row_ids(rows, {4, 6});
         if (rows.size() == 2) {
-            EXPECT_EQ(rows[0]["below_all"].as<bool>(), true);
-            EXPECT_EQ(rows[1]["below_all"].as<bool>(), false);
-            EXPECT_EQ(rows.front()["wide_type"].value(), "numeric[]");
-            EXPECT_EQ(rows.front()["wide_values"].value(), "{18446744073709551615,NULL}");
-            EXPECT_EQ(rows.front()["inferred_dates"].value(), "{2027-01-02,2000-01-01}");
-            EXPECT_EQ(rows.front()["explicit_dates"].value(), "{{2024-01-02},{2024-01-03}}");
+            EXPECT_EQ(rows[0].find("below_all").value_->as<bool>(), true);
+            EXPECT_EQ(rows[1].find("below_all").value_->as<bool>(), false);
+            EXPECT_EQ(rows.front().find("wide_type").value_->value(), "numeric[]");
+            EXPECT_EQ(rows.front().find("wide_values").value_->value(), "{18446744073709551615,NULL}");
+            EXPECT_EQ(rows.front().find("inferred_dates").value_->value(), "{2027-01-02,2000-01-01}");
+            EXPECT_EQ(rows.front().find("explicit_dates").value_->value(), "{{2024-01-02},{2024-01-03}}");
         }
     });
 }
@@ -353,10 +353,10 @@ TEST_P(pg_query_live_test, aggregates_bound_integers_with_postgresql_bitwise_fun
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["all_bits"].as<std::int64_t>(), low);
-            EXPECT_EQ(row["any_bits"].as<std::int64_t>(), high);
-            EXPECT_EQ(row["parity"].as<std::int64_t>(), -7);
-            EXPECT_EQ(row["bit_string"].value(), "101");
+            EXPECT_EQ(row.find("all_bits").value_->as<std::int64_t>(), low);
+            EXPECT_EQ(row.find("any_bits").value_->as<std::int64_t>(), high);
+            EXPECT_EQ(row.find("parity").value_->as<std::int64_t>(), -7);
+            EXPECT_EQ(row.find("bit_string").value_->value(), "101");
         }
     });
 }
@@ -368,7 +368,7 @@ TEST_P(pg_query_live_test, resolves_exact_integer_pairs_for_overloaded_scalar_fu
         const auto small = db_expr::value(31).cast(db_data_type::small_int);
         const auto typed_mod = db_expr::call("mod", {small, db_expr::value(7)});
         const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
-        const bool has_gcd_lcm = version.front()["version"].as<int>().value() >= 130000;
+        const bool has_gcd_lcm = version.front().find("version").value_->as<int>().value() >= 130000;
 
         db_query query;
         query.select({
@@ -387,14 +387,14 @@ TEST_P(pg_query_live_test, resolves_exact_integer_pairs_for_overloaded_scalar_fu
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["wide_remainder"].as<std::uint64_t>(), 4U);
-            EXPECT_EQ(row["signed_remainder"].as<std::int64_t>(), -3);
-            EXPECT_FALSE(row["null_remainder"].value());
-            EXPECT_EQ(row["typed_remainder"].as<int>(), 3);
-            EXPECT_EQ(row["typed_type"].value(), "smallint");
+            EXPECT_EQ(row.find("wide_remainder").value_->as<std::uint64_t>(), 4U);
+            EXPECT_EQ(row.find("signed_remainder").value_->as<std::int64_t>(), -3);
+            EXPECT_FALSE(row.find("null_remainder").value_->value());
+            EXPECT_EQ(row.find("typed_remainder").value_->as<int>(), 3);
+            EXPECT_EQ(row.find("typed_type").value_->value(), "smallint");
             if (has_gcd_lcm) {
-                EXPECT_EQ(row["common_divisor"].as<std::uint64_t>(), 15U);
-                EXPECT_EQ(row["common_multiple"].value(), "36893488147419103230");
+                EXPECT_EQ(row.find("common_divisor").value_->as<std::uint64_t>(), 15U);
+                EXPECT_EQ(row.find("common_multiple").value_->value(), "36893488147419103230");
             }
         }
     });
@@ -423,13 +423,13 @@ TEST_P(pg_query_live_test, keeps_bound_integers_exact_in_numeric_scalar_function
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["absolute_signed"].as<std::int64_t>(), -signed_value);
-                EXPECT_EQ(row["absolute_unsigned"].as<std::uint64_t>(), wide);
-                EXPECT_EQ(row["float_type"].value(), "double precision");
-                EXPECT_EQ(row["scaled_float"].value(), "1.27");
-                EXPECT_EQ(row["scaled_integer"].value(), "18446744073709551615.00");
+                EXPECT_EQ(row.find("absolute_signed").value_->as<std::int64_t>(), -signed_value);
+                EXPECT_EQ(row.find("absolute_unsigned").value_->as<std::uint64_t>(), wide);
+                EXPECT_EQ(row.find("float_type").value_->value(), "double precision");
+                EXPECT_EQ(row.find("scaled_float").value_->value(), "1.27");
+                EXPECT_EQ(row.find("scaled_integer").value_->value(), "18446744073709551615.00");
                 for (const auto function : rounding) {
-                    EXPECT_EQ(row[function].as<std::int64_t>(), signed_value) << function;
+                    EXPECT_EQ(row.find(function).value_->as<std::int64_t>(), signed_value) << function;
                 }
             }
         }
@@ -458,11 +458,11 @@ TEST_P(pg_query_live_test, preserves_integer_precision_in_power_and_pow) {
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["exact_base"].value(), "18446744073709551615");
-                EXPECT_EQ(row["exact_power"].value(), "12157665459056928801");
-                EXPECT_EQ(row["mixed_value"].as<double>(), 32.0);
-                EXPECT_EQ(row["mixed_type"].value(), "double precision");
-                EXPECT_EQ(row["explicit_type"].value(), "double precision");
+                EXPECT_EQ(row.find("exact_base").value_->value(), "18446744073709551615");
+                EXPECT_EQ(row.find("exact_power").value_->value(), "12157665459056928801");
+                EXPECT_EQ(row.find("mixed_value").value_->as<double>(), 32.0);
+                EXPECT_EQ(row.find("mixed_type").value_->value(), "double precision");
+                EXPECT_EQ(row.find("explicit_type").value_->value(), "double precision");
             }
         }
     });
@@ -487,11 +487,11 @@ TEST_P(pg_query_live_test, two_argument_log_accepts_direct_floating_values) {
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["common_log"].as<double>(), 2.0);
-                EXPECT_EQ(row["common_type"].value(), "double precision");
-                EXPECT_EQ(row["fractional_base_log"].as<double>(), 2.0);
-                EXPECT_EQ(row["binary_type"].value(), "numeric");
-                EXPECT_EQ(row["typed_base_log"].as<double>(), 0.5);
+                EXPECT_EQ(row.find("common_log").value_->as<double>(), 2.0);
+                EXPECT_EQ(row.find("common_type").value_->value(), "double precision");
+                EXPECT_EQ(row.find("fractional_base_log").value_->as<double>(), 2.0);
+                EXPECT_EQ(row.find("binary_type").value_->value(), "numeric");
+                EXPECT_EQ(row.find("typed_base_log").value_->as<double>(), 0.5);
             }
         }
     });
@@ -522,11 +522,11 @@ TEST_P(pg_query_live_test, width_bucket_keeps_integer_boundaries_exact) {
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["ascending"].as<int>(), 2);
-                EXPECT_EQ(row["descending"].as<int>(), 2);
-                EXPECT_EQ(row["unsigned"].as<int>(), 1);
-                EXPECT_EQ(row["explicit_float"].as<int>(), 1);
-                EXPECT_EQ(row["threshold_array"].as<int>(), 2);
+                EXPECT_EQ(row.find("ascending").value_->as<int>(), 2);
+                EXPECT_EQ(row.find("descending").value_->as<int>(), 2);
+                EXPECT_EQ(row.find("unsigned").value_->as<int>(), 1);
+                EXPECT_EQ(row.find("explicit_float").value_->as<int>(), 1);
+                EXPECT_EQ(row.find("threshold_array").value_->as<int>(), 2);
             }
         }
     });
@@ -553,11 +553,11 @@ TEST_P(pg_query_live_test, to_char_formats_direct_numeric_values_without_losing_
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["wide"].value(), "18446744073709551615");
-                EXPECT_EQ(row["signed"].value(), "-9007199254740993");
-                EXPECT_EQ(row["fractional"].value(), "1.25");
-                EXPECT_EQ(row["day"].value(), "2024-02-29");
-                EXPECT_EQ(row["duration"].value(), "03:04");
+                EXPECT_EQ(row.find("wide").value_->value(), "18446744073709551615");
+                EXPECT_EQ(row.find("signed").value_->value(), "-9007199254740993");
+                EXPECT_EQ(row.find("fractional").value_->value(), "1.25");
+                EXPECT_EQ(row.find("day").value_->value(), "2024-02-29");
+                EXPECT_EQ(row.find("duration").value_->value(), "03:04");
             }
         }
     });
@@ -566,7 +566,7 @@ TEST_P(pg_query_live_test, to_char_formats_direct_numeric_values_without_losing_
 TEST_P(pg_query_live_test, regexp_replace_distinguishes_bound_start_from_flags) {
     exercise([](db_executor& db) -> task<void> {
         const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
-        const bool has_positions = version.front()["version"].as<int>().value() >= 150000;
+        const bool has_positions = version.front().find("version").value_->as<int>().value() >= 150000;
         const auto pattern = db_expr::value("a");
         const auto replacement = db_expr::value("x");
         db_query query;
@@ -581,10 +581,10 @@ TEST_P(pg_query_live_test, regexp_replace_distinguishes_bound_start_from_flags) 
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["flags"].value(), "x-x-x");
+                EXPECT_EQ(row.find("flags").value_->value(), "x-x-x");
                 if (has_positions) {
-                    EXPECT_EQ(row["start"].value(), "\xc3\xa9-a-x");
-                    EXPECT_EQ(row["occurrence"].value(), "A-x-A");
+                    EXPECT_EQ(row.find("start").value_->value(), "\xc3\xa9-a-x");
+                    EXPECT_EQ(row.find("occurrence").value_->value(), "A-x-A");
                 }
             }
         }
@@ -607,8 +607,8 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
         const auto ascending_rows = co_await db.query(ascending.query());
         EXPECT_EQ(ascending_rows.size(), 3U);
         for (std::size_t index = 0; index < std::min(ascending_rows.size(), std::size_t{3}); ++index) {
-            EXPECT_EQ(ascending_rows[index]["value"].as<std::uint64_t>(), wide - 2 + index);
-            EXPECT_EQ(ascending_rows[index]["type"].value(), "numeric");
+            EXPECT_EQ(ascending_rows[index].find("value").value_->as<std::uint64_t>(), wide - 2 + index);
+            EXPECT_EQ(ascending_rows[index].find("type").value_->value(), "numeric");
         }
 
         constexpr auto edge = std::int64_t{9007199254740992};
@@ -618,8 +618,8 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
         constexpr std::array descending_values{edge + 3, edge + 1, edge - 1};
         EXPECT_EQ(descending_rows.size(), descending_values.size());
         for (std::size_t index = 0; index < std::min(descending_rows.size(), descending_values.size()); ++index) {
-            EXPECT_EQ(descending_rows[index]["value"].as<std::int64_t>(), descending_values[index]);
-            EXPECT_EQ(descending_rows[index]["type"].value(), "bigint");
+            EXPECT_EQ(descending_rows[index].find("value").value_->as<std::int64_t>(), descending_values[index]);
+            EXPECT_EQ(descending_rows[index].find("type").value_->value(), "bigint");
         }
 
         const auto typed_step = db_expr::value(2).cast(db_data_type::integer);
@@ -628,9 +628,9 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
         const auto typed_rows = co_await db.query(typed.query());
         EXPECT_EQ(typed_rows.size(), 2U);
         if (typed_rows.size() == 2U) {
-            EXPECT_EQ(typed_rows[0]["value"].as<int>(), 1);
-            EXPECT_EQ(typed_rows[1]["value"].as<int>(), 3);
-            EXPECT_EQ(typed_rows[0]["type"].value(), "integer");
+            EXPECT_EQ(typed_rows[0].find("value").value_->as<int>(), 1);
+            EXPECT_EQ(typed_rows[1].find("value").value_->as<int>(), 3);
+            EXPECT_EQ(typed_rows[0].find("type").value_->value(), "integer");
         }
 
         const auto start = db_expr::value("2024-02-28 00:00:00").cast(db_data_type::timestamp);
@@ -643,8 +643,8 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
         const auto dates = co_await db.query(calendar.query());
         EXPECT_EQ(dates.size(), 2U);
         if (dates.size() == 2U) {
-            EXPECT_EQ(dates[0]["day"].value(), "2024-02-28");
-            EXPECT_EQ(dates[1]["day"].value(), "2024-02-29");
+            EXPECT_EQ(dates[0].find("day").value_->value(), "2024-02-28");
+            EXPECT_EQ(dates[1].find("day").value_->value(), "2024-02-29");
         }
     });
 }
@@ -669,12 +669,12 @@ TEST_P(pg_query_live_test, aggregates_bound_numbers_without_an_explicit_sql_type
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["total"].as<std::uint64_t>(), wide);
-            EXPECT_EQ(row["mean"].as<decimal>(), decimal(6));
-            EXPECT_EQ(row["smallest"].as<std::int64_t>(), -8);
-            EXPECT_EQ(row["largest"].as<std::uint64_t>(), wide);
-            EXPECT_EQ(row["min_type"].value(), "bigint");
-            EXPECT_EQ(row["max_type"].value(), "numeric");
+            EXPECT_EQ(row.find("total").value_->as<std::uint64_t>(), wide);
+            EXPECT_EQ(row.find("mean").value_->as<decimal>(), decimal(6));
+            EXPECT_EQ(row.find("smallest").value_->as<std::int64_t>(), -8);
+            EXPECT_EQ(row.find("largest").value_->as<std::uint64_t>(), wide);
+            EXPECT_EQ(row.find("min_type").value_->value(), "bigint");
+            EXPECT_EQ(row.find("max_type").value_->value(), "numeric");
         }
     });
 }
@@ -698,12 +698,12 @@ TEST_P(pg_query_live_test, infers_arithmetic_and_bitwise_types_next_to_null) {
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_TRUE(row["product"].is_null());
-            EXPECT_TRUE(row["sum"].is_null());
-            EXPECT_TRUE(row["mask"].is_null());
-            EXPECT_EQ(row["product_type"].value(), "numeric");
-            EXPECT_EQ(row["sum_type"].value(), "double precision");
-            EXPECT_EQ(row["mask_type"].value(), "bigint");
+            EXPECT_TRUE(row.find("product").value_->is_null());
+            EXPECT_TRUE(row.find("sum").value_->is_null());
+            EXPECT_TRUE(row.find("mask").value_->is_null());
+            EXPECT_EQ(row.find("product_type").value_->value(), "numeric");
+            EXPECT_EQ(row.find("sum_type").value_->value(), "double precision");
+            EXPECT_EQ(row.find("mask_type").value_->value(), "bigint");
         }
     });
 }
@@ -740,15 +740,15 @@ TEST_P(pg_query_live_test, preserves_types_of_polymorphic_window_values) {
         for (std::size_t i = 0; i < rows.size(); ++i) {
             SCOPED_TRACE(i);
             const auto& row = rows[i];
-            EXPECT_EQ(row["first_type"].value(), "numeric");
-            EXPECT_EQ(row["last_type"].value(), "boolean");
-            EXPECT_EQ(row["second_type"].value(), "bigint");
-            EXPECT_EQ(row["first_value"].as<std::uint64_t>(), wide);
-            EXPECT_EQ(row["last_value"].as<bool>(), true);
+            EXPECT_EQ(row.find("first_type").value_->value(), "numeric");
+            EXPECT_EQ(row.find("last_type").value_->value(), "boolean");
+            EXPECT_EQ(row.find("second_type").value_->value(), "bigint");
+            EXPECT_EQ(row.find("first_value").value_->as<std::uint64_t>(), wide);
+            EXPECT_EQ(row.find("last_value").value_->as<bool>(), true);
             if (i == 0) {
-                EXPECT_TRUE(row["second_value"].is_null());
+                EXPECT_TRUE(row.find("second_value").value_->is_null());
             } else {
-                EXPECT_EQ(row["second_value"].as<std::int64_t>(), -7);
+                EXPECT_EQ(row.find("second_value").value_->as<std::int64_t>(), -7);
             }
         }
     });
@@ -780,13 +780,13 @@ TEST_P(pg_query_live_test, resolves_bound_values_for_lag_and_lead_without_overri
         if (rows.size() != 2) {
             co_return;
         }
-        EXPECT_TRUE(rows[0]["previous_value"].is_null());
-        EXPECT_EQ(rows[1]["previous_value"].as<std::uint64_t>(), wide);
-        EXPECT_EQ(rows[0]["flag_type"].value(), "boolean");
-        EXPECT_EQ(rows[0]["next_flag"].as<bool>(), true);
-        EXPECT_EQ(rows[1]["next_flag"].as<bool>(), false);
-        EXPECT_TRUE(rows[0]["next_date"].is_null());
-        EXPECT_EQ(rows[1]["next_date"].value(), "2000-01-01");
+        EXPECT_TRUE(rows[0].find("previous_value").value_->is_null());
+        EXPECT_EQ(rows[1].find("previous_value").value_->as<std::uint64_t>(), wide);
+        EXPECT_EQ(rows[0].find("flag_type").value_->value(), "boolean");
+        EXPECT_EQ(rows[0].find("next_flag").value_->as<bool>(), true);
+        EXPECT_EQ(rows[1].find("next_flag").value_->as<bool>(), false);
+        EXPECT_TRUE(rows[0].find("next_date").value_->is_null());
+        EXPECT_EQ(rows[1].find("next_date").value_->value(), "2000-01-01");
     });
 }
 
@@ -803,10 +803,10 @@ TEST_P(pg_query_live_test, resolves_bound_values_for_pg_typeof) {
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
             const auto& row = rows.front();
-            EXPECT_EQ(row["unsigned_type"].value(), "numeric");
-            EXPECT_EQ(row["signed_type"].value(), "bigint");
-            EXPECT_EQ(row["bool_type"].value(), "boolean");
-            EXPECT_EQ(row["text_type"].value(), "text");
+            EXPECT_EQ(row.find("unsigned_type").value_->value(), "numeric");
+            EXPECT_EQ(row.find("signed_type").value_->value(), "bigint");
+            EXPECT_EQ(row.find("bool_type").value_->value(), "boolean");
+            EXPECT_EQ(row.find("text_type").value_->value(), "text");
         }
     });
 }
@@ -832,8 +832,8 @@ TEST_P(pg_query_live_test, resolves_postgresql_variadic_arguments_past_the_first
         const auto rows = co_await db.query(query);
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) {
-            EXPECT_EQ(rows.front()["combined"].value(), combined);
-            EXPECT_EQ(rows.front()["joined"].value(), joined);
+            EXPECT_EQ(rows.front().find("combined").value_->value(), combined);
+            EXPECT_EQ(rows.front().find("joined").value_->value(), joined);
         }
     });
 }
@@ -889,13 +889,13 @@ TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
                 SCOPED_TRACE(i);
                 const auto& group = expected[offset + i];
                 const auto& row = rows[i];
-                EXPECT_EQ(row["row_id"].as<std::int64_t>(), group.id_);
-                EXPECT_EQ(row["matched"].as<std::int64_t>(), group.matched_);
-                EXPECT_EQ(row["accepted"].as<std::int64_t>(), group.accepted_);
+                EXPECT_EQ(row.find("row_id").value_->as<std::int64_t>(), group.id_);
+                EXPECT_EQ(row.find("matched").value_->as<std::int64_t>(), group.matched_);
+                EXPECT_EQ(row.find("accepted").value_->as<std::int64_t>(), group.accepted_);
                 if (group.score_) {
-                    EXPECT_EQ(row["score"].as<std::int64_t>(), group.score_);
+                    EXPECT_EQ(row.find("score").value_->as<std::int64_t>(), group.score_);
                 } else {
-                    EXPECT_TRUE(row["score"].is_null());
+                    EXPECT_TRUE(row.find("score").value_->is_null());
                 }
             }
         }
@@ -930,7 +930,7 @@ TEST_P(maria_query_live_test, pages_grouped_unicode_values_by_shadowing_projecti
         expect_row_ids(first_page, {4, 3});
         if (first_page.size() == 2) {
             EXPECT_EQ(first_page[0][1].value(), "äpfel");
-            EXPECT_EQ(first_page[1]["upper_label"].value(), "ÉLAN");
+            EXPECT_EQ(first_page[1].find("upper_label").value_->value(), "ÉLAN");
         }
         query.offset(2);
         expect_row_ids(co_await db.query(query), {5, 2});
@@ -986,12 +986,12 @@ TEST_P(maria_query_live_test, pages_collated_typed_left_join_keys_with_nulls) {
         const auto tail = co_await db.query(query);
         expect_row_ids(tail, {1, 2});
         if (tail.size() == 2) {
-            EXPECT_TRUE(tail[0]["label_id"].is_null());
-            EXPECT_TRUE(tail[0]["sort_label"].is_null());
-            EXPECT_TRUE(tail[0]["priority"].is_null());
-            EXPECT_EQ(tail[1]["label_id"].as<std::int64_t>(), 2);
-            EXPECT_TRUE(tail[1]["sort_label"].is_null());
-            EXPECT_EQ(tail[1]["priority"].as<std::int64_t>(), 10);
+            EXPECT_TRUE(tail[0].find("label_id").value_->is_null());
+            EXPECT_TRUE(tail[0].find("sort_label").value_->is_null());
+            EXPECT_TRUE(tail[0].find("priority").value_->is_null());
+            EXPECT_EQ(tail[1].find("label_id").value_->as<std::int64_t>(), 2);
+            EXPECT_TRUE(tail[1].find("sort_label").value_->is_null());
+            EXPECT_EQ(tail[1].find("priority").value_->as<std::int64_t>(), 10);
         }
 
         query.order_by(db_expr::column("sort_label"), order_direction::desc, db_nulls_order::first)
@@ -1052,8 +1052,8 @@ TEST_P(maria_query_live_test, filters_correlated_exists_and_projects_the_top_mat
         expect_row_ids(matches, {4, 6});
         if (matches.size() == 2) {
             // A matching row can project NULL; EXISTS tests rows, not values.
-            EXPECT_TRUE(matches[0]["best_label"].is_null());
-            EXPECT_EQ(matches[1]["best_label"].value(), "top match");
+            EXPECT_TRUE(matches[0].find("best_label").value_->is_null());
+            EXPECT_EQ(matches[1].find("best_label").value_->value(), "top match");
         }
         query.offset(2);
         expect_row_ids(co_await db.query(query), {5});
@@ -1098,9 +1098,9 @@ TEST_P(maria_query_live_test, pages_union_branches_by_shadowing_projection_alias
             std::size_t i = 0;
             for (const auto& row : expected) {
                 SCOPED_TRACE(i);
-                EXPECT_EQ(rows[i]["original_score"].as<std::int64_t>(), row.original_);
-                EXPECT_EQ(rows[i]["sort_score"].as<std::int64_t>(), row.projected_);
-                EXPECT_EQ(rows[i]["label"].value(), row.label_);
+                EXPECT_EQ(rows[i].find("original_score").value_->as<std::int64_t>(), row.original_);
+                EXPECT_EQ(rows[i].find("sort_score").value_->as<std::int64_t>(), row.projected_);
+                EXPECT_EQ(rows[i].find("label").value_->value(), row.label_);
                 ++i;
             }
         };

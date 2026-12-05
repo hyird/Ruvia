@@ -498,6 +498,26 @@ static_assert(target_origin_allows_address<const http_target_origin&>);
 static_assert(!target_origin_allows_address<http_target_origin>);
 }  // namespace
 
+TEST(Ruvia, target_origin_copies_keep_their_owned_host_and_address) {
+    constexpr auto origin = http_target_origin::decoded_dns_name("a.example");
+    constexpr auto constant_copy = origin;
+    static_assert(constant_copy.host() == "a.example");
+
+    auto original = http_target_origin::decoded_dns_name("b.example");
+    auto copy = original;
+    original = http_target_origin::misdirected();
+    auto assigned = http_target_origin::accepted();
+    assigned = copy;
+    constexpr std::array<std::uint8_t, 4> ipv4{192, 0, 2, 1};
+    copy = http_target_origin::from_ip_address(http_target_host_kind::ipv4, ipv4);
+    EXPECT_EQ(assigned.host(), "b.example");
+    EXPECT_TRUE(copy.host().empty());
+    assigned = copy;
+    copy = http_target_origin::accepted();
+    EXPECT_TRUE(assigned.host().empty());
+    EXPECT_TRUE(std::ranges::equal(assigned.address(), ipv4));
+}
+
 TEST(Ruvia, target_origin_dns_reference_names_follow_label_and_full_name_boundaries) {
     const auto maximal = std::string(63, 'a') + "." + std::string(63, 'b') + "." + std::string(63, 'c') + "." + std::string(61, 'd');
     for (const std::string_view host : {std::string_view(maximal), std::string_view("7.example"), std::string_view("xn--bcher-kva.example")}) {

@@ -322,7 +322,7 @@ public:
         void operator&() const = delete;
     };
     task<void> checkpoint(stop_token stopping) {
-        auto registration = stopping.register_callback([this] {
+        auto registration = stopping.register_callback([this]() noexcept {
             decide(false);
         });
         if (stopping.stop_requested()) {
@@ -487,7 +487,7 @@ private:
 struct owned_tls_config final {
     explicit owned_tls_config(tls_config config) :
         config_(std::move(config)) {}
-    owned_tls_config(owned_tls_config&&) = default;
+    owned_tls_config(owned_tls_config&&) noexcept = default;
     owned_tls_config(const owned_tls_config&) = delete;
     owned_tls_config& operator=(const owned_tls_config&) = delete;
     owned_tls_config& operator=(owned_tls_config&&) = delete;
@@ -562,8 +562,8 @@ class validated_http_server_configuration final {
 public:
     validated_http_server_configuration(const validated_http_server_configuration&) = delete;
     validated_http_server_configuration& operator=(const validated_http_server_configuration&) = delete;
-    validated_http_server_configuration(validated_http_server_configuration&&) = default;
-    validated_http_server_configuration& operator=(validated_http_server_configuration&&) = default;
+    validated_http_server_configuration(validated_http_server_configuration&&) noexcept = default;
+    validated_http_server_configuration& operator=(validated_http_server_configuration&&) noexcept = default;
 
     [[nodiscard]] std::span<const http_server_listener_definition> listeners() const& noexcept RUVIA_LIFETIMEBOUND {
         return listeners_;

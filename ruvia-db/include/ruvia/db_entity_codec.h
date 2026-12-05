@@ -288,7 +288,7 @@ void append_entity_array_value(std::string& output, const t_type& value) {
         append_rfc3339(output, value);
         output.push_back('"');
     } else if constexpr (is_ruvia_enum<t_type>) {
-        append_postgresql_array_quoted(output, to_enum_string(value));
+        append_postgresql_array_quoted(output, require_enum_name(value));
     } else if constexpr (std::is_same_v<t_type, bool>) {
         output += value ? "t" : "f";
     } else if constexpr (std::is_floating_point_v<t_type>) {

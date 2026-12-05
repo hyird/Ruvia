@@ -489,7 +489,9 @@ private:
         receipt.complete();
     }
     void begin_close() noexcept {
-        require_current();
+        if (!worker_.is_current()) {
+            std::terminate();
+        }
         closing_.store(true, std::memory_order_release);
         stop_.request_stop();
         if (close_started_) {

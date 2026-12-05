@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ruvia/blocking_pool.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
@@ -369,15 +370,15 @@ public:
     const ruvia::env& env() const&& = delete;
 
     // Defined in the library and instantiated there for every host.
-    [[nodiscard]] http_client_ref http_client() const&;
-    [[nodiscard]] http_client_ref http_client(std::string_view alias) const&;
+    [[nodiscard]] http_client_ref http_client() const& RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] http_client_ref http_client(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
     http_client_ref http_client() const&& = delete;
     http_client_ref http_client(std::string_view) const&& = delete;
 
     // Exposes the host's worker_services view so capability extensions (such as
     // ruvia::db, ruvia::redis, or downstream worker clients) bind to this
     // host's operation lifetime, cancellation token, and request I/O metrics.
-    [[nodiscard]] ruvia::worker_services worker_services() const& noexcept {
+    [[nodiscard]] ruvia::worker_services worker_services() const& noexcept RUVIA_LIFETIMEBOUND {
         return services();
     }
     ruvia::worker_services worker_services() const&& = delete;

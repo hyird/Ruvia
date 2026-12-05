@@ -60,7 +60,7 @@ using reply = peer_type::maria_reply;
 inline ruvia::task<void> query_with(ruvia::db_executor handle, std::string_view sql, std::string_view param, pipeline_test::outcome& result) {
     try {
         const ruvia::db_rows rows = co_await handle.query(sql, param);
-        result.value_ = std::string(rows.front()["v"].as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         pipeline_test::record_failure(error, result);
     }
@@ -69,7 +69,7 @@ inline ruvia::task<void> query_with(ruvia::db_executor handle, std::string_view 
 inline ruvia::task<void> transaction_query(ruvia::db_transaction& transaction, pipeline_test::outcome& result, bool& completed) {
     try {
         const auto rows = co_await transaction.query("SELECT v FROM delayed_transaction");
-        result.value_ = std::string(rows.front()["v"].as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         pipeline_test::record_failure(error, result);
     }
@@ -212,7 +212,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
         (void)co_await db.execute("CREATE TEMPORARY TABLE pipeline_items (id INT PRIMARY KEY, v INT NOT NULL)");
         (void)co_await db.execute("INSERT INTO pipeline_items VALUES (1, 10), (2, 20)");
         const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-        const auto session_id = session.front()["session_id"].as<std::uint64_t>().value();
+        const auto session_id = session.front().find("session_id").value_->as<std::uint64_t>().value();
         const std::string procedure = "pipeline_result_drain_" + std::to_string(session_id);
         // One CREATE and one CALL, not a multi-statement query. The procedure
         // returns a row set and then reports its UPDATE in the final status.
@@ -227,8 +227,8 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto check_item = [&](const db_rows& rows, int id, int value) {
                 EXPECT_TRUE(std::ranges::equal(rows.column_names(), item_names));
                 ASSERT_EQ(rows.size(), 1U);
-                EXPECT_EQ(rows.front()["item_id"].as<int>(), id);
-                EXPECT_EQ(rows.front()["item_value"].as<int>(), value);
+                EXPECT_EQ(rows.front().find("item_id").value_->as<int>(), id);
+                EXPECT_EQ(rows.front().find("item_value").value_->as<int>(), value);
             };
             const auto warm_rows = co_await db.query(select, 1);
             check_item(warm_rows, 1, 10);
@@ -258,12 +258,12 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto& call_rows = called.value();
             EXPECT_EQ(call_rows.size(), 1U);
             if (!call_rows.empty()) {
-                EXPECT_EQ(call_rows.front()["previous_value"].as<int>(), 10);
+                EXPECT_EQ(call_rows.front().find("previous_value").value_->as<int>(), 10);
             }
             const auto& call_status_rows = call_status.value();
             EXPECT_EQ(call_status_rows.size(), 1U);
             if (!call_status_rows.empty()) {
-                EXPECT_EQ(call_status_rows.front()["call_affected"].as<int>(), 1);
+                EXPECT_EQ(call_status_rows.front().find("call_affected").value_->as<int>(), 1);
             }
             EXPECT_EQ(affected.value().affected_rows(), 1U);
             check_item(updated.value(), 1, 11);
@@ -271,17 +271,17 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, v FROM pipeline_items WHERE id = 2");
             EXPECT_EQ(after.size(), 1U);
             if (!after.empty()) {
-                EXPECT_EQ(after.front()["session_id"].as<std::uint64_t>(), session_id);
-                EXPECT_EQ(after.front()["v"].as<int>(), 22);
+                EXPECT_EQ(after.front().find("session_id").value_->as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front().find("v").value_->as<int>(), 22);
             }
             // Three executions of the same SELECT and one parameterized CALL.
             const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
             EXPECT_EQ(status.size(), 2U);
             if (status.size() == 2) {
-                EXPECT_EQ(status[0]["Variable_name"].value(), "Com_stmt_execute");
-                EXPECT_EQ(status[1]["Variable_name"].value(), "Com_stmt_prepare");
-                EXPECT_EQ(status[0]["Value"].as<unsigned int>(), 4U);
-                EXPECT_EQ(status[1]["Value"].as<unsigned int>(), 2U);
+                EXPECT_EQ(status[0].find("Variable_name").value_->value(), "Com_stmt_execute");
+                EXPECT_EQ(status[1].find("Variable_name").value_->value(), "Com_stmt_prepare");
+                EXPECT_EQ(status[0].find("Value").value_->as<unsigned int>(), 4U);
+                EXPECT_EQ(status[1].find("Value").value_->as<unsigned int>(), 2U);
             }
             check_item(warm_rows, 1, 10);
         } catch (...) {
@@ -307,7 +307,7 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-        const auto session_id = session.front()["session_id"].as<std::uint64_t>().value();
+        const auto session_id = session.front().find("session_id").value_->as<std::uint64_t>().value();
         const std::string procedure = "pipeline_out_rows_" + std::to_string(session_id);
         (void)co_await db.execute("CREATE PROCEDURE " + procedure +
             "(IN item INT, OUT doubled INT) BEGIN "
@@ -338,8 +338,8 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
                     EXPECT_STREQ(error.what(), "SQL must not return more than one result set");
                 }
                 const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, @doubled AS doubled");
-                EXPECT_EQ(after.front()["session_id"].as<std::uint64_t>(), session_id);
-                EXPECT_EQ(after.front()["doubled"].as<int>(), 2);
+                EXPECT_EQ(after.front().find("session_id").value_->as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front().find("doubled").value_->as<int>(), 2);
             }
 
             // Reuse the same prepared CALL with only the OUT result this time.
@@ -348,7 +348,7 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
             EXPECT_TRUE(std::ranges::equal(out.column_names(), out_alias));
             EXPECT_EQ(out.size(), 1U);
             if (out.size() == 1) {
-                EXPECT_EQ(out.front()["doubled"].as<int>(), -6);
+                EXPECT_EQ(out.front().find("doubled").value_->as<int>(), -6);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -391,8 +391,8 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
                             EXPECT_TRUE(row.has_value());
                             if (row) {
                                 EXPECT_TRUE(std::ranges::equal(row->column_names(), column_names));
-                                EXPECT_EQ((*row)["Item Value"].as<int>(), 42);
-                                EXPECT_EQ((*row)["item_id"].as<int>(), 1);
+                                EXPECT_EQ(row->find("Item Value").value_->as<int>(), 42);
+                                EXPECT_EQ(row->find("item_id").value_->as<int>(), 1);
                                 EXPECT_TRUE(stream.active());
                             }
                         }
@@ -424,7 +424,7 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
                 const auto& rows = buffered.value();
                 EXPECT_EQ(rows.size(), 1U);
                 if (!rows.empty()) {
-                    EXPECT_EQ(rows.front()["buffered_value"].as<int>(), 42);
+                    EXPECT_EQ(rows.front().find("buffered_value").value_->as<int>(), 42);
                 }
             }
         }
@@ -460,7 +460,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
         };
         const auto check_row = [](const db_row& row, int id, const field_values& expected, bool native) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row["frame_id"].as<int>(), id);
+            EXPECT_EQ(row.find("frame_id").value_->as<int>(), id);
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 const auto& field = row[i + 1];
                 const auto raw = field.bytes();
@@ -507,7 +507,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
                     }
                     check_row(*row, static_cast<int>(i) + 1, original[i], native);
                     // Stream rows borrow storage until the next read; keep only owning copies.
-                    copied[i] = {(*row)["tag"].as<std::string>(), (*row)["payload"].as<std::string>()};
+                    copied[i] = {row->find("tag").value_->as<std::string>(), row->find("payload").value_->as<std::string>()};
                 }
                 if (stream.active()) {
                     EXPECT_FALSE(co_await stream.read());
@@ -565,19 +565,19 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
                 EXPECT_EQ(row[column].as<std::int64_t>(), expected[column]);
                 EXPECT_EQ(row[column].as<std::string>(), std::to_string(expected[column]));
             }
-            EXPECT_EQ(row["s8"].as<std::int8_t>(), expected[0]);
-            EXPECT_EQ(row["u8"].as<std::uint8_t>(), expected[1]);
-            EXPECT_EQ(row["s16"].as<std::int16_t>(), expected[2]);
-            EXPECT_EQ(row["u16"].as<std::uint16_t>(), expected[3]);
-            EXPECT_EQ(row["s32"].as<std::int32_t>(), expected[6]);
-            EXPECT_EQ(row["u32"].as<std::uint32_t>(), expected[7]);
-            EXPECT_THROW((void)row["s24"].as<std::int16_t>(), conversion_error);
+            EXPECT_EQ(row.find("s8").value_->as<std::int8_t>(), expected[0]);
+            EXPECT_EQ(row.find("u8").value_->as<std::uint8_t>(), expected[1]);
+            EXPECT_EQ(row.find("s16").value_->as<std::int16_t>(), expected[2]);
+            EXPECT_EQ(row.find("u16").value_->as<std::uint16_t>(), expected[3]);
+            EXPECT_EQ(row.find("s32").value_->as<std::int32_t>(), expected[6]);
+            EXPECT_EQ(row.find("u32").value_->as<std::uint32_t>(), expected[7]);
+            EXPECT_THROW((void)row.find("s24").value_->as<std::int16_t>(), conversion_error);
             if (index == 0) {
-                EXPECT_THROW((void)row["s8"].as<std::uint8_t>(), conversion_error);
-                EXPECT_THROW((void)row["u8"].as<std::int8_t>(), conversion_error);
-                EXPECT_THROW((void)row["u16"].as<std::int16_t>(), conversion_error);
-                EXPECT_THROW((void)row["u24"].as<std::uint16_t>(), conversion_error);
-                EXPECT_THROW((void)row["u32"].as<std::int32_t>(), conversion_error);
+                EXPECT_THROW((void)row.find("s8").value_->as<std::uint8_t>(), conversion_error);
+                EXPECT_THROW((void)row.find("u8").value_->as<std::int8_t>(), conversion_error);
+                EXPECT_THROW((void)row.find("u16").value_->as<std::int16_t>(), conversion_error);
+                EXPECT_THROW((void)row.find("u24").value_->as<std::uint16_t>(), conversion_error);
+                EXPECT_THROW((void)row.find("u32").value_->as<std::int32_t>(), conversion_error);
             }
         };
         const auto check_buffered = [&](const db_rows& rows, bool native) {
@@ -637,8 +637,8 @@ TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_re
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& signed_field = row[names[0]];
-            const auto& unsigned_field = row[names[1]];
+            const auto& signed_field = *row.find(names[0]).value_;
+            const auto& unsigned_field = *row.find(names[1]).value_;
             const auto& values = expected[index];
             const auto signed_type = native ? db_value_type::signed_value : db_value_type::string;
             const auto unsigned_type = native ? db_value_type::unsigned_value : db_value_type::string;
@@ -704,8 +704,8 @@ TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
         const auto check_row = [&](const db_row& row, std::size_t index, bool native) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& stored = row["stored_year"];
-            const auto& selected = row["selected_year"];
+            const auto& stored = *row.find("stored_year").value_;
+            const auto& selected = *row.find("selected_year").value_;
             EXPECT_EQ(stored.type(), years[index] ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(selected.type(), years[index] ? (native ? db_value_type::unsigned_value : db_value_type::string) : db_value_type::null);
             EXPECT_EQ(stored.value(), padded[index]);
@@ -760,8 +760,8 @@ TEST(Ruvia, db_mariadb_live_fixed_width_values_match_text_and_native_results) {
         constexpr std::array<std::optional<std::string_view>, 3> tokens{std::string_view("A\0 \0\0", 5), std::string_view("\0\0\0\0\0", 5), std::nullopt};
         const auto check_row = [&](const db_row& row, std::size_t index, bool pad, bool native) {
             SCOPED_TRACE(index);
-            const auto& label = row["label"];
-            const auto& token = row["token"];
+            const auto& label = *row.find("label").value_;
+            const auto& token = *row.find("token").value_;
             const auto expected_label = (pad ? padded : trimmed)[index];
             EXPECT_EQ(label.type(), expected_label ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(label.value(), expected_label);
@@ -830,7 +830,7 @@ TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results)
             SCOPED_TRACE(index);
             for (std::size_t column = 0; column < names.size(); ++column) {
                 SCOPED_TRACE(names[column]);
-                const auto& field = row[names[column]];
+                const auto& field = *row.find(names[column]).value_;
                 const auto value = expected[index][column];
                 EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
                 EXPECT_EQ(field.value(), value);
@@ -905,18 +905,18 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
             SCOPED_TRACE(zone.set_zone);
             (void)co_await db.execute(zone.set_zone);
             const auto check_row = [&](const db_row& row) {
-                const auto& timestamp = row["ts"];
-                const auto& datetime = row["dt"];
-                EXPECT_EQ(timestamp.value(), row["ts_text"].value());
-                EXPECT_EQ(datetime.value(), row["dt_text"].value());
+                const auto& timestamp = *row.find("ts").value_;
+                const auto& datetime = *row.find("dt").value_;
+                EXPECT_EQ(timestamp.value(), row.find("ts_text").value_->value());
+                EXPECT_EQ(datetime.value(), row.find("dt_text").value_->value());
                 EXPECT_EQ(timestamp.value(), zone.timestamp_text);
                 EXPECT_EQ(datetime.value(), wall_text);
                 // Neither wire representation carries an offset. as<utc_seconds>()
                 // interprets the displayed wall time as UTC, not the stored instant.
                 EXPECT_EQ(timestamp.as<ruvia::utc_seconds>(), stored + zone.offset);
                 EXPECT_EQ(datetime.as<ruvia::utc_seconds>(), stored);
-                EXPECT_EQ(row["ts_epoch"].as<std::int64_t>(), stored.time_since_epoch().count());
-                EXPECT_EQ(row["dt_epoch"].as<std::int64_t>(), (stored - zone.offset).time_since_epoch().count());
+                EXPECT_EQ(row.find("ts_epoch").value_->as<std::int64_t>(), stored.time_since_epoch().count());
+                EXPECT_EQ(row.find("dt_epoch").value_->as<std::int64_t>(), (stored - zone.offset).time_since_epoch().count());
             };
             const auto check_buffered = [&](const db_rows& rows) {
                 ASSERT_EQ(rows.size(), 1U);
@@ -967,7 +967,7 @@ TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_r
         constexpr std::string_view native_select = "SELECT recorded FROM second_precision WHERE id = ?";
         constexpr auto stored = sys_days{year{2024} / April / 18} + hours(12) + minutes(34) + seconds(59);
         const auto check_row = [&](const db_row& row) {
-            const auto& field = row["recorded"];
+            const auto& field = *row.find("recorded").value_;
             EXPECT_EQ(field.type(), db_value_type::string);
             EXPECT_EQ(field.value(), "2024-04-18 12:34:59");
             EXPECT_EQ(field.as<ruvia::utc_seconds>(), stored);
@@ -1036,9 +1036,9 @@ TEST(Ruvia, db_mariadb_live_nullable_date_and_time_aliases_keep_native_result_me
         }};
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
-            const auto& date = row[names[0]];
-            const auto& elapsed = row[names[1]];
-            const auto& day_number = row[names[2]];
+            const auto& date = *row.find(names[0]).value_;
+            const auto& elapsed = *row.find(names[1]).value_;
+            const auto& day_number = *row.find(names[2]).value_;
             const auto& values = expected[index];
             EXPECT_EQ(date.type(), values.date_ ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(date.as<civil_date>(), values.date_);
@@ -1111,7 +1111,7 @@ TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepare
             SCOPED_TRACE(index);
             for (std::size_t column = 0; column < names.size(); ++column) {
                 SCOPED_TRACE(names[column]);
-                const auto& field = row[names[column]];
+                const auto& field = *row.find(names[column]).value_;
                 const auto value = expected[index][column];
                 EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
                 EXPECT_EQ(field.value(), value);
@@ -1181,8 +1181,8 @@ TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_ty
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& sign = row[names[0]];
-            const auto& amount = row[names[1]];
+            const auto& sign = *row.find(names[0]).value_;
+            const auto& amount = *row.find(names[1]).value_;
             const auto& values = expected[index];
             const auto sign_type = native ? db_value_type::signed_value : db_value_type::string;
             EXPECT_EQ(sign.type(), values.sign_ ? sign_type : db_value_type::null);
@@ -1253,8 +1253,8 @@ TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_a
         const auto check_row = [](const db_row& row, std::size_t index) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& decimal = row[names[0]];
-            const auto& integer = row[names[1]];
+            const auto& decimal = *row.find(names[0]).value_;
+            const auto& integer = *row.find(names[1]).value_;
             const auto& values = expected[index];
             EXPECT_EQ(decimal.type(), values.decimal_ ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(decimal.value(), values.decimal_);
@@ -1315,7 +1315,7 @@ TEST(Ruvia, db_mariadb_live_native_nullif_preserves_first_decimal_scale_and_null
         const auto check_row = [](const db_row& row, std::size_t index) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& field = row[names[0]];
+            const auto& field = *row.find(names[0]).value_;
             const auto value = expected[index];
             EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(field.value(), value);
@@ -1421,7 +1421,7 @@ TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
             constexpr std::array<std::string_view, 1> names{"original"};
             EXPECT_TRUE(std::ranges::equal(initial.column_names(), names));
             ASSERT_EQ(initial.size(), 1U);
-            EXPECT_EQ(initial.front()["original"].as<int>(), 41);
+            EXPECT_EQ(initial.front().find("original").value_->as<int>(), 41);
         };
         check_initial();
 
@@ -1431,8 +1431,8 @@ TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
             "PREPARE projected_value FROM 'SELECT CAST(? AS SIGNED) + 1 AS updated, NULL AS detail'");
         constexpr std::array<std::string_view, 2> names{"updated", "detail"};
         const auto check_updated = [](const db_row& row) {
-            EXPECT_EQ(row["updated"].as<int>(), 42);
-            EXPECT_EQ(row["detail"].type(), db_value_type::null);
+            EXPECT_EQ(row.find("updated").value_->as<int>(), 42);
+            EXPECT_EQ(row.find("detail").value_->type(), db_value_type::null);
             EXPECT_EQ(row.find("original").status_, unique_lookup_status::absent);
         };
         const auto updated = co_await db.query(run);
@@ -1481,12 +1481,12 @@ TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_c
             ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
             ASSERT_EQ(rows.size(), 1U);
             const auto& row = rows.front();
-            EXPECT_EQ(row["Entry Count"].type(), db_value_type::unsigned_value);
-            EXPECT_EQ(row["Entry Count"].as<std::uint64_t>(), exact ? 2U : 0U);
-            EXPECT_EQ(row["exact_total"].type(), exact ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(row["exact_total"].value(), exact);
-            EXPECT_EQ(row["measured_total"].type(), measured ? db_value_type::double_ : db_value_type::null);
-            EXPECT_EQ(row["measured_total"].as<double>(), measured);
+            EXPECT_EQ(row.find("Entry Count").value_->type(), db_value_type::unsigned_value);
+            EXPECT_EQ(row.find("Entry Count").value_->as<std::uint64_t>(), exact ? 2U : 0U);
+            EXPECT_EQ(row.find("exact_total").value_->type(), exact ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(row.find("exact_total").value_->value(), exact);
+            EXPECT_EQ(row.find("measured_total").value_->type(), measured ? db_value_type::double_ : db_value_type::null);
+            EXPECT_EQ(row.find("measured_total").value_->as<double>(), measured);
         };
 
         const auto before_insert = co_await db.query(select, 17);
@@ -1540,7 +1540,7 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
                 } else {
                     std::vector<std::string> values{};
                     while (auto row = co_await stream.read()) {
-                        values.emplace_back((*row)["v"].as<std::string_view>().value_or(""));
+                        values.emplace_back(row->find("v").value_->as<std::string_view>().value_or(""));
                     }
                     EXPECT_TRUE((values == (empty ? std::vector<std::string>() : std::vector<std::string>({std::string("first"), std::string("second")}))));
                 }
@@ -1553,8 +1553,8 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
                 statements.spawn(pipeline_test::query(handle, "SELECT v FROM after_b", outcomes[1]));
                 co_await statements.join();
                 EXPECT_EQ(kept.size(), std::size_t{2});
-                EXPECT_TRUE(kept[0]["v"].as<std::string_view>() == "kept");
-                EXPECT_TRUE(kept[1]["v"].as<std::string_view>() == "also kept");
+                EXPECT_TRUE(kept[0].find("v").value_->as<std::string_view>() == "kept");
+                EXPECT_TRUE(kept[1].find("v").value_->as<std::string_view>() == "also kept");
             });
             EXPECT_TRUE(outcomes[0].value_ == "after a");
             EXPECT_TRUE(outcomes[1].value_ == "after b");
@@ -1585,7 +1585,7 @@ TEST(Ruvia, db_mariadb_stream_eof_and_procedure_status_share_one_read_deadline) 
         const auto first = co_await stream.read();
         EXPECT_TRUE(first.has_value());
         if (first) {
-            EXPECT_TRUE((*first)["v"].as<std::string_view>() == "first");
+            EXPECT_TRUE(first->find("v").value_->as<std::string_view>() == "first");
         }
         task_scope reading(connected.worker());
         reading.spawn(mariadb_pipeline_test::finish_stream(stream, false, result, completed));
@@ -1628,7 +1628,7 @@ TEST(Ruvia, db_mariadb_explicit_stream_close_has_its_own_operation_deadline) {
         const auto first = co_await stream.read();
         EXPECT_TRUE(first.has_value());
         if (first) {
-            EXPECT_TRUE((*first)["v"].as<std::string_view>() == "first");
+            EXPECT_TRUE(first->find("v").value_->as<std::string_view>() == "first");
         }
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(250));
         EXPECT_TRUE(stream.active());
@@ -1696,12 +1696,12 @@ TEST(Ruvia, db_mariadb_stream_completion_retires_transactional_connections) {
                 const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
                 auto stream = co_await handle.query_stream(status == 3 ? "CALL begin_and_select()" : "CALL disable_autocommit_and_select()");
                 auto first = co_await stream.read();
-                EXPECT_TRUE(first && (*first)["v"].as<std::string_view>() == "first");
+                EXPECT_TRUE(first && first->find("v").value_->as<std::string_view>() == "first");
                 if (close_early) {
                     co_await stream.close();
                 } else {
                     auto second = co_await stream.read();
-                    EXPECT_TRUE(second && (*second)["v"].as<std::string_view>() == "second");
+                    EXPECT_TRUE(second && second->find("v").value_->as<std::string_view>() == "second");
                     EXPECT_TRUE(!(co_await stream.read()));
                 }
                 EXPECT_TRUE(!stream.active());

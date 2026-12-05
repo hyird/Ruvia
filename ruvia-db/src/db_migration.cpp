@@ -15,13 +15,13 @@
 #include <utility>
 #include <vector>
 
-#include "client_support.h"
 #include "config_validation.h"
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "db_sql_dialect.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_sql_scan.h"
@@ -95,7 +95,7 @@ namespace {
 // binary collation, but a table created before that still compares loosely, so
 // the ambiguity is refused at the source instead.
 [[nodiscard]] bool migration_ids_collide(std::string_view left, std::string_view right) noexcept {
-    return client_ascii_equals_ignore_case(left, right);
+    return http_ascii_equals_ignore_case(left, right);
 }
 
 [[nodiscard]] constexpr bool is_migration_sql_whitespace(char ch) noexcept {
@@ -394,8 +394,14 @@ public:
         std::optional<operation_interrupt> interrupt;
         try {
             interrupt.emplace(interrupts, loop.worker(), operation, &registry, &close_registry, "database migration");
-        } catch (const std::system_error&) {
-            throw db_error(backend_error_code::cancelled, driver, "database migration cancelled");
+        } catch (const std::system_error& error) {
+            if (error.code() == std::errc::timed_out) {
+                throw db_error(backend_error_code::timeout, driver, "database migration timed out");
+            }
+            if (error.code() == std::errc::operation_canceled) {
+                throw db_error(backend_error_code::cancelled, driver, "database migration cancelled");
+            }
+            throw;
         }
 
         std::exception_ptr failure;

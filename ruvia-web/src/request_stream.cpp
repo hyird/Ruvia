@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "context_access.h"
-#include "io_operation.h"
 #include "route_table.h"
 #include "ruvia/context.h"
 #include "ruvia/http1_server_response.h"
@@ -18,7 +17,9 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/websocket.h"
 
@@ -150,7 +151,7 @@ body_reader& request_stream::request_body() & {
 }
 
 void request_stream::respond(http_response&& response) & {
-    auto lease = detail::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
+    auto lease = ruvia::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
     require_unselected_response();
     if (tunnel_requested() && request().known_method() == http_known_method::connect && response.status().is_successful()) {
         throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");
@@ -170,7 +171,7 @@ task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel(http_sta
 }
 
 task<std::reference_wrapper<http_tunnel>> request_stream::accept_tunnel_impl(http_status_code status, http_tunnel_route_config config) {
-    auto lease = detail::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
+    auto lease = ruvia::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
     if (accept_tunnel_ == nullptr) {
         throw std::logic_error("accept_tunnel() requires a CONNECT or HTTP/1.1 Upgrade request");
     }
@@ -199,7 +200,7 @@ task<websocket_accept_result> request_stream::accept_websocket_impl(websocket_ro
 }
 
 operation_lane_lease request_stream::claim_websocket_accept() {
-    auto lease = detail::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
+    auto lease = ruvia::claim_operation_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
     if (accept_websocket_ == nullptr) {
         throw std::logic_error("accept_websocket() requires an Upgrade or extended CONNECT request");
     }

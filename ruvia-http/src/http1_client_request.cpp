@@ -580,21 +580,21 @@ void http1_request_content_writer::abort() noexcept {
     writing_ = false;
     finishing_ = false;
 }
-std::variant<http1_request_content_writer::chunk, error_type> http1_request_content_writer::plan_chunk(std::span<const char> payload_value) noexcept {
+tl::expected<http1_request_content_writer::chunk, error_type> http1_request_content_writer::plan_chunk(std::span<const char> payload_value) noexcept {
     if (stopped_ || finished_) {
-        return error_type::stopped;
+        return tl::unexpected(error_type::stopped);
     }
     if (gated_) {
-        return error_type::awaiting_continue;
+        return tl::unexpected(error_type::awaiting_continue);
     }
     if (writing_ || finishing_) {
-        return error_type::write_pending;
+        return tl::unexpected(error_type::write_pending);
     }
     if (payload_value.size() > std::numeric_limits<std::uint64_t>::max() - committed_) {
-        return error_type::length_overflow;
+        return tl::unexpected(error_type::length_overflow);
     }
     if (length_ && payload_value.size() > *length_ - committed_) {
-        return error_type::length_mismatch;
+        return tl::unexpected(error_type::length_mismatch);
     }
     chunk result;
     result.payload_ = payload_value;
@@ -617,21 +617,21 @@ void http1_request_content_writer::commit_chunk() {
     pending_ = 0;
     writing_ = false;
 }
-std::variant<std::string_view, error_type> http1_request_content_writer::plan_finish(std::span<char> buffer, std::span<const http_header_view> trailers) noexcept {
+tl::expected<std::string_view, error_type> http1_request_content_writer::plan_finish(std::span<char> buffer, std::span<const http_header_view> trailers) noexcept {
     if (stopped_ || finished_) {
-        return error_type::stopped;
+        return tl::unexpected(error_type::stopped);
     }
     if (gated_) {
-        return error_type::awaiting_continue;
+        return tl::unexpected(error_type::awaiting_continue);
     }
     if (writing_ || finishing_) {
-        return error_type::write_pending;
+        return tl::unexpected(error_type::write_pending);
     }
     if (length_ && committed_ != *length_) {
-        return error_type::length_mismatch;
+        return tl::unexpected(error_type::length_mismatch);
     }
     if (length_ && !trailers.empty()) {
-        return error_type::trailers_require_chunked;
+        return tl::unexpected(error_type::trailers_require_chunked);
     }
     // The last-chunk line shares the section budget, which keeps the whole
     // encoded ending within the bounded wire snapshot.
@@ -639,12 +639,12 @@ std::variant<std::string_view, error_type> http1_request_content_writer::plan_fi
     (void)section.add(http1_last_chunk_prefix.size());
     for (const auto& field : trailers) {
         if (const auto status = detail::charge_http_request_trailer_field(section, field.name(), field.value()); status != http_request_trailer_status::accepted) {
-            return status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer;
+            return tl::unexpected(status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer);
         }
     }
     const auto required = length_ ? std::size_t{0} : section.bytes();
     if (buffer.size() < required) {
-        return error_type::output_too_small;
+        return tl::unexpected(error_type::output_too_small);
     }
     if (!length_) {
         const auto output = buffer.first(required);

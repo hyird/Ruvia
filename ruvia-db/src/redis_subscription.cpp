@@ -10,10 +10,10 @@
 #include <system_error>
 #include <utility>
 
-#include "client_support.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
 #include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_tls.h"
 
 namespace ruvia::detail {
 
@@ -122,9 +122,12 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     std::optional<operation_interrupt> read_stop;
     try {
         read_stop.emplace(read_stops_, owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, this, &redis_subscription_connection::cancel_read, "redis subscription read");
-    } catch (const std::system_error&) {
-        // An already-stopped token: nothing was read, the subscription stays open.
-        throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::operation_canceled) {
+            // An already-stopped token: nothing was read, the subscription stays open.
+            throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+        }
+        throw;
     }
     // Arming can deliver a stop inline if it races the initial token check.
     if (read_stop->interrupted()) {

@@ -861,19 +861,19 @@ struct db_selection final {
     borrowed_text column_{};
     db_expr expression_{};
 
-    db_selection() = default;
-    db_selection(const char* column) :
+    db_selection() noexcept = default;
+    db_selection(const char* column) noexcept :
         column_(column) {}
-    db_selection(std::string_view column) :
+    db_selection(std::string_view column) noexcept :
         column_(column) {}
     template <typename traits_type, typename allocator_type>
     db_selection(std::basic_string<char, traits_type, allocator_type>&&) = delete;
     template <typename traits_type, typename allocator_type>
     db_selection(const std::basic_string<char, traits_type, allocator_type>&&) = delete;
-    db_selection(borrowed_text column, db_expr expression) :
+    db_selection(borrowed_text column, db_expr expression) noexcept :
         column_(column),
         expression_(std::move(expression)) {}
-    db_selection(db_expr expression) :
+    db_selection(db_expr expression) noexcept :
         expression_(std::move(expression)) {}
     // A real SQL wildcard, not a named field. Its qualifier is owned.
     [[nodiscard]] static db_selection star(std::string_view table = {}) {

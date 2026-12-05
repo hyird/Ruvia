@@ -26,11 +26,12 @@
 #include "connection_scanner.h"
 #include "duplex_byte_transport.h"
 #include "inbound_buffer_ops.h"
-#include "io_operation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
@@ -475,6 +476,7 @@ task<void> finish_tunnel_session_core(http_tunnel_session_core& session_value, s
             co_await session_value.finish();
             co_await session_value.drain();
         } catch (...) {
+            sink_value.invoke(remote, std::current_exception());
             session_value.abort();
         }
     }

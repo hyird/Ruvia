@@ -23,7 +23,6 @@
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "io_operation.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
@@ -38,8 +37,10 @@
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -388,7 +389,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
 
         const auto decoded_limit = std::min(max_decoded_bytes, state_value.buffered_limit_);
         auto decoded = decode_http_content(parsed_coding.codings(), encoded, {.max_decoded_bytes_ = decoded_limit});
-        if (auto* decoded_body = std::get_if<std::string>(&decoded)) {
+        if (decoded) {
             {
                 std::string empty_buffered;
                 std::string empty_pending;
@@ -396,8 +397,8 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
                 state_value.pending_.swap(empty_pending);
             }
             state_value.body_reservation_.clear();
-            state_value.body_reservation_.resize_to(http_client_response_state::string_heap_bytes(*decoded_body));
-            state_value.buffered_.swap(*decoded_body);
+            state_value.body_reservation_.resize_to(http_client_response_state::string_heap_bytes(*decoded));
+            state_value.buffered_.swap(*decoded);
             state_value.offset_ = 0;
             state_value.body_decode_required_ = false;
             state_value.body_decoded_ = true;
@@ -409,8 +410,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
             state_value.notify_producer_space();
             return;
         }
-        const auto* failure = std::get_if<http_content_decode_error>(&decoded);
-        if (failure != nullptr && *failure == http_content_decode_error::decoded_size_exceeded) {
+        if (decoded.error() == http_content_decode_error::decoded_size_exceeded) {
             throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
         }
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
@@ -837,8 +837,8 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
 }
 
 namespace {
-[[noreturn]] void throw_interrupted(const detail::http_client_response_state& state_value, detail::operation_interrupt_cause cause, std::string_view timed_out, std::string_view cancelled) {
-    const bool timeout = cause == detail::operation_interrupt_cause::timed_out;
+[[noreturn]] void throw_interrupted(const detail::http_client_response_state& state_value, ruvia::operation_interrupt_cause cause, std::string_view timed_out, std::string_view cancelled) {
+    const bool timeout = cause == ruvia::operation_interrupt_cause::timed_out;
     throw http_client_error(timeout ? std::make_error_code(std::errc::timed_out) : std::make_error_code(std::errc::operation_canceled), timeout ? timed_out : cancelled, std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
 }
 }  // namespace
@@ -1034,12 +1034,12 @@ bool http_client_response::try_parse_ready_response_body(detail::http_client_res
     if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !operation.stop_token_.stop_requested() && !deadline.expired()) {
         return false;
     }
-    auto activity = detail::claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = ruvia::claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     if (operation.stop_token_.stop_requested()) {
-        throw_interrupted(state_value, detail::operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
+        throw_interrupted(state_value, ruvia::operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
     }
     if (deadline.expired()) {
-        throw_interrupted(state_value, detail::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
+        throw_interrupted(state_value, ruvia::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
     }
     state_value.release_consumed_body_prefix();
     state_value.finish_collection<void>(effective_limit, parse);

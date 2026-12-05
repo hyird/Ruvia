@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -185,7 +186,7 @@ enum class multipart_boundary_error : std::uint8_t {
 // Extracts the RFC 2046 boundary parameter from multipart/form-data. MIME
 // quoted-pairs are decoded into the owned multipart_boundary value. Empty HTTP
 // parameter slots are ignored; a nonempty, unique boundary remains required.
-[[nodiscard]] std::variant<multipart_boundary, multipart_boundary_error> parse_multipart_boundary(std::string_view content_type_value);
+[[nodiscard]] tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_boundary(std::string_view content_type_value) noexcept;
 
 enum class multipart_chunk_phase : std::uint8_t {
     complete,
@@ -269,11 +270,11 @@ using multipart_poll_result = decode_step<decode_need_input, multipart_stream_pa
 // One-shot multipart parsing yields either every part or the first failure
 // (the one poll() reports); malformed or over-limit peer bytes are values, not
 // exceptions.
-using multipart_body_parse_result = std::variant<std::vector<multipart_part>, multipart_parse_error>;
+using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, multipart_parse_error>;
 
 class multipart_parser final {
 public:
-    explicit multipart_parser(multipart_parse_options options);
+    explicit multipart_parser(multipart_parse_options options) noexcept;
 
     multipart_parser(const multipart_parser&) = delete;
     multipart_parser& operator=(const multipart_parser&) = delete;
@@ -309,7 +310,7 @@ private:
 
     friend multipart_body_parse_result parse_multipart_body(std::string_view body RUVIA_LIFETIMEBOUND, multipart_parse_options options);
 
-    multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type);
+    multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) noexcept;
 
     enum class progress_state_type : std::uint8_t { boundary,
         headers,

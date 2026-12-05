@@ -28,7 +28,7 @@ public:
 
     // At most once. The callable moves in after the slot is reserved and is
     // claimed here when the gate sealed and drained in between.
-    [[nodiscard]] bool begin_stop(move_only_function<void()> finalize) noexcept {
+    [[nodiscard]] bool begin_stop(move_only_function<void() noexcept> finalize) noexcept {
         {
             const std::lock_guard lock(mutex_);
             root_admission_closed_ = true;
@@ -171,7 +171,7 @@ private:
     bool sealed_{false};
     bool finalized_{false};
     finalize_slot_type finalize_slot_{finalize_slot_type::empty};
-    move_only_function<void()> finalize_;
+    move_only_function<void() noexcept> finalize_;
 };
 
 // The single Ruvia attachment claim on a caller-owned io_context.
@@ -272,7 +272,7 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     // Bound once before publication to the stable pool owner or weak attachment
     // owner. Root tasks and stop callbacks borrow it through the loop state
     // instead of copying it.
-    move_only_function<void(std::exception_ptr)> failure_sink_;
+    move_only_function<void(std::exception_ptr) noexcept> failure_sink_;
     event_loop_retirement retirement_;
 
 private:

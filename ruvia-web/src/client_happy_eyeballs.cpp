@@ -191,10 +191,10 @@ task<happy_eyeballs_result> happy_eyeballs_dialer::connect() & {
     auto race = detail::happy_eyeballs_race_state{worker_, changed_, delay_, winner_, failure_, launch_ready_, cancelled_};
     constexpr std::chrono::milliseconds minimum_attempt_delay{10};  // RFC 8305 §5.
     co_await race.run(adapter, minimum_attempt_delay);
+    if (failure_) {
+        std::rethrow_exception(failure_);
+    }
     if (cancelled_) {
-        if (failure_) {
-            std::rethrow_exception(failure_);
-        }
         co_return happy_eyeballs_result{{}, asio::error::operation_aborted};
     }
     if (winner_) {

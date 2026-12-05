@@ -34,6 +34,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/model_value.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
@@ -90,23 +91,23 @@ enum class db_cache_shape : std::uint8_t {
 }  // namespace detail
 
 class db_error final : public std::system_error {
+private:
+    struct detail_payload final {
+        std::string sql_state_;
+        std::string constraint_name_;
+    };
+
 public:
     db_error(backend_error_code code, std::optional<db_driver> driver, std::string_view message, std::optional<std::int64_t> native_code = std::nullopt, std::string_view sql_state = {}, std::string_view constraint_name = {}) :
         std::system_error(make_error_code(code), std::string(message)),
         driver_(driver),
         native_code_(native_code),
-        sql_state_(sql_state),
-        constraint_name_(constraint_name) {}
+        details_(!sql_state.empty() || !constraint_name.empty() ? std::make_shared<const detail_payload>(detail_payload{std::string(sql_state), std::string(constraint_name)}) : nullptr) {}
 
-    db_error(const db_error& other) :
-        std::system_error(other),
-        driver_(other.driver_),
-        native_code_(other.native_code_),
-        sql_state_(other.sql_state_, other.sql_state_.get_allocator()),
-        constraint_name_(other.constraint_name_, other.constraint_name_.get_allocator()) {}
-    db_error(db_error&&) = default;
-    db_error& operator=(const db_error&) = default;
-    db_error& operator=(db_error&&) = default;
+    db_error(const db_error&) noexcept = default;
+    db_error(db_error&&) noexcept = default;
+    db_error& operator=(const db_error&) noexcept = default;
+    db_error& operator=(db_error&&) noexcept = default;
 
     [[nodiscard]] std::optional<db_driver> driver() const noexcept {
         return driver_;
@@ -117,19 +118,19 @@ public:
     }
 
     [[nodiscard]] std::optional<std::string_view> sql_state() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (sql_state_.empty()) {
+        if (details_ == nullptr || details_->sql_state_.empty()) {
             return std::nullopt;
         }
-        return sql_state_;
+        return details_->sql_state_;
     }
 
     [[nodiscard]] std::optional<std::string_view> sql_state() const&& = delete;
 
     [[nodiscard]] std::optional<std::string_view> constraint_name() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (constraint_name_.empty()) {
+        if (details_ == nullptr || details_->constraint_name_.empty()) {
             return std::nullopt;
         }
-        return constraint_name_;
+        return details_->constraint_name_;
     }
 
     [[nodiscard]] std::optional<std::string_view> constraint_name() const&& = delete;
@@ -137,8 +138,7 @@ public:
 private:
     std::optional<db_driver> driver_;
     std::optional<std::int64_t> native_code_;
-    std::string sql_state_;
-    std::string constraint_name_;
+    std::shared_ptr<const detail_payload> details_;
 };
 
 // Server-side transaction conflicts only; connection errors and client timeouts are not retryable.
@@ -229,12 +229,12 @@ private:
     using storage_type = std::variant<std::monostate, borrowed_text, std::string, std::int64_t, std::uint64_t, double, bool, borrowed_bytes, ruvia::bytes, utc_timestamp_text>;
 
 public:
-    db_value(std::nullptr_t);
+    db_value(std::nullptr_t) noexcept;
     // Text and bytes are borrowed until a database operation synchronously clones
     // the parameter. The source must outlive this value; owning container rvalues
     // are rejected so a stored db_value cannot retain a destroyed temporary.
-    db_value(const char* value);
-    db_value(std::string_view value);
+    db_value(const char* value) noexcept;
+    db_value(std::string_view value) noexcept;
 
     template <typename traits_type, typename allocator_type>
     db_value(std::basic_string<char, traits_type, allocator_type>&&) = delete;
@@ -242,20 +242,20 @@ public:
     template <typename traits_type, typename allocator_type>
     db_value(const std::basic_string<char, traits_type, allocator_type>&&) = delete;
 
-    db_value(byte_view value);
-    db_value(const ruvia::bytes& value);
+    db_value(byte_view value) noexcept;
+    db_value(const ruvia::bytes& value) noexcept;
     db_value(ruvia::bytes&&) = delete;
     db_value(const ruvia::bytes&&) = delete;
 
     template <typename allocator_type>
-    db_value(const std::vector<std::byte, allocator_type>& value) :
+    db_value(const std::vector<std::byte, allocator_type>& value) noexcept :
         db_value(byte_view(value)) {}
     template <typename allocator_type>
     db_value(std::vector<std::byte, allocator_type>&&) = delete;
     template <typename allocator_type>
     db_value(const std::vector<std::byte, allocator_type>&&) = delete;
 
-    db_value(bool value);
+    db_value(bool value) noexcept;
     db_value(const uuid& value);
     db_value(const decimal& value);
     db_value(civil_date value);
@@ -266,7 +266,7 @@ public:
     template <typename enum_type>
         requires detail::is_ruvia_enum<std::remove_cvref_t<enum_type>>
     db_value(enum_type value) :
-        db_value(to_enum_string(value)) {}
+        db_value(detail::require_enum_name(value)) {}
 
     db_value(const db_value& other);
     db_value(db_value&&) noexcept = default;
@@ -275,7 +275,7 @@ public:
 
     template <typename t_type>
         requires detail::is_model_integer<std::remove_cvref_t<t_type>>
-    db_value(t_type value) :
+    db_value(t_type value) noexcept :
         storage_(make_integer_storage(value)) {}
 
     // 有限输入超出 double 范围时在构造阶段抛出 std::out_of_range，
@@ -307,11 +307,11 @@ private:
 
     // Tagged so they never compete with the public borrowing constructors: an
     // owning lvalue argument still borrows through string_view / byte_view.
-    db_value(std::in_place_type_t<std::string>, std::string value);
-    db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value);
+    db_value(std::in_place_type_t<std::string>, std::string value) noexcept;
+    db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) noexcept;
 
     template <typename t_type>
-    [[nodiscard]] static storage_type make_integer_storage(t_type value) {
+    [[nodiscard]] static storage_type make_integer_storage(t_type value) noexcept {
         if constexpr (std::is_signed_v<std::remove_cvref_t<t_type>>) {
             return storage_type(std::in_place_type<std::int64_t>, static_cast<std::int64_t>(value));
         } else {
@@ -650,10 +650,6 @@ public:
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] const db_field& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const db_field& operator[](std::size_t index) const&& = delete;
-    // Throws conversion_error: missing_column when absent, invalid_format
-    // when the result repeats the column name.
-    [[nodiscard]] const db_field& operator[](std::string_view column) const& RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] const db_field& operator[](std::string_view column) const&& = delete;
     [[nodiscard]] db_field_lookup find(std::string_view column) const& noexcept RUVIA_LIFETIMEBOUND;
     db_field_lookup find(std::string_view column) const&& = delete;
     [[nodiscard]] std::span<const std::string> column_names() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -1273,11 +1269,24 @@ task<result_type> map_db_query(task<db_rows> query, mapper_type mapper) {
     co_return mapper(std::move(rows));
 }
 
+// The named column of a single-column mapper result; a missing or repeated
+// name is a result-shape error.
+[[nodiscard]] inline const db_field& require_db_column(const db_row& row RUVIA_LIFETIMEBOUND, std::string_view column) {
+    const auto lookup = row.find(column);
+    if (lookup.status_ == unique_lookup_status::repeated) {
+        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous column names");
+    }
+    if (lookup.status_ == unique_lookup_status::absent) {
+        throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
+    }
+    return *lookup.value_;
+}
+
 inline std::uint64_t db_count_value(const db_rows& rows) {
     if (rows.size() != 1) {
         throw conversion_error(conversion_error::code_type::unexpected_row_count, "database count did not return exactly one row");
     }
-    const auto count = rows.front()["count"].as<std::uint64_t>();
+    const auto count = require_db_column(rows.front(), "count").as<std::uint64_t>();
     if (!count) {
         throw conversion_error(conversion_error::code_type::unexpected_null, "database count column is NULL");
     }
@@ -1590,7 +1599,7 @@ public:
     db_transaction_operations with_options(operation_options) && = delete;
 
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type> repository() &;
+    [[nodiscard]] db_repository<entity_type> repository() & RUVIA_LIFETIMEBOUND;
     template <typename entity_type>
     db_repository<entity_type> repository() && = delete;
 
@@ -1725,6 +1734,13 @@ private:
                     co_await state.owner_->release_savepoint(name, options);
                 }
             } catch (...) {
+                // Failed savepoint recovery leaves uncommitted partial work on
+                // the connection; retire the transaction lease immediately.
+                if (state.operation_.active()) {
+                    borrow.start();
+                    borrow.lease().abort();
+                    borrow.finish_closed();
+                }
             }
         }
         std::rethrow_exception(failure);
@@ -1882,27 +1898,39 @@ private:
     static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options options) {
         auto tx = co_await executor.begin_transaction(std::move(options));
         std::exception_ptr failure;
-        try {
-            if constexpr (std::is_void_v<result_type>) {
+        if constexpr (std::is_void_v<result_type>) {
+            try {
                 co_await std::invoke(fn, tx);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure == nullptr) {
                 if (tx.active()) {
                     co_await tx.commit();
                 }
                 co_return;
-            } else {
-                auto result = co_await std::invoke(fn, tx);
+            }
+        } else {
+            std::optional<result_type> result;
+            try {
+                result.emplace(co_await std::invoke(fn, tx));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure == nullptr) {
                 if (tx.active()) {
                     co_await tx.commit();
                 }
-                co_return result;
+                co_return std::move(*result);
             }
-        } catch (...) {
-            failure = std::current_exception();
         }
         if (tx.active()) {
             try {
                 co_await tx.rollback();
             } catch (...) {
+                if (tx.active()) {
+                    tx.reset();
+                }
             }
         }
         std::rethrow_exception(failure);
@@ -2018,7 +2046,7 @@ public:
     // operation scope, so keep the returned handle for a sequence of commands
     // instead of calling db() per command. Like worker_services_access::db(), the handle
     // carries no operation options; derive them with with_options().
-    [[nodiscard]] db_executor db() const&;
+    [[nodiscard]] db_executor db() const& RUVIA_LIFETIMEBOUND;
     db_executor db() const&& = delete;
 
     // Idempotent and callable from any thread. Pool teardown runs on the bound

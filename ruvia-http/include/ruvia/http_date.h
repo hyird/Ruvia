@@ -48,4 +48,26 @@ inline constexpr std::size_t rfc3339_utc_max_size = 27;
 
 // Owning counterpart of format_rfc3339_utc_to().
 [[nodiscard]] std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds);
+
+namespace detail {
+
+// Parses exactly `count` ASCII digits at `offset`, the field shape shared by
+// HTTP-date, RFC 3339 and civil-date text.
+[[nodiscard]] constexpr bool parse_fixed_digits(std::string_view text, std::size_t offset, std::size_t count, int& out) noexcept {
+    if (offset > text.size() || count > text.size() - offset) {
+        return false;
+    }
+    int value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const char ch = text[offset + i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        value = value * 10 + (ch - '0');
+    }
+    out = value;
+    return true;
+}
+
+}  // namespace detail
 }  // namespace ruvia

@@ -99,7 +99,7 @@ using sse_parse_result = decode_step<decode_need_input, sse_event, sse_parse_fai
 // it starts a new stream and keeps buffer capacity within a small bound.
 class sse_parser final {
 public:
-    explicit sse_parser(sse_parser_options options = {});
+    explicit sse_parser(sse_parser_options options = {}) noexcept;
     sse_parser(const sse_parser&) = delete;
     sse_parser& operator=(const sse_parser&) = delete;
     // Transfers stream progress. Reset the failed source before reusing it.

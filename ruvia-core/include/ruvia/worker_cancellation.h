@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_ref.h"
@@ -124,8 +125,13 @@ public:
         // Cancellation belongs to an already admitted operation. Use the
         // dispatcher completion lane so a full user queue cannot reject it.
         // Detached endpoints have already retired their owners and operations.
-        const auto& worker = retained->worker();
-        (void)worker.defer_completion(worker_cancellation_dispatch<target_type>(std::move(retained), operation_id_));
+        const auto worker = retained->worker();
+        try {
+            (void)worker.defer_completion(worker_cancellation_dispatch<target_type>(std::move(retained), operation_id_));
+        } catch (...) {
+            report_unhandled_failure("worker cancellation dispatch", std::current_exception());
+            std::terminate();
+        }
     }
 
 private:

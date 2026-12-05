@@ -277,7 +277,7 @@ http_representation_response_plan plan_http_representation_response(const http_r
         return make_full();
     }
 
-    const auto ranges = resolve_http_byte_range_set(headers.range_, representation.length_);
+    auto ranges = resolve_http_byte_range_set(headers.range_, representation.length_);
     if (ranges.ignored()) {
         return make_full();
     }
@@ -290,7 +290,7 @@ http_representation_response_plan plan_http_representation_response(const http_r
     if (representation.content_coded_) {
         return make_full();
     }
-    return http_representation_response_plan(ranges, headers.has_if_range_);
+    return http_representation_response_plan(std::move(ranges), headers.has_if_range_);
 }
 
 }  // namespace ruvia

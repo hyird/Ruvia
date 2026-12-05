@@ -1528,7 +1528,7 @@ inline void record_failure(const ruvia::db_error& error, outcome& result) {
 inline ruvia::task<void> query(ruvia::db_executor handle, std::string_view sql, outcome& result) {
     try {
         const ruvia::db_rows rows = co_await handle.query(sql);
-        result.value_ = std::string(rows.front()["v"].as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
     } catch (const std::invalid_argument&) {
@@ -1539,7 +1539,7 @@ inline ruvia::task<void> query(ruvia::db_executor handle, std::string_view sql, 
 inline ruvia::task<void> query_id(ruvia::db_executor handle, std::string_view sql, std::int64_t id, outcome& result) {
     try {
         const ruvia::db_rows rows = co_await handle.query(sql, id);
-        result.value_ = std::string(rows.front()["v"].as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
     }

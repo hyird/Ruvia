@@ -13,8 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
@@ -47,7 +47,7 @@ struct http_content_decode_options final {
 // complete representation, and an identity representation over the cap is
 // rejected before allocating. An empty representation decodes to empty content
 // for every coding. Codec failures throw http_content_codec_error.
-[[nodiscard]] std::variant<std::string, http_content_decode_error> decode_http_content(http_content_coding coding, std::string_view input, http_content_decode_options options);
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_http_content(http_content_coding coding, std::string_view input, http_content_decode_options options);
 
 // Decodes the listed codings in reverse order. gzip members and zstd frames are
 // consumed through the end of their input; Brotli trailing bytes are rejected.
@@ -55,7 +55,7 @@ struct http_content_decode_options final {
 // decoded-size cap applies to every intermediate representation, and each one
 // is released before the next stage completes. Codec failures throw
 // http_content_codec_error.
-[[nodiscard]] std::variant<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options);
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options);
 
 using http_content_decode_failure = decode_failure<http_content_decode_error>;
 using http_content_decode_result = decode_step<decode_need_input, decode_output, decode_complete, http_content_decode_failure>;

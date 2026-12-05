@@ -62,7 +62,7 @@ public:
     // 完成；目标负责被引用对象的寿命。值签名仍允许正常隐式结果转换。
     template <typename fn_type>
         requires(!std::same_as<std::remove_cvref_t<fn_type>, move_only_function>) && detail::move_only_function_target<result_type, fn_type, args_type...> && (!is_noexcept || std::is_nothrow_invocable_r_v<result_type, std::decay_t<fn_type>&, args_type...>)
-    move_only_function(fn_type&& fn) {
+    move_only_function(fn_type&& fn) noexcept(detail::move_only_function_fits_inline<std::decay_t<fn_type>> && std::is_nothrow_constructible_v<std::decay_t<fn_type>, fn_type&&>) {
         using stored_type = std::decay_t<fn_type>;
         if constexpr (std::is_pointer_v<std::remove_reference_t<fn_type>> || std::is_member_pointer_v<std::remove_reference_t<fn_type>>) {
             if (fn == nullptr) {

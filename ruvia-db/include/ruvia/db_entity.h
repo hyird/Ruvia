@@ -476,12 +476,21 @@ class db_entity_storage final {
         return descriptor_index<relations_tuple_type, name>() < std::tuple_size_v<relations_tuple_type>;
     }
     template <fixed_string name>
-    auto& relation_slot() {
+    auto& relation_slot() noexcept {
         return std::get<relation_index<name>()>(relation_slots_);
     }
     template <fixed_string name>
-    const auto& relation_slot() const {
+    const auto& relation_slot() const noexcept {
         return std::get<relation_index<name>()>(relation_slots_);
+    }
+    // Only the selected member kind is inspected; column lookup rejects relation names.
+    template <fixed_string name>
+    static consteval bool nothrow_reset() noexcept {
+        if constexpr (is_relation<name>()) {
+            return noexcept(std::declval<db_entity_storage&>().template relation_slot<name>().reset());
+        } else {
+            return noexcept(std::declval<column_storage&>().template reset<name>());
+        }
     }
 
 public:
@@ -579,13 +588,13 @@ public:
         columns_.template set<name>(std::forward<v_type>(value));
     }
     template <fixed_string name>
-    void set_null()
+    void set_null() noexcept(noexcept(columns_.template set_null<name>()))
         requires(!is_relation<name>() && std::tuple_element_t<column_index<name>(), columns_type>::options.nullable_)
     {
         columns_.template set_null<name>();
     }
     template <fixed_string name>
-    void reset() {
+    void reset() noexcept(nothrow_reset<name>()) {
         if constexpr (is_relation<name>()) {
             relation_slot<name>().reset();
         } else {

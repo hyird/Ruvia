@@ -198,6 +198,9 @@ namespace detail {
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access {
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
+    // Resumes `continuation` in a later turn of `worker`; inline when the worker
+    // has no attached context or posting cannot allocate, rather than strand it.
+    static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
 };
 
 }  // namespace detail

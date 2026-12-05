@@ -29,9 +29,18 @@ find_library(ngtcp2core_LIBRARY_DEBUG
 include(SelectLibraryConfigurations)
 select_library_configurations(ngtcp2core)
 
+if(ngtcp2core_INCLUDE_DIR AND EXISTS "${ngtcp2core_INCLUDE_DIR}/ngtcp2/version.h")
+    file(STRINGS "${ngtcp2core_INCLUDE_DIR}/ngtcp2/version.h" _ngtcp2core_version_line
+        REGEX "^#define NGTCP2_VERSION \"[^\"]+\"")
+    string(REGEX REPLACE "^#define NGTCP2_VERSION \"([^\"]+)\".*" "\\1"
+        ngtcp2core_VERSION "${_ngtcp2core_version_line}")
+    unset(_ngtcp2core_version_line)
+endif()
+
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(ngtcp2core
     REQUIRED_VARS ngtcp2core_INCLUDE_DIR ngtcp2core_LIBRARY
+    VERSION_VAR ngtcp2core_VERSION
 )
 
 if(ngtcp2core_FOUND AND NOT TARGET ngtcp2::core)

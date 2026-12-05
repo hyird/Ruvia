@@ -142,16 +142,10 @@ void operation_scope::finish_retirement_if_idle() noexcept {
     if (join_continuation_ == nullptr) {
         return;
     }
-    auto continuation = std::exchange(join_continuation_, {});
+    const auto continuation = std::exchange(join_continuation_, {});
     const auto* bound_worker = worker_;
     join_complete_ = true;
-    const auto resume = [continuation] {
-        continuation.resume();
-    };
-    if ((bound_worker != nullptr ? *bound_worker : worker_ref::current()).defer_completion(resume)) {
-        return;
-    }
-    continuation.resume();
+    detail::worker_ref_access::resume_later_or_inline(bound_worker != nullptr ? *bound_worker : worker_ref::current(), continuation);
 }
 
 bool operation_scope::on_bound_worker() const noexcept {

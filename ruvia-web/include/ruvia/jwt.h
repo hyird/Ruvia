@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -234,7 +235,7 @@ private:
 
 namespace detail {
 [[nodiscard]] std::string sign_jwt_with_custom_json(std::string_view custom_object_json, const jwt_sign_options& options);
-[[nodiscard]] std::variant<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options);
+[[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options);
 }  // namespace detail
 
 // Option misuse (negative leeway, invalid algorithm/policy, a secret outside the

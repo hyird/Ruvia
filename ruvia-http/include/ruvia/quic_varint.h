@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <variant>
+#include <tl/expected.hpp>
 
 #include "ruvia/byte_view.h"
 
@@ -54,13 +54,13 @@ enum class quic_varint_error : std::uint8_t {
     return quic_varint{value, size};
 }
 
-[[nodiscard]] constexpr std::variant<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept {
+[[nodiscard]] constexpr tl::expected<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept {
     if (value > quic_varint_max) {
-        return quic_varint_error::value_out_of_range;
+        return tl::unexpected(quic_varint_error::value_out_of_range);
     }
     const auto size = quic_varint_size(value);
     if (output.size() < size) {
-        return quic_varint_error::output_too_small;
+        return tl::unexpected(quic_varint_error::output_too_small);
     }
     for (std::size_t i = size; i != 0; --i) {
         output[i - 1] = static_cast<std::byte>(value & 0xffU);

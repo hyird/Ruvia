@@ -28,7 +28,6 @@
 #include <asio/write.hpp>
 
 #include "connection_scanner.h"
-#include "io_operation.h"
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/borrowed_text.h"
@@ -40,6 +39,8 @@
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "server_socket_stream.h"
 
 #if defined(__linux__)
@@ -240,7 +241,7 @@ inline constexpr std::size_t idle_resident_read_bytes = 512;
 // compact only when the consumed prefix covers the remaining bytes.
 class connection_read_buffer final {
 public:
-    connection_read_buffer() noexcept;
+    connection_read_buffer();
 
     // Unconsumed bytes, starting with the current request.
     [[nodiscard]] std::string_view pending() const& noexcept RUVIA_LIFETIMEBOUND {

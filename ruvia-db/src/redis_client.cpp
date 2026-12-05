@@ -6,10 +6,10 @@
 
 #include <asio/ssl/context.hpp>
 
-#include "client_support.h"
 #include "redis_pool.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/worker_capability.h"
 

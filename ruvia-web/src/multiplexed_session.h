@@ -24,7 +24,6 @@
 #include "http_exchange_dispatch.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
-#include "io_operation.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "response_stream_state.h"
@@ -34,6 +33,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -46,6 +46,8 @@
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -204,7 +206,7 @@ public:
     // whether the connection can now conclude its drain. `finish_protocol`
     // returns false when it already terminated the session.
     template <typename finish_protocol_type, typename wake_type, typename finish_ready_type>
-    void handle_expired(bool open, bool terminated, finish_protocol_type&& finish_protocol, wake_type&& wake_writer, finish_ready_type&& finish_if_ready) noexcept {
+    void finish_expired_drain(bool open, bool terminated, finish_protocol_type&& finish_protocol, wake_type&& wake_writer, finish_ready_type&& finish_if_ready) noexcept {
         if (!open || terminated) {
             return;
         }
@@ -369,6 +371,7 @@ public:
                 }
                 combined_token_.emplace(stop_source_->token());
             } catch (...) {
+                ruvia::report_unhandled_failure("multiplexed stream stop token", std::current_exception());
                 return base_token;
             }
         }
@@ -818,7 +821,7 @@ public:
         multiplexed_file_read_limiter* owner_;
     };
 
-    explicit multiplexed_file_read_limiter(const worker_ref& worker_value, std::size_t max_slots = multiplexed_file_read_slots) noexcept :
+    explicit multiplexed_file_read_limiter(const worker_ref& worker_value, std::size_t max_slots = multiplexed_file_read_slots) :
         released_(worker_value),
         max_slots_(max_slots) {}
     multiplexed_file_read_limiter(worker_ref&&, std::size_t = multiplexed_file_read_slots) = delete;
@@ -1591,7 +1594,7 @@ template <typename adapter_type>
     };
     http_response response;
     bool body_failure_handled = false;
-    if (adapter.handle_early_response(response, admission.tail())) {
+    if (adapter.reject_replay_unsafe_early_request(response, admission.tail())) {
         body_failure_handled = true;
     } else if (const auto& body_failure = stream.body_failure(); body_failure.has_value() && admission.endpoint() != http_request_endpoint::rejection) {
         body_failure_handled = true;
@@ -1613,8 +1616,8 @@ template <typename adapter_type>
                 };
                 auto commit_websocket = [&adapter, &request, &admission](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
                     const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
-                    if (const auto* failure = std::get_if<websocket_handshake_error>(&validation)) {
-                        return reject_request_stream_websocket(context_value, *failure);
+                    if (!validation) {
+                        return tl::unexpected(reject_request_stream_websocket(context_value, validation.error()));
                     }
                     const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
                     return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, admission.tail()), handshake.compression(), handshake.subprotocol());
@@ -1631,8 +1634,8 @@ template <typename adapter_type>
             case http_request_endpoint::websocket: {
                 const auto& endpoint = *resolved->route().endpoint().websocket();
                 const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
-                if (const auto* failure = std::get_if<websocket_handshake_error>(&validation)) {
-                    response = co_await respond_websocket_handshake_failure(routes, request, *failure, request_services, admission.tail());
+                if (!validation) {
+                    response = co_await respond_websocket_handshake_failure(routes, request, validation.error(), request_services, admission.tail());
                     break;
                 }
                 if (!adapter.can_accept_websocket()) {

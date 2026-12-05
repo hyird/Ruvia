@@ -41,6 +41,7 @@
 
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/delivery_result.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
@@ -220,6 +221,22 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
     [[nodiscard]] bool started() noexcept {
         auto lock = this->lock_state();
         return started_;
+    }
+
+    [[nodiscard]] bool consumed() noexcept {
+        auto lock = this->lock_state();
+        return std::holds_alternative<one_shot_consumed>(this->lifecycle_);
+    }
+
+    [[nodiscard]] bool cancel_if_unstarted() noexcept {
+        auto lock = this->lock_state();
+        if (started_) {
+            return false;
+        }
+        if (std::holds_alternative<one_shot_pending>(this->lifecycle_)) {
+            this->lifecycle_.template emplace<one_shot_receiver_closed>();
+        }
+        return true;
     }
 
     [[nodiscard]] operation_options wait_options() const noexcept {
@@ -496,10 +513,8 @@ template <blocking_callable fn_type>
     // shutdown race, not a failure of this call, so it becomes the status a
     // shutdown always produces -- an offload must never turn into an exception
     // the caller did not ask for.
-    std::shared_ptr<blocking_offload_state<result_type>> state;
-    try {
-        state = make_worker_wait_state<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started);
-    } catch (const std::runtime_error&) {
+    auto state = std::make_shared<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started);
+    if (!state->worker().register_shutdown(state, &blocking_offload_state<result_type>::shutdown_registration_)) {
         co_return outcome_type::from_status(blocking_status::worker_stopping);
     }
     // The receiver keeps the state alive after transferring the other owner to
@@ -529,12 +544,44 @@ template <blocking_callable fn_type>
         co_return outcome_type::from_status(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
     }
 
+    std::optional<wait_result<payload>> waited;
+    std::exception_ptr wait_failure;
     try {
-        std::optional<wait_result<payload>> waited(co_await receiver.wait(execution.wait_options()));
-        if (join_started && (waited->status() == wait_status::timed_out || waited->status() == wait_status::cancelled) && execution.started()) {
-            waited.emplace(co_await receiver.wait());
+        waited.emplace(co_await receiver.wait(execution.wait_options()));
+    } catch (...) {
+        if (execution.consumed()) {
+            // Payload delivery threw while moving the result on the receiving worker.
+            co_return outcome_type::from_error(std::current_exception());
         }
-        if (waited->has_value()) {
+        wait_failure = std::current_exception();
+    }
+    if (wait_failure != nullptr) {
+        if (join_started && !execution.cancel_if_unstarted()) {
+            // An unbounded wait arms no deadline and cannot allocate; drain the
+            // already-started callable before propagating the infrastructure failure.
+            try {
+                (void)co_await receiver.wait();
+            } catch (...) {
+                auto second = std::current_exception();
+                if (!equivalent_failures(second, wait_failure)) {
+                    report_unhandled_failure("blocking offload drain", std::move(second));
+                }
+            }
+        }
+        std::rethrow_exception(wait_failure);
+    }
+    if (join_started && (waited->status() == wait_status::timed_out || waited->status() == wait_status::cancelled) && execution.started()) {
+        try {
+            waited.emplace(co_await receiver.wait());
+        } catch (...) {
+            if (execution.consumed()) {
+                co_return outcome_type::from_error(std::current_exception());
+            }
+            throw;
+        }
+    }
+    if (waited->has_value()) {
+        try {
             auto payload_value = std::move(*waited).take_value();
             if (auto* const err = std::get_if<1>(&payload_value.outcome_)) {
                 co_return outcome_type::from_error(std::move(*err));
@@ -543,20 +590,19 @@ template <blocking_callable fn_type>
                 co_return outcome_type::from_status(*rejected_status);
             }
             co_return completed_blocking_result(std::move(payload_value));
+        } catch (...) {
+            co_return outcome_type::from_error(std::current_exception());
         }
-        if (waited->status() == wait_status::timed_out) {
-            co_return outcome_type::from_status(blocking_status::timed_out);
-        }
-        if (waited->status() == wait_status::cancelled) {
-            co_return outcome_type::from_status(blocking_status::cancelled);
-        }
-        // Closed cannot happen -- this coroutine owns the receiver and is the only
-        // waiter -- so anything else is the worker going away under the operation.
-        co_return outcome_type::from_status(blocking_status::worker_stopping);
-    } catch (...) {
-        // Payload delivery now moves the result on the receiving worker.
-        co_return outcome_type::from_error(std::current_exception());
     }
+    if (waited->status() == wait_status::timed_out) {
+        co_return outcome_type::from_status(blocking_status::timed_out);
+    }
+    if (waited->status() == wait_status::cancelled) {
+        co_return outcome_type::from_status(blocking_status::cancelled);
+    }
+    // Closed cannot happen -- this coroutine owns the receiver and is the only
+    // waiter -- so anything else is the worker going away under the operation.
+    co_return outcome_type::from_status(blocking_status::worker_stopping);
 }
 
 }  // namespace detail

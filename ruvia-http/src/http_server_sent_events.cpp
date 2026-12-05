@@ -135,7 +135,7 @@ constexpr std::string_view sse_default_event_type = "message";
 
 }  // namespace
 
-sse_parser::sse_parser(sse_parser_options options) :
+sse_parser::sse_parser(sse_parser_options options) noexcept :
     event_limit_(options.event_limit_) {}
 
 sse_parser::sse_parser(sse_parser&& other) noexcept :

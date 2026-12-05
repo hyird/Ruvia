@@ -58,6 +58,77 @@ static_assert(!ruvia::parse_integer<int>("+1"));
 static_assert(!ruvia::parse_integer<int>(" 1"));
 static_assert(!ruvia::parse_integer<int>(std::string_view("1\0", 2)));
 
+namespace {
+
+struct overloaded_field_predicate {
+    template <typename argument_type>
+    bool operator()(argument_type&) & {
+        throw std::runtime_error("mutable member");
+    }
+    template <typename argument_type>
+    bool operator()(const argument_type&) & noexcept {
+        return true;
+    }
+};
+
+template <bool can_throw>
+struct field_predicate_result {
+    bool accepted_;
+    explicit operator bool() const noexcept(!can_throw) {
+        if constexpr (can_throw) {
+            throw std::runtime_error("predicate conversion");
+        }
+        return accepted_;
+    }
+    bool operator!() const = delete;
+    friend bool operator&&(bool, field_predicate_result) = delete;
+};
+
+}  // namespace
+
+TEST(RuviaHttpPrimitives, field_predicates_propagate_callback_and_conversion_exceptions) {
+    constexpr auto role = ruvia::http_field_list_role::recipient;
+    ruvia::http_upgrade_protocols protocols;
+    overloaded_field_predicate overloaded;
+    const auto throwing_conversion = [](auto&) noexcept {
+        return field_predicate_result<true>{false};
+    };
+    static_assert(!noexcept(ruvia::http_find_header_token("h2", overloaded)));
+    static_assert(!noexcept(protocols.parse_field("h2", role, overloaded)));
+    static_assert(!noexcept(ruvia::http_find_header_token("h2", throwing_conversion)));
+    static_assert(!noexcept(protocols.parse_field("h2", role, throwing_conversion)));
+    EXPECT_THROW((void)ruvia::http_find_header_token("h2", overloaded), std::runtime_error);
+    EXPECT_THROW((void)protocols.parse_field("h2", role, overloaded), std::runtime_error);
+    EXPECT_THROW((void)ruvia::http_find_header_token("h2", throwing_conversion), std::runtime_error);
+    EXPECT_THROW((void)protocols.parse_field("h2", role, throwing_conversion), std::runtime_error);
+    EXPECT_FALSE(protocols.has_field());
+
+    const auto match = [](std::string_view& member) noexcept {
+        return field_predicate_result<false>{member == "h2"};
+    };
+    const auto reject = [](ruvia::http_upgrade_protocol&) noexcept {
+        return field_predicate_result<false>{false};
+    };
+    static_assert(noexcept(ruvia::http_find_header_token("h2", match)));
+    static_assert(noexcept(protocols.parse_field("h2", role, reject)));
+    EXPECT_EQ(ruvia::http_find_header_token("foo, h2", match), "h2");
+    EXPECT_EQ(protocols.parse_field("h2", role, reject), ruvia::http_field_list_parse_status::rejected);
+}
+
+TEST(RuviaHttpPrimitives, chunk_header_copies_keep_their_wire_prefix) {
+    constexpr ruvia::http1_chunk_header prefix(0x10);
+    constexpr auto constant_copy = prefix;
+    static_assert(constant_copy.view() == "10\r\n");
+
+    const ruvia::http1_chunk_header original(0x2f);
+    auto copy = original;
+    ruvia::http1_chunk_header assigned(0xabc);
+    assigned = copy;
+    copy = ruvia::http1_chunk_header(0);
+    EXPECT_EQ(assigned.view(), "2f\r\n");
+    EXPECT_EQ(copy.view(), "0\r\n");
+}
+
 TEST(RuviaHttpPrimitives, borrowed_text_preserves_custom_traits_string_bytes) {
     struct traits : std::char_traits<char> {};
     using string_type = std::basic_string<char, traits>;
@@ -104,12 +175,12 @@ TEST(RuviaHttpPrimitives, quic_varint_roundtrips_all_width_boundaries) {
         std::array<std::byte, 8> buf{};
         for (std::size_t short_len = 0; short_len < expected_len; ++short_len) {
             const auto too_small = ruvia::encode_quic_varint(std::span<std::byte>(buf).first(short_len), val);
-            ASSERT_TRUE(std::holds_alternative<ruvia::quic_varint_error>(too_small));
-            EXPECT_EQ(std::get<ruvia::quic_varint_error>(too_small), ruvia::quic_varint_error::output_too_small);
+            ASSERT_FALSE(too_small.has_value());
+            EXPECT_EQ(too_small.error(), ruvia::quic_varint_error::output_too_small);
         }
         const auto encoded = ruvia::encode_quic_varint(buf, val);
-        ASSERT_TRUE(std::holds_alternative<std::size_t>(encoded));
-        EXPECT_EQ(std::get<std::size_t>(encoded), expected_len);
+        ASSERT_TRUE(encoded.has_value());
+        EXPECT_EQ(*encoded, expected_len);
         for (std::size_t trunc = 0; trunc < expected_len; ++trunc) {
             EXPECT_FALSE(ruvia::decode_quic_varint(std::span<const std::byte>(buf).first(trunc)).has_value());
         }
@@ -120,8 +191,8 @@ TEST(RuviaHttpPrimitives, quic_varint_roundtrips_all_width_boundaries) {
     }
     std::array<std::byte, 8> buf{};
     const auto overflow = ruvia::encode_quic_varint(buf, ruvia::quic_varint_max + 1);
-    ASSERT_TRUE(std::holds_alternative<ruvia::quic_varint_error>(overflow));
-    EXPECT_EQ(std::get<ruvia::quic_varint_error>(overflow), ruvia::quic_varint_error::value_out_of_range);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ruvia::quic_varint_error::value_out_of_range);
 }
 
 TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
@@ -272,11 +343,11 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
     const std::array<std::string_view, 1> origins{"https://api.example.com"};
     std::array<std::byte, 64> adv_buf{};
     const auto adv_len = ruvia::encode_http_origin_payload(adv_buf, origins);
-    ASSERT_EQ(adv_len.index(), std::size_t{0});
-    const auto decoded_adv = ruvia::decode_http_origin_advertisement(ruvia::byte_view(adv_buf).first(std::get<0>(adv_len)));
-    ASSERT_EQ(decoded_adv.index(), std::size_t{0});
-    ASSERT_EQ(std::get<0>(decoded_adv).origins_.size(), std::size_t{1});
-    EXPECT_EQ(std::get<0>(decoded_adv).origins_[0], "https://api.example.com");
+    ASSERT_TRUE(adv_len.has_value());
+    const auto decoded_adv = ruvia::decode_http_origin_advertisement(ruvia::byte_view(adv_buf).first(*adv_len));
+    ASSERT_TRUE(decoded_adv.has_value());
+    ASSERT_EQ(decoded_adv->origins_.size(), std::size_t{1});
+    EXPECT_EQ(decoded_adv->origins_[0], "https://api.example.com");
 }
 
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_integer_decimal_and_date_boundaries) {
@@ -669,10 +740,9 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
 TEST(RuviaHttpPrimitives, structured_priority_dictionary_skips_escaped_display_string_extension) {
     constexpr std::string_view wire = R"sf(u=1, title=%"Caf%c3%a9, %2210%25 off%22";style=short, i=?0)sf";
     const auto parsed = ruvia::parse_http_priority(wire);
-    const auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed);
-    ASSERT_NE(fields, nullptr);
-    EXPECT_EQ(fields->urgency_, 1);
-    EXPECT_EQ(fields->incremental_, false);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->urgency_, 1);
+    EXPECT_EQ(parsed->incremental_, false);
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -953,9 +1023,9 @@ TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settin
     EXPECT_EQ(client.peer_settings()->max_frame_size_, 32768U);
     EXPECT_FALSE(client.peer_settings()->enable_connect_protocol_);
     const auto req_id = client.submit_request_head({.authority_ = "example.test"});
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(req_id));
-    ASSERT_TRUE(client.send_window_state(std::get<ruvia::http_stream_id>(req_id)).has_value());
-    EXPECT_EQ(client.send_window_state(std::get<ruvia::http_stream_id>(req_id))->stream_window_, 131072);
+    ASSERT_TRUE(req_id.has_value());
+    ASSERT_TRUE(client.send_window_state(*req_id).has_value());
+    EXPECT_EQ(client.send_window_state(*req_id)->stream_window_, 131072);
 }
 #endif
 

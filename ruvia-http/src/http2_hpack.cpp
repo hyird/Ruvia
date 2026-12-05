@@ -44,11 +44,16 @@ public:
         if (decoding_ || in_fragment_sequence_) {
             throw std::logic_error("HPACK table size cannot change during decoding");
         }
+        if (poisoned_) {
+            throw std::logic_error("HPACK decoder is poisoned until reset");
+        }
         const int result = nghttp2_hd_inflate_change_table_size(inflater_.get(), bytes);
         if (result == NGHTTP2_ERR_NOMEM) {
+            poisoned_ = true;
             memory_.rethrow_allocation_failure();
         }
         if (result != 0) {
+            poisoned_ = true;
             throw std::invalid_argument("invalid HPACK dynamic table size");
         }
     }
@@ -147,19 +152,28 @@ public:
 
     void reset(std::uint32_t max_dynamic_table_bytes) {
         deflater_ = create_deflater(max_dynamic_table_bytes, false);
+        poisoned_ = false;
     }
 
     void set_max_dynamic_table_size(std::uint32_t bytes) {
+        if (poisoned_) {
+            throw std::logic_error("HPACK encoder is poisoned until reset");
+        }
         const int result = nghttp2_hd_deflate_change_table_size(deflater_.get(), bytes);
         if (result == NGHTTP2_ERR_NOMEM) {
+            poisoned_ = true;
             memory_.rethrow_allocation_failure();
         }
         if (result != 0) {
+            poisoned_ = true;
             throw std::invalid_argument("invalid HPACK encoder dynamic table size");
         }
     }
 
     void encode_nv(std::string& output, const nghttp2_nv* fields, std::size_t count) {
+        if (poisoned_) {
+            throw std::logic_error("HPACK encoder is poisoned until reset");
+        }
         const auto bound = nghttp2_hd_deflate_bound(deflater_.get(), fields, count);
         if (bound > output.max_size() - output.size()) {
             throw std::length_error("HPACK block exceeds the output size limit");
@@ -169,6 +183,7 @@ public:
         const auto encoded = nghttp2_hd_deflate_hd2(deflater_.get(), reinterpret_cast<std::uint8_t*>(output.data() + previous_size), bound, fields, count);
         if (encoded < 0) {
             output.resize(previous_size);
+            poisoned_ = true;
             if (encoded == NGHTTP2_ERR_NOMEM) {
                 memory_.rethrow_allocation_failure();
             }
@@ -261,7 +276,11 @@ private:
         // Stateless fields can be appended mid-block, where a size update is not allowed.
         if (suppress_initial_zero_update) {
             std::array<std::uint8_t, 8> announcement{};
-            if (nghttp2_hd_deflate_hd2(deflater.get(), announcement.data(), announcement.size(), nullptr, 0) < 0) {
+            const auto primed = nghttp2_hd_deflate_hd2(deflater.get(), announcement.data(), announcement.size(), nullptr, 0);
+            if (primed == NGHTTP2_ERR_NOMEM) {
+                memory_.rethrow_allocation_failure();
+            }
+            if (primed < 0) {
                 throw std::runtime_error("nghttp2 failed to prime the HPACK deflater");
             }
         }
@@ -271,6 +290,7 @@ private:
     http_c_library_memory memory_;
     nghttp2_mem memory_table_;
     deflater_owner deflater_;
+    bool poisoned_{false};
 };
 
 }  // namespace detail

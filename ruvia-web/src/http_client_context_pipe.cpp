@@ -13,7 +13,6 @@
 
 #include "context_access.h"
 #include "http_client_response_state.h"
-#include "io_operation.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
@@ -27,9 +26,11 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_headers.h"
 #include "ruvia/http_status.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 

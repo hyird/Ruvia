@@ -300,6 +300,22 @@ struct blocking_pool::impl_type final {
         }
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
+        struct joining_guard final {
+            impl_type& owner_;
+            std::vector<detail::runtime_thread>& threads_;
+            bool active_{false};
+            ~joining_guard() {
+                if (!active_) {
+                    return;
+                }
+                std::unique_lock lock(owner_.mutex_);
+                if (owner_.joining_) {
+                    owner_.threads_.swap(threads_);
+                    owner_.joining_ = false;
+                    owner_.condition_.notify_all();
+                }
+            }
+        } guard{*this, joining_threads};
         {
             std::unique_lock lock(mutex_);
             condition_.wait(lock, [this] {
@@ -308,6 +324,7 @@ struct blocking_pool::impl_type final {
             if (!joined_) {
                 joining_ = true;
                 joining_threads.swap(threads_);
+                guard.active_ = true;
             }
         }
         for (auto& thread : joining_threads) {
@@ -320,6 +337,7 @@ struct blocking_pool::impl_type final {
             if (joining_) {
                 joining_ = false;
                 joined_ = true;
+                guard.active_ = false;
                 condition_.notify_all();
             }
             condition_.wait(lock, [this] {
@@ -347,10 +365,15 @@ struct blocking_pool::impl_type final {
             if (!thread.joinable()) {
                 continue;
             }
-            if (busy_at_retirement_[index] != 0) {
-                thread.detach();
-            } else {
-                thread.join();
+            try {
+                if (busy_at_retirement_[index] != 0) {
+                    thread.detach();
+                } else {
+                    thread.join();
+                }
+            } catch (...) {
+                report_unhandled_failure("blocking pool thread retirement", std::current_exception());
+                std::terminate();
             }
         }
     }

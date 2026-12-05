@@ -8,8 +8,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
@@ -145,8 +145,8 @@ public:
     void replace_body_with_content_encoding(std::string&& value, std::string_view content_encoding);
 
 private:
-    friend std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response, http_protocol_version);
-    friend std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response&, const http_request&);
+    friend tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response, http_protocol_version);
+    friend tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response&, const http_request&);
     friend struct detail::http_response_body_access;
     friend struct detail::http_response_default_headers_access;
 

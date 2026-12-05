@@ -364,14 +364,15 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
         complete_phase(false, failure);
         failure_sink_.notify(failure);
     },
-        .shutdown_ = [this] {
+        .shutdown_ = [this]() noexcept {
+        std::exception_ptr failure;
         try {
-            throw std::logic_error("HTTP server acceptor stopped before its phase completed");
+            failure = std::make_exception_ptr(std::logic_error("HTTP server acceptor stopped before its phase completed"));
         } catch (...) {
-            const auto failure = std::current_exception();
-            complete_phase(true, failure);
-            complete_phase(false, failure);
+            failure = std::current_exception();
         }
+        complete_phase(true, failure);
+        complete_phase(false, failure);
     },
     });
 }

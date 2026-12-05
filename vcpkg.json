@@ -30,6 +30,7 @@
       "description": "Dependencies for the standalone HTTP/1, content-coding and WebSocket protocol library.",
       "dependencies": [
         "brotli",
+        "tl-expected",
         "zlib",
         "zstd"
       ]

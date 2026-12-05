@@ -24,17 +24,17 @@ constexpr std::size_t max_udp_payload_size = 65527;
 
 // One DATAGRAM capsule (RFC 9297 section 3.5) whose value is `context_prefix`
 // followed by the borrowed payload.
-std::variant<http_datagram_write_plan, http_datagram_error> http_datagram_session::plan_datagram_capsule(byte_view payload_value, byte_view context_prefix) noexcept {
+tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_session::plan_datagram_capsule(byte_view payload_value, byte_view context_prefix) noexcept {
     if (payload_value.size() > quic_varint_max - context_prefix.size()) {
-        return http_datagram_error::payload_too_large;
+        return tl::unexpected(http_datagram_error::payload_too_large);
     }
     http_datagram_write_plan plan;
     plan.payload_ = payload_value;
     const auto header = encode_http_capsule_header(plan.prefix_, http_datagram_capsule_type, context_prefix.size() + payload_value.size());
-    if (header.index() != 0) {
-        return http_datagram_error::payload_too_large;
+    if (!header) {
+        return tl::unexpected(http_datagram_error::payload_too_large);
     }
-    plan.prefix_size_ = std::get<0>(header);
+    plan.prefix_size_ = *header;
     std::ranges::copy(context_prefix, plan.prefix_.data() + plan.prefix_size_);
     plan.prefix_size_ += context_prefix.size();
     return plan;
@@ -44,7 +44,7 @@ std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept
     http_structured_parser parser{http_structured_text_input{value}};
     parser.spaces();
     http_structured_item item;
-    if (!parser.item(item) || !parser.parameters()) {
+    if (!parser.item(item, false) || !parser.parameters()) {
         return std::nullopt;
     }
     // RFC 8941 4.2: only SP surrounds a top-level Item; OWS (with HTAB)
@@ -64,18 +64,18 @@ std::optional<http_udp_datagram_view> decode_http_udp_datagram(byte_view input) 
     return http_udp_datagram_view{id->value_, input.subspan(id->encoded_bytes_)};
 }
 
-std::variant<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id) noexcept {
+tl::expected<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id) noexcept {
     return encode_quic_varint(output, context_id);
 }
 
-std::variant<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept {
+tl::expected<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept {
     if (type > quic_varint_max || length > quic_varint_max) {
-        return http_capsule_codec_error::value_out_of_range;
+        return tl::unexpected(http_capsule_codec_error::value_out_of_range);
     }
     const auto type_size = quic_varint_size(type);
     const auto length_size = quic_varint_size(length);
     if (output.size() < type_size + length_size) {
-        return http_capsule_codec_error::output_too_small;
+        return tl::unexpected(http_capsule_codec_error::output_too_small);
     }
     (void)encode_quic_varint(output, type);
     (void)encode_quic_varint(output.subspan(type_size), length);
@@ -253,35 +253,35 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
     }
 }
 
-std::variant<http_datagram_write_plan, http_datagram_error> http_datagram_session::prepare_datagram(http_datagram_mode mode, byte_view payload_value) const noexcept {
+tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_session::prepare_datagram(http_datagram_mode mode, byte_view payload_value) const noexcept {
     if (!send_open_) {
-        return http_datagram_error::send_closed;
+        return tl::unexpected(http_datagram_error::send_closed);
     }
     if (mode == http_datagram_mode::raw) {
         return plan_datagram_capsule(payload_value, {});
     }
     if (payload_value.size() > max_udp_payload_size) {
-        return http_datagram_error::payload_too_large;
+        return tl::unexpected(http_datagram_error::payload_too_large);
     }
     return plan_datagram_capsule(payload_value, udp_payload_context_id);
 }
 
-std::variant<std::optional<byte_view>, http_datagram_error> http_datagram_session::receive_datagram(http_datagram_mode mode, byte_view input) const noexcept {
+tl::expected<std::optional<byte_view>, http_datagram_error> http_datagram_session::receive_datagram(http_datagram_mode mode, byte_view input) const noexcept {
     if (!receive_open_) {
-        return std::nullopt;
+        return std::optional<byte_view>{};
     }
     if (mode == http_datagram_mode::raw) {
         return std::optional<byte_view>(input);
     }
     const auto udp = decode_http_udp_datagram(input);
     if (!udp.has_value()) {
-        return http_datagram_error::malformed;
+        return tl::unexpected(http_datagram_error::malformed);
     }
     if (udp->context_id_ != 0) {
-        return std::nullopt;
+        return std::optional<byte_view>{};
     }
     if (udp->payload_.size() > max_udp_payload_size) {
-        return http_datagram_error::payload_too_large;
+        return tl::unexpected(http_datagram_error::payload_too_large);
     }
     return std::optional<byte_view>(udp->payload_);
 }

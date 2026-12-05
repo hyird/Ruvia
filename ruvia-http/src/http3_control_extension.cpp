@@ -20,10 +20,10 @@ http_submit_status http3_control_extension_output::queue(std::span<const std::st
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http_origin_payload_size(origins, 16384);
-    if (payload_size.index() != 0) {
+    if (!payload_size) {
         return http_submit_status::invalid_message;
     }
-    const auto length = std::get<0>(payload_size);
+    const auto length = *payload_size;
     const auto length_varint_bytes = quic_varint_size(length);
     const auto total_bytes = 1 + length_varint_bytes + length;
     if (total_bytes > limit - (std::min)(limit, pending_bytes_)) {
@@ -60,7 +60,7 @@ std::optional<http3_transport_result> http3_control_extension_output::peek(nghtt
     return http3_transport_result{};
 }
 
-int http3_control_extension_output::commit(nghttp3_conn* connection, std::int64_t id, std::size_t bytes) noexcept {
+int http3_control_extension_output::commit(nghttp3_conn* connection, std::int64_t id, std::size_t bytes) {
     const bool from_nghttp3 = !peeked_;
     peeked_ = false;
     if (!from_nghttp3) {
@@ -71,11 +71,7 @@ int http3_control_extension_output::commit(nghttp3_conn* connection, std::int64_
             if (!segments_.empty() && !segments_.back().nghttp3_) {
                 segments_.back().bytes_ += bytes;
             } else {
-                try {
-                    segments_.push_back({false, bytes});
-                } catch (...) {
-                    return NGHTTP3_ERR_H3_INTERNAL_ERROR;
-                }
+                segments_.push_back({false, bytes});
             }
         }
         auto remaining = bytes;
@@ -95,11 +91,7 @@ int http3_control_extension_output::commit(nghttp3_conn* connection, std::int64_
 
     const bool extend_last = bytes != 0 && !segments_.empty() && segments_.back().nghttp3_;
     if (bytes != 0 && !extend_last) {
-        try {
-            segments_.push_back({true, 0});
-        } catch (...) {
-            return NGHTTP3_ERR_H3_INTERNAL_ERROR;
-        }
+        segments_.push_back({true, 0});
     }
     const int result = nghttp3_conn_add_write_offset(connection, id, bytes);
     if (result != 0) {

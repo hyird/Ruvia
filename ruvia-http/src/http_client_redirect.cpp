@@ -8,7 +8,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 
 #include "http_uri_syntax.h"
 #include "ruvia/borrowed_text.h"
@@ -193,18 +192,18 @@ http_origin_view http_client_resolved_redirect::origin() const& {
     return http_origin_view(scheme_, {.host_ = host(), .port_ = port_});
 }
 
-std::variant<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options) {
+tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options) {
     const auto target_policy = options.request_target_policy_;
     const auto current_target = options.current_target_.view();
     auto location = options.location_.view();
     if (!is_valid_http_origin_form_target(current_target, target_policy)) {
-        return http_client_redirect_resolution_error::invalid_current_target;
+        return tl::unexpected(http_client_redirect_resolution_error::invalid_current_target);
     }
 
     location = http_trim_ows(location);
     if (const auto hash = location.find('#'); hash != std::string_view::npos) {
         if (!detail::is_valid_uri_component(location.substr(hash + 1), true, true, false, target_policy)) {
-            return http_client_redirect_resolution_error::invalid_location;
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         location = location.substr(0, hash);
     }
@@ -217,16 +216,16 @@ std::variant<http_client_resolved_redirect, http_client_redirect_resolution_erro
     if (colon != std::string_view::npos && (first_path_or_query == std::string_view::npos || colon < first_path_or_query)) {
         const auto scheme = reference.substr(0, colon);
         if (!detail::is_valid_uri_scheme(scheme)) {
-            return http_client_redirect_resolution_error::invalid_location;
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         const bool is_https = http_ascii_equals_ignore_case(scheme, "https");
         if (!is_https && !http_ascii_equals_ignore_case(scheme, "http")) {
-            return http_client_redirect_resolution_error::unsupported_scheme;
+            return tl::unexpected(http_client_redirect_resolution_error::unsupported_scheme);
         }
         target_scheme = is_https ? http_scheme::https : http_scheme::http;
         reference.remove_prefix(colon + 1);
         if (!reference.starts_with("//")) {
-            return http_client_redirect_resolution_error::invalid_location;
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         reference.remove_prefix(2);
         has_authority = true;
@@ -243,7 +242,7 @@ std::variant<http_client_resolved_redirect, http_client_redirect_resolution_erro
         const auto authority = authority_end == std::string_view::npos ? reference : reference.substr(0, authority_end);
         const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, authority);
         if (!parsed_value) {
-            return http_client_redirect_resolution_error::invalid_location;
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         resolved_host = parsed_value->host_;
         port = parsed_value->port_;
@@ -253,7 +252,7 @@ std::variant<http_client_resolved_redirect, http_client_redirect_resolution_erro
 
     std::string resolved;
     if (!resolve_http_client_redirect_path_and_query(has_authority, reference, current_target, target_policy, resolved)) {
-        return http_client_redirect_resolution_error::invalid_location;
+        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
 
     std::string host(resolved_host.data(), resolved_host.size());

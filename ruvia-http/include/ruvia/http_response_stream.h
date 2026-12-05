@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <span>
+#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 
@@ -163,9 +164,9 @@ public:
     [[nodiscard]] const http_response_stream_commit_plan& commit_plan() const&& = delete;
 
 private:
-    friend std::variant<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response, http_response_stream_commit_plan);
+    friend tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response, http_response_stream_commit_plan);
 
-    http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) :
+    http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) noexcept :
         response_(std::move(response)),
         commit_plan_(commit_plan) {}
 
@@ -179,6 +180,6 @@ private:
 // the response status disagrees with commit_plan, or
 // http_response_head_error::invalid_message when trailer intent or
 // Transfer-Encoding is invalid, before the response changes.
-[[nodiscard]] std::variant<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan);
+[[nodiscard]] tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan);
 
 }  // namespace ruvia

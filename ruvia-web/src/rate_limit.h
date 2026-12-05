@@ -22,8 +22,6 @@
 // table, the 429 rejection carried through error dispatch, and its headers.
 namespace ruvia::detail {
 
-using ::ruvia::rate_limit_key_buffer_bytes;
-
 // Dotted IPv4 text, at most 15 bytes, so it always fits the key buffer.
 [[nodiscard]] inline std::string_view format_ipv4_key(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
     std::array<char, ip_address::max_text_size> text;
@@ -72,39 +70,6 @@ using ::ruvia::rate_limit_key_buffer_bytes;
 [[nodiscard]] inline std::string_view rate_limit_key_for(std::string_view remote_address, char (&buffer)[rate_limit_key_buffer_bytes]) noexcept {
     return rate_limit_key_for(remote_address, std::span<char, rate_limit_key_buffer_bytes>(buffer));
 }
-
-// Delays are unsigned milliseconds: Reset can reach two windows, beyond any
-// signed millisecond count once a window nears milliseconds::max().
-class rate_limit_rejection final {
-public:
-    constexpr rate_limit_rejection(std::uint64_t retry_after_ms, std::uint64_t reset_after_ms, std::size_t max_requests) noexcept :
-        retry_after_ms_(retry_after_ms),
-        reset_after_ms_(reset_after_ms),
-        max_requests_(max_requests) {}
-
-    // For a key the table holds, the earliest delay after which the refusing
-    // rule's estimate admits it again. Refusals leave the estimate unchanged,
-    // so retrying earlier only meets another refusal.
-    [[nodiscard]] constexpr std::uint64_t retry_after_ms() const noexcept {
-        return retry_after_ms_;
-    }
-
-    // The delay after which the key's sliding-window estimate reaches zero and
-    // its whole budget is available again; never shorter than retry_after_ms().
-    [[nodiscard]] constexpr std::uint64_t reset_after_ms() const noexcept {
-        return reset_after_ms_;
-    }
-
-    // The limit of the rule that refused the request.
-    [[nodiscard]] constexpr std::size_t max_requests() const noexcept {
-        return max_requests_;
-    }
-
-private:
-    std::uint64_t retry_after_ms_;
-    std::uint64_t reset_after_ms_;
-    std::size_t max_requests_;
-};
 
 enum class route_rate_limit_presence : std::uint8_t {
     absent,
@@ -186,11 +151,11 @@ public:
     // Every decision takes the instant it is made for as a value, so the table
     // itself never reads a clock. Instants must not run backwards per key; an
     // earlier one counts as the start of the key's current window.
-    [[nodiscard]] std::optional<rate_limit_rejection> allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] std::optional<rate_limit_decision> allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept;
 
     // `rule_declaration` identifies the rule's declaration (its worker-local
     // middleware instance), distinct for every declaration on the route.
-    [[nodiscard]] std::optional<rate_limit_rejection> allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] std::optional<rate_limit_decision> allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
 
     // Server admission needs only rejections; standalone callers also report
     // the remaining request budget after a successful admission.
@@ -210,7 +175,7 @@ private:
     return arrival.has_value() ? *arrival : std::chrono::steady_clock::now();
 }
 
-[[nodiscard]] inline std::optional<rate_limit_rejection> decide_request_rate_limit(rate_limiter* limiter, const ip_address& client_address, const std::optional<std::chrono::steady_clock::time_point>& arrival) noexcept {
+[[nodiscard]] inline std::optional<rate_limit_decision> decide_request_rate_limit(rate_limiter* limiter, const ip_address& client_address, const std::optional<std::chrono::steady_clock::time_point>& arrival) noexcept {
     if (limiter == nullptr || !limiter->has_default_rule()) {
         return std::nullopt;
     }
@@ -223,27 +188,22 @@ private:
 // application error handler, followed by the rejection headers.
 class rate_limit_rejected final : public std::exception {
 public:
-    explicit rate_limit_rejected(rate_limit_rejection rejection) noexcept :
+    explicit rate_limit_rejected(rate_limit_decision rejection) noexcept :
         rejection_(rejection) {}
 
     [[nodiscard]] const char* what() const noexcept override {
         return "rate limit exceeded";
     }
 
-    [[nodiscard]] const rate_limit_rejection& rejection() const noexcept {
+    [[nodiscard]] const rate_limit_decision& rejection() const noexcept {
         return rejection_;
     }
 
 private:
-    rate_limit_rejection rejection_;
+    rate_limit_decision rejection_;
 };
 
 inline constexpr static_text rate_limit_error_code{"too_many_requests"};
 [[nodiscard]] http_error_info rate_limit_rejection_error() noexcept;
-
-// Every 429 a rate-limit rule produces carries the same fields: Retry-After
-// (RFC 6585 section 4, RFC 9110 section 10.2.3) and the X-RateLimit-* fields
-// naming the refusing rule.
-void apply_rate_limit_rejection_headers(http_response& response, const rate_limit_rejection& rejection);
 
 }  // namespace ruvia::detail

@@ -19,6 +19,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
@@ -56,9 +57,9 @@ class test_app;
 class test_request final {
 public:
     test_request(const test_request&) = default;
-    test_request(test_request&&) = default;
+    test_request(test_request&&) noexcept = default;
     test_request& operator=(const test_request&) = default;
-    test_request& operator=(test_request&&) = default;
+    test_request& operator=(test_request&&) noexcept = default;
 
     [[nodiscard]] static test_request method(std::string_view method_token, std::string_view target) {
         return test_request(method_token, target);
@@ -280,7 +281,7 @@ public:
     // tests can construct and connect standalone http_client (or ruvia::db
     // clients bound via ruvia::bind_db() / ruvia::bind_redis()) on the exact
     // worker that executes test_app requests and lend them below.
-    [[nodiscard]] event_loop loop() const& noexcept;
+    [[nodiscard]] event_loop loop() const& noexcept RUVIA_LIFETIMEBOUND;
     event_loop loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;

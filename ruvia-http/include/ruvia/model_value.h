@@ -439,7 +439,7 @@ public:
         *this = *parsed;
     }
 
-    [[nodiscard]] static constexpr std::optional<uuid> try_from_bytes(byte_view octets) noexcept {
+    [[nodiscard]] static constexpr std::optional<uuid> try_from_value(byte_view octets) noexcept {
         if (octets.size() != byte_size) {
             return std::nullopt;
         }
@@ -812,9 +812,12 @@ template <typename enum_type>
     return std::nullopt;
 }
 
+namespace detail {
+
+// Serializers treat an unmapped enumerator as a local program error.
 template <typename enum_type>
-    requires detail::is_ruvia_enum<enum_type>
-[[nodiscard]] constexpr std::string_view to_enum_string(enum_type value) {
+    requires is_ruvia_enum<enum_type>
+[[nodiscard]] constexpr std::string_view require_enum_name(enum_type value) {
     const auto formatted = try_format_enum(value);
     if (!formatted) {
         throw std::invalid_argument("unmapped RUVIA_ENUM value");
@@ -822,26 +825,8 @@ template <typename enum_type>
     return *formatted;
 }
 
-namespace detail {
-
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
 [[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
-
-[[nodiscard]] constexpr bool parse_fixed_digits(std::string_view text, std::size_t offset, std::size_t count, int& out) noexcept {
-    if (offset + count > text.size()) {
-        return false;
-    }
-    int value = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const char ch = text[offset + i];
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        value = value * 10 + (ch - '0');
-    }
-    out = value;
-    return true;
-}
 
 [[nodiscard]] constexpr std::optional<civil_date> try_parse_civil_date(std::string_view text) noexcept {
     if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
@@ -1512,7 +1497,7 @@ public:
     template <typename... args_type>
     v_type& insert_or_assign(std::string_view, args_type&&...) && = delete;
 
-    bool erase(std::string_view key) & noexcept {
+    bool erase(std::string_view key) & noexcept(std::is_nothrow_move_assignable_v<entry_type>) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->key_.view() == key) {
                 entries_.erase(it);

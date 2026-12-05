@@ -181,7 +181,7 @@ struct delivery_access final {
     }
 
     template <typename result_type, typename accepted_value_type>
-    [[nodiscard]] static result_type accept(accepted_value_type&& accepted_value) noexcept(std::is_nothrow_move_constructible_v<std::remove_cvref_t<accepted_value_type>>) {
+    [[nodiscard]] static result_type accept(accepted_value_type&& accepted_value) noexcept(std::is_nothrow_constructible_v<typename accepted_status_traits<result_type>::accepted_value_type, accepted_value_type&&>) {
         return result_type(accepted_status_of<result_type>(), std::in_place, std::forward<accepted_value_type>(accepted_value));
     }
 
@@ -200,6 +200,7 @@ private:
     template <typename t_type, typename status_type, status_type accepted_status, typename accepted_type>
     struct accepted_status_traits<delivery_result<t_type, status_type, accepted_status, accepted_type>> final {
         static constexpr status_type value = accepted_status;
+        using accepted_value_type = accepted_type;
     };
 
     template <typename result_type>

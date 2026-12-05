@@ -309,7 +309,8 @@ std::optional<cache_control> parse_targeted_cache_control_from_input(input_type 
         };
         if (parser.consume('=')) {
             item = {};
-            if (!parser.member(item)) {
+            const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.input_.peek() != ':' && parser.input_.peek() != '%';
+            if (!parser.member(item, retain_text)) {
                 return std::nullopt;
             }
         } else if (!parser.parameters()) {
@@ -821,7 +822,7 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
     return key;
 }
 
-bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) {
+bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) noexcept {
     if (vary.is_wildcard()) {
         return false;
     }

@@ -1,7 +1,6 @@
 #include "ruvia/http_response_stream.h"
 
 #include <utility>
-#include <variant>
 
 #include "http_field_kind.h"
 #include "http_message_access.h"
@@ -11,16 +10,16 @@
 
 namespace ruvia {
 
-std::variant<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) {
+tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) {
     if (response.status() != commit_plan.body_plan().response_status()) {
-        return http_response_head_error::response_plan_mismatch;
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     if (!commit_plan.trailer_intent_allowed()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto framing = commit_plan.framing();
     if (!detail::response_transfer_encoding_replaceable(response)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto body_plan = commit_plan.body_plan();
     const bool writer_owns_http1_chunked = framing == http_response_stream_framing(http1_framing_kind::chunked) && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();

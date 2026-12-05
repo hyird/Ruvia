@@ -395,7 +395,7 @@ void append_json_value(output_type& output, const value_type& value) {
         }
         output.push_back('"');
     } else if constexpr (is_ruvia_enum<t_type>) {
-        append_json_string(output, to_enum_string(value));
+        append_json_string(output, require_enum_name(value));
     } else if constexpr (is_ruvia_string<t_type>) {
         append_json_string(output, value.view());
     } else if constexpr (is_model<t_type>) {

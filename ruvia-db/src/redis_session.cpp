@@ -127,6 +127,9 @@ public:
         if (result_value.kind() == redis_value::kind_type::error) {
             throw redis_error(backend_error_code::command_failed, result_value.error());
         }
+        if (result_value.kind() != redis_value::kind_type::integer) {
+            throw redis_error(backend_error_code::protocol_error, "redis session rotation returned non-integer reply");
+        }
         co_return result_value.integer() == 1;
     }
 

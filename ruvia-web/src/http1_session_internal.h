@@ -20,7 +20,6 @@
 #include "connection_scanner.h"
 #include "http1_session_state.h"
 #include "http_request_admission.h"
-#include "io_operation.h"
 #include "response_file.h"
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
@@ -39,7 +38,9 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/suspend_race.h"
@@ -462,10 +463,10 @@ struct http1_connection_session final {
 // failing to commit it leaves no response to fall back to.
 [[nodiscard]] inline http1_session_request_completion close_with_framework_response(http_response& response, http1_request_connection_plan connection_plan) {
     const auto committed = commit_http1_final_response(response, connection_plan.require_close());
-    if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
-        throw make_http1_response_head_exception(*error);
+    if (!committed) {
+        throw make_http1_response_head_exception(committed.error());
     }
-    return http1_session_request_completion::make_buffered_closing(std::get<http1_request_connection_plan>(committed));
+    return http1_session_request_completion::make_buffered_closing(*committed);
 }
 
 // Commits a route's buffered response. A response that breaks the HTTP/1
@@ -474,10 +475,10 @@ struct http1_connection_session final {
 template <typename make_completion_type>
 [[nodiscard]] inline http1_session_request_completion commit_http1_route_response(http_response& response, http1_request_connection_plan connection_plan, make_completion_type make_completion) {
     const auto committed = commit_http1_final_response(response, connection_plan);
-    if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
-        return http1_session_request_completion::make_rejected_final_response(connection_plan, *error);
+    if (!committed) {
+        return http1_session_request_completion::make_rejected_final_response(connection_plan, committed.error());
     }
-    return make_completion(std::get<http1_request_connection_plan>(committed));
+    return make_completion(*committed);
 }
 
 [[nodiscard]] inline http1_session_request_completion finalize_buffered_route_response(http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t consumed_bytes) {

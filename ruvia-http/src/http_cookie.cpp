@@ -264,7 +264,7 @@ char* write_cookie_request_pair(char* out, std::string_view name, std::string_vi
     return sink.position();
 }
 
-void set_cookie_plan::write(char* cursor_value) const {
+void set_cookie_plan::write(char* cursor_value) const noexcept {
     (void)write_fields(cursor_value);
 }
 

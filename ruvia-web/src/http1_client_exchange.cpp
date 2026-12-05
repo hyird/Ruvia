@@ -393,12 +393,11 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     }
     if (auto* websocket = request.websocket()) {
         const auto negotiated = validate_http1_websocket_client_response(websocket->key_, websocket->negotiation_, *head);
-        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&negotiated);
-        if (selected == nullptr) {
+        if (!negotiated) {
             throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "invalid HTTP/1 WebSocket handshake response", head->head().status());
         }
-        websocket->selected_subprotocol_ = selected->selected_subprotocol_;
-        websocket->compression_ = selected->compression_;
+        websocket->selected_subprotocol_ = negotiated->selected_subprotocol_;
+        websocket->compression_ = negotiated->compression_;
     }
     const auto& plan = head->plan();
     // The parser's message-length precedence is authoritative, including HEAD,
@@ -782,10 +781,10 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 const http_client_output_queue::chunk_lease payload(upload.output_);
                 const auto bytes = payload.view();
                 const auto chunk = writer.plan_chunk(std::span<const char>(bytes.data(), bytes.size()));
-                if (chunk.index() != 0) {
+                if (!chunk) {
                     throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload content length mismatch");
                 }
-                const auto& planned = std::get<0>(chunk);
+                const auto& planned = *chunk;
                 // The write lane has its own deadline, so the concurrent
                 // response reader keeps its read deadline.
                 std::array<asio::const_buffer, 3> parts{asio::buffer(planned.prefix()), asio::buffer(planned.payload()), asio::buffer(planned.suffix())};
@@ -813,7 +812,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             const auto required_bytes = section_budget.bytes();
             const auto finish_buffer = required_bytes <= inline_ending.size() ? std::span<char>(inline_ending.data(), required_bytes) : scratch.prepare(required_bytes);
             const auto ending = writer.plan_finish(finish_buffer, trailers.view());
-            if (ending.index() != 0) {
+            if (!ending) {
                 throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload trailer or final length rejected");
             }
             struct completion_guard final {
@@ -827,7 +826,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                     upload_.output_.space_.notify();
                 }
             } completion(upload);
-            if (const auto bytes = std::get<0>(ending); !bytes.empty()) {
+            if (const auto bytes = *ending; !bytes.empty()) {
                 co_await write(single_part(bytes), timeout);
             }
             writer.commit_finish();

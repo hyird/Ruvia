@@ -51,7 +51,7 @@ ruvia::http1_request_connection_plan connection_plan_for(ruvia::http_protocol_ve
 
 std::string emit_head(http_response& response, const http1_response_head_plan& plan) {
     ruvia::http_response_head_buffer buffer;
-    if (const auto appended = ruvia::append_http1_response_head(response, buffer, plan); std::holds_alternative<ruvia::http_response_head_error>(appended)) {
+    if (!ruvia::append_http1_response_head(response, buffer, plan)) {
         throw std::invalid_argument("HTTP/1 response head rejected");
     }
     const auto view = buffer.view();
@@ -303,7 +303,7 @@ TEST(Ruvia, http1_response_head_requires_upgrade_connection_option) {
         ruvia::http_response_head_buffer buffer;
         buffer.append("existing output");
 
-        EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::append_http1_response_head(response, buffer, plan)));
+        EXPECT_FALSE(ruvia::append_http1_response_head(response, buffer, plan).has_value());
         EXPECT_EQ(buffer.view(), std::string_view("existing output"));
     }
 }
@@ -591,7 +591,7 @@ TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
                 ? plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), connection, http1_message_framing::chunked())
                 : plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), connection);
             ruvia::http_response_head_buffer buffer;
-            ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, buffer, plan)));
+            ASSERT_TRUE(ruvia::append_http1_response_head(response, buffer, plan).has_value());
             EXPECT_EQ(count_occurrences(buffer.view(), "\r\n"), ruvia::max_http_header_fields + 2);
             EXPECT_TRUE(buffer.view().find("Date: ") != std::string_view::npos);
             EXPECT_TRUE(buffer.view().find(chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 5\r\n") != std::string_view::npos);
@@ -600,9 +600,8 @@ TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
             buffer.reset();
             buffer.append("existing output");
             const auto rejected = ruvia::append_http1_response_head(response, buffer, plan);
-            const auto* error = std::get_if<ruvia::http_response_head_error>(&rejected);
-            ASSERT_NE(error, nullptr);
-            EXPECT_EQ(*error, ruvia::http_response_head_error::invalid_message);
+            ASSERT_FALSE(rejected.has_value());
+            EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
             EXPECT_EQ(buffer.view(), "existing output");
         }
     }
@@ -626,7 +625,7 @@ TEST(Ruvia, http1_response_head_rejects_transfer_encoding_other_than_chunked) {
         ruvia::http_response_head_buffer buffer;
         buffer.append("existing output");
         const auto appended = ruvia::append_http1_response_head(response, buffer, plan);
-        return std::holds_alternative<ruvia::http_response_head_error>(appended) && buffer.view() == std::string_view("existing output");
+        return !appended && buffer.view() == std::string_view("existing output");
     };
     for (const std::string_view coding : {"gzip", "gzip, chunked", "identity", "", "chunked, chunked", "chunked;q=1"}) {
         for (const auto status : {ruvia::http_status::ok, ruvia::http_status::no_content, ruvia::http_status::reset_content, ruvia::http_status::not_modified}) {
@@ -644,7 +643,7 @@ TEST(Ruvia, http1_response_head_rejects_transfer_encoding_other_than_chunked) {
 
         http_response committed;
         committed.header("Transfer-Encoding", coding);
-        EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::commit_http1_final_response(committed, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false))));
+        EXPECT_FALSE(ruvia::commit_http1_final_response(committed, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false)).has_value());
         EXPECT_TRUE(!committed.header("Connection").has_value());
 
         for (const auto framing : {ruvia::http_response_stream_framing(ruvia::http1_framing_kind::chunked), ruvia::http_response_stream_framing(ruvia::http1_framing_kind::close_delimited), ruvia::http_response_stream_framing(ruvia::http_multiplexed_frames{})}) {
@@ -652,7 +651,7 @@ TEST(Ruvia, http1_response_head_rejects_transfer_encoding_other_than_chunked) {
             streamed.header("Transfer-Encoding", coding);
             const auto plan = ruvia::plan_http_response_stream_commit(framing, http_known_method::get, streamed.status(), ruvia::http_response_trailer_intent::none);
             const auto prepared = ruvia::prepare_http_response_stream_head(std::move(streamed), plan);
-            EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(prepared));
+            EXPECT_FALSE(prepared.has_value());
         }
     }
 }
@@ -665,8 +664,8 @@ TEST(Ruvia, response_stream_head_replaces_chunked_transfer_encoding_hint_with_wr
         response.header("Transfer-Encoding", "CHUNKED");
         const auto plan = ruvia::plan_http_response_stream_commit(framing, http_known_method::get, response.status(), ruvia::http_response_trailer_intent::none);
         const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), plan);
-        ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_head>(prepared));
-        const auto transfer_encoding = std::get<ruvia::http_response_stream_head>(prepared).response().header("Transfer-Encoding");
+        ASSERT_TRUE(prepared.has_value());
+        const auto transfer_encoding = prepared->response().header("Transfer-Encoding");
         if (framing == ruvia::http_response_stream_framing(ruvia::http1_framing_kind::chunked)) {
             EXPECT_EQ(transfer_encoding.value_or(""), std::string_view("chunked"));
         } else {
@@ -887,8 +886,8 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     response.header("X-Custom-Hop", "secret-hop");
     response.header("Connection", "keep-alive, X-Custom-Hop");
     const auto committed = ruvia::commit_http1_final_response(response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
-    ASSERT_TRUE(std::holds_alternative<ruvia::http1_request_connection_plan>(committed));
-    EXPECT_EQ(std::get<ruvia::http1_request_connection_plan>(committed).close_policy(), ruvia::http1_close_policy::close_after_response);
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->close_policy(), ruvia::http1_close_policy::close_after_response);
     EXPECT_EQ(response.header("Connection").value_or(""), std::string_view("close, X-Custom-Hop"));
 
     http_response upgrade_response;
@@ -897,8 +896,8 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     upgrade_response.header("X-Hop-2", "v");
     upgrade_response.header("Connection", "X-Hop-2");
     const auto upgrade_committed = ruvia::commit_http1_final_response(upgrade_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
-    ASSERT_TRUE(std::holds_alternative<ruvia::http1_request_connection_plan>(upgrade_committed));
-    EXPECT_EQ(std::get<ruvia::http1_request_connection_plan>(upgrade_committed).close_policy(), ruvia::http1_close_policy::close_after_response);
+    ASSERT_TRUE(upgrade_committed.has_value());
+    EXPECT_EQ(upgrade_committed->close_policy(), ruvia::http1_close_policy::close_after_response);
     EXPECT_EQ(upgrade_response.header("Connection").value_or(""), std::string_view("close, Upgrade, X-Hop-2"));
 }
 
@@ -1032,8 +1031,8 @@ ruvia::prepared_http1_response_stream prepare_stream_for(std::string_view reques
     }
     const auto plan = ruvia::plan_http1_response_stream(parsed, ruvia::http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
     auto prepared = ruvia::prepare_http1_response_stream_head(std::move(response), plan, trailers);
-    if (auto* ok = std::get_if<ruvia::prepared_http1_response_stream>(&prepared)) {
-        return std::move(*ok);
+    if (prepared) {
+        return std::move(*prepared);
     }
     throw std::logic_error("test stream head preparation failed");
 }
@@ -1607,8 +1606,8 @@ TEST(Ruvia, response_stream_commit_discards_trailers_without_wire_framing) {
             EXPECT_TRUE(plan.trailer_intent_allowed());
             EXPECT_TRUE(!plan.trailers_available());
             const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), plan);
-            ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_head>(prepared));
-            const auto& head = std::get<ruvia::http_response_stream_head>(prepared);
+            ASSERT_TRUE(prepared.has_value());
+            const auto& head = *prepared;
             EXPECT_TRUE(!head.response().header("Trailer").has_value());
             if (method == http_known_method::head) {
                 EXPECT_EQ(head.commit_plan().head_disposition(), ruvia::http_response_stream_head_disposition::message_ended);
@@ -1626,8 +1625,8 @@ TEST(Ruvia, response_stream_commit_keeps_allowed_trailers_open) {
         EXPECT_TRUE(plan.trailer_intent_allowed());
         EXPECT_TRUE(plan.trailers_available());
         const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), plan);
-        ASSERT_TRUE(std::holds_alternative<ruvia::http_response_stream_head>(prepared));
-        const auto& head = std::get<ruvia::http_response_stream_head>(prepared);
+        ASSERT_TRUE(prepared.has_value());
+        const auto& head = *prepared;
         EXPECT_TRUE(head.response().header("Trailer").has_value());
         EXPECT_EQ(head.commit_plan().head_disposition(), ruvia::http_response_stream_head_disposition::body_open);
     }
@@ -1643,7 +1642,7 @@ TEST(Ruvia, response_stream_commit_rejects_trailers_for_bodyless_statuses) {
             const auto plan = ruvia::plan_http_response_stream_commit(framing, http_known_method::get, status, http_response_trailer_intent::present);
             EXPECT_TRUE(!plan.trailer_intent_allowed());
             const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), plan);
-            EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(prepared));
+            EXPECT_FALSE(prepared.has_value());
         }
     }
 }
@@ -1655,9 +1654,9 @@ TEST(Ruvia, http1_connect_head_transfers_to_tunnel_without_message_framing_for_e
             response.status(ruvia::http_status_code(status));
             response.header("x-tunnel", "established");
             const auto plan = ruvia::prepare_http1_connect_response_head(response, version);
-            ASSERT_TRUE(std::holds_alternative<ruvia::http1_response_head_plan>(plan));
+            ASSERT_TRUE(plan.has_value());
             ruvia::http_response_head_buffer head;
-            ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, std::get<ruvia::http1_response_head_plan>(plan))));
+            ASSERT_TRUE(ruvia::append_http1_response_head(response, head, *plan).has_value());
             EXPECT_TRUE(head.view().starts_with("HTTP/1.1 "));
             EXPECT_TRUE(head.view().find("x-tunnel: established\r\n") != std::string_view::npos);
             EXPECT_TRUE(head.view().find("Content-Length:") == std::string_view::npos);
@@ -1671,14 +1670,14 @@ TEST(Ruvia, http1_connect_head_rejects_failed_status_payload_and_framing_fields_
     for (const auto name : {"Content-Length", "Transfer-Encoding"}) {
         ruvia::http_response response;
         response.header(name, name == std::string_view("Content-Length") ? "0" : "chunked");
-        EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11)));
+        EXPECT_FALSE(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11).has_value());
     }
     ruvia::http_response response;
     response.status(ruvia::http_status::forbidden);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11)));
+    EXPECT_FALSE(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11).has_value());
     response.status(ruvia::http_status::ok);
     response.body("HTTP payload");
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11)));
+    EXPECT_FALSE(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11).has_value());
 }
 
 namespace {
@@ -1705,13 +1704,12 @@ using ruvia::test::parse_http1_request_message;
     const auto parsed = parse_http1_request_message(request_wire);
     EXPECT_TRUE(parsed.complete()) << request_wire;
     const auto plan = ruvia::prepare_http1_upgrade_response_head(response, parsed.state_.request());
-    const auto* head_plan = std::get_if<ruvia::http1_response_head_plan>(&plan);
-    if (head_plan == nullptr) {
+    if (!plan) {
         return {};
     }
-    EXPECT_TRUE(head_plan->framing().kind() == ruvia::http1_framing_kind::close_delimited);
+    EXPECT_TRUE(plan->framing().kind() == ruvia::http1_framing_kind::close_delimited);
     ruvia::http_response_head_buffer head;
-    if (std::holds_alternative<ruvia::http_response_head_error>(ruvia::append_http1_response_head(response, head, *head_plan))) {
+    if (!ruvia::append_http1_response_head(response, head, *plan)) {
         return {};
     }
     return std::string(head.view());

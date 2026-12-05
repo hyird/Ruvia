@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #include "http_advertisement_payload.h"
@@ -33,16 +32,16 @@ constexpr std::size_t advertisement_length_prefix_bytes = 2;
 
 }  // namespace
 
-std::variant<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value) {
+tl::expected<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value) {
     http_origin_advertisement result;
     while (!payload_value.empty()) {
         if (payload_value.size() < advertisement_length_prefix_bytes) {
-            return http_connection_advertisement_error::malformed_payload;
+            return tl::unexpected(http_connection_advertisement_error::malformed_payload);
         }
         const auto size = read_advertisement_length(payload_value);
         payload_value = payload_value.subspan(advertisement_length_prefix_bytes);
         if (size > payload_value.size()) {
-            return http_connection_advertisement_error::malformed_payload;
+            return tl::unexpected(http_connection_advertisement_error::malformed_payload);
         }
         const std::string_view origin = as_chars(payload_value.first(size));
         if (is_valid_http_serialized_origin(origin)) {
@@ -54,52 +53,52 @@ std::variant<http_origin_advertisement, http_connection_advertisement_error> dec
     return result;
 }
 
-std::variant<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes) {
+tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes) noexcept {
     return detail::http_origin_payload_size(origins, max_payload_bytes);
 }
 
-std::variant<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes) {
+tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes) noexcept {
     const auto payload_size = detail::http_origin_payload_size(origins, max_payload_bytes);
-    if (payload_size.index() != 0) {
-        return std::get<1>(payload_size);
+    if (!payload_size) {
+        return tl::unexpected(payload_size.error());
     }
-    const auto size = std::get<0>(payload_size);
+    const auto size = *payload_size;
     if (output.size() < size) {
-        return http_connection_advertisement_error::output_too_small;
+        return tl::unexpected(http_connection_advertisement_error::output_too_small);
     }
     detail::write_http_origin_payload(output.first(size), origins);
     return size;
 }
 
-std::variant<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t maximum) {
+tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t maximum) {
     const auto payload_size = detail::http_origin_payload_size(origins, std::min(maximum, detail::http2_max_frame_payload_size));
-    if (payload_size.index() != 0) {
-        return std::get<1>(payload_size);
+    if (!payload_size) {
+        return tl::unexpected(payload_size.error());
     }
-    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::origin, 0, std::get<0>(payload_size));
+    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::origin, 0, *payload_size);
     detail::write_http_origin_payload(mutable_byte_view(bytes_value).subspan(http2_frame_header_bytes), origins);
     return bytes_value;
 }
 
-std::variant<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(std::uint32_t stream_id, byte_view payload_value) {
+tl::expected<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(std::uint32_t stream_id, byte_view payload_value) {
     if (payload_value.size() < advertisement_length_prefix_bytes) {
-        return http_connection_advertisement_error::malformed_payload;
+        return tl::unexpected(http_connection_advertisement_error::malformed_payload);
     }
     const auto size = read_advertisement_length(payload_value);
     payload_value = payload_value.subspan(advertisement_length_prefix_bytes);
     if (size > payload_value.size()) {
-        return http_connection_advertisement_error::malformed_payload;
+        return tl::unexpected(http_connection_advertisement_error::malformed_payload);
     }
     if (!detail::is_valid_alternative_service_stream(stream_id, size != 0)) {
-        return http_connection_advertisement_error::invalid_stream;
+        return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
     const std::string_view origin = as_chars(payload_value.first(size));
     if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
-        return http_connection_advertisement_error::invalid_origin;
+        return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
     const std::string_view value = as_chars(payload_value.subspan(size));
     if (!is_valid_http_header_value(value)) {
-        return http_connection_advertisement_error::invalid_field;
+        return tl::unexpected(http_connection_advertisement_error::invalid_field);
     }
     http_alternative_service_advertisement result;
     result.stream_id_ = stream_id;
@@ -108,29 +107,29 @@ std::variant<http_alternative_service_advertisement, http_connection_advertiseme
     return result;
 }
 
-std::variant<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) {
+tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
     return detail::http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
 }
 
-std::variant<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) {
+tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
     const auto payload_size = detail::http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
-    if (payload_size.index() != 0) {
-        return std::get<1>(payload_size);
+    if (!payload_size) {
+        return tl::unexpected(payload_size.error());
     }
-    const auto size = std::get<0>(payload_size);
+    const auto size = *payload_size;
     if (output.size() < size) {
-        return http_connection_advertisement_error::output_too_small;
+        return tl::unexpected(http_connection_advertisement_error::output_too_small);
     }
     detail::http2_write_alternative_service_payload(output.first(size), origin, field_value);
     return size;
 }
 
-std::variant<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view value, std::uint32_t maximum) {
+tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view value, std::uint32_t maximum) {
     const auto payload_size = detail::http2_alternative_service_payload_size(stream_id, origin, value, maximum);
-    if (payload_size.index() != 0) {
-        return std::get<1>(payload_size);
+    if (!payload_size) {
+        return tl::unexpected(payload_size.error());
     }
-    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::alternative_service, stream_id, std::get<0>(payload_size));
+    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::alternative_service, stream_id, *payload_size);
     detail::http2_write_alternative_service_payload(mutable_byte_view(bytes_value).subspan(http2_frame_header_bytes), origin, value);
     return bytes_value;
 }

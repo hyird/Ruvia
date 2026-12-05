@@ -318,9 +318,9 @@ TEST_P(repository_live_test, typed_returning_preserves_aliases_and_nulls_across_
             ASSERT_EQ(rows.size(), id ? 1u : 0u);
             if (id) {
                 const auto& row = rows.front();
-                EXPECT_EQ(row["ItemId"].as<std::int64_t>(), id);
-                EXPECT_EQ(row["ItemLabel"].is_null(), !label.has_value());
-                EXPECT_EQ(row["ItemLabel"].as<std::string_view>(), label);
+                EXPECT_EQ(row.find("ItemId").value_->as<std::int64_t>(), id);
+                EXPECT_EQ(row.find("ItemLabel").value_->is_null(), !label.has_value());
+                EXPECT_EQ(row.find("ItemLabel").value_->as<std::string_view>(), label);
             }
         };
         for (const std::int64_t id : {1, 2}) {
@@ -507,7 +507,7 @@ TEST(Ruvia, db_repository_scalar_results_own_text_across_reads_and_returning) {
             const auto raw = co_await read.get_raw_many();
             EXPECT_EQ(raw.size(), std::size_t{1});
             if (!raw.empty()) {
-                EXPECT_EQ(raw.front()["name"].as<std::string_view>().value_or(""), "raw");
+                EXPECT_EQ(raw.front().find("name").value_->as<std::string_view>().value_or(""), "raw");
             }
         }
         EXPECT_TRUE(!(co_await read.get_scalar<std::string>()).has_value());
@@ -651,8 +651,8 @@ TEST(Ruvia, db_repository_wildcards_decode_result_names_and_reject_ambiguous_map
         if (!entities.empty() && !raw.empty()) {
             EXPECT_EQ(entities[0].get<"name">(), "Grace");
             EXPECT_TRUE(!entities[0].is_set<"id">());
-            EXPECT_EQ(raw[0]["unmapped"].value().value_or(""), "raw");
-            EXPECT_EQ(raw[0]["rank"].as<std::int64_t>().value_or(0), std::int64_t{8});
+            EXPECT_EQ(raw[0].find("unmapped").value_->value().value_or(""), "raw");
+            EXPECT_EQ(raw[0].find("rank").value_->as<std::int64_t>().value_or(0), std::int64_t{8});
         }
         auto returned_operation = [&] {
             auto remove = repository.delete_builder("d");
@@ -814,8 +814,8 @@ TEST(Ruvia, db_repository_raw_and_entities_pages_roots_and_keeps_all_joined_rows
             }
         }
         if (raw.size() == 2) {
-            EXPECT_EQ(raw[0]["__ruvia_column_0"].value(), "101");
-            EXPECT_EQ(raw[1]["__ruvia_column_0"].value(), "102");
+            EXPECT_EQ(raw[0].find("__ruvia_column_0").value_->value(), "101");
+            EXPECT_EQ(raw[1].find("__ruvia_column_0").value_->value(), "102");
         }
     });
     const auto parses = peer.postgres_parses();
@@ -2423,4 +2423,35 @@ TEST(Ruvia, db_entity_rows_and_statement_support_zero_copy_take) {
     EXPECT_EQ(taken_params.data(), params_ptr);
     EXPECT_TRUE(compiled.sql().empty());
     EXPECT_TRUE(compiled.params().empty());
+}
+
+TEST(Ruvia, db_exception_and_values_builder_noexcept_contracts) {
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::db_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::db_error>);
+    static_assert(std::is_nothrow_copy_assignable_v<ruvia::db_error>);
+    static_assert(std::is_nothrow_move_assignable_v<ruvia::db_error>);
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::conversion_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::conversion_error>);
+
+    const ruvia::db_error error(ruvia::backend_error_code::command_failed, ruvia::db_driver::postgresql, "duplicate key", std::int64_t{23505}, "23505", "users_email_key");
+    const ruvia::db_error copied(error);
+    EXPECT_EQ(copied.driver(), ruvia::db_driver::postgresql);
+    EXPECT_EQ(copied.native_code(), std::int64_t{23505});
+    EXPECT_EQ(copied.sql_state(), std::optional<std::string_view>("23505"));
+    EXPECT_EQ(copied.constraint_name(), std::optional<std::string_view>("users_email_key"));
+
+    const ruvia::db_error empty_details(ruvia::backend_error_code::timeout, ruvia::db_driver::mariadb, "timed out");
+    EXPECT_FALSE(empty_details.sql_state().has_value());
+    EXPECT_FALSE(empty_details.constraint_name().has_value());
+
+    ruvia::db_values_builder values({"id", "name"});
+    values.row({ruvia::db_expr::value(1), ruvia::db_expr::value("alice")});
+    static_assert(noexcept(std::move(values).take_query()));
+    const auto query = std::move(values).take_query();
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    const auto compiled = query.compile(ruvia::db_driver::postgresql);
+    EXPECT_NE(compiled.sql().find("VALUES"), std::string_view::npos);
+#else
+    (void)query;
+#endif
 }

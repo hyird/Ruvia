@@ -206,11 +206,4 @@ inline inbound_buffer_reservation inbound_buffer_account::reserve(std::size_t by
     return inbound_buffer_reservation(*this, bytes_value);
 }
 
-namespace detail {
-using ::ruvia::inbound_buffer_account;
-using ::ruvia::inbound_buffer_budget;
-using ::ruvia::inbound_buffer_limit_error;
-using ::ruvia::inbound_buffer_reservation;
-}  // namespace detail
-
 }  // namespace ruvia

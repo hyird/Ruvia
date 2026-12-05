@@ -270,17 +270,17 @@ websocket_handshake_validation_result http2_connection::validate_websocket_hands
     const auto native_id = detail::try_http2_stream_id(stream_id);
     const auto* stream = native_id ? impl_->connection_.stream(*native_id) : nullptr;
     if (stream == nullptr || !detail::http2_websocket_connect_ready(*stream)) {
-        return websocket_handshake_error::invalid_request;
+        return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     // RFC 8441 section 5: :protocol supersedes the RFC 6455 key exchange, so
     // Sec-WebSocket-Key and Sec-WebSocket-Accept are not processed here.
     return detail::validate_extended_connect_websocket_headers(request, options);
 }
 
-std::variant<websocket_extended_connect_negotiation, http_response_head_error> http2_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
-        return http_response_head_error::closed;
+        return tl::unexpected(http_response_head_error::closed);
     }
     return impl_->connection_.submit_websocket_handshake(*native_id, request, validation, options);
 }
@@ -326,15 +326,15 @@ bool http2_connection::wants_write() const noexcept {
     return impl_->connection_.wants_write();
 }
 
-std::variant<http_stream_id, http_submit_status> http2_connection::submit_request_head(const http_request_head_view& request) {
+tl::expected<http_stream_id, http_submit_status> http2_connection::submit_request_head(const http_request_head_view& request) {
     const auto result = impl_->connection_.submit_request_head(request);
-    if (const auto* stream_id = std::get_if<std::uint32_t>(&result)) {
-        return static_cast<http_stream_id>(*stream_id);
+    if (result) {
+        return static_cast<http_stream_id>(*result);
     }
-    return std::get<http_submit_status>(result);
+    return tl::unexpected(result.error());
 }
 
-std::variant<http_stream_id, http_submit_status> http2_connection::submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
+tl::expected<http_stream_id, http_submit_status> http2_connection::submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
     const auto staged_headers = detail::stage_websocket_extended_connect_fields(negotiation, headers.view());
     return submit_request_head({
         .method_ = "CONNECT",
@@ -379,18 +379,18 @@ http_submit_status http2_connection::submit_interim_response_head(http_stream_id
     return impl_->connection_.submit_interim_response_head(*native_id, response);
 }
 
-std::variant<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
-        return http_response_head_error::closed;
+        return tl::unexpected(http_response_head_error::closed);
     }
     return impl_->connection_.submit_response_head(*native_id, response, std::move(write_plan));
 }
 
-std::variant<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent) {
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
-        return http_response_head_error::closed;
+        return tl::unexpected(http_response_head_error::closed);
     }
     return impl_->connection_.submit_streaming_response_head(*native_id, std::move(response), trailer_intent);
 }
@@ -419,10 +419,10 @@ http_finish_status http2_connection::finish_stream(http_stream_id stream_id) {
     return impl_->connection_.finish_stream(*native_id);
 }
 
-std::variant<http2_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
+tl::expected<http2_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
     if (!native_id) {
-        return http2_push_submit_error::invalid_state;
+        return tl::unexpected(http2_push_submit_error::invalid_state);
     }
     return impl_->connection_.submit_push_promise(*native_id, request);
 }

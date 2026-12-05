@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
@@ -108,7 +108,7 @@ public:
     http_origin_view origin() const&& = delete;
 
 private:
-    friend std::variant<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view&, http_client_redirect_target_options);
+    friend tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view&, http_client_redirect_target_options);
 
     http_client_resolved_redirect(http_scheme scheme, std::string host, port_number port, std::string target, bool cross_origin) noexcept :
         scheme_(scheme),
@@ -129,5 +129,5 @@ private:
 // classified by cross_origin(); the I/O owner applies its own cross-origin
 // policy (credential strip, TLS-downgrade refusal) on top of the classified
 // destination.
-[[nodiscard]] std::variant<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options);
+[[nodiscard]] tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options);
 }  // namespace ruvia

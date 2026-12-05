@@ -55,7 +55,7 @@ fixes the shapes. Use one shape per API family:
 | outcome | Shape | example |
 | --- | --- | --- |
 | Normal protocol progress | status enum / progress result | need input, queued, backpressured, completed |
-| Data, format, or quota error from untrusted input | returned value: `std::optional<t_type>`, status enum, or result variant | malformed peer field, body over its limit |
+| Data, format, or quota error from untrusted input | returned value: `std::optional<t_type>`, status enum, `tl::expected<t_type, error_type>`, or multi-alternative result variant | malformed peer field, body over its limit |
 | Program or configuration error, allocation failure | exception | invalid local argument or option, `std::bad_alloc` |
 | Lifecycle contract violation | `std::terminate()` | destroying a started `task` |
 
@@ -67,9 +67,11 @@ conversion is the documented contract), and a `noexcept` static
 variant, and no named throwing factory duplicates the constructor.
 
 Queuing and backpressure states are not failures and stay in a status enum.
-Result variants place the value (or `std::monostate`) first and the error
-second; returning one does not promise `noexcept` or translate allocation
-failures into its error type.
+Binary value-or-error results use `tl::expected<t_type, error_type>` (or
+`tl::expected<void, error_type>` when success carries no value); multi-outcome
+result variants place the value first and failure alternatives after. Returning
+either does not promise `noexcept` or translate allocation failures into its
+error type.
 
 Throw a purpose-designed exception class, or a standard class such as
 `std::invalid_argument` when it fully expresses the error; throw by value and

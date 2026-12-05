@@ -338,7 +338,6 @@ private:
         timed_out,
     };
 
-    struct operation_interruption final {};
     class operation_interrupt_registration;
     class write_guard_type;
     class write_operation_lease_type;

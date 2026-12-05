@@ -508,44 +508,47 @@ int bind_session_to_server_name(SSL* ssl, int* alert, void* argument) noexcept {
     return SSL_CLIENT_HELLO_SUCCESS;
 }
 
-std::span<const std::byte> client_hello_list(SSL* ssl, unsigned int type, std::size_t prefix) {
+std::optional<std::span<const std::byte>> client_hello_list(SSL* ssl, unsigned int type, std::size_t prefix) noexcept {
     const unsigned char* bytes = nullptr;
     std::size_t size = 0;
     if (SSL_client_hello_get0_ext(ssl, type, &bytes, &size) != 1) {
-        return {};
+        return std::span<const std::byte>{};
     }
     if (size < prefix) {
-        throw std::invalid_argument("malformed TLS selection extension");
+        return std::nullopt;
     }
     const auto length = prefix == 1 ? static_cast<std::size_t>(bytes[0]) : static_cast<std::size_t>((bytes[0] << 8) | bytes[1]);
     if (length != size - prefix) {
-        throw std::invalid_argument("malformed TLS selection extension length");
+        return std::nullopt;
     }
-    return {reinterpret_cast<const std::byte*>(bytes + prefix), length};
+    return std::span<const std::byte>{reinterpret_cast<const std::byte*>(bytes + prefix), length};
 }
 
-std::vector<std::uint16_t> decode_u16_list(std::span<const std::byte> raw) {
-    if (raw.size() % 2U != 0U) {
-        throw std::invalid_argument("malformed TLS uint16 extension list");
+std::optional<std::vector<std::uint16_t>> decode_u16_list(std::optional<std::span<const std::byte>> raw) {
+    if (!raw || raw->size() % 2U != 0U) {
+        return std::nullopt;
     }
     std::vector<std::uint16_t> decoded;
-    decoded.reserve(raw.size() / 2U);
-    for (std::size_t i = 0; i < raw.size(); i += 2U) {
-        const auto hi = static_cast<std::uint16_t>(std::to_integer<unsigned int>(raw[i]));
-        const auto lo = static_cast<std::uint16_t>(std::to_integer<unsigned int>(raw[i + 1U]));
+    decoded.reserve(raw->size() / 2U);
+    for (std::size_t i = 0; i < raw->size(); i += 2U) {
+        const auto hi = static_cast<std::uint16_t>(std::to_integer<unsigned int>((*raw)[i]));
+        const auto lo = static_cast<std::uint16_t>(std::to_integer<unsigned int>((*raw)[i + 1U]));
         decoded.push_back(static_cast<std::uint16_t>((hi << 8U) | lo));
     }
     return decoded;
 }
 
-std::vector<std::string_view> decode_alpn_list(std::span<const std::byte> raw) {
+std::optional<std::vector<std::string_view>> decode_alpn_list(std::optional<std::span<const std::byte>> raw) {
+    if (!raw) {
+        return std::nullopt;
+    }
     std::vector<std::string_view> protocols;
-    for (std::size_t pos = 0; pos < raw.size();) {
-        const auto length = static_cast<std::size_t>(std::to_integer<unsigned int>(raw[pos]));
-        if (length == 0U || pos + 1U + length > raw.size()) {
-            throw std::invalid_argument("malformed TLS ALPN extension list");
+    for (std::size_t pos = 0; pos < raw->size();) {
+        const auto length = static_cast<std::size_t>(std::to_integer<unsigned int>((*raw)[pos]));
+        if (length == 0U || pos + 1U + length > raw->size()) {
+            return std::nullopt;
         }
-        protocols.emplace_back(reinterpret_cast<const char*>(raw.data() + pos + 1U), length);
+        protocols.emplace_back(reinterpret_cast<const char*>(raw->data() + pos + 1U), length);
         pos += 1U + length;
     }
     return protocols;
@@ -603,13 +606,17 @@ bool select_handshake_certificate(SSL* ssl, http_server_session_config& session,
                 }
                 const unsigned char* ciphers = nullptr;
                 const auto cipher_size = SSL_client_hello_get0_ciphers(ssl, &ciphers);
-                const auto cipher_suites = decode_u16_list({reinterpret_cast<const std::byte*>(ciphers), cipher_size});
+                const auto cipher_suites = decode_u16_list(std::span<const std::byte>{reinterpret_cast<const std::byte*>(ciphers), cipher_size});
                 const auto signature_algorithms = decode_u16_list(client_hello_list(ssl, TLSEXT_TYPE_signature_algorithms, 2));
                 const auto supported_versions = decode_u16_list(client_hello_list(ssl, TLSEXT_TYPE_supported_versions, 1));
                 const auto supported_groups = decode_u16_list(client_hello_list(ssl, TLSEXT_TYPE_supported_groups, 2));
                 const auto alpn = decode_alpn_list(client_hello_list(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, 2));
+                if (!cipher_suites || !signature_algorithms || !supported_versions || !supported_groups || !alpn) {
+                    *alert = SSL_AD_DECODE_ERROR;
+                    return false;
+                }
                 const auto& endpoints = binding->fields_.endpoints_;
-                const tls_certificate_selection input{.connection_id_ = endpoints.connection_id(), .remote_address_ = endpoints.remote().address(), .remote_port_ = endpoints.remote().port().value(), .server_name_ = server_name, .local_address_ = local ? std::optional(to_ip_address(*local)) : std::nullopt, .local_port_ = endpoints.local().port().value(), .quic_ = binding->fields_.quic_, .legacy_version_ = static_cast<std::uint16_t>(SSL_client_hello_get0_legacy_version(ssl)), .cipher_suites_ = cipher_suites, .signature_algorithms_ = signature_algorithms, .supported_versions_ = supported_versions, .supported_groups_ = supported_groups, .alpn_ = alpn};
+                const tls_certificate_selection input{.connection_id_ = endpoints.connection_id(), .remote_address_ = endpoints.remote().address(), .remote_port_ = endpoints.remote().port().value(), .server_name_ = server_name, .local_address_ = local ? std::optional(to_ip_address(*local)) : std::nullopt, .local_port_ = endpoints.local().port().value(), .quic_ = binding->fields_.quic_, .legacy_version_ = static_cast<std::uint16_t>(SSL_client_hello_get0_legacy_version(ssl)), .cipher_suites_ = *cipher_suites, .signature_algorithms_ = *signature_algorithms, .supported_versions_ = *supported_versions, .supported_groups_ = *supported_groups, .alpn_ = *alpn};
                 selected = (*identities.select_certificate_)(input);
             }
             if (selected) {

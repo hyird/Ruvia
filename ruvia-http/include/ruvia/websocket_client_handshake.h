@@ -7,8 +7,8 @@
 #include <initializer_list>
 #include <span>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <type_traits>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"
@@ -56,7 +56,7 @@ namespace detail {
 // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
 // against the offer; `extended` (RFC 8441) also rejects connection-specific
 // fields. The result view borrows `fields`.
-[[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended);
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended);
 }  // namespace detail
 
 // HTTP-version-independent RFC 6455/7692 client negotiation owner. Configuration
@@ -80,15 +80,15 @@ public:
     std::span<const http_header> request_fields() const&& = delete;
     // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
     // in `fields` alone, without status or connection-specific field checks.
-    [[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
+    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
     template <detail::temporary_owning_contiguous_range<http_header> fields_type>
-    std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, http_header>
-    std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::initializer_list<element_type>) const = delete;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::initializer_list<element_type>) const = delete;
 
 private:
-    friend std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, std::span<const http_header>, bool);
+    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, std::span<const http_header>, bool);
 
     websocket_client_deflate_offer deflate_;
     std::array<http_header, 3> fields_{};
@@ -114,12 +114,12 @@ void validate_websocket_client_handshake_headers(std::span<const http_header_vie
 
 // Validates the 101 response against the key, then the server's selection
 // against the negotiation. The result view borrows the response head.
-[[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response RUVIA_LIFETIMEBOUND);
-std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24>, const websocket_client_negotiation&, const http1_parsed_client_response_head&&) = delete;
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response RUVIA_LIFETIMEBOUND);
+tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24>, const websocket_client_negotiation&, const http1_parsed_client_response_head&&) = delete;
 
 // Extended CONNECT over HTTP/2 or HTTP/3: validates the server's 2xx final
 // head on a still-open stream, then its selection against the negotiation.
 // The result view borrows the response head.
-[[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head RUVIA_LIFETIMEBOUND, bool stream_open);
-std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation&, const http_client_response_head&&, bool) = delete;
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head RUVIA_LIFETIMEBOUND, bool stream_open);
+tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation&, const http_client_response_head&&, bool) = delete;
 }  // namespace ruvia

@@ -57,7 +57,7 @@ struct db_migration_options final {
 // backend.
 class db_migration final {
 public:
-    explicit db_migration(db_migration_options options) :
+    explicit db_migration(db_migration_options options) noexcept :
         id_(std::move(options.id_)),
         sql_(std::move(options.sql_)),
         atomicity_(options.atomicity_) {}
@@ -66,9 +66,9 @@ public:
         id_(other.id_),
         sql_(other.sql_),
         atomicity_(other.atomicity_) {}
-    db_migration(db_migration&&) = default;
+    db_migration(db_migration&&) noexcept = default;
     db_migration& operator=(const db_migration&) = default;
-    db_migration& operator=(db_migration&&) = default;
+    db_migration& operator=(db_migration&&) noexcept = default;
 
     [[nodiscard]] std::string_view id() const& noexcept RUVIA_LIFETIMEBOUND {
         return id_;

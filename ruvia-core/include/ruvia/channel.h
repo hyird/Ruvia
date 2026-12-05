@@ -163,7 +163,7 @@ struct channel_state final {
     // Called under mutex_: publishes a filled reservation to the pending
     // receiver or the queue. Returns the rejection when the channel closed or
     // stopped since the reservation, leaving the value in the slot.
-    [[nodiscard]] std::optional<channel_send_status> publish_reserved(node* slot) {
+    [[nodiscard]] std::optional<channel_send_status> publish_reserved(node* slot) noexcept {
         --reserved_;
         auto rejection = check_open_locked();
         if (!rejection) {
@@ -227,60 +227,17 @@ struct channel_state final {
     bool receiver_closed_{false};
     worker_wait_slot<node*, channel_state<t_type>> wait_slot_;
 
-    class send_waiter_list final {
-    public:
-        [[nodiscard]] channel_send_operation<t_type>* front() const noexcept {
-            return head_;
-        }
+    intrusive_waiter_fifo<channel_send_operation<t_type>> send_waiters_;
 
-        void push_back(channel_send_operation<t_type>& waiter) noexcept {
-            waiter.previous_ = tail_;
-            waiter.next_ = nullptr;
-            waiter.queued_ = true;
-            if (tail_ != nullptr) {
-                tail_->next_ = std::addressof(waiter);
-            } else {
-                head_ = std::addressof(waiter);
-            }
-            tail_ = std::addressof(waiter);
-        }
-
-        bool remove(channel_send_operation<t_type>& waiter) noexcept {
-            if (!waiter.queued_) {
-                return false;
-            }
-            if (waiter.previous_ != nullptr) {
-                waiter.previous_->next_ = waiter.next_;
-            } else {
-                head_ = waiter.next_;
-            }
-            if (waiter.next_ != nullptr) {
-                waiter.next_->previous_ = waiter.previous_;
-            } else {
-                tail_ = waiter.previous_;
-            }
-            waiter.previous_ = nullptr;
-            waiter.next_ = nullptr;
-            waiter.queued_ = false;
-            return true;
-        }
-
-    private:
-        channel_send_operation<t_type>* head_{nullptr};
-        channel_send_operation<t_type>* tail_{nullptr};
-    };
-
-    send_waiter_list send_waiters_;
-
-    void close(bool retire_receiver);
+    void close(bool retire_receiver) noexcept;
     void worker_stopping() noexcept;
 
 private:
-    void discard_buffered();
+    void discard_buffered() noexcept;
 };
 
 template <typename t_type>
-void channel_state<t_type>::close(bool retire_receiver) {
+void channel_state<t_type>::close(bool retire_receiver) noexcept {
     bool drain = false;
     {
         auto lock = lock_state();
@@ -307,7 +264,7 @@ void channel_state<t_type>::close(bool retire_receiver) {
 // is released, so its destructor may close this channel or drop its endpoints;
 // the caller keeps the state alive until the drain returns.
 template <typename t_type>
-void channel_state<t_type>::discard_buffered() {
+void channel_state<t_type>::discard_buffered() noexcept {
     for (;;) {
         node* retired;
         {
@@ -475,6 +432,7 @@ private:
 
     friend class channel_sender<t_type>;
     friend struct detail::channel_state<t_type>;
+    friend class detail::intrusive_waiter_fifo<channel_send_operation>;
 
     struct outcome_type final {
         channel_send_status status_;
@@ -627,7 +585,7 @@ public:
     // options.stop_token_ fired (cancelled) -- returns in the result. Without
     // a timeout or stop token, the wait lasts until a slot frees, the channel
     // closes, or either worker stops.
-    [[nodiscard]] channel_send_operation<t_type> send_wait(t_type&& value, operation_options options = {}) const {
+    [[nodiscard]] channel_send_operation<t_type> send_wait(t_type&& value, operation_options options = {}) const noexcept(std::is_nothrow_move_constructible_v<t_type>) {
         return channel_send_operation<t_type>(state_, std::move(value), std::move(options));
     }
     [[nodiscard]] channel_send_operation<t_type> send_wait(const t_type& value, operation_options options = {}) const
@@ -637,14 +595,14 @@ public:
     }
 
     // Stop sending while allowing the receiver to drain buffered values.
-    void close() const {
+    void close() const noexcept {
         if (state_) {
             state_->close(false);
         }
     }
 
 private:
-    explicit channel_sender(std::shared_ptr<detail::channel_state<t_type>> state_value) :
+    explicit channel_sender(std::shared_ptr<detail::channel_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
 
     template <typename arg_type>
@@ -776,7 +734,7 @@ public:
     // receiver into an already-closed operation. A relative options.timeout_
     // bounds the wait from its start; a deadline that has passed reports
     // timed_out once nothing is buffered.
-    [[nodiscard]] receive_operation receive(operation_options options = {}) & {
+    [[nodiscard]] receive_operation receive(operation_options options = {}) & noexcept {
         return receive_operation(state_, std::move(options));
     }
     receive_operation receive(operation_options = {}) && = delete;
@@ -796,7 +754,7 @@ public:
     // its thread. Reentrant calls do not restart the drain. Later receives
     // report closed, or worker_stopping if the worker has stopped. The state
     // itself lives until all endpoints and tasks owning it retire.
-    void close() {
+    void close() noexcept {
         if (state_) {
             // A buffered payload destructor may destroy this receiver and the
             // last sender, so the drain runs on its own owner of the state.
@@ -806,7 +764,7 @@ public:
     }
 
 private:
-    explicit channel_receiver(std::shared_ptr<detail::channel_state<t_type>> state_value) :
+    explicit channel_receiver(std::shared_ptr<detail::channel_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
 
     std::shared_ptr<detail::channel_state<t_type>> state_;

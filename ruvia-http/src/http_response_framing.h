@@ -2,8 +2,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <tl/expected.hpp>
 #include <type_traits>
-#include <variant>
 
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
@@ -44,7 +44,7 @@ public:
     }
 
 private:
-    friend std::variant<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response&) noexcept;
+    friend tl::expected<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response&) noexcept;
 
     http1_final_response_control(http_connection_options connection_options, http_upgrade_protocols upgrade_protocols) noexcept :
         connection_options_(connection_options),
@@ -58,13 +58,13 @@ private:
 // Success owns the parsed repeated Connection and Upgrade fields. http_response
 // already rejects a non-final status and malformed Connection, Upgrade and TE
 // fields on insertion; these checks keep the commit self-contained.
-[[nodiscard]] inline std::variant<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response& response) noexcept {
+[[nodiscard]] inline tl::expected<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response& response) noexcept {
     const auto status_code = response.status();
     if (!status_code.is_final()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (!response_transfer_encoding_replaceable(response)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
 
     http_connection_options connection_options;
@@ -74,12 +74,12 @@ private:
             switch (http_response_header_access::known_bit(header)) {
                 case response_header_connection:
                     if (connection_options.parse_field(header.value(), http_connection_field_role::sender) != http_field_list_parse_status::ok) {
-                        return http_response_head_error::invalid_message;
+                        return tl::unexpected(http_response_head_error::invalid_message);
                     }
                     break;
                 case response_header_upgrade:
                     if (upgrade_protocols.parse_field(header.value(), http_field_list_role::sender) != http_field_list_parse_status::ok) {
-                        return http_response_head_error::invalid_message;
+                        return tl::unexpected(http_response_head_error::invalid_message);
                     }
                     break;
                 default:
@@ -89,7 +89,7 @@ private:
     }
     // RFC 9110 §15.5.22: a 426 response MUST send an Upgrade field.
     if (status_code == http_status::upgrade_required && !upgrade_protocols.has_protocol()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http1_final_response_control(connection_options, upgrade_protocols);
 }
@@ -144,7 +144,7 @@ public:
         return http_framed_response_head_plan(body_plan, content_length_mode_type::canonical, value);
     }
 
-    [[nodiscard]] static std::variant<http_framed_response_head_plan, http_framed_response_head_plan_error> preserve_explicit(http_response_body_plan body_plan, const http_response& response) noexcept {
+    [[nodiscard]] static tl::expected<http_framed_response_head_plan, http_framed_response_head_plan_error> preserve_explicit(http_response_body_plan body_plan, const http_response& response) noexcept {
         if (!response_has_known_header(response, response_header_content_length)) {
             return omit(body_plan);
         }
@@ -152,7 +152,7 @@ public:
         const auto value = http_response_header_state_access::known_header_value(response.headers(), response_header_content_length);
         http_content_length_state state;
         if (state.parse_field(value) != http_content_length_parse_status::ok) {
-            return http_framed_response_head_plan_error::invalid_content_length;
+            return tl::unexpected(http_framed_response_head_plan_error::invalid_content_length);
         }
         return http_framed_response_head_plan(body_plan, content_length_mode_type::explicit_value, *state.value());
     }
@@ -181,14 +181,14 @@ private:
 static_assert(std::is_trivially_copyable_v<http_framed_response_head_plan>);
 static_assert(sizeof(http_framed_response_head_plan) <= 24);
 
-using http_framed_response_head_plan_result = std::variant<http_framed_response_head_plan, http_framed_response_head_plan_error>;
+using http_framed_response_head_plan_result = tl::expected<http_framed_response_head_plan, http_framed_response_head_plan_error>;
 
 [[nodiscard]] inline http_framed_response_head_plan_result http_framed_buffered_response_head_plan(const http_response_body_plan& body_plan, std::uint64_t content_length, const http_response& response) noexcept {
     if (body_plan.response_status() != response.status()) {
-        return http_framed_response_head_plan_error::response_status_mismatch;
+        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
     }
     if (content_length != body_plan.buffered_representation_length(response)) {
-        return http_framed_response_head_plan_error::response_representation_mismatch;
+        return tl::unexpected(http_framed_response_head_plan_error::response_representation_mismatch);
     }
     // A HEAD response without a materialized representation can describe the
     // GET representation through an explicit length. A file representation
@@ -211,7 +211,7 @@ using http_framed_response_head_plan_result = std::variant<http_framed_response_
 
 [[nodiscard]] inline http_framed_response_head_plan_result http_framed_streaming_response_head_plan(const http_response_body_plan& body_plan, const http_response& response) noexcept {
     if (body_plan.response_status() != response.status()) {
-        return http_framed_response_head_plan_error::response_status_mismatch;
+        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
     }
     if (body_plan.auto_content_length_allowed() && !body_plan.status_allows_body()) {
         return http_framed_response_head_plan::canonical(body_plan, 0);
@@ -228,7 +228,7 @@ using http_framed_response_head_plan_result = std::variant<http_framed_response_
     if (body_plan.content_semantics() == ::ruvia::http_response_content_semantics::connect_tunnel) {
         return http_framed_response_head_plan::omit(body_plan);
     }
-    return http_framed_response_head_plan_error::connect_tunnel_required;
+    return tl::unexpected(http_framed_response_head_plan_error::connect_tunnel_required);
 }
 
 }  // namespace ruvia::detail

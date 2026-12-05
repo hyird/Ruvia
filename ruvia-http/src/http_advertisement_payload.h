@@ -6,7 +6,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
-#include <variant>
+#include <tl/expected.hpp>
 
 #include "ruvia/byte_view.h"
 #include "ruvia/http_authority.h"
@@ -38,14 +38,14 @@ inline std::byte* write_http_prefixed_origin(std::byte* out, std::string_view or
 }
 
 // Shared RFC 8336 §2 / RFC 9412 §2 ORIGIN payload validator and serializer.
-[[nodiscard]] inline std::variant<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t payload_limit) {
+[[nodiscard]] inline tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t payload_limit) noexcept {
     std::size_t remaining = payload_limit;
     for (const auto origin : origins) {
         if (!is_valid_http_serialized_origin(origin)) {
-            return http_connection_advertisement_error::invalid_origin;
+            return tl::unexpected(http_connection_advertisement_error::invalid_origin);
         }
         if (!reserve_http_prefixed_origin(remaining, origin)) {
-            return http_connection_advertisement_error::limit;
+            return tl::unexpected(http_connection_advertisement_error::limit);
         }
     }
     return payload_limit - remaining;
@@ -71,19 +71,19 @@ inline constexpr std::uint32_t http2_max_stream_id = 0x7fffffffU;
     return stream_id <= http2_max_stream_id && (stream_id == 0) == has_origin;
 }
 
-[[nodiscard]] inline std::variant<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) {
+[[nodiscard]] inline tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
     if (!is_valid_alternative_service_stream(stream_id, !origin.empty())) {
-        return http_connection_advertisement_error::invalid_stream;
+        return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
     if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
-        return http_connection_advertisement_error::invalid_origin;
+        return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
     if (!is_valid_http_header_value(field_value)) {
-        return http_connection_advertisement_error::invalid_field;
+        return tl::unexpected(http_connection_advertisement_error::invalid_field);
     }
     std::size_t remaining = std::min(max_frame_size, http2_max_frame_payload_size);
     if (!reserve_http_prefixed_origin(remaining, origin) || field_value.size() > remaining) {
-        return http_connection_advertisement_error::limit;
+        return tl::unexpected(http_connection_advertisement_error::limit);
     }
     return std::size_t{2} + origin.size() + field_value.size();
 }

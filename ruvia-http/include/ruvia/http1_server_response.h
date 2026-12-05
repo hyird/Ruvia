@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -193,7 +194,7 @@ private:
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
 // any other value returns invalid_message.
-[[nodiscard]] std::variant<std::monostate, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan);
+[[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan);
 
 // Append only field lines; chunk delimiters belong to the caller. Inputs may
 // alias output. Allocation failure leaves the existing output bytes unchanged.
@@ -332,7 +333,7 @@ class prepared_http1_response_stream;
 // without an Upgrade protocol, or a Transfer-Encoding other than exactly
 // `chunked`) returns http_response_head_error::invalid_message before the
 // response changes.
-[[nodiscard]] std::variant<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
+[[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
 
 // Commit-time result. This object combines request/version/runtime constraints with
 // the response method/status and Connection options, then binds the exact header
@@ -368,7 +369,7 @@ public:
     }
 
 private:
-    friend std::variant<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response, const http1_response_stream_plan&, http_response_trailer_intent);
+    friend tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response, const http1_response_stream_plan&, http_response_trailer_intent);
 
     prepared_http1_response_stream(http_response response, http_response_stream_commit_plan commit_plan, http1_response_head_plan response_head_plan, http1_request_connection_plan connection_plan) noexcept :
         response_(std::move(response)),
@@ -386,13 +387,13 @@ private:
 // (which overrides it, RFC 9112 §6.3), selects known_length framing for a
 // body-carrying response on either HTTP/1 version; otherwise the plan's chunked
 // or close-delimited framing applies and Content-Length is dropped.
-[[nodiscard]] std::variant<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+[[nodiscard]] tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
 
 // The successful head ends HTTP framing and transfers the connection to a
 // duplex byte stream. Payload belongs to that stream, not to an HTTP response.
 // A 2xx head with content or framing fields returns
 // http_response_head_error::invalid_message.
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept;
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept;
 
 // RFC 9110 §7.8: whether an HTTP/1.1 `request` asks to switch protocols -- an
 // Upgrade field offering at least one protocol, sent with the Upgrade
@@ -407,6 +408,6 @@ private:
 // connection option added when missing. A request that offers no upgrade, a
 // protocol it did not offer, or content/framing fields return
 // http_response_head_error::invalid_message before `response` changes.
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request);
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request);
 
 }  // namespace ruvia

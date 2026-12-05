@@ -240,7 +240,7 @@ void append_capsule(std::string& output, std::uint64_t type, std::string_view pa
     const bool datagram = type == 0;
     std::array<std::byte, 16> header{};
     const auto encoded = ruvia::encode_http_capsule_header(header, type, payload.size() + (datagram ? 1 : 0));
-    output.append(reinterpret_cast<const char*>(header.data()), std::get<std::size_t>(encoded));
+    output.append(reinterpret_cast<const char*>(header.data()), encoded.value());
     if (datagram) {
         output.push_back('\0');
     }

@@ -11,11 +11,6 @@
 
 namespace ruvia::detail {
 
-using ::ruvia::cookie_signature_size;
-using ::ruvia::sign_cookie_value;
-using ::ruvia::verify_signed_cookie_value;
-using ::ruvia::write_cookie_signature;
-
 // Lowercase hex characters of a token: 24 random bytes, 192 bits.
 inline constexpr std::size_t secure_token_size = 48;
 

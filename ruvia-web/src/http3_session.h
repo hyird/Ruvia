@@ -219,7 +219,7 @@ enum class http3_data_write_status : std::uint8_t {
 // stream it cannot complete is reset through the session.
 class http3_buffered_response_writer final {
 public:
-    http3_buffered_response_writer(http3_session& session, response_file_io file_io) noexcept;
+    http3_buffered_response_writer(http3_session& session, response_file_io file_io);
 
     http3_buffered_response_writer(const http3_buffered_response_writer&) = delete;
     http3_buffered_response_writer& operator=(const http3_buffered_response_writer&) = delete;
@@ -421,6 +421,7 @@ private:
 
     // Connection events.
     void drain_events(bool refresh_priorities = false) noexcept;
+    void fail_connection(std::exception_ptr failure) noexcept;
     void dispatch_events(bool refresh_priorities = false);
     void start_application();
     void on_request_head(http3_request_head_event& event);
@@ -449,7 +450,7 @@ private:
 
     // Graceful drain (RFC 9114 §5.2).
     void request_drain() noexcept;
-    void begin_drain() noexcept;
+    void begin_drain();
     void arm_drain_timer() noexcept;
     void drain_timer_expired() noexcept;
     void finish_drain_if_ready() noexcept;

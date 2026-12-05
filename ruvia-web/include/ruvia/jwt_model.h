@@ -3,6 +3,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -14,12 +15,12 @@ namespace ruvia {
 template <typename claims_type>
 class jwt_claims_value final {
 public:
-    jwt_claims_value(jwt_payload payload, claims_type claims) noexcept :
+    jwt_claims_value(jwt_payload payload, claims_type claims) noexcept(std::is_nothrow_move_constructible_v<claims_type>) :
         payload_(std::move(payload)),
         claims_(std::move(claims)) {}
     jwt_claims_value(const jwt_claims_value&) = delete;
     jwt_claims_value& operator=(const jwt_claims_value&) = delete;
-    jwt_claims_value(jwt_claims_value&&) noexcept = default;
+    jwt_claims_value(jwt_claims_value&&) noexcept(std::is_nothrow_move_constructible_v<claims_type>) = default;
     jwt_claims_value& operator=(jwt_claims_value&&) = delete;
 
     [[nodiscard]] const jwt_payload& payload() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -34,7 +35,7 @@ public:
         return claims_;
     }
     const claims_type& claims() const&& = delete;
-    [[nodiscard]] claims_type take_claims() && noexcept {
+    [[nodiscard]] claims_type take_claims() && noexcept(std::is_nothrow_move_constructible_v<claims_type>) {
         return std::move(claims_);
     }
 
@@ -48,13 +49,13 @@ class jwt_claims_result final {
 public:
     using value_type = jwt_claims_value<claims_type>;
 
-    explicit jwt_claims_result(value_type value) noexcept :
+    explicit jwt_claims_result(value_type value) noexcept(std::is_nothrow_move_constructible_v<claims_type>) :
         state_(std::in_place_type<value_type>, std::move(value)) {}
     explicit jwt_claims_result(jwt_error_code code) noexcept :
         state_(std::in_place_type<jwt_error_code>, code) {}
     jwt_claims_result(const jwt_claims_result&) = delete;
     jwt_claims_result& operator=(const jwt_claims_result&) = delete;
-    jwt_claims_result(jwt_claims_result&&) noexcept = default;
+    jwt_claims_result(jwt_claims_result&&) noexcept(std::is_nothrow_move_constructible_v<claims_type>) = default;
     jwt_claims_result& operator=(jwt_claims_result&&) = delete;
 
     [[nodiscard]] bool has_value() const noexcept {
@@ -103,10 +104,10 @@ template <typename claims_type>
     requires detail::is_model<claims_type>
 [[nodiscard]] jwt_claims_result<claims_type> verify_jwt_claims(const jwt_verify_options& options) {
     auto verified = detail::verify_jwt_with_raw_payload(options);
-    if (const auto* err = std::get_if<jwt_error_code>(&verified)) {
-        return jwt_claims_result<claims_type>(*err);
+    if (!verified) {
+        return jwt_claims_result<claims_type>(verified.error());
     }
-    auto& [payload, raw_json] = std::get<0>(verified);
+    auto& [payload, raw_json] = *verified;
     auto parsed = parse_json<claims_type>(raw_json);
     if (!parsed.has_value()) {
         for (const auto& issue : parsed.error().issues()) {

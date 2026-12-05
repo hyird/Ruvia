@@ -403,7 +403,7 @@ public:
     void receive_section(std::int64_t stream_id, stream_state& stream, std::vector<http_header> fields, std::optional<http_received_status> status, bool status_invalid, bool trailers, bool stream_ended);
     void receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
-    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open) noexcept;
+    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open);
 
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
@@ -434,7 +434,7 @@ public:
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
     [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length);
     [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
-    [[nodiscard]] std::variant<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
+    [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
     [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;
     [[nodiscard]] http_finish_status submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count);

@@ -238,7 +238,7 @@ namespace {
 // Shared request/response restrictions (RFC 9110 section 6.5.1): fields that
 // control framing, routing, authentication or representation interpretation.
 // Direction-specific permissions are composed below and by response policy.
-bool is_forbidden_common_trailer_name(std::string_view name, http_field_kind kind) noexcept {
+bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_field_kind kind) noexcept {
     switch (kind) {
         case http_field_kind::host:
         case http_field_kind::content_length:
@@ -297,7 +297,7 @@ bool is_forbidden_common_trailer_name(std::string_view name, http_field_kind kin
 
 bool is_forbidden_http_request_trailer_name(std::string_view name) noexcept {
     const auto kind = classify_http_field(name);
-    if (is_forbidden_common_trailer_name(name, kind)) {
+    if (is_forbidden_trailer_name_in_either_direction(name, kind)) {
         return true;
     }
     return kind == http_field_kind::access_control_request_headers || kind == http_field_kind::access_control_request_method || kind == http_field_kind::origin || http_ascii_equals_ignore_case(name, "Accept-Ranges");
@@ -313,7 +313,7 @@ bool is_forbidden_response_trailer_name(std::string_view name) noexcept {
         return true;
     }
 
-    if (is_forbidden_common_trailer_name(name, classify_http_field(name))) {
+    if (is_forbidden_trailer_name_in_either_direction(name, classify_http_field(name))) {
         return true;
     }
 

@@ -559,9 +559,8 @@ TEST(Ruvia, http1_streaming_head_preserves_coding_before_following_encoded_get) 
             EXPECT_EQ(response_body(*get), std::string_view(small_body));
         } else {
             const auto decoded = ruvia::decode_http_content(std::array{coding}, response_body(*get), {.max_decoded_bytes_ = small_body.size()});
-            const auto* body = std::get_if<std::string>(&decoded);
-            ASSERT_NE(body, nullptr);
-            EXPECT_EQ(*body, small_body);
+            ASSERT_TRUE(decoded.has_value());
+            EXPECT_EQ(*decoded, small_body);
         }
     }
     server.finish();
@@ -607,9 +606,8 @@ TEST(Ruvia, http1_compressed_stream_peer_reset_allows_following_response) {
     ASSERT_TRUE(response.has_value());
     EXPECT_TRUE(has_field(head_fields(*response), "content-encoding: gzip"));
     const auto decoded = ruvia::decode_http_content(std::array{ruvia::http_content_coding::gzip}, response_body(*response), {.max_decoded_bytes_ = small_body.size()});
-    const auto* body = std::get_if<std::string>(&decoded);
-    ASSERT_NE(body, nullptr);
-    EXPECT_EQ(*body, small_body);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(*decoded, small_body);
     server.finish();
     EXPECT_EQ(ruvia::app().stats().connection_failures_, failures_before);
 }
@@ -740,8 +738,7 @@ TEST(Ruvia, http1_compression_encodes_small_bodies_when_identity_is_refused) {
     EXPECT_TRUE(refused.starts_with("HTTP/1.1 200 "));
     EXPECT_TRUE(has_field(head_fields(refused), "content-encoding: gzip"));
     const auto decoded = ruvia::decode_http_content(std::array{ruvia::http_content_coding::gzip}, response_body(refused), {.max_decoded_bytes_ = 64});
-    const auto* plain = std::get_if<std::string>(&decoded);
-    EXPECT_TRUE(plain != nullptr && std::string_view(*plain) == "hello");
+    EXPECT_TRUE(decoded.has_value() && std::string_view(*decoded) == "hello");
 
     // With identity acceptable, the size threshold still keeps it identity.
     const auto accepted = fetch_response(server.endpoint(), get_request("/compression-tiny", "Accept-Encoding: gzip\r\n")).value_or(std::string{});

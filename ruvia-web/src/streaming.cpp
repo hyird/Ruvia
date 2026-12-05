@@ -16,7 +16,6 @@
 #include "connection_lifecycle.h"
 #include "context_access.h"
 #include "inline_storage.h"
-#include "io_operation.h"
 #include "route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -28,6 +27,8 @@
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -41,15 +42,15 @@ constexpr const char* response_stream_lane_in_progress = "response stream output
 struct response_stream_output final {
     void* target_;
     bool& active_;
-    ruvia::detail::operation_interrupt_source& interrupts_;
+    ruvia::operation_interrupt_source& interrupts_;
     const ruvia::worker_ref& worker_;
     ruvia::context* context_;
 };
 
 template <typename operation_type>
 auto run_response_stream_output(response_stream_output output, ruvia::operation_options operation, const char* operation_name, operation_type start) -> decltype(start()) {
-    auto lease = ruvia::detail::claim_operation_lane(output.active_, response_stream_lane_in_progress);
-    ruvia::detail::operation_interrupt interrupt(output.interrupts_, output.worker_, operation, output.context_, &ruvia::detail::context_access::reset_interrupted_request, operation_name);
+    auto lease = ruvia::claim_operation_lane(output.active_, response_stream_lane_in_progress);
+    ruvia::operation_interrupt interrupt(output.interrupts_, output.worker_, operation, output.context_, &ruvia::detail::context_access::reset_interrupted_request, operation_name);
     try {
         if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
             co_await start();
@@ -118,7 +119,7 @@ namespace {
 
 template <typename view_type>
 task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::span<const std::byte>>>(operation_options)> read, bool& read_active, operation_options operation) {
-    auto lease = detail::claim_operation_lane(read_active, "request body read is already in progress");
+    auto lease = ruvia::claim_operation_lane(read_active, "request body read is already in progress");
     const auto chunk = co_await read(std::move(operation));
     if (!chunk) {
         co_return std::nullopt;
@@ -256,7 +257,7 @@ void multipart_reader::expire_capability() noexcept {
 }
 
 task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation_options operation) {
-    auto lease = detail::claim_operation_lane(read_active_, "multipart body read is already in progress");
+    auto lease = ruvia::claim_operation_lane(read_active_, "multipart body read is already in progress");
     if (std::holds_alternative<finished_state_type>(state_)) {
         co_return std::nullopt;
     }
@@ -268,9 +269,16 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     }
 
     if (operation.stop_token_.stop_requested()) {
-        detail::operation_interrupt::throw_cause(detail::operation_interrupt_cause::cancelled, "multipart body read");
+        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "multipart body read");
     }
-    const detail::operation_steps steps(std::move(operation));
+    const ruvia::operation_steps steps(std::move(operation));
+    const auto next_step = [&steps] {
+        auto step = steps.try_next();
+        if (!step.has_value()) {
+            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "multipart body read");
+        }
+        return std::move(*step);
+    };
     read_guard_type read_guard_value(*this);
     try {
         for (;;) {
@@ -280,14 +288,14 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
                 co_return *part;
             }
             if (result_value.holds<decode_complete>()) {
-                while (co_await get_body_reader().read(steps.next("multipart body read"))) {
+                while (co_await get_body_reader().read(next_step())) {
                 }
                 state_.emplace<finished_state_type>();
                 read_guard_value.commit();
                 co_return std::nullopt;
             }
             if (result_value.holds<decode_need_input>()) {
-                auto chunk = co_await get_body_reader().read(steps.next("multipart body read"));
+                auto chunk = co_await get_body_reader().read(next_step());
                 if (!chunk) {
                     std::get<receiving_state_type>(state_).parser_.finish_input();
                 } else {

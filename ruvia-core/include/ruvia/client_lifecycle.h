@@ -12,6 +12,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
@@ -217,6 +218,7 @@ private:
         }
         (void)begin_close();
         stop_.request_stop();
+        static_assert(noexcept(owner_.backend().close_now()));
         owner_.backend().close_now();
         if (close_started_ || close_complete_) {
             return;
@@ -246,8 +248,11 @@ private:
         try {
             co_await operations_.close_and_join();
         } catch (...) {
+            auto second = std::current_exception();
             if (failure == nullptr) {
-                failure = std::current_exception();
+                failure = std::move(second);
+            } else if (!equivalent_failures(second, failure)) {
+                report_unhandled_failure("client operation scope close", std::move(second));
             }
         }
         if (failure != nullptr) {
@@ -256,7 +261,7 @@ private:
     }
 
     void finish_close(std::exception_ptr failure) noexcept {
-        if (!close_started_ || close_complete_ || connecting_ || operations_.has_pending_operations()) {
+        if (!worker_.is_current() || !close_started_ || close_complete_ || connecting_ || operations_.has_pending_operations()) {
             std::terminate();
         }
         phase_.store(client_phase::closed, std::memory_order_release);

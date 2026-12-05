@@ -58,64 +58,58 @@ TEST(Ruvia, multipart_boundary_value_enforces_rfc2046_grammar) {
 // value consumed by buffered and streaming parsers.
 TEST(Ruvia, multipart_boundary_from_content_type) {
     const auto plain = ruvia::parse_multipart_boundary("multipart/form-data; boundary=abc123");
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&plain) != nullptr);
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary_error>(&plain) == nullptr);
-    EXPECT_EQ(std::get<ruvia::multipart_boundary>(plain).value(), std::string_view("abc123"));
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_EQ(plain->value(), std::string_view("abc123"));
 
     const auto quoted = ruvia::parse_multipart_boundary(R"(multipart/form-data; boundary="a b")");
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&quoted) != nullptr);
-    EXPECT_EQ(std::get<ruvia::multipart_boundary>(quoted).value(), std::string_view("a b"));
+    ASSERT_TRUE(quoted.has_value());
+    EXPECT_EQ(quoted->value(), std::string_view("a b"));
 
     const auto quoted_special = ruvia::parse_multipart_boundary(R"(multipart/form-data; boundary="a:b")");
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&quoted_special) != nullptr);
-    EXPECT_EQ(std::get<ruvia::multipart_boundary>(quoted_special).value(), std::string_view("a:b"));
+    ASSERT_TRUE(quoted_special.has_value());
+    EXPECT_EQ(quoted_special->value(), std::string_view("a:b"));
 
     const auto quoted_pair = ruvia::parse_multipart_boundary(R"(multipart/form-data; boundary="a\?b")");
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&quoted_pair) != nullptr);
-    EXPECT_EQ(std::get<ruvia::multipart_boundary>(quoted_pair).value(), std::string_view("a?b"));
+    ASSERT_TRUE(quoted_pair.has_value());
+    EXPECT_EQ(quoted_pair->value(), std::string_view("a?b"));
 
     // A different media type is not applicable to the multipart parser.
     const auto wrong_type = ruvia::parse_multipart_boundary("text/plain; boundary=abc");
-    EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&wrong_type) == nullptr);
-    const auto* wrong_type_error = std::get_if<ruvia::multipart_boundary_error>(&wrong_type);
-    EXPECT_TRUE(wrong_type_error != nullptr && *wrong_type_error == ruvia::multipart_boundary_error::not_form_data);
+    EXPECT_FALSE(wrong_type.has_value());
+    EXPECT_TRUE(!wrong_type && wrong_type.error() == ruvia::multipart_boundary_error::not_form_data);
 
     // Once multipart/form-data is declared, an invalid boundary is an HTTP
     // request failure rather than a Web-layer parsing policy decision.
     for (const std::string_view invalid : {"multipart/form-data", "multipart/form-data; charset=utf-8", "multipart/form-data; boundary=", "multipart/form-data; boundary=a:b", R"(multipart/form-data; boundary="a;b")", "multipart/form-data; boundary=one; boundary=two", "multipart/form-data; boundary=abc; charset=utf-8; CHARSET=latin1", "multipart/form-data; boundary=abc; broken", "multipart/form-data; broken; boundary=abc", "multipart/form-data; boundary =abc", "multipart/form-data; boundary= abc", "multipart/form-data; boundary=abc; charset=unquoted value", R"(multipart/form-data; boundary=abc; charset="unterminated)", "multipart/form-data; boundary=abc; =value"}) {
         const auto result_value = ruvia::parse_multipart_boundary(invalid);
-        EXPECT_TRUE(std::get_if<ruvia::multipart_boundary>(&result_value) == nullptr);
-        const auto* boundary_error = std::get_if<ruvia::multipart_boundary_error>(&result_value);
-        EXPECT_TRUE(boundary_error != nullptr && *boundary_error == ruvia::multipart_boundary_error::invalid_boundary);
-        if (boundary_error != nullptr) {
-            const auto error = ruvia::make_http_protocol_error(*boundary_error);
+        EXPECT_FALSE(result_value.has_value());
+        EXPECT_TRUE(!result_value && result_value.error() == ruvia::multipart_boundary_error::invalid_boundary);
+        if (!result_value) {
+            const auto error = ruvia::make_http_protocol_error(result_value.error());
             EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
             EXPECT_EQ(std::string_view(error.what()), std::string_view("invalid multipart boundary"));
         }
     }
 
     const auto extension = ruvia::parse_multipart_boundary(R"(multipart/form-data; charset="utf-8"; boundary=abc)");
-    const auto* extension_boundary = std::get_if<ruvia::multipart_boundary>(&extension);
-    EXPECT_TRUE(extension_boundary != nullptr);
-    if (extension_boundary != nullptr) {
-        EXPECT_EQ(extension_boundary->value(), std::string_view("abc"));
+    EXPECT_TRUE(extension.has_value());
+    if (extension) {
+        EXPECT_EQ(extension->value(), std::string_view("abc"));
     }
 }
 
 TEST(Ruvia, multipart_boundary_allows_empty_http_parameter_slots_without_relaxing_validation) {
     for (const std::string_view valid : {"multipart/form-data;;boundary=abc;", "multipart/form-data; ; boundary=abc; \t;", R"(multipart/form-data;;charset="utf-8";;boundary="a b";;)"}) {
         const auto result = ruvia::parse_multipart_boundary(valid);
-        const auto* boundary = std::get_if<ruvia::multipart_boundary>(&result);
-        EXPECT_TRUE(boundary != nullptr);
-        if (boundary != nullptr) {
+        EXPECT_TRUE(result.has_value());
+        if (result) {
             const auto expected = valid.find("a b") == std::string_view::npos ? "abc" : "a b";
-            EXPECT_EQ(boundary->value(), std::string_view(expected));
+            EXPECT_EQ(result->value(), std::string_view(expected));
         }
     }
     for (const std::string_view invalid : {"multipart/form-data; ; ;", "multipart/form-data;;boundary=;", "multipart/form-data;;boundary=abc;;BOUNDARY=abc;", "multipart/form-data;;boundary=abc;;charset=utf-8;;CHARSET=latin1;", "multipart/form-data;;boundary=abc;;broken;", "multipart/form-data;;boundary =abc;", "multipart/form-data;;boundary= abc;"}) {
         const auto result = ruvia::parse_multipart_boundary(invalid);
-        const auto* boundary_error = std::get_if<ruvia::multipart_boundary_error>(&result);
-        EXPECT_TRUE(boundary_error != nullptr && *boundary_error == ruvia::multipart_boundary_error::invalid_boundary);
+        EXPECT_TRUE(!result && result.error() == ruvia::multipart_boundary_error::invalid_boundary);
     }
 }
 
@@ -223,12 +217,11 @@ TEST(Ruvia, multipart_disposition_decodes_quoted_pairs_across_chunks) {
 
     const auto options = ruvia::multipart_parse_options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
     const auto parsed = ruvia::parse_multipart_body(wire, options);
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), names.size());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), names.size());
     for (std::size_t index = 0; index < names.size(); ++index) {
-        check_metadata((*parts)[index], index);
-        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+        check_metadata((*parsed)[index], index);
+        EXPECT_EQ((*parsed)[index].body(), bodies[index]);
     }
 
     ruvia::multipart_parser parser(options);
@@ -287,12 +280,11 @@ TEST(Ruvia, multipart_utf8_text_fields_preserve_interleaved_duplicate_names) {
 
     const auto boundary = ruvia::test::make_multipart_boundary("feedback");
     const auto parsed = ruvia::parse_multipart_body(wire, {.boundary_ = boundary});
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), fields.size());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), fields.size());
     for (std::size_t index = 0; index < fields.size(); ++index) {
         SCOPED_TRACE(index);
-        check_part((*parts)[index], fields[index]);
+        check_part((*parsed)[index], fields[index]);
     }
 
     ruvia::multipart_parser parser({.boundary_ = boundary});
@@ -333,11 +325,10 @@ TEST(Ruvia, multipart_preserves_field_name_case) {
 
     const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("form")};
     const auto parsed = ruvia::parse_multipart_body(wire, options);
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), names.size());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), names.size());
     for (std::size_t index = 0; index < names.size(); ++index) {
-        check_part((*parts)[index], index);
+        check_part((*parsed)[index], index);
     }
 
     ruvia::multipart_parser parser(options);
@@ -427,14 +418,13 @@ TEST(Ruvia, multipart_preserves_nested_payload_and_typed_empty_part) {
     const ruvia::multipart_parse_options options{.boundary_ = ruvia::test::make_multipart_boundary("outer")};
 
     const auto buffered = ruvia::parse_multipart_body(body, options);
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), names.size());
+    ASSERT_TRUE(buffered.has_value());
+    ASSERT_EQ(buffered->size(), names.size());
     for (std::size_t index = 0; index < names.size(); ++index) {
-        EXPECT_EQ((*parts)[index].name(), names[index]);
-        EXPECT_EQ((*parts)[index].content_type(), types[index]);
-        EXPECT_FALSE((*parts)[index].has_filename());
-        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+        EXPECT_EQ((*buffered)[index].name(), names[index]);
+        EXPECT_EQ((*buffered)[index].content_type(), types[index]);
+        EXPECT_FALSE((*buffered)[index].has_filename());
+        EXPECT_EQ((*buffered)[index].body(), bodies[index]);
     }
 
     for (const std::size_t step : {std::size_t{1}, std::size_t{13}}) {
@@ -493,10 +483,9 @@ TEST(Ruvia, multipart_part_header_rejects_ambiguous_disposition_parameters) {
         body.append(invalid);
         body.append("\r\n\r\nvalue\r\n--BOUNDARY--\r\n");
         const auto parsed = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
-        const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-        EXPECT_TRUE(failure != nullptr);
-        if (failure != nullptr) {
-            const auto error = ruvia::make_http_protocol_error(*failure);
+        EXPECT_FALSE(parsed.has_value());
+        if (!parsed) {
+            const auto error = ruvia::make_http_protocol_error(parsed.error());
             EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
             EXPECT_EQ(std::string_view(error.what()), std::string_view("invalid multipart content disposition"));
         }
@@ -518,10 +507,9 @@ TEST(Ruvia, multipart_part_header_rejects_ambiguous_header_blocks) {
         body.append(invalid);
         body.append("\r\n\r\nvalue\r\n--BOUNDARY--\r\n");
         const auto parsed = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
-        const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-        EXPECT_TRUE(failure != nullptr);
-        if (failure != nullptr) {
-            const auto error = ruvia::make_http_protocol_error(*failure);
+        EXPECT_FALSE(parsed.has_value());
+        if (!parsed) {
+            const auto error = ruvia::make_http_protocol_error(parsed.error());
             EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
             EXPECT_EQ(std::string_view(error.what()), std::string_view("invalid multipart part headers"));
         }
@@ -539,7 +527,9 @@ TEST(Ruvia, multipart_complete_body_parser_returns_borrowed_part_bodies) {
         "Content-Type: text/plain\r\n\r\n"
         "file-data\r\n"
         "--BOUNDARY--\r\n";
-    const auto parts = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")}));
+    const auto parsed_parts = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
+    ASSERT_TRUE(parsed_parts.has_value());
+    const auto& parts = *parsed_parts;
     EXPECT_EQ(parts.size(), std::size_t{2});
     EXPECT_EQ(parts[0].name(), std::string_view("field"));
     EXPECT_EQ(parts[0].body(), std::string_view("value"));
@@ -560,25 +550,22 @@ TEST(Ruvia, multipart_complete_body_parser_returns_borrowed_part_bodies) {
 TEST(Ruvia, multipart_complete_body_parser_rejects_malformed_body) {
     constexpr std::string_view truncated = "--BOUNDARY\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nmissing close";
     const auto parsed = ruvia::parse_multipart_body(truncated, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
-    EXPECT_TRUE(std::get_if<std::vector<ruvia::multipart_part>>(&parsed) == nullptr);
-    const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-    EXPECT_TRUE(failure != nullptr);
-    if (failure != nullptr) {
-        const auto error = ruvia::make_http_protocol_error(*failure);
+    EXPECT_FALSE(parsed.has_value());
+    if (!parsed) {
+        const auto error = ruvia::make_http_protocol_error(parsed.error());
         EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
         EXPECT_EQ(std::string_view(error.what()), std::string_view("incomplete multipart body"));
     }
-    EXPECT_THROW((void)std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(truncated, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")})), std::bad_variant_access);
+    EXPECT_THROW((void)ruvia::parse_multipart_body(truncated, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")}).value(), tl::bad_expected_access<ruvia::multipart_parse_error>);
 }
 
 TEST(Ruvia, multipart_complete_body_parser_shares_incremental_limits) {
     std::string oversized_preamble(64 * 1024 + 1, 'x');
     std::string complete_error_message;
     const auto parsed = ruvia::parse_multipart_body(oversized_preamble, {.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
-    const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-    EXPECT_TRUE(failure != nullptr);
-    if (failure != nullptr) {
-        const auto error = ruvia::make_http_protocol_error(*failure);
+    EXPECT_FALSE(parsed.has_value());
+    if (!parsed) {
+        const auto error = ruvia::make_http_protocol_error(parsed.error());
         complete_error_message = error.what();
         EXPECT_EQ(error.status(), ruvia::http_status::content_too_large);
         EXPECT_EQ(std::string_view(error.what()), std::string_view("multipart preamble exceeds limit"));
@@ -610,11 +597,10 @@ TEST(Ruvia, multipart_complete_limits_cannot_be_bypassed_by_terminators) {
     };
     const auto check_failure = [&parse](const std::string& body, std::string_view message) {
         const auto parsed = parse(body);
-        const auto* parsed_failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-        EXPECT_TRUE(parsed_failure != nullptr);
-        if (parsed_failure != nullptr) {
-            EXPECT_EQ(ruvia::make_http_protocol_error(*parsed_failure).status(), ruvia::http_status::content_too_large);
-            EXPECT_EQ(std::string_view(ruvia::make_http_protocol_error(*parsed_failure).what()), message);
+        EXPECT_FALSE(parsed.has_value());
+        if (!parsed) {
+            EXPECT_EQ(ruvia::make_http_protocol_error(parsed.error()).status(), ruvia::http_status::content_too_large);
+            EXPECT_EQ(std::string_view(ruvia::make_http_protocol_error(parsed.error()).what()), message);
         }
 
         ruvia::multipart_parser incremental({.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
@@ -678,19 +664,18 @@ TEST(Ruvia, multipart_part_and_metadata_limits_are_cumulative) {
     }
     body += "--abc--\r\n";
 
-    const auto accepted = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_parts_ = 3, .max_metadata_bytes_ = 3 * header_value.size()}));
-    EXPECT_EQ(accepted.size(), std::size_t{3});
+    const auto accepted = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_parts_ = 3, .max_metadata_bytes_ = 3 * header_value.size()});
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(accepted->size(), std::size_t{3});
     const auto too_many = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_parts_ = 2});
-    const auto* too_many_failure = std::get_if<ruvia::multipart_parse_error>(&too_many);
-    EXPECT_TRUE(too_many_failure != nullptr);
-    if (too_many_failure != nullptr) {
-        EXPECT_EQ(ruvia::make_http_protocol_error(*too_many_failure).status(), ruvia::http_status::content_too_large);
+    EXPECT_FALSE(too_many.has_value());
+    if (!too_many) {
+        EXPECT_EQ(ruvia::make_http_protocol_error(too_many.error()).status(), ruvia::http_status::content_too_large);
     }
     const auto too_large = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_metadata_bytes_ = 3 * header_value.size() - 1});
-    const auto* too_large_failure = std::get_if<ruvia::multipart_parse_error>(&too_large);
-    EXPECT_TRUE(too_large_failure != nullptr);
-    if (too_large_failure != nullptr) {
-        EXPECT_EQ(ruvia::make_http_protocol_error(*too_large_failure).status(), ruvia::http_status::content_too_large);
+    EXPECT_FALSE(too_large.has_value());
+    if (!too_large) {
+        EXPECT_EQ(ruvia::make_http_protocol_error(too_large.error()).status(), ruvia::http_status::content_too_large);
     }
 
     ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_parts_ = 2});
@@ -717,7 +702,9 @@ TEST(Ruvia, multipart_streaming_handles_bytewise_long_syntax_and_false_delimiter
     body.append(16 * 1024, '\t');
     body += "\r\n";
 
-    const auto expected = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc")}));
+    const auto expected_result = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
+    ASSERT_TRUE(expected_result.has_value());
+    const auto& expected = *expected_result;
     EXPECT_TRUE(!expected.empty());
     ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc")});
     std::string received;
@@ -821,7 +808,9 @@ TEST(Ruvia, multipart_part_may_end_at_its_header_block) {
         "--b\r\nContent-Disposition: form-data; name=\"d\"\r\n\r\n--ax\r\n"
         "--b\r\nContent-Disposition: form-data; name=\"e\"\r\n\r\n--b--";
 
-    const auto parts = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")}));
+    const auto parsed_parts = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")});
+    ASSERT_TRUE(parsed_parts.has_value());
+    const auto& parts = *parsed_parts;
     EXPECT_EQ(parts.size(), std::size_t{4});
     if (parts.size() == 4) {
         EXPECT_EQ(parts[0].name(), std::string_view("a"));
@@ -894,11 +883,10 @@ TEST(Ruvia, multipart_preamble_quota_excludes_the_opening_delimiters_crlf) {
             wire += "Content-Disposition: form-data; name=field\r\n\r\n\r\n--form--\t ";
             wire += epilogue;
             const auto buffered = ruvia::parse_multipart_body(wire, options);
-            const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
-            ASSERT_NE(parts, nullptr);
-            ASSERT_EQ(parts->size(), std::size_t{1});
-            EXPECT_EQ(parts->front().name(), "field");
-            EXPECT_TRUE(parts->front().body().empty());
+            ASSERT_TRUE(buffered.has_value());
+            ASSERT_EQ(buffered->size(), std::size_t{1});
+            EXPECT_EQ(buffered->front().name(), "field");
+            EXPECT_TRUE(buffered->front().body().empty());
 
             const std::string_view input = wire;
             for (std::size_t opening_bytes = 0; opening_bytes <= opening.size(); ++opening_bytes) {
@@ -915,8 +903,8 @@ TEST(Ruvia, multipart_preamble_quota_excludes_the_opening_delimiters_crlf) {
                 const auto result = parser.poll();
                 const auto* part = result.get_if<ruvia::multipart_stream_part>();
                 ASSERT_NE(part, nullptr);
-                EXPECT_EQ(part->name(), parts->front().name());
-                EXPECT_EQ(part->body(), parts->front().body());
+                EXPECT_EQ(part->name(), buffered->front().name());
+                EXPECT_EQ(part->body(), buffered->front().body());
                 EXPECT_EQ(part->phase(), ruvia::multipart_chunk_phase::complete);
                 EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
             }
@@ -934,10 +922,9 @@ TEST(Ruvia, multipart_preamble_limit_counts_misleading_and_incomplete_marker_byt
             wire += "\r\n--abc\r\nContent-Disposition: form-data; name=field\r\n\r\nvalue\r\n--abc--\r\n";
         }
         const auto buffered = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
-        const auto* buffered_failure = std::get_if<ruvia::multipart_parse_error>(&buffered);
-        EXPECT_TRUE(buffered_failure != nullptr);
-        if (buffered_failure != nullptr) {
-            EXPECT_EQ(ruvia::make_http_protocol_error(*buffered_failure).status(), ruvia::http_status::content_too_large);
+        EXPECT_FALSE(buffered.has_value());
+        if (!buffered) {
+            EXPECT_EQ(ruvia::make_http_protocol_error(buffered.error()).status(), ruvia::http_status::content_too_large);
         }
 
         ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc")});
@@ -971,7 +958,9 @@ TEST(Ruvia, multipart_part_ignores_filename_star_parameter) {
         "\r\n"
         "data\r\n"
         "--b--\r\n";
-    const auto parts = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")}));
+    const auto parsed_parts = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")});
+    ASSERT_TRUE(parsed_parts.has_value());
+    const auto& parts = *parsed_parts;
     EXPECT_EQ(parts.size(), std::size_t{1});
     if (!parts.empty()) {
         EXPECT_EQ(parts[0].filename(), std::string_view("a.txt"));
@@ -986,8 +975,7 @@ TEST(Ruvia, multipart_rejects_boundary_line_that_is_not_a_delimiter) {
              std::string_view("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nX\r\n--b \rY\r\n--b--\r\n"),
          }) {
         const auto parsed = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::test::make_multipart_boundary("b")});
-        const auto* failure = std::get_if<ruvia::multipart_parse_error>(&parsed);
-        EXPECT_TRUE(failure != nullptr && std::string_view(ruvia::make_http_protocol_error(*failure).code()) == "multipart_invalid_delimiter");
+        EXPECT_TRUE(!parsed && std::string_view(ruvia::make_http_protocol_error(parsed.error()).code()) == "multipart_invalid_delimiter");
 
         ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("b")});
         parser.feed(body);
@@ -1023,22 +1011,20 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
         "This epilogue is not another part.\r\n";
     const std::string_view wire = storage;
     auto boundary = ruvia::parse_multipart_boundary(std::string(R"(multipart/form-data; boundary="form\:files")"));
-    const auto* boundary_value = std::get_if<ruvia::multipart_boundary>(&boundary);
-    ASSERT_NE(boundary_value, nullptr);
-    const ruvia::multipart_parse_options options{.boundary_ = *boundary_value};
+    ASSERT_TRUE(boundary.has_value());
+    const ruvia::multipart_parse_options options{.boundary_ = *boundary};
     constexpr std::array<std::string_view, 3> filenames{R"(report"final.txt)", "", ""};
     constexpr std::array<std::string_view, 3> bodies{"first file ends with a line break\r\n", "", "last file has no filename"};
     constexpr std::array<bool, 3> has_filenames{true, true, false};
 
     auto parsed = ruvia::parse_multipart_body(wire, options);
-    auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), bodies.size());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), bodies.size());
     for (std::size_t index = 0; index < bodies.size(); ++index) {
-        EXPECT_EQ((*parts)[index].name(), "file;list");
-        EXPECT_EQ((*parts)[index].has_filename(), has_filenames[index]);
-        EXPECT_EQ((*parts)[index].filename(), filenames[index]);
-        EXPECT_EQ((*parts)[index].body(), bodies[index]);
+        EXPECT_EQ((*parsed)[index].name(), "file;list");
+        EXPECT_EQ((*parsed)[index].has_filename(), has_filenames[index]);
+        EXPECT_EQ((*parsed)[index].filename(), filenames[index]);
+        EXPECT_EQ((*parsed)[index].body(), bodies[index]);
     }
 
     std::string receive_buffer(wire.size(), '\0');
@@ -1081,7 +1067,7 @@ TEST(Ruvia, multipart_ignores_boundary_like_preamble_and_preserves_ordered_files
     }
 
     // Unlike the part body, both escaped parameter values belong to the part.
-    const auto escaped_part = std::move(parts->front());
+    const auto escaped_part = std::move(parsed->front());
     std::ranges::fill(storage, '#');
     EXPECT_EQ(escaped_part.name(), "file;list");
     EXPECT_EQ(escaped_part.filename(), filenames.front());
@@ -1123,12 +1109,11 @@ TEST(Ruvia, multipart_preserves_payload_line_endings_between_padded_delimiters) 
             std::string wire(preamble);
             wire.append(document).append(ending);
             const auto buffered = ruvia::parse_multipart_body(wire, options);
-            const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&buffered);
-            ASSERT_NE(parts, nullptr);
-            ASSERT_EQ(parts->size(), bodies.size());
+            ASSERT_TRUE(buffered.has_value());
+            ASSERT_EQ(buffered->size(), bodies.size());
             for (std::size_t index = 0; index < bodies.size(); ++index) {
-                EXPECT_EQ((*parts)[index].name(), names[index]);
-                EXPECT_EQ((*parts)[index].body(), bodies[index]);
+                EXPECT_EQ((*buffered)[index].name(), names[index]);
+                EXPECT_EQ((*buffered)[index].body(), bodies[index]);
             }
 
             // The closing CRLF can arrive in pieces, or be absent at EOF.
@@ -1235,7 +1220,9 @@ TEST(Ruvia, multipart_part_fields_unfold_mime_continuations) {
     const std::array<std::string_view, 3> types{"text/plain", "text/plain; charset=utf-8", "application/json"};
     const std::array<std::string_view, 3> bodies{"one", "two", "three"};
 
-    auto parsed = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc")}));
+    auto parsed_result = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
+    ASSERT_TRUE(parsed_result.has_value());
+    auto parsed = std::move(*parsed_result);
     EXPECT_EQ(parsed.size(), names.size());
     for (std::size_t index = 0; index < parsed.size() && index < names.size(); ++index) {
         const auto& part = parsed[index];
@@ -1299,13 +1286,12 @@ TEST(Ruvia, multipart_part_structured_fields_allow_mime_comments) {
     wire.append("\r\n\r\nhello\r\n--abc--\r\n");
 
     const auto parsed = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
-    const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&parsed);
-    ASSERT_NE(parts, nullptr);
-    ASSERT_EQ(parts->size(), 1U);
-    EXPECT_EQ(parts->front().name(), "note");
-    EXPECT_EQ(parts->front().filename(), "hello (;world).txt");
-    EXPECT_EQ(parts->front().content_type(), content_type);
-    EXPECT_EQ(parts->front().body(), "hello");
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), 1U);
+    EXPECT_EQ(parsed->front().name(), "note");
+    EXPECT_EQ(parsed->front().filename(), "hello (;world).txt");
+    EXPECT_EQ(parsed->front().content_type(), content_type);
+    EXPECT_EQ(parsed->front().body(), "hello");
 
     ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc")});
     std::string body;
@@ -1333,13 +1319,13 @@ TEST(Ruvia, multipart_unfolding_preserves_wire_limits_and_field_validation) {
         "Content-Disposition: form-data;\r\n name=field\r\n"
         "Content-Type: text/plain;\r\n charset=utf-8\r\n\r\n";
     const std::string wire = "--abc\r\n" + headers + "value\r\n--abc--\r\n";
-    const auto accepted = std::get<std::vector<ruvia::multipart_part>>(ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_metadata_bytes_ = headers.size()}));
-    EXPECT_EQ(accepted.size(), std::size_t{1});
+    const auto accepted = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_metadata_bytes_ = headers.size()});
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(accepted->size(), std::size_t{1});
     const auto oversized = ruvia::parse_multipart_body(wire, {.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_metadata_bytes_ = headers.size() - 1});
-    const auto* oversized_failure = std::get_if<ruvia::multipart_parse_error>(&oversized);
-    EXPECT_TRUE(oversized_failure != nullptr);
-    if (oversized_failure != nullptr) {
-        EXPECT_TRUE(ruvia::make_http_protocol_error(*oversized_failure).status() == ruvia::http_status::content_too_large);
+    EXPECT_FALSE(oversized.has_value());
+    if (!oversized) {
+        EXPECT_TRUE(ruvia::make_http_protocol_error(oversized.error()).status() == ruvia::http_status::content_too_large);
     }
     ruvia::multipart_parser limited({.boundary_ = ruvia::test::make_multipart_boundary("abc"), .max_metadata_bytes_ = headers.size() - 1});
     limited.feed(wire);
@@ -1354,7 +1340,7 @@ TEST(Ruvia, multipart_unfolding_preserves_wire_limits_and_field_validation) {
     for (const std::string_view invalid : {" Content-Disposition: form-data; name=field", "Content-Disposition: form-data;\n name=field", "Content-Disposition: form-data;\r name=field", "Content-Disposition: form-data; name=field\r\n Content-Type: text/plain", "Content-Disposition: form-data; name=field\r\nContent-Disposition:\r\n form-data; name=other"}) {
         const std::string malformed = "--abc\r\n" + std::string(invalid) + "\r\n\r\nvalue\r\n--abc--\r\n";
         const auto buffered = ruvia::parse_multipart_body(malformed, {.boundary_ = ruvia::test::make_multipart_boundary("abc")});
-        EXPECT_TRUE(std::get_if<ruvia::multipart_parse_error>(&buffered) != nullptr);
+        EXPECT_FALSE(buffered.has_value());
         ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("abc")});
         parser.feed(malformed);
         parser.finish_input();
@@ -1509,26 +1495,26 @@ TEST(Ruvia, parse_error_status_mapping) {
 TEST(Ruvia, http_connect_udp_default_template_roundtrip_and_target_rejection) {
     for (const auto host : {"example.test", "192.0.2.6", "2001:db8::42"}) {
         const auto path = ruvia::format_http_connect_udp_path({.host_ = host, .port_ = 443});
-        EXPECT_TRUE((path.index() == 0));
-        const auto target = ruvia::parse_http_connect_udp_path(std::get<0>(path));
-        EXPECT_TRUE((target.index() == 0) && std::get<0>(target).host_ == host && std::get<0>(target).port_ == 443);
+        ASSERT_TRUE(path.has_value());
+        const auto target = ruvia::parse_http_connect_udp_path(*path);
+        EXPECT_TRUE(target && target->host_ == host && target->port_ == 443);
     }
-    EXPECT_TRUE((ruvia::format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).index() != 0));
-    EXPECT_TRUE((ruvia::format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).index() != 0));
-    EXPECT_TRUE((ruvia::format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).index() != 0));
-    EXPECT_TRUE((ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001:db8::42/443/").index() != 0));
-    EXPECT_TRUE((ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/host/65536/").index() != 0));
+    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).has_value());
+    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).has_value());
+    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).has_value());
+    EXPECT_FALSE(ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001:db8::42/443/").has_value());
+    EXPECT_FALSE(ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/host/65536/").has_value());
 }
 TEST(Ruvia, http_connect_udp_default_template_decodes_port_digits_before_validation) {
     const auto target = ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/");
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_connect_udp_target>(target));
-    EXPECT_EQ(std::get<0>(target).host_, "2001:db8::42");
-    EXPECT_EQ(std::get<0>(target).port_, 443);
+    ASSERT_TRUE(target.has_value());
+    EXPECT_EQ(target->host_, "2001:db8::42");
+    EXPECT_EQ(target->port_, 443);
 
     for (const auto path : {"/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/"}) {
         const auto rejected = ruvia::parse_http_connect_udp_path(path);
-        ASSERT_TRUE(std::holds_alternative<ruvia::http_connect_udp_error>(rejected));
-        EXPECT_EQ(std::get<ruvia::http_connect_udp_error>(rejected), ruvia::http_connect_udp_error::invalid_target);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::http_connect_udp_error::invalid_target);
     }
 }
 
@@ -1536,14 +1522,14 @@ TEST(Ruvia, http_connect_udp_default_template_requires_target_segments) {
     constexpr std::string_view prefix = "/.well-known/masque/udp/";
     for (std::size_t size = 0; size <= prefix.size(); ++size) {
         const auto parsed_value = ruvia::parse_http_connect_udp_path(prefix.substr(0, size));
-        EXPECT_TRUE(std::get_if<ruvia::http_connect_udp_error>(&parsed_value) != nullptr);
-        if (const auto* error = std::get_if<ruvia::http_connect_udp_error>(&parsed_value)) {
-            EXPECT_TRUE(*error == ruvia::http_connect_udp_error::invalid_path);
+        EXPECT_FALSE(parsed_value.has_value());
+        if (!parsed_value) {
+            EXPECT_TRUE(parsed_value.error() == ruvia::http_connect_udp_error::invalid_path);
         }
     }
     for (const auto path : {"/.well-known/masque/udp//", "/.well-known/masque/udp/host/", "/.well-known/masque/udp/host/443", "/.well-known/masque/udp/host/443/extra/"}) {
         const auto parsed_value = ruvia::parse_http_connect_udp_path(path);
-        EXPECT_TRUE(std::get_if<ruvia::http_connect_udp_error>(&parsed_value) != nullptr);
+        EXPECT_FALSE(parsed_value.has_value());
     }
 }
 TEST(Ruvia, http_connect_udp_upgrade_handshake_requires_capsule_negotiation) {
@@ -1569,8 +1555,8 @@ TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
     ruvia::http_datagram_session session;
     const std::string payload = "udp";
     const auto plan = session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(payload));
-    EXPECT_TRUE(plan.index() == 0);
-    std::string wire(ruvia::as_chars(std::get<0>(plan).prefix()));
+    ASSERT_TRUE(plan.has_value());
+    std::string wire(ruvia::as_chars(plan->prefix()));
     wire.append(payload);
     std::string capsule;
     struct capsule_capture final {
@@ -1589,18 +1575,18 @@ TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
     EXPECT_TRUE(status.holds<ruvia::decode_complete>());
     const auto value = std::string_view(capsule);
     const auto received = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    EXPECT_TRUE(received.index() == 0 && std::get<0>(received));
-    EXPECT_TRUE(ruvia::as_chars(*std::get<0>(received)) == payload);
+    ASSERT_TRUE(received && *received);
+    EXPECT_TRUE(ruvia::as_chars(**received) == payload);
     capsule[0] = 2;
     const auto dropped = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    EXPECT_TRUE(dropped.index() == 0 && !std::get<0>(dropped));
+    EXPECT_TRUE(dropped && !*dropped);
     const std::string too_large(65528, 'x');
-    EXPECT_TRUE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(too_large)).index() != 0);
+    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(too_large)).has_value());
     session.close_send();
     session.close_receive();
-    EXPECT_TRUE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(payload)).index() != 0);
+    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(payload)).has_value());
     const auto closed = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    EXPECT_TRUE(closed.index() == 0 && !std::get<0>(closed));
+    EXPECT_TRUE(closed && !*closed);
 }
 
 TEST(Ruvia, http_connect_udp_response_preparation_owns_required_fields_and_http1_upgrade_framing) {
@@ -1608,43 +1594,41 @@ TEST(Ruvia, http_connect_udp_response_preparation_owns_required_fields_and_http1
     response.status(ruvia::http_status::created);
     response.header("X-Proxy", "test");
     auto prepared = ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http11);
-    EXPECT_TRUE((prepared.index() == 0));
-    if (prepared.index() == 0) {
-        EXPECT_TRUE(std::get<0>(prepared).header("capsule-protocol") == "?1");
-        EXPECT_TRUE(std::get<0>(prepared).header("x-proxy") == "test");
-        EXPECT_TRUE(std::get<0>(prepared).status() == ruvia::http_status::switching_protocols);
-        const auto plan = ruvia::prepare_http1_connect_udp_response_head(std::get<0>(prepared));
-        ASSERT_TRUE(std::holds_alternative<ruvia::http1_response_head_plan>(plan));
-        ruvia::http_response_head_buffer head;
-        ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(std::get<0>(prepared), head, std::get<ruvia::http1_response_head_plan>(plan))));
-        EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 "));
-        EXPECT_TRUE(head.view().find("Connection: Upgrade\r\n") != std::string_view::npos);
-        EXPECT_TRUE(head.view().find("Content-Length:") == std::string_view::npos);
-        EXPECT_TRUE(head.view().find("Transfer-Encoding:") == std::string_view::npos);
-    }
+    ASSERT_TRUE(prepared.has_value());
+    EXPECT_EQ(prepared->header("capsule-protocol"), "?1");
+    EXPECT_EQ(prepared->header("x-proxy"), "test");
+    EXPECT_EQ(prepared->status(), ruvia::http_status::switching_protocols);
+    const auto plan = ruvia::prepare_http1_connect_udp_response_head(*prepared);
+    ASSERT_TRUE(plan.has_value());
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(ruvia::append_http1_response_head(*prepared, head, *plan).has_value());
+    EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 "));
+    EXPECT_NE(head.view().find("Connection: Upgrade\r\n"), std::string_view::npos);
+    EXPECT_EQ(head.view().find("Content-Length:"), std::string_view::npos);
+    EXPECT_EQ(head.view().find("Transfer-Encoding:"), std::string_view::npos);
     ruvia::http_response parameterized;
     parameterized.status(ruvia::http_status::ok);
     parameterized.header("Capsule-Protocol", "?1;version=1");
     auto prepared_param = ruvia::prepare_http_connect_udp_response(std::move(parameterized), ruvia::http_protocol_version::http2);
-    EXPECT_TRUE(prepared_param.index() == 0);
-    if (prepared_param.index() == 0) {
-        EXPECT_EQ(std::get<0>(prepared_param).header("capsule-protocol").value_or(""), "?1;version=1");
-    }
+    ASSERT_TRUE(prepared_param.has_value());
+    EXPECT_EQ(prepared_param->header("capsule-protocol").value_or(""), "?1;version=1");
     for (const auto field : {"Content-Length", "Transfer-Encoding", "Content-Type", "Content-Encoding", "Connection", "Upgrade", "Trailer"}) {
         ruvia::http_response invalid;
         invalid.header(field, field == std::string_view("Content-Length") ? "0" : (field == std::string_view("Content-Type") ? "application/octet-stream" : "test"));
-        EXPECT_TRUE((ruvia::prepare_http_connect_udp_response(std::move(invalid), ruvia::http_protocol_version::http11).index() != 0));
+        EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(invalid), ruvia::http_protocol_version::http11).has_value());
     }
     ruvia::http_response disabled;
     disabled.header("Capsule-Protocol", "?0");
-    EXPECT_TRUE((ruvia::prepare_http_connect_udp_response(std::move(disabled), ruvia::http_protocol_version::http11).index() != 0));
+    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(disabled), ruvia::http_protocol_version::http11).has_value());
     ruvia::http_response content;
     content.body("forbidden");
-    EXPECT_TRUE((ruvia::prepare_http_connect_udp_response(std::move(content), ruvia::http_protocol_version::http11).index() != 0));
+    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(content), ruvia::http_protocol_version::http11).has_value());
     // Only the 101 head prepare_http_connect_udp_response() produces has an HTTP/1 plan.
     ruvia::http_response unprepared;
     unprepared.status(ruvia::http_status::ok);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(ruvia::prepare_http1_connect_udp_response_head(unprepared)));
+    const auto rejected = ruvia::prepare_http1_connect_udp_response_head(unprepared);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
 }
 
 TEST(Ruvia, http_connect_udp_http1_request_preparation_generates_upgrade_without_message_content) {
@@ -1698,12 +1682,12 @@ TEST(Ruvia, http_connect_udp_http2_uses_extended_connect_without_upgrade_fields)
     ruvia::http_response response;
     response.status(ruvia::http_status::created);
     auto prepared = ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2);
-    EXPECT_TRUE(prepared.index() == 0);
-    if (prepared.index() == 0) {
-        EXPECT_TRUE(std::get<0>(prepared).status() == ruvia::http_status::created);
-        EXPECT_TRUE(std::get<0>(prepared).header("capsule-protocol") == "?1");
-        EXPECT_TRUE(!std::get<0>(prepared).header("connection").has_value());
-        EXPECT_TRUE(!std::get<0>(prepared).header("upgrade").has_value());
+    EXPECT_TRUE(prepared.has_value());
+    if (prepared) {
+        EXPECT_TRUE(prepared->status() == ruvia::http_status::created);
+        EXPECT_TRUE(prepared->header("capsule-protocol") == "?1");
+        EXPECT_TRUE(!prepared->header("connection").has_value());
+        EXPECT_TRUE(!prepared->header("upgrade").has_value());
     }
 }
 
@@ -1728,7 +1712,7 @@ TEST(Ruvia, http_connect_udp_rejects_statuses_that_cannot_start_capsule_protocol
         EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status_code(status), capsule), ruvia::http_connect_udp_status::invalid_response);
         ruvia::http_response response;
         response.status(ruvia::http_status_code(status));
-        EXPECT_TRUE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2).index() != 0);
+        EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2).has_value());
     }
 }
 
@@ -1782,7 +1766,7 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
     ruvia::http_response h2_resp;
     h2_resp.status(ruvia::http_status::ok);
     h2_resp.header("Keep-Alive", "timeout=5");
-    EXPECT_TRUE(ruvia::prepare_http_connect_udp_response(std::move(h2_resp), ruvia::http_protocol_version::http2).index() != 0);
+    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(h2_resp), ruvia::http_protocol_version::http2).has_value());
 
     // Recipient parses Upgrade = #protocol (ignoring empty elements and allowing additional tokens on requests).
     const std::array list_fields{
@@ -1915,22 +1899,26 @@ TEST(Ruvia, http_udp_datagram_context_prefix_roundtrips) {
     std::array<std::byte, 8> prefix{};
     for (const auto id : {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{16384}, (std::uint64_t{1} << 30), (std::uint64_t{1} << 62) - 1}) {
         const auto encoded = ruvia::encode_http_udp_datagram_prefix(prefix, id);
-        EXPECT_TRUE(encoded.index() == 0);
-        const auto decoded = ruvia::decode_http_udp_datagram(std::span<const std::byte>(prefix).first(std::get<0>(encoded)));
-        EXPECT_TRUE(decoded.has_value());
+        ASSERT_TRUE(encoded.has_value());
+        const auto decoded = ruvia::decode_http_udp_datagram(std::span<const std::byte>(prefix).first(*encoded));
+        ASSERT_TRUE(decoded.has_value());
         EXPECT_EQ(decoded->context_id_, id);
         EXPECT_TRUE(decoded->payload_.empty());
     }
     EXPECT_TRUE(!ruvia::decode_http_udp_datagram(ruvia::byte_view{}).has_value());
-    EXPECT_TRUE(ruvia::encode_http_udp_datagram_prefix(prefix, std::uint64_t{1} << 62).index() != 0);
+    const auto overflow = ruvia::encode_http_udp_datagram_prefix(prefix, std::uint64_t{1} << 62);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ruvia::http_capsule_codec_error::value_out_of_range);
 }
 TEST(Ruvia, http_capsule_incremental_unknown_empty_and_datagram) {
     std::array<char, 16> prefix{};
     auto count = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0x1234, 5);
-    std::string wire(prefix.data(), std::get<0>(count));
+    ASSERT_TRUE(count.has_value());
+    std::string wire(prefix.data(), *count);
     wire += "hello";
     auto empty = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0, 0);
-    wire.append(prefix.data(), std::get<0>(empty));
+    ASSERT_TRUE(empty.has_value());
+    wire.append(prefix.data(), *empty);
     ruvia::http_capsule_decoder decoder;
     capture capture_state;
     for (const char& byte : wire) {
@@ -1957,7 +1945,8 @@ TEST(Ruvia, http_capsule_incremental_unknown_empty_and_datagram) {
 TEST(Ruvia, http_capsule_decoder_state_and_reset) {
     std::array<char, 16> prefix{};
     const auto count = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0x1234, 5);
-    std::string wire(prefix.data(), std::get<0>(count));
+    ASSERT_TRUE(count.has_value());
+    std::string wire(prefix.data(), *count);
     wire += "hello";
 
     ruvia::http_capsule_decoder decoder;
@@ -1991,7 +1980,8 @@ TEST(Ruvia, http_capsule_pull_decoder_stops_at_each_capsule_and_commits_fin_afte
     std::string wire;
     for (const auto& item : std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{0x123456789ULL, "first"}, {0, ""}, {7, "last"}}}) {
         const auto encoded = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(header)), item.first, item.second.size());
-        wire.append(header.data(), std::get<0>(encoded));
+        ASSERT_TRUE(encoded.has_value());
+        wire.append(header.data(), *encoded);
         wire.append(item.second);
     }
     for (std::size_t block : {std::size_t{1}, std::size_t{3}, wire.size()}) {
@@ -2034,7 +2024,8 @@ TEST(Ruvia, http_capsule_retention_skips_dropped_capsules_beyond_the_length_limi
     std::array<char, 16> header;
     const auto append_capsule = [&](std::string& wire, std::uint64_t type, std::string_view value) {
         const auto encoded = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(header)), type, value.size());
-        wire.append(header.data(), std::get<0>(encoded));
+        ASSERT_TRUE(encoded.has_value());
+        wire.append(header.data(), *encoded);
         wire.append(value);
     };
     std::string wire;
@@ -2154,8 +2145,8 @@ TEST(Ruvia, http_udp_capsule_delivers_fragmented_empty_datagram_in_order) {
         }
         if (event.end_capsule_) {
             const auto result_value = session.receive_datagram(mode, ruvia::as_bytes(std::string_view(value)));
-            ASSERT_EQ(result_value.index(), 0u);
-            const auto& payload = std::get<0>(result_value);
+            ASSERT_TRUE(result_value.has_value());
+            const auto& payload = *result_value;
             ASSERT_TRUE(payload.has_value());
             received.emplace_back(ruvia::as_chars(*payload));
             value.clear();
@@ -2184,19 +2175,19 @@ TEST(Ruvia, http_datagram_capsule_channel_frames_opaque_payloads_and_obeys_half_
     ruvia::http_datagram_session session;
     const std::string_view opaque("\1\0\xff", 3);
     const auto plan = session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::as_bytes(opaque));
-    EXPECT_TRUE(plan.index() == 0);
-    const auto received = session.receive_datagram(ruvia::http_datagram_mode::raw, std::get<0>(plan).payload());
-    EXPECT_TRUE(received.index() == 0 && std::get<0>(received).has_value());
-    EXPECT_TRUE(ruvia::as_chars(*std::get<0>(received)) == opaque);
+    ASSERT_TRUE(plan.has_value());
+    const auto received = session.receive_datagram(ruvia::http_datagram_mode::raw, plan->payload());
+    ASSERT_TRUE(received && received->has_value());
+    EXPECT_TRUE(ruvia::as_chars(**received) == opaque);
     const auto empty = session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{});
-    EXPECT_TRUE(empty.index() == 0);
-    const auto empty_received = session.receive_datagram(ruvia::http_datagram_mode::raw, std::get<0>(empty).payload());
-    EXPECT_TRUE(empty_received.index() == 0 && std::get<0>(empty_received).has_value() && std::get<0>(empty_received)->empty());
+    ASSERT_TRUE(empty.has_value());
+    const auto empty_received = session.receive_datagram(ruvia::http_datagram_mode::raw, empty->payload());
+    EXPECT_TRUE(empty_received && empty_received->has_value() && (*empty_received)->empty());
     session.close_receive();
     const auto closed = session.receive_datagram(ruvia::http_datagram_mode::raw, ruvia::as_bytes(opaque));
-    EXPECT_TRUE(closed.index() == 0 && !std::get<0>(closed).has_value());
+    EXPECT_TRUE(closed && !closed->has_value());
     session.close_send();
-    EXPECT_TRUE(session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{}).index() != 0);
+    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{}).has_value());
 }
 
 TEST(Ruvia, http_capsule_datagram_retention_is_decided_when_the_context_id_completes) {
@@ -2323,9 +2314,8 @@ TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
                         value.append(ruvia::as_chars(event.payload_));
                         if (event.end_capsule_) {
                             const auto result = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-                            const auto* packet = std::get_if<std::optional<ruvia::byte_view>>(&result);
-                            ASSERT_TRUE(packet && packet->has_value());
-                            received.emplace_back(ruvia::as_chars(**packet));
+                            ASSERT_TRUE(result && result->has_value());
+                            received.emplace_back(ruvia::as_chars(**result));
                             value.clear();
                         }
                     };
@@ -2369,19 +2359,17 @@ TEST(Ruvia, http_udp_capsule_write_plan_roundtrips_across_length_boundaries) {
             payload[size / 2] = '\0';
         }
         const auto planned = session.prepare_datagram(mode, ruvia::as_bytes(payload));
-        const auto* plan = std::get_if<ruvia::http_datagram_write_plan>(&planned);
-        ASSERT_NE(plan, nullptr);
-        const auto prefix = plan->prefix();
-        const auto content = plan->payload();
+        ASSERT_TRUE(planned.has_value());
+        const auto prefix = planned->prefix();
+        const auto content = planned->payload();
         ruvia::http_capsule_decoder decoder;
         std::string value;
         const auto collect = [&](ruvia::http_capsule_event event) {
             value.append(ruvia::as_chars(event.payload_));
             if (event.end_capsule_) {
                 const auto result = session.receive_datagram(mode, ruvia::as_bytes(value));
-                const auto* packet = std::get_if<std::optional<ruvia::byte_view>>(&result);
-                ASSERT_TRUE(packet && packet->has_value());
-                EXPECT_EQ(ruvia::as_chars(**packet), payload);
+                ASSERT_TRUE(result && result->has_value());
+                EXPECT_EQ(ruvia::as_chars(**result), payload);
             }
         };
         for (std::size_t i = 0; i < prefix.size(); ++i) {

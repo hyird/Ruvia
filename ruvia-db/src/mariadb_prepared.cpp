@@ -27,6 +27,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_sql_scan.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
 
 namespace ruvia::detail {
 
@@ -370,6 +371,9 @@ void mariadb_statement_cache::reserve_retired(std::size_t count) {
 
 void mariadb_statement_cache::retire(MYSQL_STMT* statement) noexcept {
     if (statement != nullptr) {
+        if (retired_.size() >= retired_.capacity()) {
+            std::terminate();
+        }
         retired_.push_back(statement);
     }
 }
@@ -432,12 +436,15 @@ void mariadb_statement_cache::clear() noexcept {
         release(std::exchange(transient_stmt_, nullptr));
     }
     for (auto* retired : retired_) {
-        release(retired);
+        if (retired != nullptr) {
+            release(retired);
+        }
     }
     retired_.clear();
     transient_sql_.clear();
     statements_.clear();
     refused_.fill(0);
+    release_wide_column_buffers();
     tracked_ = false;
     all_variables_ = false;
     schema_tracked_ = false;

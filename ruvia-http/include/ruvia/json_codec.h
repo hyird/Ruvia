@@ -531,6 +531,7 @@ template <typename visitor_type>
 [[nodiscard]] bool skip_json_value(std::string_view& input, std::size_t depth) noexcept;
 
 template <typename element_budget_type>
+    requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_array(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_array_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());
@@ -538,6 +539,7 @@ template <typename element_budget_type>
 }
 
 template <typename element_budget_type>
+    requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_object(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_object_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());
@@ -545,6 +547,7 @@ template <typename element_budget_type>
 }
 
 template <typename element_budget_type>
+    requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_value(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_value_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());

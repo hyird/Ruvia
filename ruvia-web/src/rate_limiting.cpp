@@ -315,11 +315,11 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
     };
 }
 
-[[nodiscard]] std::optional<rate_limit_rejection> rejection_for(const rate_limit_decision& decision) noexcept {
+[[nodiscard]] std::optional<rate_limit_decision> rejection_for(const rate_limit_decision& decision) noexcept {
     if (decision.allowed()) {
         return std::nullopt;
     }
-    return rate_limit_rejection(decision.retry_after_ms(), decision.reset_after_ms(), decision.limit());
+    return decision;
 }
 }  // namespace
 
@@ -356,11 +356,11 @@ void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
     }
 }
 
-std::optional<rate_limit_rejection> rate_limiter::allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept {
+std::optional<rate_limit_decision> rate_limiter::allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept {
     return rejection_for(decide_default(remote_address, now, false));
 }
 
-std::optional<rate_limit_rejection> rate_limiter::allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+std::optional<rate_limit_decision> rate_limiter::allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
     return rejection_for(decide_rule({.route_ = route_scope == 0 ? fallback_route_scope : route_scope, .rule_ = reinterpret_cast<std::uintptr_t>(rule_declaration)}, remote_address, rule, now, false));
 }
 
@@ -403,7 +403,7 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
 
 namespace {
 
-[[nodiscard]] std::optional<rate_limit_rejection> decide_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
+[[nodiscard]] std::optional<rate_limit_decision> decide_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
     auto* limiter = context_access::rate_limiter(context_value);
     if (limiter == nullptr) {
         return std::nullopt;
@@ -420,34 +420,10 @@ void set_unsigned_header(http_response& response, std::string_view name, std::ui
     response.header(name, format_decimal(buffer, value));
 }
 
-// Rounds up in the unsigned millisecond domain, where every delay the limiter
-// reports fits: a client waiting the whole seconds named must not arrive
-// before the millisecond the limiter computed.
-[[nodiscard]] std::uint64_t whole_seconds_after(std::uint64_t delay_ms) noexcept {
-    return delay_ms / 1000 + (delay_ms % 1000 == 0 ? 0 : 1);
-}
-
 }  // namespace
 
 http_error_info rate_limit_rejection_error() noexcept {
     return http_error_info({.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"});
-}
-
-// Remaining is 0 because the refusal itself shows the estimate has no room.
-// Retry-After names when the estimate admits the next request; Reset names
-// when it has drained to zero and the whole limit is available again.
-void apply_rate_limit_rejection_headers(http_response& response, const rate_limit_rejection& rejection) {
-    const bool is_too_many_requests = response.status() == http_status::too_many_requests;
-    response.reserve_headers(response.headers().size() + (is_too_many_requests ? 5U : 4U));
-    if (is_too_many_requests) {
-        // RFC 6585 section 4 forbids storage of 429 responses. Do not let
-        // freshness directives from a custom error handler opt into storage.
-        response.header("Cache-Control", "no-store");
-    }
-    set_unsigned_header(response, "Retry-After", whole_seconds_after(rejection.retry_after_ms()));
-    set_unsigned_header(response, "X-RateLimit-Limit", rejection.max_requests());
-    response.header("X-RateLimit-Remaining", "0");
-    set_unsigned_header(response, "X-RateLimit-Reset", whole_seconds_after(rejection.reset_after_ms()));
 }
 
 void enforce_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) {
@@ -468,8 +444,17 @@ std::string_view format_rate_limit_address_key(std::string_view address, std::sp
     return detail::rate_limit_key_for(address, buffer);
 }
 
+// A refusal reports Remaining 0: the refusal itself shows the estimate has no
+// room. Retry-After names when the estimate admits the next request; Reset
+// names when it has drained to zero and the whole limit is available again.
 void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision) {
-    response.reserve_headers(response.headers().size() + (decision.allowed() ? 3U : 4U));
+    // RFC 6585 section 4 forbids storage of 429 responses. Do not let
+    // freshness directives from a custom error handler opt into storage.
+    const bool forbid_storage = !decision.allowed() && response.status() == http_status::too_many_requests;
+    response.reserve_headers(response.headers().size() + (decision.allowed() ? 3U : 4U) + (forbid_storage ? 1U : 0U));
+    if (forbid_storage) {
+        response.header("Cache-Control", "no-store");
+    }
     if (!decision.allowed()) {
         detail::set_unsigned_header(response, "Retry-After", decision.retry_after_seconds());
     }

@@ -365,8 +365,8 @@ TEST(RuviaHttpPublicApi, content_codec_budget_and_callbacks_release_all_native_m
         EXPECT_THROW((void)ruvia::http_content_decoder(coding, {.max_decoded_bytes_ = plain.size(), .memory_ = &exhausted}), std::bad_alloc);
         EXPECT_EQ(exhausted.live_bytes(), 0U);
         const auto buffered = decode_http_content(coding, *wire, {.max_decoded_bytes_ = plain.size(), .memory_ = &memory});
-        ASSERT_TRUE(std::holds_alternative<std::string>(buffered));
-        EXPECT_EQ(std::get<std::string>(buffered), plain);
+        ASSERT_TRUE(buffered.has_value());
+        EXPECT_EQ(*buffered, plain);
         EXPECT_EQ(memory.live_bytes(), 0U);
     }
 }
@@ -632,14 +632,14 @@ TEST(Ruvia, http_content_coding_field_bounds_the_coding_stack) {
     // identity stages transform nothing but still observe the decoded limit.
     constexpr std::array identity_stack{http_content_coding::identity, http_content_coding::identity};
     const auto identity = decode_http_content(identity_stack, "plain", {.max_decoded_bytes_ = 5});
-    EXPECT_TRUE(std::holds_alternative<std::string>(identity));
-    if (const auto* decoded = std::get_if<std::string>(&identity)) {
-        EXPECT_EQ(std::string_view(*decoded), std::string_view("plain"));
+    EXPECT_TRUE(identity.has_value());
+    if (identity) {
+        EXPECT_EQ(std::string_view(*identity), std::string_view("plain"));
     }
     const auto oversized_identity = decode_http_content(identity_stack, "plain", {.max_decoded_bytes_ = 4});
-    EXPECT_TRUE(std::holds_alternative<http_content_decode_error>(oversized_identity));
-    if (const auto* failure = std::get_if<http_content_decode_error>(&oversized_identity)) {
-        EXPECT_TRUE(*failure == ruvia::http_content_decode_error::decoded_size_exceeded);
+    EXPECT_FALSE(oversized_identity.has_value());
+    if (!oversized_identity) {
+        EXPECT_TRUE(oversized_identity.error() == ruvia::http_content_decode_error::decoded_size_exceeded);
     }
 }
 
@@ -841,9 +841,9 @@ TEST(Ruvia, http_content_decode_accepts_empty_encoded_input_as_empty_content) {
 
     constexpr std::array codings{http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd};
     auto stacked = decode_http_content(codings, {}, {.max_decoded_bytes_ = 0});
-    EXPECT_TRUE(std::holds_alternative<std::string>(stacked));
-    if (const auto* content = std::get_if<std::string>(&stacked)) {
-        EXPECT_TRUE(content->empty());
+    EXPECT_TRUE(stacked.has_value());
+    if (stacked) {
+        EXPECT_TRUE(stacked->empty());
     }
 }
 
@@ -858,9 +858,9 @@ TEST(Ruvia, http_content_decode_zero_cap_allows_only_empty_content) {
     };
     for (const auto& test : empty_cases) {
         auto result_value = decode_http_content(std::array{test.coding_}, test.encoded_, {.max_decoded_bytes_ = 0});
-        EXPECT_TRUE(std::holds_alternative<std::string>(result_value));
-        if (const auto* content = std::get_if<std::string>(&result_value)) {
-            EXPECT_TRUE(content->empty());
+        EXPECT_TRUE(result_value.has_value());
+        if (result_value) {
+            EXPECT_TRUE(result_value->empty());
         }
     }
     EXPECT_TRUE(decode_error(http_content_coding::gzip, gzip_compress("x"), 0) == http_content_decode_error::decoded_size_exceeded);
@@ -1123,7 +1123,7 @@ TEST(RuviaHttpPublicApi, weighted_response_coding_publishes_the_selected_represe
     const auto write_plan = ruvia::plan_buffered_http_response_write(request.known_method(), response);
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, parsed_request.state_.connection_plan());
     ruvia::http_response_head_buffer head_wire;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head_wire, head_plan)));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head_wire, head_plan).has_value());
     ASSERT_TRUE(head_plan.send_body());
     std::string wire(head_wire.view());
     wire.append(response.body());
@@ -1184,7 +1184,7 @@ TEST(Ruvia, response_coding_variants_publish_consistent_validators_and_vary) {
             const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
             const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
             ruvia::http_response_head_buffer wire;
-            ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection))));
+            ASSERT_TRUE(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, connection)).has_value());
             const auto received = parse_wire("GET", wire.view(), http1_close_policy::allow_reuse, request);
             const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
             ASSERT_NE(parsed, nullptr);
@@ -1362,7 +1362,7 @@ TEST(Ruvia, mixed_content_encoding_preserves_application_order_and_negotiates_ev
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
     const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
     ruvia::http_response_head_buffer head;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, ruvia::plan_http1_buffered_response_head(write_plan, connection))));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, ruvia::plan_http1_buffered_response_head(write_plan, connection)).has_value());
     const auto received = parse_wire("HEAD", head.view());
     const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
     ASSERT_NE(parsed, nullptr);
@@ -1459,9 +1459,9 @@ TEST(Ruvia, pooled_encoder_encode_matches_one_shot_bytes) {
                 EXPECT_TRUE(actual.has_value());
                 EXPECT_TRUE(actual.value_or(std::string()) == expected);
                 const auto decoded = decode_http_content(std::array{coding}, actual.value_or(std::string()), {.max_decoded_bytes_ = size});
-                EXPECT_TRUE(std::holds_alternative<std::string>(decoded));
-                if (const auto* content = std::get_if<std::string>(&decoded)) {
-                    EXPECT_TRUE(std::string_view(*content) == input);
+                EXPECT_TRUE(decoded.has_value());
+                if (decoded) {
+                    EXPECT_TRUE(std::string_view(*decoded) == input);
                 }
             }
         }
@@ -1497,9 +1497,9 @@ void check_encoder_alias(ruvia::http_content_coding coding) {
             EXPECT_EQ(std::string_view(output).substr(padding_offset, prefix_size - padding_offset), std::string(prefix_size - padding_offset, '#'));
 
             const auto decoded = ruvia::decode_http_content(std::array{coding}, std::string_view(output).substr(prefix_size), {.max_decoded_bytes_ = input.size()});
-            EXPECT_TRUE(std::holds_alternative<std::string>(decoded));
-            if (const auto* content = std::get_if<std::string>(&decoded)) {
-                EXPECT_EQ(std::string_view(*content), std::string_view(input));
+            EXPECT_TRUE(decoded.has_value());
+            if (decoded) {
+                EXPECT_EQ(std::string_view(*decoded), std::string_view(input));
             }
         }
     }
@@ -1567,8 +1567,8 @@ TEST(RuviaHttpPublicApi, content_decoding_reverses_brotli_and_zstd_under_fragmen
     ASSERT_EQ(field.codings().size(), 2U);
     const auto options = ruvia::http_content_decode_options{.max_decoded_bytes_ = plain.size()};
     const auto buffered = decode_http_content(field.codings(), wire, options);
-    ASSERT_TRUE(std::holds_alternative<std::string>(buffered));
-    EXPECT_EQ(std::get<std::string>(buffered), plain);
+    ASSERT_TRUE(buffered.has_value());
+    EXPECT_EQ(*buffered, plain);
 
     ruvia::http_content_decoder outer(field.codings().back(), options);
     ruvia::http_content_decoder inner_decoder(field.codings().front(), options);
@@ -2241,9 +2241,8 @@ TEST(RuviaHttpPublicApi, request_body_decodes_mixed_case_deflate_content_encodin
     ASSERT_EQ(coding.invalid(), nullptr);
     ASSERT_EQ(coding.unsupported(), nullptr);
     const auto decoded_body = decode_http_content(coding.codings(), parsed.body_, {.max_decoded_bytes_ = decoded_body_limit});
-    const auto* body = std::get_if<std::string>(&decoded_body);
-    ASSERT_NE(body, nullptr);
-    EXPECT_EQ(*body, plain);
+    ASSERT_TRUE(decoded_body.has_value());
+    EXPECT_EQ(*decoded_body, plain);
 }
 
 TEST(RuviaHttpPublicApi, request_body_decodes_brotli_wrapped_gzip_members_across_utf8_boundary) {
@@ -2270,9 +2269,8 @@ TEST(RuviaHttpPublicApi, request_body_decodes_brotli_wrapped_gzip_members_across
     ASSERT_EQ(coding.invalid(), nullptr);
     ASSERT_EQ(coding.unsupported(), nullptr);
     const auto decoded_body = decode_http_content(coding.codings(), parsed.body_, {.max_decoded_bytes_ = decoded_body_limit});
-    const auto* body = std::get_if<std::string>(&decoded_body);
-    ASSERT_NE(body, nullptr);
-    EXPECT_EQ(*body, plain);
+    ASSERT_TRUE(decoded_body.has_value());
+    EXPECT_EQ(*decoded_body, plain);
 }
 
 TEST(Ruvia, request_body_gzip_bomb_rejected) {
@@ -2316,10 +2314,9 @@ TEST(Ruvia, http_request_content_decode_errors_own_protocol_failure_status) {
     constexpr std::array invalid_coding{static_cast<http_content_coding>(255)};
     const auto check_protocol_error = [&](std::span<const http_content_coding> codings, std::string_view body, std::size_t max_bytes, ruvia::http_status_code expected_status) {
         const auto result_value = decode_http_content(codings, body, {.max_decoded_bytes_ = max_bytes});
-        const auto* failure = std::get_if<http_content_decode_error>(&result_value);
-        EXPECT_TRUE(failure != nullptr);
-        if (failure != nullptr) {
-            EXPECT_EQ(ruvia::make_http_protocol_error(*failure, ruvia::http_coding_field::content_encoding).status(), expected_status);
+        EXPECT_FALSE(result_value.has_value());
+        if (!result_value) {
+            EXPECT_EQ(ruvia::make_http_protocol_error(result_value.error(), ruvia::http_coding_field::content_encoding).status(), expected_status);
         }
     };
     check_protocol_error(gzip, "not-gzip", 1024, ruvia::http_status::bad_request);

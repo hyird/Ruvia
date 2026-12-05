@@ -145,7 +145,7 @@ inline void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbac
 }
 
 [[nodiscard]] inline quic_cid to_quic_cid(const ngtcp2_cid& cid) noexcept {
-    return quic_cid::try_from_bytes(byte_view(reinterpret_cast<const std::byte*>(cid.data), cid.datalen)).value_or(quic_cid{});
+    return quic_cid::try_from_value(byte_view(reinterpret_cast<const std::byte*>(cid.data), cid.datalen)).value_or(quic_cid{});
 }
 
 [[nodiscard]] inline http3_quic_path make_quic_path(const asio::ip::udp::endpoint& local, const asio::ip::udp::endpoint& remote, std::uintptr_t user_data = 0) noexcept {

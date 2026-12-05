@@ -103,56 +103,56 @@ struct http2_session_callbacks final {
         }
     }
 
-    static int on_begin_frame(nghttp2_session*, const nghttp2_frame_hd* header, void* user_data) {
+    static int on_begin_frame(nghttp2_session*, const nghttp2_frame_hd* header, void* user_data) noexcept {
         return guard(user_data, [header](http2_engine& connection) {
             return connection.on_begin_frame(*header);
         });
     }
-    static int on_begin_headers(nghttp2_session*, const nghttp2_frame* frame, void* user_data) {
+    static int on_begin_headers(nghttp2_session*, const nghttp2_frame* frame, void* user_data) noexcept {
         return guard(user_data, [frame](http2_engine& connection) {
             return connection.on_begin_headers(*frame);
         });
     }
-    static int on_header(nghttp2_session*, const nghttp2_frame* frame, nghttp2_rcbuf* name, nghttp2_rcbuf* value, std::uint8_t, void* user_data) {
+    static int on_header(nghttp2_session*, const nghttp2_frame* frame, nghttp2_rcbuf* name, nghttp2_rcbuf* value, std::uint8_t, void* user_data) noexcept {
         return guard(user_data, [frame, name, value](http2_engine& connection) {
             const auto name_buffer = nghttp2_rcbuf_get_buf(name);
             const auto value_buffer = nghttp2_rcbuf_get_buf(value);
             return connection.on_header(*frame, bytes_view(name_buffer.base, name_buffer.len), bytes_view(value_buffer.base, value_buffer.len));
         });
     }
-    static int on_frame_recv(nghttp2_session*, const nghttp2_frame* frame, void* user_data) {
+    static int on_frame_recv(nghttp2_session*, const nghttp2_frame* frame, void* user_data) noexcept {
         return guard(user_data, [frame](http2_engine& connection) {
             return connection.on_frame_recv(*frame);
         });
     }
-    static int on_data_chunk_recv(nghttp2_session*, std::uint8_t flags, std::int32_t stream_id, const std::uint8_t* data, std::size_t length, void* user_data) {
+    static int on_data_chunk_recv(nghttp2_session*, std::uint8_t flags, std::int32_t stream_id, const std::uint8_t* data, std::size_t length, void* user_data) noexcept {
         return guard(user_data, [=](http2_engine& connection) {
             return connection.on_data_chunk_recv(flags, static_cast<std::uint32_t>(stream_id), bytes_view(data, length));
         });
     }
-    static int on_stream_close(nghttp2_session*, std::int32_t stream_id, std::uint32_t error_code, void* user_data) {
+    static int on_stream_close(nghttp2_session*, std::int32_t stream_id, std::uint32_t error_code, void* user_data) noexcept {
         return guard(user_data, [=](http2_engine& connection) {
             return connection.on_stream_close(static_cast<std::uint32_t>(stream_id), error_code);
         });
     }
-    static int before_frame_send(nghttp2_session*, const nghttp2_frame* frame, void* user_data) {
+    static int before_frame_send(nghttp2_session*, const nghttp2_frame* frame, void* user_data) noexcept {
         return guard(user_data, [frame](http2_engine& connection) {
             return connection.before_frame_send(*frame);
         });
     }
-    static int on_frame_send(nghttp2_session*, const nghttp2_frame* frame, void* user_data) {
+    static int on_frame_send(nghttp2_session*, const nghttp2_frame* frame, void* user_data) noexcept {
         return guard(user_data, [frame](http2_engine& connection) {
             return connection.on_frame_send(*frame);
         });
     }
     // NO_COPY DATA (see read_outbound_data): the frame is complete in output_
     // on return, so nghttp2 keeps draining within the same mem_send2 call.
-    static int send_data(nghttp2_session*, nghttp2_frame* frame, const std::uint8_t* header, std::size_t length, nghttp2_data_source* source, void* user_data) {
+    static int send_data(nghttp2_session*, nghttp2_frame* frame, const std::uint8_t* header, std::size_t length, nghttp2_data_source* source, void* user_data) noexcept {
         return guard(user_data, [=](http2_engine& connection) {
             return connection.append_data_frame(*frame, bytes_view(header, http2_frame_header_bytes), length, *source);
         });
     }
-    static int on_extension_chunk(nghttp2_session*, const nghttp2_frame_hd* header, const std::uint8_t* data, std::size_t length, void* user_data) {
+    static int on_extension_chunk(nghttp2_session*, const nghttp2_frame_hd* header, const std::uint8_t* data, std::size_t length, void* user_data) noexcept {
         return guard(user_data, [=](http2_engine& connection) {
             return connection.on_extension_chunk(*header, bytes_view(data, length));
         });
@@ -831,8 +831,8 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
             return;
         }
         auto advertisement = decode_http_origin_advertisement(payload);
-        if (advertisement.index() == 0) {
-            publish_event(http2_queued_event(std::move(std::get<0>(advertisement))));
+        if (advertisement) {
+            publish_event(http2_queued_event(std::move(*advertisement)));
         }
         return;
     }
@@ -845,8 +845,8 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
         }
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
-    if (advertisement.index() == 0) {
-        publish_event(http2_queued_event(std::move(std::get<0>(advertisement))));
+    if (advertisement) {
+        publish_event(http2_queued_event(std::move(*advertisement)));
     }
 }
 
@@ -861,10 +861,10 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         return;
     }
     const auto parsed = parse_http_priority(bytes_view(update.field_value, update.field_value_len));
-    if (parsed.index() != 0) {
+    if (!parsed) {
         return;  // A malformed Priority field does not prioritize a stream.
     }
-    const auto fields = std::get<0>(parsed);
+    const auto fields = *parsed;
     auto* stream = streams_.find(id);
     const bool idle = stream == nullptr && (id & 1U) != 0 && id > highest_peer_stream_id_;
     if (stream != nullptr) {
@@ -1104,7 +1104,7 @@ http_submit_status http2_engine::submit_priority_update(std::uint32_t stream_id,
     }
     std::array<char, 32> encoded{};
     const auto size = encode_http_priority(encoded, fields_value);
-    if (size.index() != 0) {
+    if (!size) {
         return http_submit_status::invalid_message;
     }
     // nghttp2 sends PRIORITY_UPDATE only to a peer that advertised
@@ -1112,7 +1112,7 @@ http_submit_status http2_engine::submit_priority_update(std::uint32_t stream_id,
     if (peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) == 0) {
         return http_submit_status::peer_capability_unavailable;
     }
-    check_nghttp2(nghttp2_submit_priority_update(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), std::get<0>(size)));
+    check_nghttp2(nghttp2_submit_priority_update(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), *size));
     flush_session();
     return http_submit_status::accepted;
 }
@@ -1189,6 +1189,9 @@ void http2_engine::return_received_data(std::uint32_t stream_id, std::uint32_t b
     } catch (...) {
         if (auto* stream = streams_.find(stream_id)) {
             (void)stream->take_window_debt(bytes);
+        }
+        if (local_connection_state_.fatal_failure() == nullptr) {
+            fail_connection(http2_error_code::internal_error);
         }
     }
     retire_stream_if_complete(stream_id);

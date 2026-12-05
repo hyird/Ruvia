@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 #include <system_error>
 
@@ -61,12 +60,5 @@ inline void close_socket(asio::ip::tcp::socket& socket) noexcept {
 // Parse a complete textual IP address, rejecting embedded NUL bytes, bracketed
 // forms, ports, and partial or padded IPv4 octets.
 [[nodiscard]] std::optional<asio::ip::address> try_parse_asio_ip_address(std::string_view text) noexcept;
-
-[[nodiscard]] inline asio::ip::address parse_asio_ip_address(std::string_view text) {
-    if (const auto parsed = try_parse_asio_ip_address(text)) {
-        return *parsed;
-    }
-    throw std::invalid_argument("invalid IP address literal");
-}
 
 }  // namespace ruvia

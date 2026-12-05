@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@ struct named_capability_definition final {
 // Replaces the definition registered under replacement.alias_ in place, so
 // existing aliases preserve registration order, or appends a new alias.
 template <typename definition_type>
+    requires std::is_nothrow_move_constructible_v<definition_type>
 void upsert_named_capability_definition(std::vector<definition_type>& definitions, definition_type&& replacement, std::optional<definition_type>& retired) {
     const std::string_view alias = replacement.alias_;
     for (auto& definition : definitions) {

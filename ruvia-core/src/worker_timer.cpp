@@ -187,12 +187,12 @@ sleep_status sleep_operation::await_resume() const noexcept {
 }
 
 // A non-positive duration is a target that has already passed.
-sleep_operation sleep_for(const worker_ref& worker_value, timeout_duration duration, stop_token stop_token_value) {
+sleep_operation sleep_for(const worker_ref& worker_value, timeout_duration duration, stop_token stop_token_value) noexcept {
     auto target = operation_timeout::try_from_value(duration).value_or(operation_timeout(std::chrono::steady_clock::time_point::min()));
     return sleep_operation(worker_value, target, std::move(stop_token_value));
 }
 
-sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value) {
+sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value) noexcept {
     return sleep_operation(worker_value, operation_timeout(deadline), std::move(stop_token_value));
 }
 }  // namespace ruvia
@@ -540,8 +540,10 @@ void worker_dispatcher::fire_timers() {
     try {
         arm_timer();
     } catch (...) {
-        fail_timers("worker timer re-arm", std::current_exception());
-        if (!failure) {
+        if (failure) {
+            fail_timers("worker timer re-arm", std::current_exception());
+        } else {
+            stop_timers();
             throw;
         }
     }

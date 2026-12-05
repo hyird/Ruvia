@@ -597,7 +597,7 @@ public:
     }
     const db_query& query() const&& = delete;
     [[nodiscard]] db_query take_query() && noexcept {
-        return std::exchange(query_, {});
+        return std::move(query_);
     }
     db_query take_query() & = delete;
     [[nodiscard]] std::span<const std::string> columns() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -756,7 +756,7 @@ struct db_map_exists final {
         if (rows.size() != 1) {
             throw conversion_error(conversion_error::code_type::unexpected_row_count, "database exists did not return exactly one row");
         }
-        const auto value = rows.front()["exists"].template as<bool>();
+        const auto value = require_db_column(rows.front(), "exists").template as<bool>();
         if (!value) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "database exists column is NULL");
         }
@@ -932,7 +932,7 @@ class db_query_builder final {
 public:
     db_query_builder(const db_query_builder&) = delete;
     db_query_builder& operator=(const db_query_builder&) = delete;
-    db_query_builder(db_query_builder&&) = default;
+    db_query_builder(db_query_builder&&) noexcept = default;
     db_query_builder& operator=(db_query_builder&&) = delete;
 
     db_query_builder& select(argument_list<db_selection> field_list) {
@@ -1453,7 +1453,7 @@ class db_write_query_builder final {
 public:
     db_write_query_builder(const db_write_query_builder&) = delete;
     db_write_query_builder& operator=(const db_write_query_builder&) = delete;
-    db_write_query_builder(db_write_query_builder&&) = default;
+    db_write_query_builder(db_write_query_builder&&) noexcept = default;
     db_write_query_builder& operator=(db_write_query_builder&&) = delete;
 
     db_write_query_builder& where(const db_predicate& predicate) {

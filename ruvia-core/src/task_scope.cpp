@@ -100,7 +100,7 @@ void task_scope::request_stop() & noexcept {
     stop_source_.request_stop();
 }
 
-stop_token task_scope::token() const& {
+stop_token task_scope::token() const& noexcept {
     return stop_source_.token();
 }
 
@@ -163,13 +163,7 @@ void task_scope::resume_join_if_idle() noexcept {
     }
     auto* joining = std::get_if<task_scope_joining_type>(&lifecycle_);
     if (joining != nullptr && joining->continuation_) {
-        const auto continuation = std::exchange(joining->continuation_, {});
-        const auto resume = [continuation] {
-            continuation.resume();
-        };
-        if (!worker_.defer_completion(resume)) {
-            continuation.resume();
-        }
+        detail::worker_ref_access::resume_later_or_inline(worker_, std::exchange(joining->continuation_, {}));
     }
 }
 

@@ -439,7 +439,13 @@ inline void root_task_state<t_type>::abandon_unstarted() noexcept {
     // Retire the cold frame and publish completion before letting the loop retire.
     const auto lease = std::move(retirement_lease_);
     task_.reset();
-    completion_.complete_failure(std::make_exception_ptr(event_loop_submit_rejected(post_status::stopping)));
+    std::exception_ptr failure;
+    try {
+        failure = std::make_exception_ptr(event_loop_submit_rejected(post_status::stopping));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    completion_.complete_failure(std::move(failure));
 }
 
 // drain() destroys remaining queue closures without invoking them when

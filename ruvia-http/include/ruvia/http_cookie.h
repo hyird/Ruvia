@@ -208,7 +208,7 @@ public:
     }
 
     // output must cover size() bytes and not overlap the borrowed inputs.
-    void write(char* output) const;
+    void write(char* output) const noexcept;
 
 private:
     friend class http_response_headers;

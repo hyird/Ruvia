@@ -27,7 +27,6 @@
 #include "context_access.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
-#include "io_operation.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
@@ -45,7 +44,9 @@
 #include "ruvia/http_response.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -368,10 +369,10 @@ void write_cookie(http_response& response, const set_cookie_options& options) {
 void write_priority(http_response& response, http_priority_fields fields_value) {
     std::array<char, 12> value{};
     const auto encoded = encode_http_priority(value, fields_value);
-    if ((encoded.index() != 0)) {
+    if (!encoded) {
         throw std::invalid_argument("invalid HTTP priority parameters");
     }
-    response.header("Priority", std::string_view(value.data(), std::get<0>(encoded)));
+    response.header("Priority", std::string_view(value.data(), *encoded));
 }
 
 [[nodiscard]] bool redirect_location_contains_line_break(std::string_view location) noexcept {
@@ -964,6 +965,14 @@ void ensure_request_query(const http_request& request, detail::context_request_s
         return true;
     });
     auto& cached = cache.emplace();
+    struct query_cache_rollback final {
+        std::remove_reference_t<decltype(cache)>* slot_;
+        ~query_cache_rollback() noexcept {
+            if (slot_ != nullptr) {
+                slot_->reset();
+            }
+        }
+    } rollback{&cache};
     auto& decoded_bytes = cached.decoded_bytes();
     decoded_bytes.resize(decoded_capacity);
     std::size_t cursor = 0;
@@ -984,6 +993,7 @@ void ensure_request_query(const http_request& request, detail::context_request_s
         detail::request_name_value_list_access::push_back(query, http_header_view{name, decoded_value});
         return true;
     });
+    rollback.slot_ = nullptr;
 }
 
 // Counts encoded captures only; decoding validates them once, in ensure_route_params.
@@ -1058,13 +1068,13 @@ void ensure_route_params(const std::string_view* param_names, const std::string_
 
 [[nodiscard]] multipart_boundary get_multipart_boundary(const http_request& request) {
     const auto boundary = parse_multipart_boundary(request.header("Content-Type").value_or(std::string_view{}));
-    if (const auto* parsed = std::get_if<multipart_boundary>(&boundary)) {
-        return *parsed;
+    if (boundary) {
+        return *boundary;
     }
     // Another media type is refused like the other typed body readers do, as
     // an http_error; its status, code and message come from the one mapping.
-    const auto error = make_http_protocol_error(std::get<multipart_boundary_error>(boundary));
-    if (std::get<multipart_boundary_error>(boundary) == multipart_boundary_error::not_form_data) {
+    const auto error = make_http_protocol_error(boundary.error());
+    if (boundary.error() == multipart_boundary_error::not_form_data) {
         throw http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()});
     }
     throw error;
@@ -1089,10 +1099,10 @@ inline constexpr std::size_t inline_request_decode_bytes = 64 * 1024;
 
 void require_request_body_read(const operation_deadline& deadline, const stop_token& stop) {
     if (stop.stop_requested()) {
-        detail::operation_interrupt::throw_cause(detail::operation_interrupt_cause::cancelled, "request body read");
+        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
     }
     if (deadline.expired()) {
-        detail::operation_interrupt::throw_cause(detail::operation_interrupt_cause::timed_out, "request body read");
+        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
     }
 }
 
@@ -1129,16 +1139,14 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
         return std::nullopt;
     }
     auto decode_result = decode_http_content(codings, raw, {.max_decoded_bytes_ = offload ? inline_request_decode_bytes : max_decoded_bytes});
-    const auto* failure = std::get_if<http_content_decode_error>(&decode_result);
-    if (offload && failure != nullptr && *failure == http_content_decode_error::decoded_size_exceeded) {
+    if (offload && !decode_result && decode_result.error() == http_content_decode_error::decoded_size_exceeded) {
         return std::nullopt;
     }
     require_request_body_read(deadline, stop);
-    auto* decoded_content = std::get_if<std::string>(&decode_result);
-    if (decoded_content == nullptr) {
-        throw make_http_protocol_error(*failure, http_coding_field::content_encoding);
+    if (!decode_result) {
+        throw make_http_protocol_error(decode_result.error(), http_coding_field::content_encoding);
     }
-    return detail::context_access::store_decoded_body(context_value, std::move(*decoded_content));
+    return detail::context_access::store_decoded_body(context_value, std::move(*decode_result));
 }
 
 template <typename result_type>
@@ -1182,11 +1190,10 @@ task<result_type> read_request_body(const context& context_value, operation_opti
     }
     const auto max_decoded_bytes = services.max_decoded_request_body_bytes();
     bool offload = services.worker().blocking_pool() != nullptr && max_decoded_bytes > inline_request_decode_bytes;
-    std::variant<std::string, http_content_decode_error> decode_result;
+    tl::expected<std::string, http_content_decode_error> decode_result;
     if (!offload || raw.size() <= inline_request_decode_bytes) {
         decode_result = decode_http_content(codings, raw, {.max_decoded_bytes_ = offload ? inline_request_decode_bytes : max_decoded_bytes});
-        const auto* failure = std::get_if<http_content_decode_error>(&decode_result);
-        offload = offload && failure != nullptr && *failure == http_content_decode_error::decoded_size_exceeded;
+        offload = offload && !decode_result && decode_result.error() == http_content_decode_error::decoded_size_exceeded;
     }
     if (offload) {
         // The job owns every input; cancellation may retire this request while
@@ -1201,21 +1208,20 @@ task<result_type> read_request_body(const context& context_value, operation_opti
             return decode_http_content(std::span<const http_content_coding>(owned_codings.data(), coding_count), owned_raw, {.max_decoded_bytes_ = limit});
         }, linked.options());
         if (decoded.status() == blocking_status::timed_out) {
-            detail::operation_interrupt::throw_cause(detail::operation_interrupt_cause::timed_out, "request body read");
+            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
         }
         if (decoded.status() == blocking_status::cancelled) {
-            detail::operation_interrupt::throw_cause(detail::operation_interrupt_cause::cancelled, "request body read");
+            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
         }
         require_request_body_read(deadline, linked.options().stop_token_);
         decode_result = std::move(decoded).take_value();
     } else {
         require_request_body_read(deadline, operation.stop_token_);
     }
-    auto* decoded_content = std::get_if<std::string>(&decode_result);
-    if (decoded_content == nullptr) {
-        throw make_http_protocol_error(std::get<http_content_decode_error>(decode_result), http_coding_field::content_encoding);
+    if (!decode_result) {
+        throw make_http_protocol_error(decode_result.error(), http_coding_field::content_encoding);
     }
-    co_return as_result(detail::context_access::store_decoded_body(context_value, std::move(*decoded_content)));
+    co_return as_result(detail::context_access::store_decoded_body(context_value, std::move(*decode_result)));
 }
 
 task<std::vector<multipart_part>> read_request_multipart(const context& context_value, operation_options operation) {
@@ -1223,10 +1229,10 @@ task<std::vector<multipart_part>> read_request_multipart(const context& context_
     const auto sync_body = detail::try_buffered_request_body_text(context_value, operation);
     const auto request_body = sync_body ? *sync_body : co_await read_request_body<std::string_view>(context_value, std::move(operation));
     auto parsed = parse_multipart_body(request_body, {.boundary_ = boundary});
-    if (const auto* error = std::get_if<multipart_parse_error>(&parsed)) {
-        throw make_http_protocol_error(*error);
+    if (!parsed) {
+        throw make_http_protocol_error(parsed.error());
     }
-    co_return std::get<std::vector<multipart_part>>(std::move(parsed));
+    co_return std::move(*parsed);
 }
 
 task<void> discard_request_body(const context& context_value, operation_options operation) {
@@ -1244,8 +1250,15 @@ task<void> discard_request_body(const context& context_value, operation_options 
         co_return;
     }
     if (const auto* streaming = body_source.streaming()) {
-        const detail::operation_steps steps(std::move(operation));
-        while (co_await streaming->reader().read(steps.next("request body read"))) {
+        const ruvia::operation_steps steps(std::move(operation));
+        for (;;) {
+            auto step = steps.try_next();
+            if (!step.has_value()) {
+                ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
+            }
+            if (!co_await streaming->reader().read(std::move(*step))) {
+                break;
+            }
         }
     }
 }
@@ -1293,7 +1306,7 @@ http_priority context_request::priority() const noexcept {
         return **update;
     }
     const auto parsed_value = parse_http_priority(context_->request_.headers());
-    return (parsed_value.index() == 0) ? std::get<0>(parsed_value).request_priority() : http_priority{};
+    return parsed_value ? parsed_value->request_priority() : http_priority{};
 }
 
 std::optional<std::string_view> context_request::header(std::string_view name) const {

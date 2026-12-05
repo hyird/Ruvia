@@ -12,7 +12,6 @@
 
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
-#include "io_operation.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
@@ -20,8 +19,10 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -194,8 +195,8 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
     auto& state = *pin.state_;
     auto& upload = *state.upload_;
     auto& output = upload.output_;
-    auto read_lane = detail::claim_operation_lane(source.read_active_, "request body read is already in progress");
-    auto write_lane = detail::claim_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+    auto read_lane = ruvia::claim_operation_lane(source.read_active_, "request body read is already in progress");
+    auto write_lane = ruvia::claim_operation_lane(output.operation_active_, "HTTP client output operation is already active");
     require_writable(state);
     stop_source downstream_stop;
     const stop_group read_stop{operation.stop_token_, downstream_stop.token()};
@@ -206,12 +207,19 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
         }
     } registered{output};
     output.relay_stop_ = &downstream_stop;
-    const detail::operation_steps steps(operation);
+    const ruvia::operation_steps steps(operation);
+    const auto next_step = [&steps] {
+        auto step = steps.try_next();
+        if (!step.has_value()) {
+            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body forwarding");
+        }
+        return std::move(*step);
+    };
     for (;;) {
         if (output.stopped_) {
             upload_output_policy::throw_stopped(state);
         }
-        auto read_operation = steps.next("request body forwarding");
+        auto read_operation = next_step();
         read_operation.stop_token_ = read_stop.token();
         std::optional<std::span<const std::byte>> chunk;
         try {
@@ -231,7 +239,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
         auto bytes = as_chars(*chunk);
         while (!bytes.empty()) {
             const auto count = (std::min)(bytes.size(), upload.config_.max_chunk_bytes_);
-            const detail::http_client_operation_interruption interruption(state, detail::http_client_operation_lane::output, steps.next("request body forwarding"));
+            const detail::http_client_operation_interruption interruption(state, detail::http_client_operation_lane::output, next_step());
             if (output.stopped_) {
                 upload_output_policy::throw_stopped(state);
             }

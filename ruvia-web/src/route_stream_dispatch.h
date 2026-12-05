@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -51,10 +52,6 @@
 #include "server_socket_stream.h"
 #include "transport_stream_end.h"
 #include "websocket_session.h"
-
-namespace ruvia {
-class context;  // only used as context* in a type-erased bind thunk; web supplies the definition
-}
 
 namespace ruvia::detail {
 
@@ -440,12 +437,6 @@ template <typename head_type>
     return inline_http_header_views<>(context_access::handshake_headers(context_value));
 }
 
-// The shared shape of every upgrade-capable route (CONNECT / CONNECT-UDP
-// tunnels and WebSocket upgrades) across HTTP/1 and HTTP/2: run the
-// application chain with a terminal that commits the upgrade and
-// owns the resulting session; once a session exists it is always finished,
-// otherwise a handler failure propagates and an uncommitted response falls
-// back to the ordinary buffered tail.
 [[nodiscard]] inline websocket_connection_options make_websocket_session_connection_options(const http_server_options& options, websocket_compression negotiated, const websocket_server_deflate_options& deflate, protocol_byte_limit receive_limit) noexcept {
     // Directions without context takeover borrow the worker's codecs, which
     // outlive every connection, so they allocate no codec state here.
@@ -482,10 +473,10 @@ struct websocket_accept_access final {
     auto head_response = context_access::streaming_head(context_value);
     if (udp) {
         auto negotiated = prepare_http_connect_udp_response(std::move(head_response), version);
-        if (negotiated.index() != 0) {
+        if (!negotiated) {
             throw std::invalid_argument("invalid CONNECT-UDP response metadata");
         }
-        head_response = std::move(std::get<0>(negotiated));
+        head_response = std::move(*negotiated);
     } else if (datagrams && head_response.status().is_successful()) {
         // RFC 9297 section 3.4: the route's protocol uses the Capsule Protocol,
         // so its successful response says so with exactly one ?1.
@@ -496,6 +487,12 @@ struct websocket_accept_access final {
 
 // The factory and optional session live in this frame; the operation may
 // borrow both until its completion callback has finished.
+// The shared shape of every upgrade-capable route (CONNECT / CONNECT-UDP
+// tunnels and WebSocket upgrades) across HTTP/1 and HTTP/2: run the
+// application chain with a terminal that commits the upgrade and
+// owns the resulting session; once a session exists it is always finished,
+// otherwise a handler failure propagates and an uncommitted response falls
+// back to the ordinary buffered tail.
 // operation(context&) commits the upgrade and runs its stream handler.
 // operation(session&, exception_ptr) always finishes an established session
 // before any handler exception is surfaced.
@@ -586,7 +583,7 @@ private:
 
 // A committed upgrade, or the refusal its handshake check selected.
 template <typename stream_type>
-using websocket_upgrade_attempt = std::variant<websocket_upgrade_commit<stream_type>, websocket_rejection>;
+using websocket_upgrade_attempt = tl::expected<websocket_upgrade_commit<stream_type>, websocket_rejection>;
 
 template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
 struct tunnel_upgrade_session_operation final {
@@ -643,14 +640,14 @@ struct tunnel_upgrade_session_operation final {
     }
 
     [[nodiscard]] websocket_accept_result accept_websocket_attempt(const websocket_route_endpoint& websocket_endpoint, websocket_upgrade_attempt<transport_type>&& attempt) {
-        if (const auto* rejection = std::get_if<websocket_rejection>(&attempt)) {
-            return websocket_accept_access::rejected(*rejection);
+        if (!attempt) {
+            return websocket_accept_access::rejected(attempt.error());
         }
-        auto* committed = std::get_if<websocket_upgrade_commit<transport_type>>(&attempt);
+        auto& committed = *attempt;
         try {
-            websocket_session_.emplace(committed->take_stream(), services_.worker(), scanner_entry_, websocket_endpoint.lifecycle(), protocol_byte_limit::limited(options_.server_.max_websocket_message_bytes_), pending_, make_websocket_session_connection_options(options_, committed->compression(), websocket_endpoint.deflate(), websocket_endpoint.message_limit(options_.server_.max_websocket_message_bytes_)), committed->take_subprotocol(), &inbound_);
+            websocket_session_.emplace(committed.take_stream(), services_.worker(), scanner_entry_, websocket_endpoint.lifecycle(), protocol_byte_limit::limited(options_.server_.max_websocket_message_bytes_), pending_, make_websocket_session_connection_options(options_, committed.compression(), websocket_endpoint.deflate(), websocket_endpoint.message_limit(options_.server_.max_websocket_message_bytes_)), committed.take_subprotocol(), &inbound_);
         } catch (...) {
-            committed->abort();
+            committed.abort();
             throw;
         }
         websocket_.emplace(*websocket_session_);

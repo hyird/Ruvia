@@ -7,6 +7,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -161,6 +162,8 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
     } catch (...) {
         bool notify_pending = false;
         bool removed = false;
+        bool stop_orphaned = false;
+        bool batch_active = false;
         {
             std::lock_guard lock(mutex_);
             drain_scheduled_ = false;
@@ -170,9 +173,26 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
             if (rollback_index != no_node) {
                 removed = remove_ready_node_locked(rollback_index);
             }
+            // Another producer may have been accepted while this drain was
+            // pending; with no drain queued its node would never run. Fail
+            // closed, as a failed repost inside drain() does.
+            if (ready_count_ != 0 && !abandon_drain_ && context_attached_) {
+                stop_orphaned = true;
+                batch_active = begin_stopping_locked(true);
+            }
         }
         if (removed) {
             release_abandoned_node(rollback_index);
+        }
+        if (stop_orphaned) {
+            notify_stopping(batch_active);
+            abandon_queued();
+            waiter_node_type* callbacks = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                callbacks = take_idle_callbacks_locked();
+            }
+            notify_waiters(callbacks);
         }
         if (notify_pending) {
             pending_changed_.notify_all();
@@ -442,7 +462,7 @@ void worker_dispatcher::when_shutdown_notifications_complete(move_only_function<
     callback_value();
 }
 
-void worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
+bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
     if (!callback_value) {
         throw std::invalid_argument("worker idle callback requires a callable");
     }
@@ -464,15 +484,16 @@ void worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
                 detached = true;
             } else if (pending_count_ != 0 || active_count_ != 0) {
                 idle_waiters_.push_back(node.release());
-                return;
+                return true;
             }
         }
         callback_value = std::move(node->callback_);
     }
     if (detached) {
-        throw std::runtime_error("worker execution context is detached");
+        return false;
     }
     callback_value();
+    return true;
 }
 
 worker_dispatcher::waiter_node_type* worker_dispatcher::take_idle_callbacks_locked() noexcept {
@@ -978,6 +999,19 @@ void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_valu
         std::terminate();
     }
     dispatcher->defer_or_terminate(std::move(task_value));
+}
+
+void detail::worker_ref_access::resume_later_or_inline(const worker_ref& worker_value, std::coroutine_handle<> continuation) noexcept {
+    try {
+        if (worker_value.defer_completion([continuation] {
+            continuation.resume();
+        })) {
+            return;
+        }
+    } catch (const std::bad_alloc&) {
+        // Fall through to the inline resume a detached worker gets.
+    }
+    continuation.resume();
 }
 
 bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const detail::worker_shutdown_operations_type& operations) const {

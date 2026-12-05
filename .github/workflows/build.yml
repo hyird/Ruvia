@@ -177,7 +177,7 @@ jobs:
 
       - name: Check controller model signatures
         run: |
-          flags=(-std=c++20 -Werror -fsyntax-only -Iruvia-web/include -Iruvia-http/include -Iruvia-core/include)
+          flags=(-std=c++20 -Werror -fsyntax-only -Iruvia-web/include -Iruvia-http/include -Iruvia-core/include -I"build/ci/vcpkg_installed/$VCPKG_TARGET_TRIPLET/include")
           source=tests/web/http/controller_model_signature.cpp
           "$CXX" "${flags[@]}" "$source"
           if "$CXX" "${flags[@]}" -DRUVIA_TEST_MISMATCHED_MODEL "$source"; then

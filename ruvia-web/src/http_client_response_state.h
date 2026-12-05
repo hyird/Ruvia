@@ -18,7 +18,6 @@
 
 #include "connection_lifecycle.h"
 #include "http_client_request_storage.h"
-#include "io_operation.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -33,8 +32,10 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -670,16 +671,12 @@ public:
         static const std::size_t sso_capacity = std::string{}.capacity();
         return value.capacity() > sso_capacity ? value.capacity() : 0;
     }
+    // An owned http_header keeps name and value in one heap block; there is no
+    // small-string storage to exclude.
     [[nodiscard]] static std::size_t headers_heap_bytes(std::span<const http_header> fields, std::size_t capacity) noexcept {
-        static const std::size_t sso_capacity = std::string{}.capacity();
         std::size_t total = saturating_mul(capacity, sizeof(http_header));
         for (const auto& field : fields) {
-            if (field.name().size() > sso_capacity) {
-                total = saturating_add(total, field.name().size());
-            }
-            if (field.value().size() > sso_capacity) {
-                total = saturating_add(total, field.value().size());
-            }
+            total = saturating_add(total, saturating_add(field.name().size(), field.value().size()));
         }
         return total;
     }

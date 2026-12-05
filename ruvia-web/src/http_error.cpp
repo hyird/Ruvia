@@ -18,6 +18,7 @@
 #include "ruvia/json_codec.h"
 #include "ruvia/task.h"
 #include "ruvia/utf8.h"
+#include "transport_stream_end.h"
 
 namespace ruvia {
 
@@ -99,38 +100,34 @@ namespace {
 
 http_error::http_error(http_error_info_options options) :
     status_(options.status_),
-    status_text_(options.status_text_.view()),
-    code_(options.code_.view()),
-    message_(options.message_.view()),
-    validation_issues_(options.validation_issues_.begin(), options.validation_issues_.end()) {}
+    payload_(std::make_shared<const payload_type>(payload_type{
+        .status_text_ = std::string(options.status_text_.view()),
+        .code_ = std::string(options.code_.view()),
+        .message_ = std::string(options.message_.view()),
+        .validation_issues_ = std::vector<validation_issue>(options.validation_issues_.begin(), options.validation_issues_.end()),
+    })) {}
 
 http_error::http_error(http_status_code status, std::string_view code, std::string_view message, std::string_view status_text, std::vector<validation_issue>&& issues) :
     status_(status),
-    status_text_(status_text),
-    code_(code),
-    message_(message),
-    validation_issues_(std::move(issues)) {}
+    payload_(std::make_shared<const payload_type>(payload_type{
+        .status_text_ = std::string(status_text),
+        .code_ = std::string(code),
+        .message_ = std::string(message),
+        .validation_issues_ = std::move(issues),
+    })) {}
 
-http_error& http_error::operator=(const http_error& other) {
-    if (this != &other) {
-        std::vector<validation_issue> copied_issues(other.validation_issues_);
-        std::string copied_status_text(other.status_text_);
-        std::string copied_code(other.code_);
-        std::string copied_message(other.message_);
-        validation_issues_.swap(copied_issues);
-        status_text_.swap(copied_status_text);
-        code_.swap(copied_code);
-        message_.swap(copied_message);
-        status_ = other.status_;
-    }
-    return *this;
-}
 const char* http_error::what() const noexcept {
-    return message_.c_str();
+    if (payload_ != nullptr && !payload_->message_.empty()) {
+        return payload_->message_.c_str();
+    }
+    return "HTTP error";
 }
 
 http_error_info http_error::info() const& noexcept {
-    return http_error_info({.status_ = status_, .code_ = code_, .message_ = message_, .status_text_ = status_text_, .validation_issues_ = validation_issues_});
+    if (payload_ == nullptr) {
+        return http_error_info({.status_ = status_});
+    }
+    return http_error_info({.status_ = status_, .code_ = payload_->code_, .message_ = payload_->message_, .status_text_ = payload_->status_text_, .validation_issues_ = payload_->validation_issues_});
 }
 
 std::string_view default_error_code(http_status_code status) noexcept {
@@ -207,9 +204,17 @@ task<http_response> detail::invoke_error_handler(context& context_value, http_er
     if (handler != nullptr) {
         try {
             co_return co_await handler(context_value, error);
+        } catch (const detail::inbound_transport_error&) {
+            throw;
         } catch (const http_error& nested) {
+            if (detail::context_access::output_committed(context_value)) {
+                throw;
+            }
             co_return make_default_error_response(nested.info());
         } catch (...) {
+            if (detail::context_access::output_committed(context_value)) {
+                throw;
+            }
             // The error handler itself threw: nothing above it observes the
             // failure, so report it server-side, keep transport output
             // deterministic, and avoid echoing exception detail to the client.

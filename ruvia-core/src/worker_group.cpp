@@ -190,7 +190,7 @@ std::exception_ptr worker_group::join(std::exception_ptr primary) noexcept {
     }
     if (self_join_message != nullptr) {
         try {
-            throw std::logic_error(self_join_message);
+            return std::make_exception_ptr(std::logic_error(self_join_message));
         } catch (...) {
             return std::current_exception();
         }

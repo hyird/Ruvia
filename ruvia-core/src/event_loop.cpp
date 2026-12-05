@@ -111,10 +111,8 @@ struct event_loop_pool::impl_type final {
             report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
             return;
         }
-        if (!loop.owned_runtime().fail(failure)) {
-            if (!equivalent_failures(failure, loop.recorded_failure())) {
-                report_unhandled_failure("additional event loop failure", failure);
-            }
+        if (!loop.owned_runtime().fail(failure) && !equivalent_failures(failure, loop.recorded_failure())) {
+            report_unhandled_failure("additional event loop failure", failure);
         }
         request_stop();
     }
@@ -515,7 +513,13 @@ void event_loop_state::shutdown_external_context() noexcept {
     if (retirement_.pending() != 0) {
         // Their frames and leases are owned by handlers that this shutdown
         // destroys without running; nothing can retire them safely.
-        report_unhandled_failure("attached event loop", std::make_exception_ptr(std::logic_error("io_context destroyed while its attached event loop still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires")));
+        std::exception_ptr failure;
+        try {
+            failure = std::make_exception_ptr(std::logic_error("io_context destroyed while its attached event loop still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires"));
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        report_unhandled_failure("attached event loop", std::move(failure));
         std::terminate();
     }
     stopping_.store(true, std::memory_order_release);
@@ -565,7 +569,7 @@ void event_loop_state::stop() noexcept {
         return;
     }
     const std::weak_ptr<event_loop_state> weak = weak_from_this();
-    if (!retirement_.begin_stop([weak] {
+    if (!retirement_.begin_stop([weak]() noexcept {
         if (auto state_value = weak.lock()) {
             auto* const state_ptr = state_value.get();
             state_ptr->defer_finalize_stop(std::move(state_value));
@@ -593,7 +597,9 @@ void event_loop_state::schedule_finalize_when_idle() noexcept {
     }
     const std::weak_ptr<event_loop_state> weak = weak_from_this();
     try {
-        dispatcher_.when_idle([weak] {
+        // A detached context ran shutdown_external_context(), which already
+        // retired the stop chain this would seal.
+        (void)dispatcher_.when_idle([weak] {
             if (const auto idle_state = weak.lock()) {
                 idle_state->retirement_.seal();
             }

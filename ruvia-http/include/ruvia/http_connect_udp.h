@@ -5,7 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <variant>
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
@@ -52,8 +52,8 @@ enum class http_connect_udp_status : std::uint8_t {
 };
 // RFC 9298's default URI template. IPv6 hosts have no brackets or zone ID;
 // all reserved bytes are percent-encoded during template expansion.
-[[nodiscard]] std::variant<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
-[[nodiscard]] std::variant<http_connect_udp_target, http_connect_udp_error> parse_http_connect_udp_path(std::string_view path);
+[[nodiscard]] tl::expected<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
+[[nodiscard]] tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect_udp_path(std::string_view path);
 
 // Recipient checks of a CONNECT-UDP request head in the wire form of
 // `version`: the HTTP/1.1 GET Upgrade (method GET; authority_ is the Host) or
@@ -75,9 +75,9 @@ enum class http_connect_udp_status : std::uint8_t {
 // an application Capsule-Protocol field must be a single ?1), and supplies the
 // Capsule-Protocol and version-specific status/Upgrade fields. HTTP/1 status 101
 // can only be produced by this dedicated driver boundary.
-[[nodiscard]] std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
+[[nodiscard]] tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
 // The HTTP/1 head plan of a response prepare_http_connect_udp_response()
 // produced; returns http_response_head_error::invalid_message for any other response.
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept;
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept;
 
 }  // namespace ruvia

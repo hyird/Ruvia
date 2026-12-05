@@ -120,7 +120,7 @@ private:
         ruvia::http_response response;
         response.body("ok");
         const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
+        if (!head || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("HTTP/2 liveness peer response rejected");
         }
         responded_ = std::chrono::steady_clock::now();
@@ -300,7 +300,7 @@ public:
         response.status(status);
         response.body(body);
         const auto head = connection_.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection_.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
+        if (!head || connection_.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("scripted HTTP/2 response rejected");
         }
     }
@@ -449,7 +449,7 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
         const auto built = request.build_request();
         ruvia::http_response response;
         const auto submitted = connections[index].submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
+        if (!submitted) {
             throw std::runtime_error("HTTP/2 capacity test response rejected");
         }
     };
@@ -587,7 +587,7 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
                     ruvia::http_response response;
                     response.body("first-ok");
                     const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head) || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
+                    if (!head || connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete) {
                         throw std::runtime_error("HTTP/2 response submission failed");
                     }
                     answered = true;
@@ -798,7 +798,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
             ruvia::http_response response;
             response.status(ruvia::http_status::no_content);
             const auto submitted = peer.connection().submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response));
-            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted)) {
+            if (!submitted) {
                 throw std::runtime_error("scripted HTTP/2 204 response rejected");
             }
         };
@@ -903,7 +903,7 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
             // For HEAD only the fields are sent, but Content-Length still
             // describes the selected representation (RFC 9110 §8.6).
             const auto submitted = connection.submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(method, response));
-            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+            if (!submitted ||
                 (method == ruvia::http_known_method::get &&
                     connection.submit_data(request.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, representation.size()).status_ != ruvia::http_data_submit_status::complete)) {
                 throw std::runtime_error("scripted HTTP/2 guide response rejected");
@@ -967,7 +967,7 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
             }
             response.body(bodies[i]);
             const auto submitted = connection.submit_response_head(request.stream_id(), response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+            if (!submitted ||
                 connection.submit_data(request.stream_id(), response.body(), ruvia::http2_end_stream::end_stream, bodies[i].size()).status_ != ruvia::http_data_submit_status::complete) {
                 throw std::runtime_error("scripted HTTP/2 Vary response rejected");
             }
@@ -1141,7 +1141,7 @@ TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) 
         final.header("link", final_link);
         final.body("hinted response");
         if (connection.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, second_fields)) != ruvia::http_submit_status::accepted ||
-            !std::holds_alternative<ruvia::http_buffered_response_write_plan>(connection.submit_response_head(hinted.stream_id(), final, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, final))) ||
+            !connection.submit_response_head(hinted.stream_id(), final, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, final)) ||
             connection.submit_data(hinted.stream_id(), final.body(), ruvia::http2_end_stream::end_stream, final.body().size()).status_ != ruvia::http_data_submit_status::complete ||
             !co_await peer.flush()) {
             throw std::runtime_error("remaining scripted HTTP/2 response rejected");
@@ -1254,7 +1254,7 @@ TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_wi
         final.header("Content-Length", "1");
         final.header("Trailer", "ETag");
         if (connection.submit_interim_response_head(stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)) != ruvia::http_submit_status::accepted ||
-            !std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(stream_id, std::move(final), ruvia::http_response_trailer_intent::present)) ||
+            !connection.submit_streaming_response_head(stream_id, std::move(final), ruvia::http_response_trailer_intent::present) ||
             connection.submit_data(stream_id, "x", ruvia::http2_end_stream::keep_open, 1).status_ != ruvia::http_data_submit_status::complete ||
             !co_await peer.flush()) {
             throw std::runtime_error("scripted HTTP/2 response rejected");
@@ -1320,8 +1320,8 @@ TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
         const auto length = std::to_string(tail.size() + 1);
         head.header("Content-Length", length);
         head.header("Trailer", "ETag");
-        if (!std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(slow.stream_id(), std::move(head), ruvia::http_response_trailer_intent::present)) ||
-            !std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(dropped.stream_id(), ruvia::http_response{})) ||
+        if (!connection.submit_streaming_response_head(slow.stream_id(), std::move(head), ruvia::http_response_trailer_intent::present) ||
+            !connection.submit_streaming_response_head(dropped.stream_id(), ruvia::http_response{}) ||
             connection.submit_data(slow.stream_id(), "a", ruvia::http2_end_stream::keep_open, 1).consumed_bytes_ != 1 ||
             connection.submit_data(dropped.stream_id(), "x", ruvia::http2_end_stream::keep_open, 1).consumed_bytes_ != 1) {
             throw std::runtime_error("scripted HTTP/2 response prefixes rejected");

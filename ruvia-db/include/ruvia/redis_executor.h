@@ -28,6 +28,7 @@
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/model_value.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
@@ -1612,7 +1613,7 @@ public:
     // operation scope, so keep the returned handle for a sequence of commands
     // instead of calling redis() per command. Like worker_services_access::redis(), the
     // handle carries no operation options; derive them with with_options().
-    [[nodiscard]] redis_executor redis() const&;
+    [[nodiscard]] redis_executor redis() const& RUVIA_LIFETIMEBOUND;
     redis_executor redis() const&& = delete;
 
     // Immediate, non-blocking, thread-safe stop request; socket I/O runs only

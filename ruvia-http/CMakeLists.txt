@@ -82,6 +82,8 @@ add_library(ruvia-http STATIC ${ruvia_http_sources})
 ruvia_configure_library(ruvia-http http)
 
 target_link_libraries(ruvia-http
+    PUBLIC
+        ${RUVIA_HTTP_PUBLIC_DEPENDENCIES}
     PRIVATE
         # Content/transfer codings. No
         # OpenSSL: the sans-I/O protocol library does no TLS (Web supplies it)

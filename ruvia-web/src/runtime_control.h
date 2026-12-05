@@ -77,7 +77,7 @@ public:
             function_(std::move(function)) {}
         command(const command&) = delete;
         command& operator=(const command&) = delete;
-        command(command&&) = default;
+        command(command&&) noexcept(std::is_nothrow_move_constructible_v<function_type>) = default;
         command& operator=(command&&) = delete;
         template <typename... args_type>
             requires std::invocable<function_type&, const receipt&, args_type...>

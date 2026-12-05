@@ -73,9 +73,9 @@ struct http1_client_parsed_response_head final {
     http_header_descriptor_storage<http_header_view> headers_;
 };
 
-using http1_client_status_line_parse_result_type = std::variant<http1_client_parsed_status_line, http1_client_response_parse_error>;
-using http1_client_response_head_parse_result_type = std::variant<http1_client_parsed_response_head, http1_client_response_parse_error>;
-using http1_client_response_planning_result_type = std::variant<http1_client_response_plan, http1_client_response_parse_error>;
+using http1_client_status_line_parse_result_type = tl::expected<http1_client_parsed_status_line, http1_client_response_parse_error>;
+using http1_client_response_head_parse_result_type = tl::expected<http1_client_parsed_response_head, http1_client_response_parse_error>;
+using http1_client_response_planning_result_type = tl::expected<http1_client_response_plan, http1_client_response_parse_error>;
 
 // Parse a status line, excluding its CRLF.
 [[nodiscard]] http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept;
@@ -193,10 +193,10 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
                 return fail(http1_client_response_parse_error::invalid_status_line);
             }
             const auto status_line = detail::parse_http1_client_status_line(buffer.substr(0, line_feed - 1));
-            if (status_line.index() != 0) {
-                return fail(std::get<1>(status_line));
+            if (!status_line) {
+                return fail(status_line.error());
             }
-            status_line_ = std::get<0>(status_line);
+            status_line_ = *status_line;
             status_line_end_ = line_feed - 1;
         }
     }
@@ -238,16 +238,16 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         field_section = *unfolded_fields;
     }
     auto parsed_head = detail::parse_http1_client_response_head_fields(status_line, field_section, exchange_state_);
-    if ((parsed_head.index() != 0)) {
-        return fail(std::get<1>(parsed_head));
+    if (!parsed_head) {
+        return fail(parsed_head.error());
     }
-    const auto& parsed_value = std::get<0>(parsed_head);
+    const auto& parsed_value = *parsed_head;
 
     auto planning = detail::plan_http1_client_response(exchange_state_, parsed_value, request_content_phase_, interim_faulty_framing_);
-    if ((planning.index() != 0)) {
-        return fail(std::get<1>(planning));
+    if (!planning) {
+        return fail(planning.error());
     }
-    auto plan = std::move(std::get<0>(planning));
+    auto plan = std::move(*planning);
 
     // No owning response head is observable until the entire head and framing
     // plan have validated. Field views borrow the input or unfolded_head until
@@ -335,31 +335,31 @@ namespace {
 http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept {
     const auto separator = status_line.find(' ');
     if (separator == std::string_view::npos) {
-        return http1_client_response_parse_error::invalid_status_line;
+        return tl::unexpected(http1_client_response_parse_error::invalid_status_line);
     }
 
     const auto version = parse_http1_version(status_line.substr(0, separator));
     if (version == http1_version_parse_result::invalid || version == http1_version_parse_result::unsupported) {
-        return http1_client_response_parse_error::unsupported_http_version;
+        return tl::unexpected(http1_client_response_parse_error::unsupported_http_version);
     }
 
     // status-line = HTTP-version SP status-code SP [ reason-phrase ]. The
     // separator after the three digits is mandatory even for an empty phrase.
     if (status_line.size() < separator + 5 || status_line[separator + 4] != ' ') {
-        return http1_client_response_parse_error::invalid_status_code;
+        return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
     }
 
     // RFC 9110 section 15: a received 000..099 or 600..999 is processed as a
     // 5xx response.
     const auto parsed_status = http_received_status::try_parse(status_line.substr(separator + 1, 3));
     if (!parsed_status) {
-        return http1_client_response_parse_error::invalid_status_code;
+        return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
     }
 
     // Unlike a field value, reason-phrase can legitimately begin or end with
     // SP/HTAB. Validate bytes directly instead of applying OWS trimming rules.
     if (!is_valid_http_field_value_bytes(status_line.substr(separator + 5))) {
-        return http1_client_response_parse_error::invalid_reason_phrase;
+        return tl::unexpected(http1_client_response_parse_error::invalid_reason_phrase);
     }
 
     return http1_client_parsed_status_line{.received_status_ = *parsed_status, .protocol_version_ = version == http1_version_parse_result::http10 ? http_protocol_version::http10 : http_protocol_version::http11};
@@ -387,11 +387,11 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
     while (cursor_value < field_section.size()) {
         // The field-count rule of http_field_section_budget.
         if (output.headers_.size() == max_http_header_fields) {
-            return http1_client_response_parse_error::header_too_large;
+            return tl::unexpected(http1_client_response_parse_error::header_too_large);
         }
         const auto field = scan_http1_field_line(field_section, cursor_value);
         if (!field) {
-            return http1_client_response_parse_error::invalid_header;
+            return tl::unexpected(http1_client_response_parse_error::invalid_header);
         }
         const auto name = field->name();
         const auto value = field->value();
@@ -406,7 +406,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
                 if (framing_fields_apply || parse_length_metadata) {
                     if (const auto error = parse_http1_content_length_field<http1_client_response_parse_error>(value, output.content_length_)) {
                         if (framing_fields_apply) {
-                            return *error;
+                            return tl::unexpected(*error);
                         }
                         // 无正文优先级不变；不一致的表示元数据只是不再提供已知长度。
                         output.content_length_ = {};
@@ -416,7 +416,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
                 break;
             case http_field_kind::connection:
                 if (output.connection_options_.parse_field(value, http_connection_field_role::response_recipient) != http_field_list_parse_status::ok) {
-                    return http1_client_response_parse_error::invalid_connection;
+                    return tl::unexpected(http1_client_response_parse_error::invalid_connection);
                 }
                 break;
             case http_field_kind::transfer_encoding:
@@ -425,7 +425,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
                 // successful CONNECT is ignored by client-side rule.
                 if (framing_fields_apply && output.protocol_version_ == http_protocol_version::http11) {
                     if (const auto error = parse_http1_transfer_encoding_field<http1_client_response_parse_error>(value, output.transfer_encoding_)) {
-                        return *error;
+                        return tl::unexpected(*error);
                     }
                 }
                 break;
@@ -436,7 +436,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
                     }
                     return true;
                 }) != http_field_list_parse_status::ok) {
-                    return http1_client_response_parse_error::invalid_upgrade;
+                    return tl::unexpected(http1_client_response_parse_error::invalid_upgrade);
                 }
                 break;
             default:
@@ -445,7 +445,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
     }
 
     if (output.transfer_encoding_.unsupported()) {
-        return http1_client_response_parse_error::unsupported_transfer_encoding;
+        return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);
     }
     // RFC 9112 section 6.1: an HTTP/1.0 message carrying Transfer-Encoding is
     // treated as if its framing were faulty and the connection closes after it.
@@ -545,7 +545,7 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
 
     if (content_semantics == http_response_content_semantics::protocol_switch) {
         if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase, interim_faulty_framing)) {
-            return http1_client_response_parse_error::invalid_protocol_switch;
+            return tl::unexpected(http1_client_response_parse_error::invalid_protocol_switch);
         }
         return http1_client_response_plan_access::protocol_upgrade();
     }
@@ -578,10 +578,10 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
     const bool http10_faulty_framing = response.protocol_version_ == http_protocol_version::http10 && response.saw_transfer_encoding_;
     if (response.saw_transfer_encoding_ && !http10_faulty_framing) {
         if (content_length.has_value()) {
-            return http1_client_response_parse_error::content_length_and_transfer_encoding;
+            return tl::unexpected(http1_client_response_parse_error::content_length_and_transfer_encoding);
         }
         if (!transfer_encoding.has_value()) {
-            return http1_client_response_parse_error::invalid_transfer_encoding;
+            return tl::unexpected(http1_client_response_parse_error::invalid_transfer_encoding);
         }
         if (const auto* final_chunked = transfer_encoding->final_chunked()) {
             return http1_client_response_plan_access::framed(http1_message_framing::chunked(final_chunked->transfer_codings()), persistence, persistent_content_signal, discards_content);
@@ -591,7 +591,7 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
 
     if (content_length.has_value()) {
         if (*content_length > (std::numeric_limits<std::size_t>::max)()) {
-            return http1_client_response_parse_error::invalid_content_length;
+            return tl::unexpected(http1_client_response_parse_error::invalid_content_length);
         }
         return http1_client_response_plan_access::framed(http1_message_framing::known_length(*content_length), persistence, persistent_content_signal, discards_content);
     }

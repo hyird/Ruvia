@@ -294,6 +294,14 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         self.connection_error_ = http3_error_code::excessive_load;
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
+    if (stream->building_request_slices_) {
+        const auto& storage = stream->building_request_storage_;
+        constexpr auto max_u32 = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
+        if (name_view.size() > max_u32 - storage.size() || value_view.size() > max_u32 - storage.size() - name_view.size()) {
+            self.connection_error_ = http3_error_code::excessive_load;
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+    }
     return callback_guard(self, [&] {
         if (!stream->building_trailers_ && self.role_ == http_connection_role::client && field_index == 0) {
             if (name_view != ":status") {
@@ -308,11 +316,6 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         }
         if (stream->building_request_slices_) {
             auto& storage = stream->building_request_storage_;
-            constexpr auto max_u32 = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
-            if (name_view.size() > max_u32 - storage.size() || value_view.size() > max_u32 - storage.size() - name_view.size()) {
-                self.connection_error_ = http3_error_code::excessive_load;
-                throw std::length_error("HTTP/3 request field storage exceeds uint32_t range");
-            }
             detail::reserve_geometric(storage, storage.size() + name_view.size() + value_view.size());
             const auto name_offset = static_cast<std::uint32_t>(storage.size());
             storage.append(name_view);
@@ -546,23 +549,24 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     });
 }
 
-http3_transport_status http3_connection::impl::publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open) noexcept {
+http3_transport_status http3_connection::impl::publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open) {
     if (!peer_error.has_value()) {
         return http3_transport_status::accepted;
     }
     reset_drained_events(true);
-    if (callback_guard(*this, [&] {
+    try {
         auto* stream = find_stream(stream_id);
         if (stream != nullptr && stream->unprocessed_) {
-            return;
+            return http3_transport_status::accepted;
         }
         if (role_ == http_connection_role::client && stream != nullptr && *peer_error == http3_error_code::request_rejected && stream->head_submitted() && !stream->received_head_) {
             report_unprocessed(stream_id, *stream, read_open && action == http3_transport_action::stop_sending, write_open && action == http3_transport_action::reset_stream);
-            return;
+            return http3_transport_status::accepted;
         }
         publish_action(stream_id, action, *peer_error, http3_transport_action_origin::peer);
-    }) != 0) {
-        return fail(NGHTTP3_ERR_CALLBACK_FAILURE).status_;
+    } catch (...) {
+        connection_error_ = http3_error_code::internal_error;
+        throw;
     }
     return http3_transport_status::accepted;
 }

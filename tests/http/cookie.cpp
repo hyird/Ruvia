@@ -587,7 +587,7 @@ TEST(RuviaHttpPublicApi, cookie_wire_round_trip_preserves_empty_and_quoted_value
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer wire;
     const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
-    ASSERT_FALSE(std::holds_alternative<ruvia::http_response_head_error>(written));
+    ASSERT_TRUE(written.has_value());
 
     std::array<char, 256> request_buffer;
     auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "shop.example.test"}), {.target_ = response_target}, request_buffer);
@@ -658,7 +658,7 @@ TEST(RuviaHttpPublicApi, cookie_preference_round_trip_uses_positive_max_age_over
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer wire;
     const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
-    ASSERT_FALSE(std::holds_alternative<ruvia::http_response_head_error>(written));
+    ASSERT_TRUE(written.has_value());
 
     std::array<char, 256> request_buffer;
     auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "shop.example.test"}), {.target_ = target}, request_buffer);

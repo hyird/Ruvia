@@ -7,7 +7,6 @@
 #include <utility>
 #include <variant>
 
-#include "client_support.h"
 #include "db_config_storage.h"
 #include "db_pool.h"
 #include "db_query_cache.h"

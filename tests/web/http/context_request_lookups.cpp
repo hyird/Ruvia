@@ -1339,6 +1339,29 @@ TEST(Ruvia, http_error_preserves_all_validation_issues_beyond_64) {
     }
 }
 
+TEST(Ruvia, web_exception_types_are_nothrow_copyable_and_movable) {
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_error>);
+    static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_error>);
+    static_assert(std::is_nothrow_move_assignable_v<ruvia::http_error>);
+
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+
+    const ruvia::http_error empty_error({.status_ = ruvia::http_status::internal_server_error, .message_ = ""});
+    EXPECT_EQ(empty_error.status(), ruvia::http_status::internal_server_error);
+    EXPECT_TRUE(empty_error.message().empty());
+    EXPECT_STREQ(empty_error.what(), "HTTP error");
+
+    const ruvia::http_error detailed({.status_ = ruvia::http_status::bad_request, .message_ = "invalid input"});
+    const ruvia::http_error copied(detailed);
+    EXPECT_EQ(copied.status(), ruvia::http_status::bad_request);
+    EXPECT_EQ(copied.message(), "invalid input");
+    EXPECT_STREQ(copied.what(), "invalid input");
+}
+
 namespace final_response_commit_test {
 
 class invalid_final_response_routes final {

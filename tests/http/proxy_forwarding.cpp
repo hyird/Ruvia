@@ -318,7 +318,7 @@ TEST(RuviaHttpPublicApi, proxy_records_received_http2_in_via_on_an_http1_forward
     relay.transfer(proxy, upstream);
     relay.transfer(upstream, proxy);
     const auto submitted = upstream.submit_request_head({.authority_ = "example.test", .headers_ = upstream_fields});
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    ASSERT_TRUE(submitted.has_value());
     relay.transfer(upstream, proxy);
 
     const auto event = proxy.next_event();
@@ -383,7 +383,7 @@ TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
     const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
     const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response), connection);
     ruvia::http_response_head_buffer head;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, plan)));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, plan).has_value());
 
     auto client_request = ruvia::prepare_http1_client_request(peer, {}, output);
     auto* client_prepared = std::get_if<ruvia::prepared_http1_client_request>(&client_request);

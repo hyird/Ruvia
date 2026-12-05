@@ -22,6 +22,9 @@ public:
     explicit http_c_library_memory(std::size_t native_budget = (std::numeric_limits<std::size_t>::max)(), bool throw_on_budget_exceeded = false, http_codec_memory* memory = nullptr) noexcept;
     http_c_library_memory(const http_c_library_memory&) = delete;
     http_c_library_memory& operator=(const http_c_library_memory&) = delete;
+    [[nodiscard]] bool failed() const noexcept {
+        return failure_ != nullptr;
+    }
     void rethrow_if_failed() const;
     [[noreturn]] void rethrow_allocation_failure() const;
     void clear_allocation_failure() noexcept {

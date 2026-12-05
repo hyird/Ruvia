@@ -36,7 +36,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     if (!offer.enabled_) {
         return {};
     }
-    const auto params = detail::parse_permessage_deflate_params(text);
+    const auto params = parse_permessage_deflate_params(text);
     if (!params.has_value()) {
         return {};
     }
@@ -76,7 +76,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     }).empty();
 }
 
-std::variant<websocket_client_negotiation_result_view, error_type> validate(std::span<const http_header> fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate(std::span<const http_header> fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
     bool extensions_present = false;
@@ -87,7 +87,7 @@ std::variant<websocket_client_negotiation_result_view, error_type> validate(std:
             ++selected;
             result.selected_subprotocol_ = http_trim_ows(field.value());
             if (selected > 1 || !subprotocol_offered(offered_subprotocols, result.selected_subprotocol_)) {
-                return error_type::subprotocol;
+                return tl::unexpected(error_type::subprotocol);
             }
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
             extensions_present = true;
@@ -110,17 +110,17 @@ std::variant<websocket_client_negotiation_result_view, error_type> validate(std:
                 return true;
             });
             if (!valid_line) {
-                return error_type::extensions;
+                return tl::unexpected(error_type::extensions);
             }
         } else if (extended && detail::is_forbidden_http_binary_response_field(field.name())) {
             // Connection-specific fields are malformed in HTTP/2 (RFC 9113
             // section 8.2.2). Sec-WebSocket-Accept is superseded by :protocol
             // and therefore not processed (RFC 8441 section 5).
-            return error_type::forbidden_field;
+            return tl::unexpected(error_type::forbidden_field);
         }
     }
     if (extensions_present && !saw_extension) {
-        return error_type::extensions;
+        return tl::unexpected(error_type::extensions);
     }
     return result;
 }
@@ -274,22 +274,22 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
         fields_[field_count_++] = plan.static_extension_ != nullptr ? http_header(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : make_extension_field(plan);
     }
 }
-std::variant<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(std::span<const http_header> fields_value) const {
+tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(std::span<const http_header> fields_value) const {
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }
 
-std::variant<websocket_client_negotiation_result_view, error_type> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, bool stream_open) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, bool stream_open) {
     if (!head.status().is_successful()) {
-        return error_type::response_status;
+        return tl::unexpected(error_type::response_status);
     }
     if (!stream_open) {
-        return error_type::stream_closed;
+        return tl::unexpected(error_type::stream_closed);
     }
     return detail::validate_websocket_client_selection(negotiation, head.headers(), true);
 }
 
 namespace detail {
-std::variant<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended) {
     return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
 }
 }  // namespace detail
@@ -347,12 +347,12 @@ http1_client_request_prepare_result prepare_http1_websocket_client_request(const
     return prepare_http1_client_request(origin, {.method_ = "GET", .target_ = target, .headers_ = staged_headers.view(), .field_source_ = source}, head_buffer, {.request_target_policy_ = target_policy});
 }
 
-std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response) {
+tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response) {
     if (!response.plan().protocol_upgrade() || response.head().status() != http_status::switching_protocols) {
-        return websocket_client_handshake_error::response_status;
+        return tl::unexpected(websocket_client_handshake_error::response_status);
     }
-    detail::websocket_accept_key_type expected{};
-    detail::encode_websocket_accept(expected, std::string_view(encoded_key.data(), encoded_key.size()));
+    websocket_accept_key expected{};
+    encode_websocket_accept(expected, std::string_view(encoded_key.data(), encoded_key.size()));
     std::size_t accepts = 0;
     bool accept_matches = false;
     bool upgrade_field = false;
@@ -370,12 +370,12 @@ std::variant<websocket_client_negotiation_result_view, websocket_client_handshak
                     websocket_upgraded = true;
                     return true;
                 }) != http_field_list_parse_status::ok) {
-                    return websocket_client_handshake_error::upgrade;
+                    return tl::unexpected(websocket_client_handshake_error::upgrade);
                 }
                 break;
             case detail::http_field_kind::connection:
                 if (connection_options.parse_field(header.value(), detail::http_connection_field_role::response_recipient) != http_field_list_parse_status::ok) {
-                    return websocket_client_handshake_error::connection;
+                    return tl::unexpected(websocket_client_handshake_error::connection);
                 }
                 break;
             case detail::http_field_kind::other:
@@ -389,13 +389,13 @@ std::variant<websocket_client_negotiation_result_view, websocket_client_handshak
         }
     }
     if (accepts != 1 || !accept_matches) {
-        return websocket_client_handshake_error::accept;
+        return tl::unexpected(websocket_client_handshake_error::accept);
     }
     if (!upgrade_field || !upgrade_protocols.has_protocol() || !websocket_upgraded) {
-        return websocket_client_handshake_error::upgrade;
+        return tl::unexpected(websocket_client_handshake_error::upgrade);
     }
     if (!connection_options.contains(detail::http_connection_option::upgrade)) {
-        return websocket_client_handshake_error::connection;
+        return tl::unexpected(websocket_client_handshake_error::connection);
     }
 
     return detail::validate_websocket_client_selection(negotiation, response.head().headers(), false);

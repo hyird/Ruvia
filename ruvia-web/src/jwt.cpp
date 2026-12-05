@@ -1027,11 +1027,11 @@ namespace {
 
 }  // namespace
 
-std::variant<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
+tl::expected<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
     std::string raw_payload;
     auto res = verify_jwt_internal(options, &raw_payload);
     if (!res.has_value()) {
-        return *res.error();
+        return tl::unexpected(*res.error());
     }
     return std::pair<jwt_payload, std::string>{std::move(res).take_value(), std::move(raw_payload)};
 }

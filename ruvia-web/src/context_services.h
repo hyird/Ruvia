@@ -14,7 +14,6 @@
 #include <vector>
 
 #include "connection_lifecycle.h"
-#include "io_operation.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
@@ -27,8 +26,10 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -633,7 +634,7 @@ public:
     }
 
     // Bind on a request-local copy; the worker and connection views stay shared.
-    void bind_streaming_request_body(body_reader& value) noexcept {
+    void bind_streaming_request_body(body_reader& value) {
         streaming_access::bind_worker(value, worker());
         request_services_.body_source_ = context_request_body_source::streaming(value);
     }
@@ -689,7 +690,7 @@ public:
         return request_services_.response_output_;
     }
 
-    void bind_response_stream(response_stream_writer& value) noexcept {
+    void bind_response_stream(response_stream_writer& value) {
         streaming_access::bind_worker(value, worker());
         request_services_.response_output_ = context_response_output::response_stream(value);
     }

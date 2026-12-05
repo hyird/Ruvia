@@ -317,7 +317,7 @@ ip_prefix::ip_prefix(std::string_view text) {
     *this = *parsed;
 }
 
-std::optional<ip_prefix> ip_prefix::try_from(const ip_address& address, std::uint8_t prefix_length) noexcept {
+std::optional<ip_prefix> ip_prefix::try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept {
     if (address.scope_id() != 0 || prefix_length > max_prefix_bits(address.family())) {
         return std::nullopt;
     }
@@ -325,7 +325,7 @@ std::optional<ip_prefix> ip_prefix::try_from(const ip_address& address, std::uin
 }
 
 ip_prefix::ip_prefix(const ip_address& address, std::uint8_t prefix_length) {
-    const auto built = try_from(address, prefix_length);
+    const auto built = try_from_value(address, prefix_length);
     if (!built.has_value()) {
         throw std::invalid_argument("invalid IP prefix");
     }

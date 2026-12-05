@@ -17,7 +17,6 @@
 
 #include <openssl/evp.h>
 
-#include "client_support.h"
 #include "redis_codec.h"
 #include "redis_pool.h"
 #include "ruvia/binary_text_encoding.h"
@@ -136,7 +135,7 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
 }
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
-    return client_ascii_equals_ignore_case(value, token);
+    return http_ascii_equals_ignore_case(value, token);
 }
 
 enum class redis_stream_read_kind : bool { read,

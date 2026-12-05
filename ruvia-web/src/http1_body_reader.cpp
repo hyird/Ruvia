@@ -17,7 +17,6 @@
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
 #include "inbound_buffer_ops.h"
-#include "io_operation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http1_connection_plan.h"
@@ -27,7 +26,9 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -84,7 +85,7 @@ private:
 }  // namespace
 
 // Reserve the initial capacity before exposing the active work set.
-connection_read_buffer::connection_read_buffer() noexcept {
+connection_read_buffer::connection_read_buffer() {
     storage_.reserve(initial_read_buffer_bytes);
 }
 
@@ -621,7 +622,14 @@ task<std::string_view> lazy_buffered_body::read_all(operation_options operation)
 
 task<void> lazy_buffered_body::discard(operation_options operation) {
     const operation_steps steps(std::move(operation));
-    while (co_await reader_.read(steps.next("request body read"))) {
+    for (;;) {
+        auto step = steps.try_next();
+        if (!step.has_value()) {
+            operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+        }
+        if (!co_await reader_.read(std::move(*step))) {
+            break;
+        }
     }
 }
 

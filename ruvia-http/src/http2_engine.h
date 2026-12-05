@@ -998,13 +998,13 @@ public:
     // A stale/mismatched plan is rejected distinctly before any field or stream
     // mutation. Informational status codes and HTTP/2-unrepresentable control
     // semantics are rejected as well.
-    [[nodiscard]] std::variant<http_buffered_response_write_plan, http_response_head_error> submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
-    [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(std::uint32_t stream_id, http_response head, http_response_trailer_intent trailer_intent);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(std::uint32_t stream_id, http_response head, http_response_trailer_intent trailer_intent);
     [[nodiscard]] http_data_submit_result submit_data(std::uint32_t stream_id, std::string_view chunk, http2_end_stream end_stream, std::size_t max_payload_bytes);
     [[nodiscard]] http_submit_status submit_interim_response_head(std::uint32_t stream_id, const http_interim_response_head& response);
-    [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options);
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options);
     [[nodiscard]] http_submit_status submit_connect_response_head(std::uint32_t stream_id, const http_response& response);
-    [[nodiscard]] std::variant<http2_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http2_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
     [[nodiscard]] http_finish_status finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers = {});
     [[nodiscard]] http_finish_status finish_response(std::uint32_t stream_id, const http_response_trailer_section& trailers);
     [[nodiscard]] http_finish_status finish_stream(std::uint32_t stream_id);
@@ -1052,7 +1052,7 @@ public:
 
     // --- client role -------------------------------------------------------------
     [[nodiscard]] std::size_t available_local_request_streams(std::size_t local_limit) const noexcept;
-    [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_request_head(const http_request_head_view& request);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_request_head(const http_request_head_view& request);
 
     // A DATA event borrows bytes from the accepted input and retains the matching
     // receive-window debt; destroying its credit hands the bytes to
@@ -1188,10 +1188,10 @@ private:
     // Queues the staged request fields as the next client stream's HEADERS.
     // A failure consumes neither a stream identifier nor a concurrency slot.
     template <typename prepare_type>
-    [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare);
-    [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source);
-    [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
-    [[nodiscard]] std::variant<std::uint32_t, http_submit_status> submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source);
     void release_local_request_stream_if_closed(http2_stream_state& stream) noexcept;
     void release_local_request_stream(http2_stream_state& stream) noexcept;
     void retire_stream_if_complete(std::uint32_t stream_id) noexcept;

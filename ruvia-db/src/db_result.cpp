@@ -21,25 +21,25 @@
 
 namespace ruvia {
 
-db_value::db_value(std::nullptr_t) :
+db_value::db_value(std::nullptr_t) noexcept :
     storage_(std::monostate{}) {}
 
-db_value::db_value(const char* value) :
+db_value::db_value(const char* value) noexcept :
     storage_(value == nullptr ? storage_type(std::monostate{}) : storage_type(std::in_place_type<borrowed_text>, value)) {}
 
-db_value::db_value(std::string_view value) :
+db_value::db_value(std::string_view value) noexcept :
     storage_(std::in_place_type<borrowed_text>, value) {}
 
-db_value::db_value(byte_view value) :
+db_value::db_value(byte_view value) noexcept :
     storage_(std::in_place_type<borrowed_bytes>, value) {}
 
-db_value::db_value(const ruvia::bytes& value) :
+db_value::db_value(const ruvia::bytes& value) noexcept :
     storage_(std::in_place_type<borrowed_bytes>, value.view()) {}
 
-db_value::db_value(std::in_place_type_t<std::string>, std::string value) :
+db_value::db_value(std::in_place_type_t<std::string>, std::string value) noexcept :
     storage_(std::in_place_type<std::string>, std::move(value)) {}
 
-db_value::db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) :
+db_value::db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) noexcept :
     storage_(std::in_place_type<ruvia::bytes>, std::move(value)) {}
 
 db_value::db_value(const uuid& value) :
@@ -82,7 +82,7 @@ db_value::db_value(const db_value& other) :
         }
     }, other.storage_)) {}
 
-db_value::db_value(bool value) :
+db_value::db_value(bool value) noexcept :
     storage_(std::in_place_type<bool>, value) {}
 
 db_value_type db_value::type() const noexcept {
@@ -301,17 +301,6 @@ db_field_lookup db_row::find(std::string_view column) const& noexcept {
         }
     }
     return result;
-}
-
-const db_field& db_row::operator[](std::string_view column) const& {
-    const auto lookup = find(column);
-    if (lookup.status_ == unique_lookup_status::repeated) {
-        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous column names");
-    }
-    if (lookup.status_ == unique_lookup_status::absent) {
-        throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
-    }
-    return *lookup.value_;
 }
 
 const db_field* db_row::begin() const& noexcept {

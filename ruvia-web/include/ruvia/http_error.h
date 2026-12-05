@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -76,8 +77,8 @@ public:
     explicit http_error(http_error_info_options options);
     // 接管已由领域验证收集的诊断；文本参数仍复制拥有。
     http_error(http_status_code status, std::string_view code, std::string_view message, std::string_view status_text, std::vector<validation_issue>&& issues);
-    http_error(const http_error&) = default;
-    http_error& operator=(const http_error& other);
+    http_error(const http_error&) noexcept = default;
+    http_error& operator=(const http_error&) noexcept = default;
     http_error(http_error&&) noexcept = default;
     http_error& operator=(http_error&&) noexcept = default;
     [[nodiscard]] const char* what() const noexcept RUVIA_LIFETIMEBOUND override;
@@ -89,31 +90,35 @@ public:
     }
 
     [[nodiscard]] std::string_view status_text() const& noexcept RUVIA_LIFETIMEBOUND {
-        return status_text_;
+        return payload_ != nullptr ? std::string_view(payload_->status_text_) : std::string_view{};
     }
     [[nodiscard]] std::string_view status_text() const&& = delete;
 
     [[nodiscard]] std::string_view code() const& noexcept RUVIA_LIFETIMEBOUND {
-        return code_;
+        return payload_ != nullptr ? std::string_view(payload_->code_) : std::string_view{};
     }
     [[nodiscard]] std::string_view code() const&& = delete;
 
     [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
-        return message_;
+        return payload_ != nullptr ? std::string_view(payload_->message_) : std::string_view{};
     }
     [[nodiscard]] std::string_view message() const&& = delete;
 
     [[nodiscard]] std::span<const validation_issue> validation_issues() const& noexcept RUVIA_LIFETIMEBOUND {
-        return validation_issues_;
+        return payload_ != nullptr ? std::span<const validation_issue>(payload_->validation_issues_) : std::span<const validation_issue>{};
     }
     [[nodiscard]] std::span<const validation_issue> validation_issues() const&& = delete;
 
 private:
+    struct payload_type final {
+        std::string status_text_;
+        std::string code_;
+        std::string message_;
+        std::vector<validation_issue> validation_issues_;
+    };
+
     http_status_code status_{http_status::internal_server_error};
-    std::string status_text_;
-    std::string code_;
-    std::string message_;
-    std::vector<validation_issue> validation_issues_;
+    std::shared_ptr<const payload_type> payload_;
 };
 
 [[nodiscard]] std::string_view default_error_code(http_status_code status) noexcept;

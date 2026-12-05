@@ -309,9 +309,17 @@ task<void> db_transaction::finish_task(request_io_metrics* io_metrics, operation
     operation.start();
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
     auto& lease_value = operation.lease();
-    co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-        return commit_lease ? client.commit_transaction(lease_value.slot_, linked.options()) : client.rollback_transaction(lease_value.slot_, linked.options());
-    });
+    auto finish = [&] {
+        try {
+            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+                return commit_lease ? client.commit_transaction(lease_value.slot_, linked.options()) : client.rollback_transaction(lease_value.slot_, linked.options());
+            });
+        } catch (...) {
+            lease_value.abort();
+            throw;
+        }
+    }();
+    co_await std::move(finish);
     operation.finish_closed();
 }
 
@@ -521,9 +529,17 @@ task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_m
     operation.start();
     auto effective = admit_db_operation(operation, std::move(operation_value));
     auto& lease_value = operation.lease();
-    auto row = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-        return client.read_stream_row(lease_value.slot_, lease_value.fields_, column_names, effective.options());
-    });
+    auto read_op = [&] {
+        try {
+            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+                return client.read_stream_row(lease_value.slot_, lease_value.fields_, column_names, effective.options());
+            });
+        } catch (...) {
+            lease_value.abort();
+            throw;
+        }
+    }();
+    auto row = co_await std::move(read_op);
     if (row) {
         operation.finish_active();
     } else {
@@ -546,9 +562,17 @@ task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operatio
     operation.start();
     auto effective = admit_db_operation(operation, std::move(operation_value));
     auto& lease_value = operation.lease();
-    co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-        return client.close_stream(lease_value.slot_, effective.options());
-    });
+    auto close_op = [&] {
+        try {
+            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+                return client.close_stream(lease_value.slot_, effective.options());
+            });
+        } catch (...) {
+            lease_value.abort();
+            throw;
+        }
+    }();
+    co_await std::move(close_op);
     operation.finish_closed();
 }
 

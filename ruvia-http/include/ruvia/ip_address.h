@@ -231,14 +231,14 @@ public:
     [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
     explicit ip_prefix(std::string_view text);
 
-    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, std::uint8_t prefix_length) noexcept;
+    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept;
     template <std::integral integer_type>
         requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
-    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, integer_type prefix_length) noexcept {
+    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, integer_type prefix_length) noexcept {
         if (!std::in_range<std::uint8_t>(+prefix_length)) {
             return std::nullopt;
         }
-        return try_from(address, static_cast<std::uint8_t>(prefix_length));
+        return try_from_value(address, static_cast<std::uint8_t>(prefix_length));
     }
 
     ip_prefix(const ip_address& address, std::uint8_t prefix_length);
@@ -251,7 +251,7 @@ public:
         *this = ip_prefix(address, static_cast<std::uint8_t>(prefix_length));
     }
     ip_prefix(const ip_address&, bool) = delete;
-    static std::optional<ip_prefix> try_from(const ip_address&, bool) = delete;
+    static std::optional<ip_prefix> try_from_value(const ip_address&, bool) = delete;
 
     [[nodiscard]] constexpr ip_address address() const noexcept {
         return address_;

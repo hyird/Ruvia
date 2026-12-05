@@ -292,7 +292,7 @@ private:
 // order for cache-key generation. Returns std::nullopt when vary.is_wildcard().
 [[nodiscard]] std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary, const http_header_range_view& request_headers);
 
-[[nodiscard]] bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request);
+[[nodiscard]] bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) noexcept;
 
 // RFC 9111 section 4.2.3 Age calculation.
 struct http_cache_age_input final {

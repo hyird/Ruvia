@@ -28,8 +28,11 @@ class evp_digest_hasher final {
 public:
     evp_digest_hasher() :
         ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
-        if (!ctx_ || EVP_DigestInit_ex(ctx_.get(), algorithm(), nullptr) != 1) {
+        if (!ctx_) {
             throw std::bad_alloc();
+        }
+        if (EVP_DigestInit_ex(ctx_.get(), algorithm(), nullptr) != 1) {
+            throw std::runtime_error("OpenSSL EVP_DigestInit_ex failed");
         }
     }
 

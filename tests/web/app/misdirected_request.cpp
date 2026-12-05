@@ -103,11 +103,10 @@ std::vector<unsigned> http2_statuses(stream_type& stream, std::initializer_list<
     std::vector<unsigned> statuses(targets.size(), 0);
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const auto submitted = peer.submit_request_head(ruvia::http_request_head_view{.scheme_ = (targets.begin() + i)->scheme_, .authority_ = (targets.begin() + i)->authority_, .target_ = "/origin"});
-        const auto* id = std::get_if<ruvia::http_stream_id>(&submitted);
-        if (id == nullptr) {
+        if (!submitted) {
             throw std::runtime_error("HTTP/2 test request rejected locally");
         }
-        pending.emplace(*id, i);
+        pending.emplace(*submitted, i);
     }
     std::string output;
     std::array<char, 16384> input{};

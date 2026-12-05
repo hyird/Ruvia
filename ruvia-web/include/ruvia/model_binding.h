@@ -37,9 +37,6 @@ struct request_model_parse_options final {
 
 namespace detail {
 
-using ::ruvia::request_model_parse_options;
-using ::ruvia::validation_target;
-
 [[nodiscard]] inline constexpr std::string_view trim_http_ows(std::string_view value) noexcept {
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
         value.remove_prefix(1);

@@ -426,30 +426,17 @@ public:
         request_written_(request_written) {
         capture_connection(connection);
     }
-    http_client_error(const http_client_error& other) :
-        std::system_error(other),
-        status_(other.status_),
-        redirect_hops_(other.redirect_hops_),
-        request_written_(other.request_written_) {
-        capture_connection(other.connection_info());
-    }
+    http_client_error(const http_client_error&) noexcept = default;
     http_client_error(http_client_error&&) noexcept = default;
-    http_client_error& operator=(const http_client_error& other) {
-        std::system_error::operator=(other);
-        status_ = other.status_;
-        redirect_hops_ = other.redirect_hops_;
-        request_written_ = other.request_written_;
-        capture_connection(other.connection_info());
-        return *this;
-    }
-    http_client_error& operator=(http_client_error&&) = default;
+    http_client_error& operator=(const http_client_error&) noexcept = default;
+    http_client_error& operator=(http_client_error&&) noexcept = default;
 
     [[nodiscard]] std::optional<http_status_code> status() const noexcept {
         return status_;
     }
     /// 已建立连接的失败保留快照；拨号尚未建立连接时为空。
     [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return connection_ ? &*connection_ : nullptr;
+        return connection_.get();
     }
     const http_client_connection_info* connection_info() const&& = delete;
     /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
@@ -472,14 +459,11 @@ private:
             connection_.reset();
             return;
         }
-        if (!connection_) {
-            connection_.emplace();
-        }
         // 错误可比 response 存活更久，文本独立拥有。
-        *connection_ = *connection;
+        connection_ = std::make_shared<const http_client_connection_info>(*connection);
     }
     std::optional<http_status_code> status_;
-    std::optional<http_client_connection_info> connection_;
+    std::shared_ptr<const http_client_connection_info> connection_;
     std::size_t redirect_hops_{0};
     bool request_written_;
 };

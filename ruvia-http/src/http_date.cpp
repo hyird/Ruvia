@@ -153,34 +153,20 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     });
 }
 
-[[nodiscard]] std::optional<int> parse_fixed_digits(std::string_view value) noexcept {
-    if (value.empty()) {
-        return std::nullopt;
-    }
-    int parsed_value = 0;
-    for (const auto c : value) {
-        if (c < '0' || c > '9') {
-            return std::nullopt;
-        }
-        parsed_value = parsed_value * 10 + (c - '0');
-    }
-    return parsed_value;
-}
-
 [[nodiscard]] std::optional<std::time_t> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
     if (value.size() != http_imf_fixdate_size || !is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
-    const auto day = parse_fixed_digits(value.substr(5, 2));
+    int day = 0;
+    int year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
     const auto month = month_index(value.substr(8, 3), ignore_case);
-    const auto year = parse_fixed_digits(value.substr(12, 4));
-    const auto hour = parse_fixed_digits(value.substr(17, 2));
-    const auto minute = parse_fixed_digits(value.substr(20, 2));
-    const auto second = parse_fixed_digits(value.substr(23, 2));
-    if (!day || month == 0 || !year || !hour || !minute || !second) {
+    if (!detail::parse_fixed_digits(value, 5, 2, day) || month == 0 || !detail::parse_fixed_digits(value, 12, 4, year) || !detail::parse_fixed_digits(value, 17, 2, hour) || !detail::parse_fixed_digits(value, 20, 2, minute) || !detail::parse_fixed_digits(value, 23, 2, second)) {
         return std::nullopt;
     }
-    return detail::http_civil_to_time_t(*year, month, *day, *hour, *minute, *second);
+    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
@@ -188,19 +174,17 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
-    auto day_field = value.substr(8, 2);
-    if (day_field.front() == ' ') {
-        day_field.remove_prefix(1);
-    }
-    const auto day = parse_fixed_digits(day_field);
-    const auto hour = parse_fixed_digits(value.substr(11, 2));
-    const auto minute = parse_fixed_digits(value.substr(14, 2));
-    const auto second = parse_fixed_digits(value.substr(17, 2));
-    const auto year = parse_fixed_digits(value.substr(20, 4));
-    if (month == 0 || !day || !hour || !minute || !second || !year) {
+    // asctime pads a one-digit day with a space.
+    const bool padded_day = value[8] == ' ';
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int year = 0;
+    if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
         return std::nullopt;
     }
-    return detail::http_civil_to_time_t(*year, month, *day, *hour, *minute, *second);
+    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case) noexcept {
@@ -212,13 +196,13 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (body.size() != 22 || body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || !http_date_text_equals(body.substr(19, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
-    const auto day = parse_fixed_digits(body.substr(0, 2));
+    int day = 0;
+    int short_year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
     const auto month = month_index(body.substr(3, 3), ignore_case);
-    const auto short_year = parse_fixed_digits(body.substr(7, 2));
-    const auto hour = parse_fixed_digits(body.substr(10, 2));
-    const auto minute = parse_fixed_digits(body.substr(13, 2));
-    const auto second = parse_fixed_digits(body.substr(16, 2));
-    if (!day || month == 0 || !short_year || !hour || !minute || !second) {
+    if (!detail::parse_fixed_digits(body, 0, 2, day) || month == 0 || !detail::parse_fixed_digits(body, 7, 2, short_year) || !detail::parse_fixed_digits(body, 10, 2, hour) || !detail::parse_fixed_digits(body, 13, 2, minute) || !detail::parse_fixed_digits(body, 16, 2, second)) {
         return std::nullopt;
     }
     const auto now = std::time(nullptr);
@@ -233,10 +217,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     const int upper_year = current_utc->tm_year + 1900 + 50;
-    auto year = upper_year - upper_year % 100 + *short_year;
+    auto year = upper_year - upper_year % 100 + short_year;
     // RFC 9110 section 5.6.7 applies the rolling 50-year pivot to the full
     // timestamp. Equal years alone do not establish that a date is in range.
-    const std::array date_fields{month, *day, *hour, *minute, *second};
+    const std::array date_fields{month, day, hour, minute, second};
     const std::array reference_fields{current_utc->tm_mon + 1, current_utc->tm_mday, current_utc->tm_hour, current_utc->tm_min, current_utc->tm_sec};
     if (year > upper_year || (year == upper_year && date_fields > reference_fields)) {
         year -= 100;
@@ -244,10 +228,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     // A year ending in 00 can represent February 29 only every 400 years.
     // If the selected century has no leap day, use the most recent one
     // that can represent this timestamp.
-    if (*short_year == 0 && month == 2 && *day == 29) {
+    if (short_year == 0 && month == 2 && day == 29) {
         year -= year % 400;
     }
-    return detail::http_civil_to_time_t(year, month, *day, *hour, *minute, *second);
+    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case) noexcept {
@@ -330,22 +314,6 @@ std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value)
 
 namespace {
 
-[[nodiscard]] constexpr bool parse_rfc3339_digits(std::string_view text, std::size_t offset, std::size_t count, int& out) noexcept {
-    if (offset + count > text.size()) {
-        return false;
-    }
-    int value = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const char ch = text[offset + i];
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        value = value * 10 + (ch - '0');
-    }
-    out = value;
-    return true;
-}
-
 inline void write_padded_digits(char* out, unsigned value, std::size_t width) noexcept {
     for (std::size_t i = width; i > 0; --i) {
         out[i - 1] = static_cast<char>('0' + (value % 10U));
@@ -366,7 +334,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     int hour = 0;
     int minute = 0;
     int second = 0;
-    if (!parse_rfc3339_digits(value, 0, 4, year) || !parse_rfc3339_digits(value, 5, 2, month) || !parse_rfc3339_digits(value, 8, 2, day) || !parse_rfc3339_digits(value, 11, 2, hour) || !parse_rfc3339_digits(value, 14, 2, minute) || !parse_rfc3339_digits(value, 17, 2, second)) {
+    if (!detail::parse_fixed_digits(value, 0, 4, year) || !detail::parse_fixed_digits(value, 5, 2, month) || !detail::parse_fixed_digits(value, 8, 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second)) {
         return std::nullopt;
     }
     const std::chrono::year_month_day ymd{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
@@ -403,7 +371,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
         ++pos;
         int tz_hour = 0;
         int tz_minute = 0;
-        if (pos + 5 != value.size() || value[pos + 2] != ':' || !parse_rfc3339_digits(value, pos, 2, tz_hour) || !parse_rfc3339_digits(value, pos + 3, 2, tz_minute) || tz_hour > 23 || tz_minute > 59) {
+        if (pos + 5 != value.size() || value[pos + 2] != ':' || !detail::parse_fixed_digits(value, pos, 2, tz_hour) || !detail::parse_fixed_digits(value, pos + 3, 2, tz_minute) || tz_hour > 23 || tz_minute > 59) {
             return std::nullopt;
         }
         pos += 5;

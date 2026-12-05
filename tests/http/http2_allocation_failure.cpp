@@ -229,7 +229,7 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
         transfer(client, server);
         for (unsigned round = 0; round != 2; ++round) {
             const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/fault"});
-            require(std::holds_alternative<ruvia::http_stream_id>(submitted), "request rejected");
+            require(submitted.has_value(), "request rejected");
             transfer(client, server);
             auto request = server.next_event();
             auto* head = request ? request->request_head() : nullptr;
@@ -246,24 +246,23 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
                 allocation_scope scope(failure);
                 try {
                     const auto result = server.submit_response_head(head->stream_id(), response, plan);
-                    committed = std::holds_alternative<ruvia::http_buffered_response_write_plan>(result);
+                    committed = result.has_value();
                 } catch (const std::bad_alloc&) {
                     observed.failed = true;
                 }
                 observed.allocations = allocation_index;
             } else {
                 const auto result = server.submit_response_head(head->stream_id(), response, plan);
-                committed = std::holds_alternative<ruvia::http_buffered_response_write_plan>(result);
+                committed = result.has_value();
             }
             observed.terminal = server.connection_error().has_value();
             if (observed.failed && observed.terminal) {
                 const auto retry = server.submit_response_head(head->stream_id(), response, plan);
-                const auto* error = std::get_if<ruvia::http_response_head_error>(&retry);
-                require(error != nullptr && *error == ruvia::http_response_head_error::closed, "fatal compression failure accepted another submission");
+                require(!retry && retry.error() == ruvia::http_response_head_error::closed, "fatal compression failure accepted another submission");
             } else {
                 if (observed.failed) {
                     const auto retry = server.submit_response_head(head->stream_id(), response, plan);
-                    committed = std::holds_alternative<ruvia::http_buffered_response_write_plan>(retry);
+                    committed = retry.has_value();
                 }
                 require(committed, "recoverable preparation failure could not commit");
                 transfer(server, client);
@@ -501,7 +500,8 @@ TEST(Ruvia, sse_parser_discards_unpublished_event_on_allocation_failure) {
 
 TEST(Ruvia, multipart_parser_releases_oversized_buffers_at_terminal_poll_and_reset) {
     const auto boundary = ruvia::parse_multipart_boundary("multipart/form-data; boundary=b");
-    ruvia::multipart_parser parser({.boundary_ = std::get<ruvia::multipart_boundary>(boundary)});
+    ASSERT_TRUE(boundary.has_value());
+    ruvia::multipart_parser parser({.boundary_ = *boundary});
     const std::string payload(128 * 1024, 'x');
     const auto body = "--b\r\nContent-Disposition: form-data; name=field\r\n\r\n" + payload + "\r\n--b--\r\n";
     const auto empty_body = "--b--\r\n" + payload;
@@ -545,10 +545,11 @@ TEST(Ruvia, multipart_parser_releases_large_unfolding_scratch_before_streaming_b
         GTEST_SKIP() << "MSVC debug iterator proxies (_ITERATOR_DEBUG_LEVEL > 0) allocate inside noexcept container constructors";
     }
     const auto boundary = ruvia::parse_multipart_boundary("multipart/form-data; boundary=b");
+    ASSERT_TRUE(boundary.has_value());
     const std::string ignored_value(16 * 1024, 'x');
     for (const std::string_view separator : {" ", "\r\n "}) {
         const auto headers = "--b\r\nContent-Disposition: form-data; name=field\r\nContent-Type: text/plain\r\nX-Ignored:" + std::string(separator) + ignored_value + "\r\n\r\n";
-        ruvia::multipart_parser parser({.boundary_ = std::get<ruvia::multipart_boundary>(boundary)});
+        ruvia::multipart_parser parser({.boundary_ = *boundary});
         parser.feed(headers);
         const auto before = live_allocations.load();
         const auto waiting = parser.poll();

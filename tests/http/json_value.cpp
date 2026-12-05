@@ -163,3 +163,17 @@ TEST(Ruvia, json_value_cursor_retries_split_unicode_and_number) {
     EXPECT_TRUE(ruvia::skip_json_value(input, 0));
     EXPECT_TRUE(input.empty());
 }
+
+TEST(Ruvia, model_map_erase_works_on_borrowed_json_strings) {
+    constexpr std::string_view wire = R"({"alpha":"one","beta":"two","gamma":"three"})";
+    auto parsed = ruvia::parse_json_borrowed<ruvia::map<ruvia::string>>(wire);
+    ASSERT_TRUE(parsed.has_value());
+    auto values = std::move(parsed).take_value();
+    EXPECT_TRUE(values.erase("beta"));
+    EXPECT_FALSE(values.erase("beta"));
+    EXPECT_EQ(values.size(), std::size_t{2});
+    ASSERT_NE(values.find("alpha"), nullptr);
+    EXPECT_EQ(values.find("alpha")->view(), "one");
+    ASSERT_NE(values.find("gamma"), nullptr);
+    EXPECT_EQ(values.find("gamma")->view(), "three");
+}

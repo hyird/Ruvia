@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -277,15 +278,15 @@ public:
     explicit http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept;
     void release_content() noexcept;
     void abort() noexcept;
-    [[nodiscard]] std::variant<chunk, http1_request_content_write_error> plan_chunk(std::span<const char> payload RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] tl::expected<chunk, http1_request_content_write_error> plan_chunk(std::span<const char> payload RUVIA_LIFETIMEBOUND) noexcept;
     template <detail::temporary_owning_contiguous_range<char> payload_type>
-    std::variant<chunk, http1_request_content_write_error> plan_chunk(payload_type&&) noexcept = delete;
-    std::variant<chunk, http1_request_content_write_error> plan_chunk(std::initializer_list<char>) noexcept = delete;
+    tl::expected<chunk, http1_request_content_write_error> plan_chunk(payload_type&&) noexcept = delete;
+    tl::expected<chunk, http1_request_content_write_error> plan_chunk(std::initializer_list<char>) noexcept = delete;
     void commit_chunk();
     // Returns a view into buffer. Transmit it, then commit_finish(). Known-length
     // bodies return an empty view and still require a successful commit_finish().
     // Trailer names and values may borrow buffer. Failure leaves buffer unchanged.
-    [[nodiscard]] std::variant<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, std::span<const http_header_view> trailers = {}) noexcept;
+    [[nodiscard]] tl::expected<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, std::span<const http_header_view> trailers = {}) noexcept;
     void commit_finish();
     [[nodiscard]] bool finished() const noexcept {
         return finished_;

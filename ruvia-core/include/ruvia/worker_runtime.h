@@ -131,7 +131,7 @@ public:
         void operator&() const = delete;
         ~thread_join_operation();
         [[nodiscard]] bool await_ready();
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
         [[nodiscard]] std::uintptr_t await_resume();
 
     private:
@@ -151,7 +151,7 @@ public:
     // Wait asynchronously for that HANDLE, close it, and call join() to reap
     // the exited thread. Zero means already joined. Runtime must outlive the
     // operation; concurrent join() is not permitted.
-    [[nodiscard]] thread_join_operation prepare_thread_join(worker_ref caller) &;
+    [[nodiscard]] thread_join_operation prepare_thread_join(worker_ref caller) & noexcept;
     thread_join_operation prepare_thread_join(worker_ref) && = delete;
 #endif
     // Takes reporting ownership of the first failure, if any: destruction no
@@ -166,7 +166,7 @@ public:
     // admission waits for the loop's root tasks, stop callbacks, and cleanup
     // to drain before stop_admission_ (or the default finalize) runs. The loop
     // borrows this runtime: no copy of it may outlive the runtime.
-    [[nodiscard]] event_loop loop() &;
+    [[nodiscard]] event_loop loop() & RUVIA_LIFETIMEBOUND;
     event_loop loop() && = delete;
 
 private:

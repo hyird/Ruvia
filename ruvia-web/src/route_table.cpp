@@ -256,11 +256,11 @@ std::string detail::route_table::url_for(std::string_view pattern, std::span<con
     return url;
 }
 
-detail::route_handler detail::resolved_route::handler() const noexcept {
+ruvia::route_handler detail::resolved_route::handler() const noexcept {
     return route_handler::from_raw(handler_target_, route_->endpoint().buffered()->invoke());
 }
 
-detail::route_stream_handler detail::resolved_route::stream_handler() const noexcept {
+ruvia::route_stream_handler detail::resolved_route::stream_handler() const noexcept {
     return route_stream_handler::from_raw(handler_target_, route_->endpoint().stream_invoke());
 }
 
@@ -878,7 +878,7 @@ namespace {
 struct classified_error final {
     http_error error_;
     std::string_view accepted_codings_{};
-    std::optional<detail::rate_limit_rejection> rate_limit_rejection_{};
+    std::optional<rate_limit_decision> rate_limit_rejection_{};
     // Not an HTTP-mapped failure: answered with a generic 500.
     bool unexpected_{false};
 };
@@ -900,7 +900,7 @@ struct classified_error final {
         return {.error_ = http_error(error)};
     } catch (const http_protocol_error& error) {
         return {.error_ = http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()})};
-    } catch (const detail::inbound_buffer_limit_error&) {
+    } catch (const ruvia::inbound_buffer_limit_error&) {
         return {.error_ = http_error({.status_ = ruvia::http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"})};
     } catch (const blocking_operation_rejected& error) {
         // The blocking pool refused the work or the worker is going away. That
@@ -931,7 +931,7 @@ void apply_exception_response_metadata(http_response& response, const classified
     if (!error_info.accepted_codings_.empty()) {
         response.header("Accept-Encoding", error_info.accepted_codings_);
     } else if (error_info.rate_limit_rejection_.has_value()) {
-        detail::apply_rate_limit_rejection_headers(response, *error_info.rate_limit_rejection_);
+        apply_rate_limit_headers(response, *error_info.rate_limit_rejection_);
     }
 }
 

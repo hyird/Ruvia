@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -467,15 +468,19 @@ public:
     // nghttp3. The buffers remain valid through commit_output() and QUIC keeps
     // the underlying bytes alive until acknowledge_output().
     // QUIC reports exactly the accepted prefix through commit_output().
+    // commit_output() and acknowledge_output() rethrow a callback failure or
+    // std::bad_alloc after poisoning the connection with internal_error.
     [[nodiscard]] http3_transport_result peek_output(std::size_t max_bytes, http3_stream_output& output);
-    [[nodiscard]] http3_transport_status commit_output(http_stream_id stream_id, std::size_t bytes) noexcept;
-    [[nodiscard]] http3_transport_status acknowledge_output(http_stream_id stream_id, std::uint64_t bytes) noexcept;
+    [[nodiscard]] http3_transport_status commit_output(http_stream_id stream_id, std::size_t bytes);
+    [[nodiscard]] http3_transport_status acknowledge_output(http_stream_id stream_id, std::uint64_t bytes);
     // Suspend scheduling a local send half when QUIC stream credit is
     // exhausted; unblock after QUIC grants credit. Neither changes credit,
     // commits bytes nor resumes an application body source.
-    // Both return closed after a connection error.
+    // Both return closed after a connection error. unblock_stream() rethrows
+    // a callback failure or std::bad_alloc after poisoning the connection
+    // with internal_error.
     [[nodiscard]] http3_transport_status block_stream(http_stream_id stream_id) noexcept;
-    [[nodiscard]] http3_transport_status unblock_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] http3_transport_status unblock_stream(http_stream_id stream_id);
 
     // Report termination of the local receive/send half, respectively.
     // With the peer's error code, publish a RESET_STREAM/STOP_SENDING
@@ -487,9 +492,10 @@ public:
     // the driver still reports final retirement through close_stream().
     // Both return closed after a connection error. A critical receive stream
     // termination can return protocol_error; connection_error() carries its
-    // HTTP/3 error code.
-    [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt) noexcept;
-    [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt) noexcept;
+    // HTTP/3 error code. Both rethrow a callback failure or std::bad_alloc
+    // after poisoning the connection with internal_error.
+    [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
+    [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
     // Server only: absolute cumulative client-initiated bidirectional stream
     // limit granted by QUIC, not an increment or concurrent-stream count.
     // The transport supplies monotonically increasing limits; client is a no-op.
@@ -566,12 +572,12 @@ public:
     // derives; connection-specific fields are rejected. A head whose plan
     // sends content leaves the stream open for submit_data(), whose total
     // must equal the planned length before finish_stream().
-    [[nodiscard]] std::variant<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
     // Streaming final head: an application Content-Length becomes the exact
     // content total; otherwise the content is unbounded. A body-suppressed
     // response (HEAD request, 204, 304) ends the stream with its head; the
     // request method is the one the stream received.
-    [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
     // A 1xx response before the final head (RFC 9114 §4.1). invalid_message:
     // the field section exceeds the local or peer field section limit.
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
@@ -597,7 +603,7 @@ public:
     // validate_websocket_handshake() accepted: the 200 head carries the
     // negotiated subprotocol and permessage-deflate parameters, and the
     // stream continues as a tunnel like submit_connect_response_head().
-    [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
 
     // One QUIC DATAGRAM frame payload (RFC 9221) carrying an HTTP/3 Datagram.
     // A datagram for a stream whose head was not decoded, or that closed, is
@@ -622,16 +628,19 @@ public:
     // Server only: the current RFC 9218 priority of an open request stream.
     [[nodiscard]] std::optional<http_priority> stream_priority(http_stream_id stream_id) const noexcept;
     // Final retirement of a QUIC stream, with the application error codes of
-    // the RESET_STREAM/STOP_SENDING that ended either half, if any.
-    [[nodiscard]] http3_transport_status close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) noexcept;
+    // the RESET_STREAM/STOP_SENDING that ended either half, if any. Rethrows a
+    // callback failure or std::bad_alloc after poisoning the connection with
+    // internal_error.
+    [[nodiscard]] http3_transport_status close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error);
     // Graceful shutdown (RFC 9114 §5.2): on a server, begin_drain() sends the
     // shutdown-notice GOAWAY that still admits in-flight requests and
     // finish_drain() sends the final GOAWAY naming the first unprocessed
     // request stream. A client (or a server that already received a peer
     // GOAWAY) moves directly to the final GOAWAY on begin_drain(). Both return
-    // closed after a connection error.
-    [[nodiscard]] http_submit_status begin_drain() noexcept;
-    [[nodiscard]] http_submit_status finish_drain() noexcept;
+    // closed after a connection error, and rethrow a callback failure or
+    // std::bad_alloc after poisoning the connection with internal_error.
+    [[nodiscard]] http_submit_status begin_drain();
+    [[nodiscard]] http_submit_status finish_drain();
     // True once this endpoint began its own drain (begin_drain() / finish_drain()).
     [[nodiscard]] bool local_draining() const noexcept;
     // True once a valid peer GOAWAY arrived.
@@ -668,7 +677,7 @@ private:
 // fingerprint string: "CONTROL_FRAMES|FIRST_STREAM_ID|PSEUDO_HEADER_ORDER".
 class http3_fingerprint_collector final {
 public:
-    explicit http3_fingerprint_collector(http_fingerprint_options options = {});
+    explicit http3_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
     void observe_frame(const http3_frame_metadata& frame) noexcept;
     void observe_field(const http3_field_metadata& field) noexcept;

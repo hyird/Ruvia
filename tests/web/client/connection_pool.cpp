@@ -927,7 +927,7 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
         const auto append_capsule = [&](std::uint64_t type, std::string_view payload) {
             std::array<std::byte, 16> header;
             const auto encoded = ruvia::encode_http_capsule_header(header, type, payload.size());
-            wire.append(ruvia::as_chars(std::span<const std::byte>(header)).data(), std::get<std::size_t>(encoded));
+            wire.append(ruvia::as_chars(std::span<const std::byte>(header)).data(), encoded.value());
             wire.append(payload);
         };
         append_capsule(17, first_payload);

@@ -481,7 +481,7 @@ private:
                             throw std::runtime_error("cookie test interim head rejected");
                         }
                         response.header("set-cookie", "session=ready; Path=/");
-                        if (!std::holds_alternative<ruvia::http_response_stream_commit_plan>(connection.submit_streaming_response_head(stream_id, std::move(response)))) {
+                        if (!connection.submit_streaming_response_head(stream_id, std::move(response))) {
                             throw std::runtime_error("cookie test streaming head rejected");
                         }
                         streaming_request.emplace(std::move(*request));
@@ -492,7 +492,7 @@ private:
                         const auto built = request->build_request();
                         requests_[received++].assign(built.header("cookie").value_or(std::string_view{}));
                         const auto head = connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                        if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(head)) {
+                        if (!head) {
                             throw std::runtime_error("cookie test response rejected");
                         }
                     }

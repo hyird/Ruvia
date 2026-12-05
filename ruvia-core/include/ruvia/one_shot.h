@@ -126,7 +126,7 @@ public:
     }
 
 private:
-    explicit one_shot_completion(std::shared_ptr<detail::one_shot_state<t_type>> state_value) :
+    explicit one_shot_completion(std::shared_ptr<detail::one_shot_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
 
     template <typename arg_type>
@@ -272,7 +272,7 @@ public:
     // silently turn a temporary receiver into an already-closed operation.
     // A relative options.timeout_ bounds the wait from its start; a deadline
     // that has passed reports timed_out unless a value is ready.
-    [[nodiscard]] wait_operation wait(operation_options options = {}) & {
+    [[nodiscard]] wait_operation wait(operation_options options = {}) & noexcept {
         return wait_operation(state_, std::move(options));
     }
     wait_operation wait(operation_options = {}) && = delete;
@@ -290,7 +290,7 @@ public:
 
     // Closing discards an unconsumed value before returning and closes every
     // future wait. Its destruction may reenter this receiver or its completion.
-    void close() {
+    void close() noexcept {
         if (!state_) {
             return;
         }
@@ -313,7 +313,7 @@ public:
     }
 
 private:
-    explicit one_shot_receiver(std::shared_ptr<detail::one_shot_state<t_type>> state_value) :
+    explicit one_shot_receiver(std::shared_ptr<detail::one_shot_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
     std::shared_ptr<detail::one_shot_state<t_type>> state_;
     friend struct detail::one_shot_access;

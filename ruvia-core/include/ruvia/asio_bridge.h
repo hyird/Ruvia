@@ -23,6 +23,7 @@
 
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_scope.h"
@@ -66,7 +67,7 @@ public:
         result_(std::move(value)) {}
 
     asio_completion(const asio_completion&) = default;
-    asio_completion(asio_completion&&) = default;
+    asio_completion(asio_completion&&) noexcept(std::is_void_v<result_type> || std::is_nothrow_move_constructible_v<result_type>) = default;
     asio_completion& operator=(const asio_completion&) = delete;
     asio_completion& operator=(asio_completion&&) = delete;
 
@@ -108,7 +109,7 @@ private:
 template <typename result_type, typename initiate_type>
 class asio_completion_awaiter final {
 public:
-    explicit asio_completion_awaiter(initiate_type initiate) :
+    explicit asio_completion_awaiter(initiate_type initiate) noexcept(std::is_nothrow_move_constructible_v<initiate_type>) :
         initiate_(std::move(initiate)) {}
     asio_completion_awaiter(const asio_completion_awaiter&) = delete;
     asio_completion_awaiter& operator=(const asio_completion_awaiter&) = delete;
@@ -148,7 +149,7 @@ public:
         return state_.suspend(continuation);
     }
 
-    [[nodiscard]] asio_completion<result_type> await_resume() {
+    [[nodiscard]] asio_completion<result_type> await_resume() noexcept(std::is_void_v<result_type> || std::is_nothrow_move_constructible_v<result_type>) {
         return state_.take_value();
     }
 
@@ -246,7 +247,7 @@ public:
     event_loop_attachment& operator=(event_loop_attachment&& other) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] event_loop loop() const& noexcept;
+    [[nodiscard]] event_loop loop() const& noexcept RUVIA_LIFETIMEBOUND;
     event_loop loop() const&& = delete;
     // Runs the attached context on the current thread with Ruvia's worker
     // identity installed. A callback may destroy the attachment during run();
@@ -305,12 +306,17 @@ public:
 
     static void complete(void* raw) noexcept {
         auto* state_value = static_cast<task_completion_state*>(raw);
-        auto executor = asio::get_associated_executor(state_value->handler_);
-        auto completion_allocator = state_value->allocator_;
-        state_owner_type owner_value(state_value, state_deleter_type{state_allocator_type(state_value->allocator_)});
-        asio::post(executor, asio::bind_allocator(std::move(completion_allocator), [owner_value = std::move(owner_value)]() mutable {
-            deliver(std::move(owner_value));
-        }));
+        try {
+            auto executor = asio::get_associated_executor(state_value->handler_);
+            auto completion_allocator = state_value->allocator_;
+            state_owner_type owner_value(state_value, state_deleter_type{state_allocator_type(state_value->allocator_)});
+            asio::post(executor, asio::bind_allocator(std::move(completion_allocator), [owner_value = std::move(owner_value)]() mutable {
+                deliver(std::move(owner_value));
+            }));
+        } catch (...) {
+            report_unhandled_failure("asio task completion dispatch", std::current_exception());
+            std::terminate();
+        }
     }
 
 private:

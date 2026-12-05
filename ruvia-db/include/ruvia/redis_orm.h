@@ -147,7 +147,7 @@ template <typename t_type>
     } else if constexpr (std::is_same_v<scalar_type, bytes>) {
         return as_chars(value.view());
     } else if constexpr (is_ruvia_enum<scalar_type>) {
-        return to_enum_string(value);
+        return require_enum_name(value);
     } else if constexpr (std::is_same_v<scalar_type, uuid>) {
         return value.format_to(std::span<char, uuid::text_size>(scratch.data(), uuid::text_size));
     } else if constexpr (std::is_same_v<scalar_type, decimal>) {
@@ -328,7 +328,7 @@ public:
     template <typename enum_type>
         requires is_ruvia_enum<enum_type>
     explicit redis_literal(enum_type value) :
-        redis_literal(to_enum_string(value)) {}
+        redis_literal(require_enum_name(value)) {}
     redis_literal(redis_literal&&) noexcept = default;
     redis_literal& operator=(redis_literal&&) = delete;
     redis_literal(const redis_literal&) = default;

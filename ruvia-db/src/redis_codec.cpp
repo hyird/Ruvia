@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include "client_support.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/redis_orm.h"
@@ -103,14 +103,24 @@ std::size_t resp_header_serialized_size(std::size_t arg_count) {
     return size;
 }
 
+std::optional<std::size_t> try_resp_bulk_serialized_size(std::size_t arg_bytes) noexcept {
+    if (arg_bytes > std::numeric_limits<std::uint64_t>::max()) {
+        return std::nullopt;
+    }
+    // '$', length digits, CRLF, payload, CRLF.
+    const auto framing = std::size_t{5} + decimal_size(static_cast<std::uint64_t>(arg_bytes));
+    if (arg_bytes > std::numeric_limits<std::size_t>::max() - framing) {
+        return std::nullopt;
+    }
+    return arg_bytes + framing;
+}
+
 std::size_t resp_bulk_serialized_size(std::size_t arg_bytes) {
-    std::size_t size = 0;
-    add_resp_serialized_size(size, 1);
-    add_resp_serialized_size(size, resp_decimal_size(arg_bytes));
-    add_resp_serialized_size(size, 2);
-    add_resp_serialized_size(size, arg_bytes);
-    add_resp_serialized_size(size, 2);
-    return size;
+    const auto size = try_resp_bulk_serialized_size(arg_bytes);
+    if (!size.has_value()) {
+        throw std::length_error("redis RESP command is too large");
+    }
+    return *size;
 }
 
 void append_resp_header(std::string& output, std::size_t arg_count) {
@@ -192,7 +202,7 @@ redis_reply_builder::redis_reply_builder(std::optional<std::size_t> max_reply_by
 redisReader* redis_reply_builder::create_reader() {
     auto* reader_value = redisReaderCreateWithFunctions(&functions_);
     if (reader_value == nullptr) {
-        throw redis_error(backend_error_code::protocol_error, "failed to create redis reader");
+        throw std::bad_alloc();
     }
     reader_value->privdata = this;
     if (max_reply_bytes_.has_value()) {
@@ -446,13 +456,13 @@ bool decode_redis_integer_bool(redis_value&& value) {
 }
 
 void decode_redis_ok(redis_value&& value) {
-    if (!client_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
+    if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
         throw redis_error(backend_error_code::command_failed, "unexpected redis status reply");
     }
 }
 
 void decode_redis_pong(redis_value&& value) {
-    if (!client_ascii_equals_ignore_case(redis_value_string(value), "PONG")) {
+    if (!http_ascii_equals_ignore_case(redis_value_string(value), "PONG")) {
         throw redis_error(backend_error_code::command_failed, "unexpected redis ping reply");
     }
 }
@@ -493,7 +503,7 @@ redis_set_result decode_redis_set_reply(redis_value&& value, const redis_set_opt
         return redis_types_access::set_result(applied);
     }
     if (!returns_previous) {
-        if (!client_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
+        if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
             throw redis_error(backend_error_code::command_failed, "unexpected redis set reply");
         }
         return redis_types_access::set_result(true);
@@ -702,13 +712,13 @@ redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
 // argument-less PING echoes an empty argument.
 bool is_redis_subscription_pong(const redis_value& value) {
     if (value.kind() == redis_value::kind_type::string) {
-        return client_ascii_equals_ignore_case(value.string(), "PONG");
+        return http_ascii_equals_ignore_case(value.string(), "PONG");
     }
     if (value.kind() != redis_value::kind_type::array) {
         return false;
     }
     const auto items = value.array();
-    return items.size() == 2 && items[0].kind() == redis_value::kind_type::string && client_ascii_equals_ignore_case(items[0].string(), "pong") && items[1].kind() == redis_value::kind_type::string && items[1].string().empty();
+    return items.size() == 2 && items[0].kind() == redis_value::kind_type::string && http_ascii_equals_ignore_case(items[0].string(), "pong") && items[1].kind() == redis_value::kind_type::string && items[1].string().empty();
 }
 
 }  // namespace ruvia::detail

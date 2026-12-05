@@ -45,7 +45,7 @@ public:
     // nullopt leaves output to nghttp3; the caller owns the control stream id
     // and initializes output before trying either source.
     [[nodiscard]] std::optional<http3_transport_result> peek(nghttp3_conn* connection, std::int64_t control_id, std::size_t max_bytes, http3_stream_output& output) noexcept;
-    [[nodiscard]] int commit(nghttp3_conn* connection, std::int64_t id, std::size_t bytes) noexcept;
+    [[nodiscard]] int commit(nghttp3_conn* connection, std::int64_t id, std::size_t bytes);
     [[nodiscard]] int acknowledge(nghttp3_conn* connection, std::int64_t id, std::uint64_t bytes) noexcept;
 
     void block() noexcept {

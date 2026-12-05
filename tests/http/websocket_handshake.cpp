@@ -48,13 +48,11 @@ http_request parse_request(std::string_view raw_request) {
 }
 
 [[nodiscard]] bool accepts_request(std::string_view raw_request) {
-    const auto result_value = validate_request(raw_request);
-    return std::holds_alternative<std::monostate>(result_value);
+    return validate_request(raw_request).has_value();
 }
 
 [[nodiscard]] bool rejects_request(std::string_view raw_request) {
-    const auto result_value = validate_request(raw_request);
-    return std::holds_alternative<ruvia::websocket_handshake_error>(result_value);
+    return !validate_request(raw_request).has_value();
 }
 
 std::string_view valid_handshake() {
@@ -180,8 +178,7 @@ TEST(Ruvia, ws_required_subprotocol_rejects_offers_without_a_supported_entry) {
         return validate_http1_websocket_handshake(parsed_value.state_.request(), parsed_value.state_.body_plan(), {.supported_subprotocols_ = std::span<const std::string_view>(supported), .require_subprotocol_ = required});
     };
     const auto accepts = [&](std::string_view raw_request, bool required) {
-        const auto result_value = validate(raw_request, required);
-        return std::holds_alternative<std::monostate>(result_value);
+        return validate(raw_request, required).has_value();
     };
 
     // Not required: an offer sharing nothing is still a valid handshake.
@@ -196,12 +193,11 @@ TEST(Ruvia, ws_required_subprotocol_rejects_offers_without_a_supported_entry) {
                              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
                              "Sec-WebSocket-Protocol: other, Chat.v1\r\n\r\n")}) {
         const auto result_value = validate(raw_request, true);
-        const auto* failure = std::get_if<ruvia::websocket_handshake_error>(&result_value);
-        EXPECT_TRUE(failure != nullptr);
-        if (failure != nullptr) {
-            EXPECT_TRUE(ruvia::make_http_protocol_error(*failure).status() == ruvia::http_status::bad_request);
+        EXPECT_FALSE(result_value.has_value());
+        if (!result_value) {
+            EXPECT_TRUE(ruvia::make_http_protocol_error(result_value.error()).status() == ruvia::http_status::bad_request);
             ruvia::http_response response;
-            ruvia::apply_websocket_handshake_error_headers(*failure, response);
+            ruvia::apply_websocket_handshake_error_headers(result_value.error(), response);
             EXPECT_TRUE(!response.header("Sec-WebSocket-Version").has_value());
         }
     }
@@ -300,14 +296,13 @@ TEST(Ruvia, ws_unsupported_registered_interim_versions_advertise_13) {
         constexpr std::string_view version_field = "Sec-WebSocket-Version: ";
         request.replace(request.find(version_field) + version_field.size(), 2, 1, version);
         const auto result = validate_request(request);
-        const auto* failure = std::get_if<ruvia::websocket_handshake_error>(&result);
-        ASSERT_NE(failure, nullptr);
-        EXPECT_EQ(*failure, ruvia::websocket_handshake_error::unsupported_version);
-        const auto error = ruvia::make_http_protocol_error(*failure);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ruvia::websocket_handshake_error::unsupported_version);
+        const auto error = ruvia::make_http_protocol_error(result.error());
         EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
         EXPECT_EQ(std::string_view(error.what()), std::string_view("unsupported WebSocket version"));
         ruvia::http_response response;
-        ruvia::apply_websocket_handshake_error_headers(*failure, response);
+        ruvia::apply_websocket_handshake_error_headers(result.error(), response);
         EXPECT_EQ(response.header("Sec-WebSocket-Version"), std::string_view("13"));
     }
 }
@@ -541,7 +536,7 @@ public:
         return std::move(*parsed);
     }
 
-    [[nodiscard]] std::variant<ruvia::websocket_client_negotiation_result_view, ruvia::websocket_client_handshake_error> validate(const ruvia::http1_parsed_client_response_head& response) const {
+    [[nodiscard]] tl::expected<ruvia::websocket_client_negotiation_result_view, ruvia::websocket_client_handshake_error> validate(const ruvia::http1_parsed_client_response_head& response) const {
         return ruvia::validate_http1_websocket_client_response(key_, negotiation_, response);
     }
 
@@ -606,9 +601,8 @@ TEST(Ruvia, ws_rfc7692_server_preserves_offer_order_across_extension_fields) {
             });
             const auto response = client.parse(wire_response);
             const auto result = client.validate(response);
-            const auto* accepted = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
-            ASSERT_NE(accepted, nullptr);
-            EXPECT_EQ(accepted->compression_, expected);
+            ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(result->compression_, expected);
         }
     }
 }
@@ -627,15 +621,14 @@ TEST(Ruvia, ws_rfc7692_client_accepts_smaller_server_window_with_asymmetric_take
         "server_max_window_bits=11; client_max_window_bits=12\r\n");
     const auto response = client.parse(wire);
     const auto result = client.validate(response);
-    const auto* accepted = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
-    ASSERT_NE(accepted, nullptr);
-    EXPECT_EQ(accepted->compression_, (ruvia::websocket_compression{
-                                          .enabled_ = true,
-                                          .server_no_context_takeover_ = true,
-                                          .client_no_context_takeover_ = false,
-                                          .server_max_window_bits_ = 11,
-                                          .client_max_window_bits_ = 12,
-                                      }));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->compression_, (ruvia::websocket_compression{
+                                        .enabled_ = true,
+                                        .server_no_context_takeover_ = true,
+                                        .client_no_context_takeover_ = false,
+                                        .server_max_window_bits_ = 11,
+                                        .client_max_window_bits_ = 12,
+                                    }));
 }
 
 TEST(Ruvia, websocket_client_handshake_prepares_rfc_request) {
@@ -672,9 +665,9 @@ TEST(Ruvia, ws_subprotocol_selection_uses_server_order_across_request_lines) {
         "\r\n");
     ASSERT_TRUE(parsed.head_ready());
     const auto& request = parsed.state_.request();
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(
-        validate_http1_websocket_handshake(request, parsed.state_.body_plan(),
-            {.supported_subprotocols_ = supported, .require_subprotocol_ = true})));
+    ASSERT_TRUE(validate_http1_websocket_handshake(request, parsed.state_.body_plan(),
+        {.supported_subprotocols_ = supported, .require_subprotocol_ = true})
+            .has_value());
 
     const auto check_selection = [&](std::span<const std::string_view> preferences, std::string_view expected) {
         const auto plan = ruvia::prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = preferences});
@@ -685,9 +678,8 @@ TEST(Ruvia, ws_subprotocol_selection_uses_server_order_across_request_lines) {
         });
         const auto response = client.parse(wire);
         const auto result = client.validate(response);
-        const auto* negotiated = std::get_if<ruvia::websocket_client_negotiation_result_view>(&result);
-        ASSERT_NE(negotiated, nullptr);
-        EXPECT_EQ(negotiated->selected_subprotocol_, expected);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(result->selected_subprotocol_, expected);
     };
     check_selection(supported, "mqtt");
     check_selection(std::span(supported).last<1>(), "Redfish");
@@ -699,9 +691,9 @@ TEST(Ruvia, websocket_client_handshake_matches_subprotocol_case_exactly) {
     const client_handshake handshake({}, protocols);
     const auto response = handshake.parse(valid_response("Sec-WebSocket-Protocol: Chat\r\n"));
     const auto result_value = handshake.validate(response);
-    EXPECT_TRUE((result_value.index() == 0));
-    if ((result_value.index() == 0)) {
-        EXPECT_EQ(std::get<0>(result_value).selected_subprotocol_, std::string_view("Chat"));
+    EXPECT_TRUE(result_value.has_value());
+    if (result_value) {
+        EXPECT_EQ(result_value->selected_subprotocol_, std::string_view("Chat"));
     }
 }
 
@@ -714,9 +706,9 @@ TEST(Ruvia, websocket_client_handshake_rejects_unoffered_or_duplicate_protocol) 
             : "Sec-WebSocket-Protocol: Chat\r\n";
         const auto response = handshake.parse(valid_response(extra));
         const auto result_value = handshake.validate(response);
-        EXPECT_TRUE(!(result_value.index() == 0));
-        if (!(result_value.index() == 0)) {
-            EXPECT_TRUE(std::get<1>(result_value) == ruvia::websocket_client_handshake_error::subprotocol);
+        EXPECT_FALSE(result_value.has_value());
+        if (!result_value) {
+            EXPECT_TRUE(result_value.error() == ruvia::websocket_client_handshake_error::subprotocol);
         }
     }
 }
@@ -728,23 +720,23 @@ TEST(Ruvia, websocket_client_handshake_rejects_bad_accept_and_extensions) {
         "Sec-WebSocket-Accept: wrong\r\n\r\n");
     EXPECT_TRUE(bad.plan().protocol_upgrade());
     const auto bad_result = handshake.validate(bad);
-    EXPECT_TRUE(!(bad_result.index() == 0));
-    if (!(bad_result.index() == 0)) {
-        EXPECT_TRUE(std::get<1>(bad_result) == ruvia::websocket_client_handshake_error::accept);
+    EXPECT_FALSE(bad_result.has_value());
+    if (!bad_result) {
+        EXPECT_TRUE(bad_result.error() == ruvia::websocket_client_handshake_error::accept);
     }
 
     const auto duplicate = handshake.parse(valid_response("Sec-WebSocket-Accept: " + std::string(accept) + "\r\n"));
     const auto duplicate_result = handshake.validate(duplicate);
-    EXPECT_TRUE(!(duplicate_result.index() == 0));
-    if (!(duplicate_result.index() == 0)) {
-        EXPECT_TRUE(std::get<1>(duplicate_result) == ruvia::websocket_client_handshake_error::accept);
+    EXPECT_FALSE(duplicate_result.has_value());
+    if (!duplicate_result) {
+        EXPECT_TRUE(duplicate_result.error() == ruvia::websocket_client_handshake_error::accept);
     }
 
     const auto response = handshake.parse(valid_response("Sec-WebSocket-Extensions: permessage-deflate\r\n"));
     const auto extension_result = handshake.validate(response);
-    EXPECT_TRUE(!(extension_result.index() == 0));
-    if (!(extension_result.index() == 0)) {
-        EXPECT_TRUE(std::get<1>(extension_result) == ruvia::websocket_client_handshake_error::extensions);
+    EXPECT_FALSE(extension_result.has_value());
+    if (!extension_result) {
+        EXPECT_TRUE(extension_result.error() == ruvia::websocket_client_handshake_error::extensions);
     }
 }
 
@@ -760,7 +752,7 @@ TEST(Ruvia, websocket_client_handshake_parser_accepts_informational_before_upgra
     EXPECT_TRUE(final.holds<ruvia::http1_parsed_client_response_head>());
     if (const auto* parsed = final.get_if<ruvia::http1_parsed_client_response_head>()) {
         const auto result_value = handshake.validate(*parsed);
-        EXPECT_TRUE((result_value.index() == 0));
+        EXPECT_TRUE(result_value.has_value());
     }
 }
 
@@ -824,7 +816,7 @@ TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_
         std::vector<ruvia::http_header> head;
 
         add(head, "sec-websocket-extensions", extension);
-        EXPECT_TRUE(!(client.validate_fields(head).index() == 0));
+        EXPECT_FALSE(client.validate_fields(head).has_value());
     }
     // A server may add its own window bound without an offer.
     ruvia::websocket_client_negotiation no_server_window_client({.deflate_ = {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false}}});
@@ -832,7 +824,7 @@ TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_
         std::vector<ruvia::http_header> head;
 
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10");
-        EXPECT_TRUE((no_server_window_client.validate_fields(head).index() == 0));
+        EXPECT_TRUE(no_server_window_client.validate_fields(head).has_value());
     }
     // The server may select a larger client window than the offered hint, or
     // none, but the client still never compresses with more than it offered.
@@ -842,9 +834,9 @@ TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_
 
         add(head, "sec-websocket-extensions", extension);
         auto accepted = limited_client_window.validate_fields(head);
-        EXPECT_TRUE((accepted.index() == 0));
-        if (accepted.index() == 0) {
-            EXPECT_EQ(std::get<0>(accepted).compression_.client_max_window_bits_.value_or(15), 9);
+        EXPECT_TRUE(accepted.has_value());
+        if (accepted) {
+            EXPECT_EQ(accepted->compression_.client_max_window_bits_.value_or(15), 9);
         }
     }
     {
@@ -852,9 +844,9 @@ TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_
 
         add(head, "sec-websocket-extensions", "permessage-deflate; client_max_window_bits=8");
         auto accepted = limited_client_window.validate_fields(head);
-        EXPECT_TRUE((accepted.index() == 0));
-        if (accepted.index() == 0) {
-            EXPECT_EQ(std::get<0>(accepted).compression_.client_max_window_bits_.value_or(15), 8);
+        EXPECT_TRUE(accepted.has_value());
+        if (accepted) {
+            EXPECT_EQ(accepted->compression_.client_max_window_bits_.value_or(15), 8);
         }
     }
     // A client takeover preference in an offer is a hint.
@@ -864,15 +856,14 @@ TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_
 
         add(head, "sec-websocket-extensions", "permessage-deflate");
         auto accepted = require_client_no_takeover.validate_fields(head);
-        EXPECT_TRUE((accepted.index() == 0));
-        EXPECT_TRUE(std::get<0>(accepted).compression_.client_no_context_takeover_);
+        ASSERT_TRUE(accepted.has_value());
+        EXPECT_TRUE(accepted->compression_.client_no_context_takeover_);
     }
     std::vector<ruvia::http_header> head;
 
     add(head, "sec-websocket-protocol", "unoffered");
-    EXPECT_TRUE(!(client.validate_fields(head).index() == 0));
+    EXPECT_FALSE(client.validate_fields(head).has_value());
 }
-
 TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions_while_rejecting_duplicates) {
     ruvia::websocket_client_negotiation client({.deflate_ = {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .server_max_window_bits_ = 12}}});
 
@@ -882,9 +873,9 @@ TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions
         add(head, "sec-websocket-extensions", ",");
         add(head, "sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , ");
         auto accepted = client.validate_fields(head);
-        ASSERT_EQ(accepted.index(), 0U);
-        EXPECT_TRUE(std::get<0>(accepted).compression_.enabled_);
-        EXPECT_EQ(std::get<0>(accepted).compression_.server_max_window_bits_, std::optional<int>(10));
+        ASSERT_TRUE(accepted.has_value());
+        EXPECT_TRUE(accepted->compression_.enabled_);
+        EXPECT_EQ(accepted->compression_.server_max_window_bits_, std::optional<int>(10));
     }
 
     // Duplicate permessage-deflate across multiple header lines is rejected.
@@ -893,8 +884,8 @@ TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10");
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10");
         auto rejected = client.validate_fields(head);
-        ASSERT_EQ(rejected.index(), 1U);
-        EXPECT_EQ(std::get<1>(rejected), ruvia::websocket_client_handshake_error::extensions);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::websocket_client_handshake_error::extensions);
     }
 
     // Duplicate permessage-deflate in a single comma-separated line is rejected.
@@ -902,8 +893,8 @@ TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions
         std::vector<ruvia::http_header> head;
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=10");
         auto rejected = client.validate_fields(head);
-        ASSERT_EQ(rejected.index(), 1U);
-        EXPECT_EQ(std::get<1>(rejected), ruvia::websocket_client_handshake_error::extensions);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::websocket_client_handshake_error::extensions);
     }
 
     // Unknown extension on a second header line or comma-separated item is rejected.
@@ -912,15 +903,15 @@ TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10");
         add(head, "sec-websocket-extensions", "x-unknown-ext");
         auto rejected = client.validate_fields(head);
-        ASSERT_EQ(rejected.index(), 1U);
-        EXPECT_EQ(std::get<1>(rejected), ruvia::websocket_client_handshake_error::extensions);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::websocket_client_handshake_error::extensions);
     }
     {
         std::vector<ruvia::http_header> head;
         add(head, "sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, x-unknown-ext");
         auto rejected = client.validate_fields(head);
-        ASSERT_EQ(rejected.index(), 1U);
-        EXPECT_EQ(std::get<1>(rejected), ruvia::websocket_client_handshake_error::extensions);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::websocket_client_handshake_error::extensions);
     }
 
     // Present but empty Sec-WebSocket-Extensions violates 1#extension.
@@ -928,8 +919,8 @@ TEST(Ruvia, websocket_client_negotiation_supports_multiline_and_comma_extensions
         std::vector<ruvia::http_header> head;
         add(head, "sec-websocket-extensions", " , ");
         auto rejected = client.validate_fields(head);
-        ASSERT_EQ(rejected.index(), 1U);
-        EXPECT_EQ(std::get<1>(rejected), ruvia::websocket_client_handshake_error::extensions);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ruvia::websocket_client_handshake_error::extensions);
     }
 }
 
@@ -1155,8 +1146,8 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages)
         });
         const auto response = offer.parse(wire_response);
         const auto accepted = offer.validate(response);
-        ASSERT_TRUE(std::holds_alternative<websocket_client_negotiation_result_view>(accepted));
-        const auto client_compression = std::get<websocket_client_negotiation_result_view>(accepted).compression_;
+        ASSERT_TRUE(accepted.has_value());
+        const auto client_compression = accepted->compression_;
         ASSERT_EQ(handshake.compression().server_max_window_bits_, server_window);
         ASSERT_EQ(client_compression.server_max_window_bits_, server_window);
         // The server may omit the client's hint; only the sender applies it.
@@ -1215,9 +1206,8 @@ TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_clien
         EXPECT_EQ(wire_response.find("client_max_window_bits"), std::string::npos);
         const auto response = offer.parse(wire_response);
         const auto accepted = offer.validate(response);
-        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
-        ASSERT_NE(selected, nullptr);
-        ASSERT_EQ(selected->compression_,
+        ASSERT_TRUE(accepted.has_value());
+        ASSERT_EQ(accepted->compression_,
             (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}));
 
         server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
@@ -1225,7 +1215,7 @@ TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_clien
 
         // With no client bound in the response, the opposite direction may
         // retain a dictionary larger than 16 KiB between messages.
-        client_endpoint client(selected->compression_);
+        client_endpoint client(accepted->compression_);
         const auto probe = window_probe_prefix(1024);
         auto seed = probe;
         seed.append(20000 - seed.size(), 'x');
@@ -1261,12 +1251,11 @@ TEST(Ruvia, ws_rfc7692_client_uses_minimum_send_window_with_maximum_server_windo
         const websocket_client_negotiation negotiation({.deflate_ = {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false, .client_max_window_bits_ = offered_client_window}}});
         const std::array fields{http_header("sec-websocket-extensions", response)};
         const auto accepted = negotiation.validate_fields(fields);
-        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
-        ASSERT_NE(selected, nullptr);
-        ASSERT_EQ(selected->compression_.server_max_window_bits_, 15);
-        ASSERT_EQ(selected->compression_.client_max_window_bits_, 8);
+        ASSERT_TRUE(accepted.has_value());
+        ASSERT_EQ(accepted->compression_.server_max_window_bits_, 15);
+        ASSERT_EQ(accepted->compression_.client_max_window_bits_, 8);
 
-        client_endpoint client(selected->compression_);
+        client_endpoint client(accepted->compression_);
         expect_eight_bit_window_output(client.protocol_, true);
     }
 }
@@ -1300,11 +1289,10 @@ TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_message
         });
         const auto response = offer.parse(wire_response);
         const auto accepted = offer.validate(response);
-        const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&accepted);
-        ASSERT_NE(selected, nullptr);
+        ASSERT_TRUE(accepted.has_value());
 
         server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
-        client_endpoint client(selected->compression_);
+        client_endpoint client(accepted->compression_);
         const auto transfer_compressed = [](auto& sender, auto& receiver, std::string_view payload, std::size_t& wire_size) {
             ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, payload), websocket_frame_submit_status::accepted);
             const auto wire = drain(sender.protocol_);
@@ -2808,8 +2796,8 @@ TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_fram
     const client_handshake handshake;
     const auto duplicate_upgrade = handshake.parse(valid_response("Upgrade: websocket\r\n"));
     const auto upgrade_result = handshake.validate(duplicate_upgrade);
-    ASSERT_NE(upgrade_result.index(), std::size_t{0});
-    EXPECT_EQ(std::get<1>(upgrade_result), ruvia::websocket_client_handshake_error::upgrade);
+    ASSERT_FALSE(upgrade_result.has_value());
+    EXPECT_EQ(upgrade_result.error(), ruvia::websocket_client_handshake_error::upgrade);
 
     // Sending a <= 4-byte uncompressed whole frame between repetitive messages
     // must not wipe the sender's LZ77 context-takeover window.

@@ -9,9 +9,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
@@ -67,12 +67,12 @@ struct http_priority_update final {
 // RFC 9218 / RFC 8941 Dictionary parsing. Unknown members, invalid parameter
 // types and out-of-range values are ignored; malformed structured syntax fails.
 // Missing response parameters remain absent for intermediary merging.
-[[nodiscard]] std::variant<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept;
+[[nodiscard]] tl::expected<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept;
 // Reads all Priority field lines in wire order without allocating. A later
 // dictionary member replaces the earlier member, including an invalid value.
-[[nodiscard]] std::variant<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept;
-[[nodiscard]] std::variant<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept;
+[[nodiscard]] tl::expected<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept;
 [[nodiscard]] std::string format_http_priority(http_priority_fields fields_value);
-[[nodiscard]] std::variant<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept;
-[[nodiscard]] std::variant<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t stream_id, http_priority_fields fields_value) noexcept;
+[[nodiscard]] tl::expected<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t stream_id, http_priority_fields fields_value) noexcept;
 }  // namespace ruvia

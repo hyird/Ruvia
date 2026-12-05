@@ -200,7 +200,7 @@ public:
 
     // Completes a started wait from await_ready, before it can suspend, with
     // an outcome the domain already holds.
-    void complete_ready(wait_result<t_type>&& result_value) & {
+    void complete_ready(wait_result<t_type>&& result_value) & noexcept {
         (void)complete_result(std::move(result_value));
     }
     void complete_ready(wait_result<t_type>&&) && = delete;
@@ -268,7 +268,7 @@ public:
     }
     bool suspend(std::coroutine_handle<>) && = delete;
 
-    [[nodiscard]] wait_result<t_type> take_value() & {
+    [[nodiscard]] wait_result<t_type> take_value() & noexcept {
         return completion_.take_value();
     }
     wait_result<t_type> take_value() && = delete;
@@ -276,7 +276,7 @@ public:
 private:
     friend class worker_wait_slot<t_type, state_type>;
 
-    [[nodiscard]] bool complete_result(wait_result<t_type>&& result_value) {
+    [[nodiscard]] bool complete_result(wait_result<t_type>&& result_value) noexcept {
         return completion_.complete(std::move(result_value));
     }
 
@@ -307,7 +307,7 @@ private:
     // state lock itself: a stop requested from inside that lock -- a payload
     // move or destructor running under it -- would self-deadlock, exactly as
     // closing the domain from there would.
-    void register_cancellation() {
+    void register_cancellation() noexcept {
         bounds_.token().register_callback(stop_registration_, [state_ptr = state_.get(), waiter = this] {
             auto lock = state_ptr->lock_state();
             state_ptr->wait_slot().cancel(waiter);
@@ -338,5 +338,57 @@ template <typename state_type, typename... arg_types>
     }
     return state_value;
 }
+
+namespace detail {
+
+// FIFO of suspended operations linked through their own previous_/next_/queued_
+// members; it never allocates. The owner's lock guards every call, and a
+// waiter must be removed before it is destroyed.
+template <typename waiter_type>
+class intrusive_waiter_fifo final {
+public:
+    [[nodiscard]] waiter_type* front() const noexcept {
+        return head_;
+    }
+
+    void push_back(waiter_type& waiter) noexcept {
+        waiter.previous_ = tail_;
+        waiter.next_ = nullptr;
+        waiter.queued_ = true;
+        if (tail_ != nullptr) {
+            tail_->next_ = std::addressof(waiter);
+        } else {
+            head_ = std::addressof(waiter);
+        }
+        tail_ = std::addressof(waiter);
+    }
+
+    // False when `waiter` was not queued.
+    bool remove(waiter_type& waiter) noexcept {
+        if (!waiter.queued_) {
+            return false;
+        }
+        if (waiter.previous_ != nullptr) {
+            waiter.previous_->next_ = waiter.next_;
+        } else {
+            head_ = waiter.next_;
+        }
+        if (waiter.next_ != nullptr) {
+            waiter.next_->previous_ = waiter.previous_;
+        } else {
+            tail_ = waiter.previous_;
+        }
+        waiter.previous_ = nullptr;
+        waiter.next_ = nullptr;
+        waiter.queued_ = false;
+        return true;
+    }
+
+private:
+    waiter_type* head_{nullptr};
+    waiter_type* tail_{nullptr};
+};
+
+}  // namespace detail
 
 }  // namespace ruvia

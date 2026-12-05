@@ -89,7 +89,7 @@ protocol_byte_limit http_request_body_limit(const route_resolution& resolution, 
     return request_body_byte_limit(mode, policy.max_stream_body_bytes_, policy.max_buffered_body_bytes_, resolved != nullptr ? resolved->route().max_request_body_bytes() : 0);
 }
 
-http_request_rejection http_request_rejection::rate_limited(rate_limit_rejection rejection) noexcept {
+http_request_rejection http_request_rejection::rate_limited(rate_limit_decision rejection) noexcept {
     // The shared 429 metadata names static storage; its message is copied.
     const auto error = rate_limit_rejection_error();
     return http_request_rejection(http_protocol_error(error.status(), rate_limit_error_code, error.message()), rejection);
@@ -98,7 +98,7 @@ http_request_rejection http_request_rejection::rate_limited(rate_limit_rejection
 task<http_response> respond_http_request_rejection(const route_table& routes, const http_request& request, http_request_rejection rejection, const context_services& services) {
     auto response = co_await routes.respond_error(request, rejection.error(), services);
     if (const auto* rate_limit = rejection.rate_limit()) {
-        apply_rate_limit_rejection_headers(response, *rate_limit);
+        apply_rate_limit_headers(response, *rate_limit);
     }
     co_return response;
 }

@@ -25,7 +25,6 @@
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
 #include "http_exchange_dispatch.h"
-#include "io_operation.h"
 #include "response_file.h"
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
@@ -44,6 +43,8 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/ip_address.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -224,8 +225,8 @@ void http1_deferred_access_log::reset() noexcept {
 }
 
 http1_response_write_start start_response_write(http_response_head_buffer& output, const http_response& response, const http1_response_head_plan& response_plan, std::size_t hold_limit, bool coalesce_for_tls) {
-    if (const auto appended = append_http1_response_head(response, output, response_plan); const auto* error = std::get_if<http_response_head_error>(&appended)) {
-        throw make_http1_response_head_exception(*error);
+    if (const auto appended = append_http1_response_head(response, output, response_plan); !appended) {
+        throw make_http1_response_head_exception(appended.error());
     }
     http1_response_write_start start;
     start.head_bytes_ = output.view().size();
@@ -567,15 +568,15 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
             plan_ = consumed_plan_;
         }
         auto prepared_stream = prepare_http1_response_stream_head(std::move(response), plan_, trailer_intent);
-        if (const auto* error = std::get_if<http_response_head_error>(&prepared_stream)) {
-            throw make_http1_response_head_exception(*error);
+        if (!prepared_stream) {
+            throw make_http1_response_head_exception(prepared_stream.error());
         }
-        auto stream_head = std::move(std::get<prepared_http1_response_stream>(prepared_stream));
+        auto stream_head = std::move(*prepared_stream);
         compression_.activate(stream_head.commit_plan().body_plan());
 
         head_.reset();
-        if (const auto appended = append_http1_response_head(stream_head.response(), head_, stream_head.response_head_plan()); const auto* error = std::get_if<http_response_head_error>(&appended)) {
-            throw make_http1_response_head_exception(*error);
+        if (const auto appended = append_http1_response_head(stream_head.response(), head_, stream_head.response_head_plan()); !appended) {
+            throw make_http1_response_head_exception(appended.error());
         }
         connection_plan_ = stream_head.connection_plan();
         framing_ = stream_head.response_head_plan().framing().kind();

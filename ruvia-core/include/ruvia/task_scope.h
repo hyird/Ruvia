@@ -41,7 +41,7 @@ public:
     // token() only observes it and never allocates or requests cancellation.
     void request_stop() & noexcept;
     void request_stop() && = delete;
-    [[nodiscard]] stop_token token() const&;
+    [[nodiscard]] stop_token token() const& noexcept;
     stop_token token() const&& = delete;
     [[nodiscard]] bool stop_requested() const& noexcept;
     bool stop_requested() const&& = delete;

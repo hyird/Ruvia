@@ -514,26 +514,26 @@ TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) 
         if (rows.size() != 4U) {
             co_return;
         }
-        EXPECT_EQ(rows[0]["amount"].as<int>(), -3);
-        EXPECT_EQ(rows[0]["label"].as<std::string_view>(), initial_label);
-        EXPECT_EQ(rows[0]["doubled"].as<int>(), -6);
-        EXPECT_EQ(rows[0]["tripled"].as<int>(), -9);
-        EXPECT_EQ(rows[0]["bits"].as<int>(), 3);
-        EXPECT_TRUE(rows[1]["amount"].is_null());
-        EXPECT_TRUE(rows[1]["doubled"].is_null());
-        EXPECT_TRUE(rows[1]["tripled"].is_null());
-        EXPECT_EQ(rows[1]["label"].as<std::string_view>(), "explicit");
-        EXPECT_EQ(rows[2]["label"].as<std::string_view>(), updated_label);
-        EXPECT_TRUE(rows[3]["label"].is_null());
+        EXPECT_EQ(rows[0].find("amount").value_->as<int>(), -3);
+        EXPECT_EQ(rows[0].find("label").value_->as<std::string_view>(), initial_label);
+        EXPECT_EQ(rows[0].find("doubled").value_->as<int>(), -6);
+        EXPECT_EQ(rows[0].find("tripled").value_->as<int>(), -9);
+        EXPECT_EQ(rows[0].find("bits").value_->as<int>(), 3);
+        EXPECT_TRUE(rows[1].find("amount").value_->is_null());
+        EXPECT_TRUE(rows[1].find("doubled").value_->is_null());
+        EXPECT_TRUE(rows[1].find("tripled").value_->is_null());
+        EXPECT_EQ(rows[1].find("label").value_->as<std::string_view>(), "explicit");
+        EXPECT_EQ(rows[2].find("label").value_->as<std::string_view>(), updated_label);
+        EXPECT_TRUE(rows[3].find("label").value_->is_null());
         for (const auto index : {2U, 3U}) {
-            EXPECT_EQ(rows[index]["amount"].as<int>(), 7);
-            EXPECT_EQ(rows[index]["doubled"].as<int>(), 14);
-            EXPECT_EQ(rows[index]["tripled"].as<int>(), 21);
-            EXPECT_EQ(rows[index]["bits"].as<int>(), 21);
+            EXPECT_EQ(rows[index].find("amount").value_->as<int>(), 7);
+            EXPECT_EQ(rows[index].find("doubled").value_->as<int>(), 14);
+            EXPECT_EQ(rows[index].find("tripled").value_->as<int>(), 21);
+            EXPECT_EQ(rows[index].find("bits").value_->as<int>(), 21);
         }
         for (const auto& row : rows) {
-            EXPECT_TRUE(row["note"].is_null());
-            EXPECT_EQ(row["enabled"].as<int>(), 1);
+            EXPECT_TRUE(row.find("note").value_->is_null());
+            EXPECT_EQ(row.find("enabled").value_->as<int>(), 1);
         }
     });
 }
@@ -588,25 +588,25 @@ TEST(Ruvia, db_schema_postgresql_live_generated_identity_and_default_transitions
         const auto metadata = co_await db.query(metadata_query);
         EXPECT_EQ(metadata.size(), 4U);
         if (metadata.size() == 4U) {
-            EXPECT_EQ(metadata[0]["column_name"].as<std::string_view>(), "amount");
-            EXPECT_FALSE(metadata[0]["column_default"].is_null());
-            EXPECT_EQ(metadata[1]["column_name"].as<std::string_view>(), "doubled");
-            EXPECT_EQ(metadata[1]["is_generated"].as<std::string_view>(), "ALWAYS");
-            EXPECT_EQ(metadata[3]["column_name"].as<std::string_view>(), "serial");
-            EXPECT_EQ(metadata[3]["is_identity"].as<std::string_view>(), "YES");
-            EXPECT_EQ(metadata[3]["identity_generation"].as<std::string_view>(), "ALWAYS");
+            EXPECT_EQ(metadata[0].find("column_name").value_->as<std::string_view>(), "amount");
+            EXPECT_FALSE(metadata[0].find("column_default").value_->is_null());
+            EXPECT_EQ(metadata[1].find("column_name").value_->as<std::string_view>(), "doubled");
+            EXPECT_EQ(metadata[1].find("is_generated").value_->as<std::string_view>(), "ALWAYS");
+            EXPECT_EQ(metadata[3].find("column_name").value_->as<std::string_view>(), "serial");
+            EXPECT_EQ(metadata[3].find("is_identity").value_->as<std::string_view>(), "YES");
+            EXPECT_EQ(metadata[3].find("identity_generation").value_->as<std::string_view>(), "ALWAYS");
         }
         const auto generated = co_await db.query("SELECT amount, doubled, serial FROM schema_live_pg_transitions ORDER BY id");
         EXPECT_EQ(generated.size(), 3U);
         if (generated.size() == 3U) {
-            EXPECT_EQ(generated[0]["amount"].as<int>(), 4);
-            EXPECT_EQ(generated[0]["doubled"].as<int>(), 8);
-            EXPECT_TRUE(generated[1]["amount"].is_null());
-            EXPECT_TRUE(generated[1]["doubled"].is_null());
-            EXPECT_EQ(generated[2]["amount"].as<int>(), 7);
-            EXPECT_EQ(generated[2]["doubled"].as<int>(), 14);
-            EXPECT_GT(generated[2]["serial"].as<int>(), generated[0]["serial"].as<int>());
-            EXPECT_GT(generated[2]["serial"].as<int>(), generated[1]["serial"].as<int>());
+            EXPECT_EQ(generated[0].find("amount").value_->as<int>(), 4);
+            EXPECT_EQ(generated[0].find("doubled").value_->as<int>(), 8);
+            EXPECT_TRUE(generated[1].find("amount").value_->is_null());
+            EXPECT_TRUE(generated[1].find("doubled").value_->is_null());
+            EXPECT_EQ(generated[2].find("amount").value_->as<int>(), 7);
+            EXPECT_EQ(generated[2].find("doubled").value_->as<int>(), 14);
+            EXPECT_GT(generated[2].find("serial").value_->as<int>(), generated[0].find("serial").value_->as<int>());
+            EXPECT_GT(generated[2].find("serial").value_->as<int>(), generated[1].find("serial").value_->as<int>());
         }
 
         auto committed = co_await db.begin_transaction();
@@ -617,18 +617,18 @@ TEST(Ruvia, db_schema_postgresql_live_generated_identity_and_default_transitions
         const auto plain = co_await db.query(metadata_query);
         EXPECT_EQ(plain.size(), 2U);
         if (plain.size() == 2U) {
-            EXPECT_EQ(plain[0]["column_name"].as<std::string_view>(), "amount");
-            EXPECT_TRUE(plain[0]["column_default"].is_null());
-            EXPECT_EQ(plain[1]["column_name"].as<std::string_view>(), "id");
+            EXPECT_EQ(plain[0].find("column_name").value_->as<std::string_view>(), "amount");
+            EXPECT_TRUE(plain[0].find("column_default").value_->is_null());
+            EXPECT_EQ(plain[1].find("column_name").value_->as<std::string_view>(), "id");
         }
         const auto preserved = co_await db.query("SELECT id, amount FROM schema_live_pg_transitions ORDER BY id");
         EXPECT_EQ(preserved.size(), 4U);
         if (preserved.size() == 4U) {
-            EXPECT_EQ(preserved[0]["amount"].as<int>(), 4);
-            EXPECT_TRUE(preserved[1]["amount"].is_null());
-            EXPECT_EQ(preserved[2]["amount"].as<int>(), 7);
-            EXPECT_EQ(preserved[3]["id"].as<int>(), 4);
-            EXPECT_TRUE(preserved[3]["amount"].is_null());
+            EXPECT_EQ(preserved[0].find("amount").value_->as<int>(), 4);
+            EXPECT_TRUE(preserved[1].find("amount").value_->is_null());
+            EXPECT_EQ(preserved[2].find("amount").value_->as<int>(), 7);
+            EXPECT_EQ(preserved[3].find("id").value_->as<int>(), 4);
+            EXPECT_TRUE(preserved[3].find("amount").value_->is_null());
         }
     });
 }

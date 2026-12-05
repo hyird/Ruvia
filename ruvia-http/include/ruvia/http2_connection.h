@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -565,12 +566,12 @@ public:
     // no stream slot is free, peer_capability_unavailable for an Extended
     // CONNECT the peer's SETTINGS do not enable, invalid_message for a head
     // HTTP/2 cannot carry.
-    [[nodiscard]] std::variant<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request);
     // RFC 8441 Extended CONNECT with :protocol websocket: submit_request_head()
     // for the negotiation's Sec-WebSocket-* request fields followed by the
     // application headers. Validate the final head with
     // validate_extended_connect_websocket_client_response().
-    [[nodiscard]] std::variant<http_stream_id, http_submit_status> submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
+    [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
     // Serializes at most min(bytes.size(), max_payload_bytes, available send window).
     // Only the returned consumed_bytes_ advance Content-Length; no input view or
     // unconsumed suffix is retained. Retry the suffix after obtaining output credit
@@ -609,7 +610,7 @@ public:
     // needs a slot under that quota.
     // Commits a promise and returns the standalone server request head used to
     // produce its response. Cancel an unanswered promise with submit_reset().
-    [[nodiscard]] std::variant<http2_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http2_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
     // Server CONNECT: DATA received before the accept/reject decision (RFC 9113
@@ -628,7 +629,7 @@ public:
     // decoded stream state and its semantic request, which must remain alive
     // for the duration of the call.
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
     // Submit only the final buffered-response head. The committed plan tells the
     // caller whether/how much representation remains for DATA or file output.
     // Both final-head submissions reject connection-specific fields as
@@ -637,12 +638,12 @@ public:
     // HTTP/1 also replaces, and the HTTP/2 writer omits it.
     // Repeated Priority fields form one Structured Field dictionary. Valid
     // response parameters override the corresponding request scheduling values.
-    [[nodiscard]] std::variant<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
     // Submit a final generic response head and leave an eligible response body
     // open for subsequent submit_data() calls. Content-Length is not generated
     // automatically; an explicit value, when present, constrains the total
     // submitted DATA bytes.
-    [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
     // Call after all body bytes have been consumed. Encodes trailers before returning;
     // field storage may then be released. Incomplete Content-Length or a trailer
     // section over the HTTP/2 header list limit returns invalid_message without
@@ -746,7 +747,7 @@ private:
 // fingerprint string: "SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADER_ORDER".
 class http2_fingerprint_collector final {
 public:
-    explicit http2_fingerprint_collector(http_fingerprint_options options = {});
+    explicit http2_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
     void observe_frame(const http2_frame_metadata& frame) noexcept;
     void observe_header(const http2_header_metadata& header) noexcept;

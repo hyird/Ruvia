@@ -19,10 +19,10 @@ struct redisReader;
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "client_support.h"
 #include "config_validation.h"
 #include "redis_codec.h"
 #include "ruvia/client_tcp_transport.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/redis_executor.h"

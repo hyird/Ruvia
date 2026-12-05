@@ -432,7 +432,7 @@ namespace {
     return code == backend_error_code::cancelled || code == backend_error_code::closing || code == std::errc::operation_canceled;
 }
 
-void handle_cache_store_error(std::exception_ptr failure, const operation_deadline& deadline, bool ignore_errors) {
+void rethrow_unless_ignorable_cache_store_error(std::exception_ptr failure, const operation_deadline& deadline, bool ignore_errors) {
     try {
         std::rethrow_exception(failure);
     }
@@ -603,7 +603,11 @@ public:
     }
 
     bool accepts_entry_size(std::size_t encoded_bytes) const noexcept override {
-        return !max_entry_reply_bytes_.has_value() || resp_bulk_serialized_size(encoded_bytes) <= *max_entry_reply_bytes_;
+        if (!max_entry_reply_bytes_.has_value()) {
+            return true;
+        }
+        const auto reply_bytes = try_resp_bulk_serialized_size(encoded_bytes);
+        return reply_bytes.has_value() && *reply_bytes <= *max_entry_reply_bytes_;
     }
 
 private:
@@ -725,7 +729,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         try {
             bytes_value = co_await store_->get(key, remaining_cache_options(options, deadline));
         } catch (...) {
-            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
         require_running(options.stop_token_);
         if (bytes_value.has_value()) {
@@ -789,7 +793,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
             // The store task owns key and value before returning the cold operation.
             write.emplace(store_->set(std::move(key), std::move(encoded_bytes), duration - elapsed, remaining_cache_options(options, deadline)));
         } catch (...) {
-            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
     }
     // Waiters can read the result without waiting for the cache write.
@@ -808,7 +812,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         try {
             co_await std::move(*write);
         } catch (...) {
-            handle_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
         require_running(options.stop_token_);
         if (deadline.expired()) {
@@ -871,7 +875,7 @@ task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::strin
             co_await store_->clear_prefix(prefix_, std::move(remaining));
         }
     } catch (...) {
-        handle_cache_store_error(std::current_exception(), deadline, false);
+        rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, false);
     }
     require_running(options.stop_token_);
     if (deadline.expired()) {

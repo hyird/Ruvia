@@ -16,12 +16,13 @@
 #include <asio/ip/tcp.hpp>
 
 #include "connection_lifecycle.h"
-#include "io_operation.h"
 #include "runtime_control.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/tls_config.h"
@@ -435,7 +436,11 @@ private:
         }
         stop_group stopping(stops);
         for (const auto& count : counts) {
-            co_await connection_count::wait(count, caller, steps.next("wait_connections_closed"), stopping.token());
+            auto step = steps.try_next();
+            if (!step.has_value()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "wait_connections_closed");
+            }
+            co_await connection_count::wait(count, caller, std::move(*step), stopping.token());
         }
     }
 

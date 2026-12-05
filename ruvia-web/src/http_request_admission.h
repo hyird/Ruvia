@@ -9,7 +9,6 @@
 #include <variant>
 
 #include "context_access.h"
-#include "io_operation.h"
 #include "rate_limit.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
@@ -22,6 +21,8 @@
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
@@ -82,7 +83,7 @@ public:
         return http_request_rejection(http_protocol_error(status, code, message), std::nullopt);
     }
 
-    [[nodiscard]] static http_request_rejection rate_limited(rate_limit_rejection rejection) noexcept;
+    [[nodiscard]] static http_request_rejection rate_limited(rate_limit_decision rejection) noexcept;
 
     // A view of this rejection's own storage.
     [[nodiscard]] http_error_info error() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -90,18 +91,18 @@ public:
     }
     http_error_info error() const&& = delete;
 
-    [[nodiscard]] const rate_limit_rejection* rate_limit() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const rate_limit_decision* rate_limit() const& noexcept RUVIA_LIFETIMEBOUND {
         return rate_limit_ ? &*rate_limit_ : nullptr;
     }
-    const rate_limit_rejection* rate_limit() const&& = delete;
+    const rate_limit_decision* rate_limit() const&& = delete;
 
 private:
-    http_request_rejection(const http_protocol_error& error, std::optional<rate_limit_rejection> rate_limit) noexcept :
+    http_request_rejection(const http_protocol_error& error, std::optional<rate_limit_decision> rate_limit) noexcept :
         error_(error),
         rate_limit_(rate_limit) {}
 
     http_protocol_error error_;
-    std::optional<rate_limit_rejection> rate_limit_;
+    std::optional<rate_limit_decision> rate_limit_;
 };
 
 // Answers a rejection through the application's error handler, adding the
@@ -120,7 +121,7 @@ public:
     const prepared_application_response* ready() const&& = delete;
 
     http_response_preparation(const http_response_preparation&) = default;
-    http_response_preparation(http_response_preparation&&) = default;
+    http_response_preparation(http_response_preparation&&) noexcept = default;
     http_response_preparation& operator=(const http_response_preparation&) = delete;
     http_response_preparation& operator=(http_response_preparation&&) = delete;
 

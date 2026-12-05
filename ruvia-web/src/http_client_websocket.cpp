@@ -62,12 +62,11 @@ void accept_extended_connect_websocket_response(http_client_websocket_handshake&
         throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
     const auto negotiated = websocket.negotiation_.validate_fields(headers);
-    const auto* selected = std::get_if<websocket_client_negotiation_result_view>(&negotiated);
-    if (selected == nullptr) {
+    if (!negotiated) {
         throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
-    websocket.selected_subprotocol_.assign(selected->selected_subprotocol_);
-    websocket.compression_ = selected->compression_;
+    websocket.selected_subprotocol_.assign(negotiated->selected_subprotocol_);
+    websocket.compression_ = negotiated->compression_;
 }
 
 // Only adapts tunnel I/O. All WebSocket framing, lanes, control traffic,
@@ -208,7 +207,7 @@ public:
         self.retire_signal_.notify();
     }
     static task<void> run(std::shared_ptr<client_websocket_session> self, stop_token pool_stop) {
-        auto stop_registration = pool_stop.register_callback([self = self.get()] {
+        auto stop_registration = pool_stop.register_callback([self = self.get()]() noexcept {
             self->retire_signal_.notify();
         });
         auto& response = self->connection_.transport().response();
@@ -392,7 +391,7 @@ task<websocket> http_client_websocket_request::connect_owned(http_client_websock
     // handshake byte, but must not become the established tunnel's lifetime.
     // After opening, user cancellation belongs to each operation's snapshot.
     stop_source opening_stop;
-    auto user_stop = request.client_.options_.stop_token_.register_callback([&opening_stop] {
+    auto user_stop = request.client_.options_.stop_token_.register_callback([&opening_stop]() noexcept {
         opening_stop.request_stop();
     });
     bool opening_expired = false;

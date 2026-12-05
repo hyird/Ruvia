@@ -479,10 +479,10 @@ template <typename visitor_type>
 // Members are not validated; a quoted-string member is never split.
 // The returned view borrows `value`.
 template <typename predicate_type>
-[[nodiscard]] inline std::string_view http_find_header_token(borrowed_text value RUVIA_LIFETIMEBOUND, predicate_type&& predicate) noexcept {
+[[nodiscard]] inline std::string_view http_find_header_token(borrowed_text value RUVIA_LIFETIMEBOUND, predicate_type&& predicate) noexcept(noexcept(static_cast<bool>(predicate(std::declval<std::string_view&>())))) {
     std::string_view found;
-    http_visit_comma_separated_quoted_field_items(value.view(), [&found, &predicate](std::string_view member) noexcept {
-        if (!member.empty() && predicate(member)) {
+    http_visit_comma_separated_quoted_field_items(value.view(), [&found, &predicate](std::string_view member) {
+        if (!member.empty() && static_cast<bool>(predicate(member))) {
             found = member;
             return false;
         }
@@ -531,14 +531,14 @@ public:
     }
 
     template <typename visitor_type>
-    [[nodiscard]] http_field_list_parse_status parse_field(std::string_view field_value, http_field_list_role role, visitor_type&& visitor) noexcept {
+    [[nodiscard]] http_field_list_parse_status parse_field(std::string_view field_value, http_field_list_role role, visitor_type&& visitor) noexcept(noexcept(static_cast<bool>(visitor(std::declval<http_upgrade_protocol&>())))) {
         bool parsed_protocol = false;
-        const auto status = http_visit_list_members(field_value, role, [&parsed_protocol, &visitor](std::string_view member) noexcept {
+        const auto status = http_visit_list_members(field_value, role, [&parsed_protocol, &visitor](std::string_view member) {
             http_upgrade_protocol protocol;
             if (!http_parse_upgrade_protocol(member, protocol)) {
                 return http_field_list_parse_status::malformed;
             }
-            if (!visitor(protocol)) {
+            if (!static_cast<bool>(visitor(protocol))) {
                 return http_field_list_parse_status::rejected;
             }
             parsed_protocol = true;

@@ -433,7 +433,7 @@ TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
     response.status(ruvia::http_status::created);
     auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
     const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_response_head_error>(prepared));
+    EXPECT_FALSE(prepared.has_value());
 }
 
 TEST(Ruvia, response_stream_cold_outputs_share_a_lane_only_when_started) {

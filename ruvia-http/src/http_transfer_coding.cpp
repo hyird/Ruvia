@@ -183,6 +183,8 @@ decoder_state http_transfer_coding_stack_decoder::state() const noexcept {
 }
 
 void http_transfer_coding_stack_decoder::reset() {
+    // Keep the decoder failed until every stage resets cleanly.
+    impl_->failure_ = http_content_decode_error::invalid_content;
     for (std::size_t index = 0; index < impl_->stage_count_; ++index) {
         auto& stage = *impl_->stages_[index];
         stage.decoder_.reset();

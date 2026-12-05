@@ -90,7 +90,7 @@ template <typename start_type>
 // The user token when it can stop, otherwise the host's. Alone it decides
 // whether a host-bound wait is bounded; as operation input it is complete only
 // when make_operation_link() returned null.
-[[nodiscard]] inline operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) {
+[[nodiscard]] inline operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) noexcept {
     if (options.stop_token_.stoppable() || !host_stop.stoppable()) {
         return options;
     }
@@ -267,20 +267,11 @@ public:
 
     // The time left and the same stop token for the next step; std::nullopt
     // once the deadline has passed.
-    [[nodiscard]] std::optional<operation_options> try_next() const {
+    [[nodiscard]] std::optional<operation_options> try_next() const noexcept {
         if (deadline_.expired()) {
             return std::nullopt;
         }
         return operation_options{.timeout_ = deadline_.timeout(), .stop_token_ = stop_};
-    }
-
-    // Throws std::system_error (timed_out) once the deadline has passed.
-    [[nodiscard]] operation_options next(const char* operation_name) const {
-        auto step = try_next();
-        if (!step.has_value()) {
-            operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, operation_name);
-        }
-        return std::move(*step);
     }
 
     // Whether this operation's own deadline or stop token accounts for `cause`.

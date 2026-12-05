@@ -31,7 +31,7 @@
 
 namespace ruvia {
 
-web_worker_context::web_worker_context(const worker_ref& worker_value, const worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) noexcept :
+web_worker_context::web_worker_context(const worker_ref& worker_value, const worker_client_registry_view& client_registries, const detail::worker_state_registry* worker_states, const ::ruvia::stop_token& stop_token_value, const ruvia::env* env) :
     worker_(worker_value),
     stop_token_(stop_token_value),
     worker_states_(worker_states),
@@ -123,7 +123,7 @@ using abandon_reservation_type = std::unique_ptr<web_worker_dispatch, abandon_re
 
 void cancel_queued_job(root_task_state<void>& completion) noexcept {
     try {
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "web worker stopped before starting the job");
+        completion.completion().complete_failure(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled), "web worker stopped before starting the job")), false);
     } catch (...) {
         completion.completion().complete_failure(std::current_exception(), false);
     }

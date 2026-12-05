@@ -248,11 +248,11 @@ private:
 
     using registration_phase_type = detail::stop_registration_phase;
 
-    stop_registration(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) {
+    stop_registration(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) noexcept {
         register_callback(state, std::move(callback_value));
     }
 
-    void register_callback(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) {
+    void register_callback(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) noexcept {
         if (!callback_value || !state || !state->stop_possible()) {
             return;
         }
@@ -314,7 +314,7 @@ public:
     // that affect worker-owned state must post only an id/generation to that
     // worker and let the owner validate it there.
     // Callback retirement or moves may destroy this token; retain its entry state.
-    [[nodiscard]] stop_registration register_callback(move_only_function<void()> callback_value) const {
+    [[nodiscard]] stop_registration register_callback(move_only_function<void()> callback_value) const noexcept {
         const auto state = state_;
         return stop_registration(state, std::move(callback_value));
     }
@@ -324,7 +324,7 @@ public:
     // callback after an operation has published its id/generation in
     // await_suspend; it preserves the embedded, zero-allocation node
     // representation.
-    void register_callback(stop_registration& registration, move_only_function<void()> callback_value) const {
+    void register_callback(stop_registration& registration, move_only_function<void()> callback_value) const noexcept {
         const auto state = state_;
         registration.reset();
         registration.register_callback(state, std::move(callback_value));

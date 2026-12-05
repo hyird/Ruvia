@@ -301,7 +301,7 @@ TEST(Ruvia, http2_connect_data_after_rejection_is_discarded_with_credit) {
     ruvia::http_response rejected;
     rejected.status(ruvia::http_status::forbidden);
     const auto submitted = server.submit_response_head(1, rejected, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, rejected));
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted));
+    EXPECT_TRUE(submitted.has_value());
     (void)take_frames(server);
 
     std::string late;
@@ -442,7 +442,7 @@ TEST(Ruvia, http2_server_graceful_drain_bounds_streams_opened_before_ping_ack) {
         }
         ruvia::http_response response;
         const auto submitted = server.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response));
-        EXPECT_TRUE(std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted));
+        EXPECT_TRUE(submitted.has_value());
         const auto frames = take_frames(server);
         EXPECT_TRUE(goaway_last_stream_ids(frames).empty());
         EXPECT_TRUE(!has_frame(frames, ruvia::http2_frame_type::rst_stream, stream_id));
@@ -480,7 +480,7 @@ TEST(Ruvia, http2_client_graceful_drain_sends_final_goaway_at_once) {
 // and an ordinary response within the boundary can finish during the drain.
 TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
     using error_code = ruvia::http2_error_code;
-    using submission = std::variant<ruvia::http_stream_id, ruvia::http_submit_status>;
+    using submission = tl::expected<ruvia::http_stream_id, ruvia::http_submit_status>;
     constexpr ruvia::http_stream_id kept = 1, middle = 3, highest = 5;
     constexpr std::array cases{std::pair{false, error_code::no_error}, std::pair{true, error_code::no_error}, std::pair{false, error_code::internal_error}};
     for (const auto& [refuse_middle, final_error] : cases) {
@@ -523,7 +523,7 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
 
         ASSERT_NO_FATAL_FAILURE(check_goaway(0x7fffffffU, error_code::no_error));
         (void)take_frames(client);
-        ASSERT_EQ(client.submit_request_head(request), submission{ruvia::http_submit_status::closed});
+        ASSERT_EQ(client.submit_request_head(request), submission(tl::unexpect, ruvia::http_submit_status::closed));
         EXPECT_FALSE(client.drained());
 
         std::string block;
@@ -794,9 +794,9 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         if (head) {
             const auto req = head->build_request();
             const auto val = server.validate_websocket_handshake(1, req);
-            EXPECT_TRUE(std::holds_alternative<std::monostate>(val));
+            EXPECT_TRUE(val.has_value());
             const auto sub = server.submit_websocket_handshake(1, req, val);
-            EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
+            EXPECT_TRUE(sub.has_value());
         }
     }
     {
@@ -820,9 +820,9 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         if (head) {
             const auto req = head->build_request();
             const auto val = server.validate_websocket_handshake(1, req);
-            EXPECT_TRUE(std::holds_alternative<std::monostate>(val));
+            EXPECT_TRUE(val.has_value());
             const auto sub = server.submit_websocket_handshake(1, req, val);
-            EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
+            EXPECT_TRUE(sub.has_value());
             auto end_ev = server.next_event();
             EXPECT_TRUE(end_ev && end_ev->tunnel_end() != nullptr);
         }
@@ -851,9 +851,9 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         if (head) {
             const auto req = head->build_request();
             const auto val = server.validate_websocket_handshake(1, req);
-            EXPECT_TRUE(std::holds_alternative<std::monostate>(val));
+            EXPECT_TRUE(val.has_value());
             const auto sub = server.submit_websocket_handshake(1, req, val);
-            EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(sub));
+            EXPECT_TRUE(sub.has_value());
             auto end_ev = server.next_event();
             EXPECT_TRUE(end_ev && end_ev->tunnel_end() != nullptr);
         }
@@ -1445,7 +1445,7 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     const auto receive_window = advertised_receive_window(ruvia::test::drain_output(client));
     EXPECT_TRUE(receive_window != 0);
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"});
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+    EXPECT_TRUE(submitted.has_value());
     (void)ruvia::test::drain_output(client);
 
     std::string wire;
@@ -1710,15 +1710,15 @@ TEST(Ruvia, http2_locally_synthesized_push_has_no_received_pseudo_header_order) 
     relay.transfer(client, server);
     relay.transfer(server, client);
     relay.transfer(client, server);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"})));
+    EXPECT_TRUE(client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"}).has_value());
     relay.transfer(client, server);
     auto parent = take_request_head(server);
     EXPECT_TRUE(parent.has_value());
     auto pushed = server.submit_push_request(1, {.authority_ = "example.test", .target_ = "/asset"});
-    EXPECT_TRUE(pushed.index() == 0);
-    if (pushed.index() == 0) {
-        EXPECT_TRUE(std::get<0>(pushed).request_view().pseudo_header_order_.empty());
-        EXPECT_TRUE(std::get<0>(pushed).request_view().path_ == "/asset");
+    EXPECT_TRUE(pushed.has_value());
+    if (pushed) {
+        EXPECT_TRUE(pushed->request_view().pseudo_header_order_.empty());
+        EXPECT_TRUE(pushed->request_view().path_ == "/asset");
     }
 }
 
@@ -1746,7 +1746,7 @@ TEST(Ruvia, http2_non_http_request_path_accepts_opaque_and_empty_values) {
         relay.transfer(server, client);
         relay.transfer(client, server);
         const auto submitted = client.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
-        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
+        ASSERT_TRUE(submitted.has_value());
         relay.transfer(client, server);
         const auto head = take_request_head(server);
         ASSERT_TRUE(head.has_value());
@@ -1794,12 +1794,12 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
     // Outbound client submission also honors request_target_policy_.
     auto strict_client = ruvia::http2_connection::client();
     const auto strict_submit = strict_client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = utf8_path});
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_submit_status>(strict_submit));
-    EXPECT_EQ(std::get<ruvia::http_submit_status>(strict_submit), ruvia::http_submit_status::invalid_message);
+    ASSERT_FALSE(strict_submit.has_value());
+    EXPECT_EQ(strict_submit.error(), ruvia::http_submit_status::invalid_message);
 
     auto proxy_client = ruvia::http2_connection::client({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
     const auto proxy_submit = proxy_client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = utf8_path});
-    EXPECT_TRUE(std::holds_alternative<ruvia::http_stream_id>(proxy_submit));
+    EXPECT_TRUE(proxy_submit.has_value());
 
     EXPECT_THROW((void)ruvia::http2_connection::server({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http2_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
@@ -2374,10 +2374,10 @@ TEST(Ruvia, http2_frame_observer_preserves_enabled_origin_and_alternative_servic
             const std::array<std::string_view, 1> origins{"https://example.test"};
             auto origin_frame = ruvia::encode_http2_origin_frame(origins);
             auto alternative_frame = ruvia::encode_http2_alternative_service_frame(0, origins[0], "h3=\":443\"");
-            ASSERT_TRUE(std::holds_alternative<std::vector<std::byte>>(origin_frame));
-            ASSERT_TRUE(std::holds_alternative<std::vector<std::byte>>(alternative_frame));
-            const auto& origin_bytes = std::get<std::vector<std::byte>>(origin_frame);
-            const auto& alternative_bytes = std::get<std::vector<std::byte>>(alternative_frame);
+            ASSERT_TRUE(origin_frame.has_value());
+            ASSERT_TRUE(alternative_frame.has_value());
+            const auto& origin_bytes = *origin_frame;
+            const auto& alternative_bytes = *alternative_frame;
             std::string wire;
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
             wire.append(ruvia::as_chars(origin_bytes));
@@ -2427,13 +2427,13 @@ TEST(Ruvia, http2_alternative_service_on_an_open_request_survives_peer_graceful_
     constexpr std::string_view origin = "https://example.test:8443";
     constexpr std::string_view field = "h2=\":8000\";\tma=60; persist=1, http%2F1.1=\"alt.example.test:8443\"; ext=\"a, b; c\\\"d\"";
     const auto other = client.submit_request_head({.authority_ = authority, .target_ = "/other"});
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(other));
+    ASSERT_TRUE(other.has_value());
     relay.transfer(client, server);
     const auto other_request = take_request_head(server);
     ASSERT_TRUE(other_request);
     const auto selected = client.submit_request_head({.authority_ = authority, .target_ = "/selected"});
-    ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(selected));
-    const auto stream_id = std::get<ruvia::http_stream_id>(selected);
+    ASSERT_TRUE(selected.has_value());
+    const auto stream_id = *selected;
     relay.transfer(client, server);
     const auto request = take_request_head(server);
     ASSERT_TRUE(request && request->stream_id() == stream_id);
@@ -2445,7 +2445,7 @@ TEST(Ruvia, http2_alternative_service_on_an_open_request_survives_peer_graceful_
     ASSERT_EQ(server.submit_alternative_service_advertisement(stream_id, {}, field), ruvia::http_submit_status::accepted);
     ruvia::http_response response;
     response.status(ruvia::http_status::ok);
-    ASSERT_EQ(server.submit_streaming_response_head(stream_id, std::move(response)).index(), 0u);
+    ASSERT_TRUE(server.submit_streaming_response_head(stream_id, std::move(response)).has_value());
     ASSERT_EQ(server.submit_data(stream_id, "before", ruvia::http2_end_stream::keep_open, 32).status_, ruvia::http_data_submit_status::complete);
     relay.transfer(server, client);
 

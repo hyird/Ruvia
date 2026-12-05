@@ -356,15 +356,15 @@ bool websocket_request_header_validator::client_offers_valid() const noexcept {
 
 websocket_handshake_validation_result websocket_request_header_validator::finish(websocket_handshake_validation_options options) const noexcept {
     if (!offers_valid()) {
-        return websocket_handshake_error::invalid_request;
+        return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     if (http_trim_ows(version_) != "13") {
-        return websocket_handshake_error::unsupported_version;
+        return tl::unexpected(websocket_handshake_error::unsupported_version);
     }
     if (options.require_subprotocol_ && choose_websocket_subprotocol(protocols_, options.supported_subprotocols_).empty()) {
-        return websocket_handshake_error::unsupported_subprotocol;
+        return tl::unexpected(websocket_handshake_error::unsupported_subprotocol);
     }
-    return std::monostate{};
+    return {};
 }
 
 websocket_server_negotiation::websocket_server_negotiation(std::string_view subprotocol, websocket_compression compression, std::span<const http_header_view> response_headers_value) :
@@ -378,7 +378,7 @@ void validate_websocket_response_headers(std::span<const http_header_view> heade
     // key line, the negotiated and application fields, and the terminating
     // empty line.
     http_field_section_budget size;
-    (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key_type{}.size() + std::string_view("\r\n").size());
+    (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n").size());
     (void)size.add(std::string_view("\r\n").size());
     if (!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) {
         throw std::length_error("WebSocket handshake response headers are too large");
@@ -425,8 +425,8 @@ websocket_handshake_validation_result validate_extended_connect_websocket_header
 namespace ruvia {
 
 http1_websocket_handshake_plan prepare_http1_websocket_handshake(const http_request& request, websocket_server_handshake_options options) {
-    detail::websocket_accept_key_type accept;
-    detail::encode_websocket_accept(accept, detail::http_request_access::known_header(request, detail::http_field_kind::sec_websocket_key));
+    websocket_accept_key accept;
+    encode_websocket_accept(accept, detail::http_request_access::known_header(request, detail::http_field_kind::sec_websocket_key));
     auto negotiation = detail::make_websocket_server_negotiation(request, options);
     return http1_websocket_handshake_plan(accept, std::move(negotiation).take_subprotocol(), negotiation.compression(), std::move(negotiation).take_response_headers());
 }
@@ -485,7 +485,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
         // chunked coding still has bytes that must be consumed before the
         // connection can change protocols.
         body_plan.framing().requires_consumption()) {
-        return websocket_handshake_error::invalid_request;
+        return tl::unexpected(websocket_handshake_error::invalid_request);
     }
 
     detail::http_connection_options connection_options;
@@ -501,7 +501,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
         const auto& header_value = headers[i];
         if (kind == detail::http_field_kind::connection) {
             if (connection_options.parse_field(header_value.value(), detail::http_connection_field_role::request_recipient) != http_field_list_parse_status::ok) {
-                return websocket_handshake_error::invalid_request;
+                return tl::unexpected(websocket_handshake_error::invalid_request);
             }
         } else if (kind == detail::http_field_kind::upgrade) {
             if (upgrade_protocols.parse_field(header_value.value(), http_field_list_role::recipient, [&websocket_upgrade](const http_upgrade_protocol& protocol) noexcept {
@@ -510,18 +510,18 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
                 }
                 return true;
             }) != http_field_list_parse_status::ok) {
-                return websocket_handshake_error::invalid_request;
+                return tl::unexpected(websocket_handshake_error::invalid_request);
             }
         } else if (kind == detail::http_field_kind::sec_websocket_key) {
             key = header_value.value();
             ++key_count;
         } else if (!websocket_headers.observe_header(kind, header_value.value())) {
-            return websocket_handshake_error::invalid_request;
+            return tl::unexpected(websocket_handshake_error::invalid_request);
         }
     }
 
     if (!connection_options.upgrade() || !upgrade_protocols.has_protocol() || !websocket_upgrade || key_count != 1 || !detail::decode_websocket_key(key).has_value()) {
-        return websocket_handshake_error::invalid_request;
+        return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return websocket_headers.finish(options);
 }

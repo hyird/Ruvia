@@ -115,33 +115,33 @@ void append_response_trailer_snapshot(std::string& output, std::span<const http_
 
 namespace ruvia {
 
-std::variant<std::monostate, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan) {
+tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan) {
     const auto body_plan = plan.body_plan();
     const auto& framing = plan.framing();
     const auto content_length_plan = plan.content_source() == http1_response_content_source::buffered ? detail::http_framed_buffered_response_head_plan(body_plan, framing.content_length(), response) : detail::http_framed_streaming_response_head_plan(body_plan, response);
-    const auto* framed = std::get_if<detail::http_framed_response_head_plan>(&content_length_plan);
-    if (framed == nullptr) {
-        switch (std::get<detail::http_framed_response_head_plan_error>(content_length_plan)) {
+    if (!content_length_plan) {
+        switch (content_length_plan.error()) {
             case detail::http_framed_response_head_plan_error::invalid_content_length:
             case detail::http_framed_response_head_plan_error::connect_tunnel_required:
-                return http_response_head_error::invalid_message;
+                return tl::unexpected(http_response_head_error::invalid_message);
             case detail::http_framed_response_head_plan_error::response_status_mismatch:
             case detail::http_framed_response_head_plan_error::response_representation_mismatch:
-                return http_response_head_error::response_plan_mismatch;
+                return tl::unexpected(http_response_head_error::response_plan_mismatch);
         }
     }
+    const auto& framed = *content_length_plan;
     if (!detail::response_transfer_encoding_replaceable(response)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto response_status = body_plan.response_status();
     const bool chunked_payload_plan = framing.kind() == http1_framing_kind::chunked && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();
     if (chunked_payload_plan && plan.protocol_version() == http_protocol_version::http10) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const bool emit_chunked_transfer_encoding = chunked_payload_plan;
     // HTTP/1 alone can frame a stream with chunked coding or connection close.
     // Those delimiters replace Content-Length except suppressed HEAD metadata.
-    const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed->content_length();
+    const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed.content_length();
     const auto known_bits = detail::response_known_header_bits(response);
 
     const auto reason_phrase = http_reason_phrase(response_status);
@@ -159,7 +159,7 @@ std::variant<std::monostate, http_response_head_error> append_http1_response_hea
     // field-section rule used by request parsing.
     http_field_section_budget head_budget;
     if (!head_budget.add(detail::http1_status_line_size(reason_phrase))) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     detail::http_connection_options connection_options;
     http_upgrade_protocols upgrade_protocols;
@@ -171,31 +171,31 @@ std::variant<std::monostate, http_response_head_error> append_http1_response_hea
         }
         if (check_control_headers) {
             if (!detail::is_valid_http1_emitted_response_header(known_bit, header.name(), header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
-                return http_response_head_error::invalid_message;
+                return tl::unexpected(http_response_head_error::invalid_message);
             }
         } else if (known_bit == 0 && header.name().size() == 2 && http_ascii_equals_ignore_case(header.name(), "TE")) {
-            return http_response_head_error::invalid_message;
+            return tl::unexpected(http_response_head_error::invalid_message);
         }
         if (!head_budget.add_field(header.name(), header.value())) {
-            return http_response_head_error::invalid_message;
+            return tl::unexpected(http_response_head_error::invalid_message);
         }
     }
     if (!detail::http_response_upgrade_pair_valid(connection_options, upgrade_protocols)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (emit_chunked_transfer_encoding && !detail::charge_http1_wire_field(head_budget, detail::chunked_transfer_encoding_header.size())) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (!content_length_value.empty()) {
         if (!head_budget.add_field(detail::content_length_name.size(), content_length_value.size())) {
-            return http_response_head_error::invalid_message;
+            return tl::unexpected(http_response_head_error::invalid_message);
         }
     }
     if (!head_budget.add(2)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
 
     head.append_generated(head_budget.bytes(), [&](char* cursor_value) noexcept {
@@ -203,7 +203,7 @@ std::variant<std::monostate, http_response_head_error> append_http1_response_hea
         detail::emit_response_head(response, sink_value, response_status, reason_phrase, date_header, emit_chunked_transfer_encoding, content_length_value);
         detail::check_http_wire_end(sink_value.position(), cursor_value + head_budget.bytes());
     });
-    return std::monostate{};
+    return {};
 }
 
 void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers) {
@@ -393,14 +393,13 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
     }
 }
 
-std::variant<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
+tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
-    const auto* http1_control = std::get_if<detail::http1_final_response_control>(&http1_control_result);
-    if (http1_control == nullptr) {
-        return std::get<http_response_head_error>(http1_control_result);
+    if (!http1_control_result) {
+        return tl::unexpected(http1_control_result.error());
     }
-    const auto response_options = http1_control->connection_options();
-    const auto upgrade_protocols = http1_control->upgrade_protocols();
+    const auto response_options = http1_control_result->connection_options();
+    const auto upgrade_protocols = http1_control_result->upgrade_protocols();
     const bool preserve_upgrade = upgrade_protocols.has_field();
     // A failed CONNECT never becomes a tunnel. RFC 9931 section 8 requires
     // closing instead of interpreting optimistic tunnel data as more requests.
@@ -436,14 +435,14 @@ namespace {
 
 }  // namespace
 
-std::variant<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
+tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
     const auto content_length = declared_stream_content_length(response, plan_http_response_body(plan.request_method(), response.status()));
     const auto framing = content_length.has_value() ? http1_message_framing::known_length(*content_length) : plan.framing() == http1_framing_kind::chunked ? http1_message_framing::chunked()
                                                                                                                                                            : http1_message_framing::close_delimited();
     auto commit_plan = plan_http_response_stream_commit(framing.kind(), plan.request_method(), response.status(), trailer_intent);
     const auto body_plan = commit_plan.body_plan();
     if (!commit_plan.trailer_intent_allowed()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     // HTTP/1.0 cannot delimit an open-ended response stream without closing the
     // connection, but a declared length or a response whose method/status forbids
@@ -452,17 +451,16 @@ std::variant<prepared_http1_response_stream, http_response_head_error> prepare_h
     // the pre-commit plan.
     const auto planned_connection = plan.request_connection_plan().close_policy() == http1_close_policy::allow_reuse && plan.close_policy() == http1_close_policy::allow_reuse && (framing.kind() != http1_framing_kind::close_delimited || body_plan.body_suppressed()) ? plan.request_connection_plan() : plan.request_connection_plan().require_close();
     const auto committed = commit_http1_final_response(response, planned_connection);
-    const auto* connection_plan = std::get_if<http1_request_connection_plan>(&committed);
-    if (connection_plan == nullptr) {
-        return std::get<http_response_head_error>(committed);
+    if (!committed) {
+        return tl::unexpected(committed.error());
     }
+    const auto connection_plan = *committed;
     auto prepared_head = prepare_http_response_stream_head(std::move(response), commit_plan);
-    auto* head = std::get_if<http_response_stream_head>(&prepared_head);
-    if (head == nullptr) {
-        return std::get<http_response_head_error>(prepared_head);
+    if (!prepared_head) {
+        return tl::unexpected(prepared_head.error());
     }
-    const auto response_head_plan = plan_http1_response_stream_head(head->commit_plan().body_plan(), *connection_plan, framing);
-    return prepared_http1_response_stream(std::move(*head).take_response(), head->commit_plan(), response_head_plan, *connection_plan);
+    const auto response_head_plan = plan_http1_response_stream_head(prepared_head->commit_plan().body_plan(), connection_plan, framing);
+    return prepared_http1_response_stream(std::move(*prepared_head).take_response(), prepared_head->commit_plan(), response_head_plan, connection_plan);
 }
 
 bool http1_request_offers_upgrade(const http_request& request) noexcept {
@@ -487,21 +485,21 @@ bool http1_request_offers_upgrade(const http_request& request) noexcept {
     return connection_options.upgrade() && upgrade_protocols.has_protocol();
 }
 
-std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request) {
+tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request) {
     if (!http1_request_offers_upgrade(request)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (response.file_body() || response.has_multipart_file_body() || !response.body_bytes().empty() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
-    const auto* http1_control = std::get_if<detail::http1_final_response_control>(&http1_control_result);
-    if (http1_control == nullptr) {
-        return std::get<http_response_head_error>(http1_control_result);
+    if (!http1_control_result) {
+        return tl::unexpected(http1_control_result.error());
     }
+    const auto& http1_control = *http1_control_result;
     // RFC 9110 §7.8: the server switches only to protocols the client offered.
-    if (http1_control->upgrade_protocols().has_field()) {
-        bool offered = http1_control->upgrade_protocols().has_protocol();
+    if (http1_control.upgrade_protocols().has_field()) {
+        bool offered = http1_control.upgrade_protocols().has_protocol();
         for (const auto& header : response.headers()) {
             if (offered && detail::http_response_header_access::known_bit(header) == detail::response_header_upgrade) {
                 (void)http_upgrade_protocols{}.parse_field(header.value(), http_field_list_role::sender, [&offered, &request](const http_upgrade_protocol& selected) noexcept {
@@ -511,7 +509,7 @@ std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_u
             }
         }
         if (!offered) {
-            return http_response_head_error::invalid_message;
+            return tl::unexpected(http_response_head_error::invalid_message);
         }
     } else {
         std::string_view offered_protocol;
@@ -522,8 +520,8 @@ std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_u
         });
         response.header("Upgrade", offered_protocol);
     }
-    if (!http1_control->connection_options().upgrade()) {
-        add_http1_connection_option(response, detail::http_connection_upgrade_option, http1_control->connection_options().has_field());
+    if (!http1_control.connection_options().upgrade()) {
+        add_http1_connection_option(response, detail::http_connection_upgrade_option, http1_control.connection_options().has_field());
     }
     response.status_code_ = http_status::switching_protocols;
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
@@ -714,12 +712,12 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
     return prepared_http1_interim_response(std::string_view(head_buffer.data(), head_bytes), facts.connection_options_.close() ? http1_interim_connection_disposition::close_after_interim_response : http1_interim_connection_disposition::unchanged);
 }
 
-std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept {
+tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept {
     if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || response.file_body() || !response.body_bytes().empty()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto body = plan_http_response_body(http_known_method::connect, response.status());
     const auto connection = version == http_protocol_version::http10 ? plan_http1_request_connection(http_protocol_version::http10, true, false) : http1_request_connection_plan::http11_close();

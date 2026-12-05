@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ratio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tl/expected.hpp>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -274,70 +276,70 @@ concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
 // syntactically complete but not representable is out_of_range; any other
 // rejection, including a non-finite value, is invalid_format.
 template <text_scalar t_type>
-[[nodiscard]] std::variant<t_type, text_scalar_parse_error> parse_text_scalar(std::string_view text) {
-    using result_type = std::variant<t_type, text_scalar_parse_error>;
+[[nodiscard]] tl::expected<t_type, text_scalar_parse_error> parse_text_scalar(std::string_view text) {
+    using result_type = tl::expected<t_type, text_scalar_parse_error>;
     if constexpr (std::is_same_v<t_type, std::string_view>) {
-        return result_type(std::in_place_index<0>, text);
+        return result_type(tl::in_place, text);
     } else if constexpr (std::is_same_v<t_type, std::string>) {
-        return result_type(std::in_place_index<0>, text);
+        return result_type(tl::in_place, text);
     } else if constexpr (std::is_same_v<t_type, string>) {
-        return result_type(std::in_place_index<0>, text);
+        return result_type(tl::in_place, text);
     } else if constexpr (std::is_same_v<t_type, bytes>) {
-        return result_type(std::in_place_index<0>, bytes(as_bytes(text)));
+        return result_type(tl::in_place, bytes(as_bytes(text)));
     } else if constexpr (std::is_same_v<t_type, uuid>) {
         if (const auto parsed = uuid::try_parse(text)) {
-            return result_type(std::in_place_index<0>, *parsed);
+            return result_type(tl::in_place, *parsed);
         }
-        return text_scalar_parse_error::invalid_format;
+        return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else if constexpr (std::is_same_v<t_type, decimal>) {
         bool out_of_range;
         if (const auto parsed = decimal_parse_access::parse(text, out_of_range)) {
-            return result_type(std::in_place_index<0>, *parsed);
+            return result_type(tl::in_place, *parsed);
         }
-        return out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format;
+        return tl::unexpected(out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format);
     } else if constexpr (is_civil_date<t_type>) {
         // PostgreSQL's ISO DATE spells the first supported civil year as 0001 BC.
         const auto parsed = text.size() == 13 && text.starts_with("0001-") && text.ends_with(" BC")
             ? try_parse_db_calendar_date(text, 4, true)
             : try_parse_civil_date(text);
         if (parsed) {
-            return result_type(std::in_place_index<0>, *parsed);
+            return result_type(tl::in_place, *parsed);
         }
-        return text_scalar_parse_error::invalid_format;
+        return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else if constexpr (is_chrono_timestamp<t_type>) {
         if (const auto parsed = try_parse_db_timestamp<typename t_type::duration>(text)) {
-            return result_type(std::in_place_index<0>, *parsed);
+            return result_type(tl::in_place, *parsed);
         }
-        return text_scalar_parse_error::invalid_format;
+        return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else if constexpr (is_ruvia_enum<t_type>) {
         if (const auto parsed = try_parse_enum<t_type>(text)) {
-            return result_type(std::in_place_index<0>, *parsed);
+            return result_type(tl::in_place, *parsed);
         }
-        return text_scalar_parse_error::invalid_format;
+        return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else if constexpr (std::is_same_v<t_type, bool>) {
         if (text == "1" || text == "t" || text == "true" || text == "TRUE") {
-            return result_type(std::in_place_index<0>, true);
+            return result_type(tl::in_place, true);
         }
         if (text == "0" || text == "f" || text == "false" || text == "FALSE") {
-            return result_type(std::in_place_index<0>, false);
+            return result_type(tl::in_place, false);
         }
-        return text_scalar_parse_error::invalid_format;
+        return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else {
         t_type converted{};
         const auto* const last = text.data() + text.size();
         const auto [end, error] = std::from_chars(text.data(), last, converted);
         if (error == std::errc::result_out_of_range && end == last) {
-            return text_scalar_parse_error::out_of_range;
+            return tl::unexpected(text_scalar_parse_error::out_of_range);
         }
         if (error != std::errc{} || end != last) {
-            return text_scalar_parse_error::invalid_format;
+            return tl::unexpected(text_scalar_parse_error::invalid_format);
         }
         if constexpr (std::is_floating_point_v<t_type>) {
             if (!std::isfinite(converted)) {
-                return text_scalar_parse_error::invalid_format;
+                return tl::unexpected(text_scalar_parse_error::invalid_format);
             }
         }
-        return result_type(std::in_place_index<0>, converted);
+        return result_type(tl::in_place, converted);
     }
 }
 
@@ -345,22 +347,22 @@ template <text_scalar t_type>
 template <text_scalar t_type>
 [[nodiscard]] t_type convert_text(std::string_view text) {
     auto parsed = parse_text_scalar<t_type>(text);
-    if (const auto* error = std::get_if<text_scalar_parse_error>(&parsed)) {
+    if (!parsed) {
         if constexpr (std::is_same_v<t_type, bool>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean");
         } else if constexpr (std::is_same_v<t_type, uuid>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID");
         } else if constexpr (std::is_same_v<t_type, decimal>) {
-            throw conversion_error(*error == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid decimal");
+            throw conversion_error(parsed.error() == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid decimal");
         } else if constexpr (is_civil_date<t_type> || is_chrono_timestamp<t_type>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp");
         } else if constexpr (is_ruvia_enum<t_type>) {
             throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid enum value");
         } else {
-            throw conversion_error(*error == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid number");
+            throw conversion_error(parsed.error() == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid number");
         }
     }
-    return std::get<t_type>(std::move(parsed));
+    return std::move(*parsed);
 }
 
 // Shared owning value storage. Backend descriptors and relations stay with
@@ -437,10 +439,10 @@ struct entity_value_slot {
         copy.state_ = state_;
         return copy;
     }
-    static t_type make_value() {
+    static t_type make_value() noexcept(std::is_nothrow_default_constructible_v<t_type>) {
         return t_type{};
     }
-    void clear() {
+    void clear() noexcept(std::is_nothrow_default_constructible_v<t_type>) {
         auto empty = make_value();
         commit_entity_value(value_, std::move(empty));
     }
@@ -479,6 +481,21 @@ consteval bool is_exact_element_range() noexcept {
         return std::is_same_v<typename decayed_type::value_type, element_type>;
     } else {
         return std::is_same_v<std::remove_cvref_t<decltype(*std::declval<range_type&>().begin())>, element_type>;
+    }
+}
+
+// Implicit timestamp conversions only refine precision; the count is compared
+// in the source precision so scaling it to the target cannot overflow.
+template <typename target_type, typename source_type>
+    requires(is_chrono_timestamp<target_type> && is_chrono_timestamp<source_type>)
+[[nodiscard]] constexpr bool timestamp_fits(source_type value) noexcept {
+    using factor = std::ratio_divide<typename source_type::period, typename target_type::period>;
+    if constexpr (factor::num > 1) {
+        const auto count = value.time_since_epoch().count();
+        return std::cmp_less_equal(count, target_type::duration::max().count() / factor::num) &&
+            std::cmp_greater_equal(count, target_type::duration::min().count() / factor::num);
+    } else {
+        return true;
     }
 }
 
@@ -587,6 +604,11 @@ void assign_entity_value(t_type& out, v_type&& value) {
             }
             commit_entity_value(out, std::move(owned));
         }
+    } else if constexpr (is_chrono_timestamp<t_type> && is_chrono_timestamp<raw_v_type>) {
+        if (!timestamp_fits<t_type>(value)) {
+            throw std::out_of_range("entity timestamp value is out of range");
+        }
+        out = value;
     } else {
         if constexpr (std::is_nothrow_assignable_v<t_type&, v_type&&>) {
             out = std::forward<v_type>(value);
@@ -603,11 +625,11 @@ class entity_value_storage final {
     static_assert(unique_entity_columns<columns...>(), "duplicate entity column name");
     using slots_type = std::tuple<entity_value_slot<typename columns::value_type>...>;
     template <fixed_string name>
-    auto& slot() {
+    auto& slot() noexcept {
         return std::get<column_index<name>()>(slots_);
     }
     template <fixed_string name>
-    const auto& slot() const {
+    const auto& slot() const noexcept {
         return std::get<column_index<name>()>(slots_);
     }
 
@@ -663,7 +685,7 @@ public:
         target.state_ = decltype(target.state_)::value;
     }
     template <fixed_string name>
-    void set_null()
+    void set_null() noexcept(noexcept(slot<name>().clear()))
         requires(std::tuple_element_t<column_index<name>(), columns_type>::options.nullable_)
     {
         auto& value = slot<name>();
@@ -671,7 +693,7 @@ public:
         value.state_ = decltype(value.state_)::null;
     }
     template <fixed_string name>
-    void reset() {
+    void reset() noexcept(noexcept(slot<name>().clear())) {
         auto& value = slot<name>();
         value.clear();
         value.state_ = decltype(value.state_)::unset;
@@ -731,53 +753,55 @@ public:                                                            \
     }
 
 // Public value facades only forward; state transitions belong to the owner.
-#define RUVIA_DETAIL_ENTITY_VALUE_API(member)                       \
-    template <::ruvia::fixed_string name>                           \
-    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {    \
-        return member.template get<name>();                         \
-    }                                                               \
-    template <::ruvia::fixed_string name>                           \
-    const auto& get() const&& = delete;                             \
-    template <::ruvia::fixed_string name>                           \
-    [[nodiscard]] auto take() && {                                  \
-        return std::move(member).template take<name>();             \
-    }                                                               \
-    template <::ruvia::fixed_string name, typename value_type>      \
-    auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND {           \
-        member.template set<name>(std::forward<value_type>(value)); \
-        return *this;                                               \
-    }                                                               \
-    template <::ruvia::fixed_string name, typename value_type>      \
-    auto& set(value_type&&) && = delete;                            \
-    template <::ruvia::fixed_string name>                           \
-    auto& set_null() & RUVIA_LIFETIMEBOUND                          \
-        requires requires { member.template set_null<name>(); }     \
-    {                                                               \
-        member.template set_null<name>();                           \
-        return *this;                                               \
-    }                                                               \
-    template <::ruvia::fixed_string name>                           \
-    auto& set_null() &&                                             \
-        requires requires { member.template set_null<name>(); }     \
-    = delete;                                                       \
-    template <::ruvia::fixed_string name>                           \
-    auto& reset() & RUVIA_LIFETIMEBOUND {                           \
-        member.template reset<name>();                              \
-        return *this;                                               \
-    }                                                               \
-    template <::ruvia::fixed_string name>                           \
-    auto& reset() && = delete;                                      \
-    template <::ruvia::fixed_string name>                           \
-    [[nodiscard]] bool is_set() const noexcept {                    \
-        return member.template is_set<name>();                      \
-    }                                                               \
-    template <::ruvia::fixed_string name>                           \
-    [[nodiscard]] bool is_null() const noexcept {                   \
-        return member.template is_null<name>();                     \
-    }                                                               \
-    template <::ruvia::fixed_string name>                           \
-    [[nodiscard]] bool has_value() const noexcept {                 \
-        return member.template has_value<name>();                   \
+#define RUVIA_DETAIL_ENTITY_VALUE_API(member)                               \
+    template <::ruvia::fixed_string name>                                   \
+    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {            \
+        return member.template get<name>();                                 \
+    }                                                                       \
+    template <::ruvia::fixed_string name>                                   \
+    const auto& get() const&& = delete;                                     \
+    template <::ruvia::fixed_string name>                                   \
+    [[nodiscard]] auto take() && {                                          \
+        return std::move(member).template take<name>();                     \
+    }                                                                       \
+    template <::ruvia::fixed_string name, typename value_type>              \
+    auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND {                   \
+        member.template set<name>(std::forward<value_type>(value));         \
+        return *this;                                                       \
+    }                                                                       \
+    template <::ruvia::fixed_string name, typename value_type>              \
+    auto& set(value_type&&) && = delete;                                    \
+    template <::ruvia::fixed_string name>                                   \
+    auto& set_null() & noexcept(noexcept(member.template set_null<name>())) \
+        RUVIA_LIFETIMEBOUND                                                 \
+        requires requires { member.template set_null<name>(); }             \
+    {                                                                       \
+        member.template set_null<name>();                                   \
+        return *this;                                                       \
+    }                                                                       \
+    template <::ruvia::fixed_string name>                                   \
+    auto& set_null() &&                                                     \
+        requires requires { member.template set_null<name>(); }             \
+    = delete;                                                               \
+    template <::ruvia::fixed_string name>                                   \
+    auto& reset() & noexcept(noexcept(member.template reset<name>()))       \
+        RUVIA_LIFETIMEBOUND {                                               \
+        member.template reset<name>();                                      \
+        return *this;                                                       \
+    }                                                                       \
+    template <::ruvia::fixed_string name>                                   \
+    auto& reset() && = delete;                                              \
+    template <::ruvia::fixed_string name>                                   \
+    [[nodiscard]] bool is_set() const noexcept {                            \
+        return member.template is_set<name>();                              \
+    }                                                                       \
+    template <::ruvia::fixed_string name>                                   \
+    [[nodiscard]] bool is_null() const noexcept {                           \
+        return member.template is_null<name>();                             \
+    }                                                                       \
+    template <::ruvia::fixed_string name>                                   \
+    [[nodiscard]] bool has_value() const noexcept {                         \
+        return member.template has_value<name>();                           \
     }
 
 namespace ruvia {
@@ -981,7 +1005,7 @@ void append_entity_json_scalar_or_array(std::string& output, const value_type& v
         append_civil_date(output, value);
         output.push_back('"');
     } else if constexpr (is_ruvia_enum<value_type>) {
-        append_json_string(output, to_enum_string(value));
+        append_json_string(output, require_enum_name(value));
     } else if constexpr (is_ruvia_string<value_type>) {
         append_json_string(output, value.view());
     } else if constexpr (is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>) {
@@ -1162,6 +1186,11 @@ template <typename field_type, typename source_type>
         } else {
             return static_cast<field_type>(value);
         }
+    } else if constexpr (is_chrono_timestamp<field_type> && is_chrono_timestamp<source_type>) {
+        if (!timestamp_fits<field_type>(value)) {
+            throw conversion_error(conversion_error::code_type::out_of_range, "entity timestamp value is out of range for model field");
+        }
+        return field_type(value);
     } else {
         return field_type(value);
     }

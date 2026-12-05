@@ -453,7 +453,7 @@ TEST(Ruvia, db_pool_transaction_retirement_checks_server_state_before_reuse) {
                 const auto rows = co_await handle.query("SELECT v FROM records");
                 EXPECT_EQ(rows.size(), std::size_t{1});
                 if (!rows.empty()) {
-                    EXPECT_TRUE(rows.front()["v"].as<std::string_view>() == "available");
+                    EXPECT_TRUE(rows.front().find("v").value_->as<std::string_view>() == "available");
                 }
             });
             EXPECT_EQ(peer.startups(), status == 2 ? std::size_t{1} : std::size_t{2});
@@ -534,17 +534,17 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_reset_on_the_same_connection) {
         using access = db_transaction_access_mode;
         const auto db = connected.db();
         const auto backend = co_await db.query("SELECT pg_backend_pid() AS pid");
-        const auto pid = backend.front()["pid"].as<int>().value();
+        const auto pid = backend.front().find("pid").value_->as<int>().value();
         (void)co_await db.execute("CREATE TEMP TABLE ruvia_transaction_modes (id integer PRIMARY KEY)");
 
         const auto expect_modes = [pid](db_transaction& transaction, std::string_view isolation_name, std::string_view read_only, std::string_view deferrable) -> task<void> {
             const auto rows = co_await transaction.query(
                 "SELECT pg_backend_pid() AS pid, current_setting('transaction_isolation') AS isolation, "
                 "current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable");
-            EXPECT_EQ(rows.front()["pid"].as<int>(), pid);
-            EXPECT_EQ(rows.front()["isolation"].as<std::string_view>(), isolation_name);
-            EXPECT_EQ(rows.front()["read_only"].as<std::string_view>(), read_only);
-            EXPECT_EQ(rows.front()["deferrable"].as<std::string_view>(), deferrable);
+            EXPECT_EQ(rows.front().find("pid").value_->as<int>(), pid);
+            EXPECT_EQ(rows.front().find("isolation").value_->as<std::string_view>(), isolation_name);
+            EXPECT_EQ(rows.front().find("read_only").value_->as<std::string_view>(), read_only);
+            EXPECT_EQ(rows.front().find("deferrable").value_->as<std::string_view>(), deferrable);
         };
 
         for (const bool custom_defaults : {false, true}) {
@@ -575,7 +575,7 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_reset_on_the_same_connection) {
             const auto rows = co_await fresh.query("SELECT id FROM ruvia_transaction_modes ORDER BY id");
             EXPECT_EQ(rows.size(), 1U);
             if (!rows.empty()) {
-                EXPECT_EQ(rows.front()["id"].as<int>(), 1);
+                EXPECT_EQ(rows.front().find("id").value_->as<int>(), 1);
             }
             co_await fresh.commit();
         };
@@ -627,7 +627,7 @@ TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connectio
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         const auto db = connected.db();
         const auto backend = co_await db.query("SELECT pg_backend_pid() AS pid");
-        const auto pid = backend.front()["pid"].as<int>().value();
+        const auto pid = backend.front().find("pid").value_->as<int>().value();
         (void)co_await db.execute("CREATE TEMP TABLE ruvia_savepoint_items (id integer PRIMARY KEY)");
         constexpr std::string_view insert = "INSERT INTO ruvia_savepoint_items VALUES ($1)";
         constexpr std::string_view select = "SELECT id, pg_backend_pid() AS pid FROM ruvia_savepoint_items ORDER BY id";
@@ -636,8 +636,8 @@ TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connectio
             ASSERT_EQ(rows.size(), ids.size());
             auto id = ids.begin();
             for (const auto& row : rows) {
-                EXPECT_EQ(row["id"].as<int>(), *id++);
-                EXPECT_EQ(row["pid"].as<int>(), pid);
+                EXPECT_EQ(row.find("id").value_->as<int>(), *id++);
+                EXPECT_EQ(row.find("pid").value_->as<int>(), pid);
             }
         };
 
@@ -1232,14 +1232,14 @@ void check_session_ended_while_idle(ruvia::test::backend_startup_peer& peer, ruv
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto first = co_await handle.query("SELECT v FROM before");
-        before = first.front()["v"].as<std::string_view>().value_or("");
+        before = first.front().find("v").value_->as<std::string_view>().value_or("");
         peer.wait_for_idle_close();
         // The peer has closed its end; give its FIN the loopback hop to this
         // worker's socket before the next lease looks at it.
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(50));
         try {
             const auto second = co_await handle.query("SELECT v FROM after");
-            after = second.front()["v"].as<std::string_view>().value_or("");
+            after = second.front().find("v").value_->as<std::string_view>().value_or("");
         } catch (const db_error& error) {
             code = error.code();
         }
@@ -1325,7 +1325,7 @@ TEST(Ruvia, db_rejected_statement_keeps_the_pooled_connection) {
             sql_state = error.sql_state().value_or("");
         }
         const auto rows = co_await handle.query("SELECT v FROM records");
-        kept = rows.front()["v"].as<std::string_view>().value_or("");
+        kept = rows.front().find("v").value_->as<std::string_view>().value_or("");
     });
     EXPECT_TRUE(code == backend_error_code::command_failed);
     EXPECT_TRUE(sql_state == "23505");
@@ -1382,7 +1382,7 @@ TEST(Ruvia, db_rejected_transaction_statement_rolls_back_on_the_kept_connection)
         }
         transaction_failed = !transaction.active();
         const auto rows = co_await handle.query("SELECT v FROM records");
-        after = rows.front()["v"].as<std::string_view>().value_or("");
+        after = rows.front().find("v").value_->as<std::string_view>().value_or("");
     });
     EXPECT_TRUE(code == backend_error_code::command_failed);
     EXPECT_TRUE(transaction_failed);
@@ -1421,7 +1421,7 @@ TEST(Ruvia, db_copy_result_fails_the_statement_and_closes_the_connection) {
                     code = error.code();
                 }
                 const auto rows = co_await handle.query("SELECT v FROM records");
-                fresh = rows.front()["v"].as<std::string_view>().value_or("");
+                fresh = rows.front().find("v").value_->as<std::string_view>().value_or("");
             });
             EXPECT_TRUE(code == backend_error_code::protocol_error);
             EXPECT_TRUE(fresh == "fresh");
@@ -1485,7 +1485,7 @@ constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id = $1";
 template <typename param_type>
 ruvia::task<std::string> first_value(ruvia::db_executor& handle, param_type param) {
     const ruvia::db_rows rows = co_await handle.query(cached_sql, param);
-    co_return std::string(rows.front()["v"].as<std::string_view>().value_or(""));
+    co_return std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
 }
 
 using parameter_values = std::vector<std::optional<std::string>>;

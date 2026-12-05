@@ -47,7 +47,7 @@ template <typename t_type>
 class wait_result final {
 public:
     wait_result(const wait_result&) = default;
-    wait_result(wait_result&&) = default;
+    wait_result(wait_result&&) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) = default;
     wait_result& operator=(const wait_result&) = delete;
     wait_result& operator=(wait_result&&) = delete;
 

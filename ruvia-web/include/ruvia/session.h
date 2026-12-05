@@ -93,8 +93,9 @@ public:
     }
 
     // Extracts and (when secret_ is configured) verifies the 48-hex session ID
-    // from a raw cookie value; returns nullopt if invalid or tampered.
-    [[nodiscard]] std::optional<std::string_view> verify_cookie_id(std::string_view cookie_value RUVIA_LIFETIMEBOUND) const noexcept;
+    // from a raw cookie value; returns nullopt if invalid or tampered. Throws
+    // only when the HMAC itself cannot be computed (allocation, OpenSSL).
+    [[nodiscard]] std::optional<std::string_view> verify_cookie_id(std::string_view cookie_value RUVIA_LIFETIMEBOUND) const;
     // Formats the raw or HMAC-signed cookie value for `session_id`.
     [[nodiscard]] std::string format_cookie_value(std::string_view session_id) const;
     [[nodiscard]] cookie_options cookie_attributes(bool connection_secure) const noexcept;

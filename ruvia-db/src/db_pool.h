@@ -19,7 +19,6 @@
 
 #include <asio/io_context.hpp>
 
-#include "client_support.h"
 #include "db_config_storage.h"
 #include "db_pipeline.h"
 #include "db_slot_socket.h"
@@ -27,6 +26,7 @@
 #include "postgresql_driver.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
@@ -309,7 +309,7 @@ public:
     }
     // Leases a free slot without waiting; nullopt while every slot is leased
     // or the pool is closing.
-    [[nodiscard]] std::optional<std::size_t> try_lease() {
+    [[nodiscard]] std::optional<std::size_t> try_lease() noexcept {
         return leases_.try_acquire();
     }
     [[nodiscard]] typename driver_type::state_type& state() noexcept {

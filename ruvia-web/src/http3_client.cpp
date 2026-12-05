@@ -849,6 +849,7 @@ public:
                 }
             }
         } catch (...) {
+            // The peer then learns of the close from its idle timeout.
         }
     }
     task<void> receive(asio::ip::udp::socket& socket, asio::ip::udp::endpoint local, std::vector<std::byte>& bytes) {
@@ -1094,7 +1095,7 @@ public:
         if (SSL_set_alpn_protos(tls_.get(), alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
             throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 ALPN setup failed");
         }
-        reference_.get_conn = [](ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn* {
+        reference_.get_conn = [](ngtcp2_crypto_conn_ref* ref) noexcept -> ngtcp2_conn* {
             auto& owner = *static_cast<session*>(ref->user_data);
             return owner.quic_ ? owner.quic_->native() : nullptr;
         };
@@ -2053,6 +2054,8 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
             self.changed_.notify();
         });
     }
+    const auto next_buffer = 1 - self.active_receive_buffer_;
+    self.receive_buffers_[next_buffer].resize(http3_max_udp_payload_bytes);
     for (;;) {
         check();
         if (!self.handshake_confirmed_) {
@@ -2076,8 +2079,6 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
     self.old_socket_ = std::move(self.socket_);
     self.socket_ = std::move(replacement);
     self.local_ = local;
-    const auto next_buffer = 1 - self.active_receive_buffer_;
-    self.receive_buffers_[next_buffer].resize(http3_max_udp_payload_bytes);
     ++self.io_tasks_;
     std::exception_ptr spawn_failure;
     try {

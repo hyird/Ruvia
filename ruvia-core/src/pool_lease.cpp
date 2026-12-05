@@ -16,6 +16,7 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 #include "worker_dispatcher.h"
 
 namespace ruvia {
@@ -30,38 +31,15 @@ public:
     class waiter_queue_type final {
     public:
         void enqueue(pool_lease_acquire_operation& waiter) noexcept {
-            waiter.previous_ = tail_;
-            waiter.next_ = nullptr;
-            waiter.queued_ = true;
-            if (tail_ != nullptr) {
-                tail_->next_ = std::addressof(waiter);
-            } else {
-                head_ = std::addressof(waiter);
-            }
-            tail_ = std::addressof(waiter);
+            fifo_.push_back(waiter);
         }
 
         void remove(pool_lease_acquire_operation& waiter) noexcept {
-            if (!waiter.queued_) {
-                return;
-            }
-            if (waiter.previous_ != nullptr) {
-                waiter.previous_->next_ = waiter.next_;
-            } else {
-                head_ = waiter.next_;
-            }
-            if (waiter.next_ != nullptr) {
-                waiter.next_->previous_ = waiter.previous_;
-            } else {
-                tail_ = waiter.previous_;
-            }
-            waiter.previous_ = nullptr;
-            waiter.next_ = nullptr;
-            waiter.queued_ = false;
+            (void)fifo_.remove(waiter);
         }
 
         [[nodiscard]] bool commit_handoff(const worker_ref& worker, std::size_t index) noexcept {
-            while (auto* waiter = head_) {
+            while (auto* waiter = fifo_.front()) {
                 // A release can run after the deadline but before its timer callback.
                 if (waiter->bounds_.deadline_passed()) {
                     complete(worker, *waiter, acquire_result_type::from_status(wait_status::timed_out));
@@ -74,7 +52,7 @@ public:
         }
 
         void cancel(const worker_ref& worker, std::uint64_t id) noexcept {
-            for (auto* waiter = head_; waiter != nullptr; waiter = waiter->next_) {
+            for (auto* waiter = fifo_.front(); waiter != nullptr; waiter = waiter->next_) {
                 if (waiter->waiter_id_ == id) {
                     complete(worker, *waiter, acquire_result_type::from_status(wait_status::cancelled));
                     return;
@@ -83,7 +61,7 @@ public:
         }
 
         void complete_all(const worker_ref& worker, wait_status status) noexcept {
-            while (auto* waiter = head_) {
+            while (auto* waiter = fifo_.front()) {
                 complete(worker, *waiter, acquire_result_type::from_status(status));
             }
         }
@@ -95,8 +73,7 @@ public:
             }
         }
 
-        pool_lease_acquire_operation* head_{nullptr};
-        pool_lease_acquire_operation* tail_{nullptr};
+        detail::intrusive_waiter_fifo<pool_lease_acquire_operation> fifo_;
     };
 
     impl_type(std::size_t pool_size, const worker_ref& worker_value) :
@@ -227,7 +204,7 @@ pool_lease_scheduler::pool_lease_scheduler(std::size_t pool_size, const worker_r
 
 pool_lease_scheduler::~pool_lease_scheduler() = default;
 
-pool_lease_acquire_operation pool_lease_scheduler::acquire(operation_options options) & {
+pool_lease_acquire_operation pool_lease_scheduler::acquire(operation_options options) & noexcept {
     return pool_lease_acquire_operation(*impl_, std::move(options));
 }
 
@@ -336,7 +313,7 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
     return completion_.suspend(continuation);
 }
 
-wait_result<std::size_t> pool_lease_acquire_operation::await_resume() {
+wait_result<std::size_t> pool_lease_acquire_operation::await_resume() noexcept {
     return completion_.take_value();
 }
 

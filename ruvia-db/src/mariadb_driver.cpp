@@ -35,6 +35,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
 
 namespace ruvia::detail {
 namespace {
@@ -282,12 +283,16 @@ task<bool> finish_mysql_results(mariadb_pool& pool, std::size_t index, const ope
     co_return extra_row_set;
 }
 
-task<void> close_mysql_stmt_async(mariadb_pool& pool, std::size_t index, MYSQL_STMT* stmt, const operation_deadline& deadline_value) {
+task<void> close_mysql_stmt_async(mariadb_pool& pool, std::size_t index, MYSQL_STMT*& stmt, const operation_deadline& deadline_value) {
+    auto* closing = stmt;
     my_bool failed = 0;
-    int status = mysql_stmt_close_start(&failed, stmt);
+    int status = mysql_stmt_close_start(&failed, closing);
     while (status != 0) {
-        status = mysql_stmt_close_cont(&failed, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
+        status = mysql_stmt_close_cont(&failed, closing, co_await wait_for_mysql(pool, index, status, deadline_value));
     }
+    // libmariadb frees the MYSQL_STMT handle once mysql_stmt_close reaches
+    // status == 0, even if the server-side close packet fails.
+    stmt = nullptr;
     if (failed != 0) {
         throw mysql_error(*pool.slot(index).connection_, "mysql_stmt_close", backend_error_code::io_error);
     }
@@ -296,9 +301,16 @@ task<void> close_mysql_stmt_async(mariadb_pool& pool, std::size_t index, MYSQL_S
 task<void> close_retired_mysql_statements(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
     auto& statements = pool.slot(index).session_.statements_;
     while (!statements.retired_.empty()) {
-        auto* stmt = statements.retired_.back();
+        auto*& back = statements.retired_.back();
+        try {
+            co_await close_mysql_stmt_async(pool, index, back, deadline_value);
+        } catch (...) {
+            if (back == nullptr) {
+                statements.retired_.pop_back();
+            }
+            throw;
+        }
         statements.retired_.pop_back();
-        co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
     }
 }
 
@@ -894,7 +906,21 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     slot.session_.statements_.connected(tracked);
 }
 
+namespace {
+
+// Reports every readiness wait as timed out. Only synchronous libmariadb calls
+// reach it: the async _start/_cont API waits through its own context.
+int mariadb_refuse_sync_io_wait(my_socket, my_bool, int) noexcept {
+    return 0;
+}
+
+}  // namespace
+
 void mariadb_driver::close_connection(connection_type& connection) noexcept {
+    // mysql_close() writes COM_QUIT synchronously on the worker. A peer that
+    // stopped reading must not stall it until the write timeout or TCP gives
+    // up; refusing the wait drops the quit and closes the socket at once.
+    (void)mysql_optionsv(&connection, MARIADB_OPT_IO_WAIT, reinterpret_cast<void*>(&mariadb_refuse_sync_io_wait));
     mysql_close(&connection);
 }
 
@@ -1072,8 +1098,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     }
     guard.prepared_on_server_ = true;
     if (auto bind_failure = bind_mariadb_stmt_params(statements, *raw_stmt, params); bind_failure != nullptr) {
-        guard.stmt_ = nullptr;
-        co_await close_mysql_stmt_async(pool, index, raw_stmt, deadline_value);
+        co_await close_mysql_stmt_async(pool, index, guard.stmt_, deadline_value);
         std::rethrow_exception(bind_failure);
     }
     if (classification.calls_routine_) {
@@ -1089,8 +1114,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     const auto field_count = static_cast<std::size_t>(mysql_stmt_field_count(raw_stmt));
     if (field_count == 0) {
         const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *raw_stmt, deadline_value);
-        guard.stmt_ = nullptr;
-        co_await close_mysql_stmt_async(pool, index, raw_stmt, deadline_value);
+        co_await close_mysql_stmt_async(pool, index, guard.stmt_, deadline_value);
         if (extra_row_set) {
             std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, false));
         }
@@ -1133,9 +1157,8 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
         }
         statements.release_wide_column_buffers();
         const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
-        stream->stmt_ = nullptr;
+        co_await close_mysql_stmt_async(pool, index, stream->stmt_, deadline_value);
         result_value = nullptr;
-        co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
         if (extra_row_set) {
             std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
         }
@@ -1178,9 +1201,8 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
         if (fetched == MYSQL_NO_DATA) {
             statements.release_wide_column_buffers();
             const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
-            stream->stmt_ = nullptr;
+            co_await close_mysql_stmt_async(pool, index, stream->stmt_, deadline_value);
             result_value = nullptr;
-            co_await close_mysql_stmt_async(pool, index, stmt, deadline_value);
             if (extra_row_set) {
                 std::rethrow_exception(mariadb_statement_failure(nullptr, true, nullptr, true, true));
             }
@@ -1235,6 +1257,7 @@ void mariadb_driver::discard_stream(void* result) noexcept {
     }
     if (stream->stmt_ != nullptr) {
         stream->cache_->retire(std::exchange(stream->stmt_, nullptr));
+        stream->cache_->release_wide_column_buffers();
     }
 }
 

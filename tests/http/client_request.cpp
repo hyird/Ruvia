@@ -162,8 +162,8 @@ TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
         EXPECT_EQ(wire.substr(0, wire.find("\r\n")), expected_line);
 
         const auto submitted = client.submit_request_head(request);
-        ASSERT_TRUE(std::holds_alternative<ruvia::http_stream_id>(submitted));
-        const auto stream_id = std::get<ruvia::http_stream_id>(submitted);
+        ASSERT_TRUE(submitted.has_value());
+        const auto stream_id = *submitted;
         relay.transfer(client, server);
         const auto event = server.next_event();
         ASSERT_TRUE(event && event->request_head());
@@ -967,19 +967,19 @@ TEST(Ruvia, http1_client_forwards_options_content_without_inventing_media_type) 
         } else {
             ruvia::http1_request_content_writer content(*prepared);
             const auto chunk = content.plan_chunk(incoming.body_);
-            EXPECT_TRUE(chunk.index() == 0);
-            if (chunk.index() != 0) {
+            EXPECT_TRUE(chunk.has_value());
+            if (!chunk) {
                 continue;
             }
-            wire.append(std::get<0>(chunk).prefix()).append(incoming.body_).append(std::get<0>(chunk).suffix());
+            wire.append(chunk->prefix()).append(incoming.body_).append(chunk->suffix());
             content.commit_chunk();
             std::array<char, 32> final_buffer;
             const auto finish = content.plan_finish(final_buffer);
-            EXPECT_TRUE(finish.index() == 0);
-            if (finish.index() != 0) {
+            EXPECT_TRUE(finish.has_value());
+            if (!finish) {
                 continue;
             }
-            wire.append(std::get<0>(finish));
+            wire.append(*finish);
             content.commit_finish();
         }
         const auto upstream = ruvia::test::parse_http1_request_message(wire);
@@ -1107,29 +1107,26 @@ using ruvia::resolve_http_client_redirect_target;
 // resolved destination with cross_origin() == false.
 void check_resolved_target(const http_origin_view& origin, std::string_view current_target, std::string_view location, std::string_view expected) {
     const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&result_value);
-    EXPECT_TRUE(resolved != nullptr);
-    if (resolved != nullptr) {
-        EXPECT_TRUE(!resolved->cross_origin());
-        EXPECT_EQ(resolved->target(), expected);
+    EXPECT_TRUE(result_value.has_value());
+    if (result_value) {
+        EXPECT_TRUE(!result_value->cross_origin());
+        EXPECT_EQ(result_value->target(), expected);
     }
 }
 
 void check_cross_origin_redirect(const http_origin_view& origin, std::string_view current_target, std::string_view location) {
     const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&result_value);
-    EXPECT_TRUE(resolved != nullptr);
-    if (resolved != nullptr) {
-        EXPECT_TRUE(resolved->cross_origin());
+    EXPECT_TRUE(result_value.has_value());
+    if (result_value) {
+        EXPECT_TRUE(result_value->cross_origin());
     }
 }
 
 void check_redirect_target_failure(const http_origin_view& origin, std::string_view current_target, std::string_view location, http_client_redirect_resolution_error expected) {
     const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
-    const auto* failure = std::get_if<http_client_redirect_resolution_error>(&result_value);
-    EXPECT_TRUE(failure != nullptr);
-    if (failure != nullptr) {
-        EXPECT_TRUE(*failure == expected);
+    EXPECT_FALSE(result_value.has_value());
+    if (!result_value) {
+        EXPECT_TRUE(result_value.error() == expected);
     }
 }
 
@@ -1363,12 +1360,11 @@ TEST(Ruvia, http_client_redirect_relative_resolution_matches_rfc3986_examples) {
     }
 
     const auto network = resolve_http_client_redirect_target(origin, {.current_target_ = current, .location_ = "//g"});
-    const auto* redirect = std::get_if<http_client_resolved_redirect>(&network);
-    ASSERT_NE(redirect, nullptr);
-    EXPECT_EQ(redirect->scheme(), http_scheme::http);
-    EXPECT_EQ(redirect->host(), "g");
-    EXPECT_EQ(redirect->target(), "/");
-    EXPECT_TRUE(redirect->cross_origin());
+    ASSERT_TRUE(network.has_value());
+    EXPECT_EQ(network->scheme(), http_scheme::http);
+    EXPECT_EQ(network->host(), "g");
+    EXPECT_EQ(network->target(), "/");
+    EXPECT_TRUE(network->cross_origin());
 
     // These are absolute generic URIs, not followable HTTP URLs.
     check_redirect_target_failure(origin, current, "g:h", http_client_redirect_resolution_error::unsupported_scheme);
@@ -1402,14 +1398,13 @@ struct expected_resolved_redirect final {
 
 void check_resolved_redirect(const http_origin_view& origin, std::string_view current_target, std::string_view location, const expected_resolved_redirect& expected) {
     const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&result_value);
-    EXPECT_TRUE(resolved != nullptr);
-    if (resolved != nullptr) {
-        EXPECT_TRUE(resolved->scheme() == expected.scheme_);
-        EXPECT_EQ(resolved->host(), expected.host_);
-        EXPECT_EQ(resolved->port(), expected.port_);
-        EXPECT_EQ(resolved->target(), expected.target_);
-        EXPECT_EQ(resolved->cross_origin(), expected.cross_origin_);
+    EXPECT_TRUE(result_value.has_value());
+    if (result_value) {
+        EXPECT_TRUE(result_value->scheme() == expected.scheme_);
+        EXPECT_EQ(result_value->host(), expected.host_);
+        EXPECT_EQ(result_value->port(), expected.port_);
+        EXPECT_EQ(result_value->target(), expected.target_);
+        EXPECT_EQ(result_value->cross_origin(), expected.cross_origin_);
     }
 }
 
@@ -1443,16 +1438,15 @@ TEST(Ruvia, http_client_redirect_resolution_transfers_target_storage) {
     const std::string target = "/" + std::string(512, 'x') + "?q=1";
     const std::string location = "https://other.example" + target;
     auto result = resolve_http_client_redirect_target(origin, {.current_target_ = "/", .location_ = location});
-    auto* resolved = std::get_if<http_client_resolved_redirect>(&result);
-    ASSERT_NE(resolved, nullptr);
-    const auto* const storage = resolved->target().data();
+    ASSERT_TRUE(result.has_value());
+    const auto* const storage = result->target().data();
 
-    const auto transferred = std::move(*resolved).take_target();
+    const auto transferred = std::move(*result).take_target();
     EXPECT_EQ(transferred, target);
     EXPECT_EQ(transferred.data(), storage);
-    EXPECT_TRUE(resolved->target().empty());
-    EXPECT_EQ(resolved->host(), "other.example");
-    EXPECT_TRUE(resolved->cross_origin());
+    EXPECT_TRUE(result->target().empty());
+    EXPECT_EQ(result->host(), "other.example");
+    EXPECT_TRUE(result->cross_origin());
 }
 
 TEST(Ruvia, http_client_redirect_resolution_classifies_cross_origin) {
@@ -1478,11 +1472,10 @@ TEST(Ruvia, http_client_redirect_target_options_accept_named_owners_and_copy_int
     const auto result_value = resolve_http_client_redirect_target(origin, {.current_target_ = current_target, .location_ = location});
     current_target.assign("/mutated");
     location.assign("https://wrong.example/");
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&result_value);
-    EXPECT_TRUE(resolved != nullptr);
-    if (resolved != nullptr) {
-        EXPECT_EQ(resolved->host(), std::string_view("other.example"));
-        EXPECT_EQ(resolved->target(), std::string_view("/next"));
+    EXPECT_TRUE(result_value.has_value());
+    if (result_value) {
+        EXPECT_EQ(result_value->host(), std::string_view("other.example"));
+        EXPECT_EQ(result_value->target(), std::string_view("/next"));
     }
 }
 
@@ -1492,17 +1485,16 @@ TEST(Ruvia, http_client_redirect_and_http1_writer_honor_proxy_preserve_utf8_poli
     constexpr std::string_view location = "../\xE6\x96\xB0|b?q=\xE5\x80\xBC#\xE9\x94\x9A";
 
     const auto strict = resolve_http_client_redirect_target(origin, {.current_target_ = current, .location_ = location});
-    ASSERT_TRUE(std::holds_alternative<http_client_redirect_resolution_error>(strict));
-    EXPECT_EQ(std::get<http_client_redirect_resolution_error>(strict), http_client_redirect_resolution_error::invalid_current_target);
+    ASSERT_FALSE(strict.has_value());
+    EXPECT_EQ(strict.error(), http_client_redirect_resolution_error::invalid_current_target);
 
     const auto proxy = resolve_http_client_redirect_target(origin, {
                                                                        .current_target_ = current,
                                                                        .location_ = location,
                                                                        .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8,
                                                                    });
-    const auto* resolved = std::get_if<http_client_resolved_redirect>(&proxy);
-    ASSERT_NE(resolved, nullptr);
-    EXPECT_EQ(resolved->target(), std::string_view("/\xE7\x9B\xAE\xE5\xBD\x95/\xE6\x96\xB0|b?q=\xE5\x80\xBC"));
+    ASSERT_TRUE(proxy.has_value());
+    EXPECT_EQ(proxy->target(), std::string_view("/\xE7\x9B\xAE\xE5\xBD\x95/\xE6\x96\xB0|b?q=\xE5\x80\xBC"));
 
     for (const std::string_view bad_loc : {"/a\\b", "/%00", "/%ZZ", "/\x80", "/ok#\xFF"}) {
         const auto failed = resolve_http_client_redirect_target(origin, {
@@ -1510,8 +1502,8 @@ TEST(Ruvia, http_client_redirect_and_http1_writer_honor_proxy_preserve_utf8_poli
                                                                             .location_ = bad_loc,
                                                                             .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8,
                                                                         });
-        ASSERT_TRUE(std::holds_alternative<http_client_redirect_resolution_error>(failed)) << bad_loc;
-        EXPECT_EQ(std::get<http_client_redirect_resolution_error>(failed), http_client_redirect_resolution_error::invalid_location);
+        ASSERT_FALSE(failed.has_value()) << bad_loc;
+        EXPECT_EQ(failed.error(), http_client_redirect_resolution_error::invalid_location);
     }
 
     std::array<char, 512> head{};
@@ -1554,26 +1546,26 @@ TEST(Ruvia, http1_streaming_request_chunked_upload_and_trailers) {
     // An empty write has no chunk on the wire: a zero-size chunk would be the
     // last-chunk and end the content early (RFC 9112 section 7.1).
     auto empty = writer.plan_chunk(std::span<const char>{});
-    EXPECT_TRUE((empty.index() == 0));
-    if (empty.index() == 0) {
-        EXPECT_TRUE(std::get<0>(empty).prefix().empty());
-        EXPECT_TRUE(std::get<0>(empty).payload().empty());
-        EXPECT_TRUE(std::get<0>(empty).suffix().empty());
+    EXPECT_TRUE(empty.has_value());
+    if (empty) {
+        EXPECT_TRUE(empty->prefix().empty());
+        EXPECT_TRUE(empty->payload().empty());
+        EXPECT_TRUE(empty->suffix().empty());
     }
     writer.commit_chunk();
     EXPECT_EQ(writer.committed_payload_bytes(), 0U);
     const std::string payload_value = "hello";
     auto chunk = writer.plan_chunk(payload_value);
-    EXPECT_TRUE((chunk.index() == 0));
-    EXPECT_EQ(std::get<0>(chunk).prefix(), std::string_view("5\r\n"));
-    EXPECT_EQ(std::get<0>(chunk).suffix(), std::string_view("\r\n"));
+    ASSERT_TRUE(chunk.has_value());
+    EXPECT_EQ(chunk->prefix(), std::string_view("5\r\n"));
+    EXPECT_EQ(chunk->suffix(), std::string_view("\r\n"));
     writer.commit_chunk();
     std::array<char, 128> finish_value{};
     const std::array trailers{ruvia::http_header_view{"Digest", "value"}};
     auto final = writer.plan_finish(finish_value, trailers);
-    EXPECT_TRUE((final.index() == 0));
-    EXPECT_EQ(std::get<0>(final), std::string_view("0\r\nDigest: value\r\n\r\n"));
-    EXPECT_TRUE(!(writer.plan_chunk(payload_value).index() == 0));
+    ASSERT_TRUE(final.has_value());
+    EXPECT_EQ(*final, std::string_view("0\r\nDigest: value\r\n\r\n"));
+    EXPECT_FALSE(writer.plan_chunk(payload_value).has_value());
     writer.commit_finish();
     EXPECT_TRUE(writer.finished());
 }
@@ -1594,7 +1586,7 @@ TEST(Ruvia, http1_streaming_request_declares_trailer_only_for_chunked_content) {
         std::array<char, 128> finish_value{};
         const std::array trailers{ruvia::http_header_view{"Digest", "value"}};
         auto final = writer.plan_finish(finish_value, trailers);
-        EXPECT_TRUE((final.index() == 0));
+        EXPECT_TRUE(final.has_value());
     }
 
     auto known_length = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.com"}), {.method_ = "POST", .headers_ = declared, .content_ = ruvia::http_request_content_plan::streaming(3)}, head);
@@ -1614,18 +1606,18 @@ TEST(Ruvia, http1_streaming_request_known_length_and_continue_gate) {
     EXPECT_TRUE((prepared_req->head().find("Content-Length: 3\r\n") != std::string_view::npos));
     ruvia::http1_request_content_writer writer(*prepared_req);
     const std::string payload_value = "abc";
-    EXPECT_TRUE(!(writer.plan_chunk(payload_value).index() == 0));
+    EXPECT_FALSE(writer.plan_chunk(payload_value).has_value());
     writer.release_content();
-    EXPECT_TRUE(!(writer.plan_finish({}).index() == 0));
+    EXPECT_FALSE(writer.plan_finish({}).has_value());
     auto chunk = writer.plan_chunk(payload_value);
-    EXPECT_TRUE((chunk.index() == 0));
-    EXPECT_TRUE(std::get<0>(chunk).prefix().empty());
-    EXPECT_TRUE(std::get<0>(chunk).suffix().empty());
+    ASSERT_TRUE(chunk.has_value());
+    EXPECT_TRUE(chunk->prefix().empty());
+    EXPECT_TRUE(chunk->suffix().empty());
     writer.commit_chunk();
-    EXPECT_TRUE(!(writer.plan_chunk(payload_value).index() == 0));
+    EXPECT_FALSE(writer.plan_chunk(payload_value).has_value());
     auto finish_value = writer.plan_finish({});
-    EXPECT_TRUE((finish_value.index() == 0));
-    EXPECT_TRUE(std::get<0>(finish_value).empty());
+    ASSERT_TRUE(finish_value.has_value());
+    EXPECT_TRUE(finish_value->empty());
     writer.commit_finish();
     EXPECT_TRUE(ruvia::test::throws_on([&] {
         writer.commit_chunk();
@@ -1642,9 +1634,9 @@ TEST(Ruvia, http1_streaming_request_rejects_forbidden_trailer_without_mutating_b
     finish_value.fill('X');
     const std::array trailers{ruvia::http_header_view{"Content-Length", "0"}};
     auto rejected = writer.plan_finish(finish_value, trailers);
-    EXPECT_TRUE(!(rejected.index() == 0));
+    EXPECT_FALSE(rejected.has_value());
     EXPECT_EQ(finish_value.front(), 'X');
-    EXPECT_TRUE((writer.plan_finish(finish_value).index() == 0));
+    EXPECT_TRUE(writer.plan_finish(finish_value).has_value());
 }
 
 TEST(Ruvia, http1_streaming_request_finish_accepts_trailers_borrowed_from_output) {
@@ -1690,30 +1682,30 @@ TEST(Ruvia, http1_streaming_request_finish_accepts_trailers_borrowed_from_output
         const auto trailers = std::span(fields).first(count);
         const auto original = buffer;
         const auto too_small = writer.plan_finish(std::span(buffer).first(expected.size() - 1), trailers);
-        EXPECT_TRUE(too_small.index() == 1);
-        if (too_small.index() == 1) {
-            EXPECT_TRUE(std::get<1>(too_small) == ruvia::http1_request_content_write_error::output_too_small);
+        EXPECT_FALSE(too_small.has_value());
+        if (!too_small) {
+            EXPECT_TRUE(too_small.error() == ruvia::http1_request_content_write_error::output_too_small);
         }
         EXPECT_TRUE(buffer == original);
         EXPECT_TRUE(!writer.finished());
 
         const auto planned = writer.plan_finish(buffer, trailers);
-        EXPECT_TRUE(planned.index() == 0);
-        if (planned.index() == 0) {
-            EXPECT_EQ(std::get<0>(planned), std::string_view(expected));
+        EXPECT_TRUE(planned.has_value());
+        if (planned) {
+            EXPECT_EQ(*planned, std::string_view(expected));
         }
         EXPECT_EQ(std::string_view(buffer.data() + expected.size(), buffer.size() - expected.size()), std::string_view(original.data() + expected.size(), original.size() - expected.size()));
         const auto repeated = writer.plan_finish(buffer, trailers);
-        EXPECT_TRUE(repeated.index() == 1);
-        if (repeated.index() == 1) {
-            EXPECT_TRUE(std::get<1>(repeated) == ruvia::http1_request_content_write_error::write_pending);
+        EXPECT_FALSE(repeated.has_value());
+        if (!repeated) {
+            EXPECT_TRUE(repeated.error() == ruvia::http1_request_content_write_error::write_pending);
         }
         writer.commit_finish();
         EXPECT_TRUE(writer.finished());
         const auto finished = writer.plan_finish(buffer);
-        EXPECT_TRUE(finished.index() == 1);
-        if (finished.index() == 1) {
-            EXPECT_TRUE(std::get<1>(finished) == ruvia::http1_request_content_write_error::stopped);
+        EXPECT_FALSE(finished.has_value());
+        if (!finished) {
+            EXPECT_TRUE(finished.error() == ruvia::http1_request_content_write_error::stopped);
         }
     }
 }
@@ -1725,10 +1717,10 @@ TEST(Ruvia, http1_streaming_request_finish_accepts_output_alias_at_header_byte_l
     std::string buffer(ruvia::max_http_header_bytes, 'v');
     const std::array trailers{ruvia::http_header_view{"Digest", std::string_view(buffer).substr(0, value.size())}};
     const auto planned = writer.plan_finish(std::span(buffer.data(), buffer.size()), trailers);
-    EXPECT_TRUE(planned.index() == 0);
-    if (planned.index() == 0) {
+    EXPECT_TRUE(planned.has_value());
+    if (planned) {
         const std::string expected = "0\r\nDigest: " + value + "\r\n\r\n";
-        EXPECT_EQ(std::get<0>(planned), std::string_view(expected));
+        EXPECT_EQ(*planned, std::string_view(expected));
     }
     writer.commit_finish();
     EXPECT_TRUE(writer.finished());
@@ -1742,9 +1734,9 @@ TEST(Ruvia, http1_streaming_request_finish_accepts_trailer_descriptors_stored_in
     auto* const descriptors = ::new (static_cast<void*>(buffer.data())) ruvia::http_header_view[2]{{"X-One", "first"}, {"X-Two", "second"}};
     const std::span<const ruvia::http_header_view> trailers(descriptors, 2);
     const auto planned = writer.plan_finish(std::span(buffer.data(), buffer.size()), trailers);
-    EXPECT_TRUE(planned.index() == 0);
-    if (planned.index() == 0) {
-        EXPECT_EQ(std::get<0>(planned), std::string_view("0\r\nX-One: first\r\nX-Two: second\r\n\r\n"));
+    EXPECT_TRUE(planned.has_value());
+    if (planned) {
+        EXPECT_EQ(*planned, std::string_view("0\r\nX-One: first\r\nX-Two: second\r\n\r\n"));
     }
     writer.commit_finish();
 }

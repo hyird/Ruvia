@@ -233,7 +233,7 @@ TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_meta
         const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
         const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
         ruvia::http_response_head_buffer head;
-        ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, head, head_plan).has_value());
         std::string wire(head.view());
         wire.append(response.body());
 
@@ -566,7 +566,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer head;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, head_plan).has_value());
     std::string wire(head.view());
     wire.append(response.body());
     const auto result = ruvia::test::parse_wire("GET", wire, ruvia::http1_close_policy::allow_reuse, multipart_headers);
@@ -648,7 +648,7 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
     const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer head;
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan)));
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, head_plan).has_value());
     EXPECT_TRUE(head.view().starts_with("HTTP/1.1 206 "));
     EXPECT_NE(head.view().find("\r\nContent-Range: bytes 18446744073709551613-18446744073709551614/18446744073709551615\r\n"), std::string_view::npos);
     EXPECT_NE(head.view().find("\r\nContent-Length: 2\r\n"), std::string_view::npos);

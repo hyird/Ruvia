@@ -1050,8 +1050,8 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
             EXPECT_EQ(gzip.header("Content-Encoding"), "gzip");
             const auto encoded = co_await gzip.collect_body();
             const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, encoded.text(), {.max_decoded_bytes_ = representation.size()});
-            if (const auto* text = std::get_if<std::string>(&decoded)) {
-                EXPECT_EQ(*text, representation);
+            if (decoded) {
+                EXPECT_EQ(*decoded, representation);
             } else {
                 ADD_FAILURE() << "Expected a decodable gzip response";
             }

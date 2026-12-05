@@ -244,7 +244,7 @@ public:
         return writer_ == nullptr || writer_->aborted();
     }
     [[nodiscard]] bool committed() const noexcept {
-        return writer().committed();
+        return writer_ != nullptr && writer_->committed();
     }
 
     [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;

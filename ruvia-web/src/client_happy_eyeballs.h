@@ -216,7 +216,7 @@ struct happy_eyeballs_race_state final {
 // reuse one scheduler across sequential endpoint selections.
 class happy_eyeballs_race_scheduler final {
 public:
-    explicit happy_eyeballs_race_scheduler(const worker_ref& worker) noexcept :
+    explicit happy_eyeballs_race_scheduler(const worker_ref& worker) :
         worker_(worker),
         changed_(worker) {}
     happy_eyeballs_race_scheduler(worker_ref&&) = delete;

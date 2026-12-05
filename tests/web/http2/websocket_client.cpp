@@ -105,11 +105,10 @@ void exercise_client(bool reset_peer, bool secure = false) {
                         saw_extended_connect = request_view.method_ == "CONNECT" && request_view.protocol_ == "websocket";
                         const auto validation = connection.validate_websocket_handshake(request->stream_id(), built_request);
                         const auto submitted = connection.submit_websocket_handshake(request->stream_id(), built_request, validation, {.deflate_ = {.enabled_ = true}});
-                        const auto* negotiated = std::get_if<ruvia::websocket_extended_connect_negotiation>(&submitted);
-                        if (negotiated == nullptr) {
+                        if (!submitted) {
                             throw std::runtime_error("HTTP/2 WebSocket handshake failed");
                         }
-                        websocket.emplace(websocket_input, ruvia::websocket_connection_options{.compression_ = negotiated->compression()});
+                        websocket.emplace(websocket_input, ruvia::websocket_connection_options{.compression_ = submitted->compression()});
                         if (reset_peer) {
                             EXPECT_TRUE(connection.submit_reset(1, ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
                         }
@@ -259,7 +258,7 @@ void exercise_closing_peer(closing_peer behavior) {
                         const auto built_request = head->build_request();
                         const auto validation = connection.validate_websocket_handshake(head->stream_id(), built_request);
                         const auto submitted = connection.submit_websocket_handshake(head->stream_id(), built_request, validation);
-                        EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(submitted));
+                        EXPECT_TRUE(submitted.has_value());
                         request.emplace(std::move(*head));
                         websocket.emplace(websocket_input);
                     } else if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
@@ -451,7 +450,7 @@ void exercise_handshake_end(handshake_end mode) {
                         const auto built_request = head->build_request();
                         const auto validation = connection.validate_websocket_handshake(head->stream_id(), built_request);
                         const auto submitted = connection.submit_websocket_handshake(head->stream_id(), built_request, validation);
-                        EXPECT_TRUE(std::holds_alternative<ruvia::websocket_extended_connect_negotiation>(submitted));
+                        EXPECT_TRUE(submitted.has_value());
                         ruvia::http_io_buffer websocket_input;
                         ruvia::websocket_connection websocket(websocket_input);
                         EXPECT_TRUE(websocket.submit_close(ruvia::websocket_close_status::normal_closure, "bye") == ruvia::websocket_close_submit_status::accepted);
@@ -636,7 +635,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
                             response.header("x-after", "ordinary response");
                             response.body("connection stayed open");
                             const auto plan = ruvia::plan_buffered_http_response_write(request.known_method(), response);
-                            if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(connection.submit_response_head(id, response, plan)) ||
+                            if (!connection.submit_response_head(id, response, plan) ||
                                 connection.submit_data(id, response.body(), ruvia::http2_end_stream::end_stream, 16384).status_ != ruvia::http_data_submit_status::complete) {
                                 throw std::runtime_error("HTTP/2 peer could not answer the follow-up request");
                             }
@@ -655,13 +654,12 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
                         const auto supported = std::span(protocols).subspan(index, 1);
                         const auto validation = connection.validate_websocket_handshake(id, request, {.supported_subprotocols_ = supported, .require_subprotocol_ = true});
                         const auto submitted = connection.submit_websocket_handshake(id, request, validation, {.supported_subprotocols_ = supported, .deflate_ = {.enabled_ = index == 0}});
-                        const auto* negotiated = std::get_if<ruvia::websocket_extended_connect_negotiation>(&submitted);
-                        if (negotiated == nullptr) {
+                        if (!submitted) {
                             throw std::runtime_error("HTTP/2 WebSocket negotiation failed");
                         }
                         auto& stream = streams[index];
                         stream.request_.emplace(std::move(*head));
-                        auto& websocket = stream.websocket_.emplace(ruvia::websocket_connection_options{.compression_ = negotiated->compression()});
+                        auto& websocket = stream.websocket_.emplace(ruvia::websocket_connection_options{.compression_ = submitted->compression()});
                         EXPECT_TRUE(websocket.submit_frame(ruvia::websocket_opcode::text, greetings[index]) == ruvia::websocket_frame_submit_status::accepted);
                         // Queue DATA with the response HEADERS in the same socket write.
                         submit_frames(id, websocket, ruvia::http2_end_stream::keep_open);

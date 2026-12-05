@@ -108,7 +108,7 @@ task<http1_session_request_completion> dispatch_http_stream_body_route(http1_rou
 // one rule of its own: a CONNECT request cannot carry request content. A
 // successful handshake is access-logged through `tail` once its head reaches
 // the transport; a buffered answer is left to the session's ordinary tail.
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_tunnel_response_head_plan(const http_response& head_response, http_protocol_version version, bool udp) {
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_tunnel_response_head_plan(const http_response& head_response, http_protocol_version version, bool udp) {
     if (!udp) {
         return prepare_http1_connect_response_head(head_response, version);
     }
@@ -130,12 +130,12 @@ struct http1_tunnel_upgrade_commit final {
     [[nodiscard]] task<transport_type> operator()(context& context_value, http_response& head_response) const {
         const auto& request = dispatch_.parsed_.request();
         const auto plan = !udp_ && request.known_method() != http_known_method::connect ? prepare_http1_upgrade_response_head(head_response, request) : prepare_http1_tunnel_response_head_plan(head_response, request.protocol_version(), udp_);
-        if (const auto* error = std::get_if<http_response_head_error>(&plan)) {
-            throw make_http1_response_head_exception(*error);
+        if (!plan) {
+            throw make_http1_response_head_exception(plan.error());
         }
         http_response_head_buffer head;
-        if (const auto appended = append_http1_response_head(head_response, head, std::get<http1_response_head_plan>(plan)); const auto* error = std::get_if<http_response_head_error>(&appended)) {
-            throw make_http1_response_head_exception(*error);
+        if (const auto appended = append_http1_response_head(head_response, head, *plan); !appended) {
+            throw make_http1_response_head_exception(appended.error());
         }
         context_access::commit_upgrade(context_value);
         if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), head_response.status(), head.view(), dispatch_.scanner_entry_); ec) {
@@ -155,8 +155,8 @@ struct http1_tunnel_upgrade_commit final {
 
     [[nodiscard]] task<websocket_upgrade_attempt<transport_type>> accept_websocket(context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) const {
         const auto validation = validate_http1_websocket_handshake(dispatch_.parsed_.request(), dispatch_.parsed_.body_plan(), endpoint.handshake_validation());
-        if (const auto* failure = std::get_if<websocket_handshake_error>(&validation)) {
-            co_return reject_request_stream_websocket(context_value, *failure);
+        if (!validation) {
+            co_return tl::unexpected(reject_request_stream_websocket(context_value, validation.error()));
         }
         const auto handshake = prepare_http1_websocket_handshake(dispatch_.parsed_.request(), {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
         context_access::commit_upgrade(context_value);
@@ -285,8 +285,8 @@ template <typename concrete_stream_type>
 task<std::optional<http1_session_request_completion>> dispatch_http_websocket_route(http1_route_dispatch d, http_response_tail& tail, const resolved_route& resolved, std::string_view pending_frames) {
     const auto& websocket_endpoint = *resolved.route().endpoint().websocket();
     const auto handshake_validation = validate_http1_websocket_handshake(d.parsed_.request(), d.parsed_.body_plan(), websocket_endpoint.handshake_validation());
-    if (const auto* failure = std::get_if<websocket_handshake_error>(&handshake_validation)) {
-        d.response_ = co_await respond_websocket_handshake_failure(d.routes_, d.parsed_.request(), *failure, d.base_route_services_, tail);
+    if (!handshake_validation) {
+        d.response_ = co_await respond_websocket_handshake_failure(d.routes_, d.parsed_.request(), handshake_validation.error(), d.base_route_services_, tail);
         co_return close_with_framework_response(d.response_, d.parsed_.connection_plan());
     }
     auto upgrade_task = d.stream_.is_tls() ? start_http1_websocket_upgrade<server_tls_stream>(d, d.stream_.tls(), tail, resolved, websocket_endpoint, pending_frames) : start_http1_websocket_upgrade<inbound_socket_stream>(d, d.stream_.plain(), tail, resolved, websocket_endpoint, pending_frames);
@@ -523,10 +523,10 @@ struct slow_http1_buffered_write final {
             const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options, routes_value, services);
             if (prepared.recovered_) {
                 const auto committed = commit_http1_final_response(response, connection_plan);
-                if (const auto* error = std::get_if<http_response_head_error>(&committed)) {
-                    throw make_http1_response_head_exception(*error);
+                if (!committed) {
+                    throw make_http1_response_head_exception(committed.error());
                 }
-                connection_plan = std::get<http1_request_connection_plan>(committed);
+                connection_plan = *committed;
                 request_completion.emplace(request_completion->with_buffered_connection_plan(connection_plan));
                 connection_plan = request_completion->connection_plan();
             }

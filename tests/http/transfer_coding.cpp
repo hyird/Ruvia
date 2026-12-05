@@ -640,9 +640,8 @@ TEST(Ruvia, transfer_coded_chunked_response_preserves_content_coded_representati
 
     const auto content_coding = ruvia::parse_http_content_coding_headers(response->head().headers());
     const auto decoded = decode_http_content(content_coding.codings(), content, {.max_decoded_bytes_ = plain.size()});
-    const auto* payload = std::get_if<std::string>(&decoded);
-    ASSERT_NE(payload, nullptr);
-    EXPECT_EQ(*payload, plain);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(*decoded, plain);
 }
 
 TEST(Ruvia, transfer_coding_extensions_are_unsupported_not_malformed) {

@@ -101,7 +101,15 @@ public:
     // Chunks already appended stay in bytes_ when a read is interrupted.
     task<std::string_view> read_all(operation_options operation) {
         const operation_steps steps(std::move(operation));
-        while (auto chunk = co_await read(steps.next("request body read"))) {
+        for (;;) {
+            auto step = steps.try_next();
+            if (!step.has_value()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+            }
+            auto chunk = co_await read(std::move(*step));
+            if (!chunk) {
+                break;
+            }
             inbound_append(bytes_, reservation_, std::string_view(reinterpret_cast<const char*>(chunk->data()), chunk->size()));
         }
         co_return std::string_view(bytes_);
@@ -109,7 +117,14 @@ public:
 
     task<void> discard(operation_options operation) {
         const operation_steps steps(std::move(operation));
-        while (co_await read(steps.next("request body read"))) {
+        for (;;) {
+            auto step = steps.try_next();
+            if (!step.has_value()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+            }
+            if (!co_await read(std::move(*step))) {
+                break;
+            }
         }
     }
 
@@ -259,6 +274,12 @@ public:
             const auto route_limits = table->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
+            std::unique_ptr<document_root_generation> initial_document_root;
+            std::uint64_t initial_document_root_generation = 0;
+            if (document_root_) {
+                initial_document_root_generation = document_root_->generation();
+                initial_document_root = std::make_unique<document_root_generation>(document_root_->snapshot());
+            }
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
                 try {
@@ -267,12 +288,6 @@ public:
                     worker_states_.reset();
                     throw;
                 }
-            }
-            std::unique_ptr<document_root_generation> initial_document_root;
-            std::uint64_t initial_document_root_generation = 0;
-            if (document_root_) {
-                initial_document_root_generation = document_root_->generation();
-                initial_document_root = std::make_unique<document_root_generation>(document_root_->snapshot());
             }
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
@@ -324,7 +339,7 @@ public:
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
             auto response = co_await table.respond_error(request, rate_limit_rejection_error(), services);
-            apply_rate_limit_rejection_headers(response, *rejection);
+            apply_rate_limit_headers(response, *rejection);
             context_access::set_response(context_value, std::move(response));
             co_return;
         }

@@ -34,6 +34,8 @@ namespace ruvia::detail {
 // intermediate string_view vector.
 [[nodiscard]] std::size_t resp_header_serialized_size(std::size_t arg_count);
 [[nodiscard]] std::size_t resp_bulk_serialized_size(std::size_t arg_bytes);
+// Non-throwing form of resp_bulk_serialized_size(): nullopt when the size does not fit std::size_t.
+[[nodiscard]] std::optional<std::size_t> try_resp_bulk_serialized_size(std::size_t arg_bytes) noexcept;
 void add_resp_serialized_size(std::size_t& current, std::size_t amount);
 void append_resp_header(std::string& output, std::size_t arg_count);
 void append_resp_bulk(std::string& output, std::string_view arg);

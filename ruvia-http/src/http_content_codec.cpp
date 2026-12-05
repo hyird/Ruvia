@@ -297,9 +297,9 @@ void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> 
 
 namespace {
 
-[[nodiscard]] std::variant<std::string, http_content_decode_error> decode_content_stage(http_content_coding coding, std::string_view input, http_content_decode_options options) {
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_content_stage(http_content_coding coding, std::string_view input, http_content_decode_options options) {
     if (http_content_coding_token(coding).empty()) {
-        return http_content_decode_error::unsupported_coding;
+        return tl::unexpected(http_content_decode_error::unsupported_coding);
     }
     // Keep the empty-representation exception allocation-free.
     if (input.empty()) {
@@ -320,7 +320,7 @@ namespace {
             continue;
         }
         if (const auto* failure = step.get_if<http_content_decode_failure>()) {
-            return failure->error();
+            return tl::unexpected(failure->error());
         }
         if (step.holds<decode_complete>()) {
             return output;
@@ -330,7 +330,7 @@ namespace {
         }
         const auto end = decoder.finish_input();
         if (const auto* failure = end.get_if<http_content_decode_failure>()) {
-            return failure->error();
+            return tl::unexpected(failure->error());
         }
         return output;
     }
@@ -343,11 +343,11 @@ std::optional<std::string> encode_http_content(http_content_coding coding, std::
     return encoder.encode(input, options);
 }
 
-std::variant<std::string, http_content_decode_error> decode_http_content(http_content_coding coding, std::string_view input, http_content_decode_options options) {
+tl::expected<std::string, http_content_decode_error> decode_http_content(http_content_coding coding, std::string_view input, http_content_decode_options options) {
     return decode_http_content(std::span<const http_content_coding>(&coding, 1), input, options);
 }
 
-std::variant<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options) {
+tl::expected<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options) {
     // Nothing is allocated until a stage produces content, so an oversized
     // identity body is rejected before any allocation.
     std::optional<std::string> current;
@@ -358,17 +358,16 @@ std::variant<std::string, http_content_decode_error> decode_http_content(std::sp
         }
         const std::string_view source_value = current.has_value() ? std::string_view(*current) : input;
         auto stage = decode_content_stage(*coding, source_value, options);
-        auto* content = std::get_if<std::string>(&stage);
-        if (content == nullptr) {
-            return std::get<http_content_decode_error>(stage);
+        if (!stage) {
+            return tl::unexpected(stage.error());
         }
-        current = std::move(*content);
+        current = std::move(*stage);
     }
     if (current.has_value()) {
         return std::move(*current);
     }
     if (input.size() > options.max_decoded_bytes_) {
-        return http_content_decode_error::decoded_size_exceeded;
+        return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
     }
     return std::string(input);
 }

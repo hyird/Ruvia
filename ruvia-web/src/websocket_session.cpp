@@ -40,6 +40,14 @@
 namespace ruvia::detail {
 namespace {
 
+// Thrown only by throw_interrupted(): read_owned() recognizes an interruption
+// by this type, so a write or transport failure that happens to carry the same
+// error code keeps its own handling.
+class websocket_interruption final : public std::system_error {
+public:
+    using std::system_error::system_error;
+};
+
 enum class websocket_liveness_decision : std::uint8_t {
     idle,
     send_ping,
@@ -693,21 +701,21 @@ void websocket_session_core::interrupt(operation_lane lane, operation_interrupt 
 
 void websocket_session_core::throw_if_read_interrupted() const {
     if (read_interrupt_.has_value()) {
-        throw operation_interruption{};
+        throw_interrupted(*read_interrupt_, "websocket read");
     }
 }
 
 void websocket_session_core::throw_if_write_interrupted() const {
     if (write_interrupt_.has_value()) {
-        throw operation_interruption{};
+        throw_interrupted(*write_interrupt_, "websocket write");
     }
 }
 
 void websocket_session_core::throw_interrupted(operation_interrupt reason, const char* operation_name) {
     if (reason == operation_interrupt::timed_out) {
-        throw std::system_error(std::make_error_code(std::errc::timed_out), operation_name);
+        throw websocket_interruption(std::make_error_code(std::errc::timed_out), operation_name);
     }
-    throw std::system_error(std::make_error_code(std::errc::operation_canceled), operation_name);
+    throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
 }
 
 task<std::optional<websocket_message>> websocket_session_core::read_owned(read_guard_type read_guard_value, operation_options options) {
@@ -792,7 +800,11 @@ task<std::optional<websocket_message>> websocket_session_core::read_owned(read_g
                 }
                 throw std::logic_error("unexpected WebSocket protocol event");
             }
-        } catch (const operation_interruption&) {
+        } catch (const websocket_interruption&) {
+            if (!read_interrupt_.has_value()) {
+                abort_transport(websocket_termination::aborted, true);
+                throw;
+            }
             interrupted = read_interrupt_;
         } catch (...) {
             abort_transport(websocket_termination::aborted, true);
@@ -880,7 +892,7 @@ task<bool> websocket_session_core::read_more() {
             co_return false;
         }
         if (read_interrupt_.has_value() && ec == asio::error::operation_aborted) {
-            throw operation_interruption{};
+            throw_interrupted(*read_interrupt_, "websocket read");
         }
         abort_transport(websocket_termination::io_error, true);
         throw inbound_transport_error(ec, "failed to read websocket bytes");

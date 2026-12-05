@@ -269,7 +269,7 @@ private:
                     const auto plan = ruvia::plan_buffered_http_response_write(built.known_method(), response);
                     const auto stream_id = request->stream_id();
                     const auto submitted = connection.submit_response_head(stream_id, response, plan);
-                    if (!std::holds_alternative<ruvia::http_buffered_response_write_plan>(submitted) ||
+                    if (!submitted ||
                         (plan.send_body() && connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete)) {
                         throw std::runtime_error("HTTP/2 response rejected");
                     }

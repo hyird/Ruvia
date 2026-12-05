@@ -30,6 +30,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
@@ -571,7 +572,7 @@ private:
 
 class http_client_ref final {
 public:
-    http_client_ref(const http_client_ref& other);
+    http_client_ref(const http_client_ref& other) noexcept;
     http_client_ref& operator=(const http_client_ref&) = delete;
 
     // Inherits an empty token; a supplied state replaces user cancellation.
@@ -642,7 +643,7 @@ class http_client_request final {
 public:
     http_client_request(const http_client_request&) = delete;
     http_client_request& operator=(const http_client_request&) = delete;
-    http_client_request(http_client_request&&) = default;
+    http_client_request(http_client_request&&) noexcept = default;
     http_client_request& operator=(http_client_request&&) = delete;
     http_client_request& header(std::string_view name, std::string_view value) &;
     http_client_request&& header(std::string_view name, std::string_view value) && {
@@ -746,7 +747,7 @@ class http_client_connect_request final {
 public:
     http_client_connect_request(const http_client_connect_request&) = delete;
     http_client_connect_request& operator=(const http_client_connect_request&) = delete;
-    http_client_connect_request(http_client_connect_request&&) = default;
+    http_client_connect_request(http_client_connect_request&&) noexcept = default;
     http_client_connect_request& operator=(http_client_connect_request&&) = delete;
     http_client_connect_request& header(std::string_view name, std::string_view value) &;
     http_client_connect_request&& header(std::string_view name, std::string_view value) && {
@@ -803,9 +804,9 @@ public:
     // a handle carries no operation options; derive them with with_options().
     // ref() selects the sole configuration, or alias "default" in a set.
     // 默认重定向仅可到达已注册 origin；请求策略可显式扩充集合。
-    [[nodiscard]] http_client_ref ref() const&;
+    [[nodiscard]] http_client_ref ref() const& RUVIA_LIFETIMEBOUND;
     http_client_ref ref() const&& = delete;
-    [[nodiscard]] http_client_ref ref(std::string_view alias) const&;
+    [[nodiscard]] http_client_ref ref(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
     http_client_ref ref(std::string_view) const&& = delete;
     // Worker-local 发布；调用时拥有配置，await 在 blocking_pool 准备 TLS 后原子替换。
     // 无 TLS 文件准备时无需 blocking_pool；取消或准备失败不改变既有 alias。
@@ -845,7 +846,7 @@ class http_client_websocket_request final {
 public:
     http_client_websocket_request(const http_client_websocket_request&) = delete;
     http_client_websocket_request& operator=(const http_client_websocket_request&) = delete;
-    http_client_websocket_request(http_client_websocket_request&&) = default;
+    http_client_websocket_request(http_client_websocket_request&&) noexcept = default;
     http_client_websocket_request& operator=(http_client_websocket_request&&) = delete;
     http_client_websocket_request& headers(argument_list<http_header_view> fields) &;
     http_client_websocket_request&& headers(argument_list<http_header_view> fields) && {

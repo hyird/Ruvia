@@ -116,11 +116,11 @@
 
 | 项 | 契约 |
 | --- | --- |
-| CMake target | `ruvia::http`（静态库 `ruvia-http`，导出名 `http`，`find_package(ruvia REQUIRED COMPONENTS http)`），公开要求 `cxx_std_20` |
+| CMake target | `ruvia::http`（静态库 `ruvia-http`，导出名 `http`，`find_package(ruvia REQUIRED COMPONENTS http)`）；PUBLIC 编译定义与选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏) |
 | 构建开关 | `RUVIA_BUILD_HTTP`（默认 `ON`）。`RUVIA_BUILD_WEB` 要求它开启 |
 | 私有依赖 | zlib（gzip / deflate）、Brotli 编码与解码库、Zstandard；启用 HTTP/2 时另有 nghttp2，启用 HTTP/3 时另有 nghttp3 1.17+ 与 ngtcp2 core。所有第三方 C 库均以 `PRIVATE` 链接并隐藏在实现层后（`http3_quic_connection.h` 以 PIMPL 隔离 ngtcp2，仅前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`） |
-| `RUVIA_ENABLE_HTTP2`（默认 `ON`） | 编译 nghttp2 会话实现，安装 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 与 [`"ruvia/http2_observation.h"`](#api-http2-observation-h)，并给 `ruvia::http` 加 PUBLIC 编译定义 `RUVIA_ENABLE_HTTP2` |
-| `RUVIA_ENABLE_HTTP3`（默认 `ON`） | 编译 nghttp3 / ngtcp2 实现，安装 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http3_request_head.h"`](#api-http3-request-head-h)、[`"ruvia/http3_quic_connection.h"`](#api-http3-quic-connection-h)，并给 `ruvia::http` 加 PUBLIC 编译定义 `RUVIA_ENABLE_HTTP3`（下游无需安装或包含 `<ngtcp2/ngtcp2.h>`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
+| `RUVIA_ENABLE_HTTP2`（默认 `ON`） | 编译 nghttp2 会话实现，安装 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 与 [`"ruvia/http2_observation.h"`](#api-http2-observation-h) |
+| `RUVIA_ENABLE_HTTP3`（默认 `ON`） | 编译 nghttp3 / ngtcp2 实现，安装 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http3_request_head.h"`](#api-http3-request-head-h)、[`"ruvia/http3_quic_connection.h"`](#api-http3-quic-connection-h)（下游无需安装或包含 `<ngtcp2/ngtcp2.h>`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
 | 无条件安装 | 其余 76 个公开头，包括 [`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/quic_varint.h"`](#api-quic-varint-h) 与 Model / JSON（含 [`"ruvia/json_value.h"`](#api-json-value-h)、[`"ruvia/model_schema.h"`](#api-model-schema-h)、[`"ruvia/model_json.h"`](#api-model-json-h)、[`"ruvia/model_form.h"`](#api-model-form-h)）/ [`"ruvia/validation_issue.h"`](#api-validation-issue-h) 头 |
 
 关闭某个协议开关时，其源码不参与编译、其连接头不安装、对应第三方库不进入依赖闭包。下游代码可用 `#if defined(RUVIA_ENABLE_HTTP2)` / `#if defined(RUVIA_ENABLE_HTTP3)` 判断安装内容；`ruviaConfig.cmake` 同时导出同名 CMake 变量。完整安装与 vcpkg 特性选择见 [README](README.md)。
@@ -184,7 +184,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | 结果类别 | 形状 | 典型 API |
 | --- | --- | --- |
 | 正常协议推进（需要输入、已排队、背压、完成） | 状态枚举或进度结果 | `decode_need_input`、`http_data_submit_result::status_ == backpressured`、`websocket_feed_status` |
-| 不可信输入的数据、格式、配额或响应头校验错误 | 返回值：`std::optional<T>`、状态枚举、`decode_failure<E>` 或 `std::variant<值, 错误>`（值在前） | `parse_http_date()`、`http_parse_error`、`http_response_head_error`、`multipart_parse_error`、`proxy_protocol_parse_error` |
+| 不可信输入的数据、格式、配额或响应头校验错误 | 返回值：`std::optional<T>`、状态枚举、`decode_failure<E>`、`tl::expected<T, E>` 或多分支 `std::variant`（值在前） | `parse_http_date()`、`http_parse_error`、`http_response_head_error`、`multipart_parse_error`、`proxy_protocol_parse_error` |
 | 本地参数、配置或调用顺序错误 | 异常：`std::invalid_argument`、`std::logic_error` | `checked_integer` 构造、`protocol_byte_limit::limited()`、对终态解析器再次 `parse()` |
 | 编解码库自身无法运行 | `http_content_codec_error` | 见 [7.2](#api-http-content-codec-h) |
 | 分配失败 | `std::bad_alloc` 原样传出 | 全部拥有存储的 API |
@@ -936,17 +936,17 @@ public:
     [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
     explicit ip_prefix(std::string_view text);
 
-    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, std::uint8_t prefix_length) noexcept;
+    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept;
     template <std::integral integer_type>
         requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
-    [[nodiscard]] static std::optional<ip_prefix> try_from(const ip_address& address, integer_type prefix_length) noexcept;
+    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, integer_type prefix_length) noexcept;
 
     ip_prefix(const ip_address& address, std::uint8_t prefix_length);
     template <std::integral integer_type>
         requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
     ip_prefix(const ip_address& address, integer_type prefix_length);
     ip_prefix(const ip_address&, bool) = delete;
-    static std::optional<ip_prefix> try_from(const ip_address&, bool) = delete;
+    static std::optional<ip_prefix> try_from_value(const ip_address&, bool) = delete;
 
     [[nodiscard]] constexpr ip_address address() const noexcept;
     [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept;
@@ -971,7 +971,7 @@ static_assert(std::is_trivially_copyable_v<ip_prefix>);
 | --- | --- |
 | 默认构造 | `0.0.0.0/0`。 |
 | `try_parse(text)` / `ip_prefix(text)` | 要求显式 `address/prefix_length` 后缀，保留非零主机位，拒绝全部 IPv6 zone 拼写（含 `%0`）；非法时 `try_parse` 返回 `nullopt`，构造函数抛 `std::invalid_argument`。 |
-| `try_from(address, prefix_length)` / `ip_prefix(address, prefix_length)` | 受检整数前缀宽度构造（拒绝无 scope 外的 IPv6 zone、`bool` 及越界或负整数）；非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
+| `try_from_value(address, prefix_length)` / `ip_prefix(address, prefix_length)` | 受检整数前缀宽度构造（拒绝无 scope 外的 IPv6 zone、`bool` 及越界或负整数）；非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
 | `address()` / `prefix_length()` / `has_host_bits()` / `masked()` | 原始地址、前缀长度、是否含非零主机位、主机位清零后的规范网络前缀。 |
 | `contains(address)` / `contains(address_text)` | 同地址族前缀包含判定（忽略本前缀主机位与对端 IPv6 scope；IPv4-mapped IPv6 若需匹配 IPv4 前缀须先调 `address.normalized_ipv4()`）。 |
 | `format_to(output)` / `to_string()` | 格式化为 `<address>/<prefix_length>` 规范文本。 |
@@ -3220,7 +3220,7 @@ public:
     [[nodiscard]] const http_response_stream_commit_plan& commit_plan() const&& = delete;
 };
 
-[[nodiscard]] std::variant<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(
+[[nodiscard]] tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(
     http_response response, http_response_stream_commit_plan commit_plan);
 ```
 
@@ -3388,9 +3388,9 @@ struct http_content_encoder_options final {
     std::optional<int> compression_level_{};
 };
 
-[[nodiscard]] std::variant<std::string, http_content_decode_error>
+[[nodiscard]] tl::expected<std::string, http_content_decode_error>
 decode_http_content(http_content_coding coding, std::string_view input, http_content_decode_options options);
-[[nodiscard]] std::variant<std::string, http_content_decode_error>
+[[nodiscard]] tl::expected<std::string, http_content_decode_error>
 decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options);
 [[nodiscard]] std::optional<std::string>
 encode_http_content(http_content_coding coding, std::string_view input, http_content_encode_options options, http_content_encoder_options encoder_options = {});
@@ -3603,8 +3603,8 @@ enum class multipart_boundary_error : std::uint8_t {
 };
 
 [[nodiscard]] http_protocol_error make_http_protocol_error(multipart_boundary_error error) noexcept;
-[[nodiscard]] std::variant<multipart_boundary, multipart_boundary_error>
-parse_multipart_boundary(std::string_view content_type_value);
+[[nodiscard]] tl::expected<multipart_boundary, multipart_boundary_error>
+parse_multipart_boundary(std::string_view content_type_value) noexcept;
 ```
 
 `multipart_boundary` 以内联存储（最多 70 字节）保存校验过的 RFC 2046 边界值，不分配，所有解析器消费同一值，不会引用悬垂的 `Content-Type` 子串。合法值：1–70 字节，由 `0-9A-Za-z'()+_,-./:=?` 与空格组成，且不以空格结尾。显式构造遇非法值抛 `std::invalid_argument`；`try_parse` 返回 `std::nullopt` 而不抛。`value() const&` 借用本对象，右值重载删除。
@@ -3679,7 +3679,7 @@ enum class multipart_parse_error : std::uint8_t {
 [[nodiscard]] http_protocol_error make_http_protocol_error(multipart_parse_error error) noexcept;
 using multipart_parse_failure = decode_failure<multipart_parse_error>;
 using multipart_poll_result = decode_step<decode_need_input, multipart_stream_part, decode_complete, multipart_parse_failure>;
-using multipart_body_parse_result = std::variant<std::vector<multipart_part>, multipart_parse_error>;
+using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, multipart_parse_error>;
 ```
 
 `multipart_parse_options`：`boundary_` 无默认值（必须提供）；`max_parts_` 默认 `1024`；`max_metadata_bytes_` 默认 `1024 * 1024`（1 MiB），按累计线上 part 首部字节限制解码后的名称、文件名与元数据。
@@ -3718,7 +3718,7 @@ using multipart_body_parse_result = std::variant<std::vector<multipart_part>, mu
 ```cpp
 class multipart_parser final {
 public:
-    explicit multipart_parser(multipart_parse_options options);
+    explicit multipart_parser(multipart_parse_options options) noexcept;
     multipart_parser(const multipart_parser&) = delete;
     multipart_parser& operator=(const multipart_parser&) = delete;
     multipart_parser(multipart_parser&&) = delete;
@@ -3750,10 +3750,10 @@ multipart_body_parse_result parse_multipart_body(body_type&&, multipart_parse_op
 
 ```cpp
 const auto boundary = ruvia::parse_multipart_boundary(content_type);
-if (const auto* b = std::get_if<ruvia::multipart_boundary>(&boundary)) {
-    auto result = ruvia::parse_multipart_body(body, {.boundary_ = *b});
-    if (const auto* parts = std::get_if<std::vector<ruvia::multipart_part>>(&result)) {
-        for (const auto& part : *parts) { /* part.name(), part.filename(), part.body() 借用 body */ }
+if (boundary) {
+    auto result = ruvia::parse_multipart_body(body, {.boundary_ = *boundary});
+    if (result) {
+        for (const auto& part : *result) { /* part.name(), part.filename(), part.body() 借用 body */ }
     }
 }
 ```
@@ -3813,7 +3813,7 @@ using sse_parse_result = decode_step<decode_need_input, sse_event, sse_parse_fai
 
 class sse_parser final {
 public:
-    explicit sse_parser(sse_parser_options options = {});
+    explicit sse_parser(sse_parser_options options = {}) noexcept;
     sse_parser(const sse_parser&) = delete;
     sse_parser& operator=(const sse_parser&) = delete;
     sse_parser(sse_parser&& other) noexcept;
@@ -4572,7 +4572,7 @@ public:
     http_origin_view origin() const&& = delete;
 };
 
-[[nodiscard]] std::variant<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options);
+[[nodiscard]] tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options);
 }
 ```
 
@@ -4629,14 +4629,14 @@ enum class http_connection_advertisement_error : std::uint8_t {
     output_too_small,
 };
 
-[[nodiscard]] std::variant<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value);
-[[nodiscard]] std::variant<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes = 16384);
-[[nodiscard]] std::variant<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)());
-[[nodiscard]] std::variant<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t max_frame_size = 16384);
-[[nodiscard]] std::variant<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(std::uint32_t stream_id, byte_view payload_value);
-[[nodiscard]] std::variant<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384);
-[[nodiscard]] std::variant<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384);
-[[nodiscard]] std::variant<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384);
+[[nodiscard]] tl::expected<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value);
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes = 16384) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) noexcept;
+[[nodiscard]] tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t max_frame_size = 16384);
+[[nodiscard]] tl::expected<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(std::uint32_t stream_id, byte_view payload_value);
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384) noexcept;
+[[nodiscard]] tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size = 16384);
 }
 ```
 
@@ -4715,12 +4715,12 @@ struct http_priority_update final {
 
 ```cpp
 namespace ruvia {
-[[nodiscard]] std::variant<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept;
-[[nodiscard]] std::variant<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept;
-[[nodiscard]] std::variant<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept;
+[[nodiscard]] tl::expected<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept;
+[[nodiscard]] tl::expected<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept;
 [[nodiscard]] std::string format_http_priority(http_priority_fields fields_value);
-[[nodiscard]] std::variant<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept;
-[[nodiscard]] std::variant<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t stream_id, http_priority_fields fields_value) noexcept;
+[[nodiscard]] tl::expected<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t stream_id, http_priority_fields fields_value) noexcept;
 }
 ```
 
@@ -4734,8 +4734,8 @@ namespace ruvia {
 
 ```cpp
 auto parsed = ruvia::parse_http_priority("u=2, i");
-if (auto* fields = std::get_if<ruvia::http_priority_fields>(&parsed)) {
-    ruvia::http_priority effective = fields->request_priority(); // urgency 2, incremental true
+if (parsed) {
+    ruvia::http_priority effective = parsed->request_priority(); // urgency 2, incremental true
 }
 ruvia::http_priority_fields local{.urgency_ = 2, .incremental_ = true};
 ```
@@ -4988,7 +4988,7 @@ public:
 
 [[nodiscard]] std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary, const http_header_range_view& request_headers);
 
-[[nodiscard]] bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request);
+[[nodiscard]] bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) noexcept;
 ```
 
 | 符号 | 语义 |
@@ -5626,7 +5626,7 @@ public:
     [[nodiscard]] std::string_view path() const noexcept;
     [[nodiscard]] std::string_view domain() const noexcept;
 
-    void write(char* output) const;
+    void write(char* output) const noexcept;
 };
 ```
 
@@ -6598,9 +6598,9 @@ inline constexpr std::string_view http1_trailer_section_terminator = "\r\n";
 
 class http1_chunk_header final {
 public:
-    explicit http1_chunk_header(std::size_t chunk_size) noexcept;
+    explicit constexpr http1_chunk_header(std::size_t chunk_size) noexcept;
 
-    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] constexpr std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::string_view view() const&& = delete;
 };
 ```
@@ -6679,7 +6679,7 @@ struct http1_chunked_body_decoder_options final {
 ```cpp
 class http1_chunked_body_decoder final {
 public:
-    explicit http1_chunked_body_decoder(http1_chunked_body_decoder_options config = {});
+    explicit http1_chunked_body_decoder(http1_chunked_body_decoder_options config = {}) noexcept;
     ~http1_chunked_body_decoder();
     http1_chunked_body_decoder(const http1_chunked_body_decoder&) = delete;
     http1_chunked_body_decoder& operator=(const http1_chunked_body_decoder&) = delete;
@@ -6753,7 +6753,7 @@ if (const auto* done = result.get_if<ruvia::http1_chunk_decode_complete>()) {
 
 #### 10.5.1 响应头校验错误模型
 
-HTTP/1 响应头序列化与规划函数（`append_http1_response_head`、`prepare_http1_interim_response_head`、`commit_http1_final_response`、`prepare_http1_response_stream_head`、`prepare_http1_connect_response_head`、`prepare_http1_upgrade_response_head`，以及 [`"ruvia/http_connect_udp.h"`](#api-http-connect-udp-h) 中的 `prepare_http1_connect_udp_response_head`）统一以 `std::variant<..., http_response_head_error>` 返回校验失败（定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)），不再抛出异常；具体错误值包括 `http_response_head_error::invalid_message`（响应头违反 RFC 9110 / RFC 9112 规则或超出头部大小上限）与 `http_response_head_error::response_plan_mismatch`（计划与响应不一致）。
+HTTP/1 响应头序列化与规划函数（`append_http1_response_head`、`commit_http1_final_response`、`prepare_http1_response_stream_head`、`prepare_http1_connect_response_head`、`prepare_http1_upgrade_response_head`，以及 [`"ruvia/http_connect_udp.h"`](#api-http-connect-udp-h) 中的 `prepare_http1_connect_udp_response_head`）统一以 `tl::expected<..., http_response_head_error>`（多分支的 `prepare_http1_interim_response_head` 为三分支 `std::variant`）返回校验失败（定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)），不再抛出异常；具体错误值包括 `http_response_head_error::invalid_message`（响应头违反 RFC 9110 / RFC 9112 规则或超出头部大小上限）与 `http_response_head_error::response_plan_mismatch`（计划与响应不一致）。
 
 #### 10.5.2 `class http_response_head_buffer`
 
@@ -6864,7 +6864,7 @@ public:
 #### 10.5.4 最终响应头、分块与 Trailer 序列化
 
 ```cpp
-[[nodiscard]] std::variant<std::monostate, http_response_head_error> append_http1_response_head(
+[[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(
     const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan);
 
 void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
@@ -6944,7 +6944,7 @@ enum class http1_connection_close_field_policy : std::uint8_t { close_only,
 
 void mark_http1_connection_close(http_response& response, http1_connection_close_field_policy field_policy = http1_connection_close_field_policy::close_only);
 
-[[nodiscard]] std::variant<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
+[[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
 
 class prepared_http1_response_stream final {
 public:
@@ -6964,7 +6964,7 @@ public:
     [[nodiscard]] http1_request_connection_plan connection_plan() const noexcept;
 };
 
-[[nodiscard]] std::variant<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(
+[[nodiscard]] tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(
     http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
 ```
 
@@ -7005,12 +7005,12 @@ public:
 #### 10.5.7 CONNECT 与协议升级
 
 ```cpp
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(
     const http_response& response, http_protocol_version version) noexcept;
 
 [[nodiscard]] bool http1_request_offers_upgrade(const http_request& request) noexcept;
 
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(
     http_response& response, const http_request& request);
 ```
 
@@ -7025,13 +7025,13 @@ public:
 ```cpp
 const auto committed = ruvia::commit_http1_final_response(
     response, ruvia::apply_request_body_consumption(parser.connection_plan(), consumption));
-if (const auto* connection = std::get_if<ruvia::http1_request_connection_plan>(&committed)) {
+if (committed) {
     const auto head_plan = ruvia::plan_http1_buffered_response_head(
-        ruvia::plan_buffered_http_response_write(parser.request().known_method(), response), *connection);
+        ruvia::plan_buffered_http_response_write(parser.request().known_method(), response), *committed);
     ruvia::http_response_head_buffer head;  // 跨请求复用，下一请求前 reset()
-    if (std::holds_alternative<std::monostate>(ruvia::append_http1_response_head(response, head, head_plan))) {
+    if (ruvia::append_http1_response_head(response, head, head_plan)) {
         // 写出 head.view()；head_plan.send_body() 时再写正文
-        // connection->close_policy() == close_after_response 时写完后关闭
+        // committed->close_policy() == close_after_response 时写完后关闭
     }
 }
 ```
@@ -7228,12 +7228,12 @@ public:
     explicit http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept;
     void release_content() noexcept;
     void abort() noexcept;
-    [[nodiscard]] std::variant<chunk, http1_request_content_write_error> plan_chunk(std::span<const char> payload RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] tl::expected<chunk, http1_request_content_write_error> plan_chunk(std::span<const char> payload RUVIA_LIFETIMEBOUND) noexcept;
     template </* 元素为 char 的临时、非 borrowed_range 连续容器 */ payload_type>
-    std::variant<chunk, http1_request_content_write_error> plan_chunk(payload_type&&) noexcept = delete;
-    std::variant<chunk, http1_request_content_write_error> plan_chunk(std::initializer_list<char>) noexcept = delete;
+    tl::expected<chunk, http1_request_content_write_error> plan_chunk(payload_type&&) noexcept = delete;
+    tl::expected<chunk, http1_request_content_write_error> plan_chunk(std::initializer_list<char>) noexcept = delete;
     void commit_chunk();
-    [[nodiscard]] std::variant<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, std::span<const http_header_view> trailers = {}) noexcept;
+    [[nodiscard]] tl::expected<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, std::span<const http_header_view> trailers = {}) noexcept;
     void commit_finish();
     [[nodiscard]] bool finished() const noexcept;
     [[nodiscard]] std::uint64_t committed_payload_bytes() const noexcept;
@@ -7287,13 +7287,13 @@ ruvia::http1_request_content_writer writer(*prepared);
 ruvia::http1_client_response_parser parser(std::move(*prepared).take_exchange_state());
 
 const auto planned = writer.plan_chunk(std::span<const char>(data));  // data 为左值缓冲
-if (const auto* part = std::get_if<ruvia::http1_request_content_writer::chunk>(&planned)) {
-    // writev(part->prefix(), part->payload(), part->suffix())，完成后：
+if (planned) {
+    // writev(planned->prefix(), planned->payload(), planned->suffix())，完成后：
     writer.commit_chunk();
 }
 std::array<char, 256> tail;
 const auto finish = writer.plan_finish(tail);
-// 写出 std::get<std::string_view>(finish) 后：
+// 写出 *finish 后：
 writer.commit_finish();
 (void)parser.complete_request_content();
 ```
@@ -7627,7 +7627,7 @@ enum class http_response_head_error : std::uint8_t {
 | --- | --- | --- |
 | `http_stream_id` | 全部流 API 统一使用 `std::uint64_t` | 全部流 API 统一使用 `std::uint64_t` |
 | `http_connection_role` | `role()` | `role()` |
-| [`http_request_head_view`](#api-http-request-head-view-h) | 客户端 `submit_request_head(request)`（流号由 HTTP/2 分配，返回 `std::variant<http_stream_id, http_submit_status>`）；服务端 `submit_push_request()` | 客户端 `submit_request_head(stream_id, request)`（流号由 QUIC 分配） |
+| [`http_request_head_view`](#api-http-request-head-view-h) | 客户端 `submit_request_head(request)`（流号由 HTTP/2 分配，返回 `tl::expected<http_stream_id, http_submit_status>`）；服务端 `submit_push_request()` | 客户端 `submit_request_head(stream_id, request)`（流号由 QUIC 分配） |
 | `http_submit_status` | 请求头失败分支、临时响应、CONNECT 响应、reset、PING、SETTINGS、ORIGIN/ALTSVC、PRIORITY_UPDATE、`begin_drain()` / `finish_drain()` | 见 HTTP/3 章节 |
 | `http_data_submit_result` | `submit_data(id, bytes, end_stream, max_payload_bytes)` | `submit_data(...)` |
 | `http_finish_status` | `finish_request()`、`finish_response()`、`finish_stream()` | 同名方法 |
@@ -8272,19 +8272,19 @@ public:
     [[nodiscard]] bool wants_write() const noexcept;
 
     [[nodiscard]] std::size_t available_request_streams(std::size_t local_limit) const noexcept;
-    [[nodiscard]] std::variant<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request);
-    [[nodiscard]] std::variant<http_stream_id, http_submit_status> submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
+    [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http2_end_stream end_stream, std::size_t max_payload_bytes);
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, std::span<const http_header_view> trailers = {});
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
-    [[nodiscard]] std::variant<http2_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http2_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
     [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response);
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
-    [[nodiscard]] std::variant<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
-    [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     [[nodiscard]] http_submit_status submit_origin_advertisement(std::span<const std::string_view> origins);
@@ -8465,7 +8465,7 @@ while (conn.wants_write()) {
 ```cpp
 class http2_fingerprint_collector final {
 public:
-    explicit http2_fingerprint_collector(http_fingerprint_options options = {});
+    explicit http2_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
     void observe_frame(const http2_frame_metadata& frame) noexcept;
     void observe_header(const http2_header_metadata& header) noexcept;
@@ -9015,13 +9015,13 @@ public:
     std::optional<http3_event> next_event() && = delete;
 
     [[nodiscard]] http3_transport_result peek_output(std::size_t max_bytes, http3_stream_output& output);
-    [[nodiscard]] http3_transport_status commit_output(http_stream_id stream_id, std::size_t bytes) noexcept;
-    [[nodiscard]] http3_transport_status acknowledge_output(http_stream_id stream_id, std::uint64_t bytes) noexcept;
+    [[nodiscard]] http3_transport_status commit_output(http_stream_id stream_id, std::size_t bytes);
+    [[nodiscard]] http3_transport_status acknowledge_output(http_stream_id stream_id, std::uint64_t bytes);
     [[nodiscard]] http3_transport_status block_stream(http_stream_id stream_id) noexcept;
-    [[nodiscard]] http3_transport_status unblock_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] http3_transport_status unblock_stream(http_stream_id stream_id);
 
-    [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt) noexcept;
-    [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt) noexcept;
+    [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
+    [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
     void set_max_client_streams_bidi(std::uint64_t max_streams) noexcept;
 
     [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request);
@@ -9040,14 +9040,14 @@ public:
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, std::span<const http_header_view> trailers = {});
 
-    [[nodiscard]] std::variant<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
-    [[nodiscard]] std::variant<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
 
     [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response);
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] std::variant<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
 
     [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload);
     [[nodiscard]] std::optional<http3_datagram_prefix> datagram_prefix(http_stream_id stream_id) const noexcept;
@@ -9058,9 +9058,9 @@ public:
     [[nodiscard]] http_submit_status submit_origin_advertisement(std::span<const std::string_view> origins);
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
     [[nodiscard]] std::optional<http_priority> stream_priority(http_stream_id stream_id) const noexcept;
-    [[nodiscard]] http3_transport_status close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) noexcept;
-    [[nodiscard]] http_submit_status begin_drain() noexcept;
-    [[nodiscard]] http_submit_status finish_drain() noexcept;
+    [[nodiscard]] http3_transport_status close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error);
+    [[nodiscard]] http_submit_status begin_drain();
+    [[nodiscard]] http_submit_status finish_drain();
     [[nodiscard]] bool local_draining() const noexcept;
     [[nodiscard]] bool peer_draining() const noexcept;
     [[nodiscard]] bool draining() const noexcept;
@@ -9104,6 +9104,8 @@ public:
 | `shutdown_stream_write(id, peer_error)` | 报告本地发送半边终止，带码时发布 `peer` 来源的 STOP_SENDING 通知；其余规则同上。两个 `shutdown_stream_*` 都不发送 QUIC 帧，也不关闭相反半边；最终退役仍须调用 `close_stream()`。连接错误后返回 `closed`。 |
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），由传输层单调递增提供；客户端调用无效果。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役，附带终止两个半边的 RESET_STREAM/STOP_SENDING 应用错误码（如有）。仅当任一半边携带应用错误码（异常中止）时发布 `http_stream_closed_event`；正常 FIN+FIN 关闭不发布。 |
+
+`commit_output()`、`acknowledge_output()`、`unblock_stream()`、`shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()`、`begin_drain()`、`finish_drain()` 不是 `noexcept`：nghttp3 回调期间抛出的异常或分配失败（`std::bad_alloc`）先以 `internal_error` 使连接进入致命错误（见 `connection_error()`），再原样向调用方重抛。
 
 请求提交（客户端）：
 
@@ -9176,7 +9178,7 @@ namespace ruvia {
 
 class http3_fingerprint_collector final {
 public:
-    explicit http3_fingerprint_collector(http_fingerprint_options options = {});
+    explicit http3_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
     void observe_frame(const http3_frame_metadata& frame) noexcept;
     void observe_field(const http3_field_metadata& field) noexcept;
@@ -9303,7 +9305,7 @@ while (auto event = connection.next_event()) {
 | `quic_version_v1 = 0x00000001U`、`quic_version_v2 = 0x6b3343cfU` | QUIC v1 / v2 版本号 |
 | `quic_max_cid_bytes = 20`、`quic_min_initial_dcid_bytes = 8`、`quic_stateless_reset_token_bytes = 16`、`quic_min_stateless_reset_random_bytes = 5` | RFC 9000 连接 ID 与无状态重置尺寸常量 |
 | `using quic_timestamp = std::uint64_t;`、`using http3_quic_stateless_reset_token = std::array<std::byte, 16>;` | 单调纳秒时间戳与 16 字节无状态重置令牌 |
-| `class quic_cid final` | 0..20 字节值语义 Connection ID：`explicit quic_cid(byte_view)`（越界抛 `std::invalid_argument`）、`quic_cid::try_from_bytes(byte_view) noexcept`、`bytes() const&`（`const&& = delete`）、`data()`、`size()`、`empty()`、`operator==` |
+| `class quic_cid final` | 0..20 字节值语义 Connection ID：`explicit quic_cid(byte_view)`（越界抛 `std::invalid_argument`）、`quic_cid::try_from_value(byte_view) noexcept`、`bytes() const&` / `data() const&`（均 `const&& = delete`）、`size()`、`empty()`、`operator==` |
 | `struct http3_quic_path final { ip_endpoint local_{}; ip_endpoint remote_{}; std::uintptr_t user_data_{0}; };` | 纯值语义 QUIC 路径（支持 `==`） |
 | `struct http3_quic_datagram final { http3_quic_path path_{}; std::uint32_t ecn_{0}; std::vector<std::byte> bytes_{}; };` | 可移动的出站 UDP 数据报输出缓冲 |
 | `enum class http3_quic_status : std::uint8_t` | `accepted`、`would_block`、`closed`、`invalid_state`、`transport_error`、`application_error` |
@@ -9334,7 +9336,7 @@ RFC 9000 §16 62 位变长整数编解码，供 QUIC 包分帧、HTTP/3 流分�
 | `enum class quic_varint_error : std::uint8_t { value_out_of_range, output_too_small };` | 编码错误枚举 |
 | `[[nodiscard]] constexpr std::size_t quic_varint_size(std::uint64_t value) noexcept;` | 返回 1、2、4 或 8 字节编码长度 |
 | `[[nodiscard]] constexpr std::optional<quic_varint> decode_quic_varint(byte_view input) noexcept;` | 输入不足首字节宣告长度时返回 `std::nullopt` |
-| `[[nodiscard]] constexpr std::variant<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept;` | 编码到 `output` 开头并返回写入字节数；越界或缓冲过小时不写入 |
+| `[[nodiscard]] constexpr tl::expected<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept;` | 编码到 `output` 开头并返回写入字节数；越界或缓冲过小时不写入 |
 
 ### 12.5 `"ruvia/http3_observation.h"`
 <a id="api-http3-observation-h"></a>
@@ -9443,7 +9445,7 @@ enum class websocket_handshake_error : std::uint8_t {
 [[nodiscard]] http_protocol_error make_http_protocol_error(websocket_handshake_error error) noexcept;
 void apply_websocket_handshake_error_headers(websocket_handshake_error error, http_response& response);
 
-using websocket_handshake_validation_result = std::variant<std::monostate, websocket_handshake_error>;
+using websocket_handshake_validation_result = tl::expected<void, websocket_handshake_error>;
 }
 ```
 
@@ -9470,7 +9472,7 @@ using websocket_handshake_validation_result = std::variant<std::monostate, webso
 
 - `make_http_protocol_error(error)`：将拒绝原因映射为 [`http_protocol_error`](#api-http-protocol-h)，供错误响应使用。
 - `apply_websocket_handshake_error_headers(error, response)`：RFC 6455 §4.4 要求拒绝不支持的版本时列出全部支持版本；对 `unsupported_version` 向 `response` 写入 `Sec-WebSocket-Version: 13`，其他错误不修改。应在任何应用错误处理器之后调用，确保该字段不被覆盖。
-- `websocket_handshake_validation_result`：一次性校验结果，`std::monostate` 表示接受，否则为拒绝原因。
+- `websocket_handshake_validation_result`：一次性校验结果（`tl::expected<void, websocket_handshake_error>`），有值表示接受，否则 `error()` 为拒绝原因。
 
 #### 13.1.3 `class websocket_extended_connect_negotiation`
 
@@ -9523,7 +9525,7 @@ public:
 
 - 方法必须为 `GET`、版本为 HTTP/1.1；`body_plan`（解析器给出的 [`http1_request_body_plan`](#api-http1-server-request-h)）的分帧不得需要消费正文。RFC 6455 不禁止 Upgrade 请求带 `Content-Length`，`Content-Length: 0` 被接受，正长度或 chunked 仍有字节须先消费，返回 `invalid_request`。
 - `Connection` 须含 `upgrade` 选项，`Upgrade` 须含无版本的 `websocket`（大小写不敏感）；`Sec-WebSocket-Key` 恰好一个且为 24 字符规范 base64（解码为 16 字节）；`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 语法合法；然后检查版本 `13` 与 `options.require_subprotocol_`。
-- 返回 `std::monostate` 或 [`websocket_handshake_error`](#api-websocket-handshake-h)；`noexcept`。
+- 返回 `tl::expected<void, websocket_handshake_error>`（见 [`websocket_handshake_error`](#api-websocket-handshake-h)）；`noexcept`。
 
 `prepare_http1_websocket_handshake(request, options)` 必须在校验成功后调用：计算 `Sec-WebSocket-Accept`，按 `options` 选择子协议并协商压缩，复制选中子协议与附加响应字段，返回不借用请求或服务端偏好存储的 `http1_websocket_handshake_plan`。异常：附加字段非法或属握手专有字段抛 `std::invalid_argument`；响应头超出字段节上限抛 `std::length_error`；`deflate_.deflater_` 越界抛 `std::invalid_argument`；分配失败传播。
 
@@ -9541,8 +9543,8 @@ HTTP/2 与 HTTP/3 的服务端握手（`validate_websocket_handshake` / `submit_
 // 解析器已给出 request 与 body_plan
 const std::array<std::string_view, 2> protocols{"chat.v1", "json.v1"};
 const auto checked = ruvia::validate_http1_websocket_handshake(request, body_plan, {.supported_subprotocols_ = protocols, .require_subprotocol_ = true});
-if (const auto* error = std::get_if<ruvia::websocket_handshake_error>(&checked)) {
-    // 以 make_http_protocol_error(*error) 生成 400，再 apply_websocket_handshake_error_headers(*error, response)
+if (!checked) {
+    // 以 make_http_protocol_error(checked.error()) 生成 400，再 apply_websocket_handshake_error_headers(checked.error(), response)
 } else {
     auto plan = ruvia::prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols});
     plan.for_each_response_part([&](std::string_view part) { /* 收集 iovec */ });
@@ -9615,11 +9617,11 @@ public:
     [[nodiscard]] std::span<const http_header> request_fields() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const http_header> request_fields() const&& = delete;
 
-    [[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields) const;
+    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields) const;
     template </* 临时拥有型 http_header 范围 */ typename fields_type>
-    std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template </* http_header */ typename element_type>
-    std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::initializer_list<element_type>) const = delete;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::initializer_list<element_type>) const = delete;
 };
 }
 ```
@@ -9642,11 +9644,11 @@ void validate_websocket_client_handshake_headers(std::span<const http_header_vie
 
 [[nodiscard]] http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer, http_request_field_source source = http_request_field_source::generated);
 
-[[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response RUVIA_LIFETIMEBOUND);
-std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24>, const websocket_client_negotiation&, const http1_parsed_client_response_head&&) = delete;
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, const http1_parsed_client_response_head& response RUVIA_LIFETIMEBOUND);
+tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_http1_websocket_client_response(std::span<const char, 24>, const websocket_client_negotiation&, const http1_parsed_client_response_head&&) = delete;
 
-[[nodiscard]] std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, bool stream_open);
-std::variant<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation&, const http_client_response_head&&, bool) = delete;
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, bool stream_open);
+tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_extended_connect_websocket_client_response(const websocket_client_negotiation&, const http_client_response_head&&, bool) = delete;
 }
 ```
 
@@ -10160,8 +10162,8 @@ struct http_udp_datagram_view final {
 [[nodiscard]] std::optional<http_udp_datagram_view> decode_http_udp_datagram(byte_view input RUVIA_LIFETIMEBOUND) noexcept;
 template </* 临时拥有型 std::byte 范围 */ typename input_type>
 std::optional<http_udp_datagram_view> decode_http_udp_datagram(input_type&&) noexcept = delete;
-[[nodiscard]] std::variant<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id = 0) noexcept;
-[[nodiscard]] std::variant<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_capsule_codec_error> encode_http_udp_datagram_prefix(mutable_byte_view output, std::uint64_t context_id = 0) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_capsule_codec_error> encode_http_capsule_header(mutable_byte_view output, std::uint64_t type, std::uint64_t length) noexcept;
 }
 ```
 
@@ -10279,12 +10281,12 @@ public:
     http_datagram_session() noexcept = default;
     void close_send() noexcept;
     void close_receive() noexcept;
-    [[nodiscard]] std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
     template </* 临时拥有型 std::byte 范围 */ typename payload_type>
-    std::variant<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
-    [[nodiscard]] std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
+    tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
+    [[nodiscard]] tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
     template </* 临时拥有型 std::byte 范围 */ typename input_type>
-    std::variant<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
+    tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
 };
 }
 ```
@@ -10320,8 +10322,8 @@ public:
 ruvia::http_datagram_session session;
 const ruvia::byte_view udp_payload = packet;  // 调用方存储（std::span<const std::byte>）
 auto planned = session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, udp_payload);
-if (const auto* plan = std::get_if<ruvia::http_datagram_write_plan>(&planned)) {
-    // 依次写出 plan->prefix() 与 plan->payload()；写完前保留 plan 与 packet
+if (planned) {
+    // 依次写出 planned->prefix() 与 planned->payload()；写完前保留 planned 与 packet
 }
 ```
 
@@ -10385,16 +10387,16 @@ enum class http_connect_udp_status : std::uint8_t {
 
 ```cpp
 namespace ruvia {
-[[nodiscard]] std::variant<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
-[[nodiscard]] std::variant<http_connect_udp_target, http_connect_udp_error> parse_http_connect_udp_path(std::string_view path);
+[[nodiscard]] tl::expected<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
+[[nodiscard]] tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect_udp_path(std::string_view path);
 
 [[nodiscard]] http_connect_udp_status validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] http_connect_udp_status validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] http_connect_udp_status validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept;
 [[nodiscard]] bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept;
 [[nodiscard]] http_connect_udp_status validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
-[[nodiscard]] std::variant<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
-[[nodiscard]] std::variant<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept;
+[[nodiscard]] tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept;
 }
 ```
 
@@ -10412,8 +10414,8 @@ namespace ruvia {
 
 ```cpp
 auto path = ruvia::format_http_connect_udp_path({.host_ = "2001:db8::1", .port_ = 443});
-// std::get<std::string>(path) == "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/"
-auto target = ruvia::parse_http_connect_udp_path(std::get<std::string>(path));
+// *path == "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/"
+auto target = ruvia::parse_http_connect_udp_path(*path);
 ```
 
 Web 层 CONNECT-UDP 路由与隧道驱动见 [ruvia-web](ruvia-web.md)。
@@ -10462,10 +10464,10 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2 加速原地掩码、Close �
 | 原生 C++ 标量：`bool`、`std::int8_t..std::int64_t`、`std::uint8_t..std::uint64_t`、`float`、`double` | JSON 布尔/数字（范围与有限值校验，NaN/±Inf 序列化为 `null`）；Form 支持 `true`/`1`/`false`/`0` 与十进制数值；`std::int64_t` / `std::uint64_t` 另可配 `RUVIA_STRINGIFY_INT64` 以十进制字符串或数字双输入序列化为字符串（防 JS `Number.MAX_SAFE_INTEGER` 精度丢失） |
 | `ruvia::string` | 仅移动（显式 `.clone()` 深拷贝）；支持借用切片（`parse_json_borrowed`）与自有 `std::string` 存储，`assign` / `take_string() &&` / `view() const&`（`const&& = delete`） |
 | `ruvia::bytes` + `enum class bytes_encoding { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BYTES_BASE64`、`RUVIA_BYTES_BASE64URL` 或 `RUVIA_BYTES_HEX` |
-| `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`from_bytes(std::span<const std::byte, 16>)`、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
+| `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`explicit constexpr uuid(std::span<const std::byte, 16>) noexcept`、`static std::optional<uuid> try_from_value(byte_view) noexcept`（长度非 16 返回 `std::nullopt`）、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
 | `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，指数标度 `0..28`，精确比较正规化尾随零）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`（全部非 `bool` 整数标量）、`from_scaled(unscaled, scale)`、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
 | `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）。小数秒无固定位数上限，解析时向下截断至微秒。JSON 与 Form 均支持 |
-| `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`、`to_enum_string(val)`；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
+| `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测自包含防 UB）：`array<T>` 支持 `std::vector<T>&&` 零拷贝接管与 `take_items() &&`；除 `bool` 外连续存储并可用 `items()` 取得只读 span。`array<bool>` 使用位代理写入，const 下标、`front()`、`back()` 返回 `bool` 值；可迭代但不提供 `items()`。`boxed_array<T>` 支持未完成类型的自引用递归模型；Form / Query / Header 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::map<V>` | 保序唯一键映射（JSON 对象动态键值字典，仅移动，提供 `.clone()`）：`find(key)`、`contains(key)`、`insert_or_assign(key, ...)`、`erase(key)`、`entries() const&`、`take_entries() &&` |
 

@@ -27,6 +27,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -332,19 +333,22 @@ public:
     [[nodiscard]] bool secure() const noexcept {
         return endpoint_.tls_ != nullptr;
     }
-    [[nodiscard]] const client_tcp_endpoint& endpoint() const noexcept {
+    [[nodiscard]] const client_tcp_endpoint& endpoint() const& noexcept RUVIA_LIFETIMEBOUND {
         return endpoint_;
     }
+    const client_tcp_endpoint& endpoint() const&& = delete;
     [[nodiscard]] task<client_transport_result> connect(const operation_deadline& timeout);
     void offer_alpn(client_alpn alpn) noexcept {
         endpoint_.alpn_ = client_alpn_bytes(alpn);
     }
-    [[nodiscard]] const asio::ip::tcp::endpoint& local_endpoint() const noexcept {
+    [[nodiscard]] const asio::ip::tcp::endpoint& local_endpoint() const& noexcept RUVIA_LIFETIMEBOUND {
         return local_endpoint_;
     }
-    [[nodiscard]] const asio::ip::tcp::endpoint& peer_endpoint() const noexcept {
+    const asio::ip::tcp::endpoint& local_endpoint() const&& = delete;
+    [[nodiscard]] const asio::ip::tcp::endpoint& peer_endpoint() const& noexcept RUVIA_LIFETIMEBOUND {
         return peer_endpoint_;
     }
+    const asio::ip::tcp::endpoint& peer_endpoint() const&& = delete;
     [[nodiscard]] std::chrono::steady_clock::duration connect_duration() const noexcept {
         return connect_duration_;
     }

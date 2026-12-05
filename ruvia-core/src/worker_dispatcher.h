@@ -116,7 +116,9 @@ public:
     // no batch is active. Its owner is published with accepting=false.
     void when_shutdown_notifications_complete(move_only_function<void()> callback);
     [[nodiscard]] bool notifying_shutdown_on_current_thread() const noexcept;
-    void when_idle(move_only_function<void()> callback);
+    // Runs `callback` once the worker is idle, inline if it already is; false,
+    // without running it, once the execution context is detached.
+    [[nodiscard]] bool when_idle(move_only_function<void()> callback);
     bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion);
     // From any thread. A notified cancellation of a still-live timer delivers
     // `cancelled` inline from the handler a foreign thread posts, or deferred

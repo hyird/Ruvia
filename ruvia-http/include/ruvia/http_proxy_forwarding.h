@@ -50,6 +50,11 @@ enum class http_max_forwards_status : std::uint8_t {
 // Parsed Max-Forwards hop count (RFC 9110 section 7.6.2).
 class http_max_forwards_result final {
 public:
+    http_max_forwards_result(const http_max_forwards_result&) = default;
+    http_max_forwards_result& operator=(const http_max_forwards_result&) = delete;
+    http_max_forwards_result(http_max_forwards_result&&) noexcept = default;
+    http_max_forwards_result& operator=(http_max_forwards_result&&) = delete;
+
     [[nodiscard]] static constexpr http_max_forwards_result absent() noexcept {
         return http_max_forwards_result(http_max_forwards_status::absent, 0);
     }

@@ -181,20 +181,18 @@ inline std::string zstd_compress_with_window(std::string_view data, int window_l
 
 inline std::string decoded(http_content_coding coding, std::string_view input, std::size_t max_bytes) {
     auto result_value = decode_http_content(std::array{coding}, input, {.max_decoded_bytes_ = max_bytes});
-    auto* content = std::get_if<std::string>(&result_value);
-    if (content == nullptr) {
+    if (!result_value) {
         throw std::runtime_error("test content decode failed");
     }
-    return std::move(*content);
+    return std::move(*result_value);
 }
 
 inline http_content_decode_error decode_error(http_content_coding coding, std::string_view input, std::size_t max_bytes = decoded_body_limit) {
     const auto result_value = decode_http_content(std::array{coding}, input, {.max_decoded_bytes_ = max_bytes});
-    const auto* failure = std::get_if<http_content_decode_error>(&result_value);
-    if (failure == nullptr) {
+    if (result_value) {
         throw std::runtime_error("test content decode unexpectedly succeeded");
     }
-    return *failure;
+    return result_value.error();
 }
 
 inline std::string chunked(std::string_view body) {
@@ -220,11 +218,10 @@ inline std::optional<std::string> zstd_round_trip(std::string_view plain, std::s
     compressed.resize(written - truncate_by);
 
     auto result_value = ruvia::decode_http_content(std::array{http_content_coding::zstd}, compressed, {.max_decoded_bytes_ = ruvia::default_max_buffered_body_bytes});
-    auto* decoded = std::get_if<std::string>(&result_value);
-    if (decoded == nullptr) {
+    if (!result_value) {
         return std::nullopt;
     }
-    return std::move(*decoded);
+    return std::move(*result_value);
 }
 
 // One-shot whole-message view of a buffered request over the public server
@@ -426,8 +423,8 @@ inline http1_client_response_parse_error parse_failure_error(std::string_view me
 // Builds a boundary through parse_multipart_boundary, the Content-Type route.
 [[nodiscard]] inline ruvia::multipart_boundary make_multipart_boundary(std::string_view value) {
     const auto parsed = ruvia::parse_multipart_boundary(multipart_boundary_content_type(value));
-    if (const auto* boundary = std::get_if<ruvia::multipart_boundary>(&parsed)) {
-        return *boundary;
+    if (parsed) {
+        return *parsed;
     }
     throw std::invalid_argument("invalid test multipart boundary");
 }

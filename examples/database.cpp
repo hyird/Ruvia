@@ -106,7 +106,11 @@ private:
         auto rows = co_await ruvia::db(c).query_stream("SELECT name FROM users ORDER BY id");
         while (auto row = co_await rows.read()) {
             if (!row->empty()) {
-                body.append((*row)["name"].value().value_or(""));
+                const auto name = row->find("name");
+                if (name.status_ != ruvia::unique_lookup_status::found) {
+                    throw std::runtime_error("users query did not return exactly one name column");
+                }
+                body.append(name.value_->value().value_or(""));
                 body.push_back('\n');
             }
         }
@@ -119,7 +123,11 @@ private:
             if (result_value.empty() || result_value.front().empty()) {
                 throw std::runtime_error("PostgreSQL INSERT did not return an id");
             }
-            id = result_value.front()["id"].as<std::uint64_t>().value();
+            const auto returned_id = result_value.front().find("id");
+            if (returned_id.status_ != ruvia::unique_lookup_status::found) {
+                throw std::runtime_error("PostgreSQL INSERT did not return exactly one id column");
+            }
+            id = returned_id.value_->as<std::uint64_t>().value();
         } else {
             const auto result_value = co_await ruvia::db(c).execute<"INSERT INTO users(name) VALUES (?)">(name);
             id = result_value.last_insert_id().value_or(0);

@@ -50,8 +50,7 @@ namespace {
 
 void http2_engine::apply_response_priority(http2_stream_state& stream, const http_response_headers& headers) {
     const auto parsed = parse_http_priority(headers);
-    const auto* fields = std::get_if<http_priority_fields>(&parsed);
-    if (fields == nullptr || (!fields->urgency_ && !fields->incremental_)) {
+    if (!parsed || (!parsed->urgency_ && !parsed->incremental_)) {
         return;
     }
     nghttp2_extpri priority{NGHTTP2_EXTPRI_DEFAULT_URGENCY, 0};
@@ -59,11 +58,11 @@ void http2_engine::apply_response_priority(http2_stream_state& stream, const htt
         return;
     }
     // Response parameters override only their specified request parameters.
-    if (fields->urgency_) {
-        priority.urgency = fields->urgency_->value();
+    if (parsed->urgency_) {
+        priority.urgency = parsed->urgency_->value();
     }
-    if (fields->incremental_) {
-        priority.inc = *fields->incremental_ ? 1 : 0;
+    if (parsed->incremental_) {
+        priority.inc = *parsed->incremental_ ? 1 : 0;
     }
     check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(stream.id()), &priority, 0));
 }
@@ -159,59 +158,57 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     return true;
 }
 
-std::variant<http_buffered_response_write_plan, http_response_head_error> http2_engine::submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_engine::submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
     auto* stream = find_outbound_stream(stream_id);
     if (const auto error = response_head_admission_error(stream, response.status())) {
-        return *error;
+        return tl::unexpected(*error);
     }
     if (write_plan.body_plan().request_method() != stream->request_known_method() || !write_plan.matches_response(response)) {
-        return http_response_head_error::response_plan_mismatch;
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     if (http_binary_final_response_control_plan(response).has_value()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto head_plan_result = http_framed_buffered_response_head_plan(write_plan, response);
-    const auto* head_plan = std::get_if<http_framed_response_head_plan>(&head_plan_result);
-    if (head_plan == nullptr) {
-        const auto error = std::get<http_framed_response_head_plan_error>(head_plan_result);
+    if (!head_plan_result) {
+        const auto error = head_plan_result.error();
         const bool response_plan_mismatch = error == http_framed_response_head_plan_error::response_status_mismatch || error == http_framed_response_head_plan_error::response_representation_mismatch;
-        return response_plan_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message;
+        return tl::unexpected(response_plan_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message);
     }
     const auto end_stream = write_plan.send_body() ? http2_end_stream::keep_open : http2_end_stream::end_stream;
-    if (!commit_final_response_head(*stream, response, *head_plan, end_stream, write_plan.content_length())) {
-        return http_response_head_error::invalid_message;
+    if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     return write_plan;
 }
 
-std::variant<http_response_stream_commit_plan, http_response_head_error> http2_engine::submit_streaming_response_head(std::uint32_t stream_id, http_response response, http_response_trailer_intent trailer_intent) {
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_engine::submit_streaming_response_head(std::uint32_t stream_id, http_response response, http_response_trailer_intent trailer_intent) {
     auto* stream = find_outbound_stream(stream_id);
     if (const auto error = response_head_admission_error(stream, response.status())) {
-        return *error;
+        return tl::unexpected(*error);
     }
     auto prepared_commit_plan = plan_http_response_stream_commit(http_multiplexed_frames{}, stream->request_known_method(), response.status(), trailer_intent);
     if (!prepared_commit_plan.trailer_intent_allowed()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (http_binary_final_response_control_plan(response).has_value()) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     auto prepared_stream_head = prepare_http_response_stream_head(std::move(response), std::move(prepared_commit_plan));
-    if (const auto* error = std::get_if<http_response_head_error>(&prepared_stream_head)) {
-        return *error;
+    if (!prepared_stream_head) {
+        return tl::unexpected(prepared_stream_head.error());
     }
-    auto& stream_head = std::get<http_response_stream_head>(prepared_stream_head);
+    auto& stream_head = *prepared_stream_head;
     const auto& commit_plan = stream_head.commit_plan();
     // One prepared plan owns both the encoded Content-Length metadata and the
     // local DATA accounting contract.
     const auto head_plan_result = http_framed_streaming_response_head_plan(commit_plan.body_plan(), stream_head.response());
-    const auto* head_plan = std::get_if<http_framed_response_head_plan>(&head_plan_result);
-    if (head_plan == nullptr) {
-        return http_response_head_error::invalid_message;
+    if (!head_plan_result) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http2_end_stream::end_stream : http2_end_stream::keep_open;
-    if (!commit_final_response_head(*stream, stream_head.response(), *head_plan, end_stream, head_plan->streaming_content_length())) {
-        return http_response_head_error::invalid_message;
+    if (!commit_final_response_head(*stream, stream_head.response(), *head_plan_result, end_stream, head_plan_result->streaming_content_length())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     return commit_plan;
 }
@@ -310,8 +307,7 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
         return http_submit_status::invalid_message;
     }
     const auto head_plan_result = http_framed_connect_response_head_plan(plan_http_response_body(http_known_method::connect, response.status()));
-    const auto* head_plan = std::get_if<http_framed_response_head_plan>(&head_plan_result);
-    if (head_plan == nullptr || !append_http_binary_response_fields(fields_, response, *head_plan, max_http_header_bytes)) {
+    if (!head_plan_result || !append_http_binary_response_fields(fields_, response, *head_plan_result, max_http_header_bytes)) {
         return http_submit_status::invalid_message;
     }
     apply_response_priority(*stream, response.headers());
@@ -319,23 +315,24 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
     return http_submit_status::accepted;
 }
 
-std::variant<websocket_extended_connect_negotiation, http_response_head_error> http2_engine::submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_engine::submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
     auto* stream = find_outbound_stream(stream_id);
     if (stream == nullptr) {
-        return http_response_head_error::closed;
+        return tl::unexpected(http_response_head_error::closed);
     }
-    if (role_ != http_connection_role::server || !http2_remote_final_head_decoded(*stream) || http2_websocket_connect_remote_head_ended(*stream) || !http2_websocket_connect_content_acceptable(*stream) || stream->local_send().head_pending() == nullptr || !http2_is_pending_websocket_connect(*stream) || !std::holds_alternative<std::monostate>(validation)) {
-        return http_response_head_error::invalid_state;
+    if (role_ != http_connection_role::server || !http2_remote_final_head_decoded(*stream) || http2_websocket_connect_remote_head_ended(*stream) || !http2_websocket_connect_content_acceptable(*stream) || stream->local_send().head_pending() == nullptr || !http2_is_pending_websocket_connect(*stream) || !validation.has_value()) {
+        return tl::unexpected(http_response_head_error::invalid_state);
     }
     const auto subprotocol = choose_websocket_subprotocol(request, options.supported_subprotocols_);
     const auto compression = websocket_negotiate_permessage_deflate(request, options.deflate_);
     const websocket_compression_extension extensions(compression);
     validate_websocket_response_headers(options.response_headers_, subprotocol, extensions.view());
     if (!append_http_binary_websocket_response_fields(fields_, subprotocol, extensions.view(), options.response_headers_, max_http_header_bytes)) {
-        return http_response_head_error::invalid_message;
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
+    std::string owned_subprotocol(subprotocol);
     commit_connect_response_head(*stream, http2_remote_peer_half_closed(*stream));
-    return websocket_extended_connect_negotiation(std::string(subprotocol), compression);
+    return websocket_extended_connect_negotiation(std::move(owned_subprotocol), compression);
 }
 
 http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers) {
@@ -490,11 +487,11 @@ http_submit_status http2_engine::submit_origin_advertisement(std::span<const std
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http_origin_payload_size(origins, extension_payload_limit(peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE)));
-    if (payload_size.index() != 0) {
+    if (!payload_size) {
         return http_submit_status::invalid_message;
     }
     http2_extension_payload payload{
-        .size_ = std::get<0>(payload_size),
+        .size_ = *payload_size,
         .write_ =
             [](const http2_extension_payload& value, std::span<char> output) noexcept {
         (void)encode_http_origin_payload(as_writable_bytes(output), value.origins_);
@@ -517,11 +514,11 @@ http_submit_status http2_engine::submit_alternative_service_advertisement(std::u
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http2_alternative_service_payload_size(stream_id, origin, field_value, extension_payload_limit(peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE)));
-    if (payload_size.index() != 0) {
+    if (!payload_size) {
         return http_submit_status::invalid_message;
     }
     http2_extension_payload payload{
-        .size_ = std::get<0>(payload_size),
+        .size_ = *payload_size,
         .write_ =
             [](const http2_extension_payload& value, std::span<char> output) noexcept {
         detail::http2_write_alternative_service_payload(as_writable_bytes(output), value.origin_, value.field_value_);
@@ -533,15 +530,15 @@ http_submit_status http2_engine::submit_alternative_service_advertisement(std::u
 }
 
 template <typename prepare_type>
-std::variant<std::uint32_t, http_submit_status> http2_engine::submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare) {
     if (active_local_request_streams_ >= local_settings_.max_concurrent_streams_) {
-        return http_submit_status::local_stream_capacity_reached;
+        return tl::unexpected(http_submit_status::local_stream_capacity_reached);
     }
     // nghttp2 assigns this identifier to the next request HEADERS.
     const auto stream_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
     auto* stream = create_stream(stream_id);
     if (stream == nullptr) {
-        return http_submit_status::local_stream_capacity_reached;
+        return tl::unexpected(http_submit_status::local_stream_capacity_reached);
     }
     std::int32_t submitted = 0;
     try {
@@ -567,9 +564,9 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_local_reque
 
 // The one request entry: admission first, then the kind the head's fields
 // derive selects the pseudo-header set (RFC 9113 §8.3, §8.5, RFC 8441 §4).
-std::variant<std::uint32_t, http_submit_status> http2_engine::submit_request_head(const http_request_head_view& request) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_request_head(const http_request_head_view& request) {
     if (const auto error = local_request_admission_error()) {
-        return *error;
+        return tl::unexpected(*error);
     }
     const auto kind = request.kind();
     const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
@@ -579,7 +576,7 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
     }
     // A CONNECT request carries no content of its own; its DATA is the tunnel.
     if (request.content_.without_content() == nullptr || request.expectation_ != http_client_request_expectation::none) {
-        return http_submit_status::invalid_message;
+        return tl::unexpected(http_submit_status::invalid_message);
     }
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     if (kind == http_request_head_kind::connect) {
@@ -588,10 +585,10 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
     if (kind == http_request_head_kind::extended_connect) {
         return submit_extended_connect_request_head(*request.protocol_, request.scheme_, authority, request.target_, headers, request.field_source_);
     }
-    return http_submit_status::invalid_message;
+    return tl::unexpected(http_submit_status::invalid_message);
 }
 
-std::variant<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source) {
     const bool without_content = content.without_content() != nullptr;
     const auto* known_length_content = content.known_length_content();
     const bool streaming_content = content.streaming_content() != nullptr;
@@ -614,7 +611,7 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
     // Validate the entire semantic head and decoded-size budget before touching
     // the session, stream metadata, or lifecycle state.
     if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, path, headers, content_indication, content_length_value, expectation, source, max_http_header_bytes, request_target_policy_)) {
-        return http_submit_status::invalid_message;
+        return tl::unexpected(http_submit_status::invalid_message);
     }
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream) {
         stream.assign_request_method(method);
@@ -652,14 +649,14 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
     });
 }
 
-std::variant<std::uint32_t, http_submit_status> http2_engine::submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source) {
     binary_field_section_size section_size(max_http_header_bytes);
     request_field_state fields{request_field_framing::binary};
     if (!is_valid_http_connect_authority(authority) || !section_size.add(":method", "CONNECT") || !section_size.add(":authority", authority) ||
         !http_binary_are_valid_outbound_request_headers(authority, 0, headers,
             /*allow_host=*/false,
             /*allow_trailers=*/false, section_size, fields, source)) {
-        return http_submit_status::invalid_message;
+        return tl::unexpected(http_submit_status::invalid_message);
     }
 
     return submit_local_request_head(http2_end_stream::keep_open, [&](http2_stream_state& stream) {
@@ -675,14 +672,14 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_connect_req
     });
 }
 
-std::variant<std::uint32_t, http_submit_status> http2_engine::submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source) {
     if (peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 1) {
-        return http_submit_status::peer_capability_unavailable;
+        return tl::unexpected(http_submit_status::peer_capability_unavailable);
     }
 
     const auto encoded_protocol = http_binary_validate_extended_connect_request(protocol, scheme, authority, path, headers, source, max_http_header_bytes, request_target_policy_);
     if (!encoded_protocol) {
-        return http_submit_status::invalid_message;
+        return tl::unexpected(http_submit_status::invalid_message);
     }
 
     return submit_local_request_head(http2_end_stream::keep_open, [&](http2_stream_state& stream) {
@@ -703,14 +700,14 @@ std::variant<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
     });
 }
 
-std::variant<http2_request_head_event, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
+tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
     const auto* parent_value = streams_.find(associated_stream_id);
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
     if (role_ != http_connection_role::server || !peer_settings_.has_value() || local_connection_state_.open() == nullptr || peer_goaway_ || !parent_value || parent_value->is_aborted() || (associated_stream_id & 1U) == 0 || !http2_remote_final_head_decoded(*parent_value) || parent_value->tunnel().not_connect() == nullptr || parent_value->local_send().end_stream_committed() || promised_id > http2_max_stream_id) {
-        return http2_push_submit_error::invalid_state;
+        return tl::unexpected(http2_push_submit_error::invalid_state);
     }
     if (peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
-        return http2_push_submit_error::push_disabled;
+        return tl::unexpected(http2_push_submit_error::push_disabled);
     }
     // A promise is a regular GET or HEAD request with an authority and no
     // content (RFC 9113 §8.4).
@@ -718,11 +715,11 @@ std::variant<http2_request_head_event, http2_push_submit_error> http2_engine::su
     const auto default_port = http_uri_scheme_default_port(request.scheme_);
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     if (known_method == http_known_method::unknown || request.protocol_.has_value() || request.content_.without_content() == nullptr || !http_binary_is_valid_outbound_regular_request_head(request.method_.view(), known_method, request.scheme_.view(), default_port, authority, request.target_.view(), request.headers_, http_request_content_indication::no_content, {}, request.expectation_, request.field_source_, max_http_header_bytes, request_target_policy_)) {
-        return http2_push_submit_error::invalid_request;
+        return tl::unexpected(http2_push_submit_error::invalid_request);
     }
     auto* stream = create_stream(promised_id);
     if (stream == nullptr) {
-        return http2_push_submit_error::stream_limit;
+        return tl::unexpected(http2_push_submit_error::stream_limit);
     }
     std::optional<http2_request_head_event> head_event;
     try {

@@ -278,7 +278,7 @@ public:
             }
         }
         auto created = std::make_shared<detail::event_loop_state>(owner);
-        created->failure_sink_ = [&owner](std::exception_ptr failure) {
+        created->failure_sink_ = [&owner](std::exception_ptr failure) noexcept {
             (void)owner.fail(std::move(failure));
         };
         {
@@ -553,6 +553,24 @@ public:
                 drain_unstarted = true;
             }
         }
+        struct joining_guard final {
+            impl_type& owner_;
+            detail::runtime_thread& thread_;
+            bool active_{true};
+            ~joining_guard() {
+                if (!active_) {
+                    return;
+                }
+                {
+                    const std::lock_guard lock(owner_.mutex_);
+                    if (thread_.joinable() && !owner_.thread_.joinable()) {
+                        owner_.thread_ = std::move(thread_);
+                    }
+                    owner_.joining_ = false;
+                }
+                owner_.condition_.notify_all();
+            }
+        } guard{*this, joining_thread};
         if (drain_unstarted) {
             try {
                 joining_thread = detail::runtime_thread(run_on_thread<false>, this);
@@ -570,6 +588,7 @@ public:
             const std::lock_guard lock(mutex_);
             joining_ = false;
             joined_ = true;
+            guard.active_ = false;
         }
         condition_.notify_all();
     }
@@ -698,7 +717,7 @@ bool worker_runtime::thread_join_operation::await_ready() {
     return !owner_->impl_->stop_dispatching_;
 }
 
-bool worker_runtime::thread_join_operation::await_suspend(std::coroutine_handle<> continuation) {
+bool worker_runtime::thread_join_operation::await_suspend(std::coroutine_handle<> continuation) noexcept {
     const std::lock_guard lock(owner_->impl_->mutex_);
     if (!owner_->impl_->stop_dispatching_) {
         return false;
@@ -714,7 +733,7 @@ std::uintptr_t worker_runtime::thread_join_operation::await_resume() {
     return owner_->impl_->prepare_thread_join();
 }
 
-worker_runtime::thread_join_operation worker_runtime::prepare_thread_join(worker_ref caller) & {
+worker_runtime::thread_join_operation worker_runtime::prepare_thread_join(worker_ref caller) & noexcept {
     return thread_join_operation(*this, std::move(caller));
 }
 #endif

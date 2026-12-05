@@ -40,7 +40,6 @@
 #include <asio/ip/tcp.hpp>
 
 #include "connection_scanner.h"
-#include "io_operation.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/event_loop.h"
@@ -50,6 +49,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
