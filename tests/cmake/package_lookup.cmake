@@ -1,7 +1,14 @@
 cmake_minimum_required(VERSION 3.28)
 
 set(prefix "${build_dir}/tests/package-lookup/${config}")
-foreach(component IN ITEMS Development core)
+set(components Development core)
+if(build_web)
+    list(APPEND components http web)
+endif()
+if(build_db)
+    list(APPEND components db)
+endif()
+foreach(component IN LISTS components)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" --install "${build_dir}" --config "${config}"
             --prefix "${prefix}" --component ${component}
@@ -30,6 +37,20 @@ foreach(module_path IN ITEMS "unset" "set")
         endif()
     elseif(NOT DEFINED CMAKE_MODULE_PATH OR NOT CMAKE_MODULE_PATH STREQUAL expected_module_path)
         message(FATAL_ERROR "Ruvia changed the consumer's CMAKE_MODULE_PATH: ${CMAKE_MODULE_PATH}")
+    endif()
+endforeach()
+
+# Consumer variables named after components must not alter dependency lookup.
+set(web frontend)
+set(db backend)
+foreach(component IN ITEMS web db)
+    if(component IN_LIST components)
+        unset(ruvia_NOT_FOUND_MESSAGE)
+        find_package(ruvia CONFIG QUIET COMPONENTS ${component}
+            PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+        if(ruvia_FOUND OR NOT ruvia_NOT_FOUND_MESSAGE MATCHES "asio")
+            message(FATAL_ERROR "Missing transitive asio dependency of ${component} was not reported: ${ruvia_NOT_FOUND_MESSAGE}")
+        endif()
     endif()
 endforeach()
 

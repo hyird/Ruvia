@@ -57,6 +57,8 @@ if(RUVIA_BUILD_CORE)
                 "-Dbuild_dir=${PROJECT_BINARY_DIR}"
                 "-Dconfig=$<CONFIG>"
                 "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
+                "-Dbuild_web=${RUVIA_BUILD_WEB}"
+                "-Dbuild_db=${RUVIA_BUILD_DB}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
         set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 30)
     endif()
