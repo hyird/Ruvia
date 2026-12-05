@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -17,8 +18,8 @@
 #include <asio/cancellation_signal.hpp>
 
 #include "connection_scanner.h"
-#include "duplex_byte_transport.h"
-#include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
@@ -27,9 +28,11 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_session.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "server_options.h"
 
 namespace ruvia::detail {
@@ -234,33 +237,29 @@ public:
     operation_scope operation_scope_;
 };
 
-// Optional liveness & activity binding for websocket_session_core.
-// Server sessions attach to their shared connection_scanner::entry; client
-// sessions bind an activity timestamp and drive heartbeat_tick() from a
-// single worker_timer_registration without constructing a scanner.
-struct websocket_liveness_binding final {
-    connection_scanner::entry* scanner_entry_{nullptr};
-    std::int64_t* activity_ms_{nullptr};
-
-    [[nodiscard]] static constexpr websocket_liveness_binding scanner(connection_scanner::entry& entry) noexcept {
-        return {.scanner_entry_ = &entry, .activity_ms_ = nullptr};
-    }
-
-    [[nodiscard]] static constexpr websocket_liveness_binding external_clock(std::int64_t& activity_ms) noexcept {
-        return {.scanner_entry_ = nullptr, .activity_ms_ = &activity_ms};
-    }
-};
-
 // Non-template RFC 6455 session state machine compiled once in
-// websocket_session.cpp over a borrowed duplex_byte_transport.
+// websocket_session.cpp over a borrowed duplex_byte_transport; the public
+// websocket_session owns it at a stable address.
 class websocket_session_core final {
 public:
-    websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_liveness_binding liveness, websocket_lifecycle_options lifecycle_options, protocol_byte_limit message_limit, std::string_view initial_bytes, websocket_connection_options protocol_options, std::string&& subprotocol_value, inbound_buffer_account* inbound = nullptr);
-    websocket_session_core(duplex_byte_transport&, worker_ref&&, websocket_liveness_binding, websocket_lifecycle_options, protocol_byte_limit, std::string_view, websocket_connection_options, std::string&&, inbound_buffer_account* = nullptr) = delete;
+    websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_session_options options);
     ~websocket_session_core();
 
     websocket_session_core(const websocket_session_core&) = delete;
     websocket_session_core& operator=(const websocket_session_core&) = delete;
+
+    // Liveness binding, chosen before the facade opens. A server session
+    // shares its connection's scanner entry: the scanner ticks heartbeats and
+    // native writes run its write stall clock. Every other session ticks from
+    // its own worker timer and keeps activity in `activity_ms` when bound
+    // (a transport that reports write progress there) or in its own clock.
+    void bind_scanner(connection_scanner::entry& entry);
+    void bind_activity_clock(std::int64_t& activity_ms) noexcept {
+        external_activity_ms_ = &activity_ms;
+    }
+    // Issues the single facade and starts the liveness timer of a session
+    // without a scanner.
+    [[nodiscard]] std::shared_ptr<websocket_state> open();
 
     // A cancelled or timed-out read ends only its own wait: buffered input,
     // the read lane and the session stay intact for the next read.
@@ -275,11 +274,9 @@ public:
     // Delivered on this worker by an operation's stop token.
     void cancel_operation_by_id(std::uint64_t id) noexcept;
     void abort() noexcept;
-    void heartbeat_tick(std::int64_t now) noexcept;
-    [[nodiscard]] bool liveness_active() const noexcept;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return *worker_;
+        return worker_;
     }
     const worker_ref& worker() const&& = delete;
 
@@ -305,9 +302,8 @@ public:
     const websocket_connection& protocol() const&& = delete;
 
     void require_current_worker() const noexcept;
-    void bind_facade(const std::shared_ptr<websocket_state>& facade) noexcept {
-        facade_ = facade;
-    }
+    // Seals a borrowed facade, stops the liveness timer, aborts the transport
+    // and joins every operation, heartbeat write and facade operation.
     [[nodiscard]] task<void> detach_and_drain_writes();
     // The failure of a heartbeat write. Those writes run detached
     // from any caller, so the session reports it once detach_and_drain_writes()
@@ -347,10 +343,14 @@ private:
     using cancellation_target_type = worker_cancellation_target<websocket_session_core>;
 
     static void heartbeat_tick_thunk(void* target, std::int64_t now) noexcept;
+    static bool generate_mask_key(void* context, websocket_mask_key_type& key) noexcept;
     static bool resize_receive_storage(void* context, std::size_t bytes) noexcept;
     static void throw_if_read_interrupted_thunk(void* target);
     static void throw_if_write_interrupted_thunk(void* target);
 
+    void heartbeat_tick(std::int64_t now) noexcept;
+    [[nodiscard]] bool liveness_active() const noexcept;
+    void arm_liveness_timer() noexcept;
     void touch_activity() noexcept;
     [[nodiscard]] std::int64_t last_active_ms() const noexcept;
     void finish_write(bool restart_pong = true) noexcept;
@@ -385,7 +385,8 @@ private:
 
     std::shared_ptr<websocket_state> facade_;
     duplex_byte_transport& transport_;
-    const worker_ref* worker_;
+    // Owned: signals, scopes and the facade borrow it.
+    worker_ref worker_;
     connection_scanner::entry* scanner_entry_{nullptr};
     std::int64_t* external_activity_ms_{nullptr};
     std::int64_t local_activity_ms_{steady_stamp_ms()};
@@ -424,28 +425,32 @@ private:
     std::optional<std::int64_t> message_deadline_ms_;
     std::optional<std::int64_t> message_remaining_ms_;
     task_scope background_tasks_;
+    // How often a session without a scanner ticks; nullopt without any timeout.
+    std::optional<std::chrono::milliseconds> liveness_interval_;
+    bool liveness_stopped_{false};
     // Declared last so destruction unregisters before any callback target state
     // starts to disappear.
     connection_scanner::periodic_check_registration periodic_check_;
+    worker_timer_registration liveness_timer_;
 };
 
-// Thin stream-adapting wrapper around the compiled websocket_session_core.
+// Reaches the core of a public session to bind server-only liveness.
+struct websocket_session_access final {
+    [[nodiscard]] static websocket_session_core& core(websocket_session& session) noexcept {
+        return *session.core_;
+    }
+};
+
+// A stream adapter and the public session over it.
 template <typename stream_type>
 class websocket_session_connection final {
 public:
-    static constexpr bool native_stream = is_native_duplex_stream<stream_type>;
+    static constexpr bool native_stream = asio_duplex_stream<stream_type>;
     using stream_argument_type = std::conditional_t<native_stream, stream_type&, stream_type>;
 
-    websocket_session_connection(stream_argument_type stream, const worker_ref& worker_value, connection_scanner::entry& scanner_entry, websocket_lifecycle_options lifecycle_options, protocol_byte_limit message_limit, std::string_view initial_bytes, websocket_connection_options protocol_options, std::string&& subprotocol_value, inbound_buffer_account* inbound = nullptr) :
+    websocket_session_connection(stream_argument_type stream, const worker_ref& worker_value, websocket_session_options options) :
         transport_(std::forward<stream_argument_type>(stream)),
-        core_(transport_, worker_value, websocket_liveness_binding::scanner(scanner_entry), lifecycle_options, message_limit, initial_bytes, protocol_options, std::move(subprotocol_value), inbound) {}
-
-    websocket_session_connection(stream_argument_type stream, const worker_ref& worker_value, websocket_liveness_binding liveness, websocket_lifecycle_options lifecycle_options, protocol_byte_limit message_limit, std::string_view initial_bytes, websocket_connection_options protocol_options, std::string&& subprotocol_value, inbound_buffer_account* inbound = nullptr) :
-        transport_(std::forward<stream_argument_type>(stream)),
-        core_(transport_, worker_value, liveness, lifecycle_options, message_limit, initial_bytes, protocol_options, std::move(subprotocol_value), inbound) {}
-
-    websocket_session_connection(stream_argument_type, worker_ref&&, connection_scanner::entry&, websocket_lifecycle_options, protocol_byte_limit, std::string_view, websocket_connection_options, std::string&&, inbound_buffer_account* = nullptr) = delete;
-    websocket_session_connection(stream_argument_type, worker_ref&&, websocket_liveness_binding, websocket_lifecycle_options, protocol_byte_limit, std::string_view, websocket_connection_options, std::string&&, inbound_buffer_account* = nullptr) = delete;
+        session_(transport_, worker_value, std::move(options)) {}
 
     websocket_session_connection(const websocket_session_connection&) = delete;
     websocket_session_connection& operator=(const websocket_session_connection&) = delete;
@@ -463,25 +468,18 @@ public:
     }
     stream_type& transport() && = delete;
 
-    [[nodiscard]] websocket_session_core& core() & noexcept RUVIA_LIFETIMEBOUND {
-        return core_;
+    [[nodiscard]] websocket_session& session() & noexcept RUVIA_LIFETIMEBOUND {
+        return session_;
     }
-    websocket_session_core& core() && = delete;
+    websocket_session& session() && = delete;
 
 private:
-    // Declared before core_ so the transport remains alive while core_
-    // unregisters its scanner check, detaches cancellation, and closes.
+    // Declared before session_ so the transport remains alive while the
+    // session unregisters its liveness checks, detaches cancellation, and closes.
     duplex_byte_transport_adapter<stream_type> transport_;
-    websocket_session_core core_;
+    websocket_session session_;
 };
 
-[[nodiscard]] std::shared_ptr<websocket_state> create_websocket_state(websocket_session_core& connection);
-
-template <typename connection_type>
-[[nodiscard]] websocket make_websocket_facade(connection_type& connection) {
-    return websocket(create_websocket_state(connection.core()));
-}
-
-[[nodiscard]] task<void> finish_websocket_session(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address);
+[[nodiscard]] task<void> finish_websocket_session(websocket_session& session, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address);
 
 }  // namespace ruvia::detail

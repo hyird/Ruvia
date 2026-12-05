@@ -4,7 +4,6 @@
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <array>
 #include <atomic>
@@ -32,6 +31,7 @@
 #include "http3_quic_driver.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_server.h"
+#include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -40,39 +40,27 @@
 #include "server_listener.h"
 #include "server_options.h"
 
-// Server-chosen QUIC connection IDs (RFC 9000 §5.1) that route themselves
-// without exposing a linkable worker prefix on the wire (RFC 9000 §9.5).
-// Every worker of a POSIX HTTP/3 listener binds the UDP port with
-// SO_REUSEPORT (on Linux steered in the kernel by SO_ATTACH_REUSEPORT_CBPF),
-// and on Windows the acceptor receives every datagram. Each connection ID
-// this server issues names the worker that owns the connection, masked and
-// authenticated by the listener's shared secret and the ID's random suffix so
-// that sibling IDs of one connection share no fixed bytes and a client-chosen
-// ID only passes the tag check by chance (one in 2^16):
-//
-//   bytes 0..1   (owner worker index) ^ mask, big endian
-//   bytes 2..3   tag: keyed 16-bit authentication tag over worker index and random bytes
-//   bytes 4..19  random (16 CSPRNG bytes)
-//
-// A datagram whose destination ID names another worker is steered to it (by
-// the kernel cBPF filter on Linux, or handed through the worker directory).
-// Any other unknown ID (a client's first Initial) is hashed by its connection
-// ID and the listener secret.
+// Server-chosen connection IDs are routed QUIC IDs ("ruvia/quic_connection_id.h")
+// keyed by the listener secret. Every worker of a POSIX HTTP/3 listener binds
+// the UDP port with SO_REUSEPORT (on Linux steered in the kernel by
+// SO_ATTACH_REUSEPORT_CBPF, which recomputes the routed ID's digest and tag),
+// and on Windows the acceptor receives every datagram. A datagram whose
+// destination ID names another worker is steered to it (by the kernel cBPF
+// filter on Linux, or handed through the worker directory). Any other unknown
+// ID (a client's first Initial) goes to quic_initial_worker().
 
 namespace ruvia::detail {
 
-inline constexpr std::size_t http3_connection_id_length = 20;
-using http3_secret = std::array<std::uint8_t, 32>;
-
-// 32-bit mixing primes shared with the Linux SO_ATTACH_REUSEPORT_CBPF program.
+// 32-bit mixing primes of the routed connection ID digest, shared with the
+// Linux SO_ATTACH_REUSEPORT_CBPF program.
 inline constexpr std::uint32_t http3_cid_mix_prime_1 = 0x85ebca6bu;
 inline constexpr std::uint32_t http3_cid_mix_prime_2 = 0xc2b2ae35u;
 
-[[nodiscard]] constexpr std::uint16_t read_http3_be16(const std::uint8_t* bytes) noexcept {
+[[nodiscard]] constexpr std::uint16_t read_http3_be16(const std::byte* bytes) noexcept {
     return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[0]) << 8) | static_cast<std::uint16_t>(bytes[1]));
 }
 
-[[nodiscard]] constexpr std::uint32_t read_http3_be32(const std::uint8_t* bytes) noexcept {
+[[nodiscard]] constexpr std::uint32_t read_http3_be32(const std::byte* bytes) noexcept {
     return (static_cast<std::uint32_t>(bytes[0]) << 24) | (static_cast<std::uint32_t>(bytes[1]) << 16) | (static_cast<std::uint32_t>(bytes[2]) << 8) | static_cast<std::uint32_t>(bytes[3]);
 }
 
@@ -105,24 +93,6 @@ struct http3_cid_key_hash final {
     [[nodiscard]] std::size_t operator()(const http3_cid_key& key) const noexcept;
 };
 
-// Fills `cid` with a fresh ID owned by `worker_index`. False when the CSPRNG
-// failed.
-[[nodiscard]] bool make_http3_connection_id(const http3_secret& secret, std::size_t worker_index, ngtcp2_cid& cid) noexcept;
-
-// The worker a destination connection ID names, or nullopt when it is not an
-// ID of this listener (wrong length, bad tag) or names no running worker.
-[[nodiscard]] std::optional<std::size_t> http3_connection_id_owner(const http3_secret& secret, std::span<const std::uint8_t> cid, std::size_t worker_count) noexcept;
-// The worker that opens the connection whose client Initial carries the
-// client-chosen destination ID `cid`: a hash of it keyed by the listener
-// secret. Retransmissions of that Initial carry the same ID, so they reach
-// the same worker without per-connection acceptor state, and a client that
-// does not know the secret cannot choose its worker.
-[[nodiscard]] std::size_t http3_initial_worker(const http3_secret& secret, std::span<const std::uint8_t> cid, std::size_t worker_count) noexcept;
-
-// The stateless reset token of `cid` (RFC 9000 §10.3.2), derived from the
-// listener secret so every worker computes the same token.
-[[nodiscard]] bool make_http3_stateless_reset_token(const http3_secret& secret, const ngtcp2_cid& cid, http3_quic_stateless_reset_token& token) noexcept;
-
 class http3_endpoint;
 
 #if defined(_WIN32)
@@ -145,7 +115,7 @@ struct http3_handoff_datagram final {
 struct http3_endpoint_registration final {
     http3_endpoint* endpoint_;
     asio::ip::udp::endpoint local_;
-    std::shared_ptr<const http3_secret> secret_;
+    std::shared_ptr<const quic_endpoint_secret> secret_;
     std::size_t listener_index_;
 };
 
@@ -190,7 +160,7 @@ private:
 };
 
 // The HTTP/3 rendezvous of every worker of one application run. A datagram
-// for a connection a worker owns (see http3_connection_id_owner()) is handed to
+// for a connection a worker owns (see routed_quic_cid_owner()) is handed to
 // that worker here when another thread received it: on POSIX another worker
 // whose SO_REUSEPORT socket the kernel chose, on Windows the acceptor that
 // receives every datagram. It travels on the owner's bounded worker queue,
@@ -218,7 +188,7 @@ public:
 
     // Worker-local endpoint registrations share packet routing across removed
     // and re-added listeners bound to the same UDP endpoint.
-    void register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const http3_secret> secret, std::size_t listener_index);
+    void register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index);
     void unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept;
     [[nodiscard]] std::span<const http3_endpoint_registration> endpoints(std::size_t worker_index) const noexcept {
         return slots_[worker_index]->endpoints_;
@@ -230,7 +200,7 @@ public:
     // sockets, in that order already, when it holds them -- and attaches
     // SO_ATTACH_REUSEPORT_CBPF on Linux; each call assigns `worker_index`'s
     // socket to `socket`.
-    void open_listener_socket(std::size_t worker_index, std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const http3_secret& secret, inherited_listener_sockets* inherited, asio::ip::udp::socket& socket, std::optional<bool> ipv6_only);
+    void open_listener_socket(std::size_t worker_index, std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, asio::ip::udp::socket& socket, std::optional<bool> ipv6_only);
     // Closes the sockets of `listener_index` no worker claimed, for a listener
     // whose addition was rolled back.
     void close_unclaimed_listener_sockets(std::size_t listener_index) noexcept;
@@ -301,7 +271,7 @@ struct http3_worker_services final {
 // serves HTTP/3 alike.
 //
 // A datagram is delivered to the connection its destination ID names in the
-// table. Otherwise an ID that names another worker (http3_connection_id_owner())
+// table. Otherwise an ID that names another worker (routed_quic_cid_owner())
 // is handed to it through the directory; an unknown ID with a valid client
 // Initial opens a connection on this worker, bounded like TCP by
 // max_connections_per_worker_ (the connection idle longest is evicted
@@ -319,8 +289,8 @@ public:
     http3_endpoint& operator=(const http3_endpoint&) = delete;
 
     // POSIX binds the UDP socket (SO_REUSEADDR and SO_REUSEPORT), or claims
-    // it from `inherited` when that holds the service's sockets; Windows,
-    // whose acceptor binds it, only prepares the QUIC backend.
+    // it from `inherited` when that holds the service's sockets; on Windows
+    // the acceptor binds it. Either way the endpoint joins the directory.
     void open(inherited_listener_sockets* inherited);
     // Starts admitting connections, and on POSIX receiving.
     void start() noexcept;
@@ -347,7 +317,7 @@ public:
     [[nodiscard]] http_server_session_config& session_config() const noexcept {
         return session_;
     }
-    [[nodiscard]] const http3_secret& secret() const noexcept {
+    [[nodiscard]] const quic_endpoint_secret& secret() const noexcept {
         return *session_.http3_->secret_;
     }
     [[nodiscard]] const asio::ip::udp::endpoint& local_endpoint() const noexcept {

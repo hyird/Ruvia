@@ -1,8 +1,5 @@
 #include "http3_session.h"
 
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -324,10 +321,16 @@ private:
     http3_session& session_;
     http3_stream& stream_;
 };
-}  // namespace
-ngtcp2_conn* http3_session::native_connection(ngtcp2_crypto_conn_ref* reference) noexcept {
-    return static_cast<http3_session*>(reference->user_data)->connection_->native();
+
+ssl_ctx_st& quic_tls_context(http3_endpoint& endpoint) {
+    auto& context = endpoint.session_config().quic_tls_context_;
+    if (!context.has_value()) {
+        throw std::logic_error("HTTP/3 listener has no QUIC TLS context");
+    }
+    return *context->native_handle();
 }
+
+}  // namespace
 
 http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, const ngtcp2_pkt_hd& initial, const asio::ip::udp::endpoint& remote, const ngtcp2_cid& original_dcid, std::optional<ngtcp2_cid> retry_scid, std::span<const std::uint8_t> retry_token, connection_lifecycle lifecycle) :
     endpoint_(endpoint),
@@ -343,6 +346,7 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     path_interface_index_(connection_lifecycle_.interface_index()),
     remote_address_(),
     connection_ids_(),
+    tls_(http3_quic_tls_session::server(quic_tls_context(endpoint))),
     datagram_(),
     client_certificate_(),
     inbound_buffers_(*services_.options_.inbound_budget_, services_.options_.server_.max_inbound_buffer_bytes_per_connection_),
@@ -352,32 +356,15 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     streams_(),
     buffered_response_writer_(*this, response_file_io{.worker_ = services_.worker_, .stop_ = services_.stop_token_, .timeout_ = services_.options_.server_.write_timeout_}) {
     assign_peer_address(remote_address_, remote.address());
-    auto& quic_context = endpoint.session_config().quic_tls_context_;
-    if (!quic_context.has_value()) {
-        throw std::logic_error("HTTP/3 listener has no QUIC TLS context");
-    }
-    tls_.reset(SSL_new(quic_context->native_handle()));
-    if (!tls_ || ngtcp2_crypto_ossl_configure_server_session(tls_.get()) != 0) {
-        throw std::runtime_error("failed to create the QUIC TLS session");
-    }
-    bind_tls_local_address(*tls_, tls_local_address_);
+    bind_tls_local_address(tls_.native(), tls_local_address_);
     if (const auto callback = services_.options_.tls_client_hello_; callback || tls_certificate_selection_enabled(endpoint.session_config())) {
         client_hello_.emplace(tls_client_hello_observation{.callback_ = callback, .fields_ = {.endpoints_ = connection_lifecycle_.endpoints(), .quic_ = true, .message_ = {}}});
-        observe_tls_client_hello(*tls_, *client_hello_);
+        observe_tls_client_hello(tls_.native(), *client_hello_);
     }
-    connection_reference_.get_conn = native_connection;
-    connection_reference_.user_data = this;
-    SSL_set_app_data(tls_.get(), &connection_reference_);
-    SSL_set_accept_state(tls_.get());
-    ngtcp2_crypto_ossl_ctx* crypto = nullptr;
-    if (ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
-        throw std::runtime_error("failed to create the QUIC crypto context");
-    }
-    crypto_.reset(crypto);
 
-    ngtcp2_cid source{};
-    http3_quic_stateless_reset_token reset_token{};
-    if (!make_http3_connection_id(endpoint.secret(), services_.placement_.worker_index_, source) || !make_http3_stateless_reset_token(endpoint.secret(), source, reset_token)) {
+    const auto source = make_routed_quic_cid(endpoint.secret(), services_.placement_.worker_index_);
+    const auto reset_token = source ? make_quic_stateless_reset_token(endpoint.secret(), source->bytes()) : std::nullopt;
+    if (!reset_token) {
         throw std::runtime_error("failed to issue a QUIC connection ID");
     }
     const auto& server = services_.options_.server_;
@@ -392,12 +379,12 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     connection_.emplace(http3_quic_connection::server({
         .configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks,
         .owner_callbacks_ = {.get_new_connection_id_ = new_connection_id, .remove_connection_id_ = remove_connection_id},
-        .source_connection_id_ = to_quic_cid(source),
+        .source_connection_id_ = *source,
         .destination_connection_id_ = to_quic_cid(initial.scid),
         .original_destination_connection_id_ = to_quic_cid(original_dcid),
         .retry_source_connection_id_ = retry_scid ? std::optional{to_quic_cid(*retry_scid)} : std::nullopt,
         .retry_token_ = std::as_bytes(retry_token),
-        .stateless_reset_token_ = reset_token,
+        .stateless_reset_token_ = *reset_token,
         .initial_path_ = path(remote_),
         .version_ = initial.version,
         .initial_timestamp_ = now(),
@@ -410,8 +397,8 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
         .callback_context_ = this,
         .http3_ = http3_options,
     }));
-    connection_->set_tls_session(crypto_.get());
-    configure_http3_server_tls_session(*tls_, *connection_, initial.version, http3_options, endpoint.session_config().http3_->early_data_, tls_resumption_context_);
+    tls_.bind(*connection_);
+    tls_.bind_server_resumption(initial.version, http3_options, endpoint.session_config().http3_->early_data_);
 
     const connection_transport transport(this, [](void* target) noexcept {
         static_cast<http3_session*>(target)->close_now();
@@ -430,11 +417,11 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
 
     // Registered last: a constructor that throws leaves no table entry behind.
     connection_ids_.reserve(2);
-    register_connection_id(source);
+    register_connection_id(*source);
     try {
         // Retransmitted client Initials still carry the Initial packet's ID.
-        if (ngtcp2_cid_eq(&source, &initial.dcid) == 0) {
-            register_connection_id(initial.dcid);
+        if (const auto initial_destination = to_quic_cid(initial.dcid); initial_destination != *source) {
+            register_connection_id(initial_destination);
         }
     } catch (...) {
         unregister_connection_ids();
@@ -444,10 +431,6 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
 
 http3_session::~http3_session() {
     unregister_connection_ids();
-    connection_.reset();
-    if (tls_) {
-        SSL_set_app_data(tls_.get(), nullptr);
-    }
 }
 
 quic_timestamp http3_session::now() noexcept {
@@ -458,7 +441,7 @@ http3_quic_path http3_session::path(const asio::ip::udp::endpoint& remote) const
     return make_quic_path(path_local_, remote, path_interface_index_);
 }
 
-void http3_session::register_connection_id(const ngtcp2_cid& cid) {
+void http3_session::register_connection_id(const quic_cid& cid) {
     const auto key = http3_cid_key::from(cid);
     connection_ids_.push_back(key);
     if (!endpoint_.register_connection_id(key, *this)) {
@@ -476,21 +459,21 @@ void http3_session::unregister_connection_ids() noexcept {
 
 bool http3_session::new_connection_id(quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t size, void* user_data) noexcept {
     auto& self = *static_cast<http3_session*>(user_data);
-    if (size != http3_connection_id_length) {
+    if (size != quic_routed_cid_bytes) {
         return false;
     }
-    ngtcp2_cid raw_cid{};
-    http3_quic_stateless_reset_token reset_token{};
     try {
         for (int attempt = 0; attempt < 4; ++attempt) {
-            if (!make_http3_connection_id(self.endpoint_.secret(), self.services_.placement_.worker_index_, raw_cid) || !make_http3_stateless_reset_token(self.endpoint_.secret(), raw_cid, reset_token)) {
+            const auto minted = make_routed_quic_cid(self.endpoint_.secret(), self.services_.placement_.worker_index_);
+            const auto reset_token = minted ? make_quic_stateless_reset_token(self.endpoint_.secret(), minted->bytes()) : std::nullopt;
+            if (!reset_token) {
                 return false;
             }
-            const auto key = http3_cid_key::from(raw_cid);
+            const auto key = http3_cid_key::from(*minted);
             self.connection_ids_.push_back(key);
             if (self.endpoint_.register_connection_id(key, self)) {
-                cid = to_quic_cid(raw_cid);
-                token = reset_token;
+                cid = *minted;
+                token = *reset_token;
                 return true;
             }
             self.connection_ids_.pop_back();
@@ -653,10 +636,10 @@ void http3_session::start_application() {
     }
     std::optional<std::string_view> client_subject;
     if (endpoint_.session_config().tls()->client_certificates_.has_value()) {
-        client_subject = extract_tls_client_certificate(tls_.get(), client_certificate_);
+        client_subject = extract_tls_client_certificate(&tls_.native(), client_certificate_);
     }
-    served_certificate_.emplace(SSL_get_certificate(tls_.get()));
-    base_services_.emplace(services_.capabilities_.make_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(*tls_), tls_server_name(*tls_)), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(inbound_buffers_).with_request_stream(endpoint_.session_config().request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
+    served_certificate_.emplace(SSL_get_certificate(&tls_.native()));
+    base_services_.emplace(services_.capabilities_.make_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(tls_.native()), tls_server_name(tls_.native())), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(inbound_buffers_).with_request_stream(endpoint_.session_config().request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
     base_services_->bind_routes(services_.routes_);
     set_inactivity_phase();
     if (drain_begun_) {

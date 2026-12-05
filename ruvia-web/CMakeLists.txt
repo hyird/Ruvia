@@ -71,6 +71,7 @@ if(RUVIA_ENABLE_HTTP3)
     list(APPEND ruvia_web_sources
         src/http3_client.cpp
         src/http3_endpoint.cpp
+        src/http3_quic_tls.cpp
         src/http3_session.cpp
     )
 endif()
@@ -108,6 +109,7 @@ set(ruvia_web_headers
     include/ruvia/controller.h
     include/ruvia/crypto.h
     include/ruvia/dns_resolver.h
+    include/ruvia/duplex_byte_transport.h
     include/ruvia/env.h
     include/ruvia/http_client.h
     include/ruvia/http_client_types.h
@@ -135,8 +137,15 @@ set(ruvia_web_headers
     include/ruvia/tls_config.h
     include/ruvia/web_worker.h
     include/ruvia/websocket.h
+    include/ruvia/websocket_session.h
     include/ruvia/worker_capability.h
     include/ruvia/worker_services.h
 )
+if(RUVIA_ENABLE_HTTP3)
+    list(APPEND ruvia_web_headers
+        include/ruvia/http3_quic_tls.h
+        include/ruvia/quic_connection_id.h
+    )
+endif()
 ruvia_install_public_headers(web ${ruvia_web_headers})
 

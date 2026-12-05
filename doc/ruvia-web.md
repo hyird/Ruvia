@@ -8,11 +8,11 @@
 - [2. 最短接入](#web-quickstart)
 - [3. 生命周期、线程与错误模型](#web-lifecycle)
 - [4. 应用与 Worker 运行时](#web-runtime)：`"ruvia/app.h"`、`"ruvia/env.h"`、`"ruvia/web_worker.h"`、`"ruvia/worker_services.h"`、`"ruvia/worker_capability.h"`
-- [5. 服务器、监听、TLS、端点桥接与入站预算](#web-server)：`"ruvia/http_server.h"`、`"ruvia/connection_transport.h"`、`"ruvia/server_connection.h"`、`"ruvia/server_observation.h"`、`"ruvia/tls_config.h"`、`"ruvia/tls_certificate_store.h"`、`"ruvia/asio_ip_endpoint.h"`、`"ruvia/inbound_buffer.h"`、`"ruvia/tls_client_hello.h"`
+- [5. 服务器、监听、TLS、端点桥接与入站预算](#web-server)：`"ruvia/http_server.h"`、`"ruvia/connection_transport.h"`、`"ruvia/server_connection.h"`、`"ruvia/server_observation.h"`、`"ruvia/tls_config.h"`、`"ruvia/tls_certificate_store.h"`、`"ruvia/asio_ip_endpoint.h"`、`"ruvia/inbound_buffer.h"`、`"ruvia/tls_client_hello.h"`、`"ruvia/http3_quic_tls.h"`、`"ruvia/quic_connection_id.h"`
 - [6. 路由与控制器](#web-routing)：`"ruvia/controller.h"`、`"ruvia/router.h"`
 - [7. 请求上下文、响应与 HTTP 错误](#web-context)：`"ruvia/context.h"`、`"ruvia/http_error.h"`
 - [8. 中间件、安全、限流与会话](#web-middleware)：`"ruvia/middleware.h"`、`"ruvia/security_middleware.h"`、`"ruvia/rate_limiting.h"`、`"ruvia/session.h"`
-- [9. 请求流、流式响应、WebSocket 与隧道](#web-streaming)：`"ruvia/request_stream.h"`、`"ruvia/streaming.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`
+- [9. 请求流、流式响应、WebSocket 与隧道](#web-streaming)：`"ruvia/request_stream.h"`、`"ruvia/streaming.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/duplex_byte_transport.h"`、`"ruvia/websocket_session.h"`
 - [10. 静态文件](#web-static)：`"ruvia/static_root.h"`
 - [11. 出站客户端与异步拨号](#web-client)：`"ruvia/client_transport_config.h"`、`"ruvia/http_client_types.h"`、`"ruvia/http_client.h"`、`"ruvia/tcp_client.h"`、`"ruvia/dns_resolver.h"`、`"ruvia/client_tls.h"`、`"ruvia/client_tcp_transport.h"`
 - [12. 请求模型绑定与校验中间件](#web-model)：`"ruvia/model_binding.h"`
@@ -29,7 +29,7 @@
 ## 1. 定位、Target 与公开头
 
 - **定位**：`ruvia::web` 是 Ruvia 的纯 Web 应用框架与异步 I/O 驱动层：服务器与监听、路由与控制器、中间件、声明式请求绑定、静态文件、限流、会话抽象、TLS / QUIC、出站 HTTP / TCP 客户端、JWT 与密码学原语；**零数据库 / Redis 依赖与零 DB / Redis 条件宏**（数据访问层独立位于可选 target [`ruvia::db`](ruvia-db.md)）。
-- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（39 个）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
+- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（43 个）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
 - **命名空间**：全部公开符号位于 `namespace ruvia`；`detail` 命名空间与 `RUVIA_DETAIL_*` 宏不是公开契约。
 
 <a id="web-cmake"></a>
@@ -43,9 +43,9 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 
 | CMake 选项 | 默认值 | `ruvia::web` 新增内容 | Web 追加的依赖 |
 | --- | --- | --- | --- |
-| `RUVIA_BUILD_WEB` | `ON` | 全部 39 个公开安装头；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
+| `RUVIA_BUILD_WEB` | `ON` | 41 个无条件公开安装头；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
 | `RUVIA_ENABLE_HTTP2` | `ON` | 头内 `RUVIA_ENABLE_HTTP2` 段（HTTP/2 服务端会话、客户端、观测类型） | — |
-| `RUVIA_ENABLE_HTTP3` | `ON` | 头内 `RUVIA_ENABLE_HTTP3` 段（HTTP/3 / QUIC 监听、客户端、观测类型）；与 `RUVIA_ENABLE_HTTP2` 相互独立 | `ngtcp2` OpenSSL QUIC crypto |
+| `RUVIA_ENABLE_HTTP3` | `ON` | 头内 `RUVIA_ENABLE_HTTP3` 段（HTTP/3 / QUIC 监听、客户端、观测类型）与 2 个 QUIC 公开头（`"ruvia/http3_quic_tls.h"`、`"ruvia/quic_connection_id.h"`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 | `ngtcp2` OpenSSL QUIC crypto |
 
 - **编译宏**：`ruvia::web` 继承的 PUBLIC 编译定义与选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。
 - **门槛单一来源**：安装头集合由 [`ruvia-web/CMakeLists.txt`](../ruvia-web/CMakeLists.txt) 的 `ruvia_install_public_headers(web ...)` 显式列出；未启用功能既不编译源码也不安装对应头。
@@ -54,7 +54,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 
 <a id="web-headers"></a>
 
-### 1.2 公开头索引（39 个）
+### 1.2 公开头索引（43 个）
 
 | 公开头（`ruvia-web/include/ruvia/`） | 章节 | 门槛 | 主题 |
 | --- | --- | --- | --- |
@@ -72,6 +72,8 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/asio_ip_endpoint.h"` | [5.7](#api-asio-ip-endpoint-h) | — | `ip_address` / `ip_endpoint` 与 Asio 端点桥接、IP 字面量严格解析与 `close_socket` |
 | `"ruvia/inbound_buffer.h"` | [5.8](#api-inbound-buffer-h) | — | Worker 级与连接级两级实时入站缓冲预算与 RAII 预留 |
 | `"ruvia/tls_client_hello.h"` | [5.9](#api-tls-client-hello-h) | — | TLS ClientHello 握手解析与 JA3 / JA4 / PeetPrint 指纹 |
+| `"ruvia/http3_quic_tls.h"` | [5.10](#api-http3-quic-tls-h) | `RUVIA_ENABLE_HTTP3` | QUIC-TLS 适配器：HTTP/3 的 TLS 上下文、单连接 TLS 会话与 ngtcp2 密码学回调 |
+| `"ruvia/quic_connection_id.h"` | [5.11](#api-quic-connection-id-h) | `RUVIA_ENABLE_HTTP3` | 按 worker 自路由的 QUIC 连接 ID 与无状态重置令牌 |
 | `"ruvia/controller.h"` | [6.1](#api-controller-h) | — | 控制器与路由宏、分发配置（含链式 `.install(...)`） |
 | `"ruvia/router.h"` | [6.2](#api-router-h) | — | 显式路由组合与控制器挂载 |
 | `"ruvia/context.h"` | [7.1](#api-context-h) | — | 请求上下文、请求 / 响应门面（零模型编解码头传染） |
@@ -84,6 +86,8 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/streaming.h"` | [9.2](#api-streaming-h) | — | 流式请求体、流式响应、SSE |
 | `"ruvia/websocket.h"` | [9.3](#api-websocket-h) | — | WebSocket 会话 |
 | `"ruvia/http_tunnel.h"` | [9.4](#api-http-tunnel-h) | — | `CONNECT` / `CONNECT-UDP` 隧道 |
+| `"ruvia/duplex_byte_transport.h"` | [9.5](#api-duplex-byte-transport-h) | — | WebSocket 与隧道会话之下的全双工字节传输契约、Asio 流与协程传输适配器 |
+| `"ruvia/websocket_session.h"` | [9.6](#api-websocket-session-h) | — | 任意字节传输上的 WebSocket 会话驱动（读写通道、心跳、关闭握手与收尾） |
 | `"ruvia/static_root.h"` | [10.1](#api-static-root-h) | — | 静态文件快照、直接索引查询与独立 `document_root_publisher` |
 | `"ruvia/client_transport_config.h"` | [11.1](#api-client-transport-config-h) | — | 出站传输 / TLS 配置（含内存 CA PEM） |
 | `"ruvia/http_client_types.h"` | [11.2](#api-http-client-types-h) | — | HTTP 客户端值类型与配置 |
@@ -1400,6 +1404,57 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 | `struct tls_client_hello_fingerprints final` | 聚合 `ja3_`、`ja3_raw_`、`ja4_`、`peetprint_`、`peetprint_hash_` |
 | `class tls_client_hello final` | 提供 `legacy_version()`、`version()`，左值借用视图（`cipher_suites()`、`extensions()`、`supported_groups()`、`ec_point_formats()`、`alpn()`、`signature_algorithms()`、`supported_versions()`、`server_name()`，右值重载 `= delete`）与对应右值提取 `take_*() &&`，以及 `ja3_raw()`、`ja3()`、`ja4(bool quic = false)`、`peetprint()`、`peetprint_hash()`、`fingerprints(bool quic = false)` |
 | `[[nodiscard]] std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message)`<br>`[[nodiscard]] std::optional<tls_client_hello> parse_tls_client_hello(std::string_view message)` | 解析完整 ClientHello；长度不符、类型不符或字段越界返回 `std::nullopt` |
+
+<a id="api-http3-quic-tls-h"></a>
+
+### 5.10 `"ruvia/http3_quic_tls.h"` —— QUIC-TLS 适配器
+
+源码：[../ruvia-web/include/ruvia/http3_quic_tls.h](../ruvia-web/include/ruvia/http3_quic_tls.h)
+
+仅 `RUVIA_ENABLE_HTTP3`。经 `ngtcp2_crypto_ossl` 把 OpenSSL 接到 [`http3_quic_connection`](ruvia-http.md#api-http3-quic-connection-h)（RFC 9001），供自建 QUIC 驱动按需组合；内置 HTTP/3 监听与 HTTP 客户端走同一组函数。
+
+| 阶段 | 服务端 | 客户端 |
+| --- | --- | --- |
+| 启动期 `SSL_CTX` | 证书等身份自行安装（如 `tls_certificate::install`），再 `configure_http3_server_tls_context` | `configure_http3_client_tls_context` |
+| 每连接 TLS 会话 | `http3_quic_tls_session::server(context)` | `http3_quic_tls_session::client(context, server_name)` |
+| 建连 | `configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks` | `configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks` |
+| 首个数据报前 | `bind(connection)`，再 `bind_server_resumption(...)` | `bind(connection)` |
+
+| 符号 / 声明 | 说明 |
+| --- | --- |
+| `void install_http3_quic_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;`<br>`void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;` | 符合 `http3_quic_configure_crypto_callbacks_type`：安装包保护、密钥更新、Retry 完整性与 CSPRNG 回调 |
+| `void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_config_storage& config);` | 仅启动期：应用 [`configure_client_tls_context`](#api-client-tls-h) 并限定 TLS 1.3（RFC 9001 §4.2）；会话缓存与票据存储归调用方。QUIC TLS 后端初始化或 OpenSSL 拒绝版本范围时抛 `std::runtime_error` |
+| `void configure_http3_server_tls_context(ssl_ctx_st& context, bool early_data);` | 仅启动期：限定 TLS 1.3 与 ALPN 仅 `h3`（报价无 `h3` 则握手失败，RFC 9114 §3.1、RFC 9001 §8.1），每张会话票据绑定签发会话的恢复上下文，故该上下文的每个会话须调用 `bind_server_resumption`。`early_data` 接受 0-RTT 并关闭 OpenSSL 单进程防重放缓存，重放由调用方约束（如 RFC 8470）。证书、客户端校验、SNI 与票据密钥归调用方。失败抛 `std::runtime_error` |
+| `class http3_quic_tls_session final` | 单连接 TLS 侧：`SSL`、`ngtcp2_crypto_ossl` 上下文与适配器连接引用。仅可移动（`noexcept`），被引用的状态块地址稳定；已绑定连接须先于会话销毁或不再使用 |
+| `[[nodiscard]] static http3_quic_tls_session client(ssl_ctx_st& context, std::string_view server_name);` | 按 [`prepare_client_tls_stream`](#api-client-tls-h) 设置 SNI（IP 字面量除外）、SAN 主机名 / IP 校验与 ALPN `h3`。准备失败抛携 `client_tls_setup_error` 码的 `std::system_error`，OpenSSL 或适配器失败抛 `std::runtime_error` |
+| `[[nodiscard]] static http3_quic_tls_session server(ssl_ctx_st& context);` | 服务端会话；OpenSSL 或适配器失败抛 `std::runtime_error` |
+| `[[nodiscard]] ssl_st& native() & noexcept;`<br>`[[nodiscard]] const ssl_st& native() const& noexcept;` | 借用 `SSL`（ex_data、恢复会话、早期数据、握手结果），有效至会话销毁或被移出；右值重载 `= delete` |
+| `void bind(http3_quic_connection& connection) noexcept;` | 设定受保护连接（`set_tls_session` 与适配器连接引用）；绑定期间连接地址不变，再次调用即替换 |
+| `void bind_server_resumption(std::uint32_t version, const http3_connection_options& options, bool early_data);` | 仅服务端，`bind` 之后、首个数据报前：把本会话签发与接受的票据绑定到 `version`、`options` 的 SETTINGS、所记传输参数与 `early_data`，限值变化的旧票据不恢复 0-RTT（RFC 9001 §4.6.1、RFC 9114 §7.2.8），并启停本会话 0-RTT。客户端或未绑定会话抛 `std::logic_error`，编码或 OpenSSL 失败抛 `std::runtime_error` |
+| `[[nodiscard]] static http3_quic_connection* bound_connection(const ssl_st& tls) noexcept;` | 供只收到 `SSL` 的 OpenSSL 回调（如新会话回调）取回已绑定连接，未绑定为空；`tls` 须属于某个 `http3_quic_tls_session` |
+
+<a id="api-quic-connection-id-h"></a>
+
+### 5.11 `"ruvia/quic_connection_id.h"` —— 自路由连接 ID 与无状态重置令牌
+
+源码：[../ruvia-web/include/ruvia/quic_connection_id.h](../ruvia-web/include/ruvia/quic_connection_id.h)
+
+仅 `RUVIA_ENABLE_HTTP3`。服务端自选连接 ID（RFC 9000 §5.1）自带所属 worker，且不在线面暴露可关联的固定前缀（RFC 9000 §9.5）：同一连接的兄弟 ID 无共同字节，客户端自选 ID 仅以 2^-16 概率通过标签校验。全部函数只依赖密钥与入参，共享同一密钥的 worker 或进程路由与重置结果一致；内置 HTTP/3 监听与 Linux `SO_ATTACH_REUSEPORT_CBPF` 选择器使用同一方案。
+
+| 字节 | 内容 |
+| --- | --- |
+| 0..1 | 所属 worker 索引异或掩码（大端） |
+| 2..3 | 对 worker 索引与随机字节的 16 位键控标签 |
+| 4..19 | 16 字节 CSPRNG 随机数 |
+
+| 符号 / 声明 | 说明 |
+| --- | --- |
+| `inline constexpr std::size_t quic_routed_cid_bytes = 20;` | 自路由连接 ID 长度 |
+| `using quic_endpoint_secret = std::array<std::byte, 32>;` | 端点密钥：以 [`fill_random_bytes`](#api-crypto-h) 生成一次，服务该端点的全部 worker 共享并保密 |
+| `[[nodiscard]] std::optional<quic_cid> make_routed_quic_cid(const quic_endpoint_secret& secret, std::size_t worker_index) noexcept;` | 签发归 `worker_index` 的新 ID；`worker_index` 超过 65535 或 CSPRNG 失败返回 `std::nullopt` |
+| `[[nodiscard]] std::optional<std::size_t> routed_quic_cid_owner(const quic_endpoint_secret& secret, byte_view cid, std::size_t worker_count) noexcept;` | 目的 ID 指向的 worker；非该密钥签发（长度或标签不符）或不小于 `worker_count` 时返回 `std::nullopt` |
+| `[[nodiscard]] std::size_t quic_initial_worker(const quic_endpoint_secret& secret, byte_view cid, std::size_t worker_count) noexcept;` | 以密钥对客户端首个 Initial 的自选目的 ID 做键控哈希选出 worker（`worker_count` 须为正）：重传落到同一 worker 且无需逐连接状态，不知密钥者无法选择 worker |
+| `[[nodiscard]] std::optional<http3_quic_stateless_reset_token> make_quic_stateless_reset_token(const quic_endpoint_secret& secret, byte_view cid) noexcept;` | 由密钥派生 `cid` 的无状态重置令牌（RFC 9000 §10.3.2）；`cid` 超过 `quic_max_cid_bytes` 或派生失败返回 `std::nullopt` |
 
 ---
 
@@ -2719,6 +2774,7 @@ ruvia::task<void> stream_events(ruvia::context& c) {
 #### 9.3.1 定位要点
 
 - **两种角色一个类型**：服务端路由（`c.websocket()`）、`request_stream::accept_websocket()` 与客户端 `http_client_websocket_request::connect()`（见 [`"ruvia/http_client.h"`](#api-http-client-h)）都交付 `websocket`；服务端会话借用请求寿命，客户端返回拥有型句柄。
+- **自组合会话**：两种角色都在握手完成后经同一 [`websocket_session`](#api-websocket-session-h) 建立会话；下游可在自有传输上完成握手后用它驱动同一套帧、心跳与关闭逻辑。
 - **协议承载**：服务端支持 HTTP/1.1 `Upgrade: websocket`、HTTP/2 扩展 CONNECT（RFC 8441）与 HTTP/3 扩展 CONNECT（RFC 9220），路由代码统一。
 - **升级寿命**：服务端 WebSocket / CONNECT 的提交回调与会话由同一升级协程持有；异常上抛前先完成已建立会话的关闭与回收。
 - **握手写出**：HTTP/1.1 直接散写协议计划的稳定首部切片，不额外拼接完整首部；需要 `100 Continue` 时先于 `101` 写出。
@@ -2937,6 +2993,13 @@ ruvia::task<void> handle_udp(ruvia::context& c) {
 | `peer_transport_fin_timeout_` | `timeout_duration` | `5000` | 处理器返回后写出本端 FIN 并排空对端输入的时限；处理器自行半关闭后继续读取不受此时限约束 |
 | `datagrams_` | `bool` | `{}`（`false`） | 为升级协议隧道声明 HTTP Datagram 语义：2xx 携带 `Capsule-Protocol: ?1`（RFC 9297 §3.4），处理器可用 `datagrams()`、`udp()`、`capsules()`；CONNECT-UDP 自动启用；普通 CONNECT 拒绝 |
 
+`struct http_tunnel_input final`：隧道读通道的一份传输输入，由 [`duplex_byte_transport::read_datagram()`](#api-duplex-byte-transport-h) 交付。
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `bytes_` | `std::string` | `{}` | 输入字节；数据报不含 HTTP/3 Quarter Stream ID，但保留协议自己的 Context ID |
+| `datagram_` | `bool` | `{}`（`false`） | 是否为原生数据报（否则为可靠流字节） |
+
 #### 9.4.4 `class http_tunnel final`
 
 无公开构造。
@@ -3036,6 +3099,123 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 | `task<void> finish(operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `void abort() & noexcept` | 中止通道 |
 | `void abort() && = delete` | 禁止对临时对象调用：该操作只对仍被持有的对象有意义 |
+
+<a id="api-duplex-byte-transport-h"></a>
+
+### 9.5 `"ruvia/duplex_byte_transport.h"` —— 全双工字节传输契约
+
+源码：[../ruvia-web/include/ruvia/duplex_byte_transport.h](../ruvia-web/include/ruvia/duplex_byte_transport.h)
+
+#### 9.5.1 定位要点
+
+- **会话的唯一 I/O 边界**：[`websocket_session`](#api-websocket-session-h) 与服务端 CONNECT 隧道只经 `duplex_byte_transport` 读写字节；服务端 HTTP/1.1 套接字、HTTP/2 / HTTP/3 流与客户端隧道都是它的适配器。
+- **两种边界**：`traits().native_stream_` 为真时会话直接发起 Asio `async_read_some` 与 gather write（不分配包装协程帧），否则调用协程边界 `read_more()` / `write_bytes()`；调用未选中的边界或未声明的数据报边界即 `std::terminate()`。
+- **接入方式**：Asio 流（如 `asio::ip::tcp::socket`、`asio::ssl::stream<asio::ip::tcp::socket>`）由 `native_duplex_byte_transport` 借用；满足 `task_duplex_transport` 的协程传输由 `task_duplex_byte_transport` 拥有；`duplex_byte_transport_adapter<T>` 按类型选择；其他传输可直接派生。
+- **并发**：会话同一时刻最多发起一个读取与一个写入，均在所属 worker 上。
+
+#### 9.5.2 值类型
+
+| 声明 | 说明 |
+| --- | --- |
+| `enum class http_stream_end : std::uint8_t { keep_open, end }` | 写入后是否结束发送方向（TCP FIN、TLS close_notify、HTTP/2 / HTTP/3 `END_STREAM`） |
+| `enum class duplex_write_borrow_policy : std::uint8_t { always, above_retained_threshold, never }` | WebSocket 未压缩负载的写出方式：原位聚合写出（`always`）、仅超过会话保留输出缓冲时原位写出（`above_retained_threshold`，TLS 流把小帧连同帧头加密为一条记录）、一律复制进协议输出缓冲（`never`） |
+| `struct duplex_byte_transport_traits final` | `native_stream_`（`bool`，默认 `false`）选择原生边界；`write_borrow_policy_`（默认 `always`）；`supports_datagrams_`（`bool`，默认 `false`）表示 `read_datagram()` / `write_datagram()` 承载原生 HTTP/3 数据报 |
+| `struct duplex_io_completion final` | 原生边界的非拥有 Asio 完成处理器：`void* state_`、`void (*complete_)(void*, std::error_code, std::size_t)`、`void operator()(std::error_code error, std::size_t bytes) const`；不分配包装帧，须恰好调用一次 |
+| `struct duplex_read_check final` | 一次挂起读取的中断探针：`void* context_`、`void (*check_)(void*)`、`void operator()() const`；传输在经 `slot` 取消读取后与每次开始等待前调用，会话放弃该读取时抛出；默认值从不抛出 |
+
+#### 9.5.3 `class duplex_byte_transport`
+
+| 声明 | 说明 |
+| --- | --- |
+| `virtual ~duplex_byte_transport() = default` | 虚析构 |
+| `duplex_byte_transport_traits traits() const noexcept` | 构造时固定的边界特性 |
+| `virtual void start_read_some(std::span<char> buffer, asio::cancellation_slot slot, duplex_io_completion completion)` | 原生边界：向 `buffer` 发起一次绑定 `slot` 的 `async_read_some` |
+| `virtual void start_write_buffers(std::array<asio::const_buffer, 2> buffers, duplex_io_completion completion)` | 原生边界：完整 gather 写出两段缓冲 |
+| `virtual task<bool> read_more(http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation)` | 协程边界：至少追加一个字节返回 `true`，输入结束返回 `false`，失败抛异常；`slot` 发出取消即结束等待并调用 `check`；`reservation` 非空时先计费再扩容 `buffer`（[`http_io_buffer`](ruvia-http.md#api-http-io-buffer-h)、[`inbound_buffer_reservation`](#api-inbound-buffer-h)） |
+| `virtual task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end)` | 协程边界：写完 `bytes`（借用至操作完成），`end` 为 `http_stream_end::end` 时随后结束发送方向；传输错误以返回值报告 |
+| `virtual task<std::optional<http_tunnel_input>> read_datagram(duplex_read_check check, asio::cancellation_slot slot)` | 原生 HTTP/3 数据报读取，`nullopt` 为输入结束（`http_tunnel_input` 见 [`"ruvia/http_tunnel.h"`](#api-http-tunnel-h)） |
+| `virtual task<bool> write_datagram(std::string_view bytes)` | 原生 HTTP/3 数据报写出 |
+| `virtual void abort(bool malformed = false) noexcept = 0` | 唤醒在途 I/O 并关闭传输；`malformed` 表示收到的隧道数据畸形（RFC 9297 §3.3），多路复用流以流错误代替普通重置 |
+| `virtual void on_eof_before_close() const` | 输入在对端 WebSocket Close 之前结束时调用；可抛传输自有错误代替 `read()` 返回 `nullopt`；默认无操作 |
+| `explicit constexpr duplex_byte_transport(duplex_byte_transport_traits traits) noexcept` | 受保护：派生类固定边界特性 |
+| `duplex_byte_transport(const duplex_byte_transport&) = delete`<br>`duplex_byte_transport& operator=(const duplex_byte_transport&) = delete` | 受保护删除：会话借用传输地址 |
+
+#### 9.5.4 概念与适配器
+
+| 声明 | 说明 |
+| --- | --- |
+| `template <typename stream_type> concept asio_duplex_stream` | 具备 `get_executor()`，且 `lowest_layer()` 可 `cancel(std::error_code&)`、`shutdown(asio::socket_base::shutdown_both, std::error_code&)`、`close(std::error_code&)` 的 Asio 流 |
+| `template <typename transport_type> concept task_duplex_transport` | 可移动构造；`write_bytes(std::string_view, http_stream_end)` 返回 `task<std::error_code>`；`abort()` 为 `noexcept`；`read_more(http_io_buffer&, duplex_read_check, asio::cancellation_slot, inbound_buffer_reservation*)` 或省略预留参数的同名函数返回 `task<bool>`。可选成员：`abort(bool malformed)`、`read_datagram()` / `write_datagram()`、`on_eof_before_close() const`、`static constexpr duplex_write_borrow_policy write_borrow_policy`（缺省 `always`） |
+| `template <asio_duplex_stream stream_type> class native_duplex_byte_transport final : public duplex_byte_transport` | 借用 Asio 流（须长于适配器），无协程帧与协议状态：`explicit native_duplex_byte_transport(stream_type& stream) noexcept`；带 `next_layer()` 的流取 `above_retained_threshold`；`abort()` 取消、双向关闭并关闭最底层套接字，不发 TLS close_notify；`stream_type& underlying() & noexcept`（右值重载 `= delete`） |
+| `template <task_duplex_transport transport_type> class task_duplex_byte_transport final : public duplex_byte_transport` | 拥有协程传输并逐调用转发，不加包装帧：`explicit task_duplex_byte_transport(transport_type transport) noexcept(std::is_nothrow_move_constructible_v<transport_type>)`；`transport_type& underlying() & noexcept`（右值重载 `= delete`） |
+| `template <typename stream_type> using duplex_byte_transport_adapter` | 满足 `asio_duplex_stream` 取 `native_duplex_byte_transport<stream_type>`，否则取 `task_duplex_byte_transport<stream_type>` |
+
+<a id="api-websocket-session-h"></a>
+
+### 9.6 `"ruvia/websocket_session.h"` —— 自带传输的 WebSocket 会话
+
+源码：[../ruvia-web/include/ruvia/websocket_session.h](../ruvia-web/include/ruvia/websocket_session.h)
+
+#### 9.6.1 定位要点
+
+- **单一主链**：服务端路由、`accept_websocket()` 与 `http_client_websocket_request::connect()` 都在握手完成后经 `websocket_session` 建立会话；下游在自有传输上完成握手（如 [`"ruvia/websocket_handshake.h"`](ruvia-http.md#api-websocket-handshake-h)、[`"ruvia/websocket_client_handshake.h"`](ruvia-http.md#api-websocket-client-handshake-h)）后以同一会话驱动读写通道、控制帧、心跳与各超时。
+- **宿主地址固定**：会话借用 [`duplex_byte_transport`](#api-duplex-byte-transport-h)，不可复制或移动；`open()` 交付的 [`websocket`](#api-websocket-h) 借用会话，`join()` 完成后其操作抛 `std::logic_error`、访问器返回 `none` 与 `0`。
+- **异步收尾**：可先 `close()` 优雅关闭；`open()` 之后必须 `co_await join()` 再销毁会话，最后销毁传输。
+- **活性计时**：心跳与各超时由会话自身的 worker 定时器驱动，自 `open()` 起运行，活动按传输读写完成计（服务端路由改由连接扫描器驱动，写入停滞归服务器写超时）。
+- **传输结束**：关闭握手完成后 Asio 流仍归拥有者关闭（服务端先关闭 TCP，RFC 6455 §7.1.1）；协程传输由会话经 `write_bytes(..., http_stream_end::end)` 结束发送方向。
+- **worker 亲和**：构造、使用与销毁都在构造时给定的 worker 上。
+
+#### 9.6.2 使用指引
+
+```cpp
+// 握手已在 socket 上完成；pending 为握手读过头的帧字节。
+ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, ruvia::websocket_compression negotiated) {
+    ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+    ruvia::websocket_session session(transport, ruvia::worker_ref::current(), {
+        .protocol_ = {.compression_ = negotiated},  // role_ 默认 server
+        .initial_bytes_ = pending,
+    });
+    auto ws = session.open();
+    std::exception_ptr failure;
+    try {
+        while (auto message = co_await ws.read()) {
+            co_await ws.send(std::move(*message));
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await session.join();
+    socket.close();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+```
+
+#### 9.6.3 `struct websocket_session_options final`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `protocol_` | [`websocket_connection_options`](ruvia-http.md#api-websocket-connection-h) | `{}` | 角色、协商的 `permessage-deflate` 参数与消息上限；客户端未设 `mask_key_generator_` 时以 CSPRNG 掩码（RFC 6455 §5.3）；设置 `inbound_` 时替换 `receive_storage_` |
+| `subprotocol_` | `std::string` | `{}` | 握手选中的子协议，未选中为空 |
+| `lifecycle_` | `websocket_lifecycle_options` | `{}` | 与路由相同的校验与规范化（未设 Pong 时限取 Ping 间隔）；非法值抛 `std::invalid_argument` |
+| `initial_bytes_` | `std::string_view` | `{}` | 握手读过 HTTP 头部的帧字节；构造返回前复制 |
+| `inbound_` | `inbound_buffer_account*` | `nullptr` | 读缓冲、分片重组与解压输出计入该账户，超限的读取抛 `std::bad_alloc`；空指针不计费 |
+
+#### 9.6.4 `class websocket_session final`
+
+| 声明 | 说明 |
+| --- | --- |
+| `websocket_session(duplex_byte_transport& transport, const worker_ref& worker, websocket_session_options options)` | 借用 `transport`；不在 `worker` 上调用抛 `std::logic_error` 且不触碰传输，其他失败（如非法选项的 `std::invalid_argument`）先中止传输再抛出 |
+| `websocket_session(const websocket_session&) = delete` | 禁止复制：在途 I/O 与交付的 `websocket` 借用会话地址 |
+| `websocket_session& operator=(const websocket_session&) = delete` | 禁止复制赋值：同上 |
+| `~websocket_session()` | 已 `open()` 的会话须先完成 `join()` |
+| `websocket open() &` | 交付借用本会话的 `websocket` 并启动活性计时；再次调用抛 `std::logic_error` |
+| `websocket open() && = delete` | 禁止在临时对象上调用：返回的句柄借用本对象，临时对象销毁后悬垂 |
+| `task<void> close(websocket_close_options options = {}) &` | 优雅关闭：未发过 Close 且会话未结束时以 `options` 发送 Close，再在关闭握手时限内等待对端 Close；返回前拥有关闭原因；异常同 `websocket::close()`，`websocket` 输出操作进行中抛 `std::logic_error` |
+| `task<void> close(websocket_close_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
+| `task<void> join() &` | 中止仍打开的会话的传输，等待全部 `websocket` 操作与心跳写出结束，随后重抛无人观察的心跳写出失败；已完成关闭握手的传输留给拥有者 |
+| `task<void> join() && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 
 ---
 

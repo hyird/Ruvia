@@ -48,7 +48,7 @@
 #include "server_options.h"
 #include "tls.h"
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http3_quic_tls.h"
 #endif
 
 namespace ruvia {
@@ -338,31 +338,6 @@ int tls_session_ticket_key_set::protect_ticket(SSL* ssl, unsigned char* key_name
 
 namespace {
 
-int quic_resumption_context_index() noexcept {
-    static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-    return index;
-}
-
-int generate_quic_ticket(SSL* ssl, void*) noexcept {
-    const auto* context = static_cast<const std::array<unsigned char, 32>*>(SSL_get_ex_data(ssl, quic_resumption_context_index()));
-    return context != nullptr && SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), context->data(), context->size()) == 1;
-}
-
-SSL_TICKET_RETURN decrypt_quic_ticket(SSL* ssl, SSL_SESSION* ticket, const unsigned char*, std::size_t, SSL_TICKET_STATUS status, void*) noexcept {
-    if (status != SSL_TICKET_SUCCESS && status != SSL_TICKET_SUCCESS_RENEW) {
-        return SSL_TICKET_RETURN_IGNORE_RENEW;
-    }
-    const auto* context = static_cast<const std::array<unsigned char, 32>*>(SSL_get_ex_data(ssl, quic_resumption_context_index()));
-    void* remembered = nullptr;
-    std::size_t remembered_size = 0;
-    // RFC 9001 §4.6.1 and RFC 9114 §7.2.8: changed transport limits or
-    // SETTINGS require a fresh handshake, not acceptance of stale 0-RTT.
-    if (context == nullptr || SSL_SESSION_get0_ticket_appdata(ticket, &remembered, &remembered_size) != 1 || !constant_time_bytes_equal(std::string_view(static_cast<const char*>(remembered), remembered_size), std::string_view(reinterpret_cast<const char*>(context->data()), context->size()))) {
-        return SSL_TICKET_RETURN_IGNORE_RENEW;
-    }
-    return status == SSL_TICKET_SUCCESS ? SSL_TICKET_RETURN_USE : SSL_TICKET_RETURN_USE_RENEW;
-}
-
 int client_hello_observation_index() noexcept {
     static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
     return index;
@@ -437,13 +412,6 @@ int select_tcp_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out
         '.',
         '0',
     };
-    return select_server_alpn(protocols, out, out_length, in, in_length);
-}
-
-// RFC 9114 §3.1: an HTTP/3 connection negotiates "h3", and RFC 9001 §8.1
-// requires the handshake to fail when ALPN agrees on nothing.
-int select_quic_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
-    static constexpr unsigned char protocols[] = {2, 'h', '3'};
     return select_server_alpn(protocols, out, out_length, in, in_length);
 }
 
@@ -645,23 +613,12 @@ enum class tls_context_family : unsigned char {
 void configure_family(http_server_session_config& session, tls_context_family family, bool observe_client_hello) {
     const auto* tls = session.tls();
     const bool quic = family == tls_context_family::quic;
-    const bool early_data = quic && session.http3_->early_data_;
     auto& context_value = (quic ? session.quic_tls_context_ : session.tls_context_).emplace(asio::ssl::context::tls_server);
     auto* native = context_value.native_handle();
     if (quic) {
-        // RFC 9001 §4.2: QUIC requires TLS 1.3.
-        if (SSL_CTX_set_min_proto_version(native, TLS1_3_VERSION) != 1 || SSL_CTX_set_max_proto_version(native, TLS1_3_VERSION) != 1) {
-            throw std::runtime_error("failed to restrict the QUIC TLS context to TLS 1.3");
-        }
-        SSL_CTX_set_alpn_select_cb(native, select_quic_alpn_protocol, nullptr);
-        if (SSL_CTX_set_max_early_data(native, early_data ? UINT32_MAX : 0) != 1 || SSL_CTX_set_session_ticket_cb(native, generate_quic_ticket, decrypt_quic_ticket, nullptr) != 1) {
-            throw std::runtime_error("failed to configure QUIC session tickets");
-        }
-        if (early_data) {
-            // Ticket keys are shared across workers, not OpenSSL's local
-            // replay cache. RFC 8470 admission rejects unsafe early requests.
-            SSL_CTX_set_options(native, SSL_OP_NO_ANTI_REPLAY);
-        }
+#if defined(RUVIA_ENABLE_HTTP3)
+        configure_http3_server_tls_context(*native, session.http3_->early_data_);
+#endif
     } else {
         context_value.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::single_dh_use);
         apply_tls_protocol_policy(*native, tls->max_outgoing_records_);
@@ -690,32 +647,6 @@ void configure_family(http_server_session_config& session, tls_context_family fa
 
 }  // namespace
 
-#if defined(RUVIA_ENABLE_HTTP3)
-void configure_http3_server_tls_session(SSL& tls, const http3_quic_connection& connection, std::uint32_t version, const http3_connection_options& options, bool early_data, std::array<unsigned char, 32>& resumption_context) {
-    // Only remembered limits (RFC 9000 §7.4.1): connection IDs and reset
-    // tokens change for each connection and must not prevent legitimate
-    // ticket resumption.
-    std::array<std::byte, 256> parameters{};
-    const auto parameter_bytes = connection.encode_early_transport_parameters(parameters);
-    if (!parameter_bytes.has_value()) {
-        throw std::runtime_error("failed to encode QUIC early transport parameters");
-    }
-    const std::array<std::uint64_t, 7> values{version, options.max_field_section_size_, options.qpack_max_dtable_capacity_, options.qpack_blocked_streams_, static_cast<std::uint64_t>(options.enable_connect_protocol_), static_cast<std::uint64_t>(options.enable_h3_datagram_), static_cast<std::uint64_t>(early_data)};
-    std::array<unsigned char, values.size() * sizeof(std::uint64_t) + parameters.size()> encoded{};
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        for (std::size_t byte = 0; byte < sizeof(std::uint64_t); ++byte) {
-            encoded[i * sizeof(std::uint64_t) + byte] = static_cast<unsigned char>(values[i] >> (8 * (sizeof(std::uint64_t) - byte - 1)));
-        }
-    }
-    const auto encoded_size = values.size() * sizeof(std::uint64_t) + *parameter_bytes;
-    std::memcpy(encoded.data() + values.size() * sizeof(std::uint64_t), parameters.data(), *parameter_bytes);
-    const auto index = quic_resumption_context_index();
-    if (index < 0 || !compute_sha256(std::as_bytes(std::span<const unsigned char>(encoded.data(), encoded_size)), std::span<std::byte, sha256_digest_size>(reinterpret_cast<std::byte*>(resumption_context.data()), sha256_digest_size)) || SSL_set_ex_data(&tls, index, &resumption_context) != 1 || SSL_set_quic_tls_early_data_enabled(&tls, early_data ? 1 : 0) != 1) {
-        throw std::runtime_error("failed to bind QUIC TLS resumption settings");
-    }
-}
-#endif
-
 void configure_http_server_tls_contexts(http_server_session_config& session, bool observe_client_hello) {
     session.tls_context_.reset();
     session.quic_tls_context_.reset();
@@ -729,9 +660,11 @@ void configure_http_server_tls_contexts(http_server_session_config& session, boo
         throw std::runtime_error("failed to generate TLS session ticket keys");
     }
     configure_family(session, tls_context_family::tcp, observe_client_hello);
+#if defined(RUVIA_ENABLE_HTTP3)
     if (session.http3_.has_value()) {
         configure_family(session, tls_context_family::quic, observe_client_hello);
     }
+#endif
 }
 
 prepared_http_server_session prepare_http_server_session_config(const http_server_listener_definition& definition, bool observe_client_hello) {

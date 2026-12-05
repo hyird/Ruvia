@@ -25,11 +25,6 @@
 
 namespace ruvia {
 
-namespace detail {
-template <typename e_type>
-struct db_entity_access;
-}  // namespace detail
-
 enum class db_relation_kind : unsigned char { one_to_one,
     many_to_one,
     one_to_many,
@@ -427,14 +422,16 @@ struct is_db_relation<db_one_to_many<name, target_type, inverse>> : std::true_ty
 template <fixed_string name, typename target_type, typename mapping_type>
 struct is_db_relation<db_many_to_many<name, target_type, mapping_type>> : std::true_type {};
 
-namespace detail {
-
+// Owning SQL entity storage: three-state column values plus relation slots
+// (to-one target or entity_rows collection, each unset / null / loaded).
+// Members are db_column and SQL relation descriptors with unique names;
+// db_entity_base mixes it into an entity host.
 template <fixed_string table, typename... members_type>
 class db_entity_storage final {
     static_assert(((is_db_column<members_type>::value || is_db_relation<members_type>::value) && ...), "SQL entities require RUVIA_DB_COLUMN or SQL relation descriptors");
-    using columns_tuple_type = tuple_filter_t<is_db_column, members_type...>;
-    using relations_tuple_type = tuple_filter_t<is_db_relation, members_type...>;
-    static_assert(unique_entity_columns<members_type...>(), "duplicate database entity member name");
+    using columns_tuple_type = detail::tuple_filter_t<is_db_column, members_type...>;
+    using relations_tuple_type = detail::tuple_filter_t<is_db_relation, members_type...>;
+    static_assert(detail::unique_entity_columns<members_type...>(), "duplicate database entity member name");
     static consteval std::size_t count_lifecycle_columns(auto predicate) noexcept {
         return [&]<typename... cols>(std::tuple<cols...>*) {
             return (std::size_t{predicate(cols::options)} + ... + std::size_t{0});
@@ -457,23 +454,23 @@ class db_entity_storage final {
     }) <= 1,
         "database entity may declare at most one version_ column");
     template <typename r_type>
-    using relation_slot_type = db_relation_slot<typename r_type::target_entity_type, r_type::is_collection>;
+    using relation_slot_type = detail::db_relation_slot<typename r_type::target_entity_type, r_type::is_collection>;
     template <std::size_t... indexes>
     static auto make_relation_slots(std::index_sequence<indexes...>) {
         return std::tuple<relation_slot_type<std::tuple_element_t<indexes, relations_tuple_type>>...>{};
     }
-    using column_storage = typename entity_storage_from_tuple<columns_tuple_type>::type;
+    using column_storage = typename detail::entity_storage_from_tuple<columns_tuple_type>::type;
     using relation_slots_type = decltype(make_relation_slots(std::make_index_sequence<std::tuple_size_v<relations_tuple_type>>{}));
     template <fixed_string name>
     static consteval std::size_t relation_index() {
-        constexpr auto result_value = descriptor_index<relations_tuple_type, name>();
+        constexpr auto result_value = detail::descriptor_index<relations_tuple_type, name>();
         static_assert(result_value < std::tuple_size_v<relations_tuple_type>, "unknown database entity relation");
         return result_value;
     }
     // Member names are unique across columns and relations.
     template <fixed_string name>
     static consteval bool is_relation() {
-        return descriptor_index<relations_tuple_type, name>() < std::tuple_size_v<relations_tuple_type>;
+        return detail::descriptor_index<relations_tuple_type, name>() < std::tuple_size_v<relations_tuple_type>;
     }
     template <fixed_string name>
     auto& relation_slot() noexcept {
@@ -574,6 +571,20 @@ public:
     }
     template <fixed_string name>
     auto& ensure_relation_collection() && = delete;
+    // Mutable access to a loaded relation: the to-one target or the
+    // entity_rows collection. Throws std::logic_error when not loaded.
+    template <fixed_string name>
+    auto& relation() & RUVIA_LIFETIMEBOUND
+        requires(is_relation<name>())
+    {
+        auto& slot = relation_slot<name>();
+        if (slot.state_ != decltype(slot.state_)::value) {
+            throw std::logic_error("database entity relation is not loaded");
+        }
+        return *slot.value_;
+    }
+    template <fixed_string name>
+    auto& relation() && = delete;
     template <fixed_string name>
     void set_relation_null() noexcept
         requires(is_relation<name>() && !std::tuple_element_t<relation_index<name>(), relations_type>::is_collection)
@@ -627,28 +638,11 @@ public:
     }
 
 private:
-    template <typename>
-    friend struct db_entity_access;
     column_storage columns_;
     relation_slots_type relation_slots_;
 };
 
-template <typename e_type>
-struct db_entity_access final {
-    static auto& storage(e_type& entity) noexcept {
-        return entity.entity_;
-    }
-    template <fixed_string name>
-    static auto& relation(e_type& entity) {
-        using owner_type = std::remove_reference_t<decltype(storage(entity))>;
-        static_assert(!std::tuple_element_t<owner_type::template relation_index<name>(), typename e_type::relations_type>::is_collection, "to-one relation operation is not valid on a collection relation");
-        auto& slot = storage(entity).template relation_slot<name>();
-        if (slot.state_ != decltype(slot.state_)::value) {
-            throw std::logic_error("database entity relation is not loaded");
-        }
-        return *slot.value_;
-    }
-};
+namespace detail {
 
 template <typename columns>
 inline constexpr bool sql_columns = []<std::size_t... indices>(std::index_sequence<indices...>) {
@@ -1064,73 +1058,75 @@ private:
 #define RUVIA_DB_ONE_TO_MANY(name, target, inverse) ::ruvia::db_one_to_many<::ruvia::fixed_string{#name}, target, ::ruvia::fixed_string{#inverse}>
 #define RUVIA_DB_MANY_TO_MANY(name, target, mapping_type) ::ruvia::db_many_to_many<::ruvia::fixed_string{#name}, target, mapping_type>
 
+// Zero-overhead CRTP host of a SQL entity: `struct user final :
+// db_entity_base<user, "users", members...> {};` satisfies db_entity.
 // set<field>() 检查整数范围与有限浮点溢出，数组及 optional 元素递归使用相同规则。
 // 整数列不隐式接受浮点输入；调用方须显式选择转换策略。失败保留原值和 unset/null 状态。
-#define RUVIA_DB_ENTITY(name, table, ...)                                                                                   \
-    struct name final {                                                                                                     \
-    private:                                                                                                                \
-        using storage_type = ::ruvia::detail::db_entity_storage<::ruvia::fixed_string{table}, __VA_ARGS__>;                 \
-        storage_type entity_;                                                                                               \
-        template <typename>                                                                                                 \
-        friend struct ::ruvia::detail::db_entity_access;                                                                    \
-        template <typename, bool>                                                                                           \
-        friend struct ::ruvia::detail::db_relation_slot;                                                                    \
-        RUVIA_DETAIL_ENTITY_OWNER_API(name, storage_type, entity_)                                                          \
-        using db_entity_type = name;                                                                                        \
-        using columns_type = typename storage_type::columns_type;                                                           \
-        using relations_type = typename storage_type::relations_type;                                                       \
-        static constexpr std::string_view table_name() noexcept {                                                           \
-            return storage_type::table_name();                                                                              \
-        }                                                                                                                   \
-        template <::ruvia::fixed_string field_name>                                                                         \
-        static constexpr ::ruvia::db_field_reference<name, field_name> column(::ruvia::borrowed_text alias = {}) noexcept { \
-            return ::ruvia::db_field_reference<name, field_name>(alias);                                                    \
-        }                                                                                                                   \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        auto& emplace_relation() & RUVIA_LIFETIMEBOUND                                                                      \
-            requires requires { entity_.template emplace_relation<relation_name>(); }                                       \
-        {                                                                                                                   \
-            return entity_.template emplace_relation<relation_name>();                                                      \
-        }                                                                                                                   \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        auto& emplace_relation() && = delete;                                                                               \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND                                                            \
-            requires requires { entity_.template ensure_relation_collection<relation_name>(); }                             \
-        {                                                                                                                   \
-            return entity_.template ensure_relation_collection<relation_name>();                                            \
-        }                                                                                                                   \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        auto& ensure_relation_collection() && = delete;                                                                     \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        name& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND                                                            \
-            requires requires { entity_.template set_relation_null<relation_name>(); }                                      \
-        {                                                                                                                   \
-            entity_.template set_relation_null<relation_name>();                                                            \
-            return *this;                                                                                                   \
-        }                                                                                                                   \
-        template <::ruvia::fixed_string relation_name>                                                                      \
-        name& set_relation_null() && = delete;                                                                              \
-        RUVIA_DETAIL_ENTITY_VALUE_API(entity_)                                                                              \
-    };
-namespace detail {
-template <typename... columns>
-struct db_projection_storage final {
-    static_assert((::ruvia::is_db_column<columns>::value && ...));
-    using type = ::ruvia::detail::entity_value_storage<columns...>;
-};
-}  // namespace detail
+template <typename derived_type, fixed_string table, typename... members_type>
+class db_entity_base : public entity_owner<derived_type, db_entity_storage<table, members_type...>> {
+    using storage_type = db_entity_storage<table, members_type...>;
 
-#define RUVIA_DB_PROJECTION(name, ...)                                                           \
-    struct name final {                                                                          \
-    private:                                                                                     \
-        using storage_type = typename ::ruvia::detail::db_projection_storage<__VA_ARGS__>::type; \
-        storage_type values_;                                                                    \
-        RUVIA_DETAIL_ENTITY_OWNER_API(name, storage_type, values_)                               \
-        using db_projection_type = name;                                                         \
-        using columns_type = typename storage_type::columns_type;                                \
-        RUVIA_DETAIL_ENTITY_VALUE_API(values_)                                                   \
-    };
+public:
+    using db_entity_type = derived_type;
+    using relations_type = typename storage_type::relations_type;
+
+    static constexpr std::string_view table_name() noexcept {
+        return storage_type::table_name();
+    }
+    template <fixed_string field_name>
+    static constexpr db_field_reference<derived_type, field_name> column(borrowed_text alias = {}) noexcept {
+        return db_field_reference<derived_type, field_name>(alias);
+    }
+    template <fixed_string relation_name>
+    auto& emplace_relation() & RUVIA_LIFETIMEBOUND
+        requires requires(storage_type& owned) { owned.template emplace_relation<relation_name>(); }
+    {
+        return this->storage().template emplace_relation<relation_name>();
+    }
+    template <fixed_string relation_name>
+    auto& emplace_relation() && = delete;
+    template <fixed_string relation_name>
+    auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND
+        requires requires(storage_type& owned) { owned.template ensure_relation_collection<relation_name>(); }
+    {
+        return this->storage().template ensure_relation_collection<relation_name>();
+    }
+    template <fixed_string relation_name>
+    auto& ensure_relation_collection() && = delete;
+    template <fixed_string relation_name>
+    auto& relation() & RUVIA_LIFETIMEBOUND
+        requires requires(storage_type& owned) { owned.template relation<relation_name>(); }
+    {
+        return this->storage().template relation<relation_name>();
+    }
+    template <fixed_string relation_name>
+    auto& relation() && = delete;
+    template <fixed_string relation_name>
+    derived_type& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND
+        requires requires(storage_type& owned) { owned.template set_relation_null<relation_name>(); }
+    {
+        this->storage().template set_relation_null<relation_name>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string relation_name>
+    derived_type& set_relation_null() && = delete;
+};
+
+// Zero-overhead CRTP host of a SQL projection: `struct summary final :
+// db_projection_base<summary, columns...> {};` satisfies db_projection.
+template <typename derived_type, typename... columns>
+class db_projection_base : public entity_owner<derived_type, entity_value_storage<columns...>> {
+    static_assert((is_db_column<columns>::value && ...), "SQL projections require RUVIA_DB_COLUMN descriptors");
+
+public:
+    using db_projection_type = derived_type;
+};
+
+#define RUVIA_DB_ENTITY(name, table, ...) \
+    struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table}, __VA_ARGS__> {};
+
+#define RUVIA_DB_PROJECTION(name, ...) \
+    struct name final : ::ruvia::db_projection_base<name, __VA_ARGS__> {};
 
 }  // namespace ruvia
 

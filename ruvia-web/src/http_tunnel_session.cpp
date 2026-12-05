@@ -24,10 +24,10 @@
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
-#include "duplex_byte_transport.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
@@ -371,7 +371,7 @@ task<bool> http_tunnel_session_core::read_some() {
         co_return true;
     }
     read_buffer_.clear();
-    const bool more = co_await transport_.read_more_string(read_buffer_, duplex_read_check{}, asio::cancellation_slot{}, &read_reservation_);
+    const bool more = co_await transport_.read_more(read_buffer_, duplex_read_check{}, asio::cancellation_slot{}, &read_reservation_);
     last_transfer_ms_ = steady_stamp_ms();
     co_return more;
 }
@@ -390,12 +390,12 @@ task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_c
     while (!receive_ended_) {
         interrupt.throw_if_interrupted();
         read_buffer_.clear();
-        const bool has_more = co_await transport_.read_more_string(read_buffer_, duplex_read_check{&interrupt, &throw_if_tunnel_interrupted}, read_cancellation_.slot(), &read_reservation_);
+        const bool has_more = co_await transport_.read_more(read_buffer_, duplex_read_check{&interrupt, &throw_if_tunnel_interrupted}, read_cancellation_.slot(), &read_reservation_);
         last_transfer_ms_ = steady_stamp_ms();
         if (!has_more) {
             receive_ended_ = true;
         } else if (!read_buffer_.empty()) {
-            co_return as_bytes(std::string_view(read_buffer_));
+            co_return read_buffer_.bytes();
         }
     }
     co_return std::nullopt;

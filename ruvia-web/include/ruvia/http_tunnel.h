@@ -29,13 +29,14 @@ class http_client_response_state;
 class http_client_tunnel_state;
 template <typename stream_type>
 class http_tunnel_session;
+}  // namespace detail
+
 // Transport input for a single tunnel read lane. Datagram bytes exclude the
 // HTTP/3 Quarter Stream ID but retain any protocol-specific Context ID.
 struct http_tunnel_input final {
     std::string bytes_;
     bool datagram_{};
 };
-}  // namespace detail
 
 class http_tunnel;
 class http_datagram_stream;
@@ -278,7 +279,7 @@ private:
     // malformed: the received tunnel data is malformed (RFC 9297 section 3.3).
     using abort_type = void (*)(void*, bool malformed) noexcept;
     // Native datagram transport; both null when datagrams travel as capsules.
-    using read_datagram_type = task<std::optional<detail::http_tunnel_input>> (*)(void*, operation_options);
+    using read_datagram_type = task<std::optional<http_tunnel_input>> (*)(void*, operation_options);
     using write_datagram_type = task<bool> (*)(void*, std::string_view, operation_options);
     struct negotiation final {
         bool capsules_{};

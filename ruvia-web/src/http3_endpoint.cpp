@@ -237,12 +237,6 @@ constexpr std::size_t receive_burst = 32;
 // larger than what triggered it.
 constexpr std::size_t min_initial_datagram_bytes = 1200;
 
-void initialize_server_quic_crypto() {
-    if (!try_initialize_quic_crypto()) {
-        throw std::runtime_error("failed to initialize the QUIC TLS backend");
-    }
-}
-
 }  // namespace
 
 http3_endpoint::http3_endpoint(const http3_worker_services& services, http_server_session_config& session, asio::ip::udp::endpoint endpoint, std::size_t listener_index, task_scope& tasks, connection_count& listener_connections)
@@ -277,7 +271,6 @@ http3_endpoint::~http3_endpoint() {
 }
 
 void http3_endpoint::open([[maybe_unused]] inherited_listener_sockets* inherited) {
-    initialize_server_quic_crypto();
 #if defined(_WIN32)
     // The acceptor binds exactly the configured endpoint (its port is never 0).
     local_endpoint_ = configured_endpoint_;
@@ -420,7 +413,7 @@ void http3_endpoint::receive_handoff(http3_handoff_datagram& datagram) noexcept 
 void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
     const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
     ngtcp2_version_cid header{};
-    const auto decoded = ngtcp2_pkt_decode_version_cid(&header, data, bytes.size(), http3_connection_id_length);
+    const auto decoded = ngtcp2_pkt_decode_version_cid(&header, data, bytes.size(), quic_routed_cid_bytes);
     if ((decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) || header.dcidlen > NGTCP2_MAX_CIDLEN) {
         return;
     }
@@ -452,7 +445,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
         if (registration.local_ != local_endpoint_) {
             continue;
         }
-        if (const auto candidate = http3_connection_id_owner(*registration.secret_, destination, placement.directory_->worker_count())) {
+        if (const auto candidate = routed_quic_cid_owner(*registration.secret_, std::as_bytes(destination), placement.directory_->worker_count())) {
             authenticated = &registration;
             owner = candidate;
         }
@@ -466,7 +459,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
         return;
     }
     if (!owner.has_value() && header.version != 0) {
-        owner = http3_initial_worker(endpoint->secret(), destination, placement.directory_->worker_count());
+        owner = quic_initial_worker(endpoint->secret(), std::as_bytes(destination), placement.directory_->worker_count());
         if (*owner != placement.worker_index_) {
             (void)placement.directory_->hand_off(*owner, endpoint->listener_index_, bytes, remote, local, interface_index);
             return;
@@ -523,7 +516,7 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
             const auto& server = services_.options_.server_;
             const ngtcp2_duration token_lifetime = (std::max)(http3_ngtcp2_duration(server.header_completion_timeout_), ngtcp2_duration{NGTCP2_MILLISECONDS});
             const auto timestamp = http3_quic_now();
-            const int verified = ngtcp2_crypto_verify_retry_token2(&original_dcid, header.token, header.tokenlen, secret().data(), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &header.dcid, token_lifetime, timestamp);
+            const int verified = ngtcp2_crypto_verify_retry_token2(&original_dcid, header.token, header.tokenlen, reinterpret_cast<const std::uint8_t*>(secret().data()), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &header.dcid, token_lifetime, timestamp);
             if (verified != 0) {
                 if (verified == NGTCP2_CRYPTO_ERR_VERIFY_TOKEN || require_retry || header.dcid.datalen < NGTCP2_MIN_INITIAL_DCIDLEN) {
                     send_stateless_connection_close(header, remote, NGTCP2_INVALID_TOKEN, local, interface_index);
@@ -592,21 +585,22 @@ void http3_endpoint::send_version_negotiation(const ngtcp2_version_cid& header, 
 }
 
 void http3_endpoint::send_retry(const ngtcp2_pkt_hd& header, const asio::ip::udp::endpoint& remote, std::size_t max_packet_bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
-    ngtcp2_cid retry_scid{};
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        if (!make_http3_connection_id(secret(), services_.placement_.worker_index_, retry_scid)) {
+    const auto client_dcid = to_quic_cid(header.dcid);
+    std::optional<quic_cid> minted;
+    for (int attempt = 0; attempt < 4 && (!minted || *minted == client_dcid); ++attempt) {
+        minted = make_routed_quic_cid(secret(), services_.placement_.worker_index_);
+        if (!minted) {
             return;
         }
-        if (ngtcp2_cid_eq(&retry_scid, &header.dcid) == 0) {
-            break;
-        }
     }
-    if (ngtcp2_cid_eq(&retry_scid, &header.dcid) != 0) {
+    if (*minted == client_dcid) {
         return;
     }
+    ngtcp2_cid retry_scid{};
+    ngtcp2_cid_init(&retry_scid, reinterpret_cast<const std::uint8_t*>(minted->data()), minted->size());
     std::array<std::uint8_t, NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2> token{};
     const auto timestamp = http3_quic_now();
-    const auto token_len = ngtcp2_crypto_generate_retry_token2(token.data(), secret().data(), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &retry_scid, &header.dcid, timestamp);
+    const auto token_len = ngtcp2_crypto_generate_retry_token2(token.data(), reinterpret_cast<const std::uint8_t*>(secret().data()), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &retry_scid, &header.dcid, timestamp);
     if (token_len < 0) {
         return;
     }
@@ -651,27 +645,37 @@ void http3_endpoint::send_stateless_reset(std::span<const std::uint8_t> destinat
     if (trigger_bytes <= min_stateless_reset_bytes || !consume_stateless_reset_budget()) {
         return;
     }
-    ngtcp2_cid cid{};
-    ngtcp2_cid_init(&cid, destination_cid.data(), destination_cid.size());
-    http3_quic_stateless_reset_token token{};
-    std::array<std::byte, http3_connection_id_length + 22 - NGTCP2_STATELESS_RESET_TOKENLEN> random_bytes{};
-    if (!make_http3_stateless_reset_token(secret(), cid, token) || !fill_random_bytes(random_bytes)) {
+    const auto token = make_quic_stateless_reset_token(secret(), std::as_bytes(destination_cid));
+    std::array<std::byte, quic_routed_cid_bytes + 22 - quic_stateless_reset_token_bytes> random_bytes{};
+    if (!token || !fill_random_bytes(random_bytes)) {
         return;
     }
-    std::array<std::byte, http3_connection_id_length + 23> packet{};
-    const auto written = write_http3_quic_stateless_reset(token, random_bytes, packet, trigger_bytes - 1);
+    std::array<std::byte, quic_routed_cid_bytes + 23> packet{};
+    const auto written = write_http3_quic_stateless_reset(*token, random_bytes, packet, trigger_bytes - 1);
     if (written != 0) {
         (void)send(remote, std::span<const std::byte>(packet.data(), written), local, interface_index);
     }
 }
 
+std::size_t http3_cid_key_hash::operator()(const http3_cid_key& key) const noexcept {
+    return static_cast<std::size_t>(fnv1a_accumulate(fnv1a_offset_basis, std::string_view(reinterpret_cast<const char*>(key.bytes_.data()), key.size_)));
+}
+
+}  // namespace ruvia::detail
+
+namespace ruvia {
 namespace {
+
+using detail::http3_cid_mix_prime_1;
+using detail::http3_cid_mix_prime_2;
+using detail::read_http3_be16;
+using detail::read_http3_be32;
 
 // Computes the 32-bit keyed digest of the 16 random bytes `cid[4..19]`. The
 // high 16 bits mask the owner worker index in `cid[0..1]`; the full digest
 // and the unmasked worker index feed `connection_id_tag`. Executed identically
 // by the Linux SO_ATTACH_REUSEPORT_CBPF program.
-[[nodiscard]] std::uint32_t connection_id_digest(const http3_secret& secret, const std::uint8_t* cid) noexcept {
+[[nodiscard]] std::uint32_t connection_id_digest(const quic_endpoint_secret& secret, const std::byte* cid) noexcept {
     const auto k0 = read_http3_be32(secret.data());
     const auto k1 = read_http3_be32(secret.data() + 4);
     const auto k2 = read_http3_be32(secret.data() + 8);
@@ -687,7 +691,7 @@ namespace {
     return acc ^ (acc >> 16);
 }
 
-[[nodiscard]] std::uint16_t connection_id_tag(const http3_secret& secret, std::uint32_t digest, std::uint16_t worker_index) noexcept {
+[[nodiscard]] std::uint16_t connection_id_tag(const quic_endpoint_secret& secret, std::uint32_t digest, std::uint16_t worker_index) noexcept {
     const auto k4 = read_http3_be32(secret.data() + 16);
     const std::uint32_t mixed = (digest ^ k4 ^ static_cast<std::uint32_t>(worker_index)) * http3_cid_mix_prime_1;
     return static_cast<std::uint16_t>(mixed ^ (mixed >> 16));
@@ -695,32 +699,27 @@ namespace {
 
 }  // namespace
 
-std::size_t http3_cid_key_hash::operator()(const http3_cid_key& key) const noexcept {
-    return static_cast<std::size_t>(fnv1a_accumulate(fnv1a_offset_basis, std::string_view(reinterpret_cast<const char*>(key.bytes_.data()), key.size_)));
-}
-
-bool make_http3_connection_id(const http3_secret& secret, std::size_t worker_index, ngtcp2_cid& cid) noexcept {
+std::optional<quic_cid> make_routed_quic_cid(const quic_endpoint_secret& secret, std::size_t worker_index) noexcept {
     if (!std::in_range<std::uint16_t>(worker_index)) {
-        return false;
+        return std::nullopt;
     }
-    std::array<std::uint8_t, http3_connection_id_length> bytes{};
-    if (!fill_random_bytes(std::as_writable_bytes(std::span<std::uint8_t>(bytes.data() + 4, bytes.size() - 4)))) {
-        return false;
+    std::array<std::byte, quic_routed_cid_bytes> bytes{};
+    if (!fill_random_bytes(std::span(bytes).subspan(4))) {
+        return std::nullopt;
     }
     const auto worker = static_cast<std::uint16_t>(worker_index);
     const auto digest = connection_id_digest(secret, bytes.data());
     const auto masked_worker = static_cast<std::uint16_t>(worker ^ static_cast<std::uint16_t>(digest >> 16));
     const auto tag = connection_id_tag(secret, digest, worker);
-    bytes[0] = static_cast<std::uint8_t>(masked_worker >> 8);
-    bytes[1] = static_cast<std::uint8_t>(masked_worker);
-    bytes[2] = static_cast<std::uint8_t>(tag >> 8);
-    bytes[3] = static_cast<std::uint8_t>(tag);
-    ngtcp2_cid_init(&cid, bytes.data(), bytes.size());
-    return true;
+    bytes[0] = static_cast<std::byte>(masked_worker >> 8);
+    bytes[1] = static_cast<std::byte>(masked_worker);
+    bytes[2] = static_cast<std::byte>(tag >> 8);
+    bytes[3] = static_cast<std::byte>(tag);
+    return quic_cid::try_from_value(bytes);
 }
 
-std::optional<std::size_t> http3_connection_id_owner(const http3_secret& secret, std::span<const std::uint8_t> cid, std::size_t worker_count) noexcept {
-    if (cid.size() != http3_connection_id_length) {
+std::optional<std::size_t> routed_quic_cid_owner(const quic_endpoint_secret& secret, byte_view cid, std::size_t worker_count) noexcept {
+    if (cid.size() != quic_routed_cid_bytes) {
         return std::nullopt;
     }
     const auto digest = connection_id_digest(secret, cid.data());
@@ -734,26 +733,39 @@ std::optional<std::size_t> http3_connection_id_owner(const http3_secret& secret,
     return static_cast<std::size_t>(worker);
 }
 
-std::size_t http3_initial_worker(const http3_secret& secret, std::span<const std::uint8_t> cid, std::size_t worker_count) noexcept {
+std::size_t quic_initial_worker(const quic_endpoint_secret& secret, byte_view cid, std::size_t worker_count) noexcept {
     // Match the optional Linux cBPF selector, so software dispatch keeps the
     // same owner when SO_REUSEPORT members change or no selector is available.
-    if (cid.size() == http3_connection_id_length) {
+    if (cid.size() == quic_routed_cid_bytes) {
         return connection_id_digest(secret, cid.data()) % worker_count;
     }
-    if (cid.size() >= NGTCP2_MIN_INITIAL_DCIDLEN) {
+    if (cid.size() >= quic_min_initial_dcid_bytes) {
         const auto first = read_http3_be32(cid.data()) ^ read_http3_be32(secret.data());
         const auto second = read_http3_be32(cid.data() + 4) ^ read_http3_be32(secret.data() + 4);
         const auto mixed = ((first * http3_cid_mix_prime_1) ^ second) * http3_cid_mix_prime_2;
         return (mixed >> 16) % worker_count;
     }
-    auto hash = fnv1a_accumulate(fnv1a_offset_basis, std::string_view(reinterpret_cast<const char*>(secret.data()), secret.size()));
-    hash = fnv1a_accumulate(hash, std::string_view(reinterpret_cast<const char*>(cid.data()), cid.size()));
+    auto hash = detail::fnv1a_accumulate(detail::fnv1a_offset_basis, std::string_view(reinterpret_cast<const char*>(secret.data()), secret.size()));
+    hash = detail::fnv1a_accumulate(hash, std::string_view(reinterpret_cast<const char*>(cid.data()), cid.size()));
     return static_cast<std::size_t>(hash % worker_count);
 }
 
-bool make_http3_stateless_reset_token(const http3_secret& secret, const ngtcp2_cid& cid, http3_quic_stateless_reset_token& token) noexcept {
-    return ngtcp2_crypto_generate_stateless_reset_token(reinterpret_cast<std::uint8_t*>(token.data()), secret.data(), secret.size(), &cid) == 0;
+std::optional<http3_quic_stateless_reset_token> make_quic_stateless_reset_token(const quic_endpoint_secret& secret, byte_view cid) noexcept {
+    if (cid.size() > quic_max_cid_bytes) {
+        return std::nullopt;
+    }
+    ngtcp2_cid native{};
+    ngtcp2_cid_init(&native, reinterpret_cast<const std::uint8_t*>(cid.data()), cid.size());
+    http3_quic_stateless_reset_token token{};
+    if (ngtcp2_crypto_generate_stateless_reset_token(reinterpret_cast<std::uint8_t*>(token.data()), reinterpret_cast<const std::uint8_t*>(secret.data()), secret.size(), &native) != 0) {
+        return std::nullopt;
+    }
+    return token;
 }
+
+}  // namespace ruvia
+
+namespace ruvia::detail {
 
 #if !defined(_WIN32)
 namespace {
@@ -847,7 +859,7 @@ unique_udp_fd open_reuseport_udp_fd(const asio::ip::udp& protocol, const sockadd
 // Initial packets and forged IDs fall back to a keyed hash of the packet's
 // connection ID bytes so retransmissions stick to one worker while unkeyed
 // floods spread across all workers.
-void attach_reuseport_cbpf(int fd, const http3_secret& secret, std::size_t worker_count) {
+void attach_reuseport_cbpf(int fd, const quic_endpoint_secret& secret, std::size_t worker_count) {
     if (worker_count <= 1 || !std::in_range<std::uint16_t>(worker_count)) {
         return;
     }
@@ -873,7 +885,7 @@ void attach_reuseport_cbpf(int fd, const http3_secret& secret, std::size_t worke
         BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0),
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 26, 0, 54),
         BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 5),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, http3_connection_id_length, 0, 52),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, quic_routed_cid_bytes, 0, 52),
         BPF_STMT(BPF_LDX | BPF_W | BPF_IMM, 6),
 
         // 11..21: load masked worker, tag, and random words w0..w3 from DCID[0..19].
@@ -1013,7 +1025,7 @@ void http3_worker_directory::detach(std::size_t index) noexcept {
     value.receive_ = nullptr;
 }
 
-void http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const http3_secret> secret, std::size_t listener_index) {
+void http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index) {
     slots_[worker_index]->endpoints_.push_back({&endpoint, local, std::move(secret), listener_index});
 }
 
@@ -1027,7 +1039,7 @@ void http3_worker_directory::unregister_endpoint(std::size_t worker_index, http3
 }
 
 #if !defined(_WIN32)
-void http3_worker_directory::open_listener_socket(std::size_t worker_index, std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const http3_secret& secret, inherited_listener_sockets* inherited, asio::ip::udp::socket& socket, std::optional<bool> ipv6_only) {
+void http3_worker_directory::open_listener_socket(std::size_t worker_index, std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, asio::ip::udp::socket& socket, std::optional<bool> ipv6_only) {
     if (worker_index >= slots_.size()) {
         throw std::invalid_argument("invalid HTTP/3 worker index");
     }

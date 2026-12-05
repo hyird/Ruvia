@@ -436,7 +436,7 @@ struct redis_index_definition final {
 // normalize_redis_mapping builds one, so every index column exists, is a safe
 // identifier outside the reserved __ruvia_ namespace, is unique, and has an
 // index kind that fits its value kind. `columns_` views the entity's static
-// schema; `prefix_` is the RUVIA_REDIS_ENTITY prefix that binds predicates and
+// schema; `prefix_` is the redis_entity_base key prefix that binds predicates and
 // names the index `<prefix_>:idx`, and `storage_prefix_` is the precomputed
 // `"ruvia:orm:<hex(prefix_)>:"` hash-key prefix.
 // `column_index_kinds_[i]` is the index kind of `columns_[i]` (none when the
@@ -656,15 +656,6 @@ inline constexpr bool redis_columns = []<std::size_t... indices>(std::index_sequ
     return (is_redis_column<std::tuple_element_t<indices, columns>>::value && ...);
 }(std::make_index_sequence<std::tuple_size_v<columns>>{});
 
-// Column names are unique through entity_value_storage.
-template <fixed_string key_prefix, typename... columns>
-struct redis_entity_storage final {
-    static_assert((is_redis_column<columns>::value && ...), "Redis entities require RUVIA_REDIS_COLUMN descriptors");
-    static_assert((std::size_t{columns::options.primary_key_} + ... + std::size_t{0}) == 1, "Redis entities require exactly one primary key");
-    static constexpr auto prefix_value = key_prefix;
-    using type = entity_value_storage<columns...>;
-};
-
 }  // namespace detail
 
 template <typename entity>
@@ -812,26 +803,29 @@ private:
 
 #define RUVIA_REDIS_COLUMN(name, value_type, ...) ::ruvia::redis_column<::ruvia::fixed_string{#name}, value_type __VA_OPT__(, ) __VA_ARGS__>
 
+// Zero-overhead CRTP host of a Redis entity: `struct session final :
+// redis_entity_base<session, "session", columns...> {};` satisfies redis_entity.
 // set<field>() 检查整数范围与有限浮点溢出；整数列不隐式接受浮点输入。
 // 失败保留原值和 unset/null 状态；经显式转换执行的赋值由调用方负责。
-#define RUVIA_REDIS_ENTITY(name, entity_prefix, ...)                                                                      \
-    struct name final {                                                                                                   \
-    private:                                                                                                              \
-        using descriptor_type = ::ruvia::detail::redis_entity_storage<::ruvia::fixed_string{entity_prefix}, __VA_ARGS__>; \
-        using storage_type = typename descriptor_type::type;                                                              \
-        storage_type entity_;                                                                                             \
-        RUVIA_DETAIL_ENTITY_OWNER_API(name, storage_type, entity_)                                                        \
-        using redis_entity_type = name;                                                                                   \
-        using columns_type = typename storage_type::columns_type;                                                         \
-        static constexpr std::string_view key_prefix() noexcept {                                                         \
-            return descriptor_type::prefix_value.view();                                                                  \
-        }                                                                                                                 \
-        template <::ruvia::fixed_string field_name>                                                                       \
-        static constexpr ::ruvia::redis_field_reference<name, field_name> column() noexcept {                             \
-            return {};                                                                                                    \
-        }                                                                                                                 \
-        RUVIA_DETAIL_ENTITY_VALUE_API(entity_)                                                                            \
-    };
+template <typename derived_type, fixed_string prefix, typename... columns>
+class redis_entity_base : public entity_owner<derived_type, entity_value_storage<columns...>> {
+    static_assert((detail::is_redis_column<columns>::value && ...), "Redis entities require RUVIA_REDIS_COLUMN descriptors");
+    static_assert((std::size_t{columns::options.primary_key_} + ... + std::size_t{0}) == 1, "Redis entities require exactly one primary key");
+
+public:
+    using redis_entity_type = derived_type;
+
+    static constexpr std::string_view key_prefix() noexcept {
+        return prefix.view();
+    }
+    template <fixed_string field_name>
+    static constexpr redis_field_reference<derived_type, field_name> column() noexcept {
+        return {};
+    }
+};
+
+#define RUVIA_REDIS_ENTITY(name, entity_prefix, ...) \
+    struct name final : ::ruvia::redis_entity_base<name, ::ruvia::fixed_string{entity_prefix}, __VA_ARGS__> {};
 
 // FT.SEARCH always returns one page (`LIMIT offset num`, default `0 10`):
 // https://redis.io/docs/latest/commands/ft.search/
@@ -860,7 +854,7 @@ struct redis_index_config final {
     bool sortable_{false};
 };
 
-// RediSearch index settings. The key prefix comes only from RUVIA_REDIS_ENTITY.
+// RediSearch index settings. The key prefix comes only from redis_entity_base.
 struct redis_repository_config final {
     std::vector<redis_index_config> indexes_;
 };
@@ -873,7 +867,7 @@ enum class redis_search_mode : std::uint8_t {
 
 // Validated, owning schema configuration; no connection or worker is required.
 // Entities live in hashes `ruvia:orm:<hex(prefix)>:<id>` (prefix from
-// RUVIA_REDIS_ENTITY, lower-case hex) indexed by `<prefix>:idx`. Build one per
+// redis_entity_base, lower-case hex) indexed by `<prefix>:idx`. Build one per
 // entity at startup and pass it to redis_executor::repository(mapping).
 class redis_search_mapping final {
 public:
@@ -982,7 +976,7 @@ template <typename pk_value_type, typename id_type>
 
 template <typename entity_type>
 class redis_repository final {
-    static_assert(redis_entity<entity_type>, "Redis repositories require a RUVIA_REDIS_ENTITY declaration");
+    static_assert(redis_entity<entity_type>, "Redis repositories require a redis_entity_base (RUVIA_REDIS_ENTITY) declaration");
     using pk_value_type = detail::redis_primary_key_value_t<entity_type>;
 
 public:

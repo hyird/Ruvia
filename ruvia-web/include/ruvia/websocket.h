@@ -78,10 +78,9 @@ struct websocket_close_options final {
 };
 
 class websocket;
+class websocket_session;
 
 namespace detail {
-template <typename connection_type>
-[[nodiscard]] websocket make_websocket_facade(connection_type& connection);
 struct websocket_accept_access;
 class websocket_state;
 }  // namespace detail
@@ -220,8 +219,7 @@ public:
 
 private:
     friend class http_client_websocket_request;
-    template <typename connection_type>
-    friend websocket detail::make_websocket_facade(connection_type&);
+    friend class websocket_session;
     explicit websocket(std::shared_ptr<detail::websocket_state> state) noexcept;
     std::shared_ptr<detail::websocket_state> state_;
 };

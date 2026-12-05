@@ -437,14 +437,22 @@ template <typename head_type>
     return inline_http_header_views<>(context_access::handshake_headers(context_value));
 }
 
-[[nodiscard]] inline websocket_connection_options make_websocket_session_connection_options(const http_server_options& options, websocket_compression negotiated, const websocket_server_deflate_options& deflate, protocol_byte_limit receive_limit) noexcept {
-    // Directions without context takeover borrow the worker's codecs, which
-    // outlive every connection, so they allocate no codec state here.
-    return websocket_connection_options{
-        .receive_message_limit_ = receive_limit,
-        .compression_ = negotiated,
-        .deflater_ = deflate.deflater_,
-        .shared_deflate_ = &options.codecs_->websocket_deflate(),
+// Directions without context takeover borrow the worker's codecs, which
+// outlive every connection, so they allocate no codec state here.
+[[nodiscard]] inline websocket_session_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound) {
+    const auto server_limit = options.server_.max_websocket_message_bytes_;
+    return websocket_session_options{
+        .protocol_ = {
+            .message_limit_ = protocol_byte_limit::limited(server_limit),
+            .receive_message_limit_ = endpoint.message_limit(server_limit),
+            .compression_ = negotiated,
+            .deflater_ = endpoint.deflate().deflater_,
+            .shared_deflate_ = &options.codecs_->websocket_deflate(),
+        },
+        .subprotocol_ = std::move(subprotocol),
+        .lifecycle_ = endpoint.lifecycle(),
+        .initial_bytes_ = initial_bytes,
+        .inbound_ = &inbound,
     };
 }
 
@@ -585,6 +593,19 @@ private:
 template <typename stream_type>
 using websocket_upgrade_attempt = tl::expected<websocket_upgrade_commit<stream_type>, websocket_rejection>;
 
+// Opens a route's session over the committed upgrade stream; the server
+// connection's scanner drives its liveness.
+template <typename stream_type>
+void open_server_websocket_session(std::optional<websocket_session_connection<stream_type>>& session, websocket_upgrade_commit<stream_type>& committed, const context_services& services, const http_server_options& options, const websocket_route_endpoint& endpoint, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, std::string_view initial_bytes) {
+    try {
+        session.emplace(committed.take_stream(), services.worker(), make_server_websocket_session_options(options, endpoint, committed.compression(), committed.take_subprotocol(), initial_bytes, inbound));
+    } catch (...) {
+        committed.abort();
+        throw;
+    }
+    websocket_session_access::core(session->session()).bind_scanner(scanner_entry);
+}
+
 template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
 struct tunnel_upgrade_session_operation final {
     using session_type = http_tunnel_session<transport_type>;
@@ -605,7 +626,7 @@ struct tunnel_upgrade_session_operation final {
     std::optional<websocket_session_connection<transport_type>> websocket_session_{};
     struct websocket_borrow final {
         explicit websocket_borrow(websocket_session_connection<transport_type>& connection) :
-            value_(make_websocket_facade(connection)) {}
+            value_(connection.session().open()) {}
         websocket value_;
     };
     std::optional<websocket_borrow> websocket_{};
@@ -644,12 +665,7 @@ struct tunnel_upgrade_session_operation final {
             return websocket_accept_access::rejected(attempt.error());
         }
         auto& committed = *attempt;
-        try {
-            websocket_session_.emplace(committed.take_stream(), services_.worker(), scanner_entry_, websocket_endpoint.lifecycle(), protocol_byte_limit::limited(options_.server_.max_websocket_message_bytes_), pending_, make_websocket_session_connection_options(options_, committed.compression(), websocket_endpoint.deflate(), websocket_endpoint.message_limit(options_.server_.max_websocket_message_bytes_)), committed.take_subprotocol(), &inbound_);
-        } catch (...) {
-            committed.abort();
-            throw;
-        }
+        open_server_websocket_session(websocket_session_, committed, services_, options_, websocket_endpoint, scanner_entry_, inbound_, pending_);
         websocket_.emplace(*websocket_session_);
         scanner_entry_.enter_long_lived();
         return websocket_accept_access::accepted(websocket_->value_);
@@ -684,7 +700,7 @@ struct tunnel_upgrade_session_operation final {
             // exactly as the route handler's stack facade does.
             websocket_.reset();
             if (websocket_session_) {
-                co_await finish_websocket_session(websocket_session_->core(), failure, options_.connection_failure_, services_.remote_address());
+                co_await finish_websocket_session(websocket_session_->session(), failure, options_.connection_failure_, services_.remote_address());
             } else if (failure) {
                 std::rethrow_exception(failure);
             }
@@ -744,20 +760,15 @@ struct websocket_upgrade_session_operation final {
         } else {
             committed.emplace(commit_upgrade_(context_value, response_headers_value));
         }
-        try {
-            session_.emplace(committed->take_stream(), services_.worker(), scanner_entry_, websocket_endpoint_.lifecycle(), protocol_byte_limit::limited(options_.server_.max_websocket_message_bytes_), pending_frames_, make_websocket_session_connection_options(options_, committed->compression(), websocket_endpoint_.deflate(), websocket_endpoint_.message_limit(options_.server_.max_websocket_message_bytes_)), committed->take_subprotocol(), &inbound_);
-        } catch (...) {
-            committed->abort();
-            throw;
-        }
-        auto websocket_value = make_websocket_facade(*session_);
+        open_server_websocket_session(session_, *committed, services_, options_, websocket_endpoint_, scanner_entry_, inbound_, pending_frames_);
+        auto websocket_value = session_->session().open();
         context_websocket_binding websocket_binding(context_value, websocket_value);
         scanner_entry_.enter_long_lived();
         co_await resolved_.stream_handler()(context_value);
     }
 
     [[nodiscard]] task<void> operator()(session_type& session_value, std::exception_ptr failure) const {
-        return finish_websocket_session(session_value.core(), std::move(failure), options_.connection_failure_, services_.remote_address());
+        return finish_websocket_session(session_value.session(), std::move(failure), options_.connection_failure_, services_.remote_address());
     }
 };
 

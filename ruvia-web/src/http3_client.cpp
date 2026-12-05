@@ -1,6 +1,3 @@
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -39,6 +36,7 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
+#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -62,11 +60,6 @@ namespace ruvia::detail {
 namespace {
 using error_code = std::error_code;
 using clock_type = std::chrono::steady_clock;
-void initialize_client_quic_crypto() {
-    if (!try_initialize_quic_crypto()) {
-        throw http_client_error(make_error_code(http_client_errc::tls_failed), "failed to initialize the QUIC TLS backend");
-    }
-}
 quic_cid random_cid() {
     std::array<std::byte, 18> raw{};
     if (!fill_random_bytes(raw)) {
@@ -132,10 +125,10 @@ http3_client_tls::http3_client_tls(http_client_pool& pool) :
     context_(asio::ssl::context::tls_client),
     tickets_(),
     capacity_((std::max)(pool.config().connection_limits_.max_idle_multiplexed_, std::size_t{1})) {
-    initialize_client_quic_crypto();
-    configure_client_tls_context(*context_.native_handle(), pool.config().tls_);
-    if (SSL_CTX_set_min_proto_version(context_.native_handle(), TLS1_3_VERSION) != 1 || SSL_CTX_set_max_proto_version(context_.native_handle(), TLS1_3_VERSION) != 1) {
-        throw http_client_error(make_error_code(http_client_errc::tls_failed), "QUIC requires TLS 1.3");
+    try {
+        configure_http3_client_tls_context(*context_.native_handle(), pool.config().tls_);
+    } catch (const std::runtime_error& error) {
+        throw http_client_error(make_error_code(http_client_errc::tls_failed), error.what());
     }
     SSL_CTX_set_session_cache_mode(context_.native_handle(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
 }
@@ -244,20 +237,14 @@ public:
         streams_.reserve(pool.config().http3_.max_concurrent_streams_);
     }
     ~session() {
-        if (tls_) {
-            SSL_set_app_data(tls_.get(), nullptr);
-        }
         quic_.reset();
     }
     static int save_ticket(SSL* tls, SSL_SESSION* ticket) noexcept {
-        auto* ref = static_cast<ngtcp2_crypto_conn_ref*>(SSL_get_app_data(tls));
-        if (!ref) {
+        auto* const connection = http3_quic_tls_session::bound_connection(*tls);
+        if (connection == nullptr || SSL_get_verify_result(tls) != X509_V_OK) {
             return 0;
         }
-        auto& self = *static_cast<session*>(ref->user_data);
-        if (!self.quic_ || SSL_get_verify_result(tls) != X509_V_OK) {
-            return 0;
-        }
+        auto& self = *static_cast<session*>(connection->callback_context());
         // Tickets resume only the route that issued them: never another
         // server name or dial target.
         http3_client_tls::ticket* entry = nullptr;
@@ -266,7 +253,7 @@ public:
         } catch (...) {
             return 0;
         }
-        const auto size = self.quic_->encode_early_transport_parameters(std::as_writable_bytes(std::span(entry->params_)));
+        const auto size = connection->encode_early_transport_parameters(std::as_writable_bytes(std::span(entry->params_)));
         if (!size) {
             entry->session_.reset();
             entry->params_size_ = 0;
@@ -284,7 +271,7 @@ public:
         entry->endpoint_ = self.remote_;
         entry->params_size_ = *size;
         entry->settings_valid_ = false;
-        if (const auto settings = self.quic_->http3().peer_settings()) {
+        if (const auto settings = connection->http3().peer_settings()) {
             entry->settings_ = *settings;
             entry->settings_valid_ = true;
         }
@@ -425,7 +412,6 @@ public:
     }
     void reset_transport() noexcept {
         quic_.reset();
-        crypto_.reset();
         tls_.reset();
         old_socket_.reset();
         socket_.reset();
@@ -820,7 +806,7 @@ public:
     }
     void check_quic(http3_quic_status status) {
         if (status != http3_quic_status::accepted && status != http3_quic_status::would_block) {
-            throw http_client_error(tls_ && SSL_get_verify_result(tls_.get()) != X509_V_OK ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), "QUIC connection failed");
+            throw http_client_error(tls_ && SSL_get_verify_result(&tls_->native()) != X509_V_OK ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), "QUIC connection failed");
         }
     }
     void step_quic(http3_quic_status status) {
@@ -1066,48 +1052,30 @@ public:
         connect_duration_ = std::chrono::steady_clock::now() - connect_started;
         tls_started_at_ = std::chrono::steady_clock::now();
         tls_duration_ = {};
-        if (tls_) {
-            SSL_set_app_data(tls_.get(), nullptr);
-        }
         quic_.reset();
-        crypto_.reset();
-        tls_.reset(SSL_new(shared_tls_.context_.native_handle()));
-        if (!tls_ || prepare_client_tls_stream(*tls_, route_.server_name_, {}) != client_tls_setup_error::none || ngtcp2_crypto_ossl_configure_client_session(tls_.get()) != 0) {
+        tls_.reset();
+        try {
+            tls_.emplace(http3_quic_tls_session::client(*shared_tls_.context_.native_handle(), route_.server_name_));
+        } catch (const std::runtime_error&) {
             throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 TLS setup failed");
         }
-        static constexpr std::array<unsigned char, 3> alpn{2, 'h', '3'};
-        if (SSL_set_alpn_protos(tls_.get(), alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
-            throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 ALPN setup failed");
-        }
-        reference_.get_conn = [](ngtcp2_crypto_conn_ref* ref) noexcept -> ngtcp2_conn* {
-            auto& owner = *static_cast<session*>(ref->user_data);
-            return owner.quic_ ? owner.quic_->native() : nullptr;
-        };
-        reference_.user_data = this;
-        SSL_set_app_data(tls_.get(), &reference_);
-        SSL_set_connect_state(tls_.get());
         auto* const ticket = shared_tls_.find(route_);
         if (ticket != nullptr && ticket->session_) {
             // The next SSL must not mutate the cached copy on its teardown.
             std::unique_ptr<SSL_SESSION, free_ticket> restored(SSL_SESSION_dup(ticket->session_.get()));
-            if (!restored || SSL_set_session(tls_.get(), restored.get()) != 1) {
+            if (!restored || SSL_set_session(&tls_->native(), restored.get()) != 1) {
                 ticket->session_.reset();
             }
         }
-        ngtcp2_crypto_ossl_ctx* crypto = nullptr;
-        if (ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
-            throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 crypto setup failed");
-        }
-        crypto_.reset(crypto);
         const auto& config = pool_.config();
         http3_quic_owner_callbacks owner_callbacks{.get_new_connection_id_ = new_cid};
         owner_callbacks.handshake_completed_ = [](void* target) noexcept {
             auto& owner = *static_cast<session*>(target);
             owner.tls_duration_ = std::chrono::steady_clock::now() - owner.tls_started_at_;
-            if (tls_selected_alpn(*owner.tls_) != "h3") {
+            if (tls_selected_alpn(owner.tls_->native()) != "h3") {
                 return false;
             }
-            if (owner.early_started_ && SSL_get_early_data_status(owner.tls_.get()) != SSL_EARLY_DATA_ACCEPTED) {
+            if (owner.early_started_ && SSL_get_early_data_status(&owner.tls_->native()) != SSL_EARLY_DATA_ACCEPTED) {
                 try {
                     return owner.quic_->reject_early_data() == http3_quic_status::accepted;
                 } catch (...) {
@@ -1127,9 +1095,9 @@ public:
         const auto receive_window = (std::max)(std::uint64_t{64 * 1024}, (std::min)(std::uint64_t{16 * 1024 * 1024}, static_cast<std::uint64_t>(config.max_response_bytes_)));
         const http3_quic_connection_options options{.configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks, .owner_callbacks_ = owner_callbacks, .source_connection_id_ = random_cid(), .destination_connection_id_ = random_cid(), .initial_path_ = path(local_, remote_), .initial_timestamp_ = http3_quic_now(), .handshake_timeout_ = bound.remaining() ? http3_quic_duration(timeout_duration(*bound.remaining())) : (std::chrono::nanoseconds::max)(), .idle_timeout_ = std::chrono::nanoseconds{0}, .initial_max_data_ = receive_window, .initial_max_stream_data_ = 64 * 1024, .max_udp_payload_size_ = config.http3_.max_datagram_bytes_, .callback_context_ = this, .http3_ = {.max_concurrent_streams_ = config.http3_.max_concurrent_streams_, .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_, .enable_h3_datagram_ = true, .request_target_policy_ = config.request_target_policy_}};
         quic_.emplace(http3_quic_connection::client(options));
-        quic_->set_tls_session(crypto_.get());
+        tls_->bind(*quic_);
         if (allow_early && config.http3_.enable_early_data_ && ticket != nullptr && ticket->session_ && ticket->params_size_ && ticket->settings_valid_ && SSL_SESSION_get_max_early_data(ticket->session_.get()) != 0) {
-            if (SSL_set_quic_tls_early_data_enabled(tls_.get(), 1) != 1) {
+            if (SSL_set_quic_tls_early_data_enabled(&tls_->native(), 1) != 1) {
                 throw http_client_error(make_error_code(http_client_errc::tls_failed), "cannot enable QUIC early data");
             }
             early_started_ = quic_->start_early_http3(std::as_bytes(std::span(ticket->params_.data(), ticket->params_size_)), ticket->settings_) == http3_quic_status::accepted;
@@ -1162,7 +1130,7 @@ public:
             }
             co_await changed_.wait();
         }
-        if (quic_->handshake_completed() && tls_selected_alpn(*tls_) != "h3") {
+        if (quic_->handshake_completed() && tls_selected_alpn(tls_->native()) != "h3") {
             throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer did not negotiate HTTP/3");
         }
         if (!early_started_) {
@@ -1262,9 +1230,7 @@ public:
     std::string endpoint_host_;
     std::array<std::vector<std::byte>, 2> receive_buffers_;
     std::size_t active_receive_buffer_{0};
-    std::unique_ptr<SSL, free_tls> tls_;
-    std::unique_ptr<ngtcp2_crypto_ossl_ctx, free_crypto> crypto_;
-    ngtcp2_crypto_conn_ref reference_{};
+    std::optional<http3_quic_tls_session> tls_;
     std::optional<http3_quic_connection> quic_;
     std::unique_ptr<asio::ip::udp::socket> socket_;
     std::unique_ptr<asio::ip::udp::socket> old_socket_;

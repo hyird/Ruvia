@@ -294,6 +294,7 @@ if(RUVIA_BUILD_WEB)
         web/http/security_headers.cpp
         web/http/static_file_serving.cpp
         web/http/tls_client_hello.cpp
+        web/http/websocket_session.cpp
         web/http1/pipelining.cpp
     )
     if(RUVIA_ENABLE_HTTP2)

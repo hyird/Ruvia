@@ -19,7 +19,7 @@
   - [2.2 独立客户端与借用挂载：`db_client` / `redis_client` / `bind_db` / `bind_redis`](#db-standalone-integration)
   - [2.3 `task<T>` 与能力生命周期契约](#db-scoped-task-contract)
 - [3. 后端共享存储与实体序列化](#db-entity-storage)
-  - [3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体集合、JSON 序列化与模型映射](#api-entity-storage-h)
+  - [3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体存储、实体集合、JSON 序列化与模型映射](#api-entity-storage-h)
 - [4. SQL 数据库、迁移、SQL 构建与 PostgreSQL 方言](#db-database)
   - [4.1 `"ruvia/db_sql_scan.h"` —— SQL 词法跳读（内部依赖）](#api-db-sql-scan-h)
   - [4.2 `"ruvia/db_executor.h"` —— 执行器、事务、流、客户端与宿主绑定](#api-db-executor-h)
@@ -88,7 +88,7 @@ flowchart TB
 
 | 公开头（`ruvia-db/include/ruvia/`） | 安装条件 | 职责摘要 | 对应章节 |
 | :--- | :--- | :--- | :--- |
-| [`"ruvia/entity_storage.h"`](../ruvia-db/include/ruvia/entity_storage.h) | `RUVIA_BUILD_DB` | 后端错误码、排序方向、`conversion_error`、`query_row_count`、`entity_rows<T>`、实体 JSON 序列化与 `RUVIA_MODEL` 互转 | [3.1](#api-entity-storage-h) |
+| [`"ruvia/entity_storage.h"`](../ruvia-db/include/ruvia/entity_storage.h) | `RUVIA_BUILD_DB` | 后端错误码、排序方向、`conversion_error`、`query_row_count`、实体值存储 `entity_value_storage` 与 CRTP 宿主 `entity_owner`、`entity_rows<T>`、实体 JSON 序列化与 `RUVIA_MODEL` 互转 | [3.1](#api-entity-storage-h) |
 | [`"ruvia/db_sql_scan.h"`](../ruvia-db/include/ruvia/db_sql_scan.h) | `RUVIA_ENABLE_DATABASE` | SQL 字面量/注释/标识符词法跳读 | [4.1](#api-db-sql-scan-h) |
 | [`"ruvia/db_executor.h"`](../ruvia-db/include/ruvia/db_executor.h) | `RUVIA_ENABLE_DATABASE` | `db_error`、`db_value`、`db_rows`、`db_stream_result`、`db_executor`、`db_transaction`、`db_query_result_cache`、`db_statement_runner`、`db_client` 与 `use_db` / `bind_db` / `db(host)` | [4.2](#api-db-executor-h) |
 | [`"ruvia/db_migration.h"`](../ruvia-db/include/ruvia/db_migration.h) | `RUVIA_ENABLE_DATABASE` | 启动期版本化单语句 SQL 迁移（`db_migration`、`db_migrator`） | [4.3](#api-db-migration-h) |
@@ -97,11 +97,11 @@ flowchart TB
 | [`"ruvia/db_pg.h"`](../ruvia-db/include/ruvia/db_pg.h) | `RUVIA_ENABLE_DATABASE` | 编译期隔离的 PostgreSQL 专有表达式、查询、DDL、PL/pgSQL 与 TimescaleDB（`pg_expr`、`pg_query`、`pg_schema`、`pg_procedure`、`pg_timescale`） | [4.6](#api-db-pg-h) |
 | [`"ruvia/db_config.h"`](../ruvia-db/include/ruvia/db_config.h) | `RUVIA_ENABLE_DATABASE` | `db_config`、`db_registration_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options` 配置叶子头 | [4.7](#api-db-config-h) |
 | [`"ruvia/db_query_cache_store.h"`](../ruvia-db/include/ruvia/db_query_cache_store.h) | `RUVIA_ENABLE_DATABASE` | 可插拔数据库查询结果缓存后端接口 `db_query_cache_store` | [4.8](#api-db-query-cache-store-h) |
-| [`"ruvia/db_entity.h"`](../ruvia-db/include/ruvia/db_entity.h) | `RUVIA_ENABLE_DATABASE` | 声明式关系型实体宏（`RUVIA_DB_ENTITY`）、列/关系描述符与类型安全字段引用 `db_field_reference` | [5.1](#api-db-entity-h) |
+| [`"ruvia/db_entity.h"`](../ruvia-db/include/ruvia/db_entity.h) | `RUVIA_ENABLE_DATABASE` | 声明式关系型实体宏（`RUVIA_DB_ENTITY`）、实体存储 `db_entity_storage` 与 CRTP 宿主 `db_entity_base` / `db_projection_base`、列/关系描述符与类型安全字段引用 `db_field_reference` | [5.1](#api-db-entity-h) |
 | [`"ruvia/db_entity_codec.h"`](../ruvia-db/include/ruvia/db_entity_codec.h) | `RUVIA_ENABLE_DATABASE` | 独立字段编解码与 `db_row` / `db_rows` 到实体映射 | [5.2](#api-db-entity-codec-h) |
 | [`"ruvia/db_repository.h"`](../ruvia-db/include/ruvia/db_repository.h) | `RUVIA_ENABLE_DATABASE` | 关系型 ORM `db_repository<T>`、`db_query_builder<T>`、`db_write_query_builder<T>` 与关联加载 | [5.3](#api-db-repository-h) |
 | [`"ruvia/redis_executor.h"`](../ruvia-db/include/ruvia/redis_executor.h) | `RUVIA_ENABLE_REDIS` | `redis_error`、`redis_value`、`redis_command_set`、`redis_batch`、`redis_executor`、`redis_subscription`、`redis_client` 与 `use_redis` / `bind_redis` / `redis(host)` | [6.1](#api-redis-executor-h) |
-| [`"ruvia/redis_orm.h"`](../ruvia-db/include/ruvia/redis_orm.h) | `RUVIA_ENABLE_REDIS` | RediSearch HASH 实体宏（`RUVIA_REDIS_ENTITY`）与 `redis_repository<T>` | [6.2](#api-redis-orm-h) |
+| [`"ruvia/redis_orm.h"`](../ruvia-db/include/ruvia/redis_orm.h) | `RUVIA_ENABLE_REDIS` | RediSearch HASH 实体宏（`RUVIA_REDIS_ENTITY`）、CRTP 宿主 `redis_entity_base` 与 `redis_repository<T>` | [6.2](#api-redis-orm-h) |
 | [`"ruvia/redis_config.h"`](../ruvia-db/include/ruvia/redis_config.h) | `RUVIA_ENABLE_REDIS` | `redis_config` 与 `redis_registration_config` 配置叶子头 | [6.3](#api-redis-config-h) |
 | [`"ruvia/redis_session.h"`](../ruvia-db/include/ruvia/redis_session.h) | `RUVIA_ENABLE_REDIS` | `redis_session_config`、`make_redis_session_store` 与 `redis_session_middleware` | [6.4](#api-redis-session-h) |
 
@@ -197,7 +197,7 @@ SQL ORM（[第 5 章](#db-orm)）与 Redis ORM（[第 6 章](#db-redis)）共用
 
 <a id="api-entity-storage-h"></a>
 
-### 3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体集合、JSON 序列化与模型映射
+### 3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体存储、实体集合、JSON 序列化与模型映射
 
 源码：[../ruvia-db/include/ruvia/entity_storage.h](../ruvia-db/include/ruvia/entity_storage.h)
 
@@ -210,7 +210,7 @@ SQL ORM（[第 5 章](#db-orm)）与 Redis ORM（[第 6 章](#db-redis)）共用
 - **行数与偏移**：SQL `limit`/`offset`、窗口边界偏移、SQL 与 Redis Repository 的 `offset_`/`limit_` 统一使用 `query_row_count`，构造前检查 `0..INT64_MAX`，负整数不会回绕成巨大计数。
 - **只移不拷与显式克隆**：实体、投影与 `entity_rows<E>` 均禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`；元素访问只允许左值集合，临时集合上的访问在编译期被拒绝。
 - **统一 JSON 与模型互转**：`to_json` / `append_json` 直接序列化任意 SQL 实体、SQL 投影、Redis 实体及其 `entity_rows<E>`（含已预加载的关系树与原样校验输出的 JSON/JSONB 列），因此可直接传入 `c.json(entity)` / `c.json(rows)`；`apply_model_patch`（仅暂存补丁实际出现的列，不克隆未触碰列与已预加载关系）与 `from_entity` 提供与 [`RUVIA_MODEL`](ruvia-http.md#api-model-schema-h) 的两阶段事务补丁和结构化映射。
-- **实体值存储**：实体宏（`RUVIA_DB_ENTITY`、`RUVIA_DB_PROJECTION`、`RUVIA_REDIS_ENTITY`）生成的 `clone`/`get`/`take`/`set`/`set_null`/`reset`/`is_set`/`is_null`/`has_value` 与 `column_index`/`column_name` 共用本头的内部存储；生成成员的完整契约见 [#api-db-entity-h](#api-db-entity-h)、[#api-redis-orm-h](#api-redis-orm-h)。
+- **实体存储积木**：`entity_value_storage<columns...>` 是三态列值存储，`entity_owner<derived_type, storage_type>` 是零开销 CRTP 宿主，统一提供 `clone`/`get`/`take`/`set`/`set_null`/`reset`/`is_set`/`is_null`/`has_value` 与 `column_index`/`column_name`；SQL 实体、SQL 投影与 Redis 实体的宿主基类（[`db_entity_base`](#api-db-entity-h)、[`db_projection_base`](#api-db-entity-h)、[`redis_entity_base`](#api-redis-orm-h)）均建于其上，三个声明宏只展开为对应基类派生。
 
 #### 3.1.2 使用指引
 
@@ -360,12 +360,50 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 - **借用限制**：`const&&` 删除重载会同时截获非 `const` 右值，因此任何临时 `entity_rows` 上的元素访问、`data()` 与范围迭代都被拒绝，避免返回悬垂引用；先绑定为具名变量。
 - **移动语义**：元素在集合移动后保持原对象（移动的是存储），已取得的元素引用随存储转移。
 
-#### 3.1.7 实体概念、JSON 序列化与 `RUVIA_MODEL` 互转
+#### 3.1.7 `template <typename... columns> class entity_value_storage final`
+
+拥有型三态（unset / null / value）列值存储。每个列描述符提供 `static constexpr auto name`（`fixed_string`）与 `using value_type`；`set_null` 另要求 `options.nullable_`。列名重复以 `static_assert` 拒绝。
+
+| 声明 | 说明 |
+| --- | --- |
+| `using columns_type = std::tuple<columns...>` | 列描述符元组（声明顺序） |
+| `template <fixed_string name> static consteval std::size_t column_index()` | 列位置；未知列编译失败 |
+| `template <fixed_string name> static consteval std::string_view column_name() noexcept` | 列名 |
+| `entity_value_storage() = default` | 全部列 unset |
+| `entity_value_storage(const entity_value_storage&) = delete` / `operator=(const entity_value_storage&) = delete` | 禁止隐式拷贝 |
+| `entity_value_storage(entity_value_storage&&) noexcept = default` / `operator=(entity_value_storage&&) noexcept = default` | 移动构造与移动赋值 |
+| `entity_value_storage clone() const` | 深拷贝全部列值与状态 |
+| `template <fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 只读列值引用；非 value 态抛 `std::logic_error("entity value is not set")`（`const&& = delete`） |
+| `template <fixed_string name> auto take() &&` | 移出列值并置回 unset；非 value 态抛 `std::logic_error` |
+| `template <fixed_string name, typename value_type> void set(value_type&& value)` | 受检转换写入并置 value 态；整数越界或浮点溢出抛 `std::out_of_range`，失败保留原值与状态 |
+| `template <fixed_string name> void set_null() noexcept(/*清值不抛*/) requires(/*列 options.nullable_*/)` | 清值并置 null 态 |
+| `template <fixed_string name> void reset() noexcept(/*清值不抛*/)` | 清值并置回 unset |
+| `template <fixed_string name> bool is_set() const noexcept` / `is_null() const noexcept` / `has_value() const noexcept` | 非 unset / null 态 / value 态 |
+
+#### 3.1.8 `template <typename derived_type, typename storage_type> class entity_owner`
+
+零开销 CRTP 实体宿主：拥有一个 `storage_type`（`entity_value_storage` 或 [`db_entity_storage`](#api-db-entity-h)，须提供上表同名成员），把值接口转发到存储，修改器返回 `derived_type&` 以链式调用。`clone()` 只复制存储，派生宿主不声明自身数据成员。
+
+| 声明 | 说明 |
+| --- | --- |
+| `using columns_type = typename storage_type::columns_type` | 列描述符元组 |
+| `entity_owner() = default` / `entity_owner(entity_owner&&) noexcept = default` / `entity_owner& operator=(entity_owner&&) noexcept = default` | 默认构造、移动构造与移动赋值（拷贝构造与拷贝赋值 `= delete`） |
+| `derived_type clone() const` | 默认构造 `derived_type` 并写入 `storage().clone()` |
+| `template <fixed_string name> static consteval std::size_t column_index()` / `static consteval std::string_view column_name() noexcept` | 转发存储的列查找 |
+| `template <fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 转发 `get`（`const&& = delete`） |
+| `template <fixed_string name> auto take() &&` | 转发 `take` |
+| `template <fixed_string name, typename value_type> derived_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND` | 转发 `set`，返回 `*this`（`&& = delete`） |
+| `template <fixed_string name> derived_type& set_null() & noexcept(/*同存储*/) RUVIA_LIFETIMEBOUND requires(/*存储 set_null<name>() 可用*/)` | 转发 `set_null`，返回 `*this`（`&& = delete`） |
+| `template <fixed_string name> derived_type& reset() & noexcept(/*同存储*/) RUVIA_LIFETIMEBOUND` | 转发 `reset`，返回 `*this`（`&& = delete`） |
+| `template <fixed_string name> bool is_set() const noexcept` / `is_null() const noexcept` / `has_value() const noexcept` | 转发状态查询 |
+| `protected: storage_type& storage() & noexcept` | 供派生宿主扩展后端专有操作（如 SQL 关系装载） |
+
+#### 3.1.9 实体概念、JSON 序列化与 `RUVIA_MODEL` 互转
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
-| `template <typename t_type> concept any_entity` | 满足 `RUVIA_DB_ENTITY`、`RUVIA_DB_PROJECTION` 或 `RUVIA_REDIS_ENTITY` 的无 cvref 实体/投影类型 |
-| `template <typename t_type> concept writable_entity` | 除 `db_projection` 外的可写实体（`RUVIA_DB_ENTITY` 或 `RUVIA_REDIS_ENTITY`） |
+| `template <typename t_type> concept any_entity` | 有 `columns_type`，且 `db_entity_type`、`db_projection_type` 或 `redis_entity_type` 之一等于自身的无 cvref 类型；即 `db_entity_base`、`db_projection_base` 或 `redis_entity_base` 的派生宿主（含对应宏） |
+| `template <typename t_type> concept writable_entity` | 除 `db_projection` 外的可写实体（`db_entity_base` 或 `redis_entity_base` 派生宿主） |
 | `template <any_entity entity_type> void append_json(std::string& output, const entity_type& entity, bytes_encoding binary_encoding = bytes_encoding::base64)` | 将已设置（`is_set`）的列与已加载的 SQL 关系追加序列化为 JSON 对象；`null` 态写 `null`，unset 列与未加载关系省略；标记为 `db_data_type::json` / `jsonb` 的字符串列经单值 JSON 语法校验后原样嵌入（非法 JSON 抛 `std::invalid_argument`） |
 | `template <any_entity entity_type> void append_json(std::string& output, const entity_rows<entity_type>& rows, bytes_encoding binary_encoding = bytes_encoding::base64)` | 将实体行集序列化为 JSON 数组 |
 | `template <any_entity entity_type> std::string to_json(const entity_type& entity, bytes_encoding binary_encoding = bytes_encoding::base64)` / `to_json(const entity_rows<entity_type>& rows, ...)` | 返回独立拥有的 JSON 字符串（可直接用于 `context::json(...)` 与 `test_request::json(...)`） |
@@ -1630,7 +1668,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 ## 5. 关系型 ORM
 
-以宏声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::db` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"ruvia/db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"ruvia/db_query.h"`](#api-db-query-h)，DDL 生成见 [`"ruvia/db_schema.h"`](#api-db-schema-h)。
+以宏（或等价的 CRTP 宿主基类）声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::db` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"ruvia/db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"ruvia/db_query.h"`](#api-db-query-h)，DDL 生成见 [`"ruvia/db_schema.h"`](#api-db-schema-h)。
 
 示例：[../examples/orm.cpp](../examples/orm.cpp)、[../examples/orm_columns.cpp](../examples/orm_columns.cpp)、[../examples/orm_relations.cpp](../examples/orm_relations.cpp)。
 
@@ -1648,7 +1686,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 - **映射值必须拥有数据**：列类型受 [`db_mapped_value`](#api-db-executor-h) 约束：原生整数/浮点、`bool`、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_seconds` / `utc_milliseconds` / `utc_microseconds`、`RUVIA_ENUM` 及其一维 `std::vector`；数组元素可为 `std::optional<T>` 表示元素 `NULL`。`std::string_view`、`byte_view`、引用、嵌套数组在编译期被拒绝。
 - **可空列不用 optional**：顶层列类型写值类型，在 `db_column_options` 中设 `.nullable_ = true`，以 `set_null<"x">()` / `is_null<"x">()` 表示 SQL `NULL`；顶层 `std::optional` 由 `static_assert` 拒绝。
 - **三态字段**：每列处于 unset / null / value 之一。unset 列在 `INSERT` 时写 `DEFAULT`、在 `UPDATE(entity)` 时不写；`get` 只读 value 态。
-- **只移不拷与显式克隆**：生成的实体与投影禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`；集合结果为 [`entity_rows<E>`](#api-entity-storage-h)。
+- **只移不拷与显式克隆**：实体与投影禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`；集合结果为 [`entity_rows<E>`](#api-entity-storage-h)。
 - **关系惰性校验**：关系目标元数据只在被消费（关系预加载、Schema 生成）时检查，因此相互引用与自引用实体可以先前置声明 `struct x;` 再定义。
 - **字段引用即表达式**：`column<"x">()` 可隐式转换为 `db_expr`，并直接提供针对 `db_expr`、另一 `db_field_reference` 与 `db_parameter` 绑定值的 `==` / `!=` / `<` / `<=` / `>` / `>=` 比较重载，与 `&&` / `||` / `!` 直接组合。
 
@@ -1689,12 +1727,13 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 
 - **宏参数**：列名、关系名、`RUVIA_DB_JOIN_COLUMN` 的两列名与 `RUVIA_DB_ONE_TO_MANY` / `RUVIA_DB_INVERSE` 的反向关系名都写裸标识符（宏内 `#` 字符串化）；表名（`RUVIA_DB_ENTITY`、`RUVIA_DB_JOIN_TABLE`）写字符串字面量，可带 schema 前缀（如 `"app.users"`）。
 - **宏结尾**：`RUVIA_DB_ENTITY` / `RUVIA_DB_PROJECTION` 展开已含 `};`，调用后不再加分号。
+- **无宏声明**：宏只展开为宿主基类派生，可直接手写等价声明，所得类型同样满足 `db_entity` / `db_projection` 并用于 `db_repository`、`decode_db_rows` 与 Schema 生成，例如 `struct employee_summary final : ruvia::db_projection_base<employee_summary, ruvia::db_column<"id", std::int64_t>, ruvia::db_column<"label", std::string>> {};`（见 [5.1.9](#api-db-entity-h)）。
 - **关系方向**：
   - 多对一（拥有方）：`RUVIA_DB_MANY_TO_ONE(field, Target, RUVIA_DB_JOIN_COLUMN(local_fk, target_pk), ...)`，可列多个连接列构成复合外键。
   - 一对多（反向方）：`RUVIA_DB_ONE_TO_MANY(field, Target, inverse_field)`，`inverse_field` 必须是 `Target` 上指回本实体的拥有方多对一关系。
   - 一对一：拥有方 `RUVIA_DB_ONE_TO_ONE(field, Target, RUVIA_DB_JOIN_COLUMN(...)...)`（或一个 `RUVIA_DB_JOIN_COLUMNS(...)`）；反向方 `RUVIA_DB_ONE_TO_ONE(field, Target, RUVIA_DB_INVERSE(owner_field))`，`owner_field` 须为拥有方一对一。
   - 多对多：拥有方 `RUVIA_DB_MANY_TO_MANY(field, Target, RUVIA_DB_JOIN_TABLE("join_table", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(owner_fk, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(target_fk, id))))`；反向方 `RUVIA_DB_MANY_TO_MANY(field, Target, RUVIA_DB_INVERSE(owner_field))`。
-- **关系值访问与构造**：关系成员既可由预加载（[#api-db-repository-h](#api-db-repository-h) 的 `relations_` / `*_join_and_select`）填充，也可在内存组装或测试中经 `emplace_relation<"rel">()`（to-one）、`set_relation_null<"rel">()`（to-one 置 null）与 `ensure_relation_collection<"rel">()`（集合）直接构造；`get<"rel">()` 对 to-one 返回只读目标实体引用，对集合返回 `const entity_rows<Target>&`，未加载时抛 `std::logic_error("database entity relation is not loaded")`；to-one 外连接无匹配时状态为 null。`set<"rel">()` 编译失败。
+- **关系值访问与构造**：关系成员既可由预加载（[#api-db-repository-h](#api-db-repository-h) 的 `relations_` / `*_join_and_select`）填充，也可在内存组装或测试中经 `emplace_relation<"rel">()`（to-one）、`set_relation_null<"rel">()`（to-one 置 null）与 `ensure_relation_collection<"rel">()`（集合）直接构造，并经 `relation<"rel">()` 可变访问已加载关系；`get<"rel">()` 对 to-one 返回只读目标实体引用，对集合返回 `const entity_rows<Target>&`，未加载时抛 `std::logic_error("database entity relation is not loaded")`；to-one 外连接无匹配时状态为 null。`set<"rel">()` 编译失败。
 - **数值输入**：`set<"x">()` 先检查整数范围与有限浮点溢出，超界抛 `std::out_of_range` 并保留原值与 unset/null 状态；数组与 optional 元素递归同一规则，部分失败不发布新数组。整数列不隐式接受浮点（含数组元素）。此检查不拦截经显式转换自行完成的赋值。
 - **生命周期列**：每个实体至多一个 `create_date_`、`update_date_`、`delete_date_`、`version_` 列。`create_date_` 只选择 Schema 默认值；`update_date_` 写 `now()`、`version_` 加 1 由 Repository 生成的 `UPDATE` 与冲突更新统一盖章（同语句显式赋值该列时以显式值为准）；`delete_date_` 启用软删除过滤与 `soft_delete` / `restore`，且自动视为可空。
 - **计算列与只读列**：`.generated_type_ != none`（计算列）与 `.read_only_` 列不进入 ORM 生成的 `INSERT` / `UPDATE`，字段引用上的 `set` / `increment` 等写入成员对它们编译失败；计算列值经 `RETURNING`（如 `save()`）回填。`.identity_`（自增标识）列仍可写：unset 时 `INSERT` 不写该列，由数据库生成。
@@ -1786,8 +1825,8 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 
 | 声明 | 满足条件 |
 | --- | --- |
-| `template <typename entity> concept db_entity` | 有 `columns_type`、`relations_type`、`db_entity_type`（等于自身），`columns_type` 全为 `db_column`，`entity::table_name()` 可转为 `std::string_view`；即 `RUVIA_DB_ENTITY` 生成的类型 |
-| `template <typename projection> concept db_projection` | 有 `columns_type`、`db_projection_type`（等于自身），`columns_type` 全为 `db_column`；即 `RUVIA_DB_PROJECTION` 生成的类型 |
+| `template <typename entity> concept db_entity` | 有 `columns_type`、`relations_type`、`db_entity_type`（等于自身），`columns_type` 全为 `db_column`，`entity::table_name()` 可转为 `std::string_view`；即 `db_entity_base` 的派生宿主（含 `RUVIA_DB_ENTITY`） |
+| `template <typename projection> concept db_projection` | 有 `columns_type`、`db_projection_type`（等于自身），`columns_type` 全为 `db_column`；即 `db_projection_base` 的派生宿主（含 `RUVIA_DB_PROJECTION`） |
 
 #### 5.1.7 `template <typename e_type, fixed_string field_name> class db_field_reference final`
 
@@ -1897,63 +1936,45 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 | `RUVIA_DB_ONE_TO_ONE(name, target, ...)` | `::ruvia::db_one_to_one<"name", target, __VA_ARGS__>` | 拥有方传连接列（或一个 `RUVIA_DB_JOIN_COLUMNS`），反向方传一个 `RUVIA_DB_INVERSE` |
 | `RUVIA_DB_ONE_TO_MANY(name, target, inverse)` | `::ruvia::db_one_to_many<"name", target, "inverse">` | `inverse` 为裸标识符 |
 | `RUVIA_DB_MANY_TO_MANY(name, target, mapping_type)` | `::ruvia::db_many_to_many<"name", target, mapping_type>` | `mapping_type` 为 `RUVIA_DB_JOIN_TABLE(...)` 或 `RUVIA_DB_INVERSE(...)` |
-| `RUVIA_DB_ENTITY(name, table, ...)` | 定义 `struct name final { ... };` | `table` 为字符串字面量；成员为列与关系描述符 |
-| `RUVIA_DB_PROJECTION(name, ...)` | 定义 `struct name final { ... };` | 成员只能是 `db_column` |
+| `RUVIA_DB_ENTITY(name, table, ...)` | `struct name final : ::ruvia::db_entity_base<name, fixed_string{table}, __VA_ARGS__> {};` | `table` 为字符串字面量；成员为列与关系描述符 |
+| `RUVIA_DB_PROJECTION(name, ...)` | `struct name final : ::ruvia::db_projection_base<name, __VA_ARGS__> {};` | 成员只能是 `db_column` |
 
-**`RUVIA_DB_ENTITY` 生成的公开成员**（`struct name final`，满足 `db_entity`）
+#### 5.1.9 实体存储与宿主基类
+
+**`template <fixed_string table, typename... members_type> class db_entity_storage final`** —— SQL 实体的拥有型存储：列值（[`entity_value_storage`](#api-entity-storage-h)）加关系槽（to-one 目标或 `entity_rows<Target>`，各自处于未加载 / null / 已加载）。编译期 `static_assert`：成员须为列或关系描述符；成员名唯一；`create_date_`、`update_date_`、`delete_date_`、`version_` 各至多一列。
 
 | 成员 | 说明 |
 | --- | --- |
-| `name() = default` | 所有列 unset、关系未加载 |
-| `name(name&&) noexcept = default` / `name& operator=(name&&) noexcept = default` | 移动构造与移动赋值（拷贝构造与拷贝赋值 `= delete`） |
-| `name clone() const` | 深拷贝全部已设置列与已加载关系子树 |
-| `using db_entity_type = name` | 概念标记 |
-| `using columns_type` | 列描述符元组（声明顺序） |
-| `using relations_type` | 关系描述符元组（声明顺序） |
+| `using columns_type` / `using relations_type` | 列 / 关系描述符元组（声明顺序） |
 | `static constexpr std::string_view table_name() noexcept` | 表名 |
-| `template <fixed_string field_name> static consteval std::size_t column_index()` | 列在 `columns_type` 中的位置；未知列编译失败 |
-| `template <fixed_string field_name> static consteval std::string_view column_name() noexcept` | 列名 |
-| `template <fixed_string field_name> static constexpr db_field_reference<name, field_name> column(borrowed_text alias = {}) noexcept` | 字段引用 |
-| `template <fixed_string relation_name> auto& emplace_relation() & RUVIA_LIFETIMEBOUND` | 仅 to-one 关系：原位构造目标实体并置为已加载 value 态，返回可变 `Target&`（`&& = delete`） |
-| `template <fixed_string relation_name> auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND` | 仅集合关系：若未加载则初始化空 `entity_rows<Target>` 并置为 value 态，返回可变 `entity_rows<Target>&`（`&& = delete`） |
-| `template <fixed_string relation_name> name& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND` | 仅 to-one 关系：清空目标并置为已加载 null 态，返回 `*this`（`&& = delete`） |
-| `template <fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 只读访问：列返回值引用（非 value 态抛 `std::logic_error("entity value is not set")`），关系返回目标实体或 `entity_rows<Target>`（未加载抛 `std::logic_error`） |
-| `template <fixed_string name> const auto& get() const&& = delete` | 删除：拒绝从临时实体取只读引用（覆盖非 const/const 右值） |
-| `template <fixed_string name> auto take() &&` | 移出列值并将列置回 unset（非 value 态抛 `std::logic_error("entity value is not set")`），或移出已加载关系并复位 |
-| `template <fixed_string name, typename value_type> auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND` | 写列并置 value 态，返回 `*this` 以链式调用；关系成员 `static_assert` 失败 |
-| `template <fixed_string name, typename value_type> auto& set(value_type&&) && = delete` | 删除：返回的 `*this` 引用指向临时实体会悬垂 |
-| `template <fixed_string name> auto& set_null() & RUVIA_LIFETIMEBOUND requires requires { /*存储 set_null<name>() 可用*/ }` | 仅可空列；清值并置 null 态，返回 `*this` |
-| `template <fixed_string name> auto& set_null() && requires requires { /*同上*/ } = delete` | 删除：临时实体上链式返回会悬垂 |
-| `template <fixed_string name> auto& reset() & RUVIA_LIFETIMEBOUND` | 列回到 unset；关系回到未加载；返回 `*this` |
-| `template <fixed_string name> auto& reset() && = delete` | 删除：临时实体上链式返回会悬垂 |
-| `template <fixed_string name> bool is_set() const noexcept` | 非 unset（列）/ 已加载或已置 null（关系） |
-| `template <fixed_string name> bool is_null() const noexcept` | null 态 |
-| `template <fixed_string name> bool has_value() const noexcept` | 已设非空值（列）/ 已加载非空值（关系） |
+| `template <fixed_string name> static consteval std::size_t column_index()` / `static consteval std::string_view column_name() noexcept` | 列位置与列名；未知列编译失败 |
+| `db_entity_storage() = default` / 移动构造与移动赋值 `noexcept = default` | 所有列 unset、关系未加载；拷贝构造与拷贝赋值 `= delete` |
+| `db_entity_storage clone() const` | 深拷贝全部已设置列与已加载关系子树 |
+| `template <fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 列返回值引用（非 value 态抛 `std::logic_error("entity value is not set")`），关系返回目标实体或 `entity_rows<Target>`（未加载抛 `std::logic_error`）；`const&& = delete` |
+| `template <fixed_string name> auto take() &&` | 移出列值并置回 unset，或移出已加载关系并复位 |
+| `template <fixed_string name, typename v_type> void set(v_type&& value)` | 写列并置 value 态；关系成员 `static_assert` 失败 |
+| `template <fixed_string name> void set_null() noexcept(/*同列存储*/) requires(/*可空列*/)` | 清值并置 null 态 |
+| `template <fixed_string name> void reset() noexcept(/*按成员种类*/)` | 列回到 unset；关系回到未加载 |
+| `template <fixed_string name> bool is_set() const noexcept` / `is_null() const noexcept` / `has_value() const noexcept` | 列：非 unset / null / value；关系：已加载或已置 null / 已置 null / 已加载非空 |
+| `template <fixed_string name> auto& emplace_relation() & RUVIA_LIFETIMEBOUND requires(/*to-one 关系*/)` | 原位构造目标实体并置为已加载，返回可变 `Target&`（`&& = delete`） |
+| `template <fixed_string name> auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND requires(/*集合关系*/)` | 未加载时初始化空 `entity_rows<Target>` 并置为已加载，返回可变集合（`&& = delete`） |
+| `template <fixed_string name> auto& relation() & RUVIA_LIFETIMEBOUND requires(/*关系*/)` | 可变访问已加载关系：to-one 返回 `Target&`，集合返回 `entity_rows<Target>&`；未加载或已置 null 抛 `std::logic_error("database entity relation is not loaded")`（`&& = delete`） |
+| `template <fixed_string name> void set_relation_null() noexcept requires(/*to-one 关系*/)` | 清空目标并置为已加载 null 态 |
 
-编译期 `static_assert`：成员须为列或关系描述符；成员名唯一；`create_date_`、`update_date_`、`delete_date_`、`version_` 各至多一列。
-
-**`RUVIA_DB_PROJECTION` 生成的公开成员**（`struct name final`，满足 `db_projection`；无表名、无关系、无 `column<>()`；禁止拷贝，支持移动构造、移动赋值与 `clone() const`）
+**`template <typename derived_type, fixed_string table, typename... members_type> class db_entity_base : public entity_owner<derived_type, db_entity_storage<table, members_type...>>`** —— SQL 实体的零开销 CRTP 宿主；`struct name final : db_entity_base<name, "table", members...> {};` 即满足 `db_entity`。值接口、`clone()`、`column_index` / `column_name` 继承自 [`entity_owner`](#api-entity-storage-h)，语义同上表。
 
 | 成员 | 说明 |
 | --- | --- |
-| `name() = default` | 所有列 unset |
-| `name(name&&) noexcept = default` / `name& operator=(name&&) noexcept = default` / `name clone() const` | 移动构造、移动赋值与显式深拷贝（拷贝构造与拷贝赋值 `= delete`） |
-| `using db_projection_type = name` | 概念标记 |
-| `using columns_type` | 列描述符元组（声明顺序） |
-| `template <fixed_string field_name> static consteval std::size_t column_index()` | 列位置；未知列编译失败 |
-| `template <fixed_string field_name> static consteval std::string_view column_name() noexcept` | 列名 |
-| `template <fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 只读返回列值引用；非 value 态抛 `std::logic_error("entity value is not set")` |
-| `template <fixed_string name> const auto& get() const&& = delete` | 删除：拒绝从临时投影取只读引用 |
-| `template <fixed_string name> auto take() &&` | 移出列值并把该列置回 unset（非 value 态抛 `std::logic_error("entity value is not set")`） |
-| `template <fixed_string name, typename value_type> auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND` | 写列并置 value 态，返回 `*this` |
-| `template <fixed_string name, typename value_type> auto& set(value_type&&) && = delete` | 删除：临时投影上链式返回会悬垂 |
-| `template <fixed_string name> auto& set_null() & RUVIA_LIFETIMEBOUND requires requires { /*存储 set_null<name>() 可用*/ }` | 仅可空列；置 null 态，返回 `*this` |
-| `template <fixed_string name> auto& set_null() && requires requires { /*同上*/ } = delete` | 删除：临时投影上链式返回会悬垂 |
-| `template <fixed_string name> auto& reset() & RUVIA_LIFETIMEBOUND` | 列回到 unset，返回 `*this` |
-| `template <fixed_string name> auto& reset() && = delete` | 删除：临时投影上链式返回会悬垂 |
-| `template <fixed_string name> bool is_set() const noexcept` | 非 unset |
-| `template <fixed_string name> bool is_null() const noexcept` | null 态 |
-| `template <fixed_string name> bool has_value() const noexcept` | 已设非空值 |
+| `using db_entity_type = derived_type` | 概念标记 |
+| `using relations_type` | 关系描述符元组 |
+| `static constexpr std::string_view table_name() noexcept` | 表名 |
+| `template <fixed_string field_name> static constexpr db_field_reference<derived_type, field_name> column(borrowed_text alias = {}) noexcept` | 字段引用 |
+| `template <fixed_string relation_name> auto& emplace_relation() & RUVIA_LIFETIMEBOUND` | 转发存储 `emplace_relation`（`&& = delete`） |
+| `template <fixed_string relation_name> auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND` | 转发存储 `ensure_relation_collection`（`&& = delete`） |
+| `template <fixed_string relation_name> auto& relation() & RUVIA_LIFETIMEBOUND` | 转发存储 `relation`（`&& = delete`） |
+| `template <fixed_string relation_name> derived_type& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND` | 转发存储 `set_relation_null`，返回 `*this`（`&& = delete`） |
+
+**`template <typename derived_type, typename... columns> class db_projection_base : public entity_owner<derived_type, entity_value_storage<columns...>>`** —— SQL 投影的零开销 CRTP 宿主；成员只能是 `db_column`（`static_assert`）。唯一新增成员 `using db_projection_type = derived_type`（概念标记）；无表名、无关系、无 `column<>()`，其余成员继承自 [`entity_owner`](#api-entity-storage-h)。
 
 <a id="api-db-entity-codec-h"></a>
 
@@ -3146,9 +3167,9 @@ for (;;) {
 
 #### 6.2.1 定位要点
 
-- **存储布局**：实体存为 HASH，键为 `ruvia:orm:<hex(prefix)>:<主键>`（`prefix` 为 `RUVIA_REDIS_ENTITY` 第二参数的小写十六进制编码）；RediSearch 索引名为 `<prefix>:idx`。
+- **存储布局**：实体存为 HASH，键为 `ruvia:orm:<hex(prefix)>:<主键>`（`prefix` 为 `redis_entity_base` / `RUVIA_REDIS_ENTITY` 键前缀的小写十六进制编码）；RediSearch 索引名为 `<prefix>:idx`。
 - **保留字段**：HASH 中 `__ruvia_entity = "1"` 标记实体归属；索引列另写 `__ruvia_present_<列>`（存在标记）与 TAG 影子字段；实体列名不得以 `__ruvia_` 开头。
-- **前缀单一来源**：前缀只来自实体宏；`redis_repository_config` 只描述索引列。
+- **前缀单一来源**：前缀只来自实体宿主（`redis_entity_base` / `RUVIA_REDIS_ENTITY`）；`redis_repository_config` 只描述索引列。
 - **映射复用**：启动期以 `redis_search_mapping::create<Entity>(config)` 构建一次并长期持有，请求内 `ruvia::redis(c).repository<Entity>(mapping)` 借用；不需要连接即可编译查询。
 - **显式建索引**：获取 repository 从不建索引；`create_index()` 须显式调用（通常启动时一次），已存在时由 Redis 报错。
 - **脚本写入**：`insert` / `upsert` / `update` / 删除由原子 Lua 脚本执行，先发 `EVALSHA`，收到 `NOSCRIPT` 后在同一操作超时与取消边界内以 `EVAL` 正文重试；脚本先校验后写入。
@@ -3235,43 +3256,24 @@ auto reply = co_await redis.command(std::move(command));
 
 **读取解码**：HASH 缺少实体标记、字段重复、必需列缺失、存储主键与键不符抛 `redis_error(protocol_error)`；标量文本无法转换抛 [`conversion_error`](#api-entity-storage-h)；`find` 在索引匹配与加载之间过期的文档被跳过，因此一页可能少于 `limit`。
 
-#### 6.2.3 实体宏
+#### 6.2.3 实体宿主与宏
 
 **`RUVIA_REDIS_COLUMN(name, value_type, ...)`** —— 展开为 `::ruvia::redis_column<::ruvia::fixed_string{#name}, value_type [, options]>`；`name` 为不加引号的标识符（字符串化为列名），可选第三参数是 `redis_column_options` 常量表达式。
 
-**`RUVIA_REDIS_ENTITY(name, key_prefix, ...)`** —— 定义 `struct name final`，`key_prefix` 为字符串字面量，可变参数为一个或多个 `RUVIA_REDIS_COLUMN(...)`。
+**`template <typename derived_type, fixed_string prefix, typename... columns> class redis_entity_base : public entity_owner<derived_type, entity_value_storage<columns...>>`** —— Redis 实体的零开销 CRTP 宿主；`struct name final : redis_entity_base<name, "prefix", columns...> {};` 即满足 `redis_entity`，可直接用于 `redis_search_mapping::create` 与 `redis_repository`。值接口（`get` / `take` / `set` / `set_null` / `reset` / `is_set` / `is_null` / `has_value`）、`clone()`、`column_index` / `column_name` 与 `columns_type` 继承自 [`entity_owner`](#api-entity-storage-h)；`set` 检查整数范围与有限浮点溢出，整数列不隐式接受浮点，失败时保留原值与 unset/null 状态。
 
-- **组合约束**（编译期）：每个可变参数必须是 `redis_column` 描述符；恰好一个主键列；列名唯一；列类型须为 Redis 标量。
+| 成员 | 说明 |
+| --- | --- |
+| `using redis_entity_type = derived_type` | Redis 实体标识（`redis_entity` 概念检查用） |
+| `static constexpr std::string_view key_prefix() noexcept` | `prefix` 原文 |
+| `template <fixed_string field_name> static constexpr redis_field_reference<derived_type, field_name> column() noexcept` | 类型安全字段引用，用于谓词与排序 |
+
+**`RUVIA_REDIS_ENTITY(name, key_prefix, ...)`** —— 展开为 `struct name final : ::ruvia::redis_entity_base<name, ::ruvia::fixed_string{key_prefix}, __VA_ARGS__> {};`，`key_prefix` 为字符串字面量，可变参数为一个或多个 `RUVIA_REDIS_COLUMN(...)`。
+
+- **组合约束**（编译期）：每个列参数必须是 `redis_column` 描述符；恰好一个主键列；列名唯一；列类型须为 Redis 标量。
 - **运行期约束**（`redis_search_mapping::create` 时）：前缀非空且不含 NUL；列名不得以 `__ruvia_` 开头。
 - **放置位置**：在命名空间作用域使用，宏展开以 `};` 结束。
-
-宏生成的公开成员：
-
-| 生成的成员 | 说明 |
-| --- | --- |
-| `name() = default` | 默认构造：全部列为 unset |
-| `name(name&&) noexcept = default` / `name& operator=(name&&) noexcept = default` / `name clone() const` | 移动构造、移动赋值与显式深拷贝（拷贝构造与拷贝赋值 `= delete`） |
-| `template <::ruvia::fixed_string field_name> static consteval std::size_t column_index()` | 列序号；未知列编译失败 |
-| `template <::ruvia::fixed_string field_name> static consteval std::string_view column_name() noexcept` | 列名 |
-| `using redis_entity_type = name` | Redis 实体标识（`redis_entity` 概念检查用） |
-| `using columns_type` | 列描述符 `std::tuple<redis_column<…>…>` |
-| `static constexpr std::string_view key_prefix() noexcept` | `key_prefix` 原文 |
-| `template <::ruvia::fixed_string field_name> static constexpr ::ruvia::redis_field_reference<name, field_name> column() noexcept` | 类型安全字段引用，用于谓词与排序 |
-| `template <::ruvia::fixed_string name> const auto& get() const& RUVIA_LIFETIMEBOUND` | 只读访问值；列非“已设值”（unset 或 null）抛 `std::logic_error` |
-| `template <::ruvia::fixed_string name> const auto& get() const&& = delete` | 禁止从临时实体取只读引用 |
-| `template <::ruvia::fixed_string name> auto take() &&` | 移出列值并把该列置回 unset（非 value 态抛 `std::logic_error`） |
-| `template <::ruvia::fixed_string name, typename value_type> auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND` | 设值并返回 `*this` 以链式调用；检查整数范围与有限浮点溢出，整数列不隐式接受浮点；失败时保留原值与 unset/null 状态 |
-| `template <::ruvia::fixed_string name, typename value_type> auto& set(value_type&&) && = delete` | 禁止在临时实体上设值（返回的 `*this` 引用会悬空，修改也随临时对象丢失） |
-| `template <::ruvia::fixed_string name> auto& set_null() & RUVIA_LIFETIMEBOUND requires requires { entity_.template set_null<name>(); }` | 置为 null；约束只对可空列（`nullable_ = true`）成立 |
-| `template <::ruvia::fixed_string name> auto& set_null() && requires requires { entity_.template set_null<name>(); } = delete` | 禁止在临时实体上置 null |
-| `template <::ruvia::fixed_string name> auto& reset() & RUVIA_LIFETIMEBOUND` | 置回 unset |
-| `template <::ruvia::fixed_string name> auto& reset() && = delete` | 禁止在临时实体上重置 |
-| `template <::ruvia::fixed_string name> bool is_set() const noexcept` | 是否已设置（值或 null） |
-| `template <::ruvia::fixed_string name> bool is_null() const noexcept` | 是否为 null |
-| `template <::ruvia::fixed_string name> bool has_value() const noexcept` | 是否已设非空值 |
-
 - **所有权**：实体禁止拷贝（`= delete`），提供移动构造、移动赋值与 `clone() const`；行集合为 [`entity_rows<Entity>`](#api-entity-storage-h)。
-- **共享语义**：值状态（unset / null / 值）、JSON 序列化与赋值检查规则同 [`entity_storage.h`](#api-entity-storage-h) 的实体存储。
 
 #### 6.2.4 列描述
 
@@ -3312,7 +3314,7 @@ auto reply = co_await redis.command(std::move(command));
 | `friend redis_predicate operator\|\|(redis_predicate left, const redis_predicate& right)` | OR；任一侧为空抛 `std::invalid_argument` |
 | `redis_predicate operator!() const` | 取反；空谓词抛 `std::invalid_argument` |
 
-**`template <typename entity_type, fixed_string name> class redis_field_reference final`** —— 由 `Entity::column<"name">()` 取得；`entity_type` 须为 `RUVIA_REDIS_ENTITY` 实体、`name` 须为其列（`static_assert`）。
+**`template <typename entity_type, fixed_string name> class redis_field_reference final`** —— 由 `Entity::column<"name">()` 取得；`entity_type` 须为 `redis_entity` 实体、`name` 须为其列（`static_assert`）。
 
 谓词实参须满足 `detail::redis_predicate_argument`（能构造 Redis 字面量）：`nullptr`、`std::string_view`、`const char*`（空指针抛 `std::invalid_argument`）、`std::string`、`ruvia::string`、`bool`、非字符类整数、浮点。
 
@@ -3377,7 +3379,7 @@ auto reply = co_await redis.command(std::move(command));
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `indexes_` | `std::vector<redis_index_config>` | 空 | 索引列；键前缀只来自 `RUVIA_REDIS_ENTITY` |
+| `indexes_` | `std::vector<redis_index_config>` | 空 | 索引列；键前缀只来自实体宿主 `key_prefix()` |
 
 **`enum class redis_search_mode : std::uint8_t`**
 
@@ -3407,7 +3409,7 @@ auto reply = co_await redis.command(std::move(command));
 
 | 声明 | 说明 |
 | --- | --- |
-| `template <typename entity_type> requires redis_entity<entity_type> static redis_search_mapping create(const redis_repository_config& config = {})` | 约束：`entity_type` 满足 `redis_entity`（`RUVIA_REDIS_ENTITY` 实体）。校验前缀与索引列（未知列、重复列、非安全标识符、种类与列类型不符、列名以 `__ruvia_` 开头）并抛 `std::invalid_argument` |
+| `template <typename entity_type> requires redis_entity<entity_type> static redis_search_mapping create(const redis_repository_config& config = {})` | 约束：`entity_type` 满足 `redis_entity`（`redis_entity_base` 派生宿主，含 `RUVIA_REDIS_ENTITY`）。校验前缀与索引列（未知列、重复列、非安全标识符、种类与列类型不符、列名以 `__ruvia_` 开头）并抛 `std::invalid_argument` |
 | `redis_search_mapping(const redis_search_mapping& other)` | 拷贝构造（深拷贝） |
 | `redis_search_mapping& operator=(const redis_search_mapping& other)` | 拷贝赋值（深拷贝） |
 | `redis_search_mapping(redis_search_mapping&&) noexcept = default` | 移动；被移出的 mapping 再使用抛 `std::logic_error` |
@@ -3421,7 +3423,7 @@ auto reply = co_await redis.command(std::move(command));
 
 #### 6.2.8 `redis_repository<entity_type>`
 
-由 `redis_executor::repository<Entity>(mapping)` / `repository<Entity>()` 创建（见 [6.1.8](#api-redis-executor-h)）；`entity_type` 须为 `RUVIA_REDIS_ENTITY` 实体（`static_assert`）。repository 绑定所属 worker 的操作作用域并借用 mapping；作用域结束后调用抛 `std::logic_error`。全部操作方法为 `const`，返回 lazy `task`，失败语义同 [6.1.2 错误模型](#api-redis-executor-h)。
+由 `redis_executor::repository<Entity>(mapping)` / `repository<Entity>()` 创建（见 [6.1.8](#api-redis-executor-h)）；`entity_type` 须满足 `redis_entity`（`static_assert`）。repository 绑定所属 worker 的操作作用域并借用 mapping；作用域结束后调用抛 `std::logic_error`。全部操作方法为 `const`，返回 lazy `task`，失败语义同 [6.1.2 错误模型](#api-redis-executor-h)。
 
 | 声明 | 说明 |
 | --- | --- |

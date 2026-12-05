@@ -45,7 +45,7 @@ struct model_parse_access final {
 private:
     template <typename model_type>
     static void apply_defaults(model_type& value) {
-        model::visit_model_fields(value, model::model_access::schema<model_type>(), [](const auto&, auto& slot) {
+        visit_model_fields(value, [](const auto&, auto& slot) {
             slot.apply_default();
         });
     }
@@ -416,7 +416,7 @@ enum class serialized_field_kind {
 template <typename model_type, typename visitor_type>
 void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bool already_started = false) {
     bool first = !already_started;
-    visit_model_fields(value, model_access::schema<model_type>(), [&](const auto&, const auto& slot) {
+    visit_model_fields(value, [&](const auto&, const auto& slot) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         const auto& field_value = slot.value();
         if constexpr (slot_type::required) {

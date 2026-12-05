@@ -89,24 +89,6 @@ bool match_pattern_atoms(std::span<const pattern_atom> atoms, std::string_view v
     return match_pattern_atoms_from(atoms, value, 0, 0, budget);
 }
 
-bool is_email_like(std::string_view value) noexcept {
-    const auto at = value.find('@');
-    if (at == std::string_view::npos || at == 0 || at + 1 >= value.size() || value.find('@', at + 1) != std::string_view::npos) {
-        return false;
-    }
-    const auto domain = value.substr(at + 1);
-    if (domain.front() == '.' || domain.back() == '.' || domain.find('.') == std::string_view::npos || domain.find("..") != std::string_view::npos) {
-        return false;
-    }
-    for (const char c : value) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (byte <= 0x20 || byte == 0x7F) {
-            return false;
-        }
-    }
-    return true;
-}
-
 std::string_view model_path::render_to(std::span<char> buffer) const noexcept {
     std::size_t length = 0;
     append_to_buffer(buffer, length);
@@ -143,6 +125,24 @@ void model_path::append_to_buffer(std::span<char> buffer, std::size_t& length) c
 }
 
 }  // namespace detail::model
+
+bool is_email_like(std::string_view value) noexcept {
+    const auto at = value.find('@');
+    if (at == std::string_view::npos || at == 0 || at + 1 >= value.size() || value.find('@', at + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto domain = value.substr(at + 1);
+    if (domain.front() == '.' || domain.back() == '.' || domain.find('.') == std::string_view::npos || domain.find("..") != std::string_view::npos) {
+        return false;
+    }
+    for (const char c : value) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte <= 0x20 || byte == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
 
 namespace detail {
 

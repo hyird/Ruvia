@@ -3,8 +3,6 @@
 #if defined(RUVIA_ENABLE_HTTP3)
 
 #include <ngtcp2/ngtcp2.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <array>
 #include <bit>
@@ -36,6 +34,7 @@
 #include "response_file.h"
 #include "route_table.h"
 #include "ruvia/http3_quic_connection.h"
+#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
@@ -239,12 +238,6 @@ private:
     multiplexed_file_read_limiter file_reads_;
 };
 
-}  // namespace ruvia::detail
-
-struct ngtcp2_crypto_ossl_ctx;
-
-namespace ruvia::detail {
-
 struct http3_worker_services;
 
 // Per-stream DATA a connection holds between submission and the peer's
@@ -410,13 +403,12 @@ private:
         ended,
     };
 
-    static ngtcp2_conn* native_connection(ngtcp2_crypto_conn_ref* reference) noexcept;
     static bool new_connection_id(quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t size, void* user_data) noexcept;
     static bool remove_connection_id(const quic_cid& cid, void* user_data) noexcept;
 
     [[nodiscard]] static quic_timestamp now() noexcept;
     [[nodiscard]] http3_quic_path path(const asio::ip::udp::endpoint& remote) const noexcept;
-    void register_connection_id(const ngtcp2_cid& cid);
+    void register_connection_id(const quic_cid& cid);
     void unregister_connection_ids() noexcept;
 
     // Connection events.
@@ -476,10 +468,7 @@ private:
     std::optional<tls_client_hello_observation> client_hello_;
     // Keys this connection holds in the endpoint's table.
     std::vector<http3_cid_key> connection_ids_;
-    std::unique_ptr<SSL, free_tls> tls_;
-    std::array<unsigned char, 32> tls_resumption_context_{};
-    std::unique_ptr<ngtcp2_crypto_ossl_ctx, free_crypto> crypto_;
-    ngtcp2_crypto_conn_ref connection_reference_{};
+    http3_quic_tls_session tls_;
     // Destroyed first: ngtcp2 still references the TLS objects above.
     std::optional<http3_quic_connection> connection_;
     http3_quic_datagram datagram_;

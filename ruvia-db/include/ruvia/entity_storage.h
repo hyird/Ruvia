@@ -620,10 +620,17 @@ void assign_entity_value(t_type& out, v_type&& value) {
     }
 }
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
+// Owning three-state (unset / null / value) storage for entity column
+// descriptors. Each descriptor provides `name` (fixed_string) and
+// `value_type`; set_null additionally requires `options.nullable_`.
 template <typename... columns>
 class entity_value_storage final {
-    static_assert(unique_entity_columns<columns...>(), "duplicate entity column name");
-    using slots_type = std::tuple<entity_value_slot<typename columns::value_type>...>;
+    static_assert(detail::unique_entity_columns<columns...>(), "duplicate entity column name");
+    using slots_type = std::tuple<detail::entity_value_slot<typename columns::value_type>...>;
     template <fixed_string name>
     auto& slot() noexcept {
         return std::get<column_index<name>()>(slots_);
@@ -637,7 +644,7 @@ public:
     using columns_type = std::tuple<columns...>;
     template <fixed_string name>
     static consteval std::size_t column_index() {
-        constexpr auto result_value = descriptor_index<columns_type, name>();
+        constexpr auto result_value = detail::descriptor_index<columns_type, name>();
         static_assert(result_value < sizeof...(columns), "unknown entity column");
         return result_value;
     }
@@ -681,7 +688,7 @@ public:
     template <fixed_string name, typename value_type>
     void set(value_type&& value) {
         auto& target = slot<name>();
-        assign_entity_value(target.value_, std::forward<value_type>(value));
+        detail::assign_entity_value(target.value_, std::forward<value_type>(value));
         target.state_ = decltype(target.state_)::value;
     }
     template <fixed_string name>
@@ -713,9 +720,98 @@ public:
         const auto& value = slot<name>();
         return value.state_ == decltype(value.state_)::value;
     }
+
+private:
     slots_type slots_;
 };
 
+// Zero-overhead CRTP host shared by every entity kind (SQL entity, SQL
+// projection, Redis entity): owns one `storage_type` (entity_value_storage or
+// db_entity_storage) and forwards its value API; mutators return the derived
+// host for chaining. State transitions belong to the storage. clone() copies
+// only the storage, so derived hosts declare no data members of their own.
+template <typename derived_type, typename storage_type>
+class entity_owner {
+public:
+    using columns_type = typename storage_type::columns_type;
+
+    entity_owner() = default;
+    entity_owner(const entity_owner&) = delete;
+    entity_owner& operator=(const entity_owner&) = delete;
+    entity_owner(entity_owner&&) noexcept = default;
+    entity_owner& operator=(entity_owner&&) noexcept = default;
+
+    [[nodiscard]] derived_type clone() const {
+        derived_type copy;
+        static_cast<entity_owner&>(copy).storage_ = storage_.clone();
+        return copy;
+    }
+    template <fixed_string name>
+    static consteval std::size_t column_index() {
+        return storage_type::template column_index<name>();
+    }
+    template <fixed_string name>
+    static consteval std::string_view column_name() noexcept {
+        return storage_type::template column_name<name>();
+    }
+    template <fixed_string name>
+    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
+        return storage_.template get<name>();
+    }
+    template <fixed_string name>
+    const auto& get() const&& = delete;
+    template <fixed_string name>
+    [[nodiscard]] auto take() && {
+        return std::move(storage_).template take<name>();
+    }
+    template <fixed_string name, typename value_type>
+    derived_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND {
+        storage_.template set<name>(std::forward<value_type>(value));
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string name, typename value_type>
+    derived_type& set(value_type&&) && = delete;
+    template <fixed_string name>
+    derived_type& set_null() & noexcept(noexcept(std::declval<storage_type&>().template set_null<name>())) RUVIA_LIFETIMEBOUND
+        requires requires(storage_type& owned) { owned.template set_null<name>(); }
+    {
+        storage_.template set_null<name>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string name>
+    derived_type& set_null() &&
+        requires requires(storage_type& owned) { owned.template set_null<name>(); }
+    = delete;
+    template <fixed_string name>
+    derived_type& reset() & noexcept(noexcept(std::declval<storage_type&>().template reset<name>())) RUVIA_LIFETIMEBOUND {
+        storage_.template reset<name>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string name>
+    derived_type& reset() && = delete;
+    template <fixed_string name>
+    [[nodiscard]] bool is_set() const noexcept {
+        return storage_.template is_set<name>();
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool is_null() const noexcept {
+        return storage_.template is_null<name>();
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool has_value() const noexcept {
+        return storage_.template has_value<name>();
+    }
+
+protected:
+    [[nodiscard]] storage_type& storage() & noexcept {
+        return storage_;
+    }
+
+private:
+    storage_type storage_;
+};
+
+namespace detail {
 template <typename tuple>
 struct entity_storage_from_tuple;
 template <typename... columns>
@@ -723,89 +819,6 @@ struct entity_storage_from_tuple<std::tuple<columns...>> {
     using type = entity_value_storage<columns...>;
 };
 
-}  // namespace ruvia::detail
-
-// Construction, row rebinding and column lookup shared by every entity owner
-// macro (SQL entity, SQL projection, Redis entity). Leaves access public.
-#define RUVIA_DETAIL_ENTITY_OWNER_API(owner, storage_type, member) \
-private:                                                           \
-    template <typename>                                            \
-    friend class ::ruvia::entity_rows;                             \
-    explicit owner(storage_type&& storage) noexcept :              \
-        member(std::move(storage)) {}                              \
-                                                                   \
-public:                                                            \
-    owner() = default;                                             \
-    owner(const owner&) = delete;                                  \
-    owner& operator=(const owner&) = delete;                       \
-    owner(owner&&) noexcept = default;                             \
-    owner& operator=(owner&&) noexcept = default;                  \
-    [[nodiscard]] owner clone() const {                            \
-        return owner(member.clone());                              \
-    }                                                              \
-    template <::ruvia::fixed_string field_name>                    \
-    static consteval std::size_t column_index() {                  \
-        return storage_type::template column_index<field_name>();  \
-    }                                                              \
-    template <::ruvia::fixed_string field_name>                    \
-    static consteval std::string_view column_name() noexcept {     \
-        return storage_type::template column_name<field_name>();   \
-    }
-
-// Public value facades only forward; state transitions belong to the owner.
-#define RUVIA_DETAIL_ENTITY_VALUE_API(member)                               \
-    template <::ruvia::fixed_string name>                                   \
-    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {            \
-        return member.template get<name>();                                 \
-    }                                                                       \
-    template <::ruvia::fixed_string name>                                   \
-    const auto& get() const&& = delete;                                     \
-    template <::ruvia::fixed_string name>                                   \
-    [[nodiscard]] auto take() && {                                          \
-        return std::move(member).template take<name>();                     \
-    }                                                                       \
-    template <::ruvia::fixed_string name, typename value_type>              \
-    auto& set(value_type&& value) & RUVIA_LIFETIMEBOUND {                   \
-        member.template set<name>(std::forward<value_type>(value));         \
-        return *this;                                                       \
-    }                                                                       \
-    template <::ruvia::fixed_string name, typename value_type>              \
-    auto& set(value_type&&) && = delete;                                    \
-    template <::ruvia::fixed_string name>                                   \
-    auto& set_null() & noexcept(noexcept(member.template set_null<name>())) \
-        RUVIA_LIFETIMEBOUND                                                 \
-        requires requires { member.template set_null<name>(); }             \
-    {                                                                       \
-        member.template set_null<name>();                                   \
-        return *this;                                                       \
-    }                                                                       \
-    template <::ruvia::fixed_string name>                                   \
-    auto& set_null() &&                                                     \
-        requires requires { member.template set_null<name>(); }             \
-    = delete;                                                               \
-    template <::ruvia::fixed_string name>                                   \
-    auto& reset() & noexcept(noexcept(member.template reset<name>()))       \
-        RUVIA_LIFETIMEBOUND {                                               \
-        member.template reset<name>();                                      \
-        return *this;                                                       \
-    }                                                                       \
-    template <::ruvia::fixed_string name>                                   \
-    auto& reset() && = delete;                                              \
-    template <::ruvia::fixed_string name>                                   \
-    [[nodiscard]] bool is_set() const noexcept {                            \
-        return member.template is_set<name>();                              \
-    }                                                                       \
-    template <::ruvia::fixed_string name>                                   \
-    [[nodiscard]] bool is_null() const noexcept {                           \
-        return member.template is_null<name>();                             \
-    }                                                                       \
-    template <::ruvia::fixed_string name>                                   \
-    [[nodiscard]] bool has_value() const noexcept {                         \
-        return member.template has_value<name>();                           \
-    }
-
-namespace ruvia {
-namespace detail {
 struct query_row_count_policy final {
     static constexpr std::uint64_t default_value = 0;
     static constexpr bool implicit_conversion = true;
@@ -1209,7 +1222,7 @@ void apply_model_patch(entity_type& target, const model_type& patch) {
     using columns_type = typename entity_type::columns_type;
     using staged_storage_type = typename detail::entity_storage_from_tuple<columns_type>::type;
     staged_storage_type staged{};
-    detail::model::visit_model_fields(patch, detail::model::model_access::schema<model_type>(), [&](const auto& descriptor, const auto& slot) {
+    visit_model_fields(patch, [&](const auto& descriptor, const auto& slot) {
         using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
         constexpr auto field_name = descriptor_type::source_name;
         constexpr auto col_index = detail::descriptor_index<columns_type, field_name>();
@@ -1257,7 +1270,7 @@ template <typename model_type, any_entity entity_type>
     requires detail::is_model<model_type>
 [[nodiscard]] model_type from_entity(const entity_type& source) {
     model_type result{};
-    detail::model::visit_model_fields(result, detail::model::model_access::schema<model_type>(), [&](const auto& descriptor, auto& slot) {
+    visit_model_fields(result, [&](const auto& descriptor, auto& slot) {
         using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         using field_value_type = typename slot_type::value_type;

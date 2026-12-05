@@ -25,6 +25,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/crypto.h"
+#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -40,6 +41,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_session.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -70,14 +72,17 @@ void accept_extended_connect_websocket_response(http_client_websocket_handshake&
 }
 
 // Only adapts tunnel I/O. All WebSocket framing, lanes, control traffic,
-// interruption and close policy live in websocket_session_connection.
+// interruption and close policy live in the websocket_session above it.
 class http_client_websocket_transport final {
 public:
+    // Every write_bytes() call leaves as its own tunnel chunk: copying the
+    // payload sends a frame as one chunk instead of header and payload apart.
+    static constexpr duplex_write_borrow_policy write_borrow_policy = duplex_write_borrow_policy::never;
+
     http_client_websocket_transport(http_client_tunnel tunnel, std::int64_t& last_active_ms) :
         tunnel_(std::move(tunnel)),
         response_(*tunnel_.response_.state_),
         last_active_ms_(last_active_ms) {}
-
     template <typename check_type>
     task<bool> read_more(http_io_buffer& bytes, check_type check, asio::cancellation_slot slot) {
         struct cancellation_reset final {
@@ -200,7 +205,17 @@ private:
 class client_websocket_session final : public std::enable_shared_from_this<client_websocket_session> {
 public:
     client_websocket_session(http_client_pool& pool, http_client_tunnel tunnel, http_client_websocket_handshake&& handshake, websocket_client_deflate_offer deflate, websocket_lifecycle_options lifecycle, std::size_t message_limit) :
-        client_websocket_session(pool, std::move(tunnel), std::move(handshake), deflate, normalize_websocket_lifecycle_options(lifecycle), message_limit, normalized_lifecycle_tag{}) {}
+        worker_(pool.worker()),
+        retire_signal_(worker_),
+        connection_(http_client_websocket_transport(std::move(tunnel), last_active_ms_), worker_, websocket_session_options{
+                                                                                                      .protocol_ = {.message_limit_ = protocol_byte_limit::limited(message_limit), .compression_ = handshake.compression_, .role_ = websocket_connection_role::client, .deflater_ = deflate.deflater_},
+                                                                                                      .subprotocol_ = std::move(handshake.selected_subprotocol_),
+                                                                                                      .lifecycle_ = lifecycle,
+                                                                                                  }) {
+        // Tunnel writes report progress per chunk, so a slow but moving
+        // write is not mistaken for a stalled peer.
+        websocket_session_access::core(connection_.session()).bind_activity_clock(last_active_ms_);
+    }
     static void retire(void* target) noexcept {
         auto& self = *static_cast<client_websocket_session*>(target);
         self.retiring_ = true;
@@ -215,77 +230,21 @@ public:
             co_await self->retire_signal_.wait();
         }
         stop_registration.reset();
-        self->stop_liveness_timer();
-        co_await self->connection_.core().detach_and_drain_writes();
-        if (const auto failure = self->connection_.core().take_background_failure()) {
-            report_unhandled_failure("WebSocket client session", failure);
+        try {
+            co_await self->connection_.session().join();
+        } catch (...) {
+            report_unhandled_failure("WebSocket client session", std::current_exception());
         }
     }
 
 private:
-    struct normalized_lifecycle_tag final {};
-
-    client_websocket_session(http_client_pool& pool, http_client_tunnel tunnel, http_client_websocket_handshake&& handshake, websocket_client_deflate_offer deflate, websocket_lifecycle_options lifecycle, std::size_t message_limit, normalized_lifecycle_tag) :
-        worker_(pool.worker()),
-        retire_signal_(worker_),
-        check_interval_(liveness_check_interval(lifecycle)),
-        connection_(http_client_websocket_transport(std::move(tunnel), last_active_ms_), worker_, websocket_liveness_binding::external_clock(last_active_ms_), lifecycle, protocol_byte_limit::limited(message_limit), {}, {.compression_ = handshake.compression_, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_key, .deflater_ = deflate.deflater_}, std::move(handshake.selected_subprotocol_)) {
-        arm_liveness_timer();
-    }
-
-    static std::optional<std::chrono::milliseconds> liveness_check_interval(const websocket_lifecycle_options& lifecycle) noexcept {
-        bool any = false;
-        auto interval = std::chrono::milliseconds(1000);
-        const auto tighten = [&](const std::optional<timeout_duration>& timeout) {
-            if (timeout) {
-                any = true;
-                interval = std::min(interval, std::max(std::chrono::milliseconds(1), timeout->value() / 2));
-            }
-        };
-        tighten(lifecycle.heartbeat_.ping_interval_);
-        tighten(lifecycle.heartbeat_.pong_timeout_);
-        tighten(lifecycle.close_handshake_timeout_);
-        tighten(lifecycle.idle_timeout_);
-        tighten(lifecycle.message_completion_timeout_);
-        return any ? std::optional(interval) : std::nullopt;
-    }
-    void arm_liveness_timer() noexcept {
-        if (liveness_stopped_ || !check_interval_.has_value() || !connection_.core().liveness_active()) {
-            return;
-        }
-        try {
-            (void)liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *check_interval_, [this](worker_timer_status outcome) noexcept {
-                if (outcome != worker_timer_status::expired || liveness_stopped_) {
-                    return;
-                }
-                connection_.core().heartbeat_tick(steady_now_ms());
-                arm_liveness_timer();
-            });
-        } catch (...) {
-            connection_.core().abort();
-        }
-    }
-    void stop_liveness_timer() noexcept {
-        liveness_stopped_ = true;
-        liveness_timer_.cancel();
-    }
-    static bool mask_key(void*, websocket_mask_key_type& key) noexcept {
-        return fill_random_bytes(key);
-    }
     worker_ref worker_;
     worker_signal retire_signal_;
     std::int64_t last_active_ms_{steady_stamp_ms()};
-    std::optional<std::chrono::milliseconds> check_interval_;
-    bool liveness_stopped_{false};
     bool retiring_{false};
 
 public:
     websocket_session_connection<http_client_websocket_transport> connection_;
-
-private:
-    // Declared last so destruction cancels any pending liveness timer before
-    // connection_ and last_active_ms_ begin teardown.
-    worker_timer_registration liveness_timer_;
 };
 
 }  // namespace ruvia::detail
@@ -427,7 +386,7 @@ task<websocket> http_client_websocket_request::connect_owned(http_client_websock
         throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status());
     }
     auto owner = std::make_shared<detail::client_websocket_session>(pool, std::move(*tunnel), std::move(*handshake), request.deflate_, request.lifecycle_, request.max_message_bytes_);
-    auto result = detail::make_websocket_facade(owner->connection_);
+    auto result = owner->connection_.session().open();
     pool.tasks().spawn(detail::client_websocket_session::run(owner, pool.pool_stop_token()));
     result.state_->owner_ = owner;
     result.state_->retire_ = &detail::client_websocket_session::retire;

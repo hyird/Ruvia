@@ -128,7 +128,7 @@ struct model_form_access final {
 private:
     template <typename model_type>
     static void apply_defaults(model_type& value) {
-        model::visit_model_fields(value, model::model_access::schema<model_type>(), [](const auto&, auto& slot) {
+        visit_model_fields(value, [](const auto&, auto& slot) {
             slot.apply_default();
         });
     }
@@ -187,7 +187,7 @@ private:
     template <typename model_type>
     static void bind_form_field_ignore_case(model_type& value, std::string_view key, std::string_view field_value, std::vector<validation_issue>* issues) {
         bool matched = false;
-        model::visit_model_fields(value, model::model_access::schema<model_type>(), [&](const auto&, auto& slot) {
+        visit_model_fields(value, [&](const auto&, auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             if (matched || !slot_type::matches_wire_or_alias(key, true)) {
                 return;

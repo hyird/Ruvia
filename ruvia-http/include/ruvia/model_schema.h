@@ -411,172 +411,14 @@ struct compiled_pattern_plan final {
     static constexpr std::size_t capacity = pattern.view().size() < max_pattern_bytes ? pattern.view().size() : max_pattern_bytes;
     static constexpr auto value = compile_pattern_plan<capacity>(pattern.view());
     static_assert(value.valid_,
-        "RUVIA_PATTERN supports only anchored patterns using literals, '.', character classes, \\d, \\w, \\s, and '*', '+', '?'. "
+        "matches_pattern / pattern_rule (RUVIA_PATTERN) support only anchored patterns using literals, '.', character classes, \\d, \\w, \\s, and '*', '+', '?'. "
         "Escaped letters and digits other than \\d, \\w, \\s (such as \\n or \\D) are unsupported. "
-        "Ranges require ordered single-character endpoints. Use RUVIA_CUSTOM for other matching logic.");
+        "Ranges require ordered single-character endpoints. Use custom_rule (RUVIA_CUSTOM) for other matching logic.");
 };
 
 inline constexpr std::size_t max_pattern_match_steps = 1'000'000;
 
 [[nodiscard]] bool match_pattern_atoms(std::span<const pattern_atom> atoms, std::string_view value) noexcept;
-
-template <fixed_string pattern>
-[[nodiscard]] bool match_pattern_plan(std::string_view value) noexcept {
-    constexpr const auto& plan = compiled_pattern_plan<pattern>::value;
-    return match_pattern_atoms(std::span<const pattern_atom>(plan.atoms_.data(), plan.count_), value);
-}
-
-// Validation rule descriptors.
-template <auto bound, fixed_string error_message>
-struct min final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <auto bound, fixed_string error_message>
-struct max final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <auto bound, fixed_string error_message>
-struct gt final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <auto bound, fixed_string error_message>
-struct lt final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct min_bytes final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct max_bytes final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct min_chars final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct max_chars final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <fixed_string error_message>
-struct not_empty final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <fixed_string error_message>
-struct uuid_rule final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <fixed_string error_message, fixed_string... values>
-struct one_of final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <fixed_string error_message>
-struct email final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <auto validation_predicate, fixed_string error_message>
-struct custom final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-template <fixed_string pattern, fixed_string error_message>
-struct pattern_rule final {
-    using ruvia_validation_rule_marker_type = void;
-    static_assert(compiled_pattern_plan<pattern>::value.valid_, "RUVIA_PATTERN requires a valid pattern");
-};
-
-template <typename... inner_rule_types>
-struct each_rule final {
-    using ruvia_validation_rule_marker_type = void;
-};
-
-// Field options.
-template <auto provider>
-struct default_value final {
-    using ruvia_default_rule_marker_type = void;
-    using ruvia_model_option_marker_type = void;
-
-    [[nodiscard]] static constexpr decltype(auto) value() {
-        return provider();
-    }
-};
-
-template <auto provider>
-struct initial final {
-    using ruvia_initial_rule_marker_type = void;
-    using ruvia_model_option_marker_type = void;
-
-    [[nodiscard]] static constexpr decltype(auto) value() {
-        return provider();
-    }
-};
-
-struct nullable final {
-    using ruvia_model_option_marker_type = void;
-};
-
-struct omit_empty final {
-    using ruvia_model_option_marker_type = void;
-};
-
-struct emit_null final {
-    using ruvia_model_option_marker_type = void;
-};
-
-struct stringify_int64 final {
-    using ruvia_model_option_marker_type = void;
-};
-
-struct decimal_as_number final {
-    using ruvia_model_option_marker_type = void;
-};
-
-template <bytes_encoding encoding_value>
-struct bytes_codec_option final {
-    using ruvia_bytes_codec_marker_type = void;
-    using ruvia_model_option_marker_type = void;
-    static constexpr bytes_encoding encoding = encoding_value;
-};
-
-template <fixed_string... alias_names>
-struct field_aliases final {
-    static_assert(sizeof...(alias_names) > 0, "RUVIA_ALIAS requires at least one wire alias");
-    using ruvia_alias_option_marker_type = void;
-    using ruvia_model_option_marker_type = void;
-    static constexpr std::array<std::string_view, sizeof...(alias_names)> names{alias_names.view()...};
-};
-
-// Model-level options inside RUVIA_MODEL(...).
-template <naming_convention convention_value>
-struct model_naming_option final {
-    using ruvia_model_level_naming_marker_type = void;
-    using ruvia_model_level_option_marker_type = void;
-    static constexpr naming_convention convention = convention_value;
-};
-
-template <auto check_fn>
-struct model_validate_option final {
-    using ruvia_model_level_validate_marker_type = void;
-    using ruvia_model_level_option_marker_type = void;
-
-    template <typename model_type, typename sink_type>
-    static void invoke(const model_type& model_value, sink_type& sink) {
-        check_fn(model_value, sink);
-    }
-};
 
 template <typename t_type>
 [[nodiscard]] std::size_t model_size(const t_type& value) noexcept {
@@ -596,19 +438,12 @@ template <typename t_type>
     }
 }
 
-[[nodiscard]] bool is_email_like(std::string_view value) noexcept;
-
+// Text accepted by the standalone text rules: ruvia::string fields or any value viewable as std::string_view.
 template <typename t_type>
-[[nodiscard]] bool is_empty_value(const t_type& value) noexcept {
-    if constexpr (detail::is_ruvia_string<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_array<t_type> || detail::is_ruvia_boxed_array<t_type> || detail::is_ruvia_map<t_type>) {
-        return value.empty();
-    } else {
-        return false;
-    }
-}
+inline constexpr bool is_rule_text = detail::is_ruvia_string<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
 
-// D4: RUVIA_MIN / RUVIA_MAX apply to numbers, bytes, arrays, and maps.
-// Strings use explicit RUVIA_MIN_BYTES / RUVIA_MAX_BYTES or RUVIA_MIN_CHARS / RUVIA_MAX_CHARS.
+// D4: min_rule / max_rule apply to numbers, bytes, arrays, and maps.
+// Strings use explicit min_bytes_rule / max_bytes_rule or min_chars_rule / max_chars_rule.
 template <typename t_type>
 [[nodiscard]] constexpr bool model_has_container_size_rule() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
@@ -619,6 +454,399 @@ template <typename t_type>
 [[nodiscard]] constexpr bool model_has_number_rule() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
     return (detail::is_model_scalar<value_type> && !std::is_same_v<value_type, bool>) || detail::is_ruvia_decimal<value_type>;
+}
+
+template <auto bound_type>
+[[nodiscard]] consteval bool valid_model_size_bound() {
+    if constexpr (std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>) {
+        return std::in_range<std::size_t>(+bound_type);
+    } else {
+        return false;
+    }
+}
+
+template <auto bound_type, typename value_type, typename compare_type>
+[[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
+    static_assert(!detail::is_ruvia_string<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::string; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
+    if constexpr (model_has_container_size_rule<value_type>()) {
+        static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
+        return beyond(model_size(value), bound_type);
+    } else if constexpr (model_has_number_rule<value_type>()) {
+        if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
+            static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer values require an integral bound");
+        }
+        if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
+            return beyond(value, decimal(bound_type.view()));
+        } else {
+            return beyond(value, bound_type);
+        }
+    } else {
+        static_assert(detail::always_false<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) require a numeric, bytes, array, or map value");
+    }
+}
+
+template <auto bound_type, typename value_type, typename compare_type>
+[[nodiscard]] bool beyond_strict_number_bound(const value_type& value, compare_type beyond) {
+    static_assert(model_has_number_rule<value_type>(), "gt_rule/lt_rule (RUVIA_GT/RUVIA_LT) require a numeric value");
+    if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
+        static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer values require an integral bound");
+    }
+    if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
+        return beyond(value, decimal(bound_type.view()));
+    } else {
+        return beyond(value, bound_type);
+    }
+}
+
+// Calls `visitor(element, segment)` for each array index or map key until it returns false.
+template <typename value_type, typename visitor_type>
+[[nodiscard]] bool visit_rule_elements(const value_type& value, visitor_type& visitor) {
+    if constexpr (detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type>) {
+        std::size_t index = 0;
+        for (const typename value_type::value_type& element : value) {
+            if (!visitor(element, index++)) {
+                return false;
+            }
+        }
+        return true;
+    } else if constexpr (detail::is_ruvia_map<value_type>) {
+        for (const auto& entry : value) {
+            if (!visitor(entry.value_, entry.key_.view())) {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires an array, boxed_array, or map value");
+    }
+}
+
+}  // namespace ruvia::detail::model
+
+namespace ruvia {
+
+// Syntactic e-mail shape check: one '@', nonempty local part, dotted domain without empty labels at
+// either end or "..", and no ASCII control or space bytes. It is not an RFC 5322 address parser.
+[[nodiscard]] bool is_email_like(std::string_view value) noexcept;
+
+// Whole-string match against a pattern compiled and validated at compile time. Backtracking is
+// bounded by detail::model::max_pattern_match_steps; exhausting the budget reports no match.
+template <fixed_string pattern>
+[[nodiscard]] bool matches_pattern(std::string_view value) noexcept {
+    constexpr const auto& plan = detail::model::compiled_pattern_plan<pattern>::value;
+    return detail::model::match_pattern_atoms(std::span<const detail::model::pattern_atom>(plan.atoms_.data(), plan.count_), value);
+}
+
+template <typename... inner_rule_types>
+struct each_rule;
+
+namespace detail::model {
+
+template <typename rule_type>
+inline constexpr bool is_each_rule = false;
+
+template <typename... inner_rule_types>
+inline constexpr bool is_each_rule<each_rule<inner_rule_types...>> = true;
+
+}  // namespace detail::model
+
+// A leaf rule is a stateless type with static `code`, `message`, and `accepts(value)`;
+// `each_rule` applies leaf or nested rules to every container element.
+template <typename rule_type>
+concept validation_rule = std::is_empty_v<rule_type> && (detail::model::is_each_rule<rule_type> || requires {
+    { rule_type::code } -> std::convertible_to<std::string_view>;
+    { rule_type::message } -> std::convertible_to<std::string_view>;
+});
+
+template <auto bound, fixed_string error_message>
+struct min_rule final {
+    static constexpr std::string_view code = "too_small";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return !detail::model::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
+            return detail::validation_less(left, right);
+        });
+    }
+};
+
+template <auto bound, fixed_string error_message>
+struct max_rule final {
+    static constexpr std::string_view code = "too_big";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return !detail::model::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
+            return detail::validation_greater(left, right);
+        });
+    }
+};
+
+template <auto bound, fixed_string error_message>
+struct gt_rule final {
+    static constexpr std::string_view code = "too_small";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return !detail::model::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
+            return detail::validation_less_equal(left, right);
+        });
+    }
+};
+
+template <auto bound, fixed_string error_message>
+struct lt_rule final {
+    static constexpr std::string_view code = "too_big";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return !detail::model::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
+            return detail::validation_greater_equal(left, right);
+        });
+    }
+};
+
+template <std::size_t bound, fixed_string error_message>
+struct min_bytes_rule final {
+    static constexpr std::string_view code = "too_small";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::bytes");
+        if constexpr (detail::is_ruvia_bytes<value_type>) {
+            return value.size() >= bound;
+        } else {
+            return detail::model::model_string(value).size() >= bound;
+        }
+    }
+};
+
+template <std::size_t bound, fixed_string error_message>
+struct max_bytes_rule final {
+    static constexpr std::string_view code = "too_big";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::bytes");
+        if constexpr (detail::is_ruvia_bytes<value_type>) {
+            return value.size() <= bound;
+        } else {
+            return detail::model::model_string(value).size() <= bound;
+        }
+    }
+};
+
+template <std::size_t bound, fixed_string error_message>
+struct min_chars_rule final {
+    static constexpr std::string_view code = "too_small";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        static_assert(detail::model::is_rule_text<value_type>, "min_chars_rule (RUVIA_MIN_CHARS) requires text");
+        return utf8_codepoint_count(detail::model::model_string(value)) >= bound;
+    }
+};
+
+template <std::size_t bound, fixed_string error_message>
+struct max_chars_rule final {
+    static constexpr std::string_view code = "too_big";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        static_assert(detail::model::is_rule_text<value_type>, "max_chars_rule (RUVIA_MAX_CHARS) requires text");
+        return utf8_codepoint_count(detail::model::model_string(value)) <= bound;
+    }
+};
+
+template <fixed_string error_message>
+struct not_empty_rule final {
+    static constexpr std::string_view code = "empty";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        if constexpr (detail::model::is_rule_text<value_type>) {
+            return !detail::model::model_string(value).empty();
+        } else {
+            static_assert(detail::is_ruvia_bytes<value_type> || detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type> || detail::is_ruvia_map<value_type>, "not_empty_rule (RUVIA_NOT_EMPTY) requires text, bytes, array, or map");
+            return !value.empty();
+        }
+    }
+};
+
+template <fixed_string error_message>
+struct uuid_rule final {
+    static constexpr std::string_view code = "uuid";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        static_assert(detail::model::is_rule_text<value_type>, "uuid_rule (RUVIA_UUID) requires text (or use ruvia::uuid as the field type)");
+        return uuid::try_parse(detail::model::model_string(value)).has_value();
+    }
+};
+
+template <fixed_string error_message, fixed_string... values>
+struct one_of_rule final {
+    static constexpr std::string_view code = "one_of";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        const auto actual = detail::model::model_string(value);
+        return ((actual == values.view()) || ...);
+    }
+};
+
+template <fixed_string error_message>
+struct email_rule final {
+    static constexpr std::string_view code = "email";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return is_email_like(detail::model::model_string(value));
+    }
+};
+
+template <fixed_string pattern, fixed_string error_message>
+struct pattern_rule final {
+    static_assert(detail::model::compiled_pattern_plan<pattern>::value.valid_, "pattern_rule (RUVIA_PATTERN) requires a valid pattern");
+
+    static constexpr std::string_view code = "pattern";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return matches_pattern<pattern>(detail::model::model_string(value));
+    }
+};
+
+template <auto predicate, fixed_string error_message>
+struct custom_rule final {
+    static constexpr std::string_view code = "custom";
+    static constexpr std::string_view message = error_message.view();
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        return predicate(value);
+    }
+};
+
+template <typename... inner_rule_types>
+struct each_rule final {
+    static_assert((validation_rule<inner_rule_types> && ... && true), "each_rule (RUVIA_EACH) arguments must be validation rules");
+
+    template <typename value_type>
+    [[nodiscard]] static bool accepts(const value_type& value) {
+        auto element_accepted = [](const auto& element, const auto&) {
+            return (inner_rule_types::accepts(element) && ... && true);
+        };
+        return detail::model::visit_rule_elements(value, element_accepted);
+    }
+};
+
+// Field options.
+template <auto provider>
+struct field_default final {
+    using ruvia_default_rule_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+
+    [[nodiscard]] static constexpr decltype(auto) value() {
+        return provider();
+    }
+};
+
+template <auto provider>
+struct field_initial final {
+    using ruvia_initial_rule_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+
+    [[nodiscard]] static constexpr decltype(auto) value() {
+        return provider();
+    }
+};
+
+struct field_nullable final {
+    using ruvia_model_option_marker_type = void;
+};
+
+struct field_omit_empty final {
+    using ruvia_model_option_marker_type = void;
+};
+
+struct field_emit_null final {
+    using ruvia_model_option_marker_type = void;
+};
+
+struct field_stringify_int64 final {
+    using ruvia_model_option_marker_type = void;
+};
+
+struct field_decimal_number final {
+    using ruvia_model_option_marker_type = void;
+};
+
+template <bytes_encoding encoding_value>
+struct field_bytes_encoding final {
+    using ruvia_bytes_codec_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+    static constexpr bytes_encoding encoding = encoding_value;
+};
+
+template <fixed_string... alias_names>
+struct field_aliases final {
+    static_assert(sizeof...(alias_names) > 0, "field_aliases (RUVIA_ALIAS) requires at least one wire alias");
+    using ruvia_alias_option_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+    static constexpr std::array<std::string_view, sizeof...(alias_names)> names{alias_names.view()...};
+};
+
+template <fixed_string wire_name_value>
+struct field_wire_name final {
+    using ruvia_wire_name_option_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+    static constexpr auto name = wire_name_value;
+};
+
+// Model-level options.
+template <naming_convention convention_value>
+struct model_naming_option final {
+    using ruvia_model_level_naming_marker_type = void;
+    using ruvia_model_level_option_marker_type = void;
+    static constexpr naming_convention convention = convention_value;
+};
+
+template <auto check_fn>
+struct model_validate_option final {
+    using ruvia_model_level_validate_marker_type = void;
+    using ruvia_model_level_option_marker_type = void;
+
+    template <typename model_type, typename sink_type>
+    static void invoke(const model_type& model_value, sink_type& sink) {
+        check_fn(model_value, sink);
+    }
+};
+
+}  // namespace ruvia
+
+namespace ruvia::detail::model {
+
+template <typename t_type>
+[[nodiscard]] bool is_empty_value(const t_type& value) noexcept {
+    if constexpr (detail::is_ruvia_string<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_array<t_type> || detail::is_ruvia_boxed_array<t_type> || detail::is_ruvia_map<t_type>) {
+        return value.empty();
+    } else {
+        return false;
+    }
 }
 
 template <typename validator_type>
@@ -650,7 +878,7 @@ private:
     std::optional<std::string> path_;
 };
 
-// Scoped sink passed to RUVIA_MODEL_VALIDATE lambdas: `sink.add("end", "range", "...")`
+// Scoped sink passed to model_validate_option checks: `sink.add("end", "range", "...")`
 // automatically prefixes the enclosing model's path.
 template <typename sink_type>
 class scoped_model_issue_sink final {
@@ -694,15 +922,15 @@ template <typename rule_type>
 }
 
 template <typename rule_type>
-[[nodiscard]] constexpr bool is_model_option() noexcept {
+[[nodiscard]] constexpr bool is_wire_name_option() noexcept {
     using unwrapped_rule_type = std::remove_cvref_t<rule_type>;
-    return requires { typename unwrapped_rule_type::ruvia_model_option_marker_type; };
+    return requires { typename unwrapped_rule_type::ruvia_wire_name_option_marker_type; };
 }
 
 template <typename rule_type>
-[[nodiscard]] constexpr bool is_validation_rule() noexcept {
+[[nodiscard]] constexpr bool is_model_option() noexcept {
     using unwrapped_rule_type = std::remove_cvref_t<rule_type>;
-    return requires { typename unwrapped_rule_type::ruvia_validation_rule_marker_type; };
+    return requires { typename unwrapped_rule_type::ruvia_model_option_marker_type; };
 }
 
 template <typename item_type>
@@ -723,186 +951,39 @@ template <typename item_type>
     return requires { typename unwrapped_type::ruvia_model_level_validate_marker_type; };
 }
 
-template <auto bound_type>
-[[nodiscard]] consteval bool valid_model_size_bound() {
-    if constexpr (std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>) {
-        return std::in_range<std::size_t>(+bound_type);
-    } else {
-        return false;
+// Single application path shared by field descriptors and validator::check.
+#if defined(_MSC_VER)
+#pragma warning(push)
+// A rule that holds for every value of a field's type leaves the report
+// unreachable once inlined; MSVC then warns on otherwise valid models.
+#pragma warning(disable : 4702)
+#endif
+template <typename value_type, typename sink_type, validation_rule rule_type>
+    requires(!is_each_rule<rule_type>)
+void apply_validation_rule(const value_type& value, const model_path& path, sink_type& sink, rule_type) {
+    if (!rule_type::accepts(value)) {
+        sink.add(path, rule_type::code, rule_type::message);
     }
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
-template <auto bound_type, typename value_type, typename compare_type>
-[[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
-    static_assert(!detail::is_ruvia_string<value_type>, "RUVIA_MIN/RUVIA_MAX do not accept ruvia::string; use RUVIA_MIN_BYTES/RUVIA_MAX_BYTES or RUVIA_MIN_CHARS/RUVIA_MAX_CHARS");
-    if constexpr (model_has_container_size_rule<value_type>()) {
-        static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
-        return beyond(model_size(value), bound_type);
-    } else if constexpr (model_has_number_rule<value_type>()) {
-        if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
-            static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer fields require an integral bound");
-        }
-        if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
-            return beyond(value, decimal(bound_type.view()));
-        } else {
-            return beyond(value, bound_type);
-        }
-    } else {
-        static_assert(detail::always_false<value_type>, "RUVIA_MIN/RUVIA_MAX require a numeric, bytes, array, or map field");
-    }
-}
-
-template <auto bound_type, typename value_type, typename compare_type>
-[[nodiscard]] bool beyond_strict_number_bound(const value_type& value, compare_type beyond) {
-    static_assert(model_has_number_rule<value_type>(), "RUVIA_GT/RUVIA_LT require a numeric field");
-    if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
-        static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer fields require an integral bound");
-    }
-    if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
-        return beyond(value, decimal(bound_type.view()));
-    } else {
-        return beyond(value, bound_type);
-    }
-}
-
-template <typename value_type, typename validator_type, auto bound_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const min<bound_type, message>&) {
-    if (beyond_model_bound<bound_type>(value, [](const auto& left, const auto& right) {
-        return detail::validation_less(left, right);
-    })) {
-        validator_value.add(path, "too_small", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, auto bound_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const max<bound_type, message>&) {
-    if (beyond_model_bound<bound_type>(value, [](const auto& left, const auto& right) {
-        return detail::validation_greater(left, right);
-    })) {
-        validator_value.add(path, "too_big", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, auto bound_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const gt<bound_type, message>&) {
-    if (beyond_strict_number_bound<bound_type>(value, [](const auto& left, const auto& right) {
-        return detail::validation_less_equal(left, right);
-    })) {
-        validator_value.add(path, "too_small", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, auto bound_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const lt<bound_type, message>&) {
-    if (beyond_strict_number_bound<bound_type>(value, [](const auto& left, const auto& right) {
-        return detail::validation_greater_equal(left, right);
-    })) {
-        validator_value.add(path, "too_big", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, std::size_t bound_value, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const min_bytes<bound_value, message>&) {
-    static_assert(detail::is_ruvia_string<value_type> || detail::is_ruvia_bytes<value_type>, "RUVIA_MIN_BYTES requires a ruvia::string or ruvia::bytes field");
-    if (value.size() < bound_value) {
-        validator_value.add(path, "too_small", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, std::size_t bound_value, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const max_bytes<bound_value, message>&) {
-    static_assert(detail::is_ruvia_string<value_type> || detail::is_ruvia_bytes<value_type>, "RUVIA_MAX_BYTES requires a ruvia::string or ruvia::bytes field");
-    if (value.size() > bound_value) {
-        validator_value.add(path, "too_big", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, std::size_t bound_value, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const min_chars<bound_value, message>&) {
-    static_assert(detail::is_ruvia_string<value_type>, "RUVIA_MIN_CHARS requires a ruvia::string field");
-    if (utf8_codepoint_count(value.view()) < bound_value) {
-        validator_value.add(path, "too_small", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, std::size_t bound_value, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const max_chars<bound_value, message>&) {
-    static_assert(detail::is_ruvia_string<value_type>, "RUVIA_MAX_CHARS requires a ruvia::string field");
-    if (utf8_codepoint_count(value.view()) > bound_value) {
-        validator_value.add(path, "too_big", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const not_empty<message>&) {
-    static_assert(detail::is_ruvia_string<value_type> || detail::is_ruvia_bytes<value_type> || detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type> || detail::is_ruvia_map<value_type>, "RUVIA_NOT_EMPTY requires a string, bytes, array, or map field");
-    if (value.empty()) {
-        validator_value.add(path, "empty", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const uuid_rule<message>&) {
-    static_assert(detail::is_ruvia_string<value_type>, "RUVIA_UUID requires a ruvia::string field (or use ruvia::uuid as the field type)");
-    if (!uuid::try_parse(value.view()).has_value()) {
-        validator_value.add(path, "uuid", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, fixed_string message, fixed_string... values>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const one_of<message, values...>&) {
-    const auto actual = model_string(value);
-    if (!((actual == values.view()) || ...)) {
-        validator_value.add(path, "one_of", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const email<message>&) {
-    if (!is_email_like(model_string(value))) {
-        validator_value.add(path, "email", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, fixed_string pattern, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const pattern_rule<pattern, message>&) {
-    const auto actual = model_string(value);
-    if (!match_pattern_plan<pattern>(actual)) {
-        validator_value.add(path, "pattern", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, auto predicate, fixed_string message>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const custom<predicate, message>&) {
-    if (!predicate(value)) {
-        validator_value.add(path, "custom", message.view());
-    }
-}
-
-template <typename value_type, typename validator_type, typename... inner_rule_types>
-void validate_rule(const value_type& value, const model_path& path, validator_type& validator_value, const each_rule<inner_rule_types...>&) {
-    static_assert((is_validation_rule<inner_rule_types>() && ... && true), "RUVIA_EACH arguments must be validation rules");
-    if constexpr (detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type>) {
-        std::size_t index = 0;
-        for (const typename value_type::value_type& element : value) {
-            const model_path item_path(path, index++);
-            (validate_rule(element, item_path, validator_value, inner_rule_types{}), ...);
-        }
-    } else if constexpr (detail::is_ruvia_map<value_type>) {
-        for (const auto& entry : value) {
-            const model_path entry_path(path, entry.key_.view());
-            (validate_rule(entry.value_, entry_path, validator_value, inner_rule_types{}), ...);
-        }
-    } else {
-        static_assert(detail::always_false<value_type>, "RUVIA_EACH requires an array, boxed_array, or map field");
-    }
+template <typename value_type, typename sink_type, typename... inner_rule_types>
+void apply_validation_rule(const value_type& value, const model_path& path, sink_type& sink, each_rule<inner_rule_types...>) {
+    auto apply_to_element = [&path, &sink](const auto& element, const auto& segment) {
+        const model_path element_path(path, segment);
+        (apply_validation_rule(element, element_path, sink, inner_rule_types{}), ...);
+        return true;
+    };
+    (void)visit_rule_elements(value, apply_to_element);
 }
 
 template <typename... rule_types>
 class rules final {
 public:
     constexpr rules() noexcept {
-        static_assert((is_validation_rule<rule_types>() && ... && true), "invalid field validation rule");
+        static_assert((validation_rule<rule_types> && ... && true), "invalid field validation rule");
     }
 
     template <typename value_type, typename validator_type>
@@ -910,7 +991,7 @@ public:
         if (state_value != model_field_state::parsed || !value) {
             return;
         }
-        (validate_rule(*value, path, validator_value, rule_types{}), ...);
+        (apply_validation_rule(*value, path, validator_value, rule_types{}), ...);
     }
 };
 
@@ -947,19 +1028,18 @@ struct model_access final {
 
     template <typename model_type>
     [[nodiscard]] static model_type empty() {
-        return model_type(empty_model_tag{});
+        return model_type::make_empty();
     }
 };
 
 template <typename model_type, typename... descriptor_types, typename visitor_type, std::size_t... indices>
-constexpr void visit_model_fields_impl(model_type& model, model_schema<descriptor_types...>, visitor_type&& visitor, std::index_sequence<indices...>) {
-    auto& visitor_ref = visitor;
-    (visitor_ref(descriptor_types{}, model_access::slot<indices>(model)), ...);
+constexpr void visit_model_fields_impl(model_type& model, model_schema<descriptor_types...>, visitor_type& visitor, std::index_sequence<indices...>) {
+    (visitor(descriptor_types{}, model_access::slot<indices>(model)), ...);
 }
 
 template <typename model_type, typename... descriptor_types, typename visitor_type>
-constexpr void visit_model_fields(model_type& model, model_schema<descriptor_types...> schema, visitor_type&& visitor) {
-    visit_model_fields_impl(model, schema, std::forward<visitor_type>(visitor), std::index_sequence_for<descriptor_types...>{});
+constexpr void visit_model_fields_impl(model_type& model, model_schema<descriptor_types...> schema, visitor_type& visitor) {
+    visit_model_fields_impl(model, schema, visitor, std::index_sequence_for<descriptor_types...>{});
 }
 
 template <typename model_type, typename sink_type, typename... validator_option_types>
@@ -972,13 +1052,25 @@ void run_model_level_validators(const model_type& model_value, const model_path&
 
 }  // namespace ruvia::detail::model
 
+namespace ruvia {
+
+// Visits every declared field in declaration order as `visitor(descriptor, slot)`. `descriptor` is the
+// field's required_field / optional_field type; `slot` is the field storage, const for a const model.
+template <typename model_type, typename visitor_type>
+    requires detail::is_model<model_type>
+constexpr void visit_model_fields(model_type& model, visitor_type&& visitor) {
+    detail::model::visit_model_fields_impl(model, detail::model::model_access::schema<model_type>(), visitor);
+}
+
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
 struct model_validation_access final {
     template <typename model_type>
     [[nodiscard]] static bool structure_valid(const model_type& model) {
         bool valid = true;
-        model::visit_model_fields(model, model::model_access::schema<model_type>(), [&](const auto&, const auto& slot) {
+        visit_model_fields(model, [&](const auto&, const auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             const auto state_value = slot.state();
             if (state_value == model_field_state::duplicate || state_value == model_field_state::invalid_type || state_value == model_field_state::element_invalid || (slot_type::required && state_value == model_field_state::missing)) {
@@ -1115,7 +1207,7 @@ private:
     template <typename model_type, typename sink_type>
     [[nodiscard]] static bool validate_structure(const model_type& model_value, const model::model_path& prefix, sink_type& sink) {
         bool valid = true;
-        model::visit_model_fields(model_value, model::model_access::schema<model_type>(), [&](const auto&, const auto& slot) {
+        visit_model_fields(model_value, [&](const auto&, const auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
 
             switch (slot.state()) {
@@ -1160,7 +1252,7 @@ private:
 
     template <typename model_type, typename sink_type>
     static void validate_field_rules(const model_type& model_value, const model::model_path& prefix, sink_type& sink) {
-        model::visit_model_fields(model_value, model::model_access::schema<model_type>(), [&](const auto& descriptor, const auto& slot) {
+        visit_model_fields(model_value, [&](const auto& descriptor, const auto& slot) {
             using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
             using value_type = typename descriptor_type::value_type;
             if constexpr (descriptor_type::has_field_rules || has_non_recursive_rules<value_type>()) {
@@ -1266,6 +1358,7 @@ class model_options final {
     static_assert(((is_initial_rule<option_types>() ? 1 : 0) + ... + 0) <= 1, "a model field may have at most one RUVIA_INITIAL");
     static_assert(((is_bytes_codec_option<option_types>() ? 1 : 0) + ... + 0) <= 1, "a model field may have at most one RUVIA_BYTES_* codec");
     static_assert(((is_alias_option<option_types>() ? 1 : 0) + ... + 0) <= 1, "a model field may have at most one RUVIA_ALIAS");
+    static_assert(((is_wire_name_option<option_types>() ? 1 : 0) + ... + 0) <= 1, "a model field may have at most one field_wire_name");
 
     template <typename option_type>
     [[nodiscard]] static consteval bytes_encoding extract_bytes_encoding() noexcept {
@@ -1282,20 +1375,20 @@ class model_options final {
     }
 
 public:
-    static constexpr bool nullable = (std::is_same_v<option_types, ::ruvia::detail::model::nullable> || ... || false);
+    static constexpr bool nullable = (std::is_same_v<option_types, ::ruvia::field_nullable> || ... || false);
     static constexpr bool has_initial = (is_initial_rule<option_types>() || ... || false);
     static constexpr bool has_default = (is_default_rule<option_types>() || ... || false);
     static constexpr bool has_bytes_codec = (is_bytes_codec_option<option_types>() || ... || false);
     static constexpr bytes_encoding binary_encoding = resolve_bytes_encoding();
-    static constexpr bool stringify_int64 = (std::is_same_v<option_types, ::ruvia::detail::model::stringify_int64> || ... || false);
-    static constexpr bool decimal_number = (std::is_same_v<option_types, ::ruvia::detail::model::decimal_as_number> || ... || false);
+    static constexpr bool stringify_int64 = (std::is_same_v<option_types, ::ruvia::field_stringify_int64> || ... || false);
+    static constexpr bool decimal_number = (std::is_same_v<option_types, ::ruvia::field_decimal_number> || ... || false);
 
     [[nodiscard]] static constexpr bool emit_null() noexcept {
-        return contains_option<::ruvia::detail::model::emit_null>();
+        return contains_option<::ruvia::field_emit_null>();
     }
 
     [[nodiscard]] static constexpr bool omit_empty() noexcept {
-        return contains_option<::ruvia::detail::model::omit_empty>();
+        return contains_option<::ruvia::field_omit_empty>();
     }
 
     [[nodiscard]] static constexpr bool matches_alias(std::string_view key, bool case_insensitive = false) noexcept {
@@ -1464,10 +1557,10 @@ template <fixed_string wire_name>
     return key.bytes_;
 }
 
-template <typename field_value_type, bool is_required, typename options_type, fixed_string field_wire_name>
+template <typename field_value_type, bool is_required, typename options_type, fixed_string wire_name_value>
 class model_field final {
     static_assert(std::is_empty_v<options_type>, "model field options must be stateless metadata");
-    static_assert(json_member_key_size<field_wire_name>() != 0, "Ruvia model wire names must be well-formed UTF-8");
+    static_assert(json_member_key_size<wire_name_value>() != 0, "Ruvia model wire names must be well-formed UTF-8");
     static_assert(!(is_required && options_type::has_default), "RUVIA_DEFAULT applies only to a missing optional field; declare it with RUVIA_OPTIONAL_FIELD");
     static_assert(!options_type::stringify_int64 || std::is_same_v<field_value_type, std::int64_t> || std::is_same_v<field_value_type, std::uint64_t>, "RUVIA_STRINGIFY_INT64 requires std::int64_t or std::uint64_t");
     static_assert(!options_type::decimal_number || detail::is_ruvia_decimal<field_value_type>, "RUVIA_DECIMAL_NUMBER requires ruvia::decimal");
@@ -1492,11 +1585,11 @@ public:
     constexpr model_field() noexcept = default;
 
     [[nodiscard]] constexpr std::string_view wire_name() const noexcept {
-        return field_wire_name.view();
+        return wire_name_value.view();
     }
 
     [[nodiscard]] static constexpr bool matches_wire_or_alias(std::string_view key, bool case_insensitive = false) noexcept {
-        if (case_insensitive ? http_ascii_equals_ignore_case(key, field_wire_name.view()) : (key == field_wire_name.view())) {
+        if (case_insensitive ? http_ascii_equals_ignore_case(key, wire_name_value.view()) : (key == wire_name_value.view())) {
             return true;
         }
         return options_type::matches_alias(key, case_insensitive);
@@ -1718,7 +1811,7 @@ private:
         state_ = detail::model_field_state::missing;
     }
 
-    static constexpr auto json_member_key_ = make_json_member_key<field_wire_name>();
+    static constexpr auto json_member_key_ = make_json_member_key<wire_name_value>();
     detail::model_field_state state_{detail::model_field_state::missing};
     bool present_{false};
     std::optional<field_value_type> value_;
@@ -1728,7 +1821,7 @@ template <typename t_type>
 using field_option_tuple_type = std::conditional_t<is_model_option<t_type>(), std::tuple<t_type>, std::tuple<>>;
 
 template <typename t_type>
-using field_rule_tuple_type = std::conditional_t<is_validation_rule<t_type>(), std::tuple<t_type>, std::tuple<>>;
+using field_rule_tuple_type = std::conditional_t<validation_rule<t_type>, std::tuple<t_type>, std::tuple<>>;
 
 template <typename tuple_type>
 struct tuple_model_options;
@@ -1746,19 +1839,38 @@ struct tuple_rules<std::tuple<ts_type...>> {
     using type = rules<ts_type...>;
 };
 
-template <fixed_string field_source_name, fixed_string field_wire_name, bool is_explicit_wire, typename field_value_type, bool is_required, typename... arg_types>
-struct model_field_descriptor final {
-    static_assert(((is_model_option<arg_types>() || is_validation_rule<arg_types>()) && ... && true),
-        "RUVIA_REQUIRED_FIELD/RUVIA_OPTIONAL_FIELD accept model options and validation rules");
+template <fixed_string fallback>
+[[nodiscard]] consteval auto resolve_field_wire_name() {
+    return fallback;
+}
+
+template <fixed_string fallback, typename item_type, typename... rest_types>
+[[nodiscard]] consteval auto resolve_field_wire_name() {
+    if constexpr (is_wire_name_option<item_type>()) {
+        return item_type::name;
+    } else {
+        return resolve_field_wire_name<fallback, rest_types...>();
+    }
+}
+
+// Shared body of required_field / optional_field; all members are static schema metadata.
+template <bool is_required, fixed_string field_source_name, typename field_value_type, typename... item_types>
+struct field_descriptor {
+    static_assert(((is_model_option<item_types>() || validation_rule<item_types>) && ... && true),
+        "required_field/optional_field (RUVIA_REQUIRED_FIELD/RUVIA_OPTIONAL_FIELD) accept field options and validation rules");
 
     using value_type = field_value_type;
-    using options_type = typename tuple_model_options<decltype(std::tuple_cat(std::tuple<>{}, std::declval<field_option_tuple_type<arg_types>>()...))>::type;
-    using rules_type = typename tuple_rules<decltype(std::tuple_cat(std::tuple<>{}, std::declval<field_rule_tuple_type<arg_types>>()...))>::type;
+    using options_type = typename tuple_model_options<decltype(std::tuple_cat(std::tuple<>{}, std::declval<field_option_tuple_type<item_types>>()...))>::type;
+    using rules_type = typename tuple_rules<decltype(std::tuple_cat(std::tuple<>{}, std::declval<field_rule_tuple_type<item_types>>()...))>::type;
+
+    static constexpr auto source_name = field_source_name;
+    static constexpr bool explicit_wire = (is_wire_name_option<item_types>() || ... || false);
+    static constexpr auto wire_name = resolve_field_wire_name<field_source_name, item_types...>();
 
     template <naming_convention model_naming>
     static constexpr auto effective_wire_name_value = [] {
-        if constexpr (is_explicit_wire) {
-            return field_wire_name;
+        if constexpr (explicit_wire) {
+            return wire_name;
         } else {
             return ::ruvia::detail::apply_naming_convention<field_source_name, model_naming>();
         }
@@ -1767,9 +1879,6 @@ struct model_field_descriptor final {
     template <naming_convention model_naming>
     using field_for_naming = model_field<field_value_type, is_required, options_type, effective_wire_name_value<model_naming>>;
 
-    static constexpr auto source_name = field_source_name;
-    static constexpr auto wire_name = field_wire_name;
-    static constexpr bool explicit_wire = is_explicit_wire;
     static constexpr bool required = is_required;
     static constexpr bool nullable = options_type::nullable;
     static constexpr bool guaranteed_value = (is_required || options_type::has_default) && !options_type::nullable;
@@ -2007,13 +2116,6 @@ template <typename model_type, typename... descriptor_types, typename visitor_ty
     }
 }
 
-template <typename model_type>
-void initialize_model(model_type& value) {
-    visit_model_fields(value, model_access::schema<model_type>(), [](const auto&, auto& slot) {
-        slot.apply_initial();
-    });
-}
-
 template <naming_convention model_naming, typename... descriptor_types>
 class model_storage final {
     using field_tuple = std::tuple<typename descriptor_types::template field_for_naming<model_naming>...>;
@@ -2149,6 +2251,12 @@ public:
         return rebound;
     }
 
+    void apply_initial() {
+        std::apply([](auto&... field) {
+            (field.apply_initial(), ...);
+        }, fields_);
+    }
+
     void own_in_place() {
         std::apply([](auto&... field) {
             (field.own_in_place(), ...);
@@ -2197,6 +2305,144 @@ private:
 }  // namespace ruvia::detail::model
 
 namespace ruvia {
+
+template <fixed_string field_name, typename field_value_type, typename... item_types>
+struct required_field final : detail::model::field_descriptor<true, field_name, field_value_type, item_types...> {};
+
+template <fixed_string field_name, typename field_value_type, typename... item_types>
+struct optional_field final : detail::model::field_descriptor<false, field_name, field_value_type, item_types...> {};
+
+// CRTP schema host behind RUVIA_MODEL: declare `struct name final : model_base<name, items...> {};`
+// where items are required_field / optional_field descriptors and model-level options. The derived
+// type adds no data members or constructors so it stays an aggregate over this base.
+template <typename derived_type, typename... item_types>
+class model_base {
+    using extracted_type = detail::model::extract_model_schema<item_types...>;
+    using storage_type = typename detail::model::make_model_storage_from_tuple<typename extracted_type::descriptors_tuple, extracted_type::naming>::type;
+
+public:
+    static constexpr naming_convention ruvia_model_naming = extracted_type::naming;
+    using ruvia_model_schema_type = typename extracted_type::schema_type;
+    using ruvia_model_validators_type = typename extracted_type::validators_tuple;
+
+    model_base() noexcept(!storage_type::has_initial) {
+        check_schema();
+        if constexpr (storage_type::has_initial) {
+            fields_.apply_initial();
+        }
+    }
+
+    model_base(const model_base&) = delete;
+    model_base& operator=(const model_base&) = delete;
+    model_base(model_base&&) noexcept = default;
+    model_base& operator=(model_base&&) = default;
+    ~model_base() = default;
+
+    [[nodiscard]] derived_type clone() const {
+        return from_storage(fields_.rebind());
+    }
+
+    friend bool operator==(const model_base&, const model_base&) = default;
+
+    template <fixed_string field>
+    [[nodiscard]] decltype(auto) get() const& RUVIA_LIFETIMEBOUND {
+        return fields_.template get<field>();
+    }
+    template <fixed_string field>
+    [[nodiscard]] decltype(auto) get() const&& = delete;
+
+    template <fixed_string field>
+    [[nodiscard]] const auto& optional() const& noexcept RUVIA_LIFETIMEBOUND {
+        return fields_.template optional<field>();
+    }
+    template <fixed_string field>
+    const auto& optional() const&& = delete;
+
+    template <fixed_string field>
+    [[nodiscard]] decltype(auto) take() && {
+        return std::move(fields_).template take<field>();
+    }
+
+    template <fixed_string field>
+    [[nodiscard]] bool is_present() const noexcept {
+        return fields_.template is_present<field>();
+    }
+
+    template <fixed_string field>
+    [[nodiscard]] bool is_null() const noexcept {
+        return fields_.template is_null<field>();
+    }
+
+    template <fixed_string field>
+    [[nodiscard]] bool has_value() const noexcept {
+        return fields_.template has_value<field>();
+    }
+
+    template <fixed_string field, typename value_type>
+    derived_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND {
+        fields_.template set<field>(std::forward<value_type>(value));
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string field, typename value_type>
+    derived_type& set(value_type&&) && = delete;
+
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template set_null<field>(); }
+    derived_type& set_null() & noexcept RUVIA_LIFETIMEBOUND {
+        fields_.template set_null<field>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template set_null<field>(); }
+    derived_type& set_null() && = delete;
+
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template ensure<field>(); }
+    [[nodiscard]] decltype(auto) ensure() & RUVIA_LIFETIMEBOUND {
+        return fields_.template ensure<field>();
+    }
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template ensure<field>(); }
+    [[nodiscard]] decltype(auto) ensure() && = delete;
+
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template reset<field>(); }
+    derived_type& reset() & noexcept RUVIA_LIFETIMEBOUND {
+        fields_.template reset<field>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string field>
+        requires requires(storage_type& storage) { storage.template reset<field>(); }
+    derived_type& reset() && = delete;
+
+private:
+    friend struct detail::model::model_access;
+    friend struct detail::model_value_rebind_access;
+
+    explicit model_base(detail::model::empty_model_tag) noexcept {
+        check_schema();
+    }
+
+    explicit model_base(storage_type&& fields) noexcept :
+        fields_(std::move(fields)) {}
+
+    // Deferred to member bodies: the derived type and recursive field types are complete only there.
+    static void check_schema() noexcept {
+        static_assert(std::is_base_of_v<model_base, derived_type> && std::is_aggregate_v<derived_type> && sizeof(derived_type) == sizeof(model_base),
+            "model_base requires `struct name final : model_base<name, ...> {};` without data members or constructors");
+        detail::model::validate_model_schema(ruvia_model_schema_type{});
+    }
+
+    [[nodiscard]] static derived_type make_empty() {
+        return derived_type{model_base(detail::model::empty_model_tag{})};
+    }
+
+    [[nodiscard]] static derived_type from_storage(storage_type&& fields) {
+        return derived_type{model_base(std::move(fields))};
+    }
+
+    storage_type fields_;
+};
 
 class validator final {
 public:
@@ -2273,6 +2519,20 @@ public:
     template <typename optional_type>
     validator& one_of(const optional_type&, std::string_view, std::initializer_list<std::string_view>, std::string_view = "is not allowed") && = delete;
 
+    // Applies the same rule types as model field descriptors; each_rule issues use `field[i]` / `field.key` paths.
+    template <typename optional_type, validation_rule... rule_types>
+    validator& check(const optional_type& value, std::string_view field, rule_types...) & RUVIA_LIFETIMEBOUND {
+        if (value) {
+            const detail::model::model_path root;
+            const detail::model::model_path path(root, field);
+            detail::model::model_issue_sink sink(*this);
+            (detail::model::apply_validation_rule(*value, path, sink, rule_types{}), ...);
+        }
+        return *this;
+    }
+    template <typename optional_type, validation_rule... rule_types>
+    validator& check(const optional_type&, std::string_view, rule_types...) && = delete;
+
     [[nodiscard]] bool ok() const noexcept {
         return issues_.empty();
     }
@@ -2321,150 +2581,54 @@ template <typename t_type>
 }  // namespace ruvia
 
 // Field options & codecs.
-#define RUVIA_DEFAULT(value)                     \
-    ::ruvia::detail::model::default_value<[]() { \
-        return value;                            \
+#define RUVIA_DEFAULT(value)      \
+    ::ruvia::field_default<[]() { \
+        return value;             \
     }>
-#define RUVIA_INITIAL(value)               \
-    ::ruvia::detail::model::initial<[]() { \
-        return value;                      \
+#define RUVIA_INITIAL(value)      \
+    ::ruvia::field_initial<[]() { \
+        return value;             \
     }>
-#define RUVIA_NULLABLE ::ruvia::detail::model::nullable
-#define RUVIA_OMIT_EMPTY ::ruvia::detail::model::omit_empty
-#define RUVIA_EMIT_NULL ::ruvia::detail::model::emit_null
-#define RUVIA_STRINGIFY_INT64 ::ruvia::detail::model::stringify_int64
-#define RUVIA_DECIMAL_NUMBER ::ruvia::detail::model::decimal_as_number
-#define RUVIA_BYTES_BASE64 ::ruvia::detail::model::bytes_codec_option<::ruvia::bytes_encoding::base64>
-#define RUVIA_BYTES_BASE64URL ::ruvia::detail::model::bytes_codec_option<::ruvia::bytes_encoding::base64url>
-#define RUVIA_BYTES_HEX ::ruvia::detail::model::bytes_codec_option<::ruvia::bytes_encoding::hex>
-#define RUVIA_ALIAS(...) ::ruvia::detail::model::field_aliases<__VA_ARGS__>
+#define RUVIA_NULLABLE ::ruvia::field_nullable
+#define RUVIA_OMIT_EMPTY ::ruvia::field_omit_empty
+#define RUVIA_EMIT_NULL ::ruvia::field_emit_null
+#define RUVIA_STRINGIFY_INT64 ::ruvia::field_stringify_int64
+#define RUVIA_DECIMAL_NUMBER ::ruvia::field_decimal_number
+#define RUVIA_BYTES_BASE64 ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::base64>
+#define RUVIA_BYTES_BASE64URL ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::base64url>
+#define RUVIA_BYTES_HEX ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::hex>
+#define RUVIA_ALIAS(...) ::ruvia::field_aliases<__VA_ARGS__>
 
 // Model-level options inside RUVIA_MODEL(...).
-#define RUVIA_MODEL_NAMING(convention) ::ruvia::detail::model::model_naming_option<convention>
+#define RUVIA_MODEL_NAMING(convention) ::ruvia::model_naming_option<convention>
 #define RUVIA_MODEL_VALIDATE(fn)                                        \
-    ::ruvia::detail::model::model_validate_option<                      \
+    ::ruvia::model_validate_option<                                     \
         [](const auto& ruvia_model_self, auto& ruvia_model_validator) { \
         (fn)(ruvia_model_self, ruvia_model_validator);                  \
     }>
 
 // Field declarations.
-#define RUVIA_REQUIRED_FIELD(field, type, ...) ::ruvia::detail::model::model_field_descriptor<::ruvia::fixed_string{#field}, ::ruvia::fixed_string{#field}, false, type, true __VA_OPT__(, ) __VA_ARGS__>
-#define RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...) ::ruvia::detail::model::model_field_descriptor<::ruvia::fixed_string{#field}, ::ruvia::fixed_string{wire_name}, true, type, true __VA_OPT__(, ) __VA_ARGS__>
-#define RUVIA_OPTIONAL_FIELD(field, type, ...) ::ruvia::detail::model::model_field_descriptor<::ruvia::fixed_string{#field}, ::ruvia::fixed_string{#field}, false, type, false __VA_OPT__(, ) __VA_ARGS__>
-#define RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...) ::ruvia::detail::model::model_field_descriptor<::ruvia::fixed_string{#field}, ::ruvia::fixed_string{wire_name}, true, type, false __VA_OPT__(, ) __VA_ARGS__>
+#define RUVIA_REQUIRED_FIELD(field, type, ...) ::ruvia::required_field<::ruvia::fixed_string{#field}, type __VA_OPT__(, ) __VA_ARGS__>
+#define RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...) ::ruvia::required_field<::ruvia::fixed_string{#field}, type, ::ruvia::field_wire_name<::ruvia::fixed_string{wire_name}> __VA_OPT__(, ) __VA_ARGS__>
+#define RUVIA_OPTIONAL_FIELD(field, type, ...) ::ruvia::optional_field<::ruvia::fixed_string{#field}, type __VA_OPT__(, ) __VA_ARGS__>
+#define RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...) ::ruvia::optional_field<::ruvia::fixed_string{#field}, type, ::ruvia::field_wire_name<::ruvia::fixed_string{wire_name}> __VA_OPT__(, ) __VA_ARGS__>
 
-#define RUVIA_MODEL(t_type, ...)                                                                                                                                       \
-    struct t_type final {                                                                                                                                              \
-    private:                                                                                                                                                           \
-        using extracted_type = ::ruvia::detail::model::extract_model_schema<__VA_ARGS__>;                                                                              \
-        using storage_type = typename ::ruvia::detail::model::make_model_storage_from_tuple<typename extracted_type::descriptors_tuple, extracted_type::naming>::type; \
-                                                                                                                                                                       \
-    public:                                                                                                                                                            \
-        [[maybe_unused]] static constexpr ::ruvia::naming_convention ruvia_model_naming = extracted_type::naming;                                                      \
-        using ruvia_model_schema_type = typename extracted_type::schema_type;                                                                                          \
-        using ruvia_model_validators_type = typename extracted_type::validators_tuple;                                                                                 \
-        template <typename model_type = t_type>                                                                                                                        \
-        t_type() noexcept(!storage_type::has_initial) {                                                                                                                \
-            ::ruvia::detail::model::validate_model_schema(typename model_type::ruvia_model_schema_type{});                                                             \
-            if constexpr (storage_type::has_initial) {                                                                                                                 \
-                ::ruvia::detail::model::initialize_model(*this);                                                                                                       \
-            }                                                                                                                                                          \
-        }                                                                                                                                                              \
-        t_type(const t_type&) = delete;                                                                                                                                \
-        t_type& operator=(const t_type&) = delete;                                                                                                                     \
-        t_type(t_type&&) noexcept = default;                                                                                                                           \
-        t_type& operator=(t_type&&) = default;                                                                                                                         \
-        [[nodiscard]] t_type clone() const {                                                                                                                           \
-            return t_type(fields_.rebind());                                                                                                                           \
-        }                                                                                                                                                              \
-        [[maybe_unused]] friend bool operator==(const t_type&, const t_type&) = default;                                                                               \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] decltype(auto) get() const& RUVIA_LIFETIMEBOUND {                                                                                                \
-            return fields_.template get<field>();                                                                                                                      \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] decltype(auto) get() const&& = delete;                                                                                                           \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] const auto& optional() const& noexcept RUVIA_LIFETIMEBOUND {                                                                                     \
-            return fields_.template optional<field>();                                                                                                                 \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        const auto& optional() const&& = delete;                                                                                                                       \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] decltype(auto) take() && {                                                                                                                       \
-            return std::move(fields_).template take<field>();                                                                                                          \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] bool is_present() const noexcept {                                                                                                               \
-            return fields_.template is_present<field>();                                                                                                               \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] bool is_null() const noexcept {                                                                                                                  \
-            return fields_.template is_null<field>();                                                                                                                  \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-        [[nodiscard]] bool has_value() const noexcept {                                                                                                                \
-            return fields_.template has_value<field>();                                                                                                                \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field, typename value_type>                                                                                                    \
-        t_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND {                                                                                                        \
-            fields_.template set<field>(std::forward<value_type>(value));                                                                                              \
-            return *this;                                                                                                                                              \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field, typename value_type>                                                                                                    \
-        t_type& set(value_type&&) && = delete;                                                                                                                         \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template set_null<field>(); }                                                                           \
-        t_type& set_null() & noexcept RUVIA_LIFETIMEBOUND {                                                                                                            \
-            fields_.template set_null<field>();                                                                                                                        \
-            return *this;                                                                                                                                              \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template set_null<field>(); }                                                                           \
-        t_type& set_null() && = delete;                                                                                                                                \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template ensure<field>(); }                                                                             \
-        [[nodiscard]] decltype(auto) ensure() & RUVIA_LIFETIMEBOUND {                                                                                                  \
-            return fields_.template ensure<field>();                                                                                                                   \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template ensure<field>(); }                                                                             \
-        [[nodiscard]] decltype(auto) ensure() && = delete;                                                                                                             \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template reset<field>(); }                                                                              \
-        t_type& reset() & noexcept RUVIA_LIFETIMEBOUND {                                                                                                               \
-            fields_.template reset<field>();                                                                                                                           \
-            return *this;                                                                                                                                              \
-        }                                                                                                                                                              \
-        template <::ruvia::fixed_string field>                                                                                                                         \
-            requires requires(storage_type& storage) { storage.template reset<field>(); }                                                                              \
-        t_type& reset() && = delete;                                                                                                                                   \
-                                                                                                                                                                       \
-    private:                                                                                                                                                           \
-        friend struct ::ruvia::detail::model::model_access;                                                                                                            \
-        friend struct ::ruvia::detail::model_value_rebind_access;                                                                                                      \
-        template <typename model_type = t_type>                                                                                                                        \
-        explicit t_type(::ruvia::detail::model::empty_model_tag) noexcept {                                                                                            \
-            ::ruvia::detail::model::validate_model_schema(typename model_type::ruvia_model_schema_type{});                                                             \
-        }                                                                                                                                                              \
-        explicit t_type(storage_type&& fields) noexcept :                                                                                                              \
-            fields_(std::move(fields)) {}                                                                                                                              \
-        storage_type fields_;                                                                                                                                          \
-    }
+#define RUVIA_MODEL(t_type, ...) \
+    struct t_type final : ::ruvia::model_base<t_type __VA_OPT__(, ) __VA_ARGS__> {}
 
 // Validation rule macros.
-#define RUVIA_MIN(value, message) ::ruvia::detail::model::min<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX(value, message) ::ruvia::detail::model::max<value, ::ruvia::fixed_string{message}>
-#define RUVIA_GT(value, message) ::ruvia::detail::model::gt<value, ::ruvia::fixed_string{message}>
-#define RUVIA_LT(value, message) ::ruvia::detail::model::lt<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MIN_BYTES(value, message) ::ruvia::detail::model::min_bytes<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX_BYTES(value, message) ::ruvia::detail::model::max_bytes<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MIN_CHARS(value, message) ::ruvia::detail::model::min_chars<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX_CHARS(value, message) ::ruvia::detail::model::max_chars<value, ::ruvia::fixed_string{message}>
-#define RUVIA_NOT_EMPTY(message) ::ruvia::detail::model::not_empty<::ruvia::fixed_string{message}>
-#define RUVIA_UUID(message) ::ruvia::detail::model::uuid_rule<::ruvia::fixed_string{message}>
-#define RUVIA_ONE_OF(message, ...) ::ruvia::detail::model::one_of<::ruvia::fixed_string{message}, __VA_ARGS__>
-#define RUVIA_EMAIL(message) ::ruvia::detail::model::email<::ruvia::fixed_string{message}>
-#define RUVIA_PATTERN(pattern, message) ::ruvia::detail::model::pattern_rule<pattern, ::ruvia::fixed_string{message}>
-#define RUVIA_CUSTOM(predicate, message) ::ruvia::detail::model::custom<predicate, ::ruvia::fixed_string{message}>
-#define RUVIA_EACH(...) ::ruvia::detail::model::each_rule<__VA_ARGS__>
+#define RUVIA_MIN(value, message) ::ruvia::min_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_MAX(value, message) ::ruvia::max_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_GT(value, message) ::ruvia::gt_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_LT(value, message) ::ruvia::lt_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_MIN_BYTES(value, message) ::ruvia::min_bytes_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_MAX_BYTES(value, message) ::ruvia::max_bytes_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_MIN_CHARS(value, message) ::ruvia::min_chars_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_MAX_CHARS(value, message) ::ruvia::max_chars_rule<value, ::ruvia::fixed_string{message}>
+#define RUVIA_NOT_EMPTY(message) ::ruvia::not_empty_rule<::ruvia::fixed_string{message}>
+#define RUVIA_UUID(message) ::ruvia::uuid_rule<::ruvia::fixed_string{message}>
+#define RUVIA_ONE_OF(message, ...) ::ruvia::one_of_rule<::ruvia::fixed_string{message}, __VA_ARGS__>
+#define RUVIA_EMAIL(message) ::ruvia::email_rule<::ruvia::fixed_string{message}>
+#define RUVIA_PATTERN(pattern, message) ::ruvia::pattern_rule<pattern, ::ruvia::fixed_string{message}>
+#define RUVIA_CUSTOM(predicate, message) ::ruvia::custom_rule<predicate, ::ruvia::fixed_string{message}>
+#define RUVIA_EACH(...) ::ruvia::each_rule<__VA_ARGS__>

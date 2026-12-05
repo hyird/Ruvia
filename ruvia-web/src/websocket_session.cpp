@@ -22,15 +22,17 @@
 #include <asio/error.hpp>
 
 #include "connection_scanner.h"
-#include "duplex_byte_transport.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/crypto.h"
+#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_session.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -203,6 +205,37 @@ void websocket_core_abort_thunk(void* target) noexcept {
     return static_cast<websocket_session_core*>(target)->protocol();
 }
 
+// Half of the shortest configured timeout, at most one second: a session
+// without a scanner ticks this often, and not at all without a timeout.
+[[nodiscard]] std::optional<std::chrono::milliseconds> websocket_liveness_interval(const websocket_lifecycle_options& lifecycle) noexcept {
+    bool any = false;
+    auto interval = std::chrono::milliseconds(1000);
+    const auto tighten = [&](const std::optional<timeout_duration>& timeout) {
+        if (timeout) {
+            any = true;
+            interval = (std::min)(interval, (std::max)(std::chrono::milliseconds(1), timeout->value() / 2));
+        }
+    };
+    tighten(lifecycle.heartbeat_.ping_interval_);
+    tighten(lifecycle.heartbeat_.pong_timeout_);
+    tighten(lifecycle.close_handshake_timeout_);
+    tighten(lifecycle.idle_timeout_);
+    tighten(lifecycle.message_completion_timeout_);
+    return any ? std::optional(interval) : std::nullopt;
+}
+
+// Owns the close reason before the operation starts, like websocket::close().
+task<void> close_websocket_session(websocket_session_core& core, websocket_close_code code, std::string reason) {
+    co_await core.close({.code_ = code, .reason_ = reason});
+}
+
+task<void> join_websocket_session(websocket_session_core& core) {
+    co_await core.detach_and_drain_writes();
+    if (auto failure = core.take_background_failure()) {
+        std::rethrow_exception(failure);
+    }
+}
+
 }  // namespace
 
 void validate_websocket_lifecycle_options(const websocket_lifecycle_options& options) {
@@ -270,7 +303,7 @@ class websocket_session_core::operation_interrupt_registration final {
 public:
     operation_interrupt_registration(websocket_session_core& connection, operation_lane lane, const operation_options& options) {
         if (options.timeout_.has_value()) {
-            (void)timer_.schedule(*connection.worker_, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [&connection, lane](worker_timer_status outcome) noexcept {
+            (void)timer_.schedule(connection.worker_, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [&connection, lane](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     connection.interrupt(lane, operation_interrupt::timed_out);
                 }
@@ -341,7 +374,7 @@ public:
 
     ~write_operation_lease_type() {
         if (connection_ != nullptr) {
-            if (!connection_->worker_->is_current()) {
+            if (!connection_->worker_.is_current()) {
                 std::terminate();
             }
             connection_->write_active_ = false;
@@ -433,7 +466,7 @@ public:
 
     ~read_guard_type() {
         if (connection_ != nullptr) {
-            if (!connection_->worker_->is_current()) {
+            if (!connection_->worker_.is_current()) {
                 std::terminate();
             }
             connection_->read_phase_ = read_phase_type::idle;
@@ -447,35 +480,29 @@ private:
     websocket_session_core* connection_;
 };
 
-websocket_session_core::websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_liveness_binding liveness, websocket_lifecycle_options lifecycle_options, protocol_byte_limit message_limit, std::string_view initial_bytes, websocket_connection_options protocol_options, std::string&& subprotocol_value, inbound_buffer_account* inbound) :
+websocket_session_core::websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_session_options options) :
     transport_(transport),
-    worker_(&worker_value),
-    scanner_entry_(liveness.scanner_entry_),
-    external_activity_ms_(liveness.activity_ms_),
-    lifecycle_options_(lifecycle_options),
-    buffer_reservation_(inbound),
-    receive_storage_reservation_(inbound),
+    worker_(worker_value),
+    lifecycle_options_(normalize_websocket_lifecycle_options(options.lifecycle_)),
+    buffer_reservation_(options.inbound_),
+    receive_storage_reservation_(options.inbound_),
     protocol_(buffer_,
         [&] {
-            protocol_options.message_limit_ = message_limit;
-            if (inbound != nullptr) {
+            auto& protocol_options = options.protocol_;
+            if (protocol_options.role_ == websocket_connection_role::client && protocol_options.mask_key_generator_ == nullptr) {
+                protocol_options.mask_key_generator_ = &generate_mask_key;
+            }
+            if (options.inbound_ != nullptr) {
                 protocol_options.receive_storage_ = {.resize_ = &resize_receive_storage, .context_ = &receive_storage_reservation_};
             }
             return protocol_options;
         }()),
-    subprotocol_(std::move(subprotocol_value)),
-    write_lane_(worker_value),
-    reader_done_signal_(worker_value),
-    background_tasks_(worker_value) {
-    try {
-        inbound_append(buffer_, buffer_reservation_, initial_bytes);
-    } catch (...) {
-        close_stream();
-        throw;
-    }
-    if (scanner_entry_ != nullptr) {
-        scanner_entry_->register_periodic_check(periodic_check_, this, &websocket_session_core::heartbeat_tick_thunk);
-    }
+    subprotocol_(std::move(options.subprotocol_)),
+    write_lane_(worker_),
+    reader_done_signal_(worker_),
+    background_tasks_(worker_),
+    liveness_interval_(websocket_liveness_interval(lifecycle_options_)) {
+    inbound_append(buffer_, buffer_reservation_, options.initial_bytes_);
 }
 
 websocket_session_core::~websocket_session_core() {
@@ -487,8 +514,45 @@ websocket_session_core::~websocket_session_core() {
     }
 }
 
+void websocket_session_core::bind_scanner(connection_scanner::entry& entry) {
+    scanner_entry_ = &entry;
+    entry.register_periodic_check(periodic_check_, this, &websocket_session_core::heartbeat_tick_thunk);
+}
+
+std::shared_ptr<websocket_state> websocket_session_core::open() {
+    require_current_worker();
+    if (facade_ != nullptr || liveness_stopped_) {
+        throw std::logic_error("websocket session was already opened");
+    }
+    auto state = std::make_shared<websocket_state>(worker_, this, subprotocol_, &websocket_core_read_thunk, &websocket_core_write_thunk, &websocket_core_close_thunk, &websocket_core_abort_thunk, &websocket_core_peer_close_code_thunk, &websocket_core_peer_close_reason_thunk, &websocket_core_protocol_thunk);
+    facade_ = state;
+    arm_liveness_timer();
+    return state;
+}
+
+void websocket_session_core::arm_liveness_timer() noexcept {
+    if (scanner_entry_ != nullptr || liveness_stopped_ || !liveness_interval_.has_value() || !liveness_active()) {
+        return;
+    }
+    try {
+        (void)liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *liveness_interval_, [this](worker_timer_status outcome) noexcept {
+            if (outcome != worker_timer_status::expired || liveness_stopped_) {
+                return;
+            }
+            heartbeat_tick(steady_now_ms());
+            arm_liveness_timer();
+        });
+    } catch (...) {
+        abort_transport(websocket_termination::aborted);
+    }
+}
+
 void websocket_session_core::heartbeat_tick_thunk(void* target, std::int64_t now) noexcept {
     static_cast<websocket_session_core*>(target)->heartbeat_tick(now);
+}
+
+bool websocket_session_core::generate_mask_key(void* /*context*/, websocket_mask_key_type& key) noexcept {
+    return fill_random_bytes(key);
 }
 
 bool websocket_session_core::resize_receive_storage(void* context, std::size_t bytes) noexcept {
@@ -526,7 +590,7 @@ std::int64_t websocket_session_core::last_active_ms() const noexcept {
 }
 
 void websocket_session_core::require_current_worker() const noexcept {
-    if (!worker_->is_current()) {
+    if (!worker_.is_current()) {
         std::terminate();
     }
 }
@@ -543,7 +607,7 @@ void websocket_session_core::cancel_operation_by_id(std::uint64_t id) noexcept {
 }
 
 void websocket_session_core::abort() noexcept {
-    if (!worker_->is_current()) {
+    if (!worker_.is_current()) {
         std::terminate();
     }
     abort_transport(websocket_termination::aborted);
@@ -676,7 +740,7 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
 
 const std::shared_ptr<websocket_session_core::cancellation_target_type>& websocket_session_core::cancellation_target() {
     if (!cancellation_target_) {
-        cancellation_target_ = make_worker_cancellation_target(*this, *worker_);
+        cancellation_target_ = make_worker_cancellation_target(*this, worker_);
     }
     return cancellation_target_;
 }
@@ -830,7 +894,7 @@ task<bool> websocket_session_core::read_more() {
     }
     if (!transport_.traits().native_stream_) {
         try {
-            const bool more = co_await transport_.read_more_io_buffer(buffer_, duplex_read_check{this, &throw_if_read_interrupted_thunk}, read_cancellation_.slot(), &buffer_reservation_);
+            const bool more = co_await transport_.read_more(buffer_, duplex_read_check{this, &throw_if_read_interrupted_thunk}, read_cancellation_.slot(), &buffer_reservation_);
             // Transports without an inbound budget grow uncharged; account here.
             buffer_reservation_.resize_to(buffer_.capacity());
             co_return more;
@@ -1036,6 +1100,8 @@ task<void> websocket_session_core::detach_and_drain_writes() {
         facade_->operation_scope_.seal();
     }
     periodic_check_.reset();
+    liveness_stopped_ = true;
+    liveness_timer_.cancel();
     // Teardown first cancels the transport operation that owns a suspended
     // write, then joins that write before the connection storage disappears.
     // Application writes can outlive the handler through the public facade just
@@ -1173,14 +1239,8 @@ void websocket_session_core::close_stream() noexcept {
     transport_.abort();
 }
 
-std::shared_ptr<websocket_state> create_websocket_state(websocket_session_core& connection) {
-    auto state = std::make_shared<websocket_state>(connection.worker(), &connection, connection.subprotocol(), &websocket_core_read_thunk, &websocket_core_write_thunk, &websocket_core_close_thunk, &websocket_core_abort_thunk, &websocket_core_peer_close_code_thunk, &websocket_core_peer_close_reason_thunk, &websocket_core_protocol_thunk);
-    connection.bind_facade(state);
-    return state;
-}
-
-// The session retains the connection until the complete route middleware
-// chain finishes, then converge here. close() is idempotent through the protocol
+// The route retains the session until the complete middleware chain
+// finishes, then converges here. close() is idempotent through the protocol
 // core's typed close phase, so a handler that already closed itself is safe.
 //
 // A handler that failed is already past the upgrade, so its exception can only
@@ -1190,19 +1250,54 @@ std::shared_ptr<websocket_state> create_websocket_state(websocket_session_core& 
 // here, since nothing after this frame holds any of them. The sink classifies
 // each: a peer that resets instead of answering the Close, or a close-handshake
 // timeout that aborted the transport, ends the connection normally.
-task<void> finish_websocket_session(websocket_session_core& connection, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
+task<void> finish_websocket_session(websocket_session& session, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
     connection_failure.invoke(remote_address, exception);
     try {
         if (exception != nullptr) {
-            co_await connection.close({.code_ = websocket_close_status::internal_error, .reason_ = "internal server error"});
+            co_await session.close({.code_ = websocket_close_status::internal_error, .reason_ = "internal server error"});
         } else {
-            co_await connection.close();
+            co_await session.close();
         }
     } catch (...) {
         connection_failure.invoke(remote_address, std::current_exception());
     }
-    co_await connection.detach_and_drain_writes();
-    connection_failure.invoke(remote_address, connection.take_background_failure());
+    try {
+        co_await session.join();
+    } catch (...) {
+        connection_failure.invoke(remote_address, std::current_exception());
+    }
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+websocket_session::websocket_session(duplex_byte_transport& transport, const worker_ref& worker, websocket_session_options options) {
+    if (!worker.is_current()) {
+        throw std::logic_error("websocket session must be created on its worker");
+    }
+    try {
+        core_ = std::make_unique<detail::websocket_session_core>(transport, worker, std::move(options));
+    } catch (...) {
+        transport.abort();
+        throw;
+    }
+}
+
+websocket_session::~websocket_session() = default;
+
+websocket websocket_session::open() & {
+    return websocket(core_->open());
+}
+
+task<void> websocket_session::close(websocket_close_options options) & {
+    core_->require_current_worker();
+    return detail::close_websocket_session(*core_, options.code_, std::string(options.reason_.view()));
+}
+
+task<void> websocket_session::join() & {
+    core_->require_current_worker();
+    return detail::join_websocket_session(*core_);
+}
+
+}  // namespace ruvia

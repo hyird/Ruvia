@@ -564,3 +564,48 @@ TEST(RuviaHttpModel, json_document_value_categories_preserve_the_same_token_and_
     ASSERT_TRUE(scalar.has_value());
     EXPECT_EQ(ruvia::to_json(scalar.value()), "-0.0e1");
 }
+
+namespace ruvia::test_model_ns {
+
+using short_tags_rule = ruvia::each_rule<ruvia::min_bytes_rule<2, "tag too short">>;
+
+[[nodiscard]] constexpr std::uint32_t default_page_size() noexcept {
+    return 20U;
+}
+
+struct signup_form final : ruvia::model_base<signup_form,
+                               ruvia::required_field<"email", ruvia::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
+                               ruvia::optional_field<"tags", ruvia::array<ruvia::string>, short_tags_rule>,
+                               ruvia::optional_field<"page", std::uint32_t, ruvia::field_default<default_page_size>>> {};
+
+}  // namespace ruvia::test_model_ns
+
+TEST(RuviaHttpModel, macro_free_model_and_validator_check_report_the_same_rule_issues) {
+    using ruvia::test_model_ns::short_tags_rule;
+    using ruvia::test_model_ns::signup_form;
+
+    const auto parsed = ruvia::parse_json<signup_form>(R"({"emailAddress":"a@b.co"})");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed.value().get<"email">().view(), "a@b.co");
+    EXPECT_EQ(parsed.value().get<"page">(), 20U);
+
+    const auto rejected = ruvia::parse_json<signup_form>(R"({"emailAddress":"a@b"})");
+    ASSERT_FALSE(rejected.has_value());
+    ASSERT_EQ(rejected.error().issues().size(), std::size_t{1});
+    EXPECT_EQ(rejected.error().issues()[0], ruvia::validation_issue({.field_ = "emailAddress", .code_ = "email", .message_ = "bad email"}));
+
+    std::vector<ruvia::string> tags;
+    tags.emplace_back("ok");
+    tags.emplace_back("x");
+    signup_form form;
+    form.set<"email">("a@b.co").set<"tags">(ruvia::array<ruvia::string>(std::move(tags)));
+    ruvia::validator model_checks;
+    ruvia::validate_model(form, model_checks);
+    ruvia::validator direct_checks;
+    direct_checks.check(form.get<"tags">(), "tags", short_tags_rule{});
+    EXPECT_EQ(model_checks.issues(), (std::vector{ruvia::validation_issue({.field_ = "tags[1]", .code_ = "too_small", .message_ = "tag too short"})}));
+    EXPECT_EQ(direct_checks.issues(), model_checks.issues());
+
+    EXPECT_FALSE(ruvia::email_rule<"bad email">::accepts(std::string_view("a@b")));
+    EXPECT_TRUE(ruvia::matches_pattern<"^[a-z]+\\d?$">("abc7"));
+}

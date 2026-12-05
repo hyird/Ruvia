@@ -21,13 +21,6 @@
 #include "server_options.h"
 #include "tls.h"
 
-#if defined(RUVIA_ENABLE_HTTP3)
-namespace ruvia {
-class http3_quic_connection;
-struct http3_connection_options;
-}  // namespace ruvia
-#endif
-
 // Server TLS state shared by listeners and connections: session ticket keys,
 // the identity set, and per-connection handshake bindings and observation.
 namespace ruvia::detail {
@@ -179,11 +172,4 @@ struct tls_client_hello_observation final {
 // configure_http_server_tls_contexts() built with observe_client_hello. The
 // caller keeps it alive and unchanged for the SSL's whole lifetime.
 void observe_tls_client_hello(SSL& tls, const tls_client_hello_observation& observation);
-
-#if defined(RUVIA_ENABLE_HTTP3)
-// Called after binding the QUIC connection, before receiving its Initial.
-// `version` is the QUIC version of the client's first Initial. The caller
-// owns resumption_context for the entire SSL lifetime.
-void configure_http3_server_tls_session(SSL& tls, const http3_quic_connection& connection, std::uint32_t version, const http3_connection_options& options, bool early_data, std::array<unsigned char, 32>& resumption_context);
-#endif
 }  // namespace ruvia::detail

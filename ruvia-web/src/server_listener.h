@@ -167,9 +167,10 @@ struct http_server_listener_definition final {
         bool early_data_{false};
         bool retry_{false};
         // Created once by server configuration validation and shared by every
-        // worker: keys the connection IDs that steer packets between workers
-        // and derives stateless reset tokens (RFC 9000 §10.3.2).
-        std::shared_ptr<const std::array<std::uint8_t, 32>> secret_;
+        // worker: the quic_endpoint_secret that keys the connection IDs that
+        // steer packets between workers, Retry tokens and stateless reset
+        // tokens (RFC 9000 §10.3.2).
+        std::shared_ptr<const std::array<std::byte, 32>> secret_;
     };
 
     // listener_dispatch::connection: the host's connection_ callback serves every

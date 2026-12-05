@@ -283,7 +283,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [14.2](#api-model-value-h) | `ruvia/model_value.h` | 无条件 | 模型与 ORM 富值类型（`string`、`bytes`、`uuid`、`decimal`、时间、枚举、`array`、`boxed_array`、`map`） |
 | [14.3](#api-json-codec-h) | `ruvia/json_codec.h` | 无条件 | RFC 8259 JSON 词法扫描、转义与单遍对象/数组遍历 |
 | [14.4](#api-json-value-h) | `ruvia/json_value.h` | 无条件 | 动态 JSON token（`json_value`、`json_object`、`json_field_lookup`、`model_parse_options` / `error` / `result`、`tagged_case`）与轻量 JSON 序列化入口 |
-| [14.5](#api-model-schema-h) | `ruvia/model_schema.h` | 无条件 | `RUVIA_MODEL` 声明式 schema、字段选项、编译期校验规则宏、`validator` 与 `validate_model` |
+| [14.5](#api-model-schema-h) | `ruvia/model_schema.h` | 无条件 | 声明式模型 schema 构件（`model_base`、`required_field` / `optional_field`、字段与模型级选项、`visit_model_fields`）、校验规则类型（`*_rule`、`validation_rule`、`is_email_like`、`matches_pattern`）、`RUVIA_*` 宏、`validator` 与 `validate_model` |
 | [14.6](#api-model-json-h) | `ruvia/model_json.h` | 无条件 | `tagged_variant` 与声明式模型 JSON 编解码（`to_json`、`append_json`、`parse_json`、`parse_json_borrowed`、`from_json` 及 `json_value`/`json_object::get<T>`） |
 | [14.7](#api-model-form-h) | `ruvia/model_form.h` | 无条件 | 声明式模型 URL 表单解析（`parse_form`） |
 | [14.8](#api-validation-issue-h) | `ruvia/validation_issue.h` | 无条件 | 纯值领域校验诊断叶子头（`validation_issue`、`validation_issue_options`、`borrowed_validation_issues`） |
@@ -8657,7 +8657,7 @@ using http2_header_observer_type = void (*)(void*, const http2_header_metadata&)
 
 ## 12. HTTP/3 与 QUIC
 
-本章前四个头仅在 CMake 选项 `RUVIA_ENABLE_HTTP3` 开启时安装（`ruvia/quic_varint.h` 无条件安装），并以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP3` 传播给使用方；关闭时不编译其源码、不安装这些头，也不引入 nghttp3 / ngtcp2 依赖。`RUVIA_ENABLE_HTTP3` 与 `RUVIA_ENABLE_HTTP2` 相互独立。`ruvia::http` 本身只链接 nghttp3 与 ngtcp2 core；QUIC-TLS 适配（如 `ngtcp2_crypto_ossl`）与 OpenSSL 依赖属于 [ruvia-web](ruvia-web.md)。
+本章前四个头仅在 CMake 选项 `RUVIA_ENABLE_HTTP3` 开启时安装（`ruvia/quic_varint.h` 无条件安装），并以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP3` 传播给使用方；关闭时不编译其源码、不安装这些头，也不引入 nghttp3 / ngtcp2 依赖。`RUVIA_ENABLE_HTTP3` 与 `RUVIA_ENABLE_HTTP2` 相互独立。`ruvia::http` 本身只链接 nghttp3 与 ngtcp2 core；QUIC-TLS 适配（`ngtcp2_crypto_ossl`）与 OpenSSL 依赖属于 ruvia-web 的公开头 [`"ruvia/http3_quic_tls.h"`](ruvia-web.md#api-http3-quic-tls-h)，自路由连接 ID 与无状态重置令牌见 [`"ruvia/quic_connection_id.h"`](ruvia-web.md#api-quic-connection-id-h)。
 
 两层关系：
 
@@ -10498,35 +10498,71 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 ### 14.5 `"ruvia/model_schema.h"`
 <a id="api-model-schema-h"></a>
 
-声明式模型 `RUVIA_MODEL` 的编译期 schema 宏、字段选项、校验规则宏、`validator` 与 `validate_model`（不依赖 JSON/Form 解析器）。源码：[`ruvia-http/include/ruvia/model_schema.h`](../ruvia-http/include/ruvia/model_schema.h)
+声明式模型的公开 schema 构件：CRTP 宿主 `model_base`、字段描述符、字段与模型级选项、校验规则类型、`validator` 与 `validate_model`（不依赖 JSON/Form 解析器）。全部 `RUVIA_*` 宏都只展开为这些公开构件，下游可不经宏直接组合同等能力。源码：[`ruvia-http/include/ruvia/model_schema.h`](../ruvia-http/include/ruvia/model_schema.h)
 
-#### 14.5.1 模型、命名与字段选项宏
+```cpp
+struct signup final : ruvia::model_base<signup,
+    ruvia::required_field<"email", ruvia::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
+    ruvia::optional_field<"tags", ruvia::array<ruvia::string>, ruvia::each_rule<ruvia::min_bytes_rule<2, "too short">>>> {};
+// 等价宏：RUVIA_MODEL(signup, RUVIA_REQUIRED_FIELD_NAME("emailAddress", email, ruvia::string, RUVIA_EMAIL("bad email")), ...);
+```
 
-| 宏 | 契约 |
-| --- | --- |
-| `RUVIA_MODEL(Name, ...)` | 生成 `struct Name final`；支持混合放置模型级配置宏、字段声明宏与跨字段校验宏 |
-| `RUVIA_MODEL_NAMING(ruvia::naming_convention::camel_case)` | 模型级自动 wire name 转换（默认 `preserve`，可选 `camel_case` 将 `snake_case` 字段名编译期映射为 `camelCase`，显式 `*_FIELD_NAME` 优先） |
-| `RUVIA_MODEL_VALIDATE(fn)` | 模型级跨字段校验钩子，在全部单字段规则通过后执行 |
-| `RUVIA_REQUIRED_FIELD(field, T, ...)` / `RUVIA_REQUIRED_FIELD_NAME("wire", field, T, ...)` | 必填字段声明 |
-| `RUVIA_OPTIONAL_FIELD(field, T, ...)` / `RUVIA_OPTIONAL_FIELD_NAME("wire", field, T, ...)` | 可选字段声明 |
-| `RUVIA_DEFAULT(expr)`、`RUVIA_INITIAL(expr)`、`RUVIA_NULLABLE`、`RUVIA_OMIT_EMPTY`、`RUVIA_EMIT_NULL` | 字段选项：缺失填充默认值、C++ 默认构造初值、允许 `null`、空值省略、缺失输出 `null` |
-| `RUVIA_ALIAS("legacy_a", ...)` | 输入反序列化兼容别名（主名与别名在同一对象同时出现时按 `duplicate` 拒绝；序列化始终写主 wire name） |
-| `RUVIA_STRINGIFY_INT64`、`RUVIA_DECIMAL_NUMBER`、`RUVIA_BYTES_BASE64` / `RUVIA_BYTES_BASE64URL` / `RUVIA_BYTES_HEX` | 64 位整数字符串编码、`decimal` 数字输出与 `ruvia::bytes` 二进制编码策略 |
+#### 14.5.1 模型宿主与字段描述符
 
-- **生成成员与保证有值解包**：`RUVIA_MODEL` 生成 `.clone()`、事务性移动构造/移动赋值、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`set<"f">(v)`、`set_null<"f">()`（仅 `RUVIA_NULLABLE`）、`ensure<"f">()`、`reset<"f">()`（仅可选且无保证值字段）、`get<"f">() const&` 与 `take<"f">() &&`。凡**非 `RUVIA_NULLABLE` 且（必填，或带 `RUVIA_DEFAULT` / `RUVIA_INITIAL`）**的字段，其 `get<"f">()` 直接返回 `const T&`（`take<"f">() &&` 直接返回 `T`），无需二次解包；其余可选或可空字段返回 `const std::optional<T>&`。
-
-#### 14.5.2 声明式校验规则宏与命令式校验器
-
-| 宏 / API | 适用类型与契约 | issue `code` |
+| 声明 | 宏 | 契约 |
 | --- | --- | --- |
-| `RUVIA_MIN(bound, msg)` / `RUVIA_MAX(bound, msg)` | 仅限数值标量（非 `bool`）、`decimal`、`bytes`、`array`、`boxed_array`、`map`（**严禁用于 `ruvia::string`**，消除字节数与字符数歧义） | `too_small` / `too_big` |
-| `RUVIA_GT(bound, msg)` / `RUVIA_LT(bound, msg)` | 数值标量（非 `bool`）或 `decimal` 的严格大于/小于界限 | `too_small` / `too_big` |
-| `RUVIA_MIN_BYTES(n, msg)` / `RUVIA_MAX_BYTES(n, msg)` | `ruvia::string` 的 UTF-8 字节长度上下界 | `too_small` / `too_big` |
-| `RUVIA_MIN_CHARS(n, msg)` / `RUVIA_MAX_CHARS(n, msg)` | `ruvia::string` 的良构 UTF-8 Unicode 码点数上下界 | `too_small` / `too_big` |
-| `RUVIA_NOT_EMPTY(msg)`、`RUVIA_UUID(msg)`、`RUVIA_ONE_OF(msg, "a", "b", ...)`、`RUVIA_EMAIL(msg)`、`RUVIA_PATTERN("^...$", msg)` | 非空、UUID 文本、字符串枚举集合、邮箱语法、编译期校验的整串锚定模式 | `not_empty` / `uuid` / `one_of` / `email` / `pattern` |
-| `RUVIA_CUSTOM(pred, msg)` | 任意类型字段自定义谓词 `bool pred(const T&)` | `custom` |
-| `RUVIA_EACH(rule1, rule2, ...)` | 对 `array<T>`、`boxed_array<T>` 或 `map<V>` 的每个元素应用内嵌规则，失败路径精确定位到 `items[i]` 或 `dict.key` | 继承子规则 `code` |
-| `class validator final`、`validate_model(model, validator&)` | 命令式校验器（`required`、`min_bytes` / `max_bytes`、`min_chars` / `max_chars`、`min_length` / `max_length`、`range`、`one_of`、`add`、`ok()`、`issues()`、`take_issues() &&`）与独立模型校验入口 | — |
+| `template <typename derived_type, typename... item_types> class model_base` | `RUVIA_MODEL(Name, ...)` 展开为 `struct Name final : ruvia::model_base<Name, ...> {}` | CRTP schema 宿主；`item_types` 混合放置字段描述符与模型级选项。派生类型不得声明数据成员或构造函数（保持聚合，违反时编译期 `static_assert`） |
+| `template <fixed_string field_name, typename field_value_type, typename... item_types> struct required_field final` | `RUVIA_REQUIRED_FIELD(field, T, ...)` / `RUVIA_REQUIRED_FIELD_NAME("wire", field, T, ...)` | 必填字段描述符；`item_types` 为字段选项与校验规则，`*_FIELD_NAME` 即追加 `field_wire_name<"wire">` |
+| `template <fixed_string field_name, typename field_value_type, typename... item_types> struct optional_field final` | `RUVIA_OPTIONAL_FIELD(field, T, ...)` / `RUVIA_OPTIONAL_FIELD_NAME("wire", field, T, ...)` | 可选字段描述符 |
+| 描述符静态成员 | — | `value_type`、`source_name`、`wire_name`、`explicit_wire`、`required`、`nullable`、`guaranteed_value`、`has_field_rules` |
+| `template <typename model_type, typename visitor_type> requires detail::is_model<model_type> constexpr void visit_model_fields(model_type& model, visitor_type&& visitor)` | — | 按声明顺序调用 `visitor(descriptor, slot)`；`descriptor` 为该字段的描述符对象，`slot` 为字段存储（`const` 模型给出 `const` 槽）：`value_type`、`required`、`nullable`、`wire_name()`、`is_present()`、`is_null()`、`has_value()`、`value() const&`，非 `const` 槽另有 `assign(v)`（`nullptr` 须可空）、`set_null()`、`reset()` |
+
+- **生成成员与保证有值解包**：`model_base` 提供 `.clone()`、事务性移动构造/移动赋值、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`set<"f">(v)`、`set_null<"f">()`（仅可空字段）、`ensure<"f">()`、`reset<"f">()`（仅可选且无保证值字段）、`get<"f">() const&` 与 `take<"f">() &&`；返回宿主借用或 `Name&` 的成员均删除右值重载。凡**非可空且（必填，或带默认值 / 初值）**的字段，其 `get<"f">()` 直接返回 `const T&`（`take<"f">() &&` 直接返回 `T`）；其余可选或可空字段返回 `const std::optional<T>&`。
+
+#### 14.5.2 字段选项与模型级选项
+
+| 声明 | 宏 | 契约 |
+| --- | --- | --- |
+| `template <auto provider> struct field_default final` | `RUVIA_DEFAULT(expr)` | 解析后字段缺失时以 `provider()` 填充；仅限可选字段 |
+| `template <auto provider> struct field_initial final` | `RUVIA_INITIAL(expr)` | C++ 默认构造时以 `provider()` 设初值 |
+| `struct field_nullable final`、`struct field_omit_empty final`、`struct field_emit_null final` | `RUVIA_NULLABLE`、`RUVIA_OMIT_EMPTY`、`RUVIA_EMIT_NULL` | 允许 `null`、空值省略、缺失输出 `null` |
+| `struct field_stringify_int64 final`、`struct field_decimal_number final` | `RUVIA_STRINGIFY_INT64`、`RUVIA_DECIMAL_NUMBER` | 64 位整数字符串编码、`decimal` 数字输出 |
+| `template <bytes_encoding encoding_value> struct field_bytes_encoding final` | `RUVIA_BYTES_BASE64` / `RUVIA_BYTES_BASE64URL` / `RUVIA_BYTES_HEX` | `ruvia::bytes` 二进制编码策略 |
+| `template <fixed_string... alias_names> struct field_aliases final` | `RUVIA_ALIAS("legacy_a", ...)` | 输入反序列化兼容别名（主名与别名在同一对象同时出现时按 `duplicate` 拒绝；序列化始终写主 wire name） |
+| `template <fixed_string wire_name_value> struct field_wire_name final` | `*_FIELD_NAME` 的首参 | 显式 wire name，优先于模型命名转换 |
+| `template <naming_convention convention_value> struct model_naming_option final` | `RUVIA_MODEL_NAMING(ruvia::naming_convention::camel_case)` | 模型级自动 wire name 转换（默认 `identity`，`camel_case` 将 `snake_case` 字段名编译期映射为 `camelCase`） |
+| `template <auto check_fn> struct model_validate_option final` | `RUVIA_MODEL_VALIDATE(fn)` | 模型级跨字段校验，以 `check_fn(model, sink)` 调用，`sink.add(relative_field, code, message)` 自动加模型路径前缀；结构合法后才执行 |
+
+- **约束**：每个字段至多一个默认值、初值、二进制编码、别名列表与显式 wire name；每个模型至多一个命名选项。违反时编译期拒绝。
+
+#### 14.5.3 校验规则
+
+叶子规则是无状态类型，提供 `static constexpr std::string_view code`、`static constexpr std::string_view message` 与 `template <typename value_type> static bool accepts(const value_type&)`。字段描述符与 `validator::check` 共用同一规则应用路径，产出相同的 `validation_issue`。
+
+| 声明 | 宏 | 适用类型与契约 | issue `code` |
+| --- | --- | --- | --- |
+| `template <typename rule_type> concept validation_rule` | — | 满足上述叶子规则形状的空类型，或 `each_rule<...>`；下游可按此形状定义自有规则并直接用于字段描述符 | — |
+| `template <auto bound, fixed_string error_message> struct min_rule final` / `max_rule` | `RUVIA_MIN(bound, msg)` / `RUVIA_MAX(bound, msg)` | 数值标量（非 `bool`）、`decimal`、`bytes`、`array`、`boxed_array`、`map`（**拒绝文本**，消除字节数与字符数歧义）；跨符号与整数/浮点比较精确 | `too_small` / `too_big` |
+| `template <auto bound, fixed_string error_message> struct gt_rule final` / `lt_rule` | `RUVIA_GT(bound, msg)` / `RUVIA_LT(bound, msg)` | 数值标量（非 `bool`）或 `decimal` 的严格大于/小于界限 | `too_small` / `too_big` |
+| `template <std::size_t bound, fixed_string error_message> struct min_bytes_rule final` / `max_bytes_rule` | `RUVIA_MIN_BYTES(n, msg)` / `RUVIA_MAX_BYTES(n, msg)` | 文本（`ruvia::string` 或可转为 `std::string_view` 的值）或 `bytes` 的字节长度上下界 | `too_small` / `too_big` |
+| `template <std::size_t bound, fixed_string error_message> struct min_chars_rule final` / `max_chars_rule` | `RUVIA_MIN_CHARS(n, msg)` / `RUVIA_MAX_CHARS(n, msg)` | 文本的 UTF-8 码点数上下界（同 `utf8_codepoint_count`） | `too_small` / `too_big` |
+| `template <fixed_string error_message> struct not_empty_rule final` | `RUVIA_NOT_EMPTY(msg)` | 文本、`bytes`、`array`、`boxed_array`、`map` 非空 | `empty` |
+| `template <fixed_string error_message> struct uuid_rule final` | `RUVIA_UUID(msg)` | 文本可由 `uuid::try_parse` 解析 | `uuid` |
+| `template <fixed_string error_message, fixed_string... values> struct one_of_rule final` | `RUVIA_ONE_OF(msg, "a", "b", ...)` | 文本等于候选之一 | `one_of` |
+| `template <fixed_string error_message> struct email_rule final` | `RUVIA_EMAIL(msg)` | 文本满足 `is_email_like` | `email` |
+| `template <fixed_string pattern, fixed_string error_message> struct pattern_rule final` | `RUVIA_PATTERN("^...$", msg)` | 文本满足 `matches_pattern<pattern>` | `pattern` |
+| `template <auto predicate, fixed_string error_message> struct custom_rule final` | `RUVIA_CUSTOM(pred, msg)` | 任意类型，`predicate(value)` 为真即通过 | `custom` |
+| `template <typename... inner_rule_types> struct each_rule final` | `RUVIA_EACH(rule1, rule2, ...)` | 对 `array<T>`、`boxed_array<T>` 或 `map<V>` 每个元素应用内嵌规则（可嵌套），失败路径精确定位到 `items[i]` 或 `dict.key`；`accepts` 在全部元素通过全部内嵌规则时为真 | 继承子规则 `code` |
+| `[[nodiscard]] bool is_email_like(std::string_view value) noexcept` | — | 邮箱语法形状检查：恰一个 `@`、本地部分非空、域名含 `.` 且首尾非 `.`、无 `..`、无 ASCII 控制字符与空格；不是 RFC 5322 地址解析器 | — |
+| `template <fixed_string pattern> [[nodiscard]] bool matches_pattern(std::string_view value) noexcept` | — | 整串匹配编译期编译并校验的锚定模式：仅支持字面量、`.`、字符类、`\d` / `\w` / `\s` 与 `*` / `+` / `?`，不支持的语法编译期拒绝；回溯步数有上限，耗尽按不匹配处理 | — |
+
+#### 14.5.4 `validator` 与 `validate_model`
+
+| 声明 | 契约 |
+| --- | --- |
+| `class validator final` | 命令式校验器：`add(field, code, message) &`、`required(value, field, message = "is required") &`、`min_length` / `max_length(value, field, n, message) &`（字节长度）、`range(value, field, min, max, message) &`、`one_of(value, field, {..}, message) &`、`ok()`、`issues() const&`、`take_issues() &&`；可选值为空时除 `required` 外均跳过；返回 `validator&` 的成员删除右值重载 |
+| `template <typename optional_type, validation_rule... rule_types> validator& check(const optional_type& value, std::string_view field, rule_types...) &` | 值非空时按字段描述符的同一路径应用 `rule_types`；`each_rule` 的问题路径为 `field[i]` / `field.key` |
+| `template <typename model_type> requires detail::is_model<model_type> void validate_model(const model_type& model, validator& out)` | 记录结构问题（`duplicate`、`invalid_type`、`required`）、字段规则与模型级校验问题 |
 
 ### 14.6 `"ruvia/model_json.h"`
 <a id="api-model-json-h"></a>

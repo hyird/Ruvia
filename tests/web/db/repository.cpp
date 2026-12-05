@@ -61,6 +61,13 @@ RUVIA_DB_ENTITY(live_basket, "repo_live_baskets", db_column<"tenant", std::int64
 RUVIA_DB_ENTITY(live_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", live_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>)
 RUVIA_DB_PROJECTION(live_basket_card, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}))
 
+// Declared through the public CRTP hosts only, without RUVIA_DB_* macros.
+struct composed_basket;
+struct composed_entry;
+struct composed_basket final : db_entity_base<composed_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_one_to_many<"entries", composed_entry, "basket">> {};
+struct composed_entry final : db_entity_base<composed_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", composed_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>> {};
+struct composed_card final : db_projection_base<composed_card, db_column<"id", std::int64_t>, db_column<"label", std::string, db_column_options{.nullable_ = true}>> {};
+
 class repository_live_test : public ::testing::TestWithParam<db_driver> {
 protected:
     void SetUp() override {
@@ -167,6 +174,43 @@ TEST_P(repository_live_test, composite_page_sorts_by_joined_rank_and_keeps_child
             EXPECT_EQ(entities[0].get<"tenant">(), 1);
             EXPECT_EQ(entities[0].get<"id">(), 2);
             EXPECT_TRUE(entities[0].get<"entries">().empty());
+        }
+    });
+}
+
+TEST_P(repository_live_test, macro_free_entity_hosts_write_and_load_relation_graphs) {
+    if (GetParam() != db_driver::postgresql) {
+        GTEST_SKIP() << "the declaration path is dialect independent";
+    }
+    exercise([](db_client& client) -> task<void> {
+        auto baskets = client.db().repository<composed_basket>();
+        composed_basket created;
+        created.set<"tenant">(3).set<"id">(1).set<"label">("three-one");
+        EXPECT_EQ((co_await baskets.insert(created)).affected_rows(), 1u);
+
+        auto graph = baskets.query_builder("b");
+        graph.left_join_and_select("entries", "e")
+            .left_join_and_select("e.basket", "owner")
+            .where(composed_basket::column<"tenant">() == 2)
+            .order_by(composed_basket::column<"id">())
+            .add_order_by(composed_entry::column<"id">("e"));
+        const auto joined = co_await graph.get_many();
+        EXPECT_EQ(joined.size(), 2u);
+        if (joined.size() == 2) {
+            const auto& entries = joined[0].get<"entries">();
+            EXPECT_EQ(entries.size(), 2u);
+            for (const auto& entry : entries) {
+                EXPECT_EQ(entry.get<"basket">().get<"label">(), "two-one");
+            }
+            EXPECT_EQ(joined[1].get<"entries">().size(), 1u);
+        }
+
+        auto cards = baskets.query_builder("b");
+        cards.select({"id", "label"}).where(composed_basket::column<"tenant">() == 3);
+        const auto card = co_await cards.get_first<composed_card>();
+        EXPECT_TRUE(card.has_value());
+        if (card) {
+            EXPECT_EQ(card->get<"label">(), "three-one");
         }
     });
 }

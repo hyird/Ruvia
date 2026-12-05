@@ -247,7 +247,7 @@ struct windows_acceptor::udp_transport final {
 };
 
 struct windows_acceptor::udp_listener final {
-    udp_listener([[maybe_unused]] asio::io_context& io, asio::ip::udp::endpoint endpoint, std::shared_ptr<const http3_secret> secret, std::size_t index, std::shared_ptr<inherited_listener_sockets> inherited, std::optional<bool> ipv6_only) :
+    udp_listener([[maybe_unused]] asio::io_context& io, asio::ip::udp::endpoint endpoint, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t index, std::shared_ptr<inherited_listener_sockets> inherited, std::optional<bool> ipv6_only) :
         endpoint_(endpoint),
         ipv6_only_(ipv6_only),
         secret_(std::move(secret)),
@@ -268,7 +268,7 @@ struct windows_acceptor::udp_listener final {
     std::shared_ptr<udp_transport> transport_;
     asio::ip::udp::endpoint endpoint_;
     std::optional<bool> ipv6_only_;
-    std::shared_ptr<const http3_secret> secret_;
+    std::shared_ptr<const quic_endpoint_secret> secret_;
     // The HTTP/3 endpoint's index in every business worker.
     std::size_t index_;
     // Until opening claims its socket.
@@ -946,11 +946,11 @@ task<void> windows_acceptor::run_receives(udp_listener& listener) {
 
 void windows_acceptor::steer(const udp_listener& listener, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
     ngtcp2_version_cid header{};
-    const auto decoded = ngtcp2_pkt_decode_version_cid(&header, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http3_connection_id_length);
+    const auto decoded = ngtcp2_pkt_decode_version_cid(&header, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), quic_routed_cid_bytes);
     if (decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) {
         return;
     }
-    const auto destination = std::span<const std::uint8_t>(header.dcid, header.dcidlen);
+    const auto destination = std::as_bytes(std::span<const std::uint8_t>(header.dcid, header.dcidlen));
     std::optional<std::size_t> owner;
     std::size_t listener_index = listener.index_;
     const udp_listener* initial_listener = &listener;
@@ -959,7 +959,7 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
             if (!candidate->transport_released_) {
                 initial_listener = candidate.get();
             }
-            if (const auto identified = http3_connection_id_owner(*candidate->secret_, destination, workers_.size())) {
+            if (const auto identified = routed_quic_cid_owner(*candidate->secret_, destination, workers_.size())) {
                 owner = identified;
                 listener_index = candidate->index_;
                 break;
@@ -973,7 +973,7 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
             return;
         }
         listener_index = initial_listener->index_;
-        owner = http3_initial_worker(*initial_listener->secret_, destination, workers_.size());
+        owner = quic_initial_worker(*initial_listener->secret_, destination, workers_.size());
     }
     (void)directory_->hand_off(*owner, listener_index, bytes, remote, local, interface_index);
 }

@@ -10,14 +10,13 @@
 #include <asio/error.hpp>
 #include <asio/ssl/error.hpp>
 
+#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/task.h"
 
-// How a transport stream's input ends, and which inbound transport errors end
-// a connection rather than report a fault.
+// Which inbound transport errors end a connection rather than report a fault.
+// http_stream_end, how a write ends a stream, belongs to the public
+// duplex_byte_transport contract.
 namespace ruvia::detail {
-
-enum class http_stream_end : std::uint8_t { keep_open,
-    end };
 
 // Convert only the chunk view; the issued read owns the operation, including EOF.
 [[nodiscard]] task<std::optional<std::string_view>> read_text_chunk(task<std::optional<std::span<const std::byte>>> read);

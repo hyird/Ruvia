@@ -3,29 +3,24 @@
 #if defined(RUVIA_ENABLE_HTTP3)
 
 #include <ngtcp2/ngtcp2.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <algorithm>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <exception>
 #include <limits>
 #include <optional>
-#include <span>
 #include <system_error>
 
 #include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
-#include <openssl/ssl.h>
 
 #include "ruvia/asio_ip_endpoint.h"
-#include "ruvia/crypto.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http3_quic_connection.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
@@ -69,53 +64,6 @@ struct worker_turn final {
 
     const worker_ref& worker_;
 };
-
-struct free_tls final {
-    void operator()(SSL* tls) const noexcept {
-        SSL_free(tls);
-    }
-};
-
-struct free_crypto final {
-    void operator()(ngtcp2_crypto_ossl_ctx* crypto) const noexcept {
-        ngtcp2_crypto_ossl_ctx_del(crypto);
-    }
-};
-
-inline void fill_random(std::uint8_t* destination, std::size_t size, const ngtcp2_rand_ctx*) noexcept {
-    if (!fill_random_bytes(std::as_writable_bytes(std::span<std::uint8_t>(destination, size)))) {
-        std::terminate();
-    }
-}
-
-[[nodiscard]] inline bool try_initialize_quic_crypto() noexcept {
-    static const bool initialized = ngtcp2_crypto_ossl_init() == 0;
-    return initialized;
-}
-
-inline void install_http3_quic_common_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
-    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
-    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
-    callbacks.update_key = ngtcp2_crypto_update_key_cb;
-    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-    callbacks.rand = fill_random;
-}
-
-inline void install_http3_quic_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    install_http3_quic_common_crypto_callbacks(callbacks);
-    callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
-    callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
-}
-
-inline void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    install_http3_quic_common_crypto_callbacks(callbacks);
-    callbacks.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-}
 
 [[nodiscard]] inline quic_timestamp http3_quic_now() noexcept {
     return static_cast<quic_timestamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());

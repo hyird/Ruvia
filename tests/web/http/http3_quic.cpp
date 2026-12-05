@@ -33,8 +33,7 @@
 #endif
 
 #include <gtest/gtest.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <ngtcp2/ngtcp2.h>
 
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
@@ -53,8 +52,10 @@
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http3_quic_connection.h"
+#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
+#include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
@@ -85,70 +86,39 @@ static_assert(!can_borrow_http3_codec<const ruvia::http3_quic_connection>);
 static_assert(!can_borrow_quic_native<ruvia::http3_quic_connection>);
 static_assert(!can_borrow_quic_native<const ruvia::http3_quic_connection>);
 
-ngtcp2_conn* get_connection(ngtcp2_crypto_conn_ref* reference) {
-    return static_cast<ruvia::http3_quic_connection*>(reference->user_data)->native();
-}
-
-// RFC 9114 §3.1: the server offers HTTP/3 only, over TLS 1.3 only (RFC 9001
-// §4.2).
-int select_h3(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) {
-    for (unsigned int offset = 0; offset < in_length;) {
-        const unsigned int size = in[offset];
-        if (size > in_length - offset - 1) {
-            break;
-        }
-        if (size == 2 && in[offset + 1] == 'h' && in[offset + 2] == '3') {
-            *out = in + offset + 1;
-            *out_length = 2;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        offset += 1 + size;
-    }
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
-}
-
-void configure_h3_server(SSL_CTX* context) {
-    if (SSL_CTX_set_min_proto_version(context, TLS1_3_VERSION) != 1) {
-        throw std::runtime_error("cannot restrict the test server to TLS 1.3");
-    }
-    SSL_CTX_set_alpn_select_cb(context, select_h3, nullptr);
-}
-
-constexpr std::array<std::uint8_t, 32> stateless_reset_secret{0x52, 0x75, 0x76, 0x69, 0x61, 0x2d, 0x68, 0x33, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x72, 0x65, 0x73, 0x65, 0x74, 0x2d, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x34};
+constexpr auto stateless_reset_secret = [] {
+    ruvia::quic_endpoint_secret secret{};
+    std::ranges::transform(std::string_view("Ruvia-h3-test-reset-secret-01234"), secret.begin(), [](char value) {
+        return static_cast<std::byte>(value);
+    });
+    return secret;
+}();
 constexpr auto default_max_request_streams = ruvia::http3_connection_options{}.max_concurrent_streams_;
 
 // One server connection accepted from a client's first Initial packet the
-// way a listener does it (RFC 9000 §7.2, §7.3): a fresh random Source
-// Connection ID, the client's chosen Destination Connection ID as
-// original_destination_connection_id, its stateless reset token, and no
-// active migration.
+// way a listener does it (RFC 9000 §7.2, §7.3), composed from the public
+// QUIC-TLS adapter: a fresh random Source Connection ID, the client's chosen
+// Destination Connection ID as original_destination_connection_id, its
+// stateless reset token, and no active migration.
 class quic_server_session final {
 public:
-    quic_server_session(SSL_CTX* context, const ruvia::http3_quic_path& path, std::span<const std::byte> initial, ruvia::quic_timestamp now, std::size_t max_request_streams = default_max_request_streams, std::size_t max_http_streams = default_max_request_streams) {
+    quic_server_session(SSL_CTX* context, const ruvia::http3_quic_path& path, std::span<const std::byte> initial, ruvia::quic_timestamp now, std::size_t max_request_streams = default_max_request_streams, std::size_t max_http_streams = default_max_request_streams) :
+        tls_(ruvia::http3_quic_tls_session::server(*context)) {
         ngtcp2_pkt_hd header{};
         if (ngtcp2_accept(&header, reinterpret_cast<const std::uint8_t*>(initial.data()), initial.size()) != 0) {
             throw std::invalid_argument("datagram is not an acceptable QUIC Initial");
         }
-        const auto raw_source = ruvia::test::http3_test_raw_random_connection_id(16);
-        if (ngtcp2_crypto_generate_stateless_reset_token(reinterpret_cast<std::uint8_t*>(stateless_reset_token_.data()), stateless_reset_secret.data(), stateless_reset_secret.size(), &raw_source) != 0) {
+        const auto source = ruvia::test::http3_test_random_connection_id(16);
+        const auto reset_token = ruvia::make_quic_stateless_reset_token(stateless_reset_secret, source.bytes());
+        if (!reset_token) {
             throw std::runtime_error("cannot derive a stateless reset token");
         }
-        const ruvia::quic_cid source(std::as_bytes(std::span(raw_source.data, raw_source.datalen)));
+        stateless_reset_token_ = *reset_token;
         const ruvia::quic_cid destination(std::as_bytes(std::span(header.scid.data, header.scid.datalen)));
         const ruvia::quic_cid original_destination(std::as_bytes(std::span(header.dcid.data, header.dcid.datalen)));
-        tls_.reset(SSL_new(context));
-        if (!tls_ || ngtcp2_crypto_ossl_configure_server_session(tls_.get()) != 0) {
-            throw std::runtime_error("cannot create the server TLS session");
-        }
-        SSL_set_app_data(tls_.get(), &reference_);
-        SSL_set_accept_state(tls_.get());
-        ngtcp2_crypto_ossl_ctx* crypto = nullptr;
-        if (ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
-            throw std::runtime_error("cannot create the server QUIC crypto context");
-        }
-        crypto_.reset(crypto);
+        const ruvia::http3_connection_options http3{.max_concurrent_streams_ = max_http_streams};
         connection_.emplace(ruvia::http3_quic_connection::server({
-            .configure_crypto_callbacks_ = ruvia::test::http3_test_configure_crypto_callbacks(ruvia::http_connection_role::server),
+            .configure_crypto_callbacks_ = ruvia::install_http3_quic_server_crypto_callbacks,
             .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
             .source_connection_id_ = source,
             .destination_connection_id_ = destination,
@@ -159,16 +129,10 @@ public:
             .version_ = header.version,
             .initial_timestamp_ = now,
             .initial_max_streams_bidi_ = max_request_streams,
-            .http3_ = {.max_concurrent_streams_ = max_http_streams},
+            .http3_ = http3,
         }));
-        reference_.get_conn = get_connection;
-        reference_.user_data = &*connection_;
-        connection_->set_tls_session(crypto_.get());
-    }
-
-    ~quic_server_session() {
-        connection_.reset();
-        SSL_set_app_data(tls_.get(), nullptr);
+        tls_.bind(*connection_);
+        tls_.bind_server_resumption(header.version, http3, false);
     }
 
     quic_server_session(const quic_server_session&) = delete;
@@ -185,26 +149,14 @@ public:
     [[nodiscard]] bool h3_selected() const noexcept {
         const unsigned char* protocol = nullptr;
         unsigned int protocol_size = 0;
-        SSL_get0_alpn_selected(tls_.get(), &protocol, &protocol_size);
+        SSL_get0_alpn_selected(&tls_.native(), &protocol, &protocol_size);
         return std::string_view(reinterpret_cast<const char*>(protocol), protocol_size) == "h3";
     }
 
 private:
-    struct free_tls final {
-        void operator()(SSL* tls) const noexcept {
-            SSL_free(tls);
-        }
-    };
-    struct free_crypto final {
-        void operator()(ngtcp2_crypto_ossl_ctx* crypto) const noexcept {
-            ngtcp2_crypto_ossl_ctx_del(crypto);
-        }
-    };
-
     ruvia::http3_quic_stateless_reset_token stateless_reset_token_{};
-    std::unique_ptr<SSL, free_tls> tls_;
-    std::unique_ptr<ngtcp2_crypto_ossl_ctx, free_crypto> crypto_;
-    ngtcp2_crypto_conn_ref reference_{};
+    ruvia::http3_quic_tls_session tls_;
+    // Destroyed first: it refers to tls_.
     std::optional<ruvia::http3_quic_connection> connection_;
 };
 
@@ -435,34 +387,13 @@ served_get serve_get(in_memory_h3_pair& pair, ruvia::http_stream_id stream_id, s
 
 TEST(Ruvia, http3_ngtcp2_openssl_client_emits_a_real_quic_initial_packet) {
     using ssl_context_ptr = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
-    using ssl_ptr = std::unique_ptr<SSL, decltype(&SSL_free)>;
 
     ssl_context_ptr context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     EXPECT_TRUE(context != nullptr);
     if (!context) {
         return;
     }
-    ssl_ptr tls(SSL_new(context.get()), SSL_free);
-    EXPECT_TRUE(tls != nullptr);
-    if (!tls) {
-        return;
-    }
-    SSL_set_connect_state(tls.get());
-    constexpr std::array<unsigned char, 3> h3_alpn{2, 'h', '3'};
-    EXPECT_TRUE(SSL_set_alpn_protos(tls.get(), h3_alpn.data(), static_cast<unsigned int>(h3_alpn.size())) == 0);
-
-    ngtcp2_crypto_conn_ref connection_reference{
-        .get_conn = get_connection,
-        .user_data = nullptr,
-    };
-    SSL_set_app_data(tls.get(), &connection_reference);
-    EXPECT_TRUE(ngtcp2_crypto_ossl_configure_client_session(tls.get()) == 0);
-    ngtcp2_crypto_ossl_ctx* crypto_raw = nullptr;
-    EXPECT_TRUE(ngtcp2_crypto_ossl_ctx_new(&crypto_raw, tls.get()) == 0);
-    std::unique_ptr<ngtcp2_crypto_ossl_ctx, decltype(&ngtcp2_crypto_ossl_ctx_del)> crypto(crypto_raw, ngtcp2_crypto_ossl_ctx_del);
-    if (!crypto) {
-        return;
-    }
+    auto tls = ruvia::http3_quic_tls_session::client(*context, "localhost");
 
     const ruvia::http3_quic_path path{
         .local_ = loopback_endpoint(44300),
@@ -476,15 +407,14 @@ TEST(Ruvia, http3_ngtcp2_openssl_client_emits_a_real_quic_initial_packet) {
 
     constexpr ruvia::quic_timestamp timestamp = NGTCP2_SECONDS;
     auto connection = ruvia::http3_quic_connection::client({
-        .configure_crypto_callbacks_ = ruvia::test::http3_test_configure_crypto_callbacks(ruvia::http_connection_role::client),
+        .configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks,
         .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
         .source_connection_id_ = source_connection_id,
         .destination_connection_id_ = destination_connection_id,
         .initial_path_ = path,
         .initial_timestamp_ = timestamp,
     });
-    connection_reference.user_data = &connection;
-    connection.set_tls_session(crypto.get());
+    tls.bind(connection);
 
     ruvia::http3_quic_datagram datagram;
     const auto result = connection.next_datagram(1350, timestamp, datagram);
@@ -492,13 +422,11 @@ TEST(Ruvia, http3_ngtcp2_openssl_client_emits_a_real_quic_initial_packet) {
     EXPECT_TRUE(datagram.bytes_.size() >= 1200);
     EXPECT_EQ(datagram.path_, path);
     EXPECT_TRUE(connection.expiry() > timestamp);
-
-    SSL_set_app_data(tls.get(), nullptr);
 }
 
 TEST(Ruvia, http3_quic_server_accepts_a_client_initial_and_serves_a_request_in_memory) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     in_memory_h3_pair pair(identity);
     pair.exchange();
 
@@ -551,7 +479,7 @@ TEST(Ruvia, http3_quic_server_accepts_a_client_initial_and_serves_a_request_in_m
 
 TEST(Ruvia, http3_quic_initial_request_credit_is_independent_of_http_concurrency) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     for (const std::size_t initial : {0U, 1U}) {
         SCOPED_TRACE(initial);
         in_memory_h3_pair pair(identity, initial);
@@ -578,7 +506,7 @@ TEST(Ruvia, http3_quic_initial_request_credit_is_independent_of_http_concurrency
 
 TEST(Ruvia, http3_quic_server_drains_with_goaway_then_closes_the_connection_gracefully) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     in_memory_h3_pair pair(identity);
     pair.exchange();
     EXPECT_TRUE(pair.client().start_http3() == ruvia::http3_quic_status::accepted);
@@ -630,7 +558,7 @@ TEST(Ruvia, http3_quic_server_drains_with_goaway_then_closes_the_connection_grac
 
 TEST(Ruvia, http3_quic_returned_stream_credit_does_not_reopen_admission_after_goaway) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     in_memory_h3_pair pair(identity, 1, 1);
     pair.exchange();
     ASSERT_EQ(pair.client().start_http3(), ruvia::http3_quic_status::accepted);
@@ -675,7 +603,7 @@ TEST(Ruvia, http3_quic_returned_stream_credit_does_not_reopen_admission_after_go
 // the connection sends on (RFC 9000 §9).
 TEST(Ruvia, http3_quic_client_encodes_early_transport_parameters_after_the_handshake) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     in_memory_h3_pair pair(identity);
     std::array<std::byte, 512> parameters{};
     EXPECT_FALSE(pair.client().handshake_completed());
@@ -1013,7 +941,7 @@ TEST(Ruvia, http3_test_client_exchanges_requests_with_a_udp_loopback_server) {
     asio::io_context io;
     ruvia::test::udp_port_reservation reservation(io);
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     udp_h3_test_server server(identity.context_.native_handle(), reservation.endpoint());
 
     {
@@ -1075,7 +1003,7 @@ TEST(Ruvia, http3_test_client_rejects_a_certificate_for_another_server_name) {
     asio::io_context io;
     ruvia::test::udp_port_reservation reservation(io);
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     udp_h3_test_server server(identity.context_.native_handle(), reservation.endpoint());
 
     EXPECT_TRUE(ruvia::test::throws_on([&] {
@@ -2082,7 +2010,7 @@ TEST(Ruvia, http3_udp_rebinding_preserves_the_connection_worker) {
 
 TEST(Ruvia, http3_quic_stateless_reset_closes_client_and_enforces_size_bounds) {
     ruvia::test::tls_identity identity("localhost");
-    configure_h3_server(identity.context_.native_handle());
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), false);
     in_memory_h3_pair pair(identity);
     pair.exchange();
     EXPECT_TRUE(pair.client().handshake_completed());

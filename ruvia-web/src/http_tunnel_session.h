@@ -23,9 +23,11 @@
 #include <openssl/ssl.h>
 
 #include "connection_scanner.h"
-#include "duplex_byte_transport.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/duplex_byte_transport.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
@@ -164,7 +166,7 @@ public:
             if (result.code() == asio::error::operation_aborted) {
                 check();
             }
-            throw inbound_transport_error(result.code(), "WebSocket read");
+            throw inbound_transport_error(result.code(), "upgraded stream read");
         }
         co_return result.value() != 0;
     }
@@ -296,7 +298,8 @@ private:
 
     duplex_byte_transport& transport_;
     const worker_ref& worker_;
-    std::string read_buffer_;
+    // The chunk the last read returned, consumed when the next read starts.
+    http_io_buffer read_buffer_;
     inbound_buffer_reservation read_reservation_;
     std::string pending_;
     inbound_buffer_reservation pending_reservation_;
@@ -348,7 +351,7 @@ public:
 
 private:
     // Declared before core_ so transport_ outlives core_'s scanner check.
-    tunnel_duplex_byte_transport<transport_type> transport_;
+    task_duplex_byte_transport<transport_type> transport_;
     http_tunnel_session_core core_;
     http_tunnel facade_;
 };

@@ -473,7 +473,7 @@ private:
             using target_type = typename relation_type::target_entity_type;
             const auto key = make_key<target_type>(row, node_value.offset_, scope, node_index);
             if constexpr (relation_type::is_collection) {
-                auto& collection_value = db_entity_access<entity_type>::storage(entity).template ensure_relation_collection<relation_type::name>();
+                auto& collection_value = entity.template ensure_relation_collection<relation_type::name>();
                 if (!key) {
                     return;
                 }
@@ -494,7 +494,7 @@ private:
                     if (entity.template is_set<relation_type::name>() && !entity.template is_null<relation_type::name>()) {
                         throw conversion_error(conversion_error::code_type::unexpected_row_count, "inconsistent to-one rows in a relation query");
                     }
-                    db_entity_access<entity_type>::storage(entity).template set_relation_null<relation_type::name>();
+                    entity.template set_relation_null<relation_type::name>();
                     return;
                 }
                 auto position = identities_.find(*key);
@@ -504,13 +504,13 @@ private:
                         throw conversion_error(conversion_error::code_type::unexpected_row_count, "to-one relation returned more than one target");
                     }
                     identity = {0, next_scope_++};
-                    auto& child_value = db_entity_access<entity_type>::storage(entity).template emplace_relation<relation_type::name>();
+                    auto& child_value = entity.template emplace_relation<relation_type::name>();
                     decode_columns(child_value, row, node_value.offset_);
                     store_identity<target_type>(*key, identity);
                 } else {
                     identity = position->second;
                 }
-                decode_relations(db_entity_access<entity_type>::template relation<relation_type::name>(entity), row, node_index, identity.scope_);
+                decode_relations(entity.template relation<relation_type::name>(), row, node_index, identity.scope_);
             }
         });
     }
@@ -1769,7 +1769,7 @@ private:
 
 template <typename entity_type>
 class db_repository final {
-    static_assert(db_entity<entity_type>, "SQL repositories require a RUVIA_DB_ENTITY declaration");
+    static_assert(db_entity<entity_type>, "SQL repositories require a db_entity_base (RUVIA_DB_ENTITY) declaration");
 
 public:
     explicit db_repository(db_statement_runner runner) noexcept :

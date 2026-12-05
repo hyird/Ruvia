@@ -166,7 +166,7 @@ struct model_value_rebind_access final {
     [[nodiscard]] static std::remove_cvref_t<t_type> own(t_type&& value) {
         using value_type = std::remove_cvref_t<t_type>;
         if constexpr (requires { typename value_type::ruvia_model_schema_type; }) {
-            return value_type(std::forward<t_type>(value).fields_.rebind());
+            return value_type::from_storage(std::forward<t_type>(value).fields_.rebind());
         } else if constexpr (requires(value_type& source_value) { source_value.rebind_for_model(); }) {
             if constexpr (std::is_lvalue_reference_v<t_type&&> || std::is_const_v<std::remove_reference_t<t_type>>) {
                 return value.rebind_for_model();

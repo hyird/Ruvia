@@ -73,7 +73,7 @@ private:
 // HTTP/3: the acceptor receives every datagram and hands it, through the
 // HTTP/3 worker directory, to the worker its destination connection ID names,
 // or for a long header naming none (a new connection's Initial) to the worker
-// http3_initial_worker picks. Workers send through transmit(): the datagram
+// quic_initial_worker() picks. Workers send through transmit(): the datagram
 // is queued, bounded per worker, and sent from the listener's socket.
 //
 // Lifecycle (driven by the application run):
