@@ -505,6 +505,10 @@ struct http_client_stream_timer final {
             timer_at_ = deadline;
         }
     }
+    template <typename callback_type>
+    void schedule(worker_ref&&, const operation_deadline&, callback_type&&) = delete;
+    template <typename callback_type>
+    void schedule(const worker_ref&&, const operation_deadline&, callback_type&&) = delete;
 
     template <typename timeout_source_type, typename expired_type, typename error_type>
     void schedule_with_retry(const worker_ref& worker, const timeout_source_type& timeout_source, expired_type on_expired, error_type on_error) {
@@ -528,10 +532,17 @@ struct http_client_stream_timer final {
             }
         });
     }
+    template <typename timeout_source_type, typename expired_type, typename error_type>
+    void schedule_with_retry(worker_ref&&, const timeout_source_type&, expired_type, error_type) = delete;
+    template <typename timeout_source_type, typename expired_type, typename error_type>
+    void schedule_with_retry(const worker_ref&&, const timeout_source_type&, expired_type, error_type) = delete;
+    template <typename timeout_source_type, typename expired_type, typename error_type>
+        requires(!std::is_lvalue_reference_v<timeout_source_type>)
+    void schedule_with_retry(const worker_ref&, timeout_source_type&&, expired_type, error_type) = delete;
 };
 
 template <typename wake_fn_type, typename stop_predicate_type, typename release_fn_type, typename send_chunk_fn_type, typename finish_fn_type>
-[[nodiscard]] task<void> run_multiplexed_client_upload(const worker_ref& worker, const http_client_request_storage& request, http_client_output_queue& upload, worker_signal& stream_signal, wake_fn_type&& wake_fn, stop_predicate_type&& stop_predicate, release_fn_type&& release_content, send_chunk_fn_type&& send_chunk, finish_fn_type&& finish_upload) {
+[[nodiscard]] task<void> run_multiplexed_client_upload(const worker_ref& worker, const http_client_request_storage& request, http_client_output_queue& upload, worker_signal& stream_signal, wake_fn_type wake_fn, stop_predicate_type stop_predicate, release_fn_type release_content, send_chunk_fn_type send_chunk, finish_fn_type finish_upload) {
     upload.wake_target_ = &wake_fn;
     upload.wake_ = [](void* target) noexcept {
         (*static_cast<std::remove_reference_t<wake_fn_type>*>(target))();

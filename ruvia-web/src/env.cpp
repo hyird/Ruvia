@@ -40,11 +40,13 @@ struct env_state final {
     bool loaded_{false};
 };
 
+namespace {
 [[nodiscard]] std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path dotenv_executable_directory();
 // prefix followed by path in UTF-8. path::string() narrows a Windows wide path
 // through the ANSI code page, which throws or yields non-UTF-8 error text.
 [[nodiscard]] std::string dotenv_path_message(std::string_view prefix, const std::filesystem::path& path);
+}  // namespace
 
 struct env_access final {
     [[nodiscard]] static std::optional<std::vector<env_variable>> parse_dotenv(dotenv_options options) {
@@ -74,10 +76,6 @@ struct env_access final {
 
     static void commit_dotenv(env& target, std::vector<env_variable>& entries, dotenv_options options, std::vector<std::string>& retired) {
         auto& variables = target.state_->variables_;
-        if (!entries.empty()) {
-            variables.reserve(variables.size() + entries.size());
-            retired.reserve(entries.size());
-        }
         for (auto& entry : entries) {
             auto it = std::ranges::lower_bound(variables, std::string_view(entry.name_), std::ranges::less{}, [](const env_variable& variable) noexcept {
                 return std::string_view(variable.name_);
@@ -153,7 +151,10 @@ std::size_t env::size() const noexcept {
     return state_->variables_.size();
 }
 
-std::filesystem::path detail::dotenv_executable_directory() {
+namespace detail {
+namespace {
+
+std::filesystem::path dotenv_executable_directory() {
 #ifdef _WIN32
     std::wstring buffer(260, L'\0');
     for (;;) {
@@ -182,12 +183,15 @@ std::filesystem::path detail::dotenv_executable_directory() {
 #endif
 }
 
-std::string detail::dotenv_path_message(std::string_view prefix, const std::filesystem::path& path) {
+std::string dotenv_path_message(std::string_view prefix, const std::filesystem::path& path) {
     const auto name = path.u8string();
     std::string result_value(prefix);
     result_value.append(reinterpret_cast<const char*>(name.data()), name.size());
     return result_value;
 }
+
+}  // namespace
+}  // namespace detail
 
 env& env::load_dotenv(dotenv_options options) & {
     return load_dotenv(detail::dotenv_executable_directory() / ".env", options);
@@ -199,6 +203,7 @@ env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options)
         return *this;
     }
     std::vector<std::string> retired;
+    retired.reserve(entries->size());
     detail::env_access::commit_dotenv(*this, *entries, options, retired);
     return *this;
 }
@@ -217,6 +222,7 @@ void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem:
         return;
     }
     std::vector<std::string> retired;
+    retired.reserve(entries->size());
     {
         std::lock_guard lock(mutex);
         ensure_stopped();
@@ -439,8 +445,6 @@ void strip_utf8_bom(std::string_view& line) noexcept {
     return entry;
 }
 
-}  // namespace
-
 std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
     std::vector<env_variable> entries;
     // Indices into entries ordered by name: duplicate detection stays
@@ -483,5 +487,7 @@ std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::fi
 
     return entries;
 }
+
+}  // namespace
 
 }  // namespace ruvia::detail

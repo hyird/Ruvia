@@ -1069,7 +1069,7 @@ TEST(Ruvia, db_schema_timescale_options_cover_direct_settings_and_rejections) {
     }));
 }
 
-TEST(Ruvia, db_procedure_public_helpers_render_and_validate) {
+TEST(Ruvia, db_procedure_definitions_render_and_validate) {
     pg_procedure procedure;
     procedure.declare_variable({.name_ = "counter", .type_ = {.data_type_ = db_data_type::integer}, .default_value_ = db_expr::value(0)});
     procedure.declare_row("row_value", "cs_records");

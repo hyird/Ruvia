@@ -49,7 +49,6 @@ target_link_libraries(ruvia-db
     PUBLIC
         ruvia::web
     PRIVATE
-        OpenSSL::SSL
         OpenSSL::Crypto
         ${RUVIA_DB_DEPENDENCIES}
 )

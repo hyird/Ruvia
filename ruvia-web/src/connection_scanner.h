@@ -410,6 +410,9 @@ struct connection_scanner::impl_type final {
         std::condition_variable scan_ended_;
         // Detached by retire(); an expiry finding none starts no round.
         impl_type* owner_;
+        // Owned here only between ~connection_scanner() during an active round
+        // and that round's unlocked teardown.
+        std::unique_ptr<impl_type> retired_impl_{};
         // A round is running on the worker.
         bool scanning_{false};
     };

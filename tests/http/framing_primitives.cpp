@@ -229,7 +229,7 @@ TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
     EXPECT_FALSE(ruvia::websocket_close_payload_failure(close_ok.encoded()->bytes()).has_value());
 }
 
-TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_helpers) {
+TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_primitives) {
     std::string wire;
     ruvia::append_http1_chunk(wire, std::string_view("hello "));
     ruvia::append_http1_chunk(wire, ruvia::as_bytes("world"));
@@ -1031,7 +1031,7 @@ TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settin
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
-TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_helpers) {
+TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_primitives) {
     auto client = ruvia::http3_connection::client({});
     ASSERT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
     ASSERT_EQ(client.submit_request_head(0, {

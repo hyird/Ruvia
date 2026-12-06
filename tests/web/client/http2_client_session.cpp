@@ -43,7 +43,7 @@
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace http2_liveness_test {
 using namespace ruvia::http_client_test;
 // One prior-knowledge HTTP/2 connection served by the sans-I/O core, which
 // answers PINGs as it reads. The mode decides each request's answer.
@@ -214,12 +214,13 @@ private:
     return config;
 }
 
-}  // namespace
+}  // namespace http2_liveness_test
+using namespace http2_liveness_test;
 
 using namespace ruvia::http_client_test;
 
 namespace ruvia::http_client_test::http_client_pool_test {
-namespace {
+namespace session_pool_test {
 
 // One server connection of a scripted HTTP/2 origin over TCP or TLS, driven by
 // the sans-I/O core, which answers SETTINGS and PING itself. Request heads
@@ -394,7 +395,8 @@ using tcp_origin_connection = http2_origin_connection<asio::ip::tcp::socket>;
     done_signal.notify();
 }
 
-}  // namespace
+}  // namespace session_pool_test
+using namespace session_pool_test;
 }  // namespace ruvia::http_client_test::http_client_pool_test
 
 TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
@@ -403,7 +405,7 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::array<std::optional<asio::ip::tcp::socket>, 2> sockets;
     std::array<ruvia::http2_connection, 2> connections{ruvia::http2_connection::server(), ruvia::http2_connection::server()};
-    ruvia::worker_signal peer_done(worker.handle_);
+    ruvia::worker_signal peer_done(worker.worker_);
     asio::steady_timer deadline(io);
     std::exception_ptr peer_failure;
     bool peer_finished = false;
@@ -521,13 +523,13 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
     auto operation = [&]() -> ruvia::task<void> {
         const acceptor_closer closer{acceptor};
         {
-            ruvia::task_scope warm(worker.handle_);
+            ruvia::task_scope warm(worker.worker_);
             warm.spawn(send(client, "/warm-first"));
             warm.spawn(send(client, "/warm-second"));
             co_await warm.join();
         }
         {
-            ruvia::task_scope requests(worker.handle_);
+            ruvia::task_scope requests(worker.worker_);
             requests.spawn(send(client, "/hold-saturated"));
             requests.spawn(send(client, "/hold-available"));
             requests.spawn(send(client, "/probe"));
@@ -548,7 +550,7 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
-    ruvia::worker_signal peer_done(worker.handle_);
+    ruvia::worker_signal peer_done(worker.worker_);
     std::exception_ptr peer_failure;
     bool peer_finished = false;
     ruvia::stop_source cancel_second;
@@ -622,7 +624,7 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
     };
     auto operation = [&]() -> ruvia::task<void> {
         const acceptor_closer closer{acceptor};
-        ruvia::task_scope tasks(worker.handle_);
+        ruvia::task_scope tasks(worker.worker_);
         bool first_ok = false;
         bool second_cancelled = false;
         tasks.spawn(send_first(client, first_ok));
@@ -663,7 +665,7 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
     }, &offer_h2);
 
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
-    ruvia::worker_signal peer_done(worker.handle_);
+    ruvia::worker_signal peer_done(worker.worker_);
     std::exception_ptr peer_failure;
     bool peer_finished = false;
     bool mismatch_socket_closed = false;
@@ -790,7 +792,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         (void)co_await peer.flush(std::uint8_t{1});
@@ -833,7 +835,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
     origin.start(script());
     const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     const auto check_eof = [](ruvia::http_client_response& response) -> ruvia::task<void> {
         EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
         EXPECT_EQ(response.status(), ruvia::http_status::no_content);
@@ -880,7 +882,7 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     constexpr std::string_view target = "/guide";
     constexpr std::string_view representation = "HTTP/2 guide\n";
     constexpr std::string_view content_type = "text/plain";
@@ -914,7 +916,7 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
     origin.start(script());
     const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     run_operation(worker, io, [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             auto head = co_await client.ref().head(target).send();
@@ -945,7 +947,7 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     constexpr std::array<std::string_view, 2> targets{"/guide", "/index"};
     constexpr std::array<std::string_view, 2> bodies{"negotiated guide\n", "index\n"};
     constexpr std::string_view language = "Accept-Language";
@@ -977,7 +979,7 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
     origin.start(script());
     const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     run_operation(worker, io, [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             auto guide = co_await client.ref().get(targets[0]).send();
@@ -1008,7 +1010,7 @@ namespace ruvia::http_client_test::http_client_pool_test {
 void expect_continue_upload(bool accept_upload) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     constexpr std::string_view preload = "</upload.css>; rel=preload";
     const auto final_status = accept_upload ? ruvia::http_status::ok : ruvia::http_status::content_too_large;
     const std::string_view final_body = accept_upload ? "received" : "too large";
@@ -1048,7 +1050,7 @@ void expect_continue_upload(bool accept_upload) {
     origin.start(script());
     const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     const std::vector expected_statuses = accept_upload
         ? std::vector{ruvia::http_status::early_hints, ruvia::http_status::continue_}
         : std::vector{ruvia::http_status::early_hints};
@@ -1118,7 +1120,7 @@ TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) 
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     constexpr std::array first_fields{
         ruvia::http_header_view{"link", "</main.css>; rel=preload; as=style"},
         ruvia::http_header_view{"link", "</app.js>; rel=preload; as=script"},
@@ -1154,10 +1156,10 @@ TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) 
     auto config = http2_client_config(url);
     config.max_concurrent_http2_streams_per_connection_ = 2;
     ruvia::http_client client(worker.loop_, config);
-    ruvia::task_scope requests(worker.handle_);
-    ruvia::worker_signal first_hint_entered(worker.handle_);
-    ruvia::worker_signal release_first_hint(worker.handle_);
-    ruvia::worker_signal hinted_done(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
+    ruvia::worker_signal first_hint_entered(worker.worker_);
+    ruvia::worker_signal release_first_hint(worker.worker_);
+    ruvia::worker_signal hinted_done(worker.worker_);
     std::size_t callbacks = 0;
     bool final_received = false;
     std::optional<std::uint64_t> sibling_connection;
@@ -1243,7 +1245,7 @@ TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_wi
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         const auto request = co_await peer.next_request();
@@ -1271,7 +1273,7 @@ TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_wi
     origin.start(script());
     const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.loop_, http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     const auto operation = [&]() -> ruvia::task<void> {
         try {
             auto response = co_await client.ref().get("/trailered").send();
@@ -1300,7 +1302,7 @@ TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const std::string tail(32 * 1024, 'b');
     std::optional<ruvia::http2_error_code> dropped_reset;
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1348,8 +1350,8 @@ TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
     origin.start(script());
     const std::string url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.attachment_.loop(), http2_client_config(url));
-    ruvia::task_scope requests(worker.handle_);
-    ruvia::worker_signal drop_finished(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
+    ruvia::worker_signal drop_finished(worker.worker_);
     std::optional<std::uint64_t> dropped_connection;
     std::exception_ptr drop_failure;
     bool drop_done = false;
@@ -1410,7 +1412,7 @@ TEST(Ruvia, http2_client_stream_timeout_evicts_a_silent_session) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     unsigned connections = 0;
     const auto script = [&]() -> asio::awaitable<void> {
         {
@@ -1437,7 +1439,7 @@ TEST(Ruvia, http2_client_stream_timeout_evicts_a_silent_session) {
     auto config = http2_client_config(config_url);
     config.read_timeout_ = std::chrono::milliseconds(200);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             auto prime = co_await client.ref().get("/prime").send();
@@ -1466,7 +1468,7 @@ TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_strea
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         // The only connection: a second one would never be served.
         tcp_origin_connection only(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
@@ -1484,10 +1486,10 @@ TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_strea
     auto config = http2_client_config(config_url);
     config.read_timeout_ = std::chrono::milliseconds(300);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     std::optional<std::error_code> stalled_code;
     bool stalled_done = false;
-    ruvia::worker_signal done_signal(worker.handle_);
+    ruvia::worker_signal done_signal(worker.worker_);
     const auto send_stalled = [&]() -> ruvia::task<void> {
         try {
             (void)co_await client.ref().get("/stall").send();
@@ -1520,7 +1522,7 @@ TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_strea
 TEST(Ruvia, http2_client_idle_timeout_closes_a_connection_without_streams) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    http2_liveness_peer peer(io, worker.handle_, http2_liveness_peer::mode_type::answer);
+    http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer);
     peer.start();
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
     auto config = local_http2_client_config(config_url);
@@ -1543,7 +1545,7 @@ TEST(Ruvia, http2_client_idle_timeout_closes_a_connection_without_streams) {
 TEST(Ruvia, http2_client_ping_fails_a_silent_connection) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    http2_liveness_peer peer(io, worker.handle_, http2_liveness_peer::mode_type::silent_after_request);
+    http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::silent_after_request);
     peer.start();
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
     auto config = local_http2_client_config(config_url);
@@ -1572,7 +1574,7 @@ TEST(Ruvia, http2_client_ping_fails_a_silent_connection) {
 TEST(Ruvia, http2_client_ping_ack_keeps_a_quiet_connection_alive) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    http2_liveness_peer peer(io, worker.handle_, http2_liveness_peer::mode_type::answer_after_pings);
+    http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer_after_pings);
     peer.start();
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
     auto config = local_http2_client_config(config_url);
@@ -1595,7 +1597,7 @@ TEST(Ruvia, http2_client_draining_session_bounds_a_new_request_by_acquire_timeou
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         tcp_origin_connection first(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         (void)co_await first.flush();
@@ -1612,7 +1614,7 @@ TEST(Ruvia, http2_client_draining_session_bounds_a_new_request_by_acquire_timeou
     config.request_timeout_ = std::nullopt;
     config.acquire_timeout_ = std::chrono::milliseconds(200);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             requests.spawn(send_and_discard(client, "/hold"));
@@ -1639,7 +1641,7 @@ TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         tcp_origin_connection draining(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         (void)co_await draining.flush();
@@ -1677,12 +1679,12 @@ TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
     config.max_concurrent_http2_streams_per_connection_ = 2;
     config.acquire_timeout_ = std::chrono::milliseconds(300);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     std::optional<std::string> b_body;
     std::optional<std::string> c_body;
     bool b_done = false;
     bool c_done = false;
-    ruvia::worker_signal done_signal(worker.handle_);
+    ruvia::worker_signal done_signal(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             requests.spawn(send_and_discard(client, "/hold"));
@@ -1695,14 +1697,14 @@ TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
                 co_await done_signal.wait();
             }
             // Its driver releases the lease after the body completed.
-            (void)co_await ruvia::sleep_for(worker.handle_, std::chrono::milliseconds(50));
+            (void)co_await ruvia::sleep_for(worker.worker_, std::chrono::milliseconds(50));
             origin.release();
             while (!c_done) {
                 co_await done_signal.wait();
             }
             co_await origin.reach(4);
             // The ended connection's session retires meanwhile.
-            (void)co_await ruvia::sleep_for(worker.handle_, std::chrono::milliseconds(100));
+            (void)co_await ruvia::sleep_for(worker.worker_, std::chrono::milliseconds(100));
             EXPECT_TRUE(b_body == std::optional<std::string>(std::string("b")));
             EXPECT_TRUE(c_body == std::optional<std::string>(std::string("c")));
             auto next = co_await client.ref().get("/next").send();
@@ -1719,7 +1721,7 @@ TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connect
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     unsigned connections = 0;
     const auto script = [&]() -> asio::awaitable<void> {
         {
@@ -1748,7 +1750,7 @@ TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connect
     origin.start(script());
     const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
     ruvia::http_client client(worker.attachment_.loop(), http2_client_config(client_url));
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             auto prime = co_await client.ref().get("/prime").send();
@@ -1778,7 +1780,7 @@ TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
     using namespace http_client_pool_test;
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
         tcp_origin_connection only(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         (void)co_await only.flush(std::uint8_t{1});
@@ -1797,12 +1799,12 @@ TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
     config.request_timeout_ = std::nullopt;
     config.acquire_timeout_ = std::chrono::milliseconds(500);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     std::optional<std::string> held_body;
     std::optional<std::string> after_body;
     bool held_done = false;
     bool after_done = false;
-    ruvia::worker_signal done_signal(worker.handle_);
+    ruvia::worker_signal done_signal(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             requests.spawn(send_and_keep(client, "/held", held_body, held_done, done_signal));
@@ -1818,7 +1820,7 @@ TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
             EXPECT_TRUE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
             requests.spawn(send_and_keep(client, "/after", after_body, after_done, done_signal));
             // Parked for capacity before the held stream closes.
-            (void)co_await ruvia::sleep_for(worker.handle_, std::chrono::milliseconds(50));
+            (void)co_await ruvia::sleep_for(worker.worker_, std::chrono::milliseconds(50));
             origin.release();
             while (!held_done || !after_done) {
                 co_await done_signal.wait();
@@ -1869,7 +1871,7 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
         }
         return SSL_TLSEXT_ERR_NOACK;
     }, &offered_h2);
-    scripted_origin origin(io, worker.handle_);
+    scripted_origin origin(io, worker.worker_);
     using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
     const auto script = [&]() -> asio::awaitable<void> {
         {
@@ -1903,7 +1905,7 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
     config.connection_limits_.max_open_ = 1;
     config.request_timeout_ = std::chrono::seconds(5);
     ruvia::http_client client(worker.attachment_.loop(), config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
         co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
             auto first = co_await client.ref().get("/first").send();

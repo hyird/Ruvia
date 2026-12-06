@@ -382,7 +382,7 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
 
     // Slots never return to empty, so a key is installed and later found
     // within the same bounded probe window from its home slot.
-    const auto probe_window = std::min(slots_.size(), rate_limit_probe_window);
+    const auto probe_window = (std::min)(slots_.size(), rate_limit_probe_window);
     for (std::size_t probe_value = 0; probe_value < probe_window; ++probe_value) {
         auto& slot = slots_[(start + probe_value) & mask];
         if (slot.key_hash_ == empty_hash) {

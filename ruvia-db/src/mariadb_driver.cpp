@@ -152,9 +152,10 @@ struct mysql_wait final {
     [[nodiscard]] bool await_ready() {
         return wait_.await_ready();
     }
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        return wait_.await_suspend(handle);
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept {
+        return wait_.await_suspend(continuation);
     }
+    void operator&() const = delete;
     [[nodiscard]] int await_resume() {
         const auto wait_result = wait_.resume_raw();
         if (wait_result.expired_) {
@@ -501,7 +502,7 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
             ++data.sent_;
             const auto size_limit = std::numeric_limits<std::size_t>::max();
             const auto amortized_bytes = record.flight_.size_ <= size_limit / 4 ? record.flight_.size_ * 4 : size_limit;
-            http_clear_string_retaining_small(data.send_buffer_, std::max(mariadb_pipeline_send_budget, amortized_bytes));
+            http_clear_string_retaining_small(data.send_buffer_, (std::max)(mariadb_pipeline_send_budget, amortized_bytes));
             return;
         }
         case mariadb_operation::read:

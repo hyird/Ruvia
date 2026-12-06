@@ -222,7 +222,7 @@ private:
     return index;
 }
 
-enum class field_line_folding_policy { mime,
+enum class field_line_folding_policy : std::uint8_t { mime,
     http };
 
 // A fold always starts with CRLF followed by SP/HTAB. Leave bare CR/LF and

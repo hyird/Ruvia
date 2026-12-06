@@ -28,9 +28,11 @@
 
 namespace ruvia::detail {
 
+namespace {
+
 // Request slots are assigned only when appended; unused inline slots need no
 // per-request zeroing. Offsets keep their borrowed bytes independent of moves.
-struct http_header_slice {
+struct http_header_slice final {
     std::uint32_t offset_;
     std::uint32_t length_;
 
@@ -42,7 +44,7 @@ struct http_header_slice {
     std::string_view bind(buffer_type&&) const = delete;
 };
 
-struct parsed_request_header_slot {
+struct parsed_request_header_slot final {
     http_header_slice name_;
     http_header_slice value_;
     http_field_kind kind_;
@@ -53,7 +55,7 @@ using known_request_header_index_type = std::int16_t;
 // fits the index type and the request's descriptor block.
 static_assert(max_http_header_fields <= static_cast<std::size_t>((std::numeric_limits<known_request_header_index_type>::max)()));
 
-struct parsed_request_header_block {
+struct parsed_request_header_block final {
     parsed_request_header_block() noexcept = default;
 
     http_header_slice method_;
@@ -86,6 +88,7 @@ struct parsed_request_header_block {
 // parsed after the leading_bytes ignored leading empty lines.
 [[nodiscard]] std::optional<http_parse_error> parse_http_header_block(std::string_view buffer, std::size_t leading_bytes, std::size_t header_bytes, parsed_request_header_block& block);
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -218,8 +221,8 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     }
     // Bytes before header_search_offset were classified by an earlier call; a
     // shorter buffer discards the progress it no longer covers.
-    const auto header_search_offset = std::min(scanned_bytes_, buffer.size());
-    leading_bytes_ = std::min(leading_bytes_, header_search_offset);
+    const auto header_search_offset = (std::min)(scanned_bytes_, buffer.size());
+    leading_bytes_ = (std::min)(leading_bytes_, header_search_offset);
     request_line_end_ = request_line_end_ <= header_search_offset ? request_line_end_ : 0;
 
     // Incomplete input allocates no descriptor storage. The plans return to
@@ -242,7 +245,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         // A field section line ending in a bare LF can never complete the
         // CRLF-delimited head (RFC 9112 section 2.2); answer it at once rather
         // than waiting for the header timeout.
-        if (request_line_end_ != 0 && has_http_bare_line_feed(buffer, std::max(request_line_end_, header_search_offset))) {
+        if (request_line_end_ != 0 && has_http_bare_line_feed(buffer, (std::max)(request_line_end_, header_search_offset))) {
             return fail(http_parse_error::invalid_header);
         }
         if (buffer.size() >= max_http_header_bytes) {
@@ -625,9 +628,11 @@ namespace {
 
 }  // namespace
 
+namespace {
+
 std::size_t http_request_leading_empty_line_bytes(std::string_view buffer, std::size_t skipped) noexcept {
     buffer = buffer.substr(0, max_http_header_bytes);
-    auto cursor_value = std::min(skipped, buffer.size());
+    auto cursor_value = (std::min)(skipped, buffer.size());
     while (buffer.substr(cursor_value).starts_with("\r\n")) {
         cursor_value += 2;
     }
@@ -655,7 +660,7 @@ std::optional<http_parse_error> classify_http_request_line_prefix(std::string_vi
     if (!is_http_token_char(static_cast<unsigned char>(buffer[leading_bytes]))) {
         return http_parse_error::invalid_request_line;
     }
-    const auto line_feed = buffer.find('\n', std::max(leading_bytes, search_offset));
+    const auto line_feed = buffer.find('\n', (std::max)(leading_bytes, search_offset));
     if (line_feed == std::string_view::npos) {
         return std::nullopt;
     }
@@ -677,4 +682,5 @@ std::optional<http_parse_error> parse_http_header_block(std::string_view buffer,
     return parse_header_fields(buffer, headers_end, cursor_value, block.protocol_version_ == http_protocol_version::http10, block);
 }
 
+}  // namespace
 }  // namespace ruvia::detail

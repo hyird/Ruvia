@@ -286,10 +286,10 @@ private:
 
     void collect_connection_waiters(const active_app_control& pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<detail::connection_count>>& counts, std::vector<stop_token>& stops) const {
         auto& runtime = pin.runtime();
-        std::lock_guard lock(state_->mutex_);
-        (void)running_runtime(*state_, "connections can be awaited only while the app is running");
         counts.reserve(runtime.workers_.size());
         stops.reserve(runtime.workers_.size());
+        std::lock_guard lock(state_->mutex_);
+        (void)running_runtime(*state_, "connections can be awaited only while the app is running");
         for (const auto& worker : runtime.workers_) {
             counts.push_back(worker.runtime_->listener_connections(target));
             stops.push_back(worker.runtime_->cancellation());
@@ -416,24 +416,63 @@ private:
             co_await enable_runtime_routes(std::move(caller), runtime, *candidate.routes_);
         }
         detail::listener_addition_slots slots;
-        {
-            std::lock_guard lock(state_->mutex_);
-            (void)running_runtime(*state_, "listeners can be added only while the app is running");
-            detail::ensure_new_listener_endpoints(state_->listeners_, added);
-            state_->listeners_.reserve(state_->listeners_.size() + added.size());
-            slots.http3_slots_.reserve(added.size());
+        std::vector<std::optional<std::size_t>> relative_http3_slots;
+        relative_http3_slots.reserve(prepared.size());
+        std::size_t added_http3_count = 0;
+        for (const auto& definition : prepared) {
+            relative_http3_slots.push_back(definition.http3_.has_value() ? std::optional<std::size_t>(added_http3_count++) : std::nullopt);
+        }
+        slots.http3_slots_.reserve(added.size());
+        for (;;) {
+            std::vector<detail::http_server_listener_definition> grown_listeners;
+            std::vector<std::optional<asio::ip::tcp::endpoint>> grown_slots;
+            std::size_t needed_listeners = 0;
+            std::size_t needed_slots = 0;
+            {
+                std::lock_guard lock(state_->mutex_);
+                (void)running_runtime(*state_, "listeners can be added only while the app is running");
+                detail::ensure_new_listener_endpoints(state_->listeners_, added);
+                needed_listeners = state_->listeners_.size() + added.size();
+                needed_slots = runtime.listener_slots_.size() + added.size();
+                if (state_->listeners_.capacity() >= needed_listeners && runtime.listener_slots_.capacity() >= needed_slots) {
 #if defined(RUVIA_ENABLE_HTTP3)
-            if (created_directory != nullptr) {
-                runtime.http3_directory_ = std::move(created_directory);
-            }
+                    if (created_directory != nullptr) {
+                        runtime.http3_directory_ = std::move(created_directory);
+                    }
 #endif
-            slots.first_slot_ = runtime.listener_slots_.size();
-            runtime.listener_slots_.resize(slots.first_slot_ + added.size());
-            for (const auto& definition : prepared) {
-                slots.http3_slots_.push_back(definition.http3_.has_value() ? std::optional<std::size_t>(runtime.http3_slot_count_++) : std::nullopt);
+                    slots.first_slot_ = runtime.listener_slots_.size();
+                    runtime.listener_slots_.resize(needed_slots);
+                    const auto base_http3 = runtime.http3_slot_count_;
+                    runtime.http3_slot_count_ += added_http3_count;
+                    for (const auto relative_slot : relative_http3_slots) {
+                        slots.http3_slots_.push_back(relative_slot ? std::optional<std::size_t>(base_http3 + *relative_slot) : std::nullopt);
+                    }
+                    co_return slots;
+                }
+            }
+            grown_listeners.reserve(needed_listeners);
+            grown_slots.reserve(needed_slots);
+            std::vector<detail::http_server_listener_definition> retired_listeners;
+            std::vector<std::optional<asio::ip::tcp::endpoint>> retired_slots;
+            {
+                std::lock_guard lock(state_->mutex_);
+                (void)running_runtime(*state_, "listeners can be added only while the app is running");
+                if (state_->listeners_.capacity() < grown_listeners.capacity()) {
+                    for (auto& existing : state_->listeners_) {
+                        grown_listeners.push_back(std::move(existing));
+                    }
+                    retired_listeners.swap(state_->listeners_);
+                    state_->listeners_.swap(grown_listeners);
+                }
+                if (runtime.listener_slots_.capacity() < grown_slots.capacity()) {
+                    for (const auto& existing : runtime.listener_slots_) {
+                        grown_slots.push_back(existing);
+                    }
+                    retired_slots.swap(runtime.listener_slots_);
+                    runtime.listener_slots_.swap(grown_slots);
+                }
             }
         }
-        co_return slots;
     }
 
     void prepare_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot, std::optional<std::size_t> http3_slot, app_addition_candidate& candidate, std::size_t definition_index, bool) const {
@@ -481,7 +520,7 @@ private:
 }  // namespace
 
 std::shared_ptr<detail::listener_backend> detail::make_app_listener_backend(std::shared_ptr<detail::app_state> state) {
-    return std::make_shared<app_listener_backend>(std::move(state));
+    return app_listener_backend::make_listener_backend(std::make_shared<app_listener_backend>(std::move(state)));
 }
 
 }  // namespace ruvia

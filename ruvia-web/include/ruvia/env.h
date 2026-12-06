@@ -56,9 +56,9 @@ public:
     // Loads into this instance only, never into the process environment.
     // The default file is beside the executable. Successful loads may
     // invalidate get() views; malformed files leave the prior state intact.
-    env& load_dotenv(dotenv_options options = {}) &;
+    env& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     env& load_dotenv(dotenv_options = {}) && = delete;
-    env& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) &;
+    env& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     env& load_dotenv(const std::filesystem::path&, dotenv_options = {}) && = delete;
 
     env(const env&) = delete;

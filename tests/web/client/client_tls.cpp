@@ -68,7 +68,7 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
     unsigned requests = 0;
     bool cancelled_socket_closed = false;
     std::exception_ptr peer_failure;
-    ruvia::worker_signal peer_done(worker.handle_);
+    ruvia::worker_signal peer_done(worker.worker_);
     const auto serve = [&]() -> asio::awaitable<void> {
         {
             asio::ssl::stream<asio::ip::tcp::socket> stream(co_await acceptor.async_accept(asio::use_awaitable), identity.context_);
@@ -170,7 +170,7 @@ TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
         ruvia::test::tls_identity identity("localhost");
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         std::exception_ptr peer_failure;
-        ruvia::worker_signal peer_done(worker.handle_);
+        ruvia::worker_signal peer_done(worker.worker_);
         bool peer_finished = false;
         const auto serve = [&]() -> asio::awaitable<void> {
             asio::ssl::stream<asio::ip::tcp::socket> stream(co_await acceptor.async_accept(asio::use_awaitable), identity.context_);
@@ -252,7 +252,7 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         bool peer_finished = false;
         bool peer_handshake_completed = false;
-        ruvia::worker_signal peer_done(worker.handle_);
+        ruvia::worker_signal peer_done(worker.worker_);
         const auto serve = [&]() -> asio::awaitable<void> {
             asio::ssl::stream<asio::ip::tcp::socket> stream(co_await acceptor.async_accept(asio::use_awaitable), identity.context_);
             std::error_code error;
@@ -306,7 +306,7 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
     using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
     std::optional<tls_stream> first_socket;
     std::optional<tls_stream> replacement_socket;
-    http_client_pool_test::scripted_origin peer(io, worker.handle_);
+    http_client_pool_test::scripted_origin peer(io, worker.worker_);
     const auto port = peer.port();
     unsigned connections = 0;
     bool closed_after_shutdown = false;
@@ -359,12 +359,12 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
     });
     // Configuring DNS refresh must not require the external event loop to be running.
     ruvia::http_client client(worker.loop_, config);
-    ruvia::task_scope requests(worker.handle_);
+    ruvia::task_scope requests(worker.worker_);
     const auto operation = [&]() -> ruvia::task<void> {
-        const auto handle = client.ref();
+        const auto origin_ref = client.ref();
         const std::array initial{loopback, extra};
-        handle.update_dns(initial);
-        auto first = co_await handle.get("/prime").send();
+        origin_ref.update_dns(initial);
+        auto first = co_await origin_ref.get("/prime").send();
         const auto original_id = first.connection_info().id_;
         EXPECT_EQ(first.connection_info().remote_.port(), port);
         const auto first_body = co_await first.collect_body();
@@ -374,13 +374,13 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
         const auto is_extra = [&](const auto& endpoint) {
             return endpoint.ip_ == extra.ip_;
         };
-        while (std::ranges::any_of(handle.dns_snapshot(), is_extra)) {
+        while (std::ranges::any_of(origin_ref.dns_snapshot(), is_extra)) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 throw std::runtime_error("periodic DNS refresh did not publish the localhost snapshot");
             }
-            (void)co_await ruvia::sleep_for(worker.handle_, 5ms);
+            (void)co_await ruvia::sleep_for(worker.worker_, 5ms);
         }
-        auto next = co_await handle.get("/after-refresh").send();
+        auto next = co_await origin_ref.get("/after-refresh").send();
         const auto next_body = co_await next.collect_body();
         EXPECT_EQ(next_body.text(), "ok");
         EXPECT_EQ(next.connection_info().id_, original_id);
@@ -470,7 +470,7 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
             ruvia::test::tls_identity identity("localhost");
             EXPECT_TRUE(SSL_CTX_set_min_proto_version(identity.context_.native_handle(), version) == 1);
             EXPECT_TRUE(SSL_CTX_set_max_proto_version(identity.context_.native_handle(), version) == 1);
-            tls_record_budget_tests::tunnel_peer peer(io, worker.handle_, identity.context_);
+            tls_record_budget_tests::tunnel_peer peer(io, worker.worker_, identity.context_);
             asio::co_spawn(io, peer.serve(), [&](std::exception_ptr) {
                 peer.finished_ = true;
                 peer.done_.notify();
@@ -749,7 +749,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
 }
 
 namespace {
-enum class tls_startup_cancel { caller,
+enum class tls_startup_cancel : std::uint8_t { caller,
     timeout,
     shutdown };
 
@@ -852,7 +852,7 @@ TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
     bool peer_finished = false;
     bool renegotiation_refused = false;
     std::exception_ptr peer_failure;
-    ruvia::worker_signal peer_done(worker.handle_);
+    ruvia::worker_signal peer_done(worker.worker_);
     const auto serve = [&]() -> asio::awaitable<void> {
         asio::ssl::stream<asio::ip::tcp::socket> stream(co_await acceptor.async_accept(asio::use_awaitable), identity.context_);
         co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
@@ -924,7 +924,7 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
         }
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         std::exception_ptr peer_failure;
-        ruvia::worker_signal peer_done(worker.handle_);
+        ruvia::worker_signal peer_done(worker.worker_);
         bool peer_finished = false;
         // eof is the client's close_notify; stream_truncated a bare TCP close.
         std::error_code client_end;
@@ -1009,9 +1009,9 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         unsigned connections = 0;
         bool idle_sent = false;
-        ruvia::worker_signal idle_sent_signal(worker.handle_);
+        ruvia::worker_signal idle_sent_signal(worker.worker_);
         std::exception_ptr peer_failure;
-        ruvia::worker_signal peer_done(worker.handle_);
+        ruvia::worker_signal peer_done(worker.worker_);
         bool peer_finished = false;
         const auto answer = [](asio::ssl::stream<asio::ip::tcp::socket>& stream, std::string_view body) -> asio::awaitable<void> {
             asio::streambuf request;
@@ -1069,7 +1069,7 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
                     co_await idle_sent_signal.wait();
                 }
                 // Let the idle record reach the pooled socket.
-                (void)co_await ruvia::sleep_for(worker.handle_, std::chrono::milliseconds(100));
+                (void)co_await ruvia::sleep_for(worker.worker_, std::chrono::milliseconds(100));
             }
             while (!peer_finished) {
                 co_await peer_done.wait();

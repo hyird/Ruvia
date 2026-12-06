@@ -56,6 +56,8 @@ struct http1_client_exchange_state_access final {
     }
 };
 
+namespace {
+
 struct http1_client_parsed_response_head final {
     explicit http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line) noexcept;
 
@@ -88,6 +90,7 @@ using http1_client_response_planning_result_type = tl::expected<http1_client_res
 // Decide the response plan a parsed head implies for this request.
 [[nodiscard]] http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing = false);
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -205,7 +208,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     if (header_bytes == std::string_view::npos) {
         // A field line ending in a bare LF can never complete the
         // CRLF-delimited head (RFC 9112 section 2.2).
-        if (status_line_ && detail::has_http_bare_line_feed(buffer, std::max(status_line_end_ + 2, header_scan_offset_))) {
+        if (status_line_ && detail::has_http_bare_line_feed(buffer, (std::max)(status_line_end_ + 2, header_scan_offset_))) {
             return fail(http1_client_response_parse_error::invalid_header);
         }
         if (buffer.size() >= max_http_header_bytes) {
@@ -332,6 +335,8 @@ namespace {
 
 }  // namespace
 
+namespace {
+
 http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept {
     const auto separator = status_line.find(' ');
     if (separator == std::string_view::npos) {
@@ -454,6 +459,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
     return output;
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 
 // Whether a parsed response head lets the exchange continue: may this 101 switch
@@ -540,6 +546,8 @@ struct http1_client_response_plan_access final {
     }
 };
 
+namespace {
+
 http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing) {
     const auto content_semantics = classify_http_response_content_semantics(http1_client_exchange_state_access::method(exchange_state), response.status_code_);
 
@@ -600,5 +608,7 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
     // length is delimited by server close and cannot return to a pool.
     return http1_client_response_plan_access::framed(http1_message_framing::close_delimited(), http1_close_policy::close_after_response, resolve_request_content_signal(request_content_phase, response.status_code_, true), discards_content);
 }
+
+}  // namespace
 
 }  // namespace ruvia::detail

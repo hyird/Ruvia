@@ -40,6 +40,7 @@
 #include <asio/ip/tcp.hpp>
 
 #include "connection_scanner.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/event_loop.h"
@@ -169,12 +170,32 @@ public:
         operation_interrupt interrupt(source, caller, linked.options(), state.get(), [](void* target) noexcept {
             static_cast<wait_state*>(target)->changed_.notify();
         }, "wait_connections_closed");
-        {
-            std::lock_guard lock(count->mutex_);
-            if (count->active() != 0) {
-                count->waiters_.push_back(state);
-            } else {
-                state->closed_.store(true, std::memory_order_relaxed);
+        for (;;) {
+            std::vector<std::weak_ptr<wait_state>> grown;
+            std::size_t needed_capacity = 0;
+            {
+                std::lock_guard lock(count->mutex_);
+                if (count->active() == 0) {
+                    state->closed_.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (count->waiters_.size() < count->waiters_.capacity()) {
+                    count->waiters_.push_back(state);
+                    break;
+                }
+                needed_capacity = (std::max)(count->waiters_.capacity() * 2U, std::size_t{4});
+            }
+            grown.reserve(needed_capacity);
+            std::vector<std::weak_ptr<wait_state>> retired;
+            {
+                std::lock_guard lock(count->mutex_);
+                if (count->waiters_.capacity() < grown.capacity()) {
+                    for (auto& existing : count->waiters_) {
+                        grown.push_back(std::move(existing));
+                    }
+                    retired.swap(count->waiters_);
+                    count->waiters_.swap(grown);
+                }
             }
         }
         // Never lock() under the gauge mutex: a temporary strong reference
@@ -183,10 +204,30 @@ public:
             connection_count& count_;
             std::weak_ptr<wait_state> state_;
             ~subscription() {
-                std::lock_guard lock(count_.mutex_);
-                std::erase_if(count_.waiters_, [this](const auto& weak) {
-                    return weak.expired() || (!weak.owner_before(state_) && !state_.owner_before(weak));
-                });
+                std::vector<std::weak_ptr<wait_state>> retired;
+                for (;;) {
+                    std::size_t needed = 0;
+                    {
+                        std::lock_guard lock(count_.mutex_);
+                        if (retired.capacity() >= count_.waiters_.size()) {
+                            for (std::size_t i = 0; i < count_.waiters_.size();) {
+                                const auto& weak = count_.waiters_[i];
+                                if (weak.expired() || (!weak.owner_before(state_) && !state_.owner_before(weak))) {
+                                    retired.push_back(std::move(count_.waiters_[i]));
+                                    if (i + 1 != count_.waiters_.size()) {
+                                        count_.waiters_[i] = std::move(count_.waiters_.back());
+                                    }
+                                    count_.waiters_.pop_back();
+                                } else {
+                                    ++i;
+                                }
+                            }
+                            break;
+                        }
+                        needed = count_.waiters_.size();
+                    }
+                    retired.reserve(needed);
+                }
             }
         } registration{*count, state};
         interrupt.throw_if_interrupted();
@@ -550,6 +591,14 @@ inline void connection_registry::close_listener(const void* listener) noexcept {
             node->abort();
         }
     }
+}
+
+// The peer address a connection's services name, shared by TCP and QUIC
+// sessions: dotted IPv4, also for an IPv4-mapped IPv6 peer, otherwise the
+// RFC 5952 IPv6 text.
+inline void assign_peer_address(std::string& output, const asio::ip::address& address) {
+    std::array<char, ip_address::max_text_size> buffer;
+    output.assign(to_ip_address(address).normalized_ipv4().format_to(buffer));
 }
 
 }  // namespace ruvia::detail

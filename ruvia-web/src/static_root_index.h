@@ -50,7 +50,7 @@ namespace ruvia::detail {
 // every caller fails closed instead of resolving it. A final separator names
 // the directory itself and is dropped. The input is borrowed when it is
 // already canonical; only a '\\' separator rebuilds it in `storage`.
-[[nodiscard]] inline std::optional<std::string_view> try_normalize_static_relative_path(std::string_view input, std::string& storage) {
+[[nodiscard]] inline std::optional<std::string_view> normalize_static_relative_path(std::string_view input, std::string& storage) {
     if (input.empty()) {
         return input;
     }
@@ -90,13 +90,12 @@ namespace ruvia::detail {
     return storage;
 }
 
-[[nodiscard]] inline std::string_view normalize_static_relative_path(std::string_view input, std::string& storage) {
-    const auto normalized = try_normalize_static_relative_path(input, storage);
-    if (!normalized.has_value()) {
-        throw_invalid_static_file_path();
-    }
-    return *normalized;
-}
+enum class static_root_lookup_status : std::uint8_t {
+    found,
+    not_found,
+    no_directory_index,
+    invalid_path,
+};
 
 struct static_root_mime_type_storage final {
     friend bool operator==(const static_root_mime_type_storage&, const static_root_mime_type_storage&) = default;
@@ -436,9 +435,12 @@ public:
     // Resolves a decoded relative file path the way a static file response
     // does: normalizes it, falls back to the directory index file, and leaves
     // the final relative path in `relative` (backed by `storage` when
-    // rewritten). Throws the forbidden http_error for a path outside the root.
-    [[nodiscard]] static std::optional<static_root_entry_view> resolve(const static_root& root, std::string_view& relative, std::string& storage);
-    [[nodiscard]] static std::optional<static_root_entry_view> try_resolve(const static_root& root, std::string_view& relative, std::string& storage);
+    // rewritten). Reports invalid paths via status instead of throwing.
+    struct lookup_result final {
+        static_root_lookup_status status_{static_root_lookup_status::not_found};
+        std::optional<static_root_entry_view> entry_{};
+    };
+    [[nodiscard]] static lookup_result resolve(const static_root& root, std::string_view& relative, std::string& storage);
     [[nodiscard]] static std::uint64_t fingerprint(const static_root& root) noexcept;
     [[nodiscard]] static bool same_snapshot(const static_root& left, const static_root& right) noexcept;
     static void install_precompressed_variants(static_root& root, const static_root* previous, const static_root_precompression_options& options);
@@ -771,40 +773,36 @@ enum class static_file_selection_mode : std::uint8_t {
     precompressed,
 };
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
 // Which bytes a static route actually serves: the identity file, a
 // precompressed sidecar, or a refresh-built in-memory variant the client
 // accepts.
 class static_file_representation final {
 public:
-    static_file_representation(detail::static_root_entry_view entry_value, http_content_coding content_coding) noexcept :
+    static_file_representation(static_root_entry_view entry_value, http_content_coding content_coding) noexcept :
         entry_(entry_value),
         content_coding_(content_coding) {}
 
-    static_file_representation(detail::static_root_entry_view entry_value, detail::static_root_memory_variant_view memory_variant, http_content_coding content_coding) noexcept :
+    static_file_representation(static_root_entry_view entry_value, static_root_memory_variant_view memory_variant, http_content_coding content_coding) noexcept :
         entry_(entry_value),
         memory_variant_(memory_variant),
         content_coding_(content_coding) {}
 
-    [[nodiscard]] const detail::static_root_entry_view& entry() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const static_root_entry_view& entry() const& noexcept RUVIA_LIFETIMEBOUND {
         return entry_;
     }
-    const detail::static_root_entry_view& entry() const&& = delete;
+    const static_root_entry_view& entry() const&& = delete;
 
-    [[nodiscard]] const detail::static_root_memory_variant_view* memory_variant() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const static_root_memory_variant_view* memory_variant() const& noexcept RUVIA_LIFETIMEBOUND {
         return memory_variant_.has_value() ? &*memory_variant_ : nullptr;
     }
-    const detail::static_root_memory_variant_view* memory_variant() const&& = delete;
+    const static_root_memory_variant_view* memory_variant() const&& = delete;
     [[nodiscard]] http_content_coding content_coding() const noexcept {
         return content_coding_;
     }
 
 private:
-    detail::static_root_entry_view entry_;
-    std::optional<detail::static_root_memory_variant_view> memory_variant_;
+    static_root_entry_view entry_;
+    std::optional<static_root_memory_variant_view> memory_variant_;
     http_content_coding content_coding_;
 };
 
@@ -815,9 +813,9 @@ private:
 // representation; the caller keeps the original Content-Type. Index lookups
 // only (no per-request filesystem stat). nullopt means no acceptable
 // representation exists.
-[[nodiscard]] std::optional<static_file_representation> select_static_file_representation(const static_root& root, std::string_view relative, const http_response_coding_selection& selection, detail::static_root_entry_view identity);
+[[nodiscard]] std::optional<static_file_representation> select_static_file_representation(const static_root& root, std::string_view relative, const http_response_coding_selection& selection, static_root_entry_view identity);
 
-}  // namespace ruvia
+}  // namespace ruvia::detail
 
 namespace ruvia {
 

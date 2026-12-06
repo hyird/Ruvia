@@ -164,7 +164,7 @@ template <typename integer_type>
     if (zerofill_width <= length) {
         return db_result_access::owned_field(std::string_view(digits.data(), length));
     }
-    const auto pad = std::min<std::size_t>(zerofill_width - length, 255U);
+    const auto pad = (std::min<std::size_t>)(zerofill_width - length, 255U);
     std::string formatted;
     formatted.reserve(pad + length);
     formatted.append(pad, '0');
@@ -647,14 +647,23 @@ MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQ
                 break;
             case MYSQL_TYPE_FLOAT:
             case MYSQL_TYPE_DOUBLE:
-                if ((field.flags & ZEROFILL_FLAG) != 0) {
-                    // Connector/C applies the column's width and scale only
-                    // when it converts the real value to text.
-                    bind.buffer_type = MYSQL_TYPE_BLOB;
-                    size = field.length;
-                } else {
+                if ((field.flags & ZEROFILL_FLAG) == 0) {
                     bind.buffer_type = field.type;
                     size = field.type == MYSQL_TYPE_FLOAT ? sizeof(float) : sizeof(double);
+                    break;
+                }
+                // Connector/C applies the column's width and scale only when
+                // it converts the real value to text; share the bounded blob window.
+                [[fallthrough]];
+            default:
+                bind.buffer_type = MYSQL_TYPE_BLOB;
+                if (unbuffered) {
+                    size = mariadb_unbuffered_initial_bytes;
+                } else {
+                    if (!std::in_range<std::size_t>(field.max_length) || field.max_length >= (std::numeric_limits<unsigned long>::max)() || static_cast<std::size_t>(field.max_length) > (std::numeric_limits<std::size_t>::max)() - (std::max)(std::size_t{1}, sizeof(MYSQL_TIME)) - alignof(MYSQL_TIME)) {
+                        throw std::length_error("MariaDB column buffer size overflow");
+                    }
+                    size = (std::max)(static_cast<std::size_t>(field.max_length), std::size_t{1});
                 }
                 break;
             case MYSQL_TYPE_DATE:
@@ -664,20 +673,9 @@ MYSQL_BIND* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const MYSQ
                 bind.buffer_type = field.type;
                 size = sizeof(MYSQL_TIME);
                 break;
-            default:
-                bind.buffer_type = MYSQL_TYPE_BLOB;
-                if (unbuffered) {
-                    size = mariadb_unbuffered_initial_bytes;
-                } else {
-                    if (field.max_length >= (std::numeric_limits<unsigned long>::max)() || static_cast<std::size_t>(field.max_length) > (std::numeric_limits<std::size_t>::max)() - 1 - alignof(MYSQL_TIME)) {
-                        throw std::length_error("MariaDB column buffer size overflow");
-                    }
-                    size = std::max<std::size_t>(static_cast<std::size_t>(field.max_length), 1U);
-                }
-                break;
         }
         const auto previous_capacity = column.buffer_.capacity();
-        column.buffer_.resize(std::max(size, sizeof(MYSQL_TIME)) + alignof(MYSQL_TIME));
+        column.buffer_.resize((std::max)(size, sizeof(MYSQL_TIME)) + alignof(MYSQL_TIME));
         if (column.buffer_.capacity() > previous_capacity) {
             cache.column_bytes_ = saturating_add(cache.column_bytes_, column.buffer_.capacity() - previous_capacity);
         }

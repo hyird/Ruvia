@@ -502,7 +502,7 @@ websocket_session_core::websocket_session_core(duplex_byte_transport& transport,
     reader_done_signal_(worker_),
     background_tasks_(worker_),
     liveness_interval_(websocket_liveness_interval(lifecycle_options_)) {
-    inbound_append(buffer_, buffer_reservation_, options.initial_bytes_);
+    inbound_append(buffer_, buffer_reservation_, options.initial_bytes_.view());
 }
 
 websocket_session_core::~websocket_session_core() {

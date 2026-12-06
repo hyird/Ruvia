@@ -780,12 +780,10 @@ template <typename stream_type>
 // against the application's own routes over each protocol's real transport.
 namespace ruvia::test::client_operations {
 
-using namespace std::chrono_literals;
-
 // Each route stalls where a client operation is interrupted, far longer than
 // that interruption, then completes so an interrupted read can resume.
-inline constexpr auto server_stall = 300ms;
-inline constexpr auto interruption = 30ms;
+inline constexpr auto server_stall = std::chrono::milliseconds(300);
+inline constexpr auto interruption = std::chrono::milliseconds(30);
 
 class routes final {
 public:
@@ -809,7 +807,7 @@ public:
     }
     // Never reads its content, so a 100-continue upload is never released.
     ruvia::task<ruvia::http_response> held_upload(ruvia::context& context) {
-        (void)co_await ruvia::sleep_for(context.worker(), 1s, context.stop_token());
+        (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), context.stop_token());
         co_return context.text("held");
     }
     ruvia::task<ruvia::http_response> echo_upload(ruvia::context& context) {
@@ -874,7 +872,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     EXPECT_TRUE(co_await failure_of(response.body().read_text({.stop_token_ = stop.token()})) == cancelled);
     co_await stopper.join();
     EXPECT_TRUE(co_await failure_of(response.body().read({.stop_token_ = stop.token()})) == cancelled);
-    EXPECT_THROW((void)response.body().read({.timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW((void)response.body().read({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
     while (auto chunk = co_await response.body().read()) {
         append(body, chunk);
     }
@@ -892,7 +890,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 // An upload write that cannot complete in time, or is stopped, aborts the
 // exchange: no further content is accepted and no response follows.
 [[nodiscard]] inline ruvia::task<void> check_upload_abort(ruvia::http_client_ref client, const ruvia::worker_ref& worker, bool cancel) {
-    auto exchange = co_await client.post("/operation/held-upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 10s});
+    auto exchange = co_await client.post("/operation/held-upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::seconds(10)});
     ruvia::stop_source stop;
     ruvia::task_scope stopper(worker);
     ruvia::operation_options operation{.timeout_ = interruption};
@@ -912,7 +910,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     stop.request_stop();
     auto exchange = co_await client.post("/operation/echo-upload").upload({});
     EXPECT_TRUE(co_await failure_of(exchange.body().write("lost", {.stop_token_ = stop.token()})) == cancelled);
-    EXPECT_THROW((void)exchange.body().write("lost", {.timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW((void)exchange.body().write("lost", {.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
     co_await exchange.body().write("kept");
     EXPECT_TRUE(co_await failure_of(exchange.body().finish({}, {.stop_token_ = stop.token()})) == cancelled);
     co_await exchange.body().finish();
@@ -944,7 +942,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     stop.request_stop();
     EXPECT_TRUE(co_await failure_of(tunnel->stream().write("lost", {.stop_token_ = stop.token()})) == cancelled);
     EXPECT_TRUE(co_await failure_of(tunnel->stream().finish({.stop_token_ = stop.token()})) == cancelled);
-    EXPECT_THROW((void)tunnel->stream().read_text({.timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW((void)tunnel->stream().read_text({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
     co_await tunnel->stream().write("ping");
     co_await tunnel->stream().finish();
     std::string echoed;

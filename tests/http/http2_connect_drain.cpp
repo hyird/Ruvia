@@ -949,7 +949,7 @@ void check_newest(ruvia::hpack_decoder& decoder, std::uint32_t index, std::strin
 }  // namespace
 
 TEST(Ruvia, hpack_public_encoder_accepts_fields_borrowed_from_output) {
-    enum class alias_kind { name,
+    enum class alias_kind : std::uint8_t { name,
         value,
         disjoint,
         overlapping,
@@ -1423,13 +1423,13 @@ std::size_t advertised_receive_window(std::string_view output) {
         }
         output.remove_prefix(ruvia::http2_frame_header_bytes + header->length_);
     }
-    return std::min(connection_window, stream_window);
+    return (std::min)(connection_window, stream_window);
 }
 
 void append_body(std::string& wire, std::size_t bytes) {
     const std::string chunk(16384, 'x');
     while (bytes != 0) {
-        const auto count = std::min(bytes, chunk.size());
+        const auto count = (std::min)(bytes, chunk.size());
         append_frame(wire, ruvia::http2_frame_type::data, 0, 1, std::string_view(chunk).substr(0, count));
         bytes -= count;
     }

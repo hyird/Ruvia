@@ -23,12 +23,13 @@
 #include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
+namespace {
 
 // Without parameter names, equality means the same trie slot: literal children
 // compare canonically, parameters share one child, and wildcards share one slot.
 // Other overlaps have a deterministic literal-before-parameter-before-wildcard
 // winner and are not conflicts.
-[[nodiscard]] inline bool route_patterns_equivalent(std::string_view left, std::string_view right, bool compare_param_names) noexcept {
+[[nodiscard]] bool route_patterns_equivalent(std::string_view left, std::string_view right, bool compare_param_names) noexcept {
     for (;;) {
         std::string_view left_segment;
         std::string_view left_rest;
@@ -48,6 +49,7 @@ namespace ruvia::detail {
     }
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {

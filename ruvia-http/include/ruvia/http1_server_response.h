@@ -220,6 +220,11 @@ enum class http1_interim_connection_disposition : std::uint8_t {
 
 class http1_interim_response_buffer_too_small final {
 public:
+    http1_interim_response_buffer_too_small(const http1_interim_response_buffer_too_small&) = default;
+    http1_interim_response_buffer_too_small(http1_interim_response_buffer_too_small&&) noexcept = default;
+    http1_interim_response_buffer_too_small& operator=(const http1_interim_response_buffer_too_small&) = delete;
+    http1_interim_response_buffer_too_small& operator=(http1_interim_response_buffer_too_small&&) = delete;
+
     [[nodiscard]] constexpr std::size_t required_head_bytes() const noexcept {
         return required_head_bytes_;
     }
@@ -238,9 +243,15 @@ private:
 // initiate connection closure as soon as this interim head has been written.
 class prepared_http1_interim_response final {
 public:
-    [[nodiscard]] constexpr std::string_view head() const noexcept {
+    prepared_http1_interim_response(const prepared_http1_interim_response&) = default;
+    prepared_http1_interim_response(prepared_http1_interim_response&&) noexcept = default;
+    prepared_http1_interim_response& operator=(const prepared_http1_interim_response&) = delete;
+    prepared_http1_interim_response& operator=(prepared_http1_interim_response&&) = delete;
+
+    [[nodiscard]] constexpr std::string_view head() const& noexcept RUVIA_LIFETIMEBOUND {
         return head_;
     }
+    std::string_view head() const&& = delete;
 
     [[nodiscard]] constexpr http1_interim_connection_disposition connection_disposition() const noexcept {
         return connection_disposition_;

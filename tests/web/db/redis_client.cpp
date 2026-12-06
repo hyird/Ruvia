@@ -932,8 +932,8 @@ TEST(Ruvia, redis_stream_commands_accept_saturated_finite_wait_against_live_redi
         const auto wait = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds::max());
         const std::array from_start{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = "0-0"}};
         const std::array undelivered{ruvia::redis_stream_read_view{.stream_ = stream, .id_ = ">"}};
-        EXPECT_NO_THROW(expect_ready(co_await redis.xread(from_start, {.block_ = wait})));
-        EXPECT_NO_THROW(expect_ready(co_await redis.xread_group(group, "consumer", undelivered, {.block_ = wait})));
+        expect_ready(co_await redis.xread(from_start, {.block_ = wait}));
+        expect_ready(co_await redis.xread_group(group, "consumer", undelivered, {.block_ = wait}));
         EXPECT_EQ(co_await redis.del(stream), 1);
     });
 }
@@ -1472,7 +1472,7 @@ TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
     auto& io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        auto handle = client.redis();
+        auto executor = client.redis();
         const auto throws_logic_error = [](auto&& operation) {
             try {
                 operation();
@@ -1482,7 +1482,7 @@ TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
             return false;
         };
         {
-            auto pipeline = handle.pipeline();
+            auto pipeline = executor.pipeline();
             pipeline.set(std::string(128, 'k'), std::string(128, 'v'));
             std::optional moved(std::move(pipeline));
             EXPECT_TRUE(throws_logic_error([&] {
@@ -1498,7 +1498,7 @@ TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
             moved.reset();
         }
         {
-            auto transaction = handle.transaction();
+            auto transaction = executor.transaction();
             transaction.set(std::string(128, 'k'), std::string(128, 'v'));
             std::optional moved(std::move(transaction));
             EXPECT_TRUE(throws_logic_error([&] {
@@ -1514,11 +1514,11 @@ TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
             moved.reset();
         }
         {
-            auto pipeline = handle.pipeline();
-            auto transaction = handle.transaction();
+            auto pipeline = executor.pipeline();
+            auto transaction = executor.transaction();
             for (auto args : {std::initializer_list<std::string_view>{"wAtCh", "key"}, {"uNwAtCh"}, {"MULTI"}, {"EXEC"}}) {
                 const std::span<const std::string_view> command(args.begin(), args.size());
-                EXPECT_THROW((void)handle.command(command), std::invalid_argument);
+                EXPECT_THROW((void)executor.command(command), std::invalid_argument);
                 EXPECT_THROW(pipeline.command(command), std::invalid_argument);
                 EXPECT_THROW(transaction.command(command), std::invalid_argument);
             }

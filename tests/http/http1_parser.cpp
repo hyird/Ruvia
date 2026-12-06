@@ -1381,7 +1381,7 @@ TEST(Ruvia, http1_parse_head_resumes_leading_empty_lines_and_request_line_across
         std::size_t delivered = 0;
         std::size_t header_bytes = 0;
         while (delivered < request.size()) {
-            delivered = std::min(request.size(), delivered + segment);
+            delivered = (std::min)(request.size(), delivered + segment);
             const auto head = state.parse(request.substr(0, delivered));
             EXPECT_TRUE(!head.holds<ruvia::http1_server_request_parse_failure>());
             if (delivered < request.size()) {

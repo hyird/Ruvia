@@ -12,7 +12,6 @@
 
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
-#include "operation_steps.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
@@ -27,8 +26,10 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
+#include "transport_stream_end.h"
 
 namespace ruvia::detail {
+namespace {
 
 struct http_client_output_write_input final {
     http_client_response pin_;
@@ -112,6 +113,8 @@ struct http_client_upload_end_input final {
     std::vector<http_header> fields_;
 };
 
+}  // namespace
+
 task<http_client_response> http_client_response_handoff::receive(http_client_response pin, std::string_view head_message, operation_options operation) {
     return scope_.attach(receive_owned(std::move(pin), head_message, std::move(operation)));
 }
@@ -179,6 +182,10 @@ struct upload_output_policy final {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
     }
 };
+task<void> await_attached_transfer(task<void> transfer) {
+    co_await std::move(transfer);
+}
+
 }  // namespace
 
 task<void> body_reader::pipe_to(http_client_request_body_writer& writer, operation_options operation) & {
@@ -187,9 +194,7 @@ task<void> body_reader::pipe_to(http_client_request_body_writer& writer, operati
     }
     require_writable(*writer.state_);
     auto relay = writer.state_->upload_->output_.output_scope_.attach(writer.relay_body(http_client_response(writer.state_), *this, std::move(operation)));
-    return operation_scope_.attach([](task<void> transfer) -> task<void> {
-        co_await std::move(transfer);
-    }(std::move(relay)));
+    return operation_scope_.attach(await_attached_transfer(std::move(relay)));
 }
 
 task<void> http_client_request_body_writer::relay_body(http_client_response pin, body_reader& source, operation_options operation) {

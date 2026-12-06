@@ -28,7 +28,6 @@
 #include "context_access.h"
 #include "document_root_publisher.h"
 #include "inbound_buffer_ops.h"
-#include "operation_steps.h"
 #include "rate_limit.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
@@ -53,6 +52,7 @@
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
 #include "static_root_index.h"
+#include "transport_stream_end.h"
 #include "worker_capabilities.h"
 
 namespace ruvia::detail {
@@ -127,8 +127,6 @@ private:
     std::exception_ptr failure_;
 };
 
-}  // namespace
-
 // A router's resolution of the request it dispatches. HTTP/2 and HTTP/3 name
 // a CONNECT target in :authority and an extended CONNECT protocol in
 // :protocol (RFC 8441, RFC 9220); HTTP/1 routes by its request line.
@@ -146,6 +144,8 @@ private:
         .extended_protocol_ = http_canonical_extended_connect_protocol(protocol),
     });
 }
+
+}  // namespace
 
 class router_state final {
 public:
@@ -437,7 +437,7 @@ private:
         return current_document_root_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_document_root_);
     }
 
-    enum class phase { editable,
+    enum class phase : std::uint8_t { editable,
         freezing,
         frozen };
 

@@ -27,12 +27,12 @@
 #include "context_access.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
-#include "operation_steps.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/crypto.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
@@ -53,7 +53,7 @@
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/worker_ref.h"
-#include "secret_encoding.h"
+#include "transport_stream_end.h"
 
 namespace ruvia {
 
@@ -563,7 +563,7 @@ void http_connection_advertisement_output::advertise_origins(std::span<const std
     }
     auto bytes_value = origins.size() * 2;
     for (const auto origin : origins) {
-        if (origin.size() > max_http_header_bytes - std::min(bytes_value, max_http_header_bytes)) {
+        if (origin.size() > max_http_header_bytes - (std::min)(bytes_value, max_http_header_bytes)) {
             throw std::length_error("origin advertisement exceeds its byte bound");
         }
         bytes_value += origin.size();

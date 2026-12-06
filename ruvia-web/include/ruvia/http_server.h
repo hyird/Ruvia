@@ -594,7 +594,7 @@ public:
     // Owner loop, before start only: stages owned configuration without
     // loading credentials; start() loads and checks it, dispatch_ included.
     // Runtime additions use add_listener().
-    http_server& listen(listen_config config) &;
+    http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
     http_server& listen(listen_config) && = delete;
     // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素 span。
     // 地址/TLS 配置在调用时复制，继承 socket 的所有权同时转入，包括冷任务。
@@ -618,7 +618,7 @@ public:
 
     // Before start only. Replaces the complete trusted set atomically; invalid
     // CIDRs leave it unchanged. An empty config trusts no forwarded headers.
-    http_server& trusted_proxies(trusted_proxy_config config) &;
+    http_server& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     http_server& trusted_proxies(trusted_proxy_config) && = delete;
     // Owner loop only. Starts every staged service once; a failure closes and
     // joins all prepared resources before propagating. An empty host may start
@@ -701,14 +701,14 @@ public:
 
     // Any thread, before start only. start() loads and checks the staged
     // configuration, dispatch_ included.
-    http_server_group& listen(listen_config config) &;
+    http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
     http_server_group& listen(listen_config) && = delete;
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     task<void> add_connection_service(worker_ref, listen_config) && = delete;
     // Before start only; replaces the complete set on every worker. Parsing
     // and allocation finish before publication; invalid input changes nothing.
     // An empty config trusts no forwarded headers.
-    http_server_group& trusted_proxies(trusted_proxy_config config) &;
+    http_server_group& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     http_server_group& trusted_proxies(trusted_proxy_config) && = delete;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without

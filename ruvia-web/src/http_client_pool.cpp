@@ -34,7 +34,7 @@
 #include "http_client_connection.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "ip_address_conversion.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
@@ -1509,7 +1509,7 @@ void http_client_pool::release_response_data(http_client_response_state& state_v
 #ifdef RUVIA_ENABLE_HTTP3
     if (state_value.transport_ == http_client_response_transport::http3) {
         if (auto* const conn = find_http3_connection(state_value)) {
-            conn->release_data(state_value);
+            conn->release_response_credit(state_value);
         } else {
             state_value.data_credit_.reset();
         }

@@ -28,7 +28,6 @@
 #include "connection_scanner.h"
 #include "context_access.h"
 #include "http1_session_state.h"
-#include "http_client_pool.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
 #include "multiplexed_session.h"
@@ -64,10 +63,16 @@
 #include "transport_stream_end.h"
 #include "worker_connections.h"
 
-namespace ruvia::detail {
+namespace ruvia {
+class http_response;
+class http_buffered_response_write_plan;
+}  // namespace ruvia
 
-inline constexpr std::size_t http2_data_output_credit_bytes = 16 * 1024;
-inline constexpr std::size_t http2_data_output_credit_slots = 4;
+namespace ruvia::detail {
+namespace {
+
+constexpr std::size_t http2_data_output_credit_bytes = 16 * 1024;
+constexpr std::size_t http2_data_output_credit_slots = 4;
 
 // Four frame-sized DATA reservations bound encoded DATA at 64 KiB per
 // connection through socket completion. HTTP/2 control frames have independent
@@ -208,7 +213,7 @@ public:
         for (std::size_t position = 0; position < admission_order_size_ && bytes_value != 0; ++position) {
             const auto i = admission_order_[position];
             if (held_[i] == stream_id) {
-                const auto emitted = std::min(bytes_value, progress_[i].queued_);
+                const auto emitted = (std::min)(bytes_value, progress_[i].queued_);
                 progress_[i].queued_ -= emitted;
                 progress_[i].in_flight_ += emitted;
                 bytes_value -= emitted;
@@ -526,26 +531,12 @@ struct http2_stream_data_submit_result final {
     std::optional<http2_stream_data_write_status> failure_{};
 };
 
-// One synchronous DATA submission. The caller already owns output credit for
-// nonempty bytes and keeps the payload alive. Records consumed credit, releases
-// unused credit on every exit, and wakes the socket writer even on exceptions.
-[[nodiscard]] http2_stream_data_submit_result submit_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream);
-
 // Submits caller-owned input with a credit-sized payload allowance, retaining
 // each unconsumed suffix until window and output credit are available.
 // An empty END_STREAM takes no output credit but, like any DATA frame, waits
 // for both send windows to be positive. The caller keeps bytes alive.
 [[nodiscard]] task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream, const bool* aborted = nullptr);
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-class http_response;
-class http_buffered_response_write_plan;
-}  // namespace ruvia
-
-namespace ruvia::detail {
-enum class http2_stream_data_write_status : std::uint8_t;
 class http2_sans_io_session_engine;
 class http2_sans_io_stream_runtime_table;
 
@@ -553,7 +544,7 @@ class http2_sans_io_stream_runtime_table;
 // pool at once. The rest wait holding no read buffer and no pool task. Equal
 // to the DATA output credit slots: more concurrent reads could not be
 // submitted any sooner.
-inline constexpr std::size_t http2_file_read_slots = http2_data_output_credit_slots;
+constexpr std::size_t http2_file_read_slots = http2_data_output_credit_slots;
 
 // Non-transport HTTP/2 buffered/file response driver. The session template owns
 // socket reads/writes and event dispatch; this object owns the single response
@@ -594,8 +585,6 @@ private:
     response_file_io file_io_;
     multiplexed_file_read_limiter file_reads_;
 };
-
-class route_table;
 
 // Same-executor session state. Writer submission is recorded before co_spawn
 // can invoke completion inline; completion remains true before reader stopping.
@@ -781,8 +770,6 @@ private:
     // completion touches.
     multiplexed_drain_timer drain_timer_;
 };
-
-namespace {
 
 // Streaming request-body reader for the sans-I/O session; the body_reader facade wraps
 // it for handler consumption.
@@ -1037,7 +1024,6 @@ struct push_target final {
     return runtime.select_route(std::move(resolution), body_mode) ? &runtime : nullptr;
 }
 
-}  // namespace
 http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor executor, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value) :
     executor_(std::move(executor)),
     socket_(socket),
@@ -1841,8 +1827,6 @@ task<void> http2_sans_io_session_engine::finish() {
     lifecycle_.rethrow_writer_failure();
 }
 
-namespace {
-
 template <typename stream_type>
 task<void> run_http2_sans_io_writer(stream_type& stream, http2_sans_io_session_engine& engine) {
     std::string write_scratch;
@@ -2001,8 +1985,6 @@ namespace {
     return http2_stream_data_write_status::peer_closed;
 }
 
-}  // namespace
-
 task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted) {
     // Marks the whole wait, across wakes that find no capacity, so the
     // session's write_timeout check sees one continuous stall.
@@ -2050,10 +2032,6 @@ http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_conn
     } catch (const std::logic_error&) {
         return {.failure_ = http2_stream_data_write_status::invalid_state};
     }
-}
-
-http2_stream_data_submit_result submit_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream) {
-    return submit_http2_stream_data_multi(connection, stream_id, write_signal, output_budget, bytes.empty() ? 0 : 1, bytes, end_stream);
 }
 
 task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream, const bool* aborted) {
@@ -2125,8 +2103,6 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
     }
 }
 
-namespace {
-
 [[nodiscard]] bool data_write_failed(http2_stream_data_write_status status) noexcept {
     switch (status) {
         case http2_stream_data_write_status::completed:
@@ -2140,8 +2116,6 @@ namespace {
     }
     return true;
 }
-
-}  // namespace
 
 http2_buffered_response_writer::http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_sans_io_stream_runtime_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io) :
     session_(session),
@@ -2315,5 +2289,7 @@ task<multiplexed_buffered_response_write_result> http2_buffered_response_writer:
 task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
     return write_multiplexed_buffered_response(stream_adapter{*this, stream_id}, file_reads_, file_io_, response, std::move(write_plan));
 }
+
+}  // namespace
 
 }  // namespace ruvia::detail

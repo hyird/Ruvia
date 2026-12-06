@@ -1351,7 +1351,7 @@ TEST(Ruvia, http2_public_data_consumption_is_bounded_and_does_not_retain_input_s
             }
             const auto id = *request;
             (void)ruvia::test::drain_output(client);
-            const auto expected_count = std::min({std::size_t{6}, static_cast<std::size_t>(window), allowance});
+            const auto expected_count = (std::min)({std::size_t{6}, static_cast<std::size_t>(window), allowance});
             ruvia::http_data_submit_result submitted{};
             {
                 std::string input = "abcdef";

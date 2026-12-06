@@ -17,7 +17,6 @@
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
 #include "inbound_buffer_ops.h"
-#include "operation_steps.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http1_connection_plan.h"
@@ -59,7 +58,7 @@ constexpr std::size_t chunked_encoded_buffer_bytes = max_http_header_bytes;
 [[nodiscard]] std::size_t reserve_known_length_growth(std::string& body, inbound_buffer_reservation& body_reservation, std::size_t filled, std::size_t remaining) {
     const auto final_size = remaining > body.max_size() - filled ? body.max_size() : filled + remaining;
     const auto doubled = filled > body.max_size() / 2 ? body.max_size() : filled * 2;
-    const auto target_capacity = std::min(final_size, std::max(doubled, known_length_min_read_bytes));
+    const auto target_capacity = (std::min)(final_size, (std::max)(doubled, known_length_min_read_bytes));
     if (target_capacity > body.capacity()) {
         inbound_reserve(body, body_reservation, target_capacity);
     }
@@ -292,7 +291,7 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
                 mark_finished();
                 co_return initial_body_and_pipeline_.substr(0, content_length);
             }
-            const auto initial_body_bytes = std::min(content_length, initial_body_and_pipeline_.size());
+            const auto initial_body_bytes = (std::min)(content_length, initial_body_and_pipeline_.size());
             if (continue_pending_) {
                 co_await send_continue();
             }
@@ -302,7 +301,7 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
             // buffered remainder. Take both before reading the socket.
             const auto initial_unread = delivered_bytes_ < initial_body_bytes ? initial_body_bytes - delivered_bytes_ : std::size_t{0};
             const auto remaining_after_initial = content_length - delivered_bytes_ - initial_unread;
-            const auto buffered_unread = read_cursor_ < buffer_.size() ? std::min(buffer_.size() - read_cursor_, remaining_after_initial) : std::size_t{0};
+            const auto buffered_unread = read_cursor_ < buffer_.size() ? (std::min)(buffer_.size() - read_cursor_, remaining_after_initial) : std::size_t{0};
             const auto preread_unread = initial_unread + buffered_unread;
             if (preread_unread != 0) {
                 const auto after_preread = body.size() + preread_unread;
@@ -337,9 +336,9 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
                 const auto remaining_body = content_length - delivered_bytes_;
                 if (filled == body.size()) {
                     const auto final_size = reserve_known_length_growth(body, body_reservation, filled, remaining_body);
-                    inbound_resize(body, body_reservation, std::min(final_size, body.capacity()));
+                    inbound_resize(body, body_reservation, (std::min)(final_size, body.capacity()));
                 }
-                const auto writable = std::min(remaining_body, body.size() - filled);
+                const auto writable = (std::min)(remaining_body, body.size() - filled);
                 throw_if_read_interrupted_keeping(body, filled);
                 auto read_completion = co_await stream_.read_some(std::span<char>(body.data() + filled, writable), read_cancellation_.slot());
                 const auto ec = read_completion.code();
@@ -428,7 +427,7 @@ std::string_view stream_body_reader::initial_pipeline_remainder() const noexcept
     if (!known_length()) {
         return initial_body_and_pipeline_;
     }
-    const auto initial_body_bytes = std::min(declared_length(), initial_body_and_pipeline_.size());
+    const auto initial_body_bytes = (std::min)(declared_length(), initial_body_and_pipeline_.size());
     return initial_body_and_pipeline_.substr(initial_body_bytes);
 }
 
@@ -453,9 +452,9 @@ void stream_body_reader::materialize_initial_remainder(std::size_t extra_reserve
     buffer_.clear();
     if (!remainder.empty() || extra_reserve != 0) {
         const auto hard_limit = chunked() ? chunked_encoded_buffer_bytes : body_limit_.read_ceiling();
-        const auto target_reserve = extra_reserve > hard_limit - std::min(remainder.size(), hard_limit) ? hard_limit : remainder.size() + extra_reserve;
+        const auto target_reserve = extra_reserve > hard_limit - (std::min)(remainder.size(), hard_limit) ? hard_limit : remainder.size() + extra_reserve;
         if (target_reserve > buffer_.capacity()) {
-            inbound_reserve(buffer_, buffer_reservation_, std::max(remainder.size(), target_reserve));
+            inbound_reserve(buffer_, buffer_reservation_, (std::max)(remainder.size(), target_reserve));
         }
         inbound_append(buffer_, buffer_reservation_, remainder);
     }
@@ -475,12 +474,12 @@ task<void> stream_body_reader::read_more() {
     if (old_size >= hard_limit) {
         throw_request_body_too_large();
     }
-    const auto writable = std::min<std::size_t>(http_body_buffer_bytes, hard_limit - old_size);
+    const auto writable = (std::min)(http_body_buffer_bytes, hard_limit - old_size);
     auto read_space = buffer_.prepare_spare();
     if (read_space.empty()) {
         read_space = inbound_prepare(buffer_, buffer_reservation_, writable);
     } else {
-        read_space = read_space.first(std::min(writable, read_space.size()));
+        read_space = read_space.first((std::min)(writable, read_space.size()));
     }
 
     throw_if_read_interrupted();
@@ -510,11 +509,11 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read_known_l
         co_return std::nullopt;
     }
 
-    const auto initial_body_bytes = std::min(content_length, initial_body_and_pipeline_.size());
+    const auto initial_body_bytes = (std::min)(content_length, initial_body_and_pipeline_.size());
     if (delivered_bytes_ < initial_body_bytes) {
         const auto remaining_body = content_length - delivered_bytes_;
         const auto available = initial_body_bytes - delivered_bytes_;
-        const auto chunk_bytes = std::min(available, remaining_body);
+        const auto chunk_bytes = (std::min)(available, remaining_body);
         auto chunk = initial_body_and_pipeline_.substr(delivered_bytes_, chunk_bytes);
         delivered_bytes_ += chunk_bytes;
         if (delivered_bytes_ == content_length) {
@@ -537,7 +536,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read_known_l
 
     const auto remaining_body = content_length - delivered_bytes_;
     const auto available = buffer_.size() - read_cursor_;
-    const auto chunk_bytes = std::min(available, remaining_body);
+    const auto chunk_bytes = (std::min)(available, remaining_body);
     auto chunk = std::string_view(buffer_.data() + read_cursor_, chunk_bytes);
     read_cursor_ += chunk_bytes;
     delivered_bytes_ += chunk_bytes;
@@ -631,7 +630,7 @@ http1_peer_eof_monitor::http1_peer_eof_monitor(server_byte_stream& stream, const
     stream_(stream),
     request_stop_(request_stop),
     tasks_(worker),
-    allowance_(max_http_header_bytes - std::min(max_http_header_bytes, existing_pipeline_bytes)),
+    allowance_(max_http_header_bytes - (std::min)(max_http_header_bytes, existing_pipeline_bytes)),
     pipelined_(request_pipelined || existing_pipeline_bytes != 0) {}
 
 void http1_peer_eof_monitor::start() {
@@ -681,7 +680,7 @@ task<void> http1_peer_eof_monitor::read_peer() {
             char first_byte;
             const bool first_read = input_.capacity() == 0;
             if (!first_read && input_.size() == input_.capacity()) {
-                input_.reserve(std::min(allowance_, std::max(initial_read_buffer_bytes, input_.capacity() * 2)));
+                input_.reserve(std::min(allowance_, (std::max)(initial_read_buffer_bytes, input_.capacity() * 2)));
             }
             const auto space = first_read ? std::span<char>(&first_byte, 1) : input_.prepare_spare();
             // Cancel this operation, not the socket's concurrent writer.

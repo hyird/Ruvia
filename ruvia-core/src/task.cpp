@@ -157,11 +157,11 @@ void task_frame_header::terminate_contract_violation() noexcept {
 
 void task_frame_header::destroy_coroutine_frame() noexcept {
     if (void* address = std::exchange(coroutine_address_, nullptr)) {
-        const auto handle = std::coroutine_handle<>::from_address(address);
-        if (!handle.done() && started_) [[unlikely]] {
+        const auto coroutine = std::coroutine_handle<>::from_address(address);
+        if (!coroutine.done() && started_) [[unlikely]] {
             terminate_contract_violation();
         }
-        handle.destroy();
+        coroutine.destroy();
     }
 }
 

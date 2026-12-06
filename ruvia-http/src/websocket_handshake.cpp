@@ -29,6 +29,7 @@
 #include "websocket_negotiation.h"
 
 namespace ruvia::detail {
+namespace {
 
 // Decode RFC 7692 window parameters (8 through 15), including quoted tokens.
 // The negotiated send and receive bounds are independent of takeover policy.
@@ -73,6 +74,7 @@ namespace ruvia::detail {
     return digits != 0 && parsed_value >= 8 && parsed_value <= 15 ? std::optional<int>(parsed_value) : std::nullopt;
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -139,6 +141,7 @@ std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::st
 }  // namespace ruvia
 
 namespace ruvia::detail {
+namespace {
 
 // Server role: an offered client_max_window_bits, with or without a value, is
 // accepted but never echoed in the response.
@@ -166,6 +169,8 @@ namespace ruvia::detail {
     });
     return accepted.value_or((websocket_compression{}));
 }
+
+}  // namespace
 
 [[nodiscard]] websocket_compression websocket_negotiate_permessage_deflate(const http_request& request, websocket_server_deflate_options config) {
     validate_websocket_zlib_options(config.deflater_);

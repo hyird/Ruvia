@@ -24,7 +24,15 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http1_server_response.h"
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
+#endif
+#if defined(RUVIA_ENABLE_HTTP3)
+#include <ngtcp2/ngtcp2.h>
+
+#include "ruvia/http3_connection.h"
+#include "ruvia/http3_quic_connection.h"
+#endif
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_multipart.h"
@@ -93,11 +101,13 @@ void require(bool condition, const char* message) {
     }
 }
 
+#if defined(RUVIA_ENABLE_HTTP2)
 struct outbound_allocation_observation final {
     std::size_t allocations{};
     bool failed{};
     bool terminal{};
 };
+#endif
 
 [[nodiscard]] bool has_msvc_debug_container_proxies() noexcept {
 #if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
@@ -120,8 +130,8 @@ void* operator new(std::size_t bytes) {
 }
 void* operator new(std::size_t bytes, std::align_val_t alignment) {
     before_allocation();
-    const auto requested_alignment = std::max(static_cast<std::size_t>(alignment), sizeof(void*));
-    bytes = std::max(bytes, std::size_t{1});
+    const auto requested_alignment = (std::max)(static_cast<std::size_t>(alignment), sizeof(void*));
+    bytes = (std::max)(bytes, std::size_t{1});
     const auto overhead = sizeof(void*) + requested_alignment - 1;
     if (bytes > (std::numeric_limits<std::size_t>::max)() - overhead) {
         throw std::bad_alloc();
@@ -212,6 +222,7 @@ void operator delete[](void* pointer, std::align_val_t, const std::nothrow_t&) n
     release_aligned_allocation(pointer);
 }
 
+#if defined(RUVIA_ENABLE_HTTP2)
 outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t failure) {
     const auto initial_live = live_allocations.load();
     outbound_allocation_observation observed;
@@ -285,6 +296,7 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
     require(live_allocations.load() == initial_live, "connection or encoder leaked an allocation");
     return observed;
 }
+#endif
 
 TEST(Ruvia, http1_response_head_move_publishes_before_retiring_heap_storage) {
     const std::string payload(ruvia::response_head_retained_heap_bytes + 1, 'a');
@@ -308,6 +320,7 @@ TEST(Ruvia, http1_response_head_move_publishes_before_retiring_heap_storage) {
     EXPECT_EQ(destination.view(), "replacement");
 }
 
+#if defined(RUVIA_ENABLE_HTTP2)
 TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_memory) {
     const auto baseline = exercise_warmed_outbound_compression((std::numeric_limits<std::size_t>::max)());
     ASSERT_FALSE(baseline.failed);
@@ -323,6 +336,7 @@ TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_
     ::testing::Test::RecordProperty("allocation_failure_sites", std::to_string(baseline.allocations));
     ::testing::Test::RecordProperty("terminal_failure_sites", std::to_string(terminal));
 }
+#endif
 
 TEST(Ruvia, http1_response_head_heap_self_append_reuses_reserved_storage) {
     const std::string prefix = "X:" + std::string(ruvia::response_head_stack_bytes, 'a') + "\r\n";
@@ -866,3 +880,219 @@ TEST(Ruvia, identity_content_encoder_enters_failed_state_when_copying_output_thr
     EXPECT_EQ(*encoded, input);
     EXPECT_EQ(encoder.state(), ruvia::decoder_state::finished);
 }
+
+#if defined(RUVIA_ENABLE_HTTP3)
+namespace {
+
+int stub_client_initial(ngtcp2_conn*, void*) noexcept {
+    return 0;
+}
+
+int stub_recv_client_initial(ngtcp2_conn*, const ngtcp2_cid*, void*) noexcept {
+    return 0;
+}
+
+int stub_recv_crypto_data(ngtcp2_conn*, ngtcp2_encryption_level, std::uint64_t, const std::uint8_t*, std::size_t, void*) noexcept {
+    return 0;
+}
+
+int stub_recv_retry(ngtcp2_conn*, const ngtcp2_pkt_hd*, void*) noexcept {
+    return 0;
+}
+
+int stub_encrypt(std::uint8_t* dest, const ngtcp2_crypto_aead*, const ngtcp2_crypto_aead_ctx*, const std::uint8_t* plaintext, std::size_t plaintextlen, const std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t) noexcept {
+    if (plaintextlen != 0) {
+        std::memcpy(dest, plaintext, plaintextlen);
+    }
+    return 0;
+}
+
+int stub_decrypt(std::uint8_t* dest, const ngtcp2_crypto_aead*, const ngtcp2_crypto_aead_ctx*, const std::uint8_t* ciphertext, std::size_t ciphertextlen, const std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t) noexcept {
+    if (ciphertextlen != 0) {
+        std::memcpy(dest, ciphertext, ciphertextlen);
+    }
+    return 0;
+}
+
+int stub_hp_mask(std::uint8_t* dest, const ngtcp2_crypto_cipher*, const ngtcp2_crypto_cipher_ctx*, const std::uint8_t*) noexcept {
+    std::memset(dest, 0, 5);
+    return 0;
+}
+
+int stub_update_key(ngtcp2_conn*, std::uint8_t*, std::uint8_t*, ngtcp2_crypto_aead_ctx*, std::uint8_t*, ngtcp2_crypto_aead_ctx*, std::uint8_t*, const std::uint8_t*, const std::uint8_t*, std::size_t, void*) noexcept {
+    return 0;
+}
+
+void stub_delete_aead_ctx(ngtcp2_conn*, ngtcp2_crypto_aead_ctx*, void*) noexcept {}
+
+void stub_delete_cipher_ctx(ngtcp2_conn*, ngtcp2_crypto_cipher_ctx*, void*) noexcept {}
+
+int stub_version_negotiation(ngtcp2_conn*, std::uint32_t, const ngtcp2_cid*, void*) noexcept {
+    return 0;
+}
+
+int stub_get_path_challenge_data2(ngtcp2_conn*, ngtcp2_path_challenge_data* data, void*) noexcept {
+    std::memset(data->data, 0x22, sizeof(data->data));
+    return 0;
+}
+
+void stub_rand(std::uint8_t* dest, std::size_t size, const ngtcp2_rand_ctx*) noexcept {
+    std::memset(dest, 0x33, size);
+}
+
+void install_stub_client_crypto(ngtcp2_callbacks& callbacks) noexcept {
+    callbacks.client_initial = stub_client_initial;
+    callbacks.recv_crypto_data = stub_recv_crypto_data;
+    callbacks.recv_retry = stub_recv_retry;
+    callbacks.encrypt = stub_encrypt;
+    callbacks.decrypt = stub_decrypt;
+    callbacks.hp_mask = stub_hp_mask;
+    callbacks.update_key = stub_update_key;
+    callbacks.delete_crypto_aead_ctx = stub_delete_aead_ctx;
+    callbacks.delete_crypto_cipher_ctx = stub_delete_cipher_ctx;
+    callbacks.version_negotiation = stub_version_negotiation;
+    callbacks.get_path_challenge_data2 = stub_get_path_challenge_data2;
+    callbacks.rand = stub_rand;
+}
+
+void install_stub_server_crypto(ngtcp2_callbacks& callbacks) noexcept {
+    callbacks.recv_client_initial = stub_recv_client_initial;
+    callbacks.recv_crypto_data = stub_recv_crypto_data;
+    callbacks.encrypt = stub_encrypt;
+    callbacks.decrypt = stub_decrypt;
+    callbacks.hp_mask = stub_hp_mask;
+    callbacks.update_key = stub_update_key;
+    callbacks.delete_crypto_aead_ctx = stub_delete_aead_ctx;
+    callbacks.delete_crypto_cipher_ctx = stub_delete_cipher_ctx;
+    callbacks.version_negotiation = stub_version_negotiation;
+    callbacks.get_path_challenge_data2 = stub_get_path_challenge_data2;
+    callbacks.rand = stub_rand;
+}
+
+bool stub_get_new_cid(ruvia::quic_cid& cid, ruvia::http3_quic_stateless_reset_token& token, std::size_t cid_size, void*) noexcept {
+    std::array<std::byte, ruvia::quic_cid::max_bytes> bytes{};
+    bytes.fill(std::byte{0x44});
+    cid = ruvia::quic_cid(std::span<const std::byte>(bytes.data(), cid_size));
+    token.fill(std::byte{0x55});
+    return true;
+}
+
+}  // namespace
+
+TEST(Ruvia, http3_server_bind_control_streams_propagates_bad_alloc_on_peer_goaway) {
+    const auto baseline_live = live_allocations.load(std::memory_order_relaxed);
+    std::size_t allocation_failures = 0;
+
+    for (std::size_t fail_after = 0; fail_after < 64; ++fail_after) {
+        auto client = ruvia::http3_connection::client({});
+        auto server = ruvia::http3_connection::server({});
+        ASSERT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(client.begin_drain(), ruvia::http_submit_status::accepted);
+
+        std::vector<std::byte> wire;
+        ruvia::http3_stream_output output;
+        std::uint64_t timestamp = 1;
+        for (;;) {
+            const auto peek = client.peek_output(4096, output);
+            if (peek.status_ == ruvia::http3_transport_status::would_block) {
+                break;
+            }
+            ASSERT_EQ(peek.status_, ruvia::http3_transport_status::accepted);
+            wire.clear();
+            for (std::size_t idx = 0; idx < output.buffer_count_; ++idx) {
+                wire.insert(wire.end(), output.buffers_[idx].begin(), output.buffers_[idx].end());
+            }
+            const auto byte_count = output.byte_size();
+            ASSERT_EQ(client.commit_output(output.stream_id_, byte_count), ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(server.read_stream(output.stream_id_, wire, output.fin_, timestamp++).status_, ruvia::http3_transport_status::accepted);
+            while (server.next_event().has_value()) {
+            }
+        }
+        ASSERT_TRUE(server.peer_draining());
+
+        bool threw_bad_alloc = false;
+        ruvia::http3_transport_status bind_status = ruvia::http3_transport_status::invalid_state;
+        {
+            allocation_scope scope(fail_after);
+            try {
+                bind_status = server.bind_control_streams(3, 7, 11);
+            } catch (const std::bad_alloc&) {
+                threw_bad_alloc = true;
+            }
+        }
+        if (threw_bad_alloc) {
+            ++allocation_failures;
+            continue;
+        }
+        ASSERT_EQ(bind_status, ruvia::http3_transport_status::accepted);
+        break;
+    }
+
+    EXPECT_GT(allocation_failures, 0U);
+    EXPECT_EQ(live_allocations.load(std::memory_order_relaxed), baseline_live);
+}
+
+TEST(Ruvia, http3_quic_connection_reset_stream_records_nomem_for_next_step) {
+    const auto baseline_live = live_allocations.load(std::memory_order_relaxed);
+    std::size_t allocation_failures = 0;
+    {
+        const std::array<std::byte, 8> cid_a{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+        const std::array<std::byte, 8> cid_b{std::byte{9}, std::byte{10}, std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14}, std::byte{15}, std::byte{16}};
+        const std::array<std::byte, 8> cid_orig{std::byte{21}, std::byte{22}, std::byte{23}, std::byte{24}, std::byte{25}, std::byte{26}, std::byte{27}, std::byte{28}};
+        const ruvia::http3_quic_path path{
+            .local_ = ruvia::ip_endpoint(ruvia::ip_address::ipv4({127, 0, 0, 1}), ruvia::port_number{12345}),
+            .remote_ = ruvia::ip_endpoint(ruvia::ip_address::ipv4({127, 0, 0, 1}), ruvia::port_number{443}),
+        };
+        const ruvia::http3_quic_path server_path{
+            .local_ = path.remote_,
+            .remote_ = path.local_,
+        };
+        ruvia::http3_quic_stateless_reset_token server_reset_token{};
+        server_reset_token.fill(std::byte{0x77});
+
+        auto server = ruvia::http3_quic_connection::server({
+            .configure_crypto_callbacks_ = install_stub_server_crypto,
+            .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+            .source_connection_id_ = ruvia::quic_cid(cid_b),
+            .destination_connection_id_ = ruvia::quic_cid(cid_a),
+            .original_destination_connection_id_ = ruvia::quic_cid(cid_orig),
+            .stateless_reset_token_ = server_reset_token,
+            .initial_path_ = server_path,
+            .initial_timestamp_ = 1'000'000'000ULL,
+        });
+        std::array<std::byte, 512> params_storage{};
+        const auto params_size = server.encode_early_transport_parameters(params_storage);
+        ASSERT_TRUE(params_size.has_value());
+        const ruvia::byte_view early_params(params_storage.data(), *params_size);
+
+        for (std::size_t fail_after = 0; fail_after < 64; ++fail_after) {
+            auto client = ruvia::http3_quic_connection::client({
+                .configure_crypto_callbacks_ = install_stub_client_crypto,
+                .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+                .source_connection_id_ = ruvia::quic_cid(cid_a),
+                .destination_connection_id_ = ruvia::quic_cid(cid_b),
+                .initial_path_ = path,
+                .initial_timestamp_ = 1'000'000'000ULL,
+            });
+            ASSERT_EQ(client.start_early_http3(early_params, {}), ruvia::http3_quic_status::accepted);
+            const auto stream_id = client.open_request_stream();
+            ASSERT_TRUE(stream_id.has_value());
+
+            {
+                allocation_scope scope(fail_after);
+                client.reset_stream(*stream_id, ruvia::http3_error_code::request_cancelled);
+            }
+            if (client.closed()) {
+                ++allocation_failures;
+                ruvia::http3_quic_datagram egress;
+                EXPECT_THROW((void)client.next_datagram(1350, 1'000'001'000ULL, egress), std::bad_alloc);
+                continue;
+            }
+            break;
+        }
+    }
+
+    EXPECT_GT(allocation_failures, 0U);
+    EXPECT_EQ(live_allocations.load(std::memory_order_relaxed), baseline_live);
+}
+#endif

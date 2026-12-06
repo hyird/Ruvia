@@ -309,7 +309,7 @@ public:
                 stream_.next_layer().async_read_some(asio::buffer(bytes), complete);
             }
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock_type::now());
-            const bool completed = wait_for_completion(read, std::max(remaining, 0ms));
+            const bool completed = wait_for_completion(read, (std::max)(remaining, 0ms));
             output.append(bytes.data(), n);
             if (!marker.empty() && output.find(marker) != std::string::npos) {
                 return output;
@@ -477,7 +477,7 @@ std::string request(std::string_view mode) {
 
 // How the client ends a pipelined burst whose last request is a streamed
 // response idling on its stop.
-enum class pipeline_end { immediate,
+enum class pipeline_end : std::uint8_t { immediate,
     after_last_started,
     truncated };
 
@@ -764,8 +764,8 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
                     EXPECT_TRUE(client->read_until("data: first").find("data: first") != std::string::npos);
                     clients.push_back(std::move(client));
                 }
-                active_peak = std::max(active_peak, app.stats().active_connections_);
-                fd_peak = std::max(fd_peak, fd_count());
+                active_peak = (std::max)(active_peak, app.stats().active_connections_);
+                fd_peak = (std::max)(fd_peak, fd_count());
                 const auto before = cancelled.load();
                 const auto context_before = context_cancelled.load();
                 const auto begin = clock_type::now();
@@ -777,7 +777,7 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
                 }, 2s);
                 EXPECT_EQ(cancelled.load(), before + batch_size);
                 EXPECT_EQ(context_cancelled.load(), context_before + batch_size);
-                recycle_max = std::max(recycle_max, std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - begin));
+                recycle_max = (std::max)(recycle_max, std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - begin));
             }
             const auto fd_final = fd_count();
             EXPECT_EQ(active_peak, batch_size);

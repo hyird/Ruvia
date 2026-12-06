@@ -70,7 +70,7 @@ public:
     [[nodiscard]] task<void> join();
     [[nodiscard]] bool cancel_by_id(std::uint64_t id) noexcept;
     void abandon(http_client_response_state& response, bool malformed) noexcept;
-    void release_data(http_client_response_state& response) noexcept;
+    void release_response_credit(http_client_response_state& response) noexcept;
     void reprioritize(http_client_response_state& response, http_priority priority);
     [[nodiscard]] std::size_t available() const noexcept;
     [[nodiscard]] bool active() const noexcept;

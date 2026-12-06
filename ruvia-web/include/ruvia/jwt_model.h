@@ -3,9 +3,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ruvia/jwt.h"
 #include "ruvia/model_json.h"
@@ -94,7 +96,20 @@ private:
 template <typename claims_type>
     requires detail::is_model<claims_type>
 [[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
-    return detail::sign_jwt_with_custom_json(to_json(custom_claims), options);
+    std::string custom_members;
+    custom_members.reserve(detail::model_json_access::size_hint(custom_claims));
+    std::vector<std::string_view> custom_names;
+    detail::model::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
+        using slot_type = std::remove_cvref_t<decltype(slot)>;
+        custom_names.push_back(slot.wire_name());
+        custom_members.append(slot.json_member_key(comma));
+        if (kind == detail::model::serialized_field_kind::value) {
+            detail::append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(custom_members, *slot.value());
+        } else {
+            custom_members.append(std::string_view("null"));
+        }
+    });
+    return detail::sign_jwt_with_custom_members(custom_members, custom_names, options);
 }
 
 // Authenticates and verifies `options`, then parses and validates custom claims

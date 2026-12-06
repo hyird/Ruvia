@@ -19,6 +19,7 @@
 #include "response_file.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
+#include "ruvia/crypto.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
@@ -31,7 +32,6 @@
 #include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/utf8.h"
-#include "secret_encoding.h"
 #include "server_options.h"
 #include "static_root_index.h"
 
@@ -466,8 +466,8 @@ void apply_file_response_state(const http_response& head, const file_response_so
 }
 
 [[nodiscard]] http_response make_multipart_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_validators& validators, const http_byte_range_set& ranges, file_header_set header_set) {
-    std::array<char, detail::secure_token_size> boundary_token;
-    const auto token = detail::generate_secure_token(boundary_token);
+    std::array<char, secure_token_size> boundary_token;
+    const auto token = generate_secure_token(boundary_token);
     http_response response;
     add_file_headers(response, source_value, validators, header_set, false);
     apply_file_response_state(head, source_value, response, http_status::partial_content);
@@ -562,7 +562,7 @@ void apply_file_response_state(const http_response& head, const file_response_so
 // view `root`'s snapshot, which the caller keeps alive until this completes;
 // `content_type` is owned in the request pool, and an empty one selects the
 // base entry's type. `head` carries the caller's response_options.
-[[nodiscard]] task<http_response> serve_static_file(context& context_value, const static_root& root, static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
+[[nodiscard]] task<http_response> serve_static_file(context& context_value, const static_root& root, detail::static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
     const auto& served_entry = served.entry();
     const auto* const memory_variant = served.memory_variant();
     // A document-root snapshot keeps small files' bytes; they describe exactly
@@ -627,13 +627,16 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     // index compare that never joins the path onto the filesystem.
     std::string relative_storage;
     auto relative = options.relative_path_.view();
-    const auto entry_value = detail::static_root_access::resolve(root, relative, relative_storage);
-    if (!entry_value.has_value()) {
+    const auto resolved = detail::static_root_access::resolve(root, relative, relative_storage);
+    if (resolved.status_ == detail::static_root_lookup_status::invalid_path || resolved.status_ == detail::static_root_lookup_status::no_directory_index) {
+        detail::throw_invalid_static_file_path();
+    }
+    if (!resolved.entry_.has_value()) {
         throw file_not_found_error();
     }
     const bool allow_precompressed = options.negotiate_precompressed_.value_or(context_value.runtime_services().precompressed_static_files());
     const auto mode = allow_precompressed ? detail::static_file_selection_mode::precompressed : detail::static_file_selection_mode::identity_only;
-    return static_file_resolved(context_value, root, relative, options.content_type_.view(), *entry_value, mode, detail::make_response(head));
+    return static_file_resolved(context_value, root, relative, options.content_type_.view(), *resolved.entry_, mode, detail::make_response(head));
 }
 
 task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root& root, std::string_view relative, std::string_view content_type_value, detail::static_root_entry_view base_entry, detail::static_file_selection_mode mode, http_response head) {
@@ -641,14 +644,14 @@ task<http_response> detail::context_access::static_file_resolved(context& contex
     // validators come from the variant, the Content-Type from the base entry.
     // Admission already folded Accept-Encoding; only a context created outside
     // admission negotiates from the request here.
-    const auto served = [&]() -> std::optional<static_file_representation> {
+    const auto served = [&]() -> std::optional<detail::static_file_representation> {
         if (mode == detail::static_file_selection_mode::identity_only) {
-            return static_file_representation(base_entry, http_content_coding::identity);
+            return detail::static_file_representation(base_entry, http_content_coding::identity);
         }
         if (const auto* admitted = context_value.runtime_services().response_coding()) {
-            return select_static_file_representation(root, relative, *admitted, base_entry);
+            return detail::select_static_file_representation(root, relative, *admitted, base_entry);
         }
-        return select_static_file_representation(root, relative, http_response_coding_selection_for(context_value.request_), base_entry);
+        return detail::select_static_file_representation(root, relative, http_response_coding_selection_for(context_value.request_), base_entry);
     }();
     if (!served.has_value()) {
         throw http_error(detail::http_not_acceptable_coding_error());

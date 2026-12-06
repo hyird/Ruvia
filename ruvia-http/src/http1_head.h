@@ -50,7 +50,7 @@ namespace ruvia::detail {
         return std::string_view::npos;
     }
 
-    auto cursor_value = std::max<std::size_t>(3, search_offset);
+    auto cursor_value = (std::max<std::size_t>)(3, search_offset);
     while (cursor_value < buffer.size()) {
         const auto i = buffer[cursor_value] == '\n' ? cursor_value : buffer.find('\n', cursor_value + 1);
         if (i == std::string_view::npos) {
@@ -78,7 +78,7 @@ namespace ruvia::detail {
 // or status-line, or a later offset whose earlier bytes were already scanned.
 [[nodiscard]] inline bool has_http_bare_line_feed(std::string_view buffer, std::size_t search_offset) noexcept {
     buffer = buffer.substr(0, max_http_header_bytes);
-    for (auto line_feed = buffer.find('\n', std::max<std::size_t>(search_offset, 1)); line_feed != std::string_view::npos; line_feed = buffer.find('\n', line_feed + 1)) {
+    for (auto line_feed = buffer.find('\n', (std::max<std::size_t>)(search_offset, 1)); line_feed != std::string_view::npos; line_feed = buffer.find('\n', line_feed + 1)) {
         if (buffer[line_feed - 1] != '\r') {
             return true;
         }

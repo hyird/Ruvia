@@ -138,7 +138,7 @@ public:
     std::span<const std::byte> bytes() const&& = delete;
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
         auto bytes_value = capsule_.text();
-        bytes_value.remove_prefix(std::min(offset_, bytes_value.size()));
+        bytes_value.remove_prefix((std::min)(offset_, bytes_value.size()));
         return bytes_value;
     }
     std::string_view text() const&& = delete;

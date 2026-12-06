@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <concepts>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -9,6 +8,7 @@
 #include <utility>
 
 #include "ruvia/failure_report.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_ref.h"
@@ -43,9 +43,10 @@ public:
     worker_cancellation_target& operator=(const worker_cancellation_target&) = delete;
     worker_cancellation_target(worker_cancellation_target&&) = delete;
     worker_cancellation_target& operator=(worker_cancellation_target&&) = delete;
-    [[nodiscard]] const worker_ref& worker() const noexcept {
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_;
     }
+    const worker_ref& worker() const&& = delete;
     [[nodiscard]] std::uint64_t next_operation_id() {
         if (!worker_.is_current()) {
             throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");

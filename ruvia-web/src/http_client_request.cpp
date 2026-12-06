@@ -25,6 +25,7 @@
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "inline_storage.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
@@ -870,14 +871,6 @@ task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
 
 namespace {
 
-[[nodiscard]] ip_address to_ruvia_ip_address(const asio::ip::address& address) noexcept {
-    if (address.is_v4()) {
-        return ip_address::ipv4(address.to_v4().to_bytes());
-    }
-    const auto v6 = address.to_v6();
-    return ip_address::ipv6(v6.to_bytes(), static_cast<std::uint32_t>(v6.scope_id())).normalized_ipv4();
-}
-
 [[nodiscard]] task<std::vector<ip_address>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool = nullptr, stop_token call_stop = {}, stop_token host_stop = {}) {
     const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
     const auto& stop = linked.options().stop_token_;
@@ -912,7 +905,7 @@ namespace {
     }
     std::vector<ip_address> addresses;
     const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
-        const auto resolved_ip = to_ruvia_ip_address(endpoint.address());
+        const auto resolved_ip = to_ip_address(endpoint.address()).normalized_ipv4();
         if (validator && !(*validator)(resolved_ip, endpoint.port())) {
             throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false);
         }

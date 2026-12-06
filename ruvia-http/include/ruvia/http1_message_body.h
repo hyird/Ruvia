@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"

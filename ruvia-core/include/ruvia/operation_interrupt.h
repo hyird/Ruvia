@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -63,7 +62,7 @@ private:
 namespace detail {
 
 template <typename result_type, typename start_type>
-task<result_type> run_linked_operation(operation_options options, stop_token host_stop, start_type start) {
+[[nodiscard]] task<result_type> run_linked_operation(operation_options options, stop_token host_stop, start_type start) {
     const linked_operation_options linked(options, host_stop);
     co_return co_await start(linked.options());
 }

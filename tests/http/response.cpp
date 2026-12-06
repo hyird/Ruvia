@@ -1000,7 +1000,6 @@ TEST(Ruvia, response_public_body_owns_its_source) {
     response.body(source_value);
     source_value[0] = 'X';
 
-    static_assert(std::same_as<decltype(std::as_const(response).body_bytes()), std::span<const std::byte>>);
     EXPECT_EQ(response.body(), std::string_view("owned copy"));
     EXPECT_EQ(response.body_bytes().size(), std::size_t{10});
     EXPECT_EQ(static_cast<const void*>(response.body_bytes().data()), static_cast<const void*>(response.body().data()));

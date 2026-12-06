@@ -228,7 +228,6 @@ flowchart LR
 | `wait_bounds::start` | `worker_ref`，直到 `wait_bounds` 析构 | — |
 | `pool_lease_acquire_operation` | 其 `pool_lease_scheduler` | `acquire(...) &&` |
 | `channel_receiver::receive`、`one_shot_receiver::wait` | 接收端（接收端销毁即关闭等待） | `receive(...) &&`、`wait(...) &&` |
-| `channel_sender::send_wait` | — | `send_wait(...) const&&` |
 | `event_loop::worker() const&` | 返回循环内部端点的引用 | `worker() const&& = delete` |
 | `linked_operation_options::options()` | 返回内部选项的引用 | `options() const&&` |
 | `worker_cancellation_registration` | `shared_ptr` 所指目标 | 以 `shared_ptr&&` / `const shared_ptr&&` 构造 |
@@ -246,7 +245,7 @@ flowchart LR
 | 时序或亲和误用 | `std::logic_error` | 不在绑定 Worker 上启动、重复 `co_await`、在自身 Worker 上 `join()`、启动空 `task` |
 | 停机期间注册新状态 | `std::runtime_error` | 在已停止接收的 Worker 上 `make_channel` / `make_one_shot` / `on_stop` |
 | 严格入口的拒绝 | 专用异常 | `blocking_operation_rejected`（`event_loop_submit_rejected` 仅于已准入根任务在运行前因循环停机而被丢弃时抛出） |
-| 任务或回调自身的异常 | 原样保存并在消费点重抛 | `co_await`、`root_task::get`、`task_scope::join`、`blocking_result::value` |
+| 任务或回调自身的异常 | 原样保存并在消费点重抛 | `co_await`、`root_task::take_value`、`task_scope::join`、`blocking_result::value` |
 | 分配失败 | `std::bad_alloc` | 协程帧、状态块、超出内联存储的可调用对象 |
 | 生命周期违约 | `std::terminate()` | 销毁已启动未完成的 `task`、移动已启动的等待物、销毁仍有活动子任务的 `task_scope`、调用空 `move_only_function`、停止回调抛出异常 |
 | 无主失败 | [`report_unhandled_failure`](#api-failure-report-h) | 被放弃根任务在无失败出口时、`task_scope` 未 join 的子任务失败、未 join 池的析构 |
@@ -1011,7 +1010,7 @@ flowchart LR
 | `~worker_timer_registration();` | 注销，不产生迟到回调 |
 | `worker_timer_registration(const worker_timer_registration&) = delete;`、`worker_timer_registration& operator=(const worker_timer_registration&) = delete;` | 地址固定 |
 | `worker_timer_registration(worker_timer_registration&&) = delete;`、`worker_timer_registration& operator=(worker_timer_registration&&) = delete;` | 同上 |
-| `bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion) &;` | 在 `worker` 上登记，须在该 Worker 线程调用（否则 `std::logic_error`）；定时器队列已停止（含移入 completion 期间停止）时返回 `false`，不存储、不调用、保持未绑定；空 `worker_ref` 抛 `std::runtime_error`；仍挂起时重新登记抛 `std::logic_error` |
+| `bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion) &;` | 在 `worker` 上登记，须在该 Worker 线程调用（否则 `std::logic_error`）；定时器队列已停止（含移入 completion 期间停止）时返回 `false`，不存储、不调用、保持未绑定；空 `worker_ref` 抛 `std::invalid_argument`；仍挂起时重新登记抛 `std::logic_error` |
 | `bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) && = delete;` | 拒绝临时注册 |
 | `bool schedule(worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;` | `worker` 被借用，须比注册存活更久 |
 | `bool schedule(const worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;` | 同上 |
@@ -1101,8 +1100,8 @@ flowchart LR
 
 | 声明 | 契约 |
 | --- | --- |
-| `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity);` | 借用目标（不保留共享引用），分配新 id 并写入 `identity`；空目标或不在绑定 Worker 线程调用抛 `std::logic_error` |
-| `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity, std::uint64_t operation_id);` | 借用目标（不保留共享引用），使用显式非零 `operation_id` 并写入 `identity`；空目标、不在绑定 Worker 线程或 `operation_id == 0` 抛 `std::logic_error` |
+| `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity);` | 借用目标（不保留共享引用），分配新 id 并写入 `identity`；空目标抛 `std::invalid_argument`，不在绑定 Worker 线程调用抛 `std::logic_error` |
+| `worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity, std::uint64_t operation_id);` | 借用目标（不保留共享引用），使用显式非零 `operation_id` 并写入 `identity`；空目标或 `operation_id == 0` 抛 `std::invalid_argument`，不在绑定 Worker 线程调用抛 `std::logic_error` |
 | `worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&) = delete;`、`worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&) = delete;`<br>`worker_cancellation_registration(std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;`、`worker_cancellation_registration(const std::shared_ptr<target_type>&&, std::uint64_t&, std::uint64_t) = delete;` | 目标须由调用方持续持有直到 `reset()` join 回调 |
 | `worker_cancellation_registration(const worker_cancellation_registration&) = delete;`、`worker_cancellation_registration& operator=(const worker_cancellation_registration&) = delete;` | 固定地址 |
 | `worker_cancellation_registration(worker_cancellation_registration&&) = delete;`、`worker_cancellation_registration& operator=(worker_cancellation_registration&&) = delete;` | 同上 |
@@ -1204,7 +1203,7 @@ flowchart LR
 - **顺序**：并发发送按发布顺序交付；负载移动期间通道关闭时退回该值；负载移动抛出时归还预留并重抛。
 - **关闭时的等待结果**：已挂起的收发等待若已取消或到期，关闭不覆盖其终止结果。发送端关闭仍允许接收方排空已缓冲的值。
 
-**`template <typename T> class channel_send_operation final`**：一次 `send_wait()`；冷操作规则见 [2.2](#22-惰性任务与冷操作)。公开继承 `detail::waiter_link`，该基类不属于公开 API。
+**`template <typename T> class channel_send_operation final`**：一次 `send_wait()`；冷操作规则见 [2.2](#22-惰性任务与冷操作)。
 
 | 声明 | 契约 |
 | --- | --- |
@@ -1233,7 +1232,7 @@ flowchart LR
 | `receive_operation receive(operation_options = {}) && = delete;` | 要求具名接收端，避免临时接收端析构把操作变成已关闭 |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 每次接收必须运行的 Worker；被移动的接收端调用时 `std::terminate()` |
 | `const worker_ref& worker() const&& = delete;` | 拒绝从临时接收端借出 |
-| `void close();` | 退役接收侧：首次退役的调用线程销毁缓冲值，重入不会重复排空。之后接收报告 `closed`；Worker 停机保持 `worker_stopping` |
+| `void close() noexcept;` | 退役接收侧：首次退役的调用线程销毁缓冲值，重入不会重复排空。之后接收报告 `closed`；Worker 停机保持 `worker_stopping` |
 
 **`class channel_receiver<T>::receive_operation final`**：冷操作规则见 [2.2](#22-惰性任务与冷操作)；冷丢弃不影响通道。
 
@@ -1274,7 +1273,8 @@ flowchart LR
 | --- | --- |
 | `one_shot_completion() noexcept = default;` | 空句柄，`complete()` 返回 `receiver_closed` |
 | `[[nodiscard]] bool valid() const noexcept;` | 关联交付 |
-| `[[nodiscard]] one_shot_complete_result<T> complete(T value) const;` | 任意线程；规则见下 |
+| `[[nodiscard]] one_shot_complete_result<T> complete(T&& value) const;` | 任意线程，移动交付；规则见下 |
+| `[[nodiscard]] one_shot_complete_result<T> complete(const T& value) const requires std::copy_constructible<T>;` | 任意线程，复制交付；规则见下 |
 
 - **构造竞争**：另一交付正在构造值时返回 `in_progress` 并退回值；值构造抛出时恢复为未完成并重抛，可重试。
 - **构造期间终止**：构造期间接收端关闭或 Worker 停机时拒绝交付并退回值；直接从交付槽构造退回结果，不经中间负载。
@@ -1294,7 +1294,7 @@ flowchart LR
 | `wait_operation wait(operation_options = {}) && = delete;` | 要求具名接收端 |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 等待必须运行的 Worker；被移动的接收端调用时 `std::terminate()` |
 | `const worker_ref& worker() const&& = delete;` | 拒绝从临时接收端借出 |
-| `void close();` | 返回前丢弃未消费值，并关闭接收端；待决等待若已取消或到期，保留 `cancelled` 或 `timed_out`，否则返回 `closed`。已提交给等待方的交付不会撤回。丢弃值的析构可重入本接收端或其 completion。 |
+| `void close() noexcept;` | 返回前丢弃未消费值，并关闭接收端；待决等待若已取消或到期，保留 `cancelled` 或 `timed_out`，否则返回 `closed`。已提交给等待方的交付不会撤回。丢弃值的析构可重入本接收端或其 completion。 |
 
 **`class one_shot_receiver<T>::wait_operation final`**：冷操作规则见 [2.2](#22-惰性任务与冷操作)；冷丢弃不影响交付。
 
@@ -1428,6 +1428,7 @@ flowchart LR
 | `[[nodiscard]] bool occupied() const noexcept;` | 有挂起等待者 |
 | `void complete(wait_result<T>&& result_value);` | 把结果转给等待者并在释放锁前唤醒；无等待者抛 `std::logic_error`；负载移动抛出时等待者保持挂起 |
 | `void complete(wait_status status) noexcept;` | 以终止状态完成等待者；无等待者时无效果 |
+| `void complete_ended_wait() noexcept;` | 以 `wait_bounds::ended()` 报告的取消或超时状态完成已结束等待；未占地或不处于已结束状态时无效果 |
 
 **`template <typename T, typename state_type> class worker_single_wait_awaiter final`**：要求 `T` 可平凡移动构造，`state_type` 满足 `worker_wait_state<state_type, T>`（构造时 `static_assert`）。
 

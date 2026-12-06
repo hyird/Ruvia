@@ -486,7 +486,8 @@ TEST(Ruvia, proxy_protocol_v2_rejects_tlv_overrun) {
 
 TEST(Ruvia, proxy_protocol_options_reject_small_v2_limit) {
     EXPECT_THROW((void)proxy_protocol_parser(proxy_protocol_parser_options{.max_v2_header_bytes_ = 51}), std::invalid_argument);
-    EXPECT_NO_THROW((void)proxy_protocol_parser(proxy_protocol_parser_options{.max_v2_header_bytes_ = 52}));
+    const proxy_protocol_parser parser(proxy_protocol_parser_options{.max_v2_header_bytes_ = 52});
+    EXPECT_EQ(parser.state(), decoder_state::active);
 }
 
 TEST(Ruvia, proxy_protocol_parse_after_finished_or_failed_throws_logic_error) {

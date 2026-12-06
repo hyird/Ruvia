@@ -11,6 +11,8 @@
 #include <asio/ssl/error.hpp>
 
 #include "ruvia/duplex_byte_transport.h"
+#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 
 // Which inbound transport errors end a connection rather than report a fault.
@@ -52,6 +54,16 @@ public:
 // these codes cannot come from anything else on the inbound transport.
 [[nodiscard]] inline bool is_inbound_connection_end(const std::error_code& error) noexcept {
     return is_stream_read_end(error) || error == asio::error::connection_reset || error == asio::error::connection_aborted || error == asio::error::broken_pipe || error == asio::error::operation_aborted || error == std::errc::operation_canceled || error == asio::error::bad_descriptor || error == asio::error::timed_out || error == asio::error::not_connected || error == asio::error::shut_down;
+}
+
+// The next step of `steps`; throws the operation's timeout, naming
+// `operation_name`, once its deadline has passed.
+[[nodiscard]] inline operation_options next_step_or_timeout(const operation_steps& steps, const char* operation_name) {
+    auto step = steps.try_next();
+    if (!step.has_value()) {
+        operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, operation_name);
+    }
+    return *std::move(step);
 }
 
 }  // namespace ruvia::detail

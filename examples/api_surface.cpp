@@ -245,7 +245,7 @@ private:
 
     ruvia::task<ruvia::http_response> missing(ruvia::context& c) {
         c.policy().header("X-Not-Found-Prepared", "true");
-        co_return co_await c.invoke_not_found();
+        return c.invoke_not_found();
     }
 
     ruvia::task<ruvia::http_response> middleware_return_handler(ruvia::context& c) {

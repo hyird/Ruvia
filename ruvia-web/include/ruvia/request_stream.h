@@ -37,7 +37,7 @@ class router;
 enum class http2_error_code : std::uint32_t;
 enum class http3_error_code : std::uint64_t;
 
-enum class request_body_framing { none,
+enum class request_body_framing : std::uint8_t { none,
     known_length,
     chunked,
     multiplexed };

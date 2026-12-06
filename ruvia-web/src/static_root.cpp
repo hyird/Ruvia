@@ -44,10 +44,6 @@ namespace {
     return relative_generic.starts_with('.') || (relative_generic.find("/.") != std::string_view::npos);
 }
 
-[[nodiscard]] detail::static_root_state* make_static_root_state(detail::static_root_config_storage config) {
-    return new detail::static_root_state(std::move(config));
-}
-
 [[nodiscard]] std::filesystem::path canonical_static_root_path(const std::filesystem::path& root) {
     std::error_code ec;
     auto canonical_root = std::filesystem::weakly_canonical(root, ec);
@@ -268,26 +264,21 @@ namespace {
 
 }  // namespace
 
-std::optional<detail::static_root_entry_view> detail::static_root_access::resolve(const static_root& root, std::string_view& relative, std::string& storage) {
+detail::static_root_access::lookup_result detail::static_root_access::resolve(const static_root& root, std::string_view& relative, std::string& storage) {
     const bool directory_slash = !relative.empty() && (relative.back() == '/' || relative.back() == '\\');
-    relative = normalize_static_relative_path(relative, storage);
-    if (relative.empty() && !has_directory_index(root)) {
-        throw_invalid_static_file_path();
-    }
-    return resolve_normalized_static_root_entry(root, directory_slash, relative, storage);
-}
-
-std::optional<detail::static_root_entry_view> detail::static_root_access::try_resolve(const static_root& root, std::string_view& relative, std::string& storage) {
-    const bool directory_slash = !relative.empty() && (relative.back() == '/' || relative.back() == '\\');
-    const auto normalized = try_normalize_static_relative_path(relative, storage);
+    const auto normalized = normalize_static_relative_path(relative, storage);
     if (!normalized.has_value()) {
-        return std::nullopt;
+        return {.status_ = static_root_lookup_status::invalid_path};
     }
     relative = *normalized;
     if (relative.empty() && !has_directory_index(root)) {
-        return std::nullopt;
+        return {.status_ = static_root_lookup_status::no_directory_index};
     }
-    return resolve_normalized_static_root_entry(root, directory_slash, relative, storage);
+    auto entry_value = resolve_normalized_static_root_entry(root, directory_slash, relative, storage);
+    if (!entry_value.has_value()) {
+        return {.status_ = static_root_lookup_status::not_found};
+    }
+    return {.status_ = static_root_lookup_status::found, .entry_ = std::move(entry_value)};
 }
 
 std::uint64_t detail::static_root_access::fingerprint(const static_root& root) noexcept {
@@ -429,7 +420,7 @@ namespace {
 
 [[nodiscard]] std::unique_ptr<detail::static_root_state> build_static_root_state(const std::filesystem::path& root, detail::static_root_config_storage config_storage) {
     const auto canonical_root = canonical_static_root_path(root);
-    std::unique_ptr<detail::static_root_state> state(make_static_root_state(std::move(config_storage)));
+    auto state = std::make_unique<detail::static_root_state>(std::move(config_storage));
     std::error_code ec;
     auto& state_value = *state;
     http_assign_native_path(state_value.root_, canonical_root);
@@ -623,8 +614,8 @@ std::optional<static_file_metadata> static_root::find(std::string_view relative_
 
 std::optional<static_file_metadata> static_root::resolve(std::string_view relative_path) const& {
     std::string storage;
-    const auto entry = detail::static_root_access::try_resolve(*this, relative_path, storage);
-    return entry ? std::optional<static_file_metadata>(to_static_file_metadata(*entry)) : std::nullopt;
+    const auto resolved = detail::static_root_access::resolve(*this, relative_path, storage);
+    return resolved.entry_ ? std::optional<static_file_metadata>(to_static_file_metadata(*resolved.entry_)) : std::nullopt;
 }
 
 namespace detail {
@@ -756,13 +747,11 @@ std::string content_type_for(std::string_view extension, const static_root_confi
     return std::string(config.default_content_type_);
 }
 
-}  // namespace detail
-
-std::optional<static_file_representation> select_static_file_representation(const static_root& root, std::string_view relative, const http_response_coding_selection& selection, detail::static_root_entry_view identity) {
+std::optional<static_file_representation> select_static_file_representation(const static_root& root, std::string_view relative, const http_response_coding_selection& selection, static_root_entry_view identity) {
     if (!selection.acceptable()) {
         return std::nullopt;
     }
-    const bool has_sidecars = detail::static_root_access::has_sidecars(root);
+    const bool has_sidecars = static_root_access::has_sidecars(root);
     if ((!has_sidecars && !identity.has_memory_variants()) || (!selection.accepts(http_content_coding::brotli) && !selection.accepts(http_content_coding::zstd) && !selection.accepts(http_content_coding::gzip))) {
         if (selection.identity_accepted()) {
             return static_file_representation(identity, http_content_coding::identity);
@@ -772,12 +761,12 @@ std::optional<static_file_representation> select_static_file_representation(cons
 
     struct candidate final {
         http_content_coding content_coding_;
-        std::optional<detail::static_root_entry_view> entry_;
-        std::optional<detail::static_root_memory_variant_view> memory_variant_;
+        std::optional<static_root_entry_view> entry_;
+        std::optional<static_root_memory_variant_view> memory_variant_;
     };
-    std::array<candidate, detail::static_precompression_sidecars.size()> candidates{};
+    std::array<candidate, static_precompression_sidecars.size()> candidates{};
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        candidates[i].content_coding_ = detail::static_precompression_sidecars[i].content_coding_;
+        candidates[i].content_coding_ = static_precompression_sidecars[i].content_coding_;
     }
 
     auto available = http_response_coding_candidates::identity_only();
@@ -788,14 +777,14 @@ std::optional<static_file_representation> select_static_file_representation(cons
         std::memcpy(inline_path.data(), relative.data(), relative.size());
     }
     std::string variant_path;
-    const detail::static_file_version identity_version{identity.modified_seconds(), identity.modified_token()};
+    const static_file_version identity_version{identity.modified_seconds(), identity.modified_token()};
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         auto& candidate = candidates[i];
         if (!selection.accepts(candidate.content_coding_)) {
             continue;
         }
         if (has_sidecars) {
-            const auto suffix = detail::static_precompression_sidecars[i].suffix_;
+            const auto suffix = static_precompression_sidecars[i].suffix_;
             const std::size_t total_size = relative.size() + suffix.size();
             std::string_view lookup_path;
             if (use_inline_path) {
@@ -807,7 +796,7 @@ std::optional<static_file_representation> select_static_file_representation(cons
                 variant_path.append(suffix.data(), suffix.size());
                 lookup_path = variant_path;
             }
-            if (const auto entry_value = detail::static_root_access::find_variant(root, lookup_path); entry_value.has_value() && detail::static_file_version{entry_value->modified_seconds(), entry_value->modified_token()}.at_least_as_new_as(identity_version)) {
+            if (const auto entry_value = static_root_access::find_variant(root, lookup_path); entry_value.has_value() && static_file_version{entry_value->modified_seconds(), entry_value->modified_token()}.at_least_as_new_as(identity_version)) {
                 candidate.entry_ = *entry_value;
                 available.include(candidate.content_coding_);
                 continue;
@@ -835,5 +824,7 @@ std::optional<static_file_representation> select_static_file_representation(cons
 
     return std::nullopt;
 }
+
+}  // namespace detail
 
 }  // namespace ruvia

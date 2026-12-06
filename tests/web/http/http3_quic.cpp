@@ -2120,3 +2120,80 @@ TEST(Ruvia, http3_outbound_concurrent_early_data_retry_and_goaway_drain_stress) 
     loops.request_stop();
     loops.join();
 }
+
+namespace http3_resumption_test {
+
+ruvia::task<void> exercise_continue_timeout_invalid_migration_and_zero_cid(ruvia::event_loop loop, ruvia::http_client_config config, asio::ip::udp::endpoint server_endpoint) {
+    {
+        // Zero-length DCID and SCID QUIC v1 Long Header Initial datagram.
+        asio::ip::udp::socket raw_udp(ruvia::asio_context(loop), asio::ip::udp::v4());
+        std::array<std::uint8_t, 1200> zero_cid_initial{};
+        zero_cid_initial[0] = 0xc0U;
+        zero_cid_initial[4] = 0x01U;  // QUIC v1 (0x00000001)
+        zero_cid_initial[5] = 0x00U;  // DCID len = 0
+        zero_cid_initial[6] = 0x00U;  // SCID len = 0
+        std::error_code send_error;
+        (void)raw_udp.send_to(asio::buffer(zero_cid_initial), server_endpoint, 0, send_error);
+        EXPECT_FALSE(send_error);
+    }
+
+    config.idle_timeout_ = 30s;
+    config.http3_.enable_early_data_ = false;
+    ruvia::http_client owner(loop, config);
+    std::exception_ptr failure;
+    try {
+        auto client = owner.ref();
+        auto upload = co_await client.post("/resumption/route")
+                          .upload({
+                              .expectation_ = ruvia::http_client_request_expectation::continue_,
+                              .continue_timeout_ = std::chrono::milliseconds(25),
+                          });
+        co_await upload.body().write(std::string_view("chunk-a"));
+        co_await upload.body().write(std::string_view("chunk-b"));
+        co_await upload.body().finish();
+        auto uploaded = co_await upload.response();
+        EXPECT_TRUE(uploaded.ok());
+        EXPECT_EQ(uploaded.protocol_version(), ruvia::http_protocol_version::http3);
+        (void)co_await uploaded.collect_body();
+
+        bool invalid_ip_rejected = false;
+        try {
+            co_await client.migrate(std::string_view("127.0.0.1\0bad", 13));
+        } catch (const ruvia::http_client_error& error) {
+            invalid_ip_rejected = error.code() == ruvia::make_error_code(ruvia::http_client_errc::connect_failed);
+        }
+        EXPECT_TRUE(invalid_ip_rejected);
+
+        auto follow_up = co_await client.get("/resumption/safe").send();
+        EXPECT_TRUE(follow_up.ok());
+        EXPECT_EQ(follow_up.protocol_version(), ruvia::http_protocol_version::http3);
+        const auto follow_body = co_await follow_up.collect_body();
+        EXPECT_EQ(follow_body.text(), "one-rtt");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await owner.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+}  // namespace http3_resumption_test
+
+TEST(Ruvia, http3_outbound_continue_timeout_invalid_migration_ip_and_zero_cid_packet) {
+    auto& shared_server = http3_resumption_test::server::shared();
+    const auto config = shared_server.outbound_config();
+    ruvia::blocking_pool blocking;
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    loops.start();
+    try {
+        auto loop = loops.loop(0);
+        loop.submit(http3_resumption_test::exercise_continue_timeout_invalid_migration_and_zero_cid(loop, config, shared_server.enabled_endpoint())).take_value().take_value();
+    } catch (...) {
+        loops.request_stop();
+        loops.join();
+        throw;
+    }
+    loops.request_stop();
+    loops.join();
+}

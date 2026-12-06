@@ -40,24 +40,32 @@ std::atomic<worker_id_type> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
 std::atomic<std::size_t> g_external_runner_count{0};
 
+struct external_runner_entry final {
+    std::weak_ptr<worker_dispatcher> weak_;
+    const worker_dispatcher* raw_{nullptr};
+    std::uint64_t seq_{0};
+};
+
 std::mutex& external_runner_mutex() noexcept {
     static std::mutex mutex;
     return mutex;
 }
 
-std::vector<std::weak_ptr<worker_dispatcher>>& external_runners() noexcept {
-    static std::vector<std::weak_ptr<worker_dispatcher>> runners;
+std::vector<external_runner_entry>& external_runners() noexcept {
+    static std::vector<external_runner_entry> runners;
     return runners;
 }
+
+std::uint64_t g_next_external_runner_seq{0};
 
 void register_external_runner(const std::shared_ptr<worker_dispatcher>& dispatcher) {
     const std::lock_guard lock(external_runner_mutex());
     auto& runners = external_runners();
-    std::erase_if(runners, [&dispatcher](const std::weak_ptr<worker_dispatcher>& entry) noexcept {
-        const auto locked = entry.lock();
-        return !locked || locked.get() == dispatcher.get();
+    const auto* const raw = dispatcher.get();
+    std::erase_if(runners, [raw](const external_runner_entry& entry) noexcept {
+        return entry.weak_.expired() || entry.raw_ == raw;
     });
-    runners.push_back(dispatcher);
+    runners.push_back(external_runner_entry{.weak_ = dispatcher, .raw_ = raw, .seq_ = ++g_next_external_runner_seq});
     g_external_runner_count.store(runners.size(), std::memory_order_release);
 }
 
@@ -67,9 +75,8 @@ void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
     }
     const std::lock_guard lock(external_runner_mutex());
     auto& runners = external_runners();
-    std::erase_if(runners, [dispatcher](const std::weak_ptr<worker_dispatcher>& entry) noexcept {
-        const auto locked = entry.lock();
-        return !locked || locked.get() == dispatcher;
+    std::erase_if(runners, [dispatcher](const external_runner_entry& entry) noexcept {
+        return entry.weak_.expired() || entry.raw_ == dispatcher;
     });
     g_external_runner_count.store(runners.size(), std::memory_order_release);
 }
@@ -78,15 +85,30 @@ void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
     if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
         return nullptr;
     }
-    const std::lock_guard lock(external_runner_mutex());
-    for (const auto& entry : external_runners()) {
-        if (auto locked = entry.lock()) {
-            if (locked->attached() && locked->io_context().get_executor().running_in_this_thread()) {
-                return locked;
+    std::uint64_t after_seq = 0;
+    for (;;) {
+        std::shared_ptr<worker_dispatcher> candidate;
+        {
+            const std::lock_guard lock(external_runner_mutex());
+            for (const auto& entry : external_runners()) {
+                if (entry.seq_ > after_seq) {
+                    after_seq = entry.seq_;
+                    candidate = entry.weak_.lock();
+                    if (candidate) {
+                        break;
+                    }
+                }
             }
         }
+        if (!candidate) {
+            return nullptr;
+        }
+        if (candidate->attached() && candidate->io_context().get_executor().running_in_this_thread()) {
+            return candidate;
+        }
+        // Destroy candidate outside external_runner_mutex() if the owning
+        // thread released its last shared_ptr concurrently.
     }
-    return nullptr;
 }
 
 class current_worker_guard final {
@@ -140,7 +162,7 @@ worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t c
 }
 
 worker_dispatcher::~worker_dispatcher() {
-    if (external_runner_.load(std::memory_order_acquire)) {
+    if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
         unregister_external_runner(this);
     }
     notify_waiters(idle_waiters_.take_all(), false);
@@ -624,7 +646,7 @@ void worker_dispatcher::detach_context() noexcept {
         }
     }
     detached_timer.reset();
-    if (external_runner_.load(std::memory_order_acquire)) {
+    if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
         unregister_external_runner(this);
     }
     abandon_queued();

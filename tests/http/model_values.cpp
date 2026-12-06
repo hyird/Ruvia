@@ -18,10 +18,8 @@
 #include <variant>
 #include <vector>
 
-#include "ruvia/middleware.h"
 #include "ruvia/model_form.h"
 #include "ruvia/model_json.h"
-#include "worker_task_fixture.h"
 
 namespace {
 RUVIA_MODEL(narrow_values, RUVIA_REQUIRED_FIELD(i8, std::int8_t), RUVIA_REQUIRED_FIELD(u8, std::uint8_t), RUVIA_REQUIRED_FIELD(i16, std::int16_t), RUVIA_REQUIRED_FIELD(u16, std::uint16_t), RUVIA_REQUIRED_FIELD(real, double));

@@ -117,6 +117,13 @@ inline constexpr std::size_t hmac_max_input_size = static_cast<std::size_t>((std
 // Fills bytes from OpenSSL's CSPRNG. Returns false when the generator fails.
 [[nodiscard]] bool fill_random_bytes(mutable_byte_view bytes) noexcept;
 
+// Lowercase hex character width of a CSPRNG token (24 random bytes, 192 bits).
+inline constexpr std::size_t secure_token_size = 48;
+
+// Fills `buffer` with 48 lowercase hex characters from OpenSSL's CSPRNG and
+// returns a view into `buffer`; throws std::runtime_error on CSPRNG failure.
+[[nodiscard]] std::string_view generate_secure_token(std::span<char, secure_token_size> buffer RUVIA_LIFETIMEBOUND);
+
 // Base64(HMAC-SHA256) character width of a signed cookie signature.
 inline constexpr std::size_t cookie_signature_size = 44;
 
@@ -130,7 +137,7 @@ void write_cookie_signature(std::span<char, cookie_signature_size> output, std::
 // Verifies `"<value>.<signature>"` in constant time and returns `<value>`
 // borrowing `signed_value`, or `std::nullopt` on mismatch/malformed input.
 [[nodiscard]] std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, std::string_view signed_value RUVIA_LIFETIMEBOUND);
-std::optional<std::string_view> verify_signed_cookie_value(std::string_view, std::string_view, std::string&&) = delete;
-std::optional<std::string_view> verify_signed_cookie_value(std::string_view, std::string_view, const std::string&&) = delete;
+template <detail::temporary_owning_contiguous_range<char> range_type>
+std::optional<std::string_view> verify_signed_cookie_value(std::string_view, std::string_view, range_type&&) = delete;
 
 }  // namespace ruvia

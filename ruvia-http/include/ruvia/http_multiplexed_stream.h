@@ -133,28 +133,7 @@ class http_received_data_credit;
 
 namespace detail {
 
-// Where escaped credits return. Intrusively, non-atomically reference-counted
-// (credits are worker-affine) so a credit may outlive its connection.
-class http_received_data_target {
-public:
-    http_received_data_target(const http_received_data_target&) = delete;
-    http_received_data_target& operator=(const http_received_data_target&) = delete;
-
-    void retain() noexcept {
-        ++references_;
-    }
-    void release() noexcept;
-    // Returns exactly `bytes` of `stream_id`; must not throw.
-    virtual void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept = 0;
-
-protected:
-    http_received_data_target() noexcept = default;
-    virtual ~http_received_data_target() = default;
-
-private:
-    std::size_t references_{1};
-};
-
+class http_received_data_target;
 struct http_received_data_credit_access;
 
 }  // namespace detail

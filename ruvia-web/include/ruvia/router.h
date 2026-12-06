@@ -206,7 +206,7 @@ public:
     // the handler, as does a request to the path offering no upgrade.
     template <route_modifier... modifiers, typename fn_type = router_stream_handler>
         requires detail::router_callback<fn_type, void, modifiers...>
-    router& websocket(std::string_view path, fn_type&& handler, websocket_route_config config = {}) & {
+    router& websocket(std::string_view path, fn_type&& handler, websocket_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         const std::array<detail::controller_middleware_descriptor, sizeof...(modifiers)> descriptors{detail::make_route_modifier_descriptor<modifiers>()...};
         return add_websocket(path, detail::bind_router_callback<void>(std::forward<fn_type>(handler), detail::route_models<modifiers...>()), std::move(config), descriptors);
     }
@@ -219,7 +219,7 @@ public:
     // context::tunnel().
     template <route_modifier... modifiers, typename fn_type = router_stream_handler>
         requires detail::router_callback<fn_type, void, modifiers...>
-    router& connect(std::string_view authority, fn_type&& handler, http_tunnel_route_config config = {}) & {
+    router& connect(std::string_view authority, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         const std::array<detail::controller_middleware_descriptor, sizeof...(modifiers)> descriptors{detail::make_route_modifier_descriptor<modifiers>()...};
         return add_tunnel({}, authority, detail::bind_router_callback<void>(std::forward<fn_type>(handler), detail::route_models<modifiers...>()), config, descriptors);
     }
@@ -230,7 +230,7 @@ public:
     // accepts its HTTP/1.1 Upgrade (with 101) and implies HTTP Datagrams.
     template <route_modifier... modifiers, typename fn_type = router_stream_handler>
         requires detail::router_callback<fn_type, void, modifiers...>
-    router& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config = {}) & {
+    router& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         const std::array<detail::controller_middleware_descriptor, sizeof...(modifiers)> descriptors{detail::make_route_modifier_descriptor<modifiers>()...};
         return add_tunnel(protocol, path, detail::bind_router_callback<void>(std::forward<fn_type>(handler), detail::route_models<modifiers...>()), config, descriptors);
     }
@@ -255,7 +255,7 @@ public:
     // shut down. Aliases are unique per kind; "default" is what alias-less
     // lookups name.
     // alias names this client's default configuration in this router.
-    router& bind_http_client(std::string_view alias, const http_client& client) &;
+    router& bind_http_client(std::string_view alias, const http_client& client) & RUVIA_LIFETIMEBOUND;
     router& bind_http_client(std::string_view, const http_client&) && = delete;
     router& bind_http_client(std::string_view, const http_client&&) = delete;
     router& bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & RUVIA_LIFETIMEBOUND;
@@ -263,7 +263,7 @@ public:
     // One caller-owned instance per type; the router never destroys it. The
     // lending counterpart of use_worker_state(), whose instance it owns.
     template <typename state_type>
-    router& bind_worker_state(state_type& state) & {
+    router& bind_worker_state(state_type& state) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
     template <typename state_type>

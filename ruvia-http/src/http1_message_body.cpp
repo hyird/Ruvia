@@ -209,7 +209,7 @@ http1_body_decode_result http1_body_decoder::step_known_length(std::string_view 
     if (available.empty()) {
         return need_input_or_incomplete(0, eof);
     }
-    const auto output_length = std::min(available.size(), max_output_bytes);
+    const auto output_length = (std::min)(available.size(), max_output_bytes);
     const auto taken = remaining_ < output_length ? static_cast<std::size_t>(remaining_) : output_length;
     remaining_ -= taken;
     return http1_body_decode_result(taken, decode_output(available.substr(0, taken)));
@@ -220,7 +220,7 @@ http1_body_decode_result http1_body_decoder::step_close_delimited(std::string_vi
         if (available.empty()) {
             return eof ? complete(0) : http1_body_decode_result(0, decode_need_input{});
         }
-        const auto output_length = std::min(available.size(), max_output_bytes);
+        const auto output_length = (std::min)(available.size(), max_output_bytes);
         return http1_body_decode_result(output_length, decode_output(available.substr(0, output_length)));
     }
     std::size_t consumed = 0;
@@ -301,7 +301,7 @@ http1_body_decode_result http1_body_decoder::step_chunked(std::string_view avail
 // delimiter. Returns nothing once both are consumed and framing can continue.
 std::optional<http1_body_decode_result> http1_body_decoder::drain_pending_chunk(std::string_view available, std::size_t& consumed, std::span<char> scratch, bool eof) {
     if (pending_body_bytes_ != 0) {
-        const auto input = available.substr(consumed, std::min(pending_body_bytes_, available.size() - consumed));
+        const auto input = available.substr(consumed, (std::min)(pending_body_bytes_, available.size() - consumed));
         if (!transfer_) {
             // Content was discarded inside this chunk: its remaining data is
             // skipped like the delimiter the chunk decoder already validated.
@@ -344,7 +344,7 @@ std::optional<http1_body_decode_result> http1_body_decoder::drain_pending_chunk(
 
 // The chunk decoder already validated these delimiter bytes.
 void http1_body_decoder::consume_pending_delimiter(std::string_view available, std::size_t& consumed) noexcept {
-    const auto bytes = std::min(pending_delimiter_bytes_, available.size() - consumed);
+    const auto bytes = (std::min)(pending_delimiter_bytes_, available.size() - consumed);
     consumed += bytes;
     pending_delimiter_bytes_ -= bytes;
 }

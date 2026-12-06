@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -8,7 +7,6 @@
 #include <ctime>
 #include <optional>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"

@@ -862,13 +862,13 @@ TEST(Ruvia, http_client_connection_limits_bound_open_and_idle_connections_withou
     config.request_timeout_ = 5s;
     config.connection_limits_ = {.max_open_ = 2, .max_idle_http1_ = 1, .max_idle_multiplexed_ = 0};
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        auto handle = client.ref();
-        EXPECT_EQ(handle.stats().open_connections_, 0U);
+        auto origin_ref = client.ref();
+        EXPECT_EQ(origin_ref.stats().open_connections_, 0U);
         std::optional<std::uint64_t> first_id;
         std::optional<std::uint64_t> second_id;
         ruvia::task_scope held(worker);
         const auto hold = [&](std::optional<std::uint64_t>& id) -> ruvia::task<void> {
-            auto response = co_await handle.get("/hold").send();
+            auto response = co_await origin_ref.get("/hold").send();
             id = response.connection_info().id_;
             (void)co_await response.collect_body();
         };
@@ -877,41 +877,39 @@ TEST(Ruvia, http_client_connection_limits_bound_open_and_idle_connections_withou
         while (peer.held_ != 2) {
             (void)co_await ruvia::sleep_for(worker, 1ms);
         }
-        EXPECT_EQ(handle.stats().open_connections_, 2U);
+        EXPECT_EQ(origin_ref.stats().open_connections_, 2U);
         // max_open_ is reached by two active connections: a third request
         // waits for admission until its acquisition bound.
-        auto waiting = handle.get("/late");
+        auto waiting = origin_ref.get("/late");
         waiting.configure({.timeouts_ = {.acquire_ = 50ms}});
         try {
             (void)co_await std::move(waiting).send();
             ADD_FAILURE() << "admission beyond max_open_ succeeded";
+        } catch (const ruvia::http_client_error& client_error) {
+            EXPECT_EQ(client_error.code(), std::errc::timed_out);
+            EXPECT_FALSE(client_error.request_written());
         } catch (const std::system_error& error) {
-            EXPECT_EQ(error.code(), std::errc::timed_out);
-            const auto* client_error = dynamic_cast<const ruvia::http_client_error*>(&error);
-            EXPECT_NE(client_error, nullptr);
-            if (client_error) {
-                EXPECT_FALSE(client_error->request_written());
-            }
+            ADD_FAILURE() << "expected http_client_error, got system_error: " << error.what();
         }
         peer.release();
         co_await held.join();
         // Beyond max_idle_http1_ the least recently used idle connection closed.
-        for (int attempt = 0; attempt != 1000 && handle.stats().open_connections_ != 1; ++attempt) {
+        for (int attempt = 0; attempt != 1000 && origin_ref.stats().open_connections_ != 1; ++attempt) {
             (void)co_await ruvia::sleep_for(worker, 1ms);
         }
-        EXPECT_EQ(handle.stats().open_connections_, 1U);
-        EXPECT_EQ(handle.stats().idle_connections_, 1U);
-        auto reused = co_await handle.get("/reuse").send();
+        EXPECT_EQ(origin_ref.stats().open_connections_, 1U);
+        EXPECT_EQ(origin_ref.stats().idle_connections_, 1U);
+        auto reused = co_await origin_ref.get("/reuse").send();
         EXPECT_TRUE(reused.connection_info().reused_);
         const auto kept = reused.connection_info().id_;
         EXPECT_TRUE(kept == *first_id || kept == *second_id);
         (void)co_await reused.collect_body();
-        EXPECT_TRUE(handle.close_connection(kept));
-        for (int attempt = 0; attempt != 1000 && handle.stats().open_connections_ != 0; ++attempt) {
+        EXPECT_TRUE(origin_ref.close_connection(kept));
+        for (int attempt = 0; attempt != 1000 && origin_ref.stats().open_connections_ != 0; ++attempt) {
             (void)co_await ruvia::sleep_for(worker, 1ms);
         }
-        EXPECT_EQ(handle.stats().open_connections_, 0U);
-        EXPECT_EQ(handle.stats().idle_connections_, 0U);
+        EXPECT_EQ(origin_ref.stats().open_connections_, 0U);
+        EXPECT_EQ(origin_ref.stats().idle_connections_, 0U);
     });
     ASSERT_EQ(peer.connections_.size(), 2U);
     EXPECT_TRUE(peer.connections_[0].closed_);
@@ -927,10 +925,10 @@ TEST(Ruvia, http_client_reuses_the_most_recently_idle_http1_connection) {
     ruvia::http_client_config config{.base_url_ = base_url};
     config.request_timeout_ = 5s;
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        auto handle = client.ref();
+        auto origin_ref = client.ref();
         ruvia::task_scope held(worker);
         const auto hold = [&]() -> ruvia::task<void> {
-            auto response = co_await handle.get("/hold").send();
+            auto response = co_await origin_ref.get("/hold").send();
             (void)co_await response.collect_body();
         };
         held.spawn(hold());
@@ -940,10 +938,10 @@ TEST(Ruvia, http_client_reuses_the_most_recently_idle_http1_connection) {
         }
         peer.release();
         co_await held.join();
-        for (int attempt = 0; attempt != 1000 && handle.stats().idle_connections_ != 2; ++attempt) {
+        for (int attempt = 0; attempt != 1000 && origin_ref.stats().idle_connections_ != 2; ++attempt) {
             (void)co_await ruvia::sleep_for(worker, 1ms);
         }
-        EXPECT_EQ(handle.stats().idle_connections_, 2U);
+        EXPECT_EQ(origin_ref.stats().idle_connections_, 2U);
         // Each reuse makes its connection the most recently used one, so
         // sequential requests stay on it while the other ages out.
         const auto first = co_await get(client, "/one", {}, true);
@@ -951,7 +949,7 @@ TEST(Ruvia, http_client_reuses_the_most_recently_idle_http1_connection) {
         const auto third = co_await get(client, "/three", {}, true);
         EXPECT_EQ(second, first);
         EXPECT_EQ(third, first);
-        EXPECT_EQ(handle.stats().open_connections_, 2U);
+        EXPECT_EQ(origin_ref.stats().open_connections_, 2U);
     });
     EXPECT_EQ(peer.connections_.size(), 2U);
 }
@@ -1138,7 +1136,7 @@ TEST(Ruvia, http_client_alias_without_a_fixed_origin_routes_each_request_to_its_
         return ip == *ruvia::ip_address::try_parse("127.0.0.1");
     });
     run_client(io, attachment, {&peer, &other_peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        const auto handle = client.ref();
+        const auto origin_ref = client.ref();
         const auto to = [](std::string_view value) {
             ruvia::http_client_request_options options;
             options.authority_.emplace(value);
@@ -1154,23 +1152,23 @@ TEST(Ruvia, http_client_alias_without_a_fixed_origin_routes_each_request_to_its_
         };
         bool rejected = false;
         try {
-            (void)co_await handle.get("/").send();
+            (void)co_await origin_ref.get("/").send();
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
         EXPECT_TRUE(rejected);
-        auto response = co_await handle.get("/direct").configure(to(authority)).send();
+        auto response = co_await origin_ref.get("/direct").configure(to(authority)).send();
         const auto direct = co_await response.collect_body();
         EXPECT_EQ(direct.text(), "/direct");
         // Every dial address passes the validator.
-        const auto rejected_dial = co_await fails_with(std::move(handle.get("/").configure(to("127.0.0.2:" + std::to_string(peer.port())))));
+        const auto rejected_dial = co_await fails_with(std::move(origin_ref.get("/").configure(to("127.0.0.2:" + std::to_string(peer.port())))));
         EXPECT_EQ(rejected_dial, ruvia::make_error_code(ruvia::http_client_errc::resolve_failed));
         // Without a policy a cross-origin redirect is not followed.
-        auto unfollowed = co_await handle.get("/redirect").configure(to(authority)).send();
+        auto unfollowed = co_await origin_ref.get("/redirect").configure(to(authority)).send();
         EXPECT_EQ(unfollowed.status().value(), 302);
         (void)co_await unfollowed.collect_body();
         // An accepted origin is reached through this alias with its authority.
-        auto followed = co_await handle.get("/redirect")
+        auto followed = co_await origin_ref.get("/redirect")
                             .configure(to(authority))
                             .on_redirect([](const ruvia::http_client_redirect_hop&, ruvia::stop_token) -> ruvia::task<bool> {
             co_return true;
@@ -1216,14 +1214,14 @@ TEST(Ruvia, http_client_dial_host_capitalization_preserves_dns_snapshot) {
     routing_peer snapshot_peer(io, nullptr);
     const ruvia::http_client_config config{.base_url_ = "http://alias.example", .dial_host_ = "::ffff:127.0.0.1", .dial_port_ = original_peer.port(), .request_timeout_ = 3s, .versions_ = {.http2_ = false}};
     run_client(io, attachment, {&original_peer, &snapshot_peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        auto handle = client.ref();
+        auto origin_ref = client.ref();
         const std::array snapshot{ruvia::http_client_endpoint_address("127.0.0.1", snapshot_peer.port())};
-        handle.update_dns(snapshot);
+        origin_ref.update_dns(snapshot);
 
         // Dial the differently capitalized spelling before there is a socket to reuse.
         ruvia::http_client_request_options options;
         options.dial_host_ = "::FFFF:127.0.0.1";
-        auto first = co_await handle.get("/first").configure(std::move(options)).send();
+        auto first = co_await origin_ref.get("/first").configure(std::move(options)).send();
         EXPECT_EQ(first.connection_info().remote_.port(), snapshot_peer.port());
         const auto body = co_await first.collect_body();
         EXPECT_EQ(body.text(), "/first");
@@ -1245,13 +1243,13 @@ TEST(Ruvia, http_client_dns_refresh_queries_only_live_routes_and_retires_moved_c
     config.request_timeout_ = 5s;
     config.dns_refresh_interval_ = 30ms;
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        auto handle = client.ref();
+        auto origin_ref = client.ref();
         (void)co_await ruvia::sleep_for(worker, 150ms);
         // No connection, no query.
-        EXPECT_EQ(handle.stats().dns_refreshes_, 0U);
+        EXPECT_EQ(origin_ref.stats().dns_refreshes_, 0U);
         const std::array moved{ruvia::http_client_endpoint_address("127.0.0.2", peer.port())};
-        handle.update_dns(moved);
-        auto first = co_await handle.get("/first").send();
+        origin_ref.update_dns(moved);
+        auto first = co_await origin_ref.get("/first").send();
         EXPECT_EQ(first.connection_info().remote_.address().to_string(), "127.0.0.2");
         (void)co_await first.collect_body();
         // The refresh finds localhost elsewhere and retires the moved connection.
@@ -1259,8 +1257,8 @@ TEST(Ruvia, http_client_dns_refresh_queries_only_live_routes_and_retires_moved_c
             (void)co_await ruvia::sleep_for(worker, 5ms);
         }
         EXPECT_TRUE(peer.connections_[0].closed_);
-        EXPECT_GE(handle.stats().dns_refreshes_, 1U);
-        auto second = co_await handle.get("/second").send();
+        EXPECT_GE(origin_ref.stats().dns_refreshes_, 1U);
+        auto second = co_await origin_ref.get("/second").send();
         EXPECT_NE(second.connection_info().remote_.address().to_string(), "127.0.0.2");
         (void)co_await second.collect_body();
         lookups.join();
@@ -1333,12 +1331,12 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect) 
         ruvia::http_client_config{.alias_ = "second", .base_url_ = second_url},
     };
     run_clients(attachment, {&peer, &second_peer}, configs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        const auto handle = client.ref();
+        const auto origin_ref = client.ref();
         std::vector<std::string> observed_targets;
         std::vector<std::uint16_t> observed_statuses;
 
         // 1) Streaming upload after write + end follows 302 -> GET and reports hop to on_redirect.
-        auto upload_exchange = co_await handle.post("/drain-redirect")
+        auto upload_exchange = co_await origin_ref.post("/drain-redirect")
                                    .on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
             observed_targets.emplace_back(hop.target_url());
             observed_statuses.push_back(hop.status().value());
@@ -1361,14 +1359,14 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect) 
         }
 
         // 2) Early 302 during streaming upload stops the writer and follows redirect.
-        auto early_upload = co_await handle.post("/redirect").upload();
+        auto early_upload = co_await origin_ref.post("/redirect").upload();
         auto early_resp = co_await early_upload.response();
         EXPECT_FALSE(early_upload.body().writable());
         const auto early_body = co_await early_resp.collect_body();
         EXPECT_EQ(early_body.text(), final_target);
 
         // 3) Returning false from on_redirect stops following and returns the 302 response.
-        auto stopped_resp = co_await handle.get("/redirect")
+        auto stopped_resp = co_await origin_ref.get("/redirect")
                                 .on_redirect([](const ruvia::http_client_redirect_hop&) {
             return false;
         }).send();
@@ -1380,7 +1378,7 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect) 
         bool first_hop_recorded = false;
         std::size_t failed_hop_count = 0;
         try {
-            (void)co_await handle.get("/redirect")
+            (void)co_await origin_ref.get("/redirect")
                 .configure({.fresh_connection_ = true})
                 .on_redirect([&](const ruvia::http_client_redirect_hop& hop) {
                 first_hop_recorded = (hop.hop_index() == 0);
@@ -1427,17 +1425,17 @@ TEST(Ruvia, http_client_non_destructive_dns_resolution_preserves_active_connecti
     ruvia::http_client_config config{.base_url_ = base_url};
     config.request_timeout_ = 5s;
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        auto handle = client.ref();
+        auto origin_ref = client.ref();
         const std::array pinned{ruvia::http_client_endpoint_address("127.0.0.2", peer.port())};
-        handle.update_dns(pinned);
+        origin_ref.update_dns(pinned);
 
-        auto first = co_await handle.get("/first").send();
+        auto first = co_await origin_ref.get("/first").send();
         EXPECT_EQ(first.connection_info().remote_.address().to_string(), "127.0.0.2");
         (void)co_await first.collect_body();
 
         // Non-destructive DNS resolution returns sorted, deduplicated addresses
         // without retiring the active 127.0.0.2 connection or changing dns_snapshot().
-        const auto resolved_handle = co_await handle.resolve_dns();
+        const auto resolved_handle = co_await origin_ref.resolve_dns();
         EXPECT_FALSE(resolved_handle.empty());
         EXPECT_TRUE(std::ranges::is_sorted(resolved_handle));
 
@@ -1454,7 +1452,7 @@ TEST(Ruvia, http_client_non_destructive_dns_resolution_preserves_active_connecti
         }
 
         EXPECT_FALSE(peer.connections_[0].closed_);
-        auto second = co_await handle.get("/second").send();
+        auto second = co_await origin_ref.get("/second").send();
         EXPECT_TRUE(second.connection_info().reused_);
         EXPECT_EQ(second.connection_info().remote_.address().to_string(), "127.0.0.2");
         (void)co_await second.collect_body();
@@ -1476,7 +1474,7 @@ TEST(Ruvia, http_client_dns_resolution_keeps_the_tighter_of_relative_and_absolut
         EXPECT_TRUE(lookups.post([released = release.get_future()]() mutable {
             (void)released.wait_for(5s);
         }).accepted());
-        // A far absolute call deadline must not relax the tighter relative handle timeout.
+        // A far absolute call deadline must not relax the tighter relative origin_ref timeout.
         std::optional<std::error_code> failure;
         try {
             (void)co_await client.ref().with_options({.timeout_ = 200ms}).resolve_dns("localhost", {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + 1h)});

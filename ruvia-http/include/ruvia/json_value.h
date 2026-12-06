@@ -369,7 +369,7 @@ private:
     const model::model_path* path_{&root_path_};
 };
 
-[[nodiscard]] bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object) noexcept;
+[[nodiscard]] bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object, std::size_t object_bytes, bool take_owned) noexcept;
 [[nodiscard]] unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field);
 
 class json_wire_sink final {
@@ -591,7 +591,7 @@ protected:
 
     template <typename body_type>
     [[nodiscard]] static model_parse_result<derived_type> parse_token(body_type&& body, model_parse_options options, bool require_object, const char* error_message) {
-        if (!is_complete_json_value(body, options, require_object)) {
+        if (!is_complete_json_value(body, options, require_object, sizeof(derived_type), std::same_as<body_type, std::string>)) {
             return model_parse_result<derived_type>(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
         }
         if constexpr (std::same_as<body_type, std::string>) {
@@ -628,14 +628,12 @@ class json_value final : public detail::json_token_base<json_value, "null"> {
     using base_type = detail::json_token_base<json_value, "null">;
 
 public:
-    enum class kind_type : unsigned char {
-        object,
+    enum class kind_type : std::uint8_t { object,
         array,
         string,
         number,
         boolean,
-        null,
-    };
+        null };
 
     json_value() noexcept :
         base_type(detail::borrowed_model_token_tag{}, "null") {}

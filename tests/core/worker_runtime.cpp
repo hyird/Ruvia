@@ -163,15 +163,15 @@ struct runtime_stop_continuation final {
         }
     };
 
-    explicit runtime_stop_continuation(std::coroutine_handle<> handle) noexcept :
-        handle_(handle) {}
+    explicit runtime_stop_continuation(std::coroutine_handle<> continuation) noexcept :
+        continuation_(continuation) {}
     runtime_stop_continuation(const runtime_stop_continuation&) = delete;
     runtime_stop_continuation& operator=(const runtime_stop_continuation&) = delete;
     ~runtime_stop_continuation() {
-        handle_.destroy();
+        continuation_.destroy();
     }
 
-    const std::coroutine_handle<> handle_;
+    const std::coroutine_handle<> continuation_;
 };
 
 runtime_stop_continuation receive_runtime_stop_result(const ruvia::worker_ref& worker, const int& settled_result, int& delivered_result) {
@@ -192,14 +192,14 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_and_settled_continuation_on_stop
         auto release = release_owner.get_future();
         ruvia::worker_runtime runtime({.queue_capacity_ = 1, .io_policy_ = policy});
         const auto worker = runtime.worker();
-        auto continuation = receive_runtime_stop_result(worker, settled_result, delivered_result);
+        auto stop_coro = receive_runtime_stop_result(worker, settled_result, delivered_result);
         runtime.configure({
             .startup_ =
                 [&] {
-            continuation.handle_.resume();
+            stop_coro.continuation_.resume();
             runtime.mark_ready();
             release.wait();
-            worker.defer_resume(continuation.handle_);
+            worker.defer_resume(stop_coro.continuation_);
             EXPECT_EQ(delivered_result, 0);
         },
             .shutdown_ = [&] {

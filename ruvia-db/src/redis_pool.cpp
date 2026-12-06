@@ -687,8 +687,8 @@ void redis_pool::release_slot(std::size_t slot) noexcept {
 
 void redis_pool::settle_shared_member(shared_member& member, shared_event event) noexcept {
     member.event_ = event;
-    if (auto handle = std::exchange(member.continuation_, {})) {
-        slots_.worker().defer_resume(handle);
+    if (auto continuation = std::exchange(member.continuation_, {})) {
+        slots_.worker().defer_resume(continuation);
     }
 }
 
@@ -1251,7 +1251,7 @@ task<redis_value> redis_connection::read_reply(const operation_deadline& timeout
         auto read_capacity = read_buffer_.size();
         if (config_.max_reply_bytes_.has_value()) {
             const auto unread = reader_->len - reader_->pos;
-            read_capacity = std::min(read_capacity, *config_.max_reply_bytes_ - reply_bytes_ - unread);
+            read_capacity = (std::min)(read_capacity, *config_.max_reply_bytes_ - reply_bytes_ - unread);
         }
         const auto received = co_await transport_.read_some(std::span<char>(read_buffer_.data(), read_capacity), timeout);
         // A cancellation or shutdown closed the connection and released its

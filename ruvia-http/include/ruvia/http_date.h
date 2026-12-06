@@ -2,13 +2,16 @@
 
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <optional>
+#include <ratio>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "ruvia/borrowed_text.h"
 
@@ -43,11 +46,62 @@ inline constexpr std::size_t rfc3339_utc_max_size = 27;
 // Formats a UTC timestamp in RFC 3339 form ("YYYY-MM-DDTHH:MM:SS[.fff[fff]]Z")
 // with 0, 3 or 6 fractional digits into `output` without allocating. Returns
 // std::nullopt when `value` falls outside years 0000..9999 or `precision` is
-// invalid. Coarser sys_time types (seconds, milliseconds) convert implicitly.
+// invalid. Coarser sys_time types are range-checked in their source domain
+// before scaling to microseconds.
 [[nodiscard]] std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output RUVIA_LIFETIMEBOUND, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds) noexcept;
 
 // Owning counterpart of format_rfc3339_utc_to().
 [[nodiscard]] std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds);
+
+namespace detail {
+
+template <typename duration_type>
+[[nodiscard]] constexpr std::optional<std::chrono::sys_time<std::chrono::microseconds>> try_rfc3339_microseconds(std::chrono::sys_time<duration_type> value) noexcept {
+    constexpr auto first_day = std::chrono::sys_days{std::chrono::year{0} / std::chrono::January / 1};
+    constexpr auto end_day = std::chrono::sys_days{std::chrono::year{10000} / std::chrono::January / 1};
+    if constexpr (std::ratio_less_equal_v<typename duration_type::period, std::chrono::days::period>) {
+        // Divide in the source domain rather than multiplying an extreme count.
+        const auto dp = std::chrono::floor<std::chrono::days>(value);
+        if (dp < first_day || dp >= end_day) {
+            return std::nullopt;
+        }
+    } else {
+        using rep = typename duration_type::rep;
+        constexpr auto min_bound = std::chrono::ceil<duration_type>(first_day);
+        constexpr auto max_bound = std::chrono::floor<duration_type>(end_day);
+        if constexpr (std::is_signed_v<rep>) {
+            const auto dp = std::chrono::duration_cast<std::chrono::duration<long double, std::chrono::days::period>>(value.time_since_epoch());
+            if (dp.count() < static_cast<long double>(first_day.time_since_epoch().count()) || dp.count() >= static_cast<long double>(end_day.time_since_epoch().count())) {
+                return std::nullopt;
+            }
+        } else if (value < min_bound || value >= max_bound) {
+            return std::nullopt;
+        }
+    }
+    return std::chrono::floor<std::chrono::microseconds>(value);
+}
+
+}  // namespace detail
+
+template <typename duration_type>
+    requires(!std::same_as<duration_type, std::chrono::microseconds> && std::convertible_to<std::chrono::sys_time<duration_type>, std::chrono::sys_time<std::chrono::microseconds>>)
+[[nodiscard]] inline std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<duration_type> value, std::span<char, rfc3339_utc_max_size> output RUVIA_LIFETIMEBOUND, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds) noexcept {
+    const auto bounded = detail::try_rfc3339_microseconds(value);
+    if (!bounded.has_value()) {
+        return std::nullopt;
+    }
+    return format_rfc3339_utc_to(*bounded, output, precision);
+}
+
+template <typename duration_type>
+    requires(!std::same_as<duration_type, std::chrono::microseconds> && std::convertible_to<std::chrono::sys_time<duration_type>, std::chrono::sys_time<std::chrono::microseconds>>)
+[[nodiscard]] inline std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<duration_type> value, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds) {
+    const auto bounded = detail::try_rfc3339_microseconds(value);
+    if (!bounded.has_value()) {
+        return std::nullopt;
+    }
+    return format_rfc3339_utc(*bounded, precision);
+}
 
 namespace detail {
 

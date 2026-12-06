@@ -1299,7 +1299,7 @@ task<std::pair<result_type, std::uint64_t>> map_db_query_and_count(task<std::pai
     co_return std::pair{mapper(std::move(rows.first)), rows.second};
 }
 
-struct db_sql_parameter_count {
+struct db_sql_parameter_count final {
     std::size_t count_{0};
     bool valid_{true};
 };

@@ -109,13 +109,6 @@ public:
             }
         }
     }
-    // Appends up to 4096 bytes read from the stream to `bytes_value`. A caller
-    // that clears and reuses one string reads without allocating after its
-    // first read.
-    [[nodiscard]] task<bool> read_more(std::string& bytes_value, inbound_buffer_reservation* reservation = nullptr) {
-        return read_more(bytes_value, []() noexcept {}, asio::cancellation_slot{}, reservation);
-    }
-
     // A cancellation emitted on `slot` ends only this transport read and
     // appends nothing, after which `check` may throw to abandon it.
     template <typename check_type>

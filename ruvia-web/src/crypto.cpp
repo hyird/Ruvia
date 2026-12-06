@@ -202,4 +202,13 @@ std::optional<std::string_view> verify_signed_cookie_value(std::string_view secr
     return value;
 }
 
+std::string_view generate_secure_token(std::span<char, secure_token_size> buffer) {
+    std::array<std::byte, secure_token_size / 2> raw{};
+    if (!fill_random_bytes(raw)) {
+        throw std::runtime_error("secure random generation failed");
+    }
+    (void)encode_lower_hex(buffer, raw);
+    return std::string_view(buffer.data(), buffer.size());
+}
+
 }  // namespace ruvia

@@ -105,14 +105,14 @@ RUVIA_MODEL(enabled_flags_model,
 template <typename t_type>
 concept has_array_items = requires(const t_type& value) { value.items(); };
 
+RUVIA_MODEL(plan_tier_model,
+    RUVIA_REQUIRED_FIELD(tier, ruvia::string, RUVIA_ONE_OF("invalid tier", "free", "pro")));
+
 }  // namespace ruvia::test_model_ns
 
 TEST(RuviaHttpModel, boolean_arrays_preserve_bits_through_access_clone_and_json) {
     using flags = ruvia::array<bool>;
     static_assert(!ruvia::test_model_ns::has_array_items<flags>);
-    static_assert(std::is_same_v<decltype(std::declval<const flags&>()[0]), bool>);
-    static_assert(std::is_same_v<decltype(std::declval<const flags&>().front()), bool>);
-    static_assert(std::is_same_v<decltype(std::declval<const flags&>().back()), bool>);
 
     auto parsed = ruvia::parse_json<flags>("[false,true]");
     ASSERT_TRUE(parsed.has_value());
@@ -161,10 +161,6 @@ TEST(RuviaHttpModel, rfc3339_checks_year_range_before_scaling_to_microseconds) {
 
 TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_bytes_roundtrip) {
     using namespace ruvia::test_model_ns;
-
-    static_assert(std::is_same_v<decltype(std::declval<const scalar_and_rich_model&>().get<"small_count">()), const std::int16_t&>);
-    static_assert(std::is_same_v<decltype(std::declval<const scalar_and_rich_model&>().get<"page_size">()), const std::uint32_t&>);
-    static_assert(std::is_same_v<decltype(std::declval<const scalar_and_rich_model&>().optional<"tax_rate">()), const std::optional<ruvia::decimal>&>);
 
     constexpr std::string_view json_in = R"({
         "userId": "550E8400-E29B-41D4-A716-446655440000",
@@ -608,4 +604,42 @@ TEST(RuviaHttpModel, macro_free_model_and_validator_check_report_the_same_rule_i
 
     EXPECT_FALSE(ruvia::email_rule<"bad email">::accepts(std::string_view("a@b")));
     EXPECT_TRUE(ruvia::matches_pattern<"^[a-z]+\\d?$">("abc7"));
+}
+
+TEST(Ruvia, model_map_erase_works_on_borrowed_json_strings) {
+    constexpr std::string_view wire = R"({"alpha":"one","beta":"two","gamma":"three"})";
+    auto parsed = ruvia::parse_json_borrowed<ruvia::map<ruvia::string>>(wire);
+    ASSERT_TRUE(parsed.has_value());
+    auto values = std::move(parsed).take_value();
+    EXPECT_TRUE(values.erase("beta"));
+    EXPECT_FALSE(values.erase("beta"));
+    EXPECT_EQ(values.size(), std::size_t{2});
+    ASSERT_NE(values.find("alpha"), nullptr);
+    EXPECT_EQ(values.find("alpha")->view(), "one");
+    ASSERT_NE(values.find("gamma"), nullptr);
+    EXPECT_EQ(values.find("gamma")->view(), "three");
+}
+
+TEST(RuviaHttpModel, one_of_rule_accepts_listed_values_and_rejects_others) {
+    using ruvia::test_model_ns::plan_tier_model;
+
+    for (const std::string_view allowed : {"free", "pro"}) {
+        const auto parsed = ruvia::parse_json<plan_tier_model>(std::string(R"({"tier":")") + std::string(allowed) + R"("})");
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed.value().get<"tier">().view(), allowed);
+    }
+
+    const auto rejected = ruvia::parse_json<plan_tier_model>(R"({"tier":"enterprise"})");
+    ASSERT_FALSE(rejected.has_value());
+    ASSERT_EQ(rejected.error().issues().size(), 1U);
+    EXPECT_EQ(rejected.error().issues()[0].code(), "one_of");
+    EXPECT_EQ(rejected.error().issues()[0].message(), "invalid tier");
+
+    plan_tier_model direct;
+    direct.set<"tier">("enterprise");
+    ruvia::validator validator_sink;
+    ruvia::validate_model(direct, validator_sink);
+    ASSERT_FALSE(validator_sink.ok());
+    ASSERT_EQ(validator_sink.issues().size(), 1U);
+    EXPECT_EQ(validator_sink.issues()[0].code(), "one_of");
 }

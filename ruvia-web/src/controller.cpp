@@ -202,26 +202,66 @@ void* controller_store::instance(std::size_t slot) const noexcept {
 
 bool add_controller_registrar(controller_registrar registrar_value) {
     auto& state_value = controller_registry();
-    std::lock_guard lock(state_value.mutex_);
-    if (state_value.sealed_) {
-        throw std::logic_error("controller registration is sealed; load every controller module before application::run()");
-    }
-    for (const auto& existing : state_value.registrars_) {
-        if (existing == registrar_value) {
-            return true;
+    for (;;) {
+        std::vector<controller_registrar> grown;
+        bool sealed = false;
+        std::size_t needed_capacity = 0;
+        {
+            std::lock_guard lock(state_value.mutex_);
+            if (state_value.sealed_) {
+                sealed = true;
+            } else {
+                for (const auto& existing : state_value.registrars_) {
+                    if (existing == registrar_value) {
+                        return true;
+                    }
+                }
+                if (state_value.registrars_.size() < state_value.registrars_.capacity()) {
+                    state_value.registrars_.push_back(registrar_value);
+                    return true;
+                }
+                needed_capacity = (std::max)(state_value.registrars_.capacity() * 2U, std::size_t{8});
+            }
+        }
+        if (sealed) {
+            throw std::logic_error("controller registration is sealed; load every controller module before application::run()");
+        }
+        grown.reserve(needed_capacity);
+        std::vector<controller_registrar> retired;
+        {
+            std::lock_guard lock(state_value.mutex_);
+            if (state_value.sealed_) {
+                sealed = true;
+            } else if (state_value.registrars_.capacity() < grown.capacity()) {
+                for (const auto& existing : state_value.registrars_) {
+                    grown.push_back(existing);
+                }
+                retired.swap(state_value.registrars_);
+                state_value.registrars_.swap(grown);
+            }
+        }
+        if (sealed) {
+            throw std::logic_error("controller registration is sealed; load every controller module before application::run()");
         }
     }
-    state_value.registrars_.push_back(registrar_value);
-    return true;
 }
 
 std::vector<controller_registrar> seal_controller_registrars() {
     std::vector<controller_registrar> registrars{};
     auto& state_value = controller_registry();
-    std::lock_guard lock(state_value.mutex_);
-    state_value.sealed_ = true;
-    registrars = state_value.registrars_;
-    return registrars;
+    for (;;) {
+        std::size_t expected = 0;
+        {
+            std::lock_guard lock(state_value.mutex_);
+            if (registrars.capacity() >= state_value.registrars_.size()) {
+                state_value.sealed_ = true;
+                registrars = state_value.registrars_;
+                return registrars;
+            }
+            expected = state_value.registrars_.size();
+        }
+        registrars.reserve(expected);
+    }
 }
 
 }  // namespace detail

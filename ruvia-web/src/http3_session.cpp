@@ -35,7 +35,6 @@
 #include "http_client_pool.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
-#include "ip_address_conversion.h"
 #include "multiplexed_session.h"
 #include "response_coding_policy.h"
 #include "response_file.h"

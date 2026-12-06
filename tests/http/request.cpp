@@ -2334,6 +2334,12 @@ TEST(Ruvia, rfc3339_utc_parses_and_formats_subsecond_precisions) {
     // Out-of-range years and invalid precision enum fail closed.
     EXPECT_FALSE(ruvia::format_rfc3339_utc(*year_zero - microseconds{1}).has_value());
     EXPECT_FALSE(ruvia::format_rfc3339_utc(*year_max + microseconds{1}).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc((sys_seconds::min)()).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc((sys_seconds::max)()).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc_to((sys_seconds::min)(), stack_buf).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc_to((sys_seconds::max)(), stack_buf).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc((sys_days::min)()).has_value());
+    EXPECT_FALSE(ruvia::format_rfc3339_utc((sys_days::max)()).has_value());
     EXPECT_FALSE(ruvia::format_rfc3339_utc(*parsed_us, static_cast<ruvia::rfc3339_subsecond_precision>(9)).has_value());
 
     for (const std::string_view bad : {

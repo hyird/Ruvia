@@ -6,13 +6,13 @@
 
 #include "context_access.h"
 #include "ruvia/context.h"
+#include "ruvia/crypto.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
-#include "secret_encoding.h"
 
 namespace ruvia {
 namespace {
@@ -65,8 +65,8 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) {
             throw http_error({.status_ = ruvia::http_status::forbidden, .code_ = "csrf_token_mismatch", .message_ = "CSRF token missing or invalid"});
         }
     } else if (!has_cookie) {
-        std::array<char, detail::secure_token_size> buffer;
-        const auto token = detail::generate_secure_token(buffer);
+        std::array<char, secure_token_size> buffer;
+        const auto token = generate_secure_token(buffer);
         const auto connection = c.connection();
         const cookie_options options{
             .path_ = "/",

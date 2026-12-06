@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -72,7 +73,9 @@ struct http3_cid_key final {
     [[nodiscard]] static http3_cid_key from(std::span<const std::uint8_t> value) noexcept {
         http3_cid_key key;
         key.size_ = static_cast<std::uint8_t>(value.size() < key.bytes_.size() ? value.size() : key.bytes_.size());
-        std::memcpy(key.bytes_.data(), value.data(), key.size_);
+        if (key.size_ != 0) {
+            std::memcpy(key.bytes_.data(), value.data(), key.size_);
+        }
         return key;
     }
 
@@ -218,9 +221,15 @@ private:
         std::vector<http3_endpoint_registration> endpoints_{};
     };
 
+    struct listener_socket_group final {
+        std::vector<int> fds_{};
+        bool initializing_{false};
+    };
+
     std::vector<std::unique_ptr<slot>> slots_;
     std::mutex bind_mutex_;
-    std::vector<std::vector<int>> listener_sockets_;
+    std::condition_variable bind_cv_;
+    std::vector<listener_socket_group> listener_sockets_;
 };
 
 // Where one worker's HTTP/3 endpoints sit among the application's workers:

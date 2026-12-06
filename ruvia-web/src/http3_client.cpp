@@ -27,8 +27,8 @@
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "inline_storage.h"
-#include "ip_address_conversion.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/client_tls.h"
@@ -81,6 +81,9 @@ void require_accepted(http_submit_status status) {
     }
 }
 void require_accepted(http_finish_status status) {
+    if (status == http_finish_status::invalid_message) {
+        throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
+    }
     if (status != http_finish_status::accepted) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
     }
@@ -956,7 +959,7 @@ public:
         if (!slot.has_value()) {
             throw_http_client_wait_failure(slot.status(), "HTTP/3 connection admission");
         }
-        struct lease {
+        struct lease final {
             pool_lease_scheduler& slots_;
             std::size_t slot_;
             ~lease() {
@@ -1018,7 +1021,7 @@ public:
         early_started_ = false;
         early_rejected_ = false;
         connecting_stream_ = &item;
-        struct connecting_guard {
+        struct connecting_guard final {
             stream*& value_;
             ~connecting_guard() {
                 value_ = nullptr;
@@ -1170,7 +1173,7 @@ public:
     // acknowledgement, because the peer may stop the request only after
     // processing the bytes (RFC 9114 §4.1.2). False when the stream stopped
     // first; the rest of `bytes` was never sent.
-    task<bool> send_body(stream& item, std::string_view bytes) {
+    task<bool> send_body(stream& item, std::string_view bytes, bool upload = false) {
         const auto stopped = [&item]() noexcept {
             return item.retry_ || item.write_stopped_ || (item.response_.output() && item.response_.output()->stopped_);
         };
@@ -1183,7 +1186,14 @@ public:
                 co_return false;
             }
             const auto sent = quic_->http3().submit_data(*item.id_, bytes);
-            if (sent.status_ == http_data_submit_status::closed || sent.status_ == http_data_submit_status::invalid_message) {
+            if (sent.status_ == http_data_submit_status::invalid_message) {
+                throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
+            }
+            if (sent.status_ == http_data_submit_status::closed) {
+                if (!upload && item.done_) {
+                    item.timer_.write_deadline_.reset();
+                    co_return false;
+                }
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
             }
             // backpressured keeps the unconsumed suffix until acknowledgements
@@ -1216,6 +1226,13 @@ public:
             outstanding = remaining;
         }
         item.timer_.write_deadline_.reset();
+        co_return true;
+    }
+    task<bool> finish_upload(stream& item, const http_client_request_storage& request) {
+        const inline_http_header_views trailers(request.upload() != nullptr ? std::span<const http_header>(request.upload()->trailers_) : std::span<const http_header>{});
+        require_accepted(quic_->http3().finish_request(*item.id_, trailers.view()));
+        item.request_end_submitted_ = true;
+        co_await flush_stream(item);
         co_return true;
     }
 
@@ -1521,7 +1538,8 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const oper
             }
         } adapter{race, *sequence, retained, host, bound, stop, response};
 
-        co_await race.scheduler_.state().run(adapter);
+        auto race_state = race.scheduler_.state();
+        co_await race_state.run(adapter);
     } catch (...) {
         failure = std::current_exception();
         race.scheduler_.winner().reset();
@@ -1699,7 +1717,7 @@ void http3_client_connection::abandon(http_client_response_state& response, bool
         }
     }
 }
-void http3_client_connection::release_data(http_client_response_state& response) noexcept {
+void http3_client_connection::release_response_credit(http_client_response_state& response) noexcept {
     if (session_) {
         session_->release(response);
     } else {
@@ -1849,8 +1867,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                 response.note_alt_svc_request_start();
                 co_await self.flush_stream(item);
                 if (!request.body().empty()) {
-                    (void)co_await self.send_body(item, request.body());
-                    if (!item.retry_ && !item.write_stopped_) {
+                    if (co_await self.send_body(item, request.body()) && !item.retry_ && !item.write_stopped_) {
                         require_accepted(self.quic_->http3().finish_request(*item.id_));
                         item.request_end_submitted_ = true;
                         co_await self.flush_stream(item);
@@ -1863,16 +1880,12 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                     }, [&] {
                         self.check(item);
                         return false;
-                    }, []() noexcept {
-                        return true;
+                    }, [&]() noexcept {
+                        return request.is_tunnel() || self.quic_->http3().release_request_content(*item.id_) != http_request_content_release_status::closed;
                     }, [&](std::string_view chunk) {
-                        return self.send_body(item, chunk);
-                    }, [&]() -> task<bool> {
-                        const inline_http_header_views trailers(request.upload() != nullptr ? std::span<const http_header>(request.upload()->trailers_) : std::span<const http_header>{});
-                        require_accepted(self.quic_->http3().finish_request(*item.id_, trailers.view()));
-                        item.request_end_submitted_ = true;
-                        co_await self.flush_stream(item);
-                        co_return true;
+                        return self.send_body(item, chunk, true);
+                    }, [&]() {
+                        return self.finish_upload(item, request);
                     });
                     if (request.upload() != nullptr && request.upload()->abandoned_ && !output->ended_ && item.id_.has_value()) {
                         // Only the sending half ends; the response keeps
@@ -1957,7 +1970,7 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
         throw std::logic_error("HTTP/3 path migration is already active");
     }
     self.migrating_ = true;
-    struct migration_guard {
+    struct migration_guard final {
         session& owner_;
         ~migration_guard() {
             owner_.migrating_ = false;
@@ -1982,10 +1995,14 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
         }
     };
     check();
+    const auto parsed_address = try_parse_asio_ip_address(local_address);
+    if (!parsed_address) {
+        throw http_client_error(make_error_code(http_client_errc::connect_failed), "invalid HTTP/3 migration local IP address");
+    }
     auto replacement = std::make_unique<asio::ip::udp::socket>(self.pool_.io_context());
     asio::ip::udp::endpoint local;
     try {
-        const asio::ip::udp::endpoint requested(asio::ip::make_address(local_address), port);
+        const asio::ip::udp::endpoint requested(*parsed_address, port);
         if (requested.protocol() != self.remote_.protocol()) {
             throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration address family mismatch");
         }

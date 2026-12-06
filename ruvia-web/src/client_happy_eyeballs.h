@@ -141,7 +141,7 @@ struct happy_eyeballs_race_state final {
     //   external_cancelled() const noexcept -> bool
     //   on_external_cancel() noexcept
     template <typename adapter_type>
-    [[nodiscard]] task<void> run(adapter_type& adapter, std::chrono::milliseconds minimum_delay = {}) {
+    [[nodiscard]] task<void> run(adapter_type& adapter, std::chrono::milliseconds minimum_delay = {}) & {
         using clock = std::chrono::steady_clock;
         std::optional<clock::time_point> earliest_launch;
         const auto on_cancel = [&adapter]() noexcept {
@@ -202,6 +202,9 @@ struct happy_eyeballs_race_state final {
             co_await changed_.wait();
         }
     }
+
+    template <typename adapter_type>
+    task<void> run(adapter_type&, std::chrono::milliseconds = {}) && = delete;
 };
 
 // Owning Happy Eyeballs race scheduler for transports (such as HTTP/3) that

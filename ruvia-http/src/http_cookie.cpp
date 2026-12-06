@@ -27,6 +27,8 @@
 
 namespace ruvia::detail {
 
+namespace {
+
 // RFC 6265bis section 5.6 storage limits. The sender rejects anything the
 // receiving parser would truncate or drop, so set_cookie can find and replace
 // cookies it emitted earlier by re-parsing them.
@@ -135,6 +137,7 @@ inline void validate_cookie(std::string_view name, std::string_view value, const
     }
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {

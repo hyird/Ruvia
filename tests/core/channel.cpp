@@ -280,7 +280,7 @@ ruvia::task<void> verify_retired_payload_receive(ruvia::channel_receiver<buffere
 }
 
 bool test_retired_receiver_storage_is_released() {
-    enum class cold_operation_retirement { absent,
+    enum class cold_operation_retirement : std::uint8_t { absent,
         discarded,
         completed };
     bool success = true;
@@ -936,7 +936,7 @@ ruvia::task<void> verify_send_wait_expires_before_capacity_is_released(ruvia::wo
     }
 }
 
-enum class send_wait_release_order { stop_before_release,
+enum class send_wait_release_order : std::uint8_t { stop_before_release,
     deadline_before_release,
     stop_after_release };
 

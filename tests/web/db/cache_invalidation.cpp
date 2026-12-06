@@ -322,21 +322,21 @@ private:
 };
 
 // Every read names the same cache id; each result shape stores its own entry.
-ruvia::task<std::string> read_one(const ruvia::db_executor& handle) {
-    const auto row = co_await handle.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_first();
+ruvia::task<std::string> read_one(const ruvia::db_executor& executor) {
+    const auto row = co_await executor.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
 }
 
-ruvia::task<bool> read_exists(const ruvia::db_executor& handle) {
-    co_return co_await handle.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_exists();
+ruvia::task<bool> read_exists(const ruvia::db_executor& executor) {
+    return executor.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_exists();
 }
 
-ruvia::task<std::uint64_t> read_count(const ruvia::db_executor& handle) {
-    co_return co_await handle.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_count();
+ruvia::task<std::uint64_t> read_count(const ruvia::db_executor& executor) {
+    return executor.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_count();
 }
 
-ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor& handle, std::string_view id = cache_id) {
-    const auto rows = co_await handle.repository<record>().query_builder().cache({.id_ = id, .duration_ = cache_lifetime}).get_many();
+ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor& executor, std::string_view id = cache_id) {
+    const auto rows = co_await executor.repository<record>().query_builder().cache({.id_ = id, .duration_ = cache_lifetime}).get_many();
     std::vector<std::string> values{};
     for (std::size_t index = 0; index < rows.size(); ++index) {
         values.emplace_back(std::string_view(rows[index].get<"v">()));
@@ -344,8 +344,8 @@ ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor& handle
     co_return values;
 }
 
-ruvia::task<std::string> read_sql_cached(const ruvia::db_executor& handle, std::string_view parameter) {
-    auto query = handle.repository<record>().query_builder();
+ruvia::task<std::string> read_sql_cached(const ruvia::db_executor& executor, std::string_view parameter) {
+    auto query = executor.repository<record>().query_builder();
     query.where(record::column<"v">() == parameter).cache({.duration_ = cache_lifetime});
     const auto row = co_await query.get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
@@ -363,18 +363,18 @@ struct read_outcome final {
     bool done_{false};
 };
 
-ruvia::task<void> read_sql_into(ruvia::db_executor handle, std::string_view parameter, read_outcome& outcome) {
+ruvia::task<void> read_sql_into(ruvia::db_executor executor, std::string_view parameter, read_outcome& outcome) {
     try {
-        outcome.value_ = co_await read_sql_cached(handle, parameter);
+        outcome.value_ = co_await read_sql_cached(executor, parameter);
     } catch (const ruvia::db_error& error) {
         outcome.error_ = error.code();
     }
     outcome.done_ = true;
 }
 
-ruvia::task<void> read_many_into(ruvia::db_executor handle, read_outcome& outcome) {
+ruvia::task<void> read_many_into(ruvia::db_executor executor, read_outcome& outcome) {
     try {
-        const auto values = co_await read_many(handle);
+        const auto values = co_await read_many(executor);
         outcome.value_ = values.empty() ? std::string("missing") : values.front();
     } catch (const ruvia::db_error& error) {
         outcome.error_ = error.code();
@@ -468,26 +468,26 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
             ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
             try {
                 co_await database.connect();
-                const auto handle = database.db();
+                const auto executor = database.db();
                 // First reads come from the database and fill the cache.
                 const std::vector<std::string> many({std::string("one"), std::string("two"), std::string("three")});
-                EXPECT_TRUE(co_await read_many(handle) == many);
-                EXPECT_EQ(co_await read_one(handle), std::string("alpha"));
-                EXPECT_TRUE(co_await read_exists(handle));
-                EXPECT_EQ(co_await read_count(handle), std::uint64_t{3});
+                EXPECT_TRUE(co_await read_many(executor) == many);
+                EXPECT_EQ(co_await read_one(executor), std::string("alpha"));
+                EXPECT_TRUE(co_await read_exists(executor));
+                EXPECT_EQ(co_await read_count(executor), std::uint64_t{3});
                 EXPECT_TRUE(redis_peer.key_count() != 0);
                 // Repeated reads are served from the cache; every decoded row
                 // resolves its column through the result's shared names.
-                EXPECT_TRUE(co_await read_many(handle) == many);
-                EXPECT_EQ(co_await read_one(handle), std::string("alpha"));
-                EXPECT_TRUE(co_await read_exists(handle));
-                EXPECT_EQ(co_await read_count(handle), std::uint64_t{3});
-                auto raw_query = handle.repository<record>().query_builder();
+                EXPECT_TRUE(co_await read_many(executor) == many);
+                EXPECT_EQ(co_await read_one(executor), std::string("alpha"));
+                EXPECT_TRUE(co_await read_exists(executor));
+                EXPECT_EQ(co_await read_count(executor), std::uint64_t{3});
+                auto raw_query = executor.repository<record>().query_builder();
                 raw_query.cache({.id_ = cache_id, .duration_ = cache_lifetime});
                 auto cached_rows = co_await raw_query.get_raw_many();
                 auto moved_rows = std::move(cached_rows);
                 // Subsequent Redis reads must not invalidate an earlier result.
-                EXPECT_TRUE(co_await read_many(handle) == many);
+                EXPECT_TRUE(co_await read_many(executor) == many);
                 EXPECT_EQ(moved_rows.size(), many.size());
                 for (std::size_t index = 0; index < many.size(); ++index) {
                     EXPECT_TRUE(moved_rows[index].find("v").value_->value() == many[index]);
@@ -496,27 +496,27 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
                 // entry: it reads the database instead of the "one" result.
                 constexpr std::string_view suffixed_id = "item-one";
                 const std::vector<std::string> gamma({std::string("gamma")});
-                EXPECT_TRUE(co_await read_many(handle, suffixed_id) == gamma);
+                EXPECT_TRUE(co_await read_many(executor, suffixed_id) == gamma);
                 // Removing the caller's id drops every result shape cached under
                 // it and leaves the independent id's entry alone.
-                co_await handle.query_result_cache().remove(cache_id);
+                co_await executor.query_result_cache().remove(cache_id);
                 EXPECT_EQ(redis_peer.key_count(), std::size_t{1});
-                EXPECT_EQ(co_await read_one(handle), std::string("beta"));
-                EXPECT_TRUE(!(co_await read_exists(handle)));
-                EXPECT_EQ(co_await read_count(handle), std::uint64_t{5});
-                EXPECT_TRUE(co_await read_many(handle, suffixed_id) == gamma);
+                EXPECT_EQ(co_await read_one(executor), std::string("beta"));
+                EXPECT_TRUE(!(co_await read_exists(executor)));
+                EXPECT_EQ(co_await read_count(executor), std::uint64_t{5});
+                EXPECT_TRUE(co_await read_many(executor, suffixed_id) == gamma);
                 // A multi-id removal drops every shape for each id.
-                co_await handle.query_result_cache().remove(cache_id, suffixed_id);
+                co_await executor.query_result_cache().remove(cache_id, suffixed_id);
                 EXPECT_EQ(redis_peer.key_count(), std::size_t{0});
-                EXPECT_TRUE(co_await read_many(handle, suffixed_id) == std::vector<std::string>({std::string("delta")}));
+                EXPECT_TRUE(co_await read_many(executor, suffixed_id) == std::vector<std::string>({std::string("delta")}));
                 // Clear uses the same cached namespace prefix without touching
                 // an unrelated Redis key.
                 (void)co_await store.set("outside-cache", "keep");
-                co_await handle.query_result_cache().clear();
+                co_await executor.query_result_cache().clear();
                 EXPECT_EQ(redis_peer.key_count(), std::size_t{1});
                 const auto outside = co_await store.get("outside-cache");
                 EXPECT_TRUE(outside.has_value() && *outside == "keep");
-                EXPECT_TRUE(co_await read_many(handle, suffixed_id) == std::vector<std::string>({std::string("epsilon")}));
+                EXPECT_TRUE(co_await read_many(executor, suffixed_id) == std::vector<std::string>({std::string("epsilon")}));
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -554,14 +554,14 @@ TEST(Ruvia, db_query_result_cache_distinguishes_sql_parameter_values) {
             ruvia::db_client database(attachment.loop(), database_peer.config(), redis.redis(), ruvia::db_cache_config{});
             try {
                 co_await database.connect();
-                const auto handle = database.db();
+                const auto executor = database.db();
                 const std::string large_parameter(8192, 'x');
                 std::string different_parameter(large_parameter);
                 different_parameter.back() = 'y';
-                EXPECT_EQ(co_await read_sql_cached(handle, large_parameter), std::string("first"));
-                EXPECT_EQ(co_await read_sql_cached(handle, large_parameter), std::string("first"));
-                EXPECT_EQ(co_await read_sql_cached(handle, different_parameter), std::string("second"));
-                EXPECT_EQ(co_await read_sql_cached(handle, large_parameter), std::string("first"));
+                EXPECT_EQ(co_await read_sql_cached(executor, large_parameter), std::string("first"));
+                EXPECT_EQ(co_await read_sql_cached(executor, large_parameter), std::string("first"));
+                EXPECT_EQ(co_await read_sql_cached(executor, different_parameter), std::string("second"));
+                EXPECT_EQ(co_await read_sql_cached(executor, large_parameter), std::string("first"));
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -756,12 +756,12 @@ TEST(Ruvia, db_query_result_cache_skips_entries_beyond_the_redis_reply_limit) {
     const std::string larger(513, 'y');
     peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string(large)})}, {.rows_ = std::vector<std::string>({std::string(larger)})}, {.rows_ = std::vector<std::string>({std::string("small")})}}));
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor&) -> ruvia::task<void> {
-        const auto handle = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        EXPECT_EQ(co_await read_sql_cached(handle, "large"), large);
+        const auto executor = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        EXPECT_EQ(co_await read_sql_cached(executor, "large"), large);
         EXPECT_EQ(redis_peer.key_count(), std::size_t{0});
-        EXPECT_EQ(co_await read_sql_cached(handle, "large"), larger);
-        EXPECT_EQ(co_await read_sql_cached(handle, "small"), std::string("small"));
-        EXPECT_EQ(co_await read_sql_cached(handle, "small"), std::string("small"));
+        EXPECT_EQ(co_await read_sql_cached(executor, "large"), larger);
+        EXPECT_EQ(co_await read_sql_cached(executor, "small"), std::string("small"));
+        EXPECT_EQ(co_await read_sql_cached(executor, "small"), std::string("small"));
         EXPECT_EQ(redis_peer.key_count(), std::size_t{1});
     };
     query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario, std::size_t{256});
@@ -775,8 +775,8 @@ TEST(Ruvia, db_query_result_cache_expires_without_renewing_a_hit) {
         {{.rows_ = {original, "", ""}, .null_rows_ = {false, true, false}, .command_ = "SELECT 3"},
             {.rows_ = {"fresh"}}});
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor&) -> ruvia::task<void> {
-        const auto handle = database.db();
-        auto query = handle.repository<record>().query_builder();
+        const auto executor = database.db();
+        auto query = executor.repository<record>().query_builder();
         query.cache({.id_ = cache_id, .duration_ = cache_lifetime});
         const auto first = co_await query.get_raw_many();
         EXPECT_EQ(first.size(), std::size_t{3});
@@ -823,10 +823,10 @@ TEST(Ruvia, db_query_result_cache_coalesces_concurrent_misses_of_one_key) {
     peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")}), .deferred_ = true}}));
     std::array<query_cache_test::read_outcome, 3> outcomes;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
-        const auto handle = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
         ruvia::task_scope readers(database.worker());
         for (auto& outcome : outcomes) {
-            readers.spawn(query_cache_test::read_sql_into(handle, "same", outcome));
+            readers.spawn(query_cache_test::read_sql_into(executor, "same", outcome));
         }
         co_await query_cache_test::wait_until(database.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
@@ -856,11 +856,11 @@ TEST(Ruvia, db_query_result_cache_waiter_takes_over_from_a_cancelled_leader) {
     query_cache_test::read_outcome leader;
     query_cache_test::read_outcome waiter;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
-        const auto handle = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
         ruvia::stop_source stop;
         ruvia::task_scope readers(database.worker());
-        readers.spawn(query_cache_test::read_sql_into(handle.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}), "same", leader));
-        readers.spawn(query_cache_test::read_sql_into(handle, "same", waiter));
+        readers.spawn(query_cache_test::read_sql_into(executor.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}), "same", leader));
+        readers.spawn(query_cache_test::read_sql_into(executor, "same", waiter));
         co_await query_cache_test::wait_until(database.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
         });
@@ -890,10 +890,10 @@ TEST(Ruvia, db_query_result_cache_waiter_is_bounded_by_its_own_timeout) {
     query_cache_test::read_outcome waiter;
     bool waiter_finished_first = false;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor&) -> ruvia::task<void> {
-        const auto handle = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
         ruvia::task_scope readers(database.worker());
-        readers.spawn(query_cache_test::read_sql_into(handle, "same", leader));
-        readers.spawn(query_cache_test::read_sql_into(handle.with_options({.timeout_ = std::chrono::milliseconds(100)}), "same", waiter));
+        readers.spawn(query_cache_test::read_sql_into(executor, "same", leader));
+        readers.spawn(query_cache_test::read_sql_into(executor.with_options({.timeout_ = std::chrono::milliseconds(100)}), "same", waiter));
         co_await query_cache_test::wait_until(database.worker(), [&] {
             return waiter.done_;
         });
@@ -919,19 +919,19 @@ TEST(Ruvia, db_query_result_cache_remove_detaches_inflight_fills) {
     query_cache_test::read_outcome before;
     query_cache_test::read_outcome after;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
-        const auto handle = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = database.db().with_options({.timeout_ = std::chrono::seconds(5)});
         ruvia::task_scope readers(database.worker());
-        readers.spawn(query_cache_test::read_many_into(handle, before));
+        readers.spawn(query_cache_test::read_many_into(executor, before));
         co_await query_cache_test::wait_until(database.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
         });
-        co_await handle.query_result_cache().remove(cache_id);
-        readers.spawn(query_cache_test::read_many_into(handle, after));
+        co_await executor.query_result_cache().remove(cache_id);
+        readers.spawn(query_cache_test::read_many_into(executor, after));
         (void)co_await store.get("barrier");
         database_peer.release_replies();
         co_await readers.join();
         // A third read must hit "fresh", proving the detached "stale" fill did not overwrite Redis.
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("fresh")}));
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({std::string("fresh")}));
     };
     query_cache_test::run_with_query_cache(redis_peer, database_peer.config(), scenario);
     EXPECT_TRUE(!before.error_.has_value());
@@ -1028,29 +1028,29 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
 
     ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
     ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         const std::vector<std::string> first_rows({std::string("first"), std::string("second")});
-        EXPECT_EQ(co_await read_many(handle), first_rows);
+        EXPECT_EQ(co_await read_many(executor), first_rows);
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{1});
         EXPECT_EQ(store->set_count_, std::size_t{1});
 
         // Second read is served from the custom store without touching the database.
-        EXPECT_EQ(co_await read_many(handle), first_rows);
+        EXPECT_EQ(co_await read_many(executor), first_rows);
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{1});
 
         // remove() invalidates the id in the custom store.
-        co_await handle.query_result_cache().remove(cache_id);
+        co_await executor.query_result_cache().remove(cache_id);
         EXPECT_EQ(store->remove_count_, std::size_t{1});
         EXPECT_TRUE(store->entries_.empty());
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("after-remove")}));
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({std::string("after-remove")}));
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
 
         // clear() invokes clear_prefix() on the custom store.
         // The third execution of read_many reuses the prepared statement cached on its second run.
-        co_await handle.query_result_cache().clear();
+        co_await executor.query_result_cache().clear();
         EXPECT_EQ(store->clear_count_, std::size_t{1});
         EXPECT_TRUE(store->entries_.empty());
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({std::string("after-clear")}));
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({std::string("after-clear")}));
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
 
         // Concurrent misses coalesce into one database query through the map-backed fills_ table.
@@ -1058,7 +1058,7 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         std::array<query_cache_test::read_outcome, 3> outcomes;
         ruvia::task_scope readers(connected.worker());
         for (auto& outcome : outcomes) {
-            readers.spawn(query_cache_test::read_sql_into(handle, "coalesce-key", outcome));
+            readers.spawn(query_cache_test::read_sql_into(executor, "coalesce-key", outcome));
         }
         co_await query_cache_test::wait_until(connected.worker(), [&] {
             return store->get_count_ >= gets_before + 3 && database_peer.postgres_parses().size() == 3;
@@ -1075,9 +1075,9 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         // Second read_sql_cached prepares the statement (parse #4); third reuses it.
         store->set_max_entry_bytes(std::size_t{64});
         const auto sets_before = store->set_count_;
-        EXPECT_EQ(co_await read_sql_cached(handle, "oversized"), std::string(128, 'z'));
+        EXPECT_EQ(co_await read_sql_cached(executor, "oversized"), std::string(128, 'z'));
         EXPECT_EQ(store->set_count_, sets_before);
-        EXPECT_EQ(co_await read_sql_cached(handle, "oversized"), "uncached-again");
+        EXPECT_EQ(co_await read_sql_cached(executor, "oversized"), "uncached-again");
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{4});
     });
 }
@@ -1092,7 +1092,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
         auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
         ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
         ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
-            const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
             ruvia::stop_source release_write;
             bool writing = false;
             auto hold_write = [&]() -> ruvia::task<void> {
@@ -1104,21 +1104,21 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
             auto invalidate = [&]() -> ruvia::task<void> {
                 invalidating = true;
                 if (clear) {
-                    co_await handle.query_result_cache().clear();
+                    co_await executor.query_result_cache().clear();
                 } else {
-                    co_await handle.query_result_cache().remove(cache_id);
+                    co_await executor.query_result_cache().remove(cache_id);
                 }
             };
             query_cache_test::read_outcome before;
             query_cache_test::read_outcome waiter;
             ruvia::task_scope work(connected.worker());
-            work.spawn(query_cache_test::read_many_into(handle, before));
+            work.spawn(query_cache_test::read_many_into(executor, before));
             if (clear) {
                 co_await query_cache_test::wait_until(connected.worker(), [&] {
                     return database_peer.postgres_parses().size() == 1;
                 });
                 const auto gets_before = store->get_count_;
-                work.spawn(query_cache_test::read_many_into(handle, waiter));
+                work.spawn(query_cache_test::read_many_into(executor, waiter));
                 co_await query_cache_test::wait_until(connected.worker(), [&] {
                     return store->get_count_ > gets_before;
                 });
@@ -1140,8 +1140,8 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
             release_write.request_stop();
             co_await work.join();
             EXPECT_EQ(before.value_, "stale");
-            EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({"fresh"}));
-            EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({"fresh"}));
+            EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"fresh"}));
+            EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"fresh"}));
         });
     }
 }
@@ -1154,19 +1154,19 @@ TEST(Ruvia, db_query_result_cache_discarded_invalidation_leaves_existing_fill_in
     auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
     ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
     ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         query_cache_test::read_outcome before;
         ruvia::task_scope work(connected.worker());
-        work.spawn(query_cache_test::read_many_into(handle, before));
+        work.spawn(query_cache_test::read_many_into(executor, before));
         co_await query_cache_test::wait_until(connected.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
         });
-        (void)handle.query_result_cache().remove(cache_id);
-        (void)handle.query_result_cache().clear();
+        (void)executor.query_result_cache().remove(cache_id);
+        (void)executor.query_result_cache().clear();
         database_peer.release_replies();
         co_await work.join();
         EXPECT_EQ(before.value_, "first");
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({"first"}));
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"first"}));
     });
 }
 
@@ -1178,13 +1178,13 @@ TEST(Ruvia, db_query_result_cache_custom_store_hit_honors_cancellation) {
     auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
     ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
     ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({"first"}));
+        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"first"}));
         ruvia::stop_source stop;
         stop.request_stop();
         query_cache_test::read_outcome cancelled;
-        co_await query_cache_test::read_many_into(handle.with_options({.stop_token_ = stop.token()}), cancelled);
+        co_await query_cache_test::read_many_into(executor.with_options({.stop_token_ = stop.token()}), cancelled);
         EXPECT_EQ(cancelled.error_, ruvia::backend_error_code::cancelled);
-        EXPECT_EQ(co_await read_many(handle), std::vector<std::string>({"first"}));
+        EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"first"}));
     });
 }

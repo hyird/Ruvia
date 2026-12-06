@@ -8,7 +8,6 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string_view>
 #include <tl/expected.hpp>
 #include <type_traits>

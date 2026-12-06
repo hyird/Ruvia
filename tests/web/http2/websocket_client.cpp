@@ -71,7 +71,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
         std::string wire;
         for (;;) {
             while (!outbound.empty()) {
-                const auto count = std::min<std::size_t>(outbound.size(), 16384);
+                const auto count = (std::min<std::size_t>)(outbound.size(), 16384);
                 const auto result_value = connection.submit_data(1, std::string_view(outbound.data(), count), ruvia::http2_end_stream::keep_open, count);
                 EXPECT_TRUE(result_value.status_ == ruvia::http_data_submit_status::complete || result_value.status_ == ruvia::http_data_submit_status::backpressured);
                 outbound.erase(0, result_value.consumed_bytes_);
@@ -217,7 +217,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
     }
 }
 
-enum class closing_peer { clean_release,
+enum class closing_peer : std::uint8_t { clean_release,
     no_close,
     no_close_after_end,
     cancel_after_close,
@@ -386,7 +386,7 @@ void exercise_closing_peer(closing_peer behavior) {
     }
 }
 
-enum class handshake_end { close_on_data,
+enum class handshake_end : std::uint8_t { close_on_data,
     close_without_end_stream,
     end_on_headers };
 

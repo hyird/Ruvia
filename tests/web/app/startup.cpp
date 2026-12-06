@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <future>
 #include <memory>
@@ -31,7 +32,7 @@ namespace startup_test {
 
 using namespace std::chrono_literals;
 
-enum class startup_outcome { fail,
+enum class startup_outcome : std::uint8_t { fail,
     stop_during_worker_startup,
     stop_in_hook,
     stop_from_caller,

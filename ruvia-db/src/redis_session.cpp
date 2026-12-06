@@ -66,9 +66,13 @@ void validate_redis_session_ttl(std::chrono::seconds ttl) {
     if (ttl.count() <= 0) {
         throw std::invalid_argument("session TTL must be greater than zero");
     }
-    if (ttl > std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max())) {
+    if (ttl > std::chrono::duration_cast<std::chrono::seconds>((std::chrono::milliseconds::max)())) {
         throw std::invalid_argument("session TTL must be representable in milliseconds");
     }
+}
+
+[[nodiscard]] task<std::optional<std::string>> make_empty_session_payload() {
+    co_return std::nullopt;
 }
 
 template <class prefix_type>
@@ -80,13 +84,10 @@ public:
 
     task<std::optional<std::string>> load(std::string session_id, operation_options options) override {
         if (!session_cookie_policy::is_valid_id(session_id)) {
-            co_return std::nullopt;
+            return make_empty_session_payload();
         }
-        auto get_task = [&] {
-            const session_key key(key_prefix_, session_id);
-            return redis_.with_options(std::move(options)).get(key.view());
-        }();
-        co_return co_await std::move(get_task);
+        const session_key key(key_prefix_, session_id);
+        return redis_.with_options(std::move(options)).get(key.view());
     }
 
     task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {

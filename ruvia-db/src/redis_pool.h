@@ -102,7 +102,7 @@ private:
 
 using redis_definition_type = named_capability_definition<redis_config_storage>;
 
-struct redis_reader_deleter {
+struct redis_reader_deleter final {
     void operator()(redisReader* reader) const noexcept;
 };
 

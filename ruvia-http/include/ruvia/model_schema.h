@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -8,9 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -2627,7 +2624,7 @@ template <typename t_type>
 #define RUVIA_MAX_CHARS(value, message) ::ruvia::max_chars_rule<value, ::ruvia::fixed_string{message}>
 #define RUVIA_NOT_EMPTY(message) ::ruvia::not_empty_rule<::ruvia::fixed_string{message}>
 #define RUVIA_UUID(message) ::ruvia::uuid_rule<::ruvia::fixed_string{message}>
-#define RUVIA_ONE_OF(message, ...) ::ruvia::one_of_rule<::ruvia::fixed_string{message}, __VA_ARGS__>
+#define RUVIA_ONE_OF(message, ...) ::ruvia::one_of_rule<::ruvia::fixed_string{message} __VA_OPT__(, ) __VA_ARGS__>
 #define RUVIA_EMAIL(message) ::ruvia::email_rule<::ruvia::fixed_string{message}>
 #define RUVIA_PATTERN(pattern, message) ::ruvia::pattern_rule<pattern, ::ruvia::fixed_string{message}>
 #define RUVIA_CUSTOM(predicate, message) ::ruvia::custom_rule<predicate, ::ruvia::fixed_string{message}>

@@ -142,7 +142,7 @@ void http_client_advertisement_queue::require_current() const noexcept {
     }
 }
 bool http_client_advertisement_queue::admit(std::size_t bytes_value) noexcept {
-    if (memory_ == nullptr || pending_.size() >= config_.max_queued_advertisements_ || bytes_value > config_.max_retained_bytes_ - std::min(config_.max_retained_bytes_, memory_->retained_bytes())) {
+    if (memory_ == nullptr || pending_.size() >= config_.max_queued_advertisements_ || bytes_value > config_.max_retained_bytes_ - (std::min)(config_.max_retained_bytes_, memory_->retained_bytes())) {
         ++dropped_;
         return false;
     }
@@ -159,7 +159,7 @@ void http_client_advertisement_queue::retain(std::size_t slot, http_protocol_ver
     }
     auto bytes_value = sizeof(http_client_advertisement_state) + origins.origins_.size() * sizeof(std::string);
     for (const auto& origin : origins.origins_) {
-        if (origin.size() > config_.max_retained_bytes_ - std::min(bytes_value, config_.max_retained_bytes_)) {
+        if (origin.size() > config_.max_retained_bytes_ - (std::min)(bytes_value, config_.max_retained_bytes_)) {
             ++dropped_;
             return;
         }
@@ -179,7 +179,7 @@ void http_client_advertisement_queue::retain(std::size_t slot, const http_altern
     }
     auto bytes_value = sizeof(http_client_advertisement_state);
     for (const auto size : {service.origin_.size(), service.field_value_.size()}) {
-        if (size > config_.max_retained_bytes_ - std::min(bytes_value, config_.max_retained_bytes_)) {
+        if (size > config_.max_retained_bytes_ - (std::min)(bytes_value, config_.max_retained_bytes_)) {
             ++dropped_;
             return;
         }

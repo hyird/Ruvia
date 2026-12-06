@@ -697,11 +697,11 @@ struct document_root_probe final {
         return {};
     }
     auto relative = path->substr(1);
-    auto entry_value = detail::static_root_access::try_resolve(*root, relative, storage.emplace());
-    if (!entry_value.has_value()) {
+    auto resolved = detail::static_root_access::resolve(*root, relative, storage.emplace());
+    if (!resolved.entry_.has_value()) {
         return {};
     }
-    return {.entry_ = entry_value, .relative_ = relative};
+    return {.entry_ = resolved.entry_, .relative_ = relative};
 }
 
 }  // namespace
@@ -1175,7 +1175,7 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             std::rethrow_exception(exception);
         }
         auto response = co_await finalize_failure(context_value, exception);
-        co_return std::move(response);
+        co_return response;
     }
 
     // The middleware chain records the handler exception via context.exception()

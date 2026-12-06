@@ -10,8 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "ruvia/model_json.h"
-
 TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extraction) {
     const auto parsed = ruvia::json_object::parse("{\"id\":42,\"name\":\"ruvia\",\"tags\":[\"http\",\"db\"],\"nested\":{\"ok\":true}}");
     ASSERT_TRUE(parsed.has_value());
@@ -32,7 +30,9 @@ TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extract
     const auto ok = nested->get<bool>("ok").take_value();
     ASSERT_TRUE(ok.has_value());
     EXPECT_TRUE(*ok);
-    EXPECT_EQ(ruvia::to_json(*nested), "{\"ok\":true}");
+    std::string nested_wire;
+    ruvia::append_json(nested_wire, *nested);
+    EXPECT_EQ(nested_wire, "{\"ok\":true}");
 
     const auto scalar = ruvia::json_value::parse("125").take_value();
     const auto num = scalar.get<std::uint32_t>();
@@ -109,7 +109,14 @@ TEST(Ruvia, json_value_round_trips_adjacent_surrogate_pairs_and_utf8_keys) {
     ASSERT_TRUE(parsed.has_value());
     const auto members = parsed.value().get<ruvia::map<ruvia::string>>();
     ASSERT_TRUE(members.has_value());
-    const auto written = ruvia::to_json(*members);
+    for (const auto& [key, text] : expected) {
+        SCOPED_TRACE(key);
+        const auto* value = members->find(key);
+        ASSERT_NE(value, nullptr);
+        EXPECT_EQ(value->view(), text);
+    }
+    std::string written;
+    ruvia::append_json(written, parsed.value());
 
     for (const auto wire : {escaped, literal, std::string_view(written)}) {
         SCOPED_TRACE(wire);
@@ -164,16 +171,12 @@ TEST(Ruvia, json_value_cursor_retries_split_unicode_and_number) {
     EXPECT_TRUE(input.empty());
 }
 
-TEST(Ruvia, model_map_erase_works_on_borrowed_json_strings) {
-    constexpr std::string_view wire = R"({"alpha":"one","beta":"two","gamma":"three"})";
-    auto parsed = ruvia::parse_json_borrowed<ruvia::map<ruvia::string>>(wire);
-    ASSERT_TRUE(parsed.has_value());
-    auto values = std::move(parsed).take_value();
-    EXPECT_TRUE(values.erase("beta"));
-    EXPECT_FALSE(values.erase("beta"));
-    EXPECT_EQ(values.size(), std::size_t{2});
-    ASSERT_NE(values.find("alpha"), nullptr);
-    EXPECT_EQ(values.find("alpha")->view(), "one");
-    ASSERT_NE(values.find("gamma"), nullptr);
-    EXPECT_EQ(values.find("gamma")->view(), "three");
+TEST(Ruvia, json_value_parse_enforces_representation_byte_quota) {
+    constexpr std::string_view wire = R"(["alpha","beta","gamma","delta"])";
+    EXPECT_FALSE(ruvia::json_value::parse(wire, {.max_representation_bytes_ = 0}).has_value());
+    EXPECT_FALSE(ruvia::json_value::parse(std::string(wire), {.max_representation_bytes_ = 0}).has_value());
+
+    const auto bounded = ruvia::json_value::parse(std::string(wire), {.max_representation_bytes_ = sizeof(ruvia::json_value) + wire.size() + 64U});
+    ASSERT_TRUE(bounded.has_value());
+    EXPECT_EQ(bounded.value().view(), wire);
 }

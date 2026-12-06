@@ -700,7 +700,7 @@ private:
 // what the failed read accepts: a streaming read decodes nothing.
 class unsupported_request_content_coding final : public std::exception {
 public:
-    enum class read_type { decoded,
+    enum class read_type : std::uint8_t { decoded,
         streaming };
 
     explicit unsupported_request_content_coding(read_type read) noexcept :

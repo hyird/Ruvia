@@ -252,18 +252,18 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
         std::exception_ptr failure;
         try {
             auto websocket = co_await client.ref().websocket("/").lifecycle({.close_handshake_timeout_ = server_closes ? std::chrono::milliseconds(10000) : std::chrono::milliseconds(100)}).connect();
-            auto& handle = websocket;
-            EXPECT_TRUE(handle.connected());
-            EXPECT_TRUE(handle.subprotocol().empty());
+            auto& client_socket = websocket;
+            EXPECT_TRUE(client_socket.connected());
+            EXPECT_TRUE(client_socket.subprotocol().empty());
             if (client_initiates) {
-                co_await handle.close({});
+                co_await client_socket.close({});
             } else {
-                const auto message = co_await handle.read();
+                const auto message = co_await client_socket.read();
                 EXPECT_TRUE(!message.has_value());
             }
-            EXPECT_TRUE(!handle.connected());
-            EXPECT_EQ(handle.peer_close_code(), std::optional<std::uint16_t>(1000));
-            EXPECT_EQ(handle.peer_close_reason(), std::string_view("bye"));
+            EXPECT_TRUE(!client_socket.connected());
+            EXPECT_EQ(client_socket.peer_close_code(), std::optional<std::uint16_t>(1000));
+            EXPECT_EQ(client_socket.peer_close_reason(), std::string_view("bye"));
             EXPECT_EQ(websocket.peer_close_code(), std::optional<std::uint16_t>(1000));
             EXPECT_EQ(websocket.peer_close_reason(), std::string_view("bye"));
             completed = true;
@@ -355,47 +355,47 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
             auto cold = client.ref().websocket("/").deflate({.compression_ = {.enabled_ = true}}).connect();
         }
         auto websocket = co_await client.ref().websocket("/").deflate({.compression_ = {.enabled_ = true}}).connect();
-        auto& handle = websocket;
+        auto& client_socket = websocket;
         {
-            auto first_write = handle.text("discarded");
-            auto second_write = handle.binary(std::as_bytes(std::span(std::string_view("discarded"))));
-            auto byte_write = handle.binary(std::as_bytes(std::span("discarded", 9)));
-            auto owned_text = handle.text(std::string("discarded"));
+            auto first_write = client_socket.text("discarded");
+            auto second_write = client_socket.binary(std::as_bytes(std::span(std::string_view("discarded"))));
+            auto byte_write = client_socket.binary(std::as_bytes(std::span("discarded", 9)));
+            auto owned_text = client_socket.text(std::string("discarded"));
             auto owned_binary = [&] {
                 const std::string source("discarded");
-                return handle.binary(std::as_bytes(std::span(source)));
+                return client_socket.binary(std::as_bytes(std::span(source)));
             }();
-            auto first_read = handle.read();
-            auto second_read = handle.read();
-            auto first_close = handle.close();
-            auto second_close = handle.close({});
-            auto ping = handle.ping("discarded");
-            auto owned_ping = handle.ping(std::string("discarded"));
-            auto pong = handle.pong("discarded");
-            auto default_pong = handle.pong();
-            auto owned_pong = handle.pong(std::string("discarded"));
-            auto send_msg = handle.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "discarded"));
+            auto first_read = client_socket.read();
+            auto second_read = client_socket.read();
+            auto first_close = client_socket.close();
+            auto second_close = client_socket.close({});
+            auto ping = client_socket.ping("discarded");
+            auto owned_ping = client_socket.ping(std::string("discarded"));
+            auto pong = client_socket.pong("discarded");
+            auto default_pong = client_socket.pong();
+            auto owned_pong = client_socket.pong(std::string("discarded"));
+            auto send_msg = client_socket.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "discarded"));
         }
 
         std::string mutable_payload(payload_value);
-        auto first = handle.text(mutable_payload);
-        auto second = handle.text(std::string(payload_value), {.compress_ = false});
+        auto first = client_socket.text(mutable_payload);
+        auto second = client_socket.text(std::string(payload_value), {.compress_ = false});
         mutable_payload.assign("changed before starting the write");
-        auto first_read = handle.read();
-        auto second_read = handle.read();
+        auto first_read = client_socket.read();
+        auto second_read = client_socket.read();
         std::string first_payload{};
         {
             ruvia::task_scope writing(client.worker());
             writing.spawn(std::move(first));
-            const bool write_rejected = co_await websocket_client_test::rejects_running_operation(handle.text("overlap"));
-            const bool close_rejected = co_await websocket_client_test::rejects_running_operation(handle.close({}));
+            const bool write_rejected = co_await websocket_client_test::rejects_running_operation(client_socket.text("overlap"));
+            const bool close_rejected = co_await websocket_client_test::rejects_running_operation(client_socket.close({}));
             // A failed close releases its read claim and leaves the running write claimed.
-            const bool write_still_rejected = co_await websocket_client_test::rejects_running_operation(handle.text("overlap"));
+            const bool write_still_rejected = co_await websocket_client_test::rejects_running_operation(client_socket.text("overlap"));
             ruvia::task_scope reading(client.worker());
             reading.spawn(websocket_client_test::receive_payload(std::move(first_read), first_payload));
-            const bool read_rejected = co_await websocket_client_test::rejects_running_operation(handle.read());
+            const bool read_rejected = co_await websocket_client_test::rejects_running_operation(client_socket.read());
             // close() may overlap the running read, but not the running write.
-            const bool close_during_write_rejected = co_await websocket_client_test::rejects_running_operation(handle.close({}));
+            const bool close_during_write_rejected = co_await websocket_client_test::rejects_running_operation(client_socket.close({}));
             co_await writing.join();
             co_await reading.join();
             EXPECT_TRUE(write_rejected && close_rejected && write_still_rejected && read_rejected && close_during_write_rejected);
@@ -411,18 +411,18 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
             const std::string source(payload_value);
             auto operation = [&] {
                 if (i == 2) {
-                    return handle.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, source));
+                    return client_socket.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, source));
                 }
-                return handle.binary(std::as_bytes(std::span(std::string_view(source))));
+                return client_socket.binary(std::as_bytes(std::span(std::string_view(source))));
             }();
             co_await std::move(operation);
-            const auto message = co_await handle.read();
+            const auto message = co_await client_socket.read();
             EXPECT_TRUE(message.has_value());
             if (message) {
                 EXPECT_EQ(message->payload(), payload_value);
             }
             EXPECT_TRUE(websocket.connected());
-            EXPECT_TRUE(handle.connected());
+            EXPECT_TRUE(client_socket.connected());
         }
         client.request_stop();
         co_await client.shutdown();

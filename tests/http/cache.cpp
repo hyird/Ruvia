@@ -1,5 +1,3 @@
-#include "ruvia/http_cache.h"
-
 #include <gtest/gtest.h>
 
 #include <array>
@@ -15,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/http_cache.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"

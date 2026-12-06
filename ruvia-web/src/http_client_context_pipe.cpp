@@ -190,7 +190,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             (state.framing_ == http_client_response_framing::fixed_length || state.framing_ == http_client_response_framing::none || state.framing_ == http_client_response_framing::stream)) {
             // Raw wire length survives decoding in state, but not in normalized
             // fields. Only an unchanged representation has a usable length.
-            length = *state.content_length_ - std::min(*state.content_length_, state.consumed_body_bytes_);
+            length = *state.content_length_ - (std::min)(*state.content_length_, state.consumed_body_bytes_);
         }
         if (output.protocol_version_ == http_protocol_version::http11 &&
             (!state.trailers_.empty() || (state.framing_ == http_client_response_framing::stream && !state.receive_complete()))) {

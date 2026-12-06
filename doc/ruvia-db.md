@@ -138,8 +138,8 @@ private:
         const auto rows = co_await db.query(
             "SELECT name FROM users WHERE id = $1",
             std::array<ruvia::db_value, 1>{c.request().param("id")});
-        co_await cache.set("last_seen", rows.empty() ? "miss" : rows[0][0].as_text());
-        co_return c.text(rows.empty() ? "not found" : rows[0][0].as_text());
+        co_await cache.set("last_seen", rows.empty() ? "miss" : rows[0][0].value().value_or(""));
+        co_return c.text(rows.empty() ? "not found" : rows[0][0].value().value_or(""));
     }
 };
 
@@ -154,7 +154,7 @@ int main() {
             .config_ = {.driver_ = ruvia::db_driver::postgresql, .host_ = "127.0.0.1", .database_ = "app"},
             .query_cache_ = ruvia::db_query_cache_registration{.redis_alias_ = "cache"},
         }))
-        .listen({.port_ = ruvia::port_number{8080}})
+        .listen({.http_ = ruvia::port_number{8080}})
         .run();
 }
 ```
@@ -3494,8 +3494,8 @@ auto reply = co_await redis.command(std::move(command));
 
 #### 6.4.1 定位要点
 
-- **职责分离**：[`"ruvia/session.h"`](ruvia-web.md#api-session-h) 不含任何 Redis 依赖，仅提供通用 `session_store`、`session_store_resolver` 与 `session_middleware`；本头提供开箱即用的 Redis 后端工厂 `make_redis_session_store` 与按需解析 Worker Redis 能力的 `redis_session_middleware`。
-- **per-worker 绑定**：`redis_session_middleware` 内部通过 `session_store_resolver` 在每个请求上调用 `ruvia::redis(c, config.redis_alias_)` 解析当前 Worker 本地 Redis 连接池，适用于 `RUVIA_CONTROLLER_GROUP`、路由修饰器、`application::use<redis_session_middleware>(...)` 与 `router::use<redis_session_middleware>(...)`。
+- **职责分离**：[`"ruvia/session.h"`](ruvia-web.md#api-session-h) 不含任何 Redis 依赖，仅提供通用 `session_store`、`run_session` 与 `session_middleware`；本头提供开箱即用的 Redis 后端工厂 `make_redis_session_store` 与按需解析 Worker Redis 能力的 `redis_session_middleware`。
+- **per-worker 绑定**：`redis_session_middleware` 内部通过 `run_session` 在每个请求上按需调用 `ruvia::redis(c, config.redis_alias_)` 解析当前 Worker 本地 Redis 连接池，适用于 `RUVIA_CONTROLLER_GROUP`、路由修饰器、`application::use<redis_session_middleware>(...)` 与 `router::use<redis_session_middleware>(...)`。
 
 ```cpp
 #include "ruvia/app.h"

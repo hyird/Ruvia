@@ -344,24 +344,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
     co_return std::move(config);
 }
 
-client_tls_config_storage::client_tls_config_storage(const client_tls_config_storage& source_value) :
-    mode_(source_value.mode_),
-    minimum_version_(source_value.minimum_version_),
-    max_outgoing_records_(source_value.max_outgoing_records_),
-    has_identity_(source_value.has_identity_),
-    trust_store_(source_value.trust_store_),
-    certificate_(source_value.certificate_),
-    material_(source_value.material_) {
-    if (source_value.ca_file_.has_value()) {
-        ca_file_.emplace(*source_value.ca_file_);
-    }
-    if (source_value.identity_.has_value()) {
-        identity_.emplace(copy_tls_identity_files(*source_value.identity_));
-    }
-    if (source_value.server_name_.has_value()) {
-        server_name_.emplace(*source_value.server_name_);
-    }
-}
+client_tls_config_storage::client_tls_config_storage(const client_tls_config_storage&) = default;
 
 void configure_client_tls_context(SSL_CTX& context_value, const client_tls_config_storage& config) {
     if (config.mode_ != client_tls_mode::verify_identity) {
@@ -392,7 +375,10 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
     if (const auto prepared = prepare_client_tls_session(ssl, host); prepared != client_tls_setup_error::none) {
         return prepared;
     }
-    if (SSL_set_alpn_protos(&ssl, protocols.data(), static_cast<unsigned int>(protocols.size())) != 0) {
+    if (protocols.size() > 65535U || !std::in_range<unsigned int>(protocols.size())) {
+        return client_tls_setup_error::alpn_failed;
+    }
+    if (SSL_set_alpn_protos(&ssl, protocols.empty() ? nullptr : protocols.data(), static_cast<unsigned int>(protocols.size())) != 0) {
         return client_tls_setup_error::alpn_failed;
     }
     return client_tls_setup_error::none;

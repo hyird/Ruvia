@@ -1138,10 +1138,41 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     EXPECT_THROW(static_cast<void>(ruvia::asio_executor(loop)), std::logic_error);
 }
 
+namespace ruvia::test::worker_queue_tests {
+
+struct noop_cancelable final {
+    void cancel_operation_by_id(std::uint64_t) noexcept {}
+};
+
+[[nodiscard]] ruvia::task<void> verify_worker_cancellation_on_worker(
+    const std::shared_ptr<ruvia::worker_cancellation_target<noop_cancelable>>& target,
+    ruvia::event_loop_attachment& attachment,
+    const ruvia::stop_token& token,
+    bool& armed_twice_rejected,
+    bool& zero_id_rejected_on_worker) {
+    using target_type = ruvia::worker_cancellation_target<noop_cancelable>;
+    std::uint64_t on_worker_identity = 0;
+    ruvia::worker_cancellation_registration<target_type> registration(target, on_worker_identity);
+    registration.arm(token);
+    try {
+        registration.arm(token);
+    } catch (const std::logic_error&) {
+        armed_twice_rejected = true;
+    }
+    try {
+        ruvia::worker_cancellation_registration<target_type> zero_id(target, on_worker_identity, 0);
+        static_cast<void>(zero_id);
+    } catch (const std::invalid_argument&) {
+        zero_id_rejected_on_worker = true;
+    }
+    attachment.request_stop();
+    co_return;
+}
+
+}  // namespace ruvia::test::worker_queue_tests
+
 TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error) {
-    struct noop_cancelable final {
-        void cancel_operation_by_id(std::uint64_t) noexcept {}
-    };
+    using ruvia::test::worker_queue_tests::noop_cancelable;
 
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1159,30 +1190,12 @@ TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error
     EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(target, identity, 0)), std::logic_error);
 
     std::shared_ptr<target_type> null_target;
-    EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(null_target, identity)), std::logic_error);
+    EXPECT_THROW((ruvia::worker_cancellation_registration<target_type>(null_target, identity)), std::invalid_argument);
 
     ruvia::stop_source source;
     bool armed_twice_rejected = false;
     bool zero_id_rejected_on_worker = false;
-    auto root = loop.submit([&]() -> ruvia::task<void> {
-        std::uint64_t on_worker_identity = 0;
-        ruvia::worker_cancellation_registration<target_type> registration(target, on_worker_identity);
-        registration.arm(source.token());
-        try {
-            registration.arm(source.token());
-        } catch (const std::logic_error&) {
-            armed_twice_rejected = true;
-        }
-        try {
-            ruvia::worker_cancellation_registration<target_type> zero_id(target, on_worker_identity, 0);
-            static_cast<void>(zero_id);
-        } catch (const std::logic_error&) {
-            zero_id_rejected_on_worker = true;
-        }
-        attachment.request_stop();
-        co_return;
-    }())
-                    .take_value();
+    auto root = loop.submit(ruvia::test::worker_queue_tests::verify_worker_cancellation_on_worker(target, attachment, source.token(), armed_twice_rejected, zero_id_rejected_on_worker)).take_value();
     attachment.run();
     std::move(root).take_value();
     target->detach(target_object);

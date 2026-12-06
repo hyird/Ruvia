@@ -18,8 +18,8 @@
 #include "ruvia/worker_services.h"
 
 // Cross-thread job posting to a server's business workers: web_worker_ref is
-// the handle application::workers() / worker_for() return, and every posted
-// job runs on its worker with a web_worker_context.
+// the handle application::worker_refs() / worker_for() return, and every
+// posted job runs on its worker with a web_worker_context.
 
 namespace ruvia {
 
@@ -27,10 +27,10 @@ namespace detail {
 class web_worker_dispatch;
 }  // namespace detail
 
-// A job posted with web_worker_ref::post() or try_start(): its worker, the worker's stop
-// token and, through worker_services_access, the worker's resources.
-// Executors and clients bind to this job's own operation lifetime and carry
-// no request I/O metrics.
+// A job posted with web_worker_ref::post() or post_wait(): its worker, the
+// worker's stop token and, through worker_services_access, the worker's
+// resources. Executors and clients bind to this job's own operation lifetime
+// and carry no request I/O metrics.
 class web_worker_context final : public worker_services_access<web_worker_context> {
 public:
     web_worker_context(const web_worker_context&) = delete;

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -42,7 +43,7 @@ namespace ruvia {
 // start/stop) and the production per-request chain (admission, dispatch, the
 // response tail) on one core event loop. Only the transport is absent.
 struct test_app::impl_type final {
-    enum class lifecycle_type { configuring,
+    enum class lifecycle_type : std::uint8_t { configuring,
         initializing,
         ready,
         failed };

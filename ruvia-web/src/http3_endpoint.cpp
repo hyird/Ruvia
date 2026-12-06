@@ -41,7 +41,6 @@
 #include "fnv1a.h"
 #include "http3_quic_driver.h"
 #include "http3_session.h"
-#include "ip_address_conversion.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/crypto.h"
 #include "ruvia/failure_report.h"
@@ -55,8 +54,9 @@
 #if !defined(_WIN32)
 
 namespace ruvia::detail {
+namespace {
 
-inline void enable_http3_packet_info(asio::ip::udp::socket& socket) {
+void enable_http3_packet_info(asio::ip::udp::socket& socket) {
     const int enabled = 1;
     const bool v6 = socket.local_endpoint().protocol() == asio::ip::udp::v6();
     int result;
@@ -80,7 +80,7 @@ inline void enable_http3_packet_info(asio::ip::udp::socket& socket) {
 
 // Receives actual destination and ingress interface even for wildcard sockets.
 // Socket is nonblocking; callers wait on the existing Asio reactor between bursts.
-inline std::size_t receive_http3_packet(asio::ip::udp::socket& socket, std::span<std::byte> bytes, asio::ip::udp::endpoint& remote, asio::ip::udp::endpoint& local, std::uint32_t& interface_index, std::error_code& error) noexcept {
+std::size_t receive_http3_packet(asio::ip::udp::socket& socket, std::span<std::byte> bytes, asio::ip::udp::endpoint& remote, asio::ip::udp::endpoint& local, std::uint32_t& interface_index, std::error_code& error) noexcept {
     alignas(cmsghdr) std::array<std::byte, 256> control{};
     iovec buffer{bytes.data(), bytes.size()};
     msghdr message{};
@@ -167,7 +167,7 @@ inline std::size_t receive_http3_packet(asio::ip::udp::socket& socket, std::span
     return static_cast<std::size_t>(received);
 }
 
-inline std::error_code send_http3_packet(asio::ip::udp::socket& socket, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
+std::error_code send_http3_packet(asio::ip::udp::socket& socket, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
     alignas(cmsghdr) std::array<std::byte, 256> control{};
     iovec buffer{const_cast<std::byte*>(bytes.data()), bytes.size()};
     msghdr message{};
@@ -221,6 +221,7 @@ inline std::error_code send_http3_packet(asio::ip::udp::socket& socket, const as
     return {};
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 #endif
 
@@ -997,7 +998,7 @@ http3_worker_directory::http3_worker_directory(std::size_t worker_count) :
 http3_worker_directory::~http3_worker_directory() {
 #if !defined(_WIN32)
     for (auto& group : listener_sockets_) {
-        for (int& fd : group) {
+        for (int& fd : group.fds_) {
             if (fd >= 0) {
                 (void)::close(std::exchange(fd, -1));
             }
@@ -1043,15 +1044,44 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
     if (worker_index >= slots_.size()) {
         throw std::invalid_argument("invalid HTTP/3 worker index");
     }
-    unique_udp_fd assigned;
+    bool should_initialize = false;
     {
-        std::lock_guard<std::mutex> lock(bind_mutex_);
+        std::unique_lock<std::mutex> lock(bind_mutex_);
         while (listener_sockets_.size() <= listener_index) {
-            listener_sockets_.emplace_back();
+            lock.unlock();
+            std::vector<listener_socket_group> grown;
+            std::vector<listener_socket_group> retired_groups;
+            grown.resize(listener_index + 1);
+            lock.lock();
+            if (listener_sockets_.size() < grown.size()) {
+                for (std::size_t i = 0; i < listener_sockets_.size(); ++i) {
+                    grown[i].fds_.swap(listener_sockets_[i].fds_);
+                    grown[i].initializing_ = listener_sockets_[i].initializing_;
+                }
+                retired_groups.swap(listener_sockets_);
+                listener_sockets_.swap(grown);
+                lock.unlock();
+                // Destroy retired_groups and empty grown outside bind_mutex_.
+                lock.lock();
+            }
         }
         auto& group = listener_sockets_[listener_index];
-        if (group.empty()) {
-            std::vector<unique_udp_fd> opened;
+        if (group.fds_.empty()) {
+            if (!group.initializing_) {
+                group.initializing_ = true;
+                should_initialize = true;
+            } else {
+                bind_cv_.wait(lock, [&] {
+                    return !listener_sockets_[listener_index].initializing_;
+                });
+            }
+        }
+    }
+    if (should_initialize) {
+        std::vector<unique_udp_fd> opened;
+        std::vector<int> fds;
+        bool committed = false;
+        try {
             opened.reserve(slots_.size());
             if (inherited != nullptr && !inherited->udp().empty()) {
                 // Validated as bound to this endpoint, one per worker in
@@ -1081,28 +1111,65 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
 #else
             (void)secret;
 #endif
-            group.resize(slots_.size(), -1);
+            fds.resize(slots_.size(), -1);
             for (std::size_t index = 0; index < opened.size(); ++index) {
-                group[index] = opened[index].release();
+                fds[index] = opened[index].release();
             }
+            {
+                const std::lock_guard<std::mutex> lock(bind_mutex_);
+                auto& group = listener_sockets_[listener_index];
+                group.fds_.swap(fds);
+                group.initializing_ = false;
+            }
+            committed = true;
+            bind_cv_.notify_all();
+        } catch (...) {
+            if (!committed) {
+                {
+                    const std::lock_guard<std::mutex> lock(bind_mutex_);
+                    listener_sockets_[listener_index].initializing_ = false;
+                }
+                bind_cv_.notify_all();
+                for (int& fd : fds) {
+                    if (fd >= 0) {
+                        (void)::close(std::exchange(fd, -1));
+                    }
+                }
+            }
+            throw;
         }
-        if (group[worker_index] < 0) {
-            throw std::logic_error("HTTP/3 listener socket already claimed by worker");
-        }
-        assigned = unique_udp_fd(std::exchange(group[worker_index], -1));
     }
+    int claimed_fd = -1;
+    {
+        std::unique_lock<std::mutex> lock(bind_mutex_);
+        bind_cv_.wait(lock, [&] {
+            return !listener_sockets_[listener_index].initializing_;
+        });
+        auto& group = listener_sockets_[listener_index].fds_;
+        if (worker_index < group.size()) {
+            claimed_fd = std::exchange(group[worker_index], -1);
+        }
+    }
+    if (claimed_fd < 0) {
+        throw std::logic_error("HTTP/3 listener socket already claimed by worker");
+    }
+    unique_udp_fd assigned(claimed_fd);
     socket.assign(configured_endpoint.protocol(), assigned.get());
     (void)assigned.release();
     socket.non_blocking(true);
 }
 
 void http3_worker_directory::close_unclaimed_listener_sockets(std::size_t listener_index) noexcept {
-    const std::lock_guard<std::mutex> lock(bind_mutex_);
-    if (listener_index < listener_sockets_.size()) {
-        for (int& fd : listener_sockets_[listener_index]) {
-            if (fd >= 0) {
-                (void)::close(std::exchange(fd, -1));
-            }
+    std::vector<int> unclaimed;
+    {
+        const std::lock_guard<std::mutex> lock(bind_mutex_);
+        if (listener_index < listener_sockets_.size()) {
+            unclaimed.swap(listener_sockets_[listener_index].fds_);
+        }
+    }
+    for (int& fd : unclaimed) {
+        if (fd >= 0) {
+            (void)::close(std::exchange(fd, -1));
         }
     }
 }

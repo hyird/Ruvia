@@ -199,12 +199,12 @@ TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
     std::exception_ptr failure;
     auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8089"});
-        auto handle = client.ref();
+        auto origin_ref = client.ref();
         try {
-            EXPECT_TRUE(handle.scheme() == ruvia::http_scheme::http);
-            EXPECT_EQ(handle.host(), std::string_view("127.0.0.1"));
-            EXPECT_EQ(handle.port(), std::uint16_t{8089});
-            const auto origin = handle.origin();
+            EXPECT_TRUE(origin_ref.scheme() == ruvia::http_scheme::http);
+            EXPECT_EQ(origin_ref.host(), std::string_view("127.0.0.1"));
+            EXPECT_EQ(origin_ref.port(), std::uint16_t{8089});
+            const auto origin = origin_ref.origin();
             EXPECT_TRUE(origin.scheme() == ruvia::http_scheme::http);
             EXPECT_EQ(origin.host(), std::string_view("127.0.0.1"));
             EXPECT_EQ(origin.port(), std::uint16_t{8089});
@@ -215,40 +215,40 @@ TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
         if (!failure) {
             try {
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.get("/").send();
+                    (void)origin_ref.get("/").send();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.get("/").upload({});
+                    (void)origin_ref.get("/").upload({});
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.connect("127.0.0.1:8089").open();
+                    (void)origin_ref.connect("127.0.0.1:8089").open();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.connect_udp("/udp").open();
+                    (void)origin_ref.connect_udp("/udp").open();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.with_options({});
+                    (void)origin_ref.with_options({});
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.stats();
+                    (void)origin_ref.stats();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.next_push();
+                    (void)origin_ref.next_push();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.next_advertisement();
+                    (void)origin_ref.next_advertisement();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.host();
+                    (void)origin_ref.host();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.port();
+                    (void)origin_ref.port();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.scheme();
+                    (void)origin_ref.scheme();
                 }));
                 EXPECT_TRUE(throws_logic_error([&] {
-                    (void)handle.origin();
+                    (void)origin_ref.origin();
                 }));
             } catch (...) {
                 failure = std::current_exception();
@@ -931,7 +931,7 @@ TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers
     }
 }
 
-TEST(Ruvia, http_client_fluent_ownership_helpers_json_and_registered_redirects) {
+TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
     fluent_client_tests::server server;
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);

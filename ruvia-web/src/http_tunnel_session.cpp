@@ -127,7 +127,7 @@ int tls_tunnel_output::write_bio(BIO* bio, const char* bytes_value, std::size_t 
         return 0;
     }
     const auto tail = (output.head_ + output.size_) % output.bytes_.size();
-    const auto first = std::min(count, output.bytes_.size() - tail);
+    const auto first = (std::min)(count, output.bytes_.size() - tail);
     std::memcpy(output.bytes_.data() + tail, bytes_value, first);
     std::memcpy(output.bytes_.data(), bytes_value + first, count - first);
     output.size_ += count;
@@ -169,7 +169,7 @@ task<void> tls_tunnel_output::run_writer() {
                 co_await available_.wait();
                 continue;
             }
-            const auto count = std::min(size_, bytes_.size() - head_);
+            const auto count = (std::min)(size_, bytes_.size() - head_);
             const auto result_value = co_await async_asio<std::size_t>([this, count](auto handler) {
                 asio::async_write(socket_, asio::buffer(bytes_.data() + head_, count), std::move(handler));
             });

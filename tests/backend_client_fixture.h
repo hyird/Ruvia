@@ -53,11 +53,11 @@ namespace ruvia::test {
 // without injecting a backend object or private storage.
 class backend_startup_peer final {
 public:
-    enum class protocol { postgresql,
+    enum class protocol : std::uint8_t { postgresql,
         mariadb,
         redis };
     // What a database peer does once the client is authenticated.
-    enum class after_startup {
+    enum class after_startup : std::uint8_t {
         // Reads and discards everything the client sends.
         idle,
         // Answers the first statement with the start of a one-column row set
@@ -68,7 +68,7 @@ public:
         reaccept,
     };
 
-    enum class postgres_copy_direction { none,
+    enum class postgres_copy_direction : std::uint8_t { none,
         input,
         output };
 
@@ -334,7 +334,7 @@ private:
         startup_ready_(startup_.get_future()),
         idle_close_ready_(idle_close_.get_future()),
         acceptor_(io_, {asio::ip::tcp::v4(), 0}),
-        sockets_(make_sockets(io_, std::max(connections, connection_replies_.size()))),
+        sockets_(make_sockets(io_, (std::max)(connections, connection_replies_.size()))),
         work_(asio::make_work_guard(io_)),
         done_(asio::co_spawn(io_, serve(selected), asio::use_future)),
         thread_([this] {
@@ -714,7 +714,7 @@ private:
         while (next < replies.size()) {
             const auto& reply = replies[next];
             std::vector<std::string> flights;
-            while (flights.size() < std::max<std::size_t>(reply.batch_, 1)) {
+            while (flights.size() < (std::max<std::size_t>)(reply.batch_, 1)) {
                 const auto answer = next + flights.size();
                 auto messages = co_await postgres_flight(socket, answer < replies.size() ? &replies[answer] : nullptr, statements);
                 if (!messages) {
@@ -1225,7 +1225,7 @@ private:
                 co_return false;
             }
             std::vector<char> answered;
-            while (answered.size() < std::max<std::size_t>(reply.batch_, 1)) {
+            while (answered.size() < (std::max<std::size_t>)(reply.batch_, 1)) {
                 const auto request = co_await maria_command(socket);
                 if (!request) {
                     co_return false;

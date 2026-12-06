@@ -1301,7 +1301,9 @@ public:
     [[nodiscard]] task<db_stream_result> stream() const {
         runner_.require_streamable();
         auto statement = compile();
-        return runner_.query_stream_prepared(std::move(statement).take_sql(), std::move(statement).take_params());
+        auto sql = std::move(statement).take_sql();
+        auto params = std::move(statement).take_params();
+        return runner_.query_stream_prepared(std::move(sql), std::move(params));
     }
     [[nodiscard]] task<std::uint64_t> get_count() const {
         const auto count = count_query();

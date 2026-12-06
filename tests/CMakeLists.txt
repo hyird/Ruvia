@@ -92,6 +92,7 @@ endif()
 if(RUVIA_BUILD_HTTP)
     set(_ruvia_http_unit_sources
         http/byte_range.cpp
+        http/cache.cpp
         http/chunked_body.cpp
         http/client_ip.cpp
         http/client_request.cpp
@@ -103,11 +104,11 @@ if(RUVIA_BUILD_HTTP)
         http/framing_primitives.cpp
         http/header_adapter.cpp
         http/http1_parser.cpp
-        http/http_cache.cpp
         http/io_buffer.cpp
         http/ip_address.cpp
         http/json_value.cpp
         http/model.cpp
+        http/model_values.cpp
         http/multipart.cpp
         http/port_number.cpp
         http/priority.cpp
@@ -136,14 +137,25 @@ if(RUVIA_BUILD_HTTP)
     ruvia_add_test(ruvia_http_unit_tests ruvia::http TIMEOUT 180 SOURCES
         ${_ruvia_http_unit_sources})
     target_link_libraries(ruvia_http_unit_tests PRIVATE ${RUVIA_HTTP_DEPENDENCIES})
-    if(RUVIA_ENABLE_HTTP2)
-        ruvia_add_test(ruvia_http2_allocation_failure_tests ruvia::http TIMEOUT 30 SOURCES
-            http/http2_allocation_failure.cpp)
-        target_link_libraries(ruvia_http2_allocation_failure_tests PRIVATE ${RUVIA_HTTP_DEPENDENCIES})
-    endif()
+    ruvia_add_test(ruvia_allocation_failure_tests ruvia::http TIMEOUT 30 SOURCES
+        http/allocation_failure.cpp)
+    target_link_libraries(ruvia_allocation_failure_tests PRIVATE ${RUVIA_HTTP_DEPENDENCIES})
 endif()
 
 if(RUVIA_BUILD_WEB)
+    add_library(ruvia_web_controller_model_signature_test OBJECT web/http/controller_model_signature.cpp)
+    target_link_libraries(ruvia_web_controller_model_signature_test PRIVATE ruvia::web)
+    ruvia_apply_test_warnings(ruvia_web_controller_model_signature_test)
+
+    add_library(ruvia_web_controller_model_signature_mismatch_test OBJECT EXCLUDE_FROM_ALL web/http/controller_model_signature.cpp)
+    target_link_libraries(ruvia_web_controller_model_signature_mismatch_test PRIVATE ruvia::web)
+    target_compile_definitions(ruvia_web_controller_model_signature_mismatch_test PRIVATE RUVIA_TEST_MISMATCHED_MODEL)
+    ruvia_apply_test_warnings(ruvia_web_controller_model_signature_mismatch_test)
+
+    add_test(NAME ruvia_controller_model_signature_mismatch_fails
+        COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --config $<CONFIG> --target ruvia_web_controller_model_signature_mismatch_test)
+    set_tests_properties(ruvia_controller_model_signature_mismatch_fails PROPERTIES WILL_FAIL TRUE TIMEOUT 60)
+
     # Process-singleton application fixtures run in separate test executables;
     # their sources are excluded from ruvia_web_unit_tests.
     ruvia_add_web_test(ruvia_app_startup 30 web/app/startup.cpp)
@@ -157,7 +169,7 @@ if(RUVIA_BUILD_WEB)
     if(RUVIA_ENABLE_REDIS)
         target_link_libraries(ruvia_app_lifecycle PRIVATE ruvia::db)
         # Owns a Redis-backed session application and an isolated stateful peer.
-        ruvia_add_db_test(ruvia_session_tests 30 web/http/session.cpp)
+        ruvia_add_db_test(ruvia_session_tests 30 web/db/redis_session.cpp)
     endif()
     ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
     if(RUVIA_ENABLE_HTTP2)
@@ -288,10 +300,11 @@ if(RUVIA_BUILD_WEB)
         web/client/websocket.cpp
         web/http/context_request_lookups.cpp
         web/http/crypto.cpp
+        web/http/jwt.cpp
         web/http/model_json.cpp
-        web/http/model_values.cpp
         web/http/response_stream.cpp
         web/http/security_headers.cpp
+        web/http/session.cpp
         web/http/static_file_serving.cpp
         web/http/tls_client_hello.cpp
         web/http/websocket_session.cpp
@@ -303,9 +316,6 @@ if(RUVIA_BUILD_WEB)
             web/http2/websocket_client.cpp
         )
     endif()
-    list(APPEND _ruvia_web_unit_sources
-        web/http/jwt.cpp
-    )
 
     ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
 endif()

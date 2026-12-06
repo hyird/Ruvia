@@ -862,7 +862,7 @@ TEST(Ruvia, http2_empty_file_validation_precedes_end_stream_headers) {
 
 namespace http2_client_upload_test {
 
-enum class response_mode { ordinary,
+enum class response_mode : std::uint8_t { ordinary,
     continued,
     rejected,
     reset,

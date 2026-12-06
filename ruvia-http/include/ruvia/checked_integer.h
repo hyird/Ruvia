@@ -67,7 +67,7 @@ public:
     }
 
 private:
-    struct validated_tag_type {};
+    struct validated_tag_type final {};
 
     constexpr checked_integer(representation_type value, validated_tag_type) noexcept :
         value_(value) {}

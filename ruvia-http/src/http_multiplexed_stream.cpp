@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "http_received_data_target.h"
+
 namespace ruvia {
 
 namespace detail {
@@ -16,7 +18,7 @@ void http_received_data_target::release() noexcept {
         std::terminate();
     }
     if (--references_ == 0) {
-        delete this;
+        ops_->destroy_(this);
     }
 }
 

@@ -114,7 +114,7 @@ namespace {
 // exactly one owner as move_only_function relocates the closure. A started job
 // release()s it and run() owns the decrement; a job core destroys unrun
 // (rejected post, or a stopping worker abandoning queued work) reconciles here.
-struct abandon_reservation_deleter {
+struct abandon_reservation_deleter final {
     void operator()(web_worker_dispatch* dispatch) const noexcept {
         dispatch->abandon();
     }

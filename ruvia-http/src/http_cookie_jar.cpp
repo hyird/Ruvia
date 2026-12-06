@@ -120,7 +120,7 @@ bool http_cookie_jar::has_capacity(std::size_t replaced_bytes, std::size_t repla
         return false;
     }
     const auto retained_bytes = cookie_bytes_ - replaced_bytes;
-    return replacement_bytes <= max_cookie_bytes_ - std::min(retained_bytes, max_cookie_bytes_);
+    return replacement_bytes <= max_cookie_bytes_ - (std::min)(retained_bytes, max_cookie_bytes_);
 }
 
 void http_cookie_jar::reserve_cookie_slot() {
@@ -128,7 +128,7 @@ void http_cookie_jar::reserve_cookie_slot() {
         return;
     }
     const auto remaining = max_cookies_ - cookies_.size();
-    const auto growth = std::min(remaining, std::max(std::size_t{4}, cookies_.size()));
+    const auto growth = (std::min)(remaining, (std::max)(std::size_t{4}, cookies_.size()));
     cookies_.reserve(cookies_.size() + growth);
 }
 

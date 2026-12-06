@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include <cerrno>
+#include <concepts>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -30,7 +31,7 @@ public:
 
     // A detached pool thread must own its launch state independently of this thread object.
     template <typename function_type>
-        requires std::is_nothrow_invocable_v<function_type&>
+        requires(!std::same_as<std::remove_cvref_t<function_type>, runtime_thread>) && std::is_nothrow_invocable_v<function_type&>
     explicit runtime_thread(function_type&& function) {
         using callable_type = std::decay_t<function_type>;
         auto callable = std::make_unique<callable_type>(std::forward<function_type>(function));
@@ -50,6 +51,9 @@ public:
         joinable_(std::exchange(other.joinable_, false)) {}
 
     runtime_thread& operator=(runtime_thread&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
         if (joinable_) {
             std::terminate();
         }

@@ -340,7 +340,7 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
 
 [[nodiscard]] pg_parameter_cast pg_function_parameter_cast(const db_query_storage& storage, const db_query_node& node, std::size_t position) noexcept {
     if (const auto* found = find_pg_function_parameter_casts(node.text_)) {
-        position = std::min(position, std::size_t{31});
+        position = (std::min)(position, std::size_t{31});
         if ((found->int4_positions_ >> position) & 1U) {
             return pg_parameter_cast::int4;
         }

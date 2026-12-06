@@ -14,6 +14,7 @@
 #include "http2_stream_state.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
+#include "http_received_data_target.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
@@ -54,9 +55,10 @@ namespace detail {
 class http2_connection_owner_endpoint final : public detail::http_received_data_target {
 public:
     http2_connection_owner_endpoint(http_connection_role role, const http2_connection_options& options) :
+        detail::http_received_data_target(detail::http_received_data_target::ops_for<http2_connection_owner_endpoint>()),
         connection_(role, options) {}
 
-    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept override {
+    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept {
         const auto native_id = try_http2_stream_id(stream_id);
         if (!native_id) {
             return;

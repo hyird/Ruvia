@@ -234,7 +234,7 @@ private:
 };
 
 namespace detail {
-[[nodiscard]] std::string sign_jwt_with_custom_json(std::string_view custom_object_json, const jwt_sign_options& options);
+[[nodiscard]] std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
 [[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options);
 }  // namespace detail
 

@@ -24,7 +24,6 @@
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
-#include "secret_encoding.h"
 
 namespace ruvia {
 namespace detail {
@@ -161,22 +160,13 @@ struct session_access final {
     [[nodiscard]] static task<void> commit(context& context_value, context_session_state& state_value);
 };
 
-[[nodiscard]] bool is_valid_session_id(std::string_view id) noexcept {
-    if (id.size() != secure_token_size) {
-        return false;
-    }
-    for (const char ch : id) {
-        const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-        if (!hex) {
-            return false;
-        }
-    }
-    return true;
-}
+namespace {
 
 void set_session_cookie(http_response_headers& headers, std::string_view cookie_name, std::string_view value, const cookie_options& options) {
     headers.set_cookie(set_cookie_plan(cookie_name, value, options));
 }
+
+}  // namespace
 
 void context_session_state::require_mutable() const {
     if (phase_ != phase_type::active) {
@@ -421,7 +411,7 @@ void validate_session_ttl(std::chrono::seconds ttl) {
     }
 }
 
-constexpr std::size_t signed_session_cookie_size = detail::secure_token_size + 1 + cookie_signature_size;
+constexpr std::size_t signed_session_cookie_size = secure_token_size + 1 + cookie_signature_size;
 
 const session_config& validate_cookie_config(const session_config& source_value) {
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
@@ -440,7 +430,7 @@ const session_config& validate_cookie_config(const session_config& source_value)
     };
     std::array<char, signed_session_cookie_size> sample_value{};
     sample_value.fill('0');
-    const std::string_view sample(sample_value.data(), source_value.secret_.empty() ? detail::secure_token_size : signed_session_cookie_size);
+    const std::string_view sample(sample_value.data(), source_value.secret_.empty() ? secure_token_size : signed_session_cookie_size);
     (void)set_cookie_plan(source_value.cookie_name_, sample, check_attrs);
     return source_value;
 }
@@ -465,18 +455,18 @@ session_cookie_policy::session_cookie_policy(const session_config& config) :
 
 std::optional<std::string_view> session_cookie_policy::verify_cookie_id(std::string_view cookie_value) const {
     if (secret_.empty()) {
-        return detail::is_valid_session_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
+        return is_valid_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
     }
     // Only the exact signed shape reaches the HMAC: an oversized or malformed
     // cookie from the peer costs neither an allocation nor a signature.
-    if (cookie_value.size() != signed_session_cookie_size || !detail::is_valid_session_id(cookie_value.substr(0, detail::secure_token_size))) {
+    if (cookie_value.size() != signed_session_cookie_size || !is_valid_id(cookie_value.substr(0, secure_token_size))) {
         return std::nullopt;
     }
     return verify_signed_cookie_value(secret_, cookie_name_, cookie_value);
 }
 
 std::string session_cookie_policy::format_cookie_value(std::string_view session_id) const {
-    if (!detail::is_valid_session_id(session_id)) {
+    if (!is_valid_id(session_id)) {
         throw std::invalid_argument("session ID must be 48 lowercase hexadecimal characters");
     }
     if (secret_.empty()) {
@@ -502,12 +492,21 @@ cookie_options session_cookie_policy::deletion_cookie_attributes(bool connection
 }
 
 std::string session_cookie_policy::generate_id() {
-    std::array<char, detail::secure_token_size> id_buffer;
-    return std::string(detail::generate_secure_token(id_buffer));
+    std::array<char, secure_token_size> id_buffer;
+    return std::string(generate_secure_token(id_buffer));
 }
 
 bool session_cookie_policy::is_valid_id(std::string_view session_id) noexcept {
-    return detail::is_valid_session_id(session_id);
+    if (session_id.size() != secure_token_size) {
+        return false;
+    }
+    for (const char ch : session_id) {
+        const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
 }
 
 task<void> detail::session_access::commit(context& context_value, context_session_state& state_value) {

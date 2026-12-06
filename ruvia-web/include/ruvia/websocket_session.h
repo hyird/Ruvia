@@ -2,8 +2,8 @@
 
 #include <memory>
 #include <string>
-#include <string_view>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
@@ -31,7 +31,7 @@ struct websocket_session_options final {
     websocket_lifecycle_options lifecycle_{};
     // Frame bytes the handshake already read past the HTTP head; copied
     // before the constructor returns.
-    std::string_view initial_bytes_{};
+    borrowed_text initial_bytes_{};
     // Charged for the read buffer, fragment reassembly and inflate output, so
     // a read that would exceed it throws std::bad_alloc; null leaves them
     // uncharged.

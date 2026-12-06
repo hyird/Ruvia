@@ -2,9 +2,7 @@
 
 #include <concepts>
 #include <coroutine>
-#include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -196,7 +194,7 @@ private:
 namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
-struct worker_ref_access {
+struct worker_ref_access final {
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
     // Resumes `continuation` in a later turn of `worker`; inline when the worker
     // has no attached context or posting cannot allocate, rather than strand it.

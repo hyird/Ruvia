@@ -131,9 +131,11 @@ TEST(Ruvia, session_store_cookie_signing) {
     EXPECT_EQ(del_attrs.secure_, ruvia::cookie_attribute_policy::omit);
 
     // Malformed or oversized values are rejected before any HMAC computation.
+    const std::string oversized_cookie(8192, 'a');
+    const std::string malformed_cookie = std::string(48, 'z') + "." + std::string(43, 'A');
     EXPECT_FALSE(signed_store.verify_cookie_id("").has_value());
-    EXPECT_FALSE(signed_store.verify_cookie_id(std::string(8192, 'a')).has_value());
-    EXPECT_FALSE(signed_store.verify_cookie_id(std::string(48, 'z') + "." + std::string(43, 'A')).has_value());
+    EXPECT_FALSE(signed_store.verify_cookie_id(oversized_cookie).has_value());
+    EXPECT_FALSE(signed_store.verify_cookie_id(malformed_cookie).has_value());
 
     // A long cookie name and a long secret still round-trip.
     const std::string long_name(1000, 'n');

@@ -263,7 +263,7 @@ std::size_t proxy_protocol_parser::consume_v1_line(std::span<const std::byte> in
         finish_v1();
         return position + 1;
     }
-    const auto chunk = input.subspan(position, std::min(input.size() - position, v1_max_line_bytes - buffer_.size()));
+    const auto chunk = input.subspan(position, (std::min)(input.size() - position, v1_max_line_bytes - buffer_.size()));
     const auto stop = std::find_if(chunk.begin(), chunk.end(), [](std::byte value) {
         return value == std::byte{'\r'} || value == std::byte{'\n'};
     });
@@ -356,7 +356,7 @@ std::size_t proxy_protocol_parser::consume_v2_fixed(std::span<const std::byte> i
 
 // Spec §2.2: wait for the whole block even when it does not need buffering.
 std::size_t proxy_protocol_parser::consume_v2_block(std::span<const std::byte> input, std::size_t position) {
-    const auto taken = std::min(input.size() - position, v2_remaining_);
+    const auto taken = (std::min)(input.size() - position, v2_remaining_);
     if (v2_has_known_proxy_family()) {
         const auto chunk = input.subspan(position, taken);
         buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());

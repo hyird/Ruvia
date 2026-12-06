@@ -16,7 +16,6 @@
 #include <asio/ip/tcp.hpp>
 
 #include "connection_lifecycle.h"
-#include "operation_steps.h"
 #include "runtime_control.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -30,6 +29,7 @@
 #include "ruvia/worker_ref.h"
 #include "server_listener.h"
 #include "tls_server.h"
+#include "transport_stream_end.h"
 #include "worker_connections.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
@@ -188,35 +188,64 @@ template <typename run_type>
 #endif
 
 template <typename derived_type>
-class server_listener_backend : public listener_backend {
+class server_listener_backend {
 public:
-    task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) override {
+    [[nodiscard]] static std::shared_ptr<listener_backend> make_listener_backend(std::shared_ptr<derived_type> target) {
+        static constexpr listener_backend::operations ops{
+            .add_ = [](void* self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
+            return static_cast<derived_type*>(self)->add(std::move(caller), std::move(input), std::move(transaction));
+        },
+            .remove_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, listener_remove_options options) {
+            return static_cast<derived_type*>(self)->remove(std::move(caller), std::move(target_endpoint), options);
+        },
+            .wait_connections_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, operation_options options) {
+            return static_cast<derived_type*>(self)->wait_connections(std::move(caller), std::move(target_endpoint), std::move(options));
+        },
+            .replace_tls_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, owned_tls_config config) {
+            return static_cast<derived_type*>(self)->replace_tls(std::move(caller), std::move(target_endpoint), std::move(config));
+        },
+            .close_connection_ = [](void* self, worker_ref caller, std::uint64_t connection_id) {
+            return static_cast<derived_type*>(self)->close_connection(std::move(caller), connection_id);
+        },
+#if !defined(_WIN32)
+            .duplicate_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint) {
+            return static_cast<derived_type*>(self)->duplicate(std::move(caller), std::move(target_endpoint));
+        },
+#endif
+            .stats_ = [](const void* self) {
+            return static_cast<const derived_type*>(self)->stats();
+        },
+        };
+        return std::make_shared<listener_backend>(std::move(target), ops);
+    }
+
+    [[nodiscard]] task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
         return run_add(derived().pin_backend(), std::move(caller), std::move(input), false, std::move(transaction));
     }
 
-    task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) override {
+    [[nodiscard]] task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
         return run_remove(derived().pin_backend(), std::move(caller), target, options);
     }
 
-    task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) override {
+    [[nodiscard]] task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
         return run_wait_connections(derived().pin_backend(), std::move(caller), target, std::move(options));
     }
 
-    task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) override {
+    [[nodiscard]] task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) {
         return run_replace_tls(derived().pin_backend(), std::move(caller), target, std::move(config));
     }
 
-    task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) override {
+    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) {
         return run_close_connection(derived().pin_backend(), std::move(caller), connection_id);
     }
 
 #if !defined(_WIN32)
-    task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) override {
+    [[nodiscard]] task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) {
         return run_duplicate(derived().pin_backend(), std::move(caller), target);
     }
 #endif
 
-    http_server_stats stats() const override {
+    [[nodiscard]] http_server_stats stats() const {
         auto pin = derived().try_pin_stats_runtime();
         if (!pin) {
             return {};

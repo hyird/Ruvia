@@ -35,8 +35,6 @@ namespace {
 
 [[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept;
 
-}  // namespace
-
 struct http_media_type_parts final {
     std::string_view type_;
     std::string_view subtype_;
@@ -267,8 +265,6 @@ bool http_parse_media_type_parts(value_type&&, bool, http_media_type_parts&) = d
 template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
-namespace {
-
 enum class http_accept_token_match : int {
     none = -1,
     wildcard = 0,
@@ -300,7 +296,7 @@ constexpr http_charset_entry http_charset_registry[] = {
 constexpr auto http_max_charset_label_size = [] {
     std::size_t size = 0;
     for (const auto& entry : http_charset_registry) {
-        size = std::max(size, entry.label_.size());
+        size = (std::max)(size, entry.label_.size());
     }
     return size;
 }();
@@ -514,9 +510,9 @@ void http_accepted_encoding_quality::update(std::string_view accept_encoding, st
     visit_accept_encoding_members(accept_encoding, [coding, gzip_coding, compress_coding, this](std::string_view token, int weight) noexcept {
         const bool explicit_match = gzip_coding ? is_http_gzip_coding_token(token) : (compress_coding ? detail::is_http_compress_coding_token(token) : http_ascii_equals_ignore_case(token, coding));
         if (explicit_match) {
-            explicit_quality_ = std::max(explicit_quality_, weight);
+            explicit_quality_ = (std::max)(explicit_quality_, weight);
         } else if (token == "*") {
-            wildcard_quality_ = std::max(wildcard_quality_, weight);
+            wildcard_quality_ = (std::max)(wildcard_quality_, weight);
         }
     });
 }
@@ -573,10 +569,10 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {
             auto& quality = explicit_quality(*this, *coding);
-            quality = std::max(quality, weight);
+            quality = (std::max)(quality, weight);
         } else if (token == "*") {
             for (auto* coding_quality : {&gzip_, &deflate_, &brotli_, &zstd_, &identity_}) {
-                coding_quality->wildcard_quality_ = std::max(coding_quality->wildcard_quality_, weight);
+                coding_quality->wildcard_quality_ = (std::max)(coding_quality->wildcard_quality_, weight);
             }
         }
     });
@@ -661,9 +657,9 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
                 for (auto& extension : extensions()) {
                     const bool matches = http_ascii_equals_ignore_case(extension.token_, token) || (detail::is_http_compress_coding_token(extension.token_) && detail::is_http_compress_coding_token(token));
                     if (matches) {
-                        extension.quality_.explicit_quality_ = std::max(extension.quality_.explicit_quality_, weight);
+                        extension.quality_.explicit_quality_ = (std::max)(extension.quality_.explicit_quality_, weight);
                     } else if (token == "*") {
-                        extension.quality_.wildcard_quality_ = std::max(extension.quality_.wildcard_quality_, weight);
+                        extension.quality_.wildcard_quality_ = (std::max)(extension.quality_.wildcard_quality_, weight);
                     }
                 }
             });

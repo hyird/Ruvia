@@ -35,8 +35,10 @@ struct event_loop_state;
 class worker_dispatcher;
 }  // namespace detail
 
-enum class worker_io_policy : std::uint8_t { synchronized,
-    single_owner };
+enum class worker_io_policy : std::uint8_t {
+    synchronized,
+    single_owner,
+};
 
 struct worker_runtime_options final {
     std::size_t queue_capacity_{4096};

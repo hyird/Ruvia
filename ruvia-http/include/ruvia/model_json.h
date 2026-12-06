@@ -8,7 +8,6 @@
 #include <exception>
 #include <limits>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -408,7 +407,7 @@ void append_json_value(output_type& output, const value_type& value) {
 
 namespace model {
 
-enum class serialized_field_kind {
+enum class serialized_field_kind : std::uint8_t {
     value,
     null,
 };
@@ -461,14 +460,8 @@ void model_json_access::append_members_only(output_type& output, const model_typ
                     if (discriminator_value.view() == discriminator->tag_) {
                         return;
                     }
-                } else {
-                    std::string encoded;
-                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(encoded, discriminator_value);
-                    std::string_view token_input(encoded);
-                    std::string decoded;
-                    const auto token = parse_json_string(token_input, &decoded);
-                    skip_json_whitespace(token_input);
-                    if (token && token_input.empty() && json_string_text(*token, decoded) == discriminator->tag_) {
+                } else if constexpr (is_ruvia_enum<typename slot_type::value_type>) {
+                    if (require_enum_name(discriminator_value) == discriminator->tag_) {
                         return;
                     }
                 }
@@ -707,7 +700,7 @@ template <typename variant_type>
 struct variant_discriminator;
 
 template <fixed_string discriminator, typename... case_types>
-struct variant_discriminator<tagged_variant<discriminator, case_types...>> {
+struct variant_discriminator<tagged_variant<discriminator, case_types...>> final {
     using variant_type = tagged_variant<discriminator, case_types...>;
     static constexpr std::string_view name = discriminator.view();
 

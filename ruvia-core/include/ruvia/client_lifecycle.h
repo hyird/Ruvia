@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -13,6 +14,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
@@ -22,7 +24,7 @@
 
 namespace ruvia {
 
-enum class client_phase : unsigned char {
+enum class client_phase : std::uint8_t {
     fresh,
     connecting,
     connected,
@@ -37,7 +39,7 @@ enum class client_phase : unsigned char {
 template <typename owner_type>
 class client_lifecycle final {
 public:
-    client_lifecycle(owner_type& owner_value, const event_loop& loop, const worker_ref& worker_value, client_phase initial = client_phase::fresh) :
+    client_lifecycle(owner_type& owner_value, const event_loop& loop RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, client_phase initial = client_phase::fresh) :
         owner_(owner_value),
         loop_(loop),
         worker_(worker_value),
@@ -45,6 +47,11 @@ public:
         phase_(initial) {
         operations_.bind_worker(worker_value);
     }
+    client_lifecycle(owner_type&, event_loop&&, const worker_ref&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, const event_loop&&, const worker_ref&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, const event_loop&, worker_ref&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, const event_loop&, const worker_ref&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, event_loop&&, worker_ref&&, client_phase = client_phase::fresh) = delete;
 
     ~client_lifecycle() {
         if (phase_.load(std::memory_order_acquire) != client_phase::closed || !close_complete_ || operations_.has_pending_operations()) {
@@ -66,18 +73,16 @@ public:
         try {
             std::weak_ptr<owner_type> weak = owner_.shared_from_this();
             stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
-                if (const auto state = weak.lock()) {
-                    co_await shutdown_owned(state, shutdown_mode::retirement);
-                }
+                return shutdown_if_alive(weak);
             });
         } catch (...) {
             owner_.backend().close_now();
-            phase_.store(client_phase::closed, std::memory_order_release);
             // No client or stop callback has been published yet.
             if (close_started_ || close_complete_) {
                 std::terminate();
             }
             close_complete_ = true;
+            phase_.store(client_phase::closed, std::memory_order_release);
             throw;
         }
     }
@@ -93,13 +98,15 @@ public:
         }
     }
 
-    [[nodiscard]] ::ruvia::operation_scope& operation_scope() noexcept {
+    [[nodiscard]] ::ruvia::operation_scope& operation_scope() & noexcept RUVIA_LIFETIMEBOUND {
         return operations_;
     }
+    ::ruvia::operation_scope& operation_scope() && = delete;
 
-    [[nodiscard]] stop_token token() const noexcept {
+    [[nodiscard]] stop_token token() const& noexcept {
         return stop_.token();
     }
+    stop_token token() const&& = delete;
 
     void request_close() noexcept {
         stop_.request_stop();
@@ -129,10 +136,8 @@ public:
     }
 
 private:
-    enum class shutdown_mode : unsigned char {
-        caller,
-        retirement,
-    };
+    enum class shutdown_mode : std::uint8_t { caller,
+        retirement };
 
     [[nodiscard]] static std::string message(std::string_view suffix) {
         std::string result(owner_type::client_name);
@@ -175,14 +180,12 @@ private:
         } catch (...) {
             owner_.backend().close_now();
             stop_.request_stop();
-            phase_.store(client_phase::closed, std::memory_order_release);
             connecting_ = false;
-            if (close_started_) {
-                close_signal_.notify();
-            } else if (!close_complete_) {
+            if (!close_started_ && !close_complete_) {
                 close_complete_ = true;
-                close_signal_.notify();
+                phase_.store(client_phase::closed, std::memory_order_release);
             }
+            close_signal_.notify();
             throw;
         }
     }
@@ -195,6 +198,12 @@ private:
             }
         }
         return false;
+    }
+
+    [[nodiscard]] static task<void> shutdown_if_alive(std::weak_ptr<owner_type> weak) {
+        if (auto state = weak.lock()) {
+            co_await shutdown_owned(std::move(state), shutdown_mode::retirement);
+        }
     }
 
     [[nodiscard]] static task<void> shutdown_owned(std::shared_ptr<owner_type> state_value, shutdown_mode mode) {
@@ -264,9 +273,9 @@ private:
         if (!worker_.is_current() || !close_started_ || close_complete_ || connecting_ || operations_.has_pending_operations()) {
             std::terminate();
         }
-        phase_.store(client_phase::closed, std::memory_order_release);
         close_failure_ = std::move(failure);
         close_complete_ = true;
+        phase_.store(client_phase::closed, std::memory_order_release);
         close_signal_.notify();
         if (close_failure_) {
             loop_.report_failure(close_failure_);
@@ -277,13 +286,14 @@ private:
     const event_loop& loop_;
     const worker_ref& worker_;
     stop_source stop_;
-    event_loop_stop_registration stop_registration_;
     worker_signal close_signal_;
     bool close_started_{};
     bool close_complete_{};
     std::exception_ptr close_failure_;
     std::atomic<client_phase> phase_;
     bool connecting_{};
+    // Unlink stop callback before invalidating cold operations and retiring.
+    event_loop_stop_registration stop_registration_;
     // Last: invalidate cold operations before backend and allocator retirement.
     ::ruvia::operation_scope operations_;
 };

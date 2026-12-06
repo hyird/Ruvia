@@ -2078,15 +2078,15 @@ TEST(Ruvia, db_postgresql_declares_float8_for_doubles_and_leaves_other_parameter
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         // An integral double must still reach the server as float8.
         const std::array<db_value, 4> params{db_value{5}, db_value{5.0}, db_value{true}, db_value{"text"}};
-        (void)co_await handle.query("SELECT $1, $2, $3, $4", std::span<const db_value>(params));
+        (void)co_await executor.query("SELECT $1, $2, $3, $4", std::span<const db_value>(params));
         // Untyped, json_build_object's variadic "any" arguments cannot be resolved.
         auto operation = [&] {
             db_query query;
             query.select(db_expr::call("json_build_object", {db_expr::value("k"), db_expr::value(5)})).from("records");
-            return handle.query(query);
+            return executor.query(query);
         }();
         // The query and its expression graph are gone before the task starts.
         (void)co_await std::move(operation);
@@ -2113,12 +2113,12 @@ TEST(Ruvia, db_postgresql_owns_lazy_query_inputs_and_preserves_text_parameter_va
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         auto operation = [&] {
             const std::array<char, 4> unterminated{'a', 'b', 'c', '!'};
             const std::string long_value(4096, 'x');
             const std::array params{db_value{std::string_view(unterminated.data(), 3)}, db_value{long_value}, db_value{std::string_view{}}, db_value{nullptr}, db_value{false}, db_value{-7}, db_value{std::uint64_t{18446744073709551615ULL}}, db_value{1.5}};
-            return handle.query("SELECT $1, $2, $3, $4, $5, $6, $7, $8", params);
+            return executor.query("SELECT $1, $2, $3, $4, $5, $6, $7, $8", params);
         }();
         (void)co_await std::move(operation);
         // A compiled value is checked by the driver before it reaches the wire.
@@ -2126,7 +2126,7 @@ TEST(Ruvia, db_postgresql_owns_lazy_query_inputs_and_preserves_text_parameter_va
         const std::array invalid_params{db_value{std::string_view(invalid_text)}};
         bool rejected = false;
         try {
-            (void)co_await handle.query("SELECT $1", invalid_params);
+            (void)co_await executor.query("SELECT $1", invalid_params);
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
@@ -2134,7 +2134,7 @@ TEST(Ruvia, db_postgresql_owns_lazy_query_inputs_and_preserves_text_parameter_va
         // Validation failure keeps the connection reusable, and this query
         // must not borrow the previous operation's parameter storage.
         const std::array params{db_value{"next"}, db_value{9}};
-        (void)co_await handle.query("SELECT $1, $2", params);
+        (void)co_await executor.query("SELECT $1, $2", params);
     });
     const auto statements = peer.postgres_parses();
     EXPECT_EQ(statements.size(), std::size_t{2});
@@ -2417,10 +2417,10 @@ TEST(Ruvia, db_repository_single_template_param_works_across_executor_and_transa
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::db_client client(attachment.loop(), peer.config());
     ruvia::test::drive_backend_client(attachment, client, [&](ruvia::db_client& connected) -> ruvia::task<void> {
-        const auto handle = connected.db();
-        EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(handle.repository<db_repository_test::entity_type>(), 1), "from-executor");
+        const auto executor = connected.db();
+        EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(executor.repository<db_repository_test::entity_type>(), 1), "from-executor");
 
-        auto tx = co_await handle.begin_transaction();
+        auto tx = co_await executor.begin_transaction();
         {
             const auto tx_repo = tx.repository<db_repository_test::entity_type>();
             EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(tx_repo, 2), "from-tx");

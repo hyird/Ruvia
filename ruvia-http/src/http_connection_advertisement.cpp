@@ -81,7 +81,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origi
 }
 
 tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t maximum) {
-    const auto payload_size = http_origin_payload_size(origins, std::min(maximum, detail::http2_max_frame_payload_size));
+    const auto payload_size = http_origin_payload_size(origins, (std::min)(maximum, detail::http2_max_frame_payload_size));
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
@@ -127,7 +127,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative
     if (!is_valid_http_header_value(field_value)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_field);
     }
-    std::size_t remaining = std::min(max_frame_size, detail::http2_max_frame_payload_size);
+    std::size_t remaining = (std::min)(max_frame_size, detail::http2_max_frame_payload_size);
     if (!detail::reserve_http_prefixed_origin(remaining, origin) || field_value.size() > remaining) {
         return tl::unexpected(http_connection_advertisement_error::limit);
     }

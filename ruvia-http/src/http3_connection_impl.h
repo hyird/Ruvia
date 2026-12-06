@@ -22,6 +22,7 @@
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
+#include "http_received_data_target.h"
 #include "http_response_framing.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
@@ -54,10 +55,11 @@ inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 
 class http3_received_data_ledger final : public http_received_data_target {
 public:
     http3_received_data_ledger(http3_received_data_credit_sink_type sink, void* context) noexcept :
+        http_received_data_target(ops_for<http3_received_data_ledger>()),
         sink_(sink),
         context_(context) {}
 
-    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept override {
+    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept {
         if (sink_ != nullptr && bytes != 0) {
             sink_(context_, stream_id, bytes);
         }

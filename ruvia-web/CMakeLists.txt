@@ -85,10 +85,12 @@ target_link_libraries(ruvia-web
     PUBLIC
         ruvia::core
         ruvia::http
+        OpenSSL::SSL
+        OpenSSL::Crypto
     PRIVATE
-        # TLS (ALPN/SNI + the socket client/server drivers) and HMAC cookie
-        # signing are Web-layer capabilities, so Web owns the direct OpenSSL
-        # dependency while the sans-I/O HTTP target remains independent.
+        # Public headers (client_tcp_transport.h via asio/ssl) include OpenSSL
+        # headers, so OpenSSL::SSL and OpenSSL::Crypto propagate publicly;
+        # QUIC TLS crypto targets stay private implementation details.
         ${RUVIA_WEB_DEPENDENCIES}
 )
 target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})

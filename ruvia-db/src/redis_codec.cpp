@@ -208,7 +208,7 @@ redisReader* redis_reply_builder::create_reader() {
     if (max_reply_bytes_.has_value()) {
         // Rejects an oversized array header before any element arrives.
         // Every element requires at least three RESP bytes (e.g. "+\r\n").
-        const auto elements = std::max<std::size_t>(1, *max_reply_bytes_ / 3);
+        const auto elements = (std::max<std::size_t>)(1, *max_reply_bytes_ / 3);
         reader_value->maxelements = static_cast<long long>(std::min(elements, static_cast<std::size_t>(REDIS_READER_MAX_ARRAY_ELEMENTS)));
     }
     reader_ = reader_value;
@@ -308,7 +308,7 @@ void* redis_reply_builder::create_array(const redisReadTask* task_value, std::si
     // Reserve only what the buffered bytes can already describe; a header
     // announcing more elements grows the array as they actually arrive.
     const auto buffered = builder.reader_->len - builder.reader_->pos;
-    const auto capacity = std::min(elements, buffered / 3);
+    const auto capacity = (std::min)(elements, buffered / 3);
     auto* node = builder.place(task_value, [&] {
         return redis_types_access::array_value(capacity);
     });

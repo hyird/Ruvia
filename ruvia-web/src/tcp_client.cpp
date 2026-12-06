@@ -37,6 +37,8 @@
 
 namespace ruvia::detail {
 
+class tcp_client_state;
+
 namespace {
 
 [[nodiscard]] std::string owned_host(const tcp_client_config& config) {
@@ -89,7 +91,6 @@ namespace {
     }
     throw std::system_error(error, "TCP client operation failed");
 }
-}  // namespace
 
 class tcp_client_backend final {
 public:
@@ -146,7 +147,7 @@ public:
     }
 
 private:
-    friend class tcp_client_state;
+    friend class ::ruvia::detail::tcp_client_state;
 
     std::string host_;
     std::vector<unsigned char> alpn_;
@@ -169,6 +170,8 @@ private:
     bool send_ended_{};
     bool eof_{};
 };
+
+}  // namespace
 
 class tcp_client_state final : public std::enable_shared_from_this<tcp_client_state> {
 public:

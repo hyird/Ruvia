@@ -220,7 +220,7 @@ private:
     return std::nullopt;
 }
 
-enum class buffered_response_recovery_action { ready,
+enum class buffered_response_recovery_action : std::uint8_t { ready,
     respond_error,
     prepare_terminal };
 
@@ -259,7 +259,7 @@ public:
     }
 
 private:
-    enum class stage { application,
+    enum class stage : std::uint8_t { application,
         negotiated_error,
         terminal };
     stage stage_{stage::application};

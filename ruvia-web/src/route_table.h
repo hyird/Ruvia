@@ -1,58 +1,22 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <deque>
 #include <exception>
-#include <filesystem>
-#include <functional>
-#include <iosfwd>
 #include <limits>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <asio/cancellation_signal.hpp>
-#include <asio/error.hpp>
-#include <asio/fwd.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/ip/udp.hpp>
-#include <openssl/ssl.h>
-
-#include "ruvia/blocking_pool.h"
-#include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop.h"
-#include "ruvia/function_ref.h"
-#include "ruvia/move_only_function.h"
-#include "ruvia/task.h"
-#include "ruvia/task_scope.h"
-#include "ruvia/worker_ref.h"
-#include "ruvia/worker_wait.h"
-#if defined(RUVIA_ENABLE_HTTP3)
-#include "ruvia/http3_connection.h"
-#endif
-#include "connection_lifecycle.h"
 #include "context_access.h"
-#include "http_client_pool.h"
 #include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_error.h"
@@ -63,10 +27,11 @@
 #include "ruvia/http_server.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/streaming.h"
+#include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_handshake.h"
-#include "server_options.h"
 #include "static_root_index.h"
 #include "worker_state.h"
 

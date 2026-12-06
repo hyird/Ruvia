@@ -1,13 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 #include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
 
-enum class route_segment_kind { literal,
+enum class route_segment_kind : std::uint8_t { literal,
     param,
     wildcard };
 

@@ -109,7 +109,7 @@ private:
         body.append("\nuser-agent=");
         body.append(c.request().header("User-Agent").value_or(""));
         body.append("\npage=");
-        const std::uint32_t page = std::max(std::uint32_t{1}, c.request().query<std::uint32_t>("page").value_or(1));
+        const std::uint32_t page = (std::max)(std::uint32_t{1}, c.request().query<std::uint32_t>("page").value_or(1));
         ruvia::append_decimal(body, page);
         body.append("\nsession=");
         body.append(c.request().cookie("session").value_or(""));

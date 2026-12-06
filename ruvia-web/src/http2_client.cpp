@@ -1203,11 +1203,29 @@ task<bool> http_client_connection::send_http2_request_data(http2_stream& stream,
     co_return status == http2_client_data_status::submitted && !stopped();
 }
 
-task<void> http_client_connection::stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload) {
-    auto& connection = http2_.connection();
-    const auto stopped = [&stream, &upload] {
+task<bool> http_client_connection::finish_http2_upload(const http_client_request_storage& request, http2_stream& stream, const http_client_output_queue& upload) {
+    const auto stopped = [&stream, &upload]() noexcept {
         return stream.failed() || stream.retryable_ || upload.stopped_;
     };
+    worker_timer_registration write_timer;
+    arm_http2_write_timer(write_timer, stream);
+    http2_client_data_status finished{};
+    if (request.is_tunnel()) {
+        finished = co_await http2_.send_data(stream.stream_id_, {}, http2_end_stream::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
+    } else {
+        const inline_http_header_views trailers(request.upload()->trailers_);
+        finished = co_await http2_.finish_request(stream.stream_id_, trailers.view(), stopped);
+    }
+    if (finished == http2_client_data_status::rejected) {
+        stream.error_ = make_error_code(http_client_errc::invalid_request);
+        http2_.submit_reset(stream.stream_id_);
+        co_return false;
+    }
+    co_return finished == http2_client_data_status::submitted && !stopped();
+}
+
+task<void> http_client_connection::stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload) {
+    auto& connection = http2_.connection();
     co_await run_multiplexed_client_upload(pool_.worker(), request, upload, stream.signal_, [&stream, &state_signal = http2_.state_signal()]() noexcept {
         stream.signal_.notify();
         state_signal.notify();
@@ -1217,22 +1235,8 @@ task<void> http_client_connection::stream_http2_upload(const http_client_request
         return request.is_tunnel() || connection.release_request_content(stream.stream_id_) != http_request_content_release_status::closed;
     }, [&](std::string_view chunk) {
         return send_http2_request_data(stream, chunk, http2_end_stream::keep_open, &upload);
-    }, [&]() -> task<bool> {
-        worker_timer_registration write_timer;
-        arm_http2_write_timer(write_timer, stream);
-        http2_client_data_status finished{};
-        if (request.is_tunnel()) {
-            finished = co_await http2_.send_data(stream.stream_id_, {}, http2_end_stream::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
-        } else {
-            const inline_http_header_views trailers(request.upload()->trailers_);
-            finished = co_await http2_.finish_request(stream.stream_id_, trailers.view(), stopped);
-        }
-        if (finished == http2_client_data_status::rejected) {
-            stream.error_ = make_error_code(http_client_errc::invalid_request);
-            http2_.submit_reset(stream.stream_id_);
-            co_return false;
-        }
-        co_return finished == http2_client_data_status::submitted && !stopped();
+    }, [&]() {
+        return finish_http2_upload(request, stream, upload);
     });
 }
 

@@ -17,6 +17,8 @@
 
 namespace ruvia::detail {
 
+namespace {
+
 // The one RFC 7692 whole-message deflate and inflate loop, shared by
 // per-connection codecs and the shared no-context-takeover codec set. Context
 // takeover is the owner's decision: these functions neither reset nor keep the
@@ -25,7 +27,7 @@ namespace ruvia::detail {
 // zlib cannot emit an 8-bit raw window, so an 8-bit sender window uses zlib's
 // 9-bit window restricted to Huffman coding, which never refers back at all.
 [[nodiscard]] constexpr int websocket_deflate_zlib_window_bits(int window_bits) noexcept {
-    return -std::max(window_bits, 9);
+    return -(std::max)(window_bits, 9);
 }
 
 [[nodiscard]] constexpr int websocket_deflate_zlib_strategy(int window_bits) noexcept {
@@ -141,6 +143,8 @@ namespace ruvia::detail {
     // Consuming every input byte alone does not detect a truncated block.
     return (inflater.native().data_type & 128) != 0 ? websocket_inflate_status::ok : websocket_inflate_status::error;
 }
+
+}  // namespace
 
 websocket_deflate::websocket_deflate(websocket_deflate_codecs* shared, websocket_zlib_options deflater, bool send_takeover, bool receive_takeover, int send_window, int receive_window) noexcept :
     shared_(shared),

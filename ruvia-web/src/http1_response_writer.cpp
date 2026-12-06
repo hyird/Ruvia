@@ -112,7 +112,7 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
         // A zero byte count would mean "the whole file": a call that only
         // finishes the head passes no file at all. The final byte is sent
         // alone, after the handle was checked once more.
-        auto next_send = std::min(remaining, max_transmit_file_bytes);
+        auto next_send = (std::min)(remaining, max_transmit_file_bytes);
         if (next_send == remaining && remaining > 1) {
             next_send = remaining - 1;
         }
@@ -138,7 +138,7 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
             lifecycle->note_write(transmit_completion.value());
             lifecycle->note_error(transmit_completion.code());
         }
-        const auto head_sent = std::min<std::uint64_t>(sent, head.size());
+        const auto head_sent = (std::min)(sent, static_cast<std::uint64_t>(head.size()));
         const auto file_sent = sent - head_sent;
         head.remove_prefix(static_cast<std::size_t>(head_sent));
         const auto transmit_error = transmit_completion.code();
@@ -173,12 +173,12 @@ void http1_deferred_access_log::defer(std::size_t head_end, const http_request& 
     const auto text_begin = text_.size();
     const auto required_text = text_begin + method.size() + path.size();
     if (required_text > text_.capacity()) {
-        text_.reserve(std::max<std::size_t>(required_text, std::max<std::size_t>(256, text_.capacity() * 2)));
+        text_.reserve((std::max)(required_text, (std::max)(std::size_t{256}, text_.capacity() * 2)));
     }
     text_.append(method);
     text_.append(path);
     if (entries_.size() == entries_.capacity()) {
-        entries_.reserve(std::max<std::size_t>(8, entries_.capacity() * 2));
+        entries_.reserve((std::max)(std::size_t{8}, entries_.capacity() * 2));
     }
     entries_.push_back({
         .head_end_ = head_end,
@@ -394,22 +394,23 @@ task<void> http1_interim_response_sink::write(void* raw, const http_interim_resp
     // A typical interim head fits the head buffer's inline storage; a
     // larger one is encoded again into heap storage of exactly its size.
     http_response_head_buffer head;
-    auto encoded = prepare_http1_interim_response_head(response, std::span<char>(head.stack_cursor(response_head_stack_bytes), response_head_stack_bytes));
-    if (const auto* error = std::get_if<http_response_head_error>(&encoded)) {
+    std::optional<decltype(prepare_http1_interim_response_head(response, std::span<char>{}))> encoded_storage;
+    encoded_storage.emplace(prepare_http1_interim_response_head(response, std::span<char>(head.stack_cursor(response_head_stack_bytes), response_head_stack_bytes)));
+    if (const auto* error = std::get_if<http_response_head_error>(&*encoded_storage)) {
         throw make_http1_response_head_exception(*error);
     }
-    if (const auto* too_small = std::get_if<http1_interim_response_buffer_too_small>(&encoded)) {
+    if (const auto* too_small = std::get_if<http1_interim_response_buffer_too_small>(&*encoded_storage)) {
         const auto head_bytes = too_small->required_head_bytes();
         head.append_generated(head_bytes, [&](char* out) noexcept {
-            encoded = prepare_http1_interim_response_head(response, std::span<char>(out, head_bytes));
+            encoded_storage.emplace(prepare_http1_interim_response_head(response, std::span<char>(out, head_bytes)));
         });
-        if (const auto* error = std::get_if<http_response_head_error>(&encoded)) {
+        if (const auto* error = std::get_if<http_response_head_error>(&*encoded_storage)) {
             throw make_http1_response_head_exception(*error);
         }
     }
     // Validation returned http_response_head_error before any buffer was
     // touched; an exactly sized buffer always holds the prepared head.
-    const auto* prepared = &std::get<prepared_http1_interim_response>(encoded);
+    const auto* prepared = &std::get<prepared_http1_interim_response>(*encoded_storage);
     if (prepared->connection_disposition() != http1_interim_connection_disposition::unchanged) {
         throw std::invalid_argument("application interim response cannot close the exchange");
     }

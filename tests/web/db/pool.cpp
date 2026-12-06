@@ -362,7 +362,9 @@ TEST(Ruvia, db_client_connect_relative_timeout_starts_when_the_cold_task_starts)
         auto shutdown = loops.loop(0).submit(client.shutdown()).take_value();
         shutdown.wait();
         loops.join();
-        EXPECT_NO_THROW(std::move(connecting).take_value());
+        std::move(connecting).take_value();
+        const auto loop = loops.loop(0);
+        EXPECT_EQ(client.worker().id(), loop.worker().id());
         std::move(shutdown).take_value();
     }
 }
@@ -434,8 +436,8 @@ TEST(Ruvia, db_pool_transaction_retirement_checks_server_state_before_reuse) {
             auto attachment = event_loop_attachment(io);
             db_client client(attachment.loop(), config);
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-                const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-                auto transaction = co_await handle.begin_transaction();
+                const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+                auto transaction = co_await executor.begin_transaction();
                 if (ending == 0) {
                     co_await transaction.commit();
                 } else if (ending == 1) {
@@ -450,7 +452,7 @@ TEST(Ruvia, db_pool_transaction_retirement_checks_server_state_before_reuse) {
                     EXPECT_TRUE(failed);
                 }
                 EXPECT_TRUE(!transaction.active());
-                const auto rows = co_await handle.query("SELECT v FROM records");
+                const auto rows = co_await executor.query("SELECT v FROM records");
                 EXPECT_EQ(rows.size(), std::size_t{1});
                 if (!rows.empty()) {
                     EXPECT_TRUE(rows.front().find("v").value_->as<std::string_view>() == "available");
@@ -474,12 +476,12 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& value) -> task<void> {
-        auto handle = value.db();
-        auto first = co_await handle.begin_transaction();
-        auto second = co_await handle.begin_transaction();
+        auto executor = value.db();
+        auto first = co_await executor.begin_transaction();
+        auto second = co_await executor.begin_transaction();
         bool timed_out = false;
         try {
-            (void)co_await handle.query("SELECT exhausted");
+            (void)co_await executor.query("SELECT exhausted");
         } catch (const db_error& error) {
             timed_out = error.code() == backend_error_code::timeout;
         }
@@ -490,7 +492,7 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
         bool cancelled = false;
         const auto wait_for_connection = [&]() -> task<void> {
             try {
-                (void)co_await handle.with_options({.stop_token_ = stop.token()}).query("SELECT cancelled");
+                (void)co_await executor.with_options({.stop_token_ = stop.token()}).query("SELECT cancelled");
             } catch (const db_error& error) {
                 cancelled = error.code() == backend_error_code::cancelled;
             }
@@ -501,7 +503,7 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
         EXPECT_TRUE(cancelled);
 
         co_await first.rollback();
-        const auto result = co_await handle.query("SELECT available");
+        const auto result = co_await executor.query("SELECT available");
         EXPECT_EQ(result.size(), std::size_t{1});
         co_await second.rollback();
     });
@@ -695,14 +697,14 @@ TEST(Ruvia, db_pool_shutdown_wakes_waiters_while_all_connections_are_leased) {
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& value) -> task<void> {
-        auto handle = value.db();
-        auto first = co_await handle.begin_transaction();
-        auto second = co_await handle.begin_transaction();
+        auto executor = value.db();
+        auto first = co_await executor.begin_transaction();
+        auto second = co_await executor.begin_transaction();
         task_scope pending(value.worker());
         bool closing = false;
         const auto wait_for_connection = [&]() -> task<void> {
             try {
-                (void)co_await handle.query("SELECT blocked");
+                (void)co_await executor.query("SELECT blocked");
             } catch (const db_error& error) {
                 closing = error.code() == backend_error_code::closing;
             }
@@ -766,16 +768,14 @@ TEST(Ruvia, db_error_carries_category_and_native_diagnostics) {
     for (const auto* error : {&timeout, &cancelled, &unique_violation}) {
         try {
             throw *error;
+        } catch (const ruvia::db_error& diagnostic) {
+            EXPECT_TRUE(diagnostic.code() == error->code());
+            EXPECT_TRUE(diagnostic.driver() == error->driver());
+            EXPECT_TRUE(diagnostic.native_code() == error->native_code());
+            EXPECT_TRUE(diagnostic.sql_state() == error->sql_state());
+            EXPECT_TRUE(diagnostic.constraint_name() == error->constraint_name());
         } catch (const std::system_error& caught) {
-            EXPECT_TRUE(caught.code() == error->code());
-            const auto* diagnostic = dynamic_cast<const ruvia::db_error*>(&caught);
-            EXPECT_TRUE(diagnostic != nullptr);
-            if (diagnostic != nullptr) {
-                EXPECT_TRUE(diagnostic->driver() == error->driver());
-                EXPECT_TRUE(diagnostic->native_code() == error->native_code());
-                EXPECT_TRUE(diagnostic->sql_state() == error->sql_state());
-                EXPECT_TRUE(diagnostic->constraint_name() == error->constraint_name());
-            }
+            ADD_FAILURE() << "expected db_error, got system_error: " << caught.what();
         }
     }
 }
@@ -1215,20 +1215,20 @@ INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(data
 
 namespace {
 
-enum class statement_kind { query,
+enum class statement_kind : std::uint8_t { query,
     execute,
     stream };
 
-ruvia::task<void> run_statement(ruvia::db_executor& handle, statement_kind kind) {
+ruvia::task<void> run_statement(ruvia::db_executor& executor, statement_kind kind) {
     switch (kind) {
         case statement_kind::query:
-            (void)co_await handle.query("SELECT v");
+            (void)co_await executor.query("SELECT v");
             break;
         case statement_kind::execute:
-            (void)co_await handle.execute("SELECT v");
+            (void)co_await executor.execute("SELECT v");
             break;
         case statement_kind::stream: {
-            auto stream = co_await handle.query_stream("SELECT v");
+            auto stream = co_await executor.query_stream("SELECT v");
             while (co_await stream.read()) {
             }
             break;
@@ -1249,15 +1249,15 @@ void check_session_ended_while_idle(ruvia::test::backend_startup_peer& peer, ruv
     std::optional<std::error_code> code;
     std::string after{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto first = co_await handle.query("SELECT v FROM before");
+        auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto first = co_await executor.query("SELECT v FROM before");
         before = first.front().find("v").value_->as<std::string_view>().value_or("");
         peer.wait_for_idle_close();
         // The peer has closed its end; give its FIN the loopback hop to this
         // worker's socket before the next lease looks at it.
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(50));
         try {
-            const auto second = co_await handle.query("SELECT v FROM after");
+            const auto second = co_await executor.query("SELECT v FROM after");
             after = second.front().find("v").value_->as<std::string_view>().value_or("");
         } catch (const db_error& error) {
             code = error.code();
@@ -1290,9 +1290,9 @@ TEST(Ruvia, db_connection_lost_mid_result_is_an_io_error) {
             auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
             std::optional<std::error_code> code;
             test::with_connected_db_client(attachment, db_config{.driver_ = driver}, test::backend_startup_peer::after_startup::drop_mid_result, [&](db_client& client) -> task<void> {
-                auto handle = client.db();
+                auto executor = client.db();
                 try {
-                    co_await run_statement(handle, kind);
+                    co_await run_statement(executor, kind);
                 } catch (const db_error& error) {
                     code = error.code();
                 }
@@ -1336,14 +1336,14 @@ TEST(Ruvia, db_rejected_statement_keeps_the_pooled_connection) {
     std::string sql_state{};
     std::string kept{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         try {
-            (void)co_await handle.execute("INSERT INTO jobs (key) VALUES ('a')");
+            (void)co_await executor.execute("INSERT INTO jobs (key) VALUES ('a')");
         } catch (const db_error& error) {
             code = error.code();
             sql_state = error.sql_state().value_or("");
         }
-        const auto rows = co_await handle.query("SELECT v FROM records");
+        const auto rows = co_await executor.query("SELECT v FROM records");
         kept = rows.front().find("v").value_->as<std::string_view>().value_or("");
     });
     EXPECT_TRUE(code == backend_error_code::command_failed);
@@ -1364,9 +1364,9 @@ TEST(Ruvia, db_postgresql_statement_error_omits_server_text) {
     std::string sql_state{};
     std::string message{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         try {
-            (void)co_await handle.execute("INSERT INTO users (email) VALUES ($1)", std::string("secret@example.com"));
+            (void)co_await executor.execute("INSERT INTO users (email) VALUES ($1)", std::string("secret@example.com"));
         } catch (const db_error& error) {
             code = error.code();
             sql_state = error.sql_state().value_or("");
@@ -1392,15 +1392,15 @@ TEST(Ruvia, db_rejected_transaction_statement_rolls_back_on_the_kept_connection)
     bool transaction_failed = false;
     std::string after{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
-        auto transaction = co_await handle.begin_transaction();
+        auto executor = connected.db();
+        auto transaction = co_await executor.begin_transaction();
         try {
             (void)co_await transaction.query("SELEC v FROM records");
         } catch (const db_error& error) {
             code = error.code();
         }
         transaction_failed = !transaction.active();
-        const auto rows = co_await handle.query("SELECT v FROM records");
+        const auto rows = co_await executor.query("SELECT v FROM records");
         after = rows.front().find("v").value_->as<std::string_view>().value_or("");
     });
     EXPECT_TRUE(code == backend_error_code::command_failed);
@@ -1428,18 +1428,18 @@ TEST(Ruvia, db_copy_result_fails_the_statement_and_closes_the_connection) {
             std::optional<std::error_code> code;
             std::string fresh{};
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-                auto handle = connected.db();
+                auto executor = connected.db();
                 const auto sql = copy == direction::input ? "COPY records FROM STDIN" : "COPY records TO STDOUT";
                 try {
                     if (kind == statement_kind::query) {
-                        (void)co_await handle.query(sql);
+                        (void)co_await executor.query(sql);
                     } else {
-                        (void)co_await handle.execute(sql);
+                        (void)co_await executor.execute(sql);
                     }
                 } catch (const db_error& error) {
                     code = error.code();
                 }
-                const auto rows = co_await handle.query("SELECT v FROM records");
+                const auto rows = co_await executor.query("SELECT v FROM records");
                 fresh = rows.front().find("v").value_->as<std::string_view>().value_or("");
             });
             EXPECT_TRUE(code == backend_error_code::protocol_error);
@@ -1468,19 +1468,19 @@ TEST(Ruvia, db_mariadb_statement_error_omits_server_text) {
     std::vector<std::optional<std::int64_t>> native_codes;
     std::vector<std::string> sql_states;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         const auto record = [&](const db_error& error) {
             messages.emplace_back(error.what());
             native_codes.push_back(error.native_code());
             sql_states.emplace_back(error.sql_state().value_or(""));
         };
         try {
-            (void)co_await handle.execute("INSERT INTO users (email) VALUES ('secret@example.com')");
+            (void)co_await executor.execute("INSERT INTO users (email) VALUES ('secret@example.com')");
         } catch (const db_error& error) {
             record(error);
         }
         try {
-            (void)co_await handle.execute("INSERT INTO users (email) VALUES (?)", std::string("secret@example.com"));
+            (void)co_await executor.execute("INSERT INTO users (email) VALUES (?)", std::string("secret@example.com"));
         } catch (const db_error& error) {
             record(error);
         }
@@ -1502,8 +1502,8 @@ namespace {
 constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id = $1";
 
 template <typename param_type>
-ruvia::task<std::string> first_value(ruvia::db_executor& handle, param_type param) {
-    const ruvia::db_rows rows = co_await handle.query(cached_sql, param);
+ruvia::task<std::string> first_value(ruvia::db_executor& executor, param_type param) {
+    const ruvia::db_rows rows = co_await executor.query(cached_sql, param);
     co_return std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
 }
 
@@ -1523,12 +1523,12 @@ TEST(Ruvia, db_postgresql_repeated_statement_is_parsed_once_per_connection) {
     db_client client(attachment.loop(), peer.config());
     std::vector<std::string> values{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         for (const std::int64_t id : {1, 2, 3}) {
-            values.push_back(co_await first_value(handle, id));
+            values.push_back(co_await first_value(executor, id));
         }
         for (const double id : {1.5, 2.5, 3.5}) {
-            values.push_back(co_await first_value(handle, id));
+            values.push_back(co_await first_value(executor, id));
         }
     });
     EXPECT_TRUE((values == std::vector<std::string>({std::string("a"), std::string("b"), std::string("c"), std::string("d"), std::string("e"), std::string("f")})));
@@ -1564,9 +1564,9 @@ TEST(Ruvia, db_postgresql_stale_cached_statement_is_retried) {
         db_client client(attachment.loop(), peer.config());
         std::vector<std::string> values{};
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            auto handle = connected.db();
+            auto executor = connected.db();
             for (int use = 0; use < 3; ++use) {
-                values.push_back(co_await first_value(handle, std::int64_t{1}));
+                values.push_back(co_await first_value(executor, std::int64_t{1}));
             }
         });
         EXPECT_TRUE((values == std::vector<std::string>({std::string("a"), std::string("b"), std::string("c")})));
@@ -1588,8 +1588,8 @@ TEST(Ruvia, db_postgresql_stale_statement_in_transaction_fails_and_is_parsed_aga
     bool transaction_failed = false;
     std::string after{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
-        auto transaction = co_await handle.begin_transaction();
+        auto executor = connected.db();
+        auto transaction = co_await executor.begin_transaction();
         for (int use = 0; use < 2; ++use) {
             (void)co_await transaction.query(cached_sql, std::int64_t{1});
         }
@@ -1599,7 +1599,7 @@ TEST(Ruvia, db_postgresql_stale_statement_in_transaction_fails_and_is_parsed_aga
             sql_state = error.sql_state().value_or("");
         }
         transaction_failed = !transaction.active();
-        after = co_await first_value(handle, std::int64_t{1});
+        after = co_await first_value(executor, std::int64_t{1});
     });
     EXPECT_TRUE(sql_state == "0A000");
     EXPECT_TRUE(transaction_failed);
@@ -1624,16 +1624,16 @@ TEST(Ruvia, db_postgresql_stale_sql_state_raised_by_the_statement_is_not_retried
     std::optional<std::error_code> code;
     std::string after{};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         for (int use = 0; use < 2; ++use) {
-            (void)co_await first_value(handle, std::int64_t{1});
+            (void)co_await first_value(executor, std::int64_t{1});
         }
         try {
-            (void)co_await first_value(handle, std::int64_t{1});
+            (void)co_await first_value(executor, std::int64_t{1});
         } catch (const db_error& error) {
             code = error.code();
         }
-        after = co_await first_value(handle, std::int64_t{1});
+        after = co_await first_value(executor, std::int64_t{1});
     });
     EXPECT_TRUE(code == backend_error_code::command_failed);
     EXPECT_TRUE(after == "c");
@@ -2169,12 +2169,12 @@ TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_
         }
     };
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope scope(connected.worker());
-        scope.spawn(pipeline_test::query(handle, "SELECT v FROM first_q", q1));
+        scope.spawn(pipeline_test::query(executor, "SELECT v FROM first_q", q1));
         scope.spawn(run_timed_out_tx(connected, tx_outcome));
-        scope.spawn(pipeline_test::query(handle, "SELECT v FROM second_q", q2));
-        scope.spawn(pipeline_test::query(handle, "SELECT v FROM third_q", q3));
+        scope.spawn(pipeline_test::query(executor, "SELECT v FROM second_q", q2));
+        scope.spawn(pipeline_test::query(executor, "SELECT v FROM third_q", q3));
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(160));
         peer.release_hold(1);
         co_await scope.join();

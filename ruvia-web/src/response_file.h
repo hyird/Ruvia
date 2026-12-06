@@ -720,7 +720,7 @@ private:
         void reset() noexcept;
 
     private:
-        struct buffer_deleter {
+        struct buffer_deleter final {
             void operator()(char* bytes) const noexcept;
         };
 

@@ -8,14 +8,12 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -34,7 +32,6 @@
 #include <asio/ip/udp.hpp>
 
 #include "app_state.h"
-#include "config_validation.h"
 #include "ruvia/app.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_server.h"

@@ -34,7 +34,7 @@ namespace ruvia {
 namespace {
 
 std::size_t default_loop_count() noexcept {
-    return std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    return (std::max)(std::size_t{1}, static_cast<std::size_t>(std::thread::hardware_concurrency()));
 }
 
 // A pointer borrows (as a non-owning alias), options build an owned pool,

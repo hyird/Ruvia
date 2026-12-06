@@ -1192,21 +1192,24 @@ void exercise_protocol(ruvia::http_client_versions protocol) {
                     EXPECT_EQ(server.stats().active_connections_, 0U);
                 } catch (...) {
                     exchange_failure = std::current_exception();
-                    try {
-                        std::rethrow_exception(exchange_failure);
-                    } catch (const std::exception& error) {
-                        std::string detail = std::string(observed.scenario_) + ": " + error.what();
-                        if (const auto* client_error = dynamic_cast<const ruvia::http_client_error*>(&error)) {
-                            detail += " [client code=" + std::to_string(client_error->code().value());
-                            if (const auto status = client_error->status()) {
-                                detail += ", status=" + std::to_string(status->value());
-                            }
-                            detail += "]";
-                        } else if (const auto* system_error = dynamic_cast<const std::system_error*>(&error)) {
-                            detail += std::string(" [") + system_error->code().category().name() + ":" + std::to_string(system_error->code().value()) + "]";
-                        }
+                    const auto append_observed_counts = [&](std::string detail) {
                         detail += " [entered=" + std::to_string(observed.entered_) + ", retired=" + std::to_string(observed.retired_) + "]";
                         exchange_failure = std::make_exception_ptr(std::runtime_error(std::move(detail)));
+                    };
+                    try {
+                        std::rethrow_exception(exchange_failure);
+                    } catch (const ruvia::http_client_error& client_error) {
+                        std::string detail = std::string(observed.scenario_) + ": " + client_error.what() + " [client code=" + std::to_string(client_error.code().value());
+                        if (const auto status = client_error.status()) {
+                            detail += ", status=" + std::to_string(status->value());
+                        }
+                        detail += "]";
+                        append_observed_counts(std::move(detail));
+                    } catch (const std::system_error& system_error) {
+                        std::string detail = std::string(observed.scenario_) + ": " + system_error.what() + " [" + system_error.code().category().name() + ":" + std::to_string(system_error.code().value()) + "]";
+                        append_observed_counts(std::move(detail));
+                    } catch (const std::exception& error) {
+                        append_observed_counts(std::string(observed.scenario_) + ": " + error.what());
                     } catch (...) {
                         exchange_failure = std::current_exception();
                     }

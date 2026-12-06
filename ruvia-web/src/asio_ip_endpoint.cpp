@@ -24,66 +24,9 @@ namespace {
     return value >= '0' && value <= '9';
 }
 
-[[nodiscard]] constexpr bool is_hex_digit(char value) noexcept {
-    return is_decimal_digit(value) || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F');
-}
-
-// Exactly four decimal octets, each 1-3 digits without leading zeros and at
-// most 255. Returns the bytes in network order on success.
-[[nodiscard]] std::optional<asio::ip::address_v4::bytes_type> parse_ipv4_literal(std::string_view text) noexcept {
-    asio::ip::address_v4::bytes_type bytes{};
-    std::size_t position = 0;
-    for (std::size_t octet = 0; octet < bytes.size(); ++octet) {
-        if (octet != 0) {
-            if (position >= text.size() || text[position] != '.') {
-                return std::nullopt;
-            }
-            ++position;
-        }
-        std::size_t digits = 0;
-        unsigned value = 0;
-        while (position < text.size() && is_decimal_digit(text[position])) {
-            if (digits == 3 || (digits == 1 && value == 0)) {
-                return std::nullopt;
-            }
-            value = value * 10 + static_cast<unsigned>(text[position] - '0');
-            ++digits;
-            ++position;
-        }
-        if (digits == 0 || value > 255) {
-            return std::nullopt;
-        }
-        bytes[octet] = static_cast<unsigned char>(value);
-    }
-    if (position != text.size()) {
-        return std::nullopt;
-    }
-    return bytes;
-}
-
-// Hex digits, ':' and '.' (for an embedded IPv4 tail), optionally followed by
-// one '%' and a non-empty zone that contains no further '%'; nothing else.
-[[nodiscard]] bool is_ipv6_literal_shape(std::string_view text) noexcept {
-    const auto zone = text.find('%');
-    const auto address = text.substr(0, zone);
-    if (address.find(':') == std::string_view::npos) {
-        return false;
-    }
-    for (const char value : address) {
-        if (!is_hex_digit(value) && value != ':' && value != '.') {
-            return false;
-        }
-    }
-    if (address.find('.') != std::string_view::npos) {
-        const auto last_colon = address.rfind(':');
-        if (last_colon == std::string_view::npos || !parse_ipv4_literal(address.substr(last_colon + 1)).has_value()) {
-            return false;
-        }
-    }
-    if (zone == std::string_view::npos) {
-        return true;
-    }
-    const auto zone_name = text.substr(zone + 1);
+// Non-empty zone without control/delimiter bytes; numeric zone cannot have a
+// leading '0' and must fit asio::ip::scope_id_type.
+[[nodiscard]] bool is_valid_ipv6_zone(std::string_view zone_name) noexcept {
     if (zone_name.empty()) {
         return false;
     }
@@ -122,10 +65,17 @@ std::optional<asio::ip::address> try_parse_asio_ip_address(std::string_view text
     if (text.find('\0') != std::string_view::npos) {
         return std::nullopt;
     }
-    if (const auto v4 = parse_ipv4_literal(text)) {
-        return asio::ip::address(asio::ip::address_v4(*v4));
+    const auto zone = text.find('%');
+    if (zone == std::string_view::npos) {
+        const auto parsed = ip_address::try_parse(text);
+        if (!parsed) {
+            return std::nullopt;
+        }
+        return to_asio_address(*parsed);
     }
-    if (!is_ipv6_literal_shape(text)) {
+    const auto address_part = text.substr(0, zone);
+    const auto parsed = ip_address::try_parse(address_part);
+    if (!parsed || parsed->family() != ip_address_family::ipv6 || !is_valid_ipv6_zone(text.substr(zone + 1))) {
         return std::nullopt;
     }
     std::array<char, 128> terminated;
@@ -136,7 +86,7 @@ std::optional<asio::ip::address> try_parse_asio_ip_address(std::string_view text
     terminated[text.size()] = '\0';
     std::error_code error;
     const auto address = asio::ip::make_address_v6(terminated.data(), error);
-    if (error || (text.find('%') != std::string_view::npos && address.scope_id() == 0)) {
+    if (error || address.scope_id() == 0) {
         return std::nullopt;
     }
     return asio::ip::address(address);

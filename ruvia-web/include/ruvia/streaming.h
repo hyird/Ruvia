@@ -95,7 +95,7 @@ private:
 };
 
 // 提交成功后只有这两种正常结果：可生产正文，或整个响应已完成。
-enum class stream_commit_result { body,
+enum class stream_commit_result : std::uint8_t { body,
     completed };
 
 class response_stream_writer final {

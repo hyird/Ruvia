@@ -103,16 +103,24 @@ blocking_pool_stats application::blocking_pool_stats() const {
 
 std::vector<web_worker_ref> application::worker_refs() const {
     auto& state_value = *state_;
-    std::lock_guard lock(state_value.mutex_);
     std::vector<web_worker_ref> result;
-    if (!state_value.runtime_ || !state_value.runtime_->workers_ready_) {
-        return result;
+    for (;;) {
+        std::size_t expected = 0;
+        {
+            std::lock_guard lock(state_value.mutex_);
+            if (!state_value.runtime_ || !state_value.runtime_->workers_ready_) {
+                return {};
+            }
+            if (result.capacity() >= state_value.runtime_->workers_.size()) {
+                for (const auto& worker : state_value.runtime_->workers_) {
+                    result.push_back(worker.runtime_->web_worker());
+                }
+                return result;
+            }
+            expected = state_value.runtime_->workers_.size();
+        }
+        result.reserve(expected);
     }
-    result.reserve(state_value.runtime_->workers_.size());
-    for (const auto& worker : state_value.runtime_->workers_) {
-        result.push_back(worker.runtime_->web_worker());
-    }
-    return result;
 }
 
 web_worker_ref application::worker_for(std::uint64_t key) const {
@@ -179,27 +187,65 @@ namespace {
     };
 }
 
+using app_hook_vector_member = std::vector<detail::callback_registration<app_hook>> detail::app_state::*;
+
+application& append_app_hook_stopped(application& app, detail::app_state& state_value, app_hook_vector_member member, app_hook hook, const char* running_message, const char* null_message) {
+    auto owned = detail::own_callback(std::move(hook));
+    if (!owned) {
+        throw std::invalid_argument(null_message);
+    }
+    for (;;) {
+        std::size_t needed_capacity = 0;
+        bool appended = false;
+        detail::mutate_stopped_app(app, state_value, running_message, [&](detail::app_state& current) {
+            auto& hooks = current.*member;
+            if (hooks.size() < hooks.capacity()) {
+                hooks.push_back(std::move(owned));
+                appended = true;
+            } else {
+                needed_capacity = (std::max)(hooks.capacity() * 2U, std::size_t{4});
+            }
+        });
+        if (appended) {
+            return app;
+        }
+        std::vector<detail::callback_registration<app_hook>> grown;
+        grown.reserve(needed_capacity);
+        std::vector<detail::callback_registration<app_hook>> retired;
+        detail::mutate_stopped_app(app, state_value, running_message, [&](detail::app_state& current) {
+            auto& hooks = current.*member;
+            if (hooks.capacity() < grown.capacity()) {
+                for (auto& existing : hooks) {
+                    grown.push_back(std::move(existing));
+                }
+                retired.swap(hooks);
+                hooks.swap(grown);
+            }
+        });
+    }
+}
+
 }  // namespace
 
 application& application::document_root(document_root_config config) & {
+    if (config.root_.empty()) {
+        throw std::invalid_argument("document root must not be empty");
+    }
+    detail::ensure_positive_duration(config.refresh_interval_, "document root refresh interval must be greater than zero");
+    detail::validate_static_root_options(config.static_options_);
+    const auto precompression = make_static_root_precompression_options(config);
+
+    detail::app_document_root_config replacement(detail::store_validated_static_root_config(config.static_options_));
+    http_assign_native_path(replacement.root_, config.root_);
+    replacement.refresh_interval_ = config.refresh_interval_;
+    replacement.precompression_ = precompression;
+    replacement.resident_ = detail::static_root_resident_options{
+        .max_file_bytes_ = config.static_options_.resident_max_bytes_.value_or(std::size_t{64} * 1024),
+        .budget_bytes_ = config.static_options_.resident_budget_bytes_.value_or(std::size_t{16} * 1024 * 1024),
+    };
+
     std::optional<detail::app_document_root_config> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&config, &retired](detail::app_state& state_value) {
-        if (config.root_.empty()) {
-            throw std::invalid_argument("document root must not be empty");
-        }
-        detail::ensure_positive_duration(config.refresh_interval_, "document root refresh interval must be greater than zero");
-        detail::validate_static_root_options(config.static_options_);
-        const auto precompression = make_static_root_precompression_options(config);
-
-        detail::app_document_root_config replacement(detail::store_validated_static_root_config(config.static_options_));
-        http_assign_native_path(replacement.root_, config.root_);
-        replacement.refresh_interval_ = config.refresh_interval_;
-        replacement.precompression_ = precompression;
-        replacement.resident_ = detail::static_root_resident_options{
-            .max_file_bytes_ = config.static_options_.resident_max_bytes_.value_or(std::size_t{64} * 1024),
-            .budget_bytes_ = config.static_options_.resident_budget_bytes_.value_or(std::size_t{16} * 1024 * 1024),
-        };
-
+    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::app_state& state_value) {
         retired = std::exchange(state_value.document_root_config_, std::move(replacement));
     });
 }
@@ -256,18 +302,22 @@ application& application::workers(application_worker_config config) & {
 }
 
 application& application::server(server_config config) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot change server config while app is running", [&config](detail::app_state& state_value) {
-        state_value.options_.set_server(config);
+    detail::http_server_options validated;
+    validated.set_server(config);
+    std::optional<server_config> retired_server;
+    std::optional<http_cors_policy> retired_cors;
+    return detail::mutate_stopped_app(*this, *state_, "cannot change server config while app is running", [&validated, &retired_server, &retired_cors](detail::app_state& state_value) {
+        retired_server.emplace();
+        std::swap(*retired_server, state_value.options_.server_);
+        std::swap(state_value.options_.server_, validated.server_);
+        state_value.options_.compression_ = validated.compression_;
+        retired_cors.swap(state_value.options_.cors_);
+        state_value.options_.cors_.swap(validated.cors_);
     });
 }
 
 application& application::on_start(app_hook hook) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot register on_start hook while app is running", [hook = detail::own_callback(std::move(hook))](detail::app_state& state_value) mutable {
-        if (!hook) {
-            throw std::invalid_argument("on_start hook must not be null");
-        }
-        state_value.on_start_hooks_.push_back(std::move(hook));
-    });
+    return append_app_hook_stopped(*this, *state_, &detail::app_state::on_start_hooks_, std::move(hook), "cannot register on_start hook while app is running", "on_start hook must not be null");
 }
 
 application& application::on_start(std::nullptr_t) & {
@@ -278,12 +328,7 @@ application& application::on_start(std::nullptr_t) & {
 }
 
 application& application::on_stop(app_hook hook) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot register on_stop hook while app is running", [hook = detail::own_callback(std::move(hook))](detail::app_state& state_value) mutable {
-        if (!hook) {
-            throw std::invalid_argument("on_stop hook must not be null");
-        }
-        state_value.on_stop_hooks_.push_back(std::move(hook));
-    });
+    return append_app_hook_stopped(*this, *state_, &detail::app_state::on_stop_hooks_, std::move(hook), "cannot register on_stop hook while app is running", "on_stop hook must not be null");
 }
 
 application& application::on_stop(std::nullptr_t) & {
@@ -293,14 +338,18 @@ application& application::on_stop(std::nullptr_t) & {
 }
 
 application& application::trusted_proxies(trusted_proxy_config config) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot change trusted proxies while app is running", [config = std::move(config)](detail::app_state& state_value) {
-        state_value.options_.set_trusted_proxies(config);
+    detail::http_server_options validated;
+    validated.set_trusted_proxies(config);
+    http_client_ip_extractor retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot change trusted proxies while app is running", [&validated, &retired](detail::app_state& state_value) {
+        retired = std::exchange(state_value.options_.trusted_proxies_, std::move(validated.trusted_proxies_));
     });
 }
 
 application& application::trusted_proxies(std::nullptr_t) & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot change trusted proxies while app is running", [](detail::app_state& state_value) {
-        state_value.options_.clear_trusted_proxies();
+    http_client_ip_extractor retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot change trusted proxies while app is running", [&retired](detail::app_state& state_value) {
+        retired = std::exchange(state_value.options_.trusted_proxies_, http_client_ip_extractor{});
     });
 }
 

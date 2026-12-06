@@ -16,7 +16,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http_tunnel_session.h"
-#include "ip_address_conversion.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"

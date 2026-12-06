@@ -139,7 +139,7 @@ public:
     dns_resolver& operator=(dns_resolver&& other) noexcept;
 
     template <typename host_type>
-        requires std::convertible_to<host_type&&, std::string_view>
+        requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
     [[nodiscard]] dns_resolve_operation resolve(host_type&& host, std::uint16_t port, const operation_deadline& timeout, stop_token stop = {}) {
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};
@@ -259,9 +259,6 @@ private:
         bool active_{false};
     };
 
-    void start_next() noexcept;
-    void schedule_next() noexcept;
-    void on_delay(worker_timer_status outcome) noexcept;
     void on_connect(std::size_t index, const std::error_code& error) noexcept;
     void close_active() noexcept;
 

@@ -785,7 +785,7 @@ task<void> verify_committed_move_only_delivery(const worker_ref& worker) {
 
 }  // namespace ruvia::test::one_shot_tests
 
-namespace {
+namespace ruvia::test::worker_wait_one_shot_tests {
 
 class throwing_move final {
 public:
@@ -1019,9 +1019,10 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     success = success && completed;
 }
 
-}  // namespace
+}  // namespace ruvia::test::worker_wait_one_shot_tests
 
 TEST(Ruvia, OneShotLifecycle) {
+    using namespace ruvia::test::worker_wait_one_shot_tests;
     bool success = false;
     bool cold_wait_operations_safe = false;
     bool payload_retirement_safe = false;
@@ -1262,7 +1263,7 @@ TEST(Ruvia, WorkerDeliveryRejectedAccessBypassesPayloadAddressOperator) {
     EXPECT_EQ(constant.rejected(), nullptr);
 }
 
-namespace {
+namespace ruvia::test::worker_wait_lease_tests {
 
 ruvia::task<void> exercise_lease_and_close(ruvia::pool_lease_scheduler& scheduler, asio::io_context& io_context, bool& success) {
     {
@@ -1390,6 +1391,11 @@ ruvia::task<void> exercise_timeout_between_cancel_and_release(const ruvia::worke
     success = cancelled == ruvia::wait_status::cancelled && timed_out == ruvia::wait_status::timed_out && leased == ruvia::wait_status::value;
 }
 
+[[nodiscard]] ruvia::task<void> acquire_expect_timeout(ruvia::pool_lease_scheduler& scheduler, ruvia::operation_timeout timeout, bool& timed_out) {
+    const auto outcome = co_await scheduler.acquire({.timeout_ = timeout});
+    timed_out = outcome.status() == ruvia::wait_status::timed_out;
+}
+
 ruvia::task<void> exercise_passed_deadline_does_not_steal_same_turn_release(const ruvia::worker_ref& worker_value, bool& success) {
     ruvia::pool_lease_scheduler scheduler(1, worker_value);
     const ruvia::operation_timeout passed(std::chrono::steady_clock::time_point{});
@@ -1401,14 +1407,8 @@ ruvia::task<void> exercise_passed_deadline_does_not_steal_same_turn_release(cons
     bool zero_timed_out = false;
     bool negative_timed_out = false;
     ruvia::task_scope scope(worker_value);
-    scope.spawn([&]() -> ruvia::task<void> {
-        const auto outcome = co_await scheduler.acquire({.timeout_ = now});
-        zero_timed_out = outcome.status() == ruvia::wait_status::timed_out;
-    }());
-    scope.spawn([&]() -> ruvia::task<void> {
-        const auto outcome = co_await scheduler.acquire({.timeout_ = passed});
-        negative_timed_out = outcome.status() == ruvia::wait_status::timed_out;
-    }());
+    scope.spawn(acquire_expect_timeout(scheduler, now, zero_timed_out));
+    scope.spawn(acquire_expect_timeout(scheduler, passed, negative_timed_out));
     scheduler.release(first.value());
     co_await scope.join();
     const auto reacquired = co_await scheduler.acquire({.timeout_ = passed});
@@ -1540,9 +1540,11 @@ ruvia::task<void> exercise_repeated_test(asio::io_context& io_context, const ruv
     }
 }
 
-}  // namespace
+}  // namespace ruvia::test::worker_wait_lease_tests
 
 namespace ruvia::test::lease_handoff {
+
+using worker_wait_lease_tests::observe_waiter;
 
 struct handoff_state final {
     std::size_t depth_{};
@@ -1560,7 +1562,7 @@ task<void> release_immediately(pool_lease_scheduler& scheduler, handoff_state& s
     state.ordered_ = state.ordered_ && state.completed_ == index;
     ++state.completed_;
     ++state.depth_;
-    state.peak_ = std::max(state.peak_, state.depth_);
+    state.peak_ = (std::max)(state.peak_, state.depth_);
     scheduler.release(result.value());
     --state.depth_;
 }
@@ -1725,7 +1727,7 @@ task<void> exercise_close_with_outstanding_lease(const worker_ref& worker) {
 
 }  // namespace ruvia::test::lease_handoff
 
-namespace {
+namespace ruvia::test::worker_wait_lease_tests {
 
 // Like channel and one_shot waits, a worker that stops completes queued and
 // saturated acquires as worker_stopping, while a free slot is still leased.
@@ -1757,9 +1759,10 @@ ruvia::task<void> exercise_acquire_observes_worker_stop(ruvia::event_loop_attach
     }
 }
 
-}  // namespace
+}  // namespace ruvia::test::worker_wait_lease_tests
 
 TEST(Ruvia, PoolLeaseSchedulerLifecycle) {
+    using namespace ruvia::test::worker_wait_lease_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();
@@ -1797,10 +1800,12 @@ TEST(Ruvia, PoolLeaseCloseRejectsAcquiresAfterOutstandingLeaseReturns) {
 }
 
 TEST(Ruvia, SchedulerOwnsTimeoutForLazyAcquires) {
+    using namespace ruvia::test::worker_wait_lease_tests;
     EXPECT_TRUE(test_scheduler_owns_timeout_for_lazy_acquires());
 }
 
 TEST(Ruvia, SchedulerRetainsWorkerBindingForLazyAcquires) {
+    using namespace ruvia::test::worker_wait_lease_tests;
     EXPECT_TRUE(test_scheduler_retains_worker_binding_for_lazy_acquires());
 }
 
@@ -1819,6 +1824,7 @@ TEST(Ruvia, PoolLeaseReleaseSkipsExpiredHeadBeforeTimerDispatch) {
 }
 
 TEST(Ruvia, PoolLeaseAcquireCompletesWithWorkerStopping) {
+    using namespace ruvia::test::worker_wait_lease_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();

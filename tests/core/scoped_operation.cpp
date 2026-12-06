@@ -138,7 +138,7 @@ private:
     payload_counter* counter_{nullptr};
 };
 
-enum class direct_child_outcome { immediate,
+enum class direct_child_outcome : std::uint8_t { immediate,
     suspended,
     failed,
     cancelled };
@@ -233,13 +233,6 @@ ruvia::task<void> cold_with_reentrant_close(closing_frame_input input) {
     static_cast<void>(input);
     co_return;
 }
-
-}  // namespace ruvia::test::scoped_operation_tests
-
-namespace {
-
-using ruvia::test::scoped_operation_tests::payload_counter;
-using ruvia::test::scoped_operation_tests::tracked_payload;
 
 struct retiring_capability final {
     retiring_capability(ruvia::operation_scope& scope, payload_counter& resource, int& expired_count, bool& expired_before_cleanup, std::unique_ptr<retiring_capability>* self, std::unique_ptr<retiring_capability>* sibling) :
@@ -595,9 +588,10 @@ ruvia::task<void> run_reentrant_cold_drop(const ruvia::worker_ref& worker_value,
     co_await children.join();
 }
 
-}  // namespace
+}  // namespace ruvia::test::scoped_operation_tests
 
 TEST(Ruvia, scoped_operation_direct_spawn_retires_frame_before_join_and_capability_expiry) {
+    using namespace ruvia::test::scoped_operation_tests;
     using ruvia::test::scoped_operation_tests::direct_child_outcome;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
@@ -624,6 +618,7 @@ TEST(Ruvia, scoped_operation_direct_spawn_retires_frame_before_join_and_capabili
 }
 
 TEST(Ruvia, scoped_operation_nested_creation_during_parameter_move_keeps_frames_independent) {
+    using namespace ruvia::test::scoped_operation_tests;
     struct frame_input final {
         frame_input(tracked_payload outer, payload_counter& inner, std::optional<ruvia::task<void>>& sibling) :
             outer_(std::move(outer)),
@@ -658,6 +653,7 @@ TEST(Ruvia, scoped_operation_nested_creation_during_parameter_move_keeps_frames_
 }
 
 TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int retired = 0;
@@ -681,6 +677,7 @@ TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
 }
 
 TEST(Ruvia, scoped_operation_dropping_cold_frame_can_close_scope) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int retired = 0;
@@ -702,6 +699,7 @@ TEST(Ruvia, scoped_operation_dropping_cold_frame_can_close_scope) {
 }
 
 TEST(Ruvia, scoped_operation_scope_close_allows_retiring_frame_to_drop_its_task) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int expired = 0;
@@ -719,6 +717,7 @@ TEST(Ruvia, scoped_operation_scope_close_allows_retiring_frame_to_drop_its_task)
 }
 
 TEST(Ruvia, scoped_operation_close_and_join_releases_frame_before_expiring_capabilities) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -758,6 +757,7 @@ TEST(Ruvia, scoped_operation_close_and_join_releases_frame_before_expiring_capab
 }
 
 TEST(Ruvia, scoped_operation_exception_releases_frame_before_expiring_capabilities) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -795,6 +795,7 @@ TEST(Ruvia, scoped_operation_exception_releases_frame_before_expiring_capabiliti
 }
 
 TEST(Ruvia, scoped_operation_cooperative_cancellation_releases_frame_before_expiring_capabilities) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -829,6 +830,7 @@ TEST(Ruvia, scoped_operation_cooperative_cancellation_releases_frame_before_expi
 }
 
 TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finishes) {
+    using namespace ruvia::test::scoped_operation_tests;
     auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::operation_scope scope;
         scope.bind_worker(worker);
@@ -873,6 +875,7 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
 }
 
 TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
+    using namespace ruvia::test::scoped_operation_tests;
     const auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::worker_signal tick(worker);
         int ticks = 0;
@@ -922,6 +925,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
 }
 
 TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -981,6 +985,7 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
 }
 
 TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
+    using namespace ruvia::test::scoped_operation_tests;
     payload_counter frame_resource;
     payload_counter result_resource;
     int writes = 0;
@@ -1031,6 +1036,7 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
 }
 
 TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_results) {
+    using namespace ruvia::test::scoped_operation_tests;
     auto& context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
     const auto loop = attachment.loop();
@@ -1089,6 +1095,7 @@ TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_result
 }
 
 TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
+    using namespace ruvia::test::scoped_operation_tests;
     payload_counter result_resource;
     auto [first_slot, second_slot] = [&] {
         auto& context = ruvia::test::new_test_io_context();
@@ -1144,6 +1151,7 @@ TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
 }
 
 TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
+    using namespace ruvia::test::scoped_operation_tests;
     auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::worker_signal release_result(worker);
         ruvia::worker_signal result_received(worker);
@@ -1208,6 +1216,7 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
 }
 
 TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compete) {
+    using namespace ruvia::test::scoped_operation_tests;
     auto exercise = [](const ruvia::worker_ref& worker, bool stop_first) -> ruvia::task<void> {
         using outcome_type = ruvia::wait_result<owned_result>;
         using completion_type = ruvia::task_completion_result<outcome_type>;
@@ -1291,6 +1300,7 @@ TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compe
 }
 
 TEST(Ruvia, root_result_publication_retires_delivery_borrows_before_get_returns) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     loops.start();
@@ -1313,6 +1323,7 @@ TEST(Ruvia, root_result_publication_retires_delivery_borrows_before_get_returns)
 }
 
 TEST(Ruvia, root_rejected_launch_retires_cold_input_before_publishing_failure) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     std::atomic_uint borrows{0};
@@ -1332,6 +1343,7 @@ TEST(Ruvia, root_rejected_launch_retires_cold_input_before_publishing_failure) {
 }
 
 TEST(Ruvia, scoped_operation_result_move_failure_releases_frame_before_join) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1373,6 +1385,7 @@ TEST(Ruvia, scoped_operation_result_move_failure_releases_frame_before_join) {
 }
 
 TEST(Ruvia, scoped_operation_scope_close_reclaims_cold_frame_before_capability_expiry) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int expired_count = 0;
@@ -1391,6 +1404,7 @@ TEST(Ruvia, scoped_operation_scope_close_reclaims_cold_frame_before_capability_e
 }
 
 TEST(Ruvia, scoped_operation_expired_by_scope_close_rejects_start) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     {
@@ -1418,6 +1432,7 @@ TEST(Ruvia, scoped_operation_expired_by_scope_close_rejects_start) {
 }
 
 TEST(Ruvia, asio_deferred_start_rejects_task_expired_before_initiation) {
+    using namespace ruvia::test::scoped_operation_tests;
     asio::io_context io;
     ruvia::operation_scope scope;
     auto operation = scope.attach([]() -> ruvia::task<void> {
@@ -1435,6 +1450,7 @@ TEST(Ruvia, asio_deferred_start_rejects_task_expired_before_initiation) {
 }
 
 TEST(Ruvia, asio_start_rolls_back_when_allocator_expires_task) {
+    using namespace ruvia::test::scoped_operation_tests;
     asio::io_context io;
     ruvia::operation_scope scope;
     ruvia::test::scoped_operation_tests::payload_counter allocations;
@@ -1451,6 +1467,7 @@ TEST(Ruvia, asio_start_rolls_back_when_allocator_expires_task) {
 }
 
 TEST(Ruvia, scoped_operation_created_after_scope_close_discards_cold_frame) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     scope.close();
@@ -1478,6 +1495,7 @@ TEST(Ruvia, scoped_operation_created_after_scope_close_discards_cold_frame) {
 }
 
 TEST(Ruvia, scoped_operation_cold_frame_drop_allows_reentrant_parent_join) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1510,6 +1528,7 @@ TEST(Ruvia, scoped_operation_cold_frame_drop_allows_reentrant_parent_join) {
 }
 
 TEST(Ruvia, scoped_operation_completed_operation_rejects_second_await) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1534,6 +1553,7 @@ TEST(Ruvia, scoped_operation_completed_operation_rejects_second_await) {
 }
 
 TEST(Ruvia, scoped_operation_rejects_empty_task_without_starting) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     auto source = complete_immediately();
     auto retained = std::move(source);
@@ -1561,6 +1581,7 @@ TEST(Ruvia, scoped_operation_rejects_empty_task_without_starting) {
 }
 
 TEST(Ruvia, scoped_operation_scope_drain_allows_reentrant_join_after_all_frames_release) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1589,6 +1610,7 @@ TEST(Ruvia, scoped_operation_scope_drain_allows_reentrant_join_after_all_frames_
 }
 
 TEST(Ruvia, scoped_operation_join_rescans_after_frame_cleanup_drops_a_sibling) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int expired_count = 0;
@@ -1615,6 +1637,7 @@ TEST(Ruvia, scoped_operation_join_rescans_after_frame_cleanup_drops_a_sibling) {
 }
 
 TEST(Ruvia, scoped_capabilities_copy_move_and_unregister_without_expiring_other_owners) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     int expired_count = 0;
     test_scoped_capability source(scope, expired_count);
@@ -1642,6 +1665,7 @@ TEST(Ruvia, scoped_capabilities_copy_move_and_unregister_without_expiring_other_
 }
 
 TEST(Ruvia, scoped_capability_cleanup_can_destroy_its_owner_and_a_sibling) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
     int expired_count = 0;
@@ -1659,6 +1683,7 @@ TEST(Ruvia, scoped_capability_cleanup_can_destroy_its_owner_and_a_sibling) {
 }
 
 TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     int expired = 0;
     struct reentrant_closer final {
@@ -1676,6 +1701,7 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close) {
 }
 
 TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
+    using namespace ruvia::test::scoped_operation_tests;
     struct reentrant_join_case final {
         struct state final {
             void expire() noexcept {
@@ -1716,6 +1742,7 @@ TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
 }
 
 TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1763,6 +1790,7 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume
 }
 
 TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_inline) {
+    using namespace ruvia::test::scoped_operation_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -1829,6 +1857,7 @@ TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_
 }
 
 TEST(Ruvia, task_is_pointer_sized_and_attached_task_enforces_worker_affinity) {
+    using namespace ruvia::test::scoped_operation_tests;
     static_assert(sizeof(ruvia::task<int>) == sizeof(void*));
     static_assert(sizeof(ruvia::task<void>) == sizeof(void*));
 
@@ -1876,7 +1905,7 @@ TEST(Ruvia, task_is_pointer_sized_and_attached_task_enforces_worker_affinity) {
 
     ruvia::operation_scope bound_scope;
     const ruvia::worker_ref empty_worker;
-    EXPECT_THROW(bound_scope.bind_worker(empty_worker), std::logic_error);
+    EXPECT_THROW(bound_scope.bind_worker(empty_worker), std::invalid_argument);
     bound_scope.bind_worker(worker);
     EXPECT_THROW(bound_scope.bind_worker(worker), std::logic_error);
 

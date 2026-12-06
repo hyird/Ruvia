@@ -753,14 +753,15 @@ tls_trust_store tls_trust_store::load_default() {
         const auto end = remaining.find(separator);
         const auto directory = remaining.substr(0, end);
         if (!directory.empty()) {
-            const std::filesystem::path path{std::string(directory)};
+            const std::filesystem::path path{std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()), directory.size())};
             std::error_code error;
             std::filesystem::directory_iterator entries(path, error);
             if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
                 throw std::system_error(error, "reading system TLS trust directory");
             }
             for (const auto& entry : entries) {
-                const auto name = entry.path().filename().string();
+                const auto filename = entry.path().filename().u8string();
+                const std::string_view name(reinterpret_cast<const char*>(filename.data()), filename.size());
                 if (name.size() < 10 || name[8] != '.' || !std::all_of(name.begin(), name.begin() + 8, [](char value) {
                     return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
                 })) {
@@ -786,7 +787,14 @@ tls_trust_store tls_trust_store::load_default() {
                 }
                 bool contiguous = true;
                 for (unsigned long previous = 0; previous < sequence; ++previous) {
-                    if (!std::filesystem::exists(path / (name.substr(0, 9) + (crl ? "r" : "") + std::to_string(previous)))) {
+                    std::string sibling;
+                    sibling.reserve(24);
+                    sibling.append(name.substr(0, 9));
+                    if (crl) {
+                        sibling.push_back('r');
+                    }
+                    sibling.append(std::to_string(previous));
+                    if (!std::filesystem::exists(path / std::u8string_view(reinterpret_cast<const char8_t*>(sibling.data()), sibling.size()))) {
                         contiguous = false;
                         break;
                     }

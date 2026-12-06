@@ -1,10 +1,8 @@
 #pragma once
 
-#include <compare>
 #include <concepts>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>

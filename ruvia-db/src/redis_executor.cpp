@@ -346,7 +346,7 @@ void require_positive_redis_ttl(duration_type ttl, const char* message) {
         // Reserve half the signed range for that clock, without assuming it
         // agrees with the client's; zero must remain reserved for infinity.
         constexpr std::chrono::milliseconds limit{(std::numeric_limits<std::int64_t>::max)() / 2};
-        return std::min(*duration, limit);
+        return (std::min)(*duration, limit);
     }
     return std::nullopt;
 }

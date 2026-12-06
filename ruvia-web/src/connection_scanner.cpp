@@ -299,8 +299,10 @@ connection_scanner::connection_scanner(worker_ref worker_value, connection_scann
     impl_(std::make_unique<impl_type>(this, std::move(worker_value), std::move(options))) {}
 connection_scanner::~connection_scanner() noexcept {
     if (impl_->retire()) {
-        // The scan running further up this stack frees the impl.
-        static_cast<void>(impl_.release());
+        // The scan running further up this stack frees the impl once unlocked.
+        const auto state = impl_->timer_state_;
+        std::lock_guard lock(state->mutex_);
+        state->retired_impl_ = std::move(impl_);
     }
 }
 void connection_scanner::start() {
@@ -445,8 +447,10 @@ void connection_scanner::impl_type::schedule() {
         }
         // Past the round's end a retire() on another thread may free the
         // scanner; only one its own callback retired is still ours to free.
+        std::unique_ptr<impl_type> retired_impl;
         if (retired) {
-            delete scanner;
+            std::lock_guard lock(timer_state->mutex_);
+            retired_impl.swap(timer_state->retired_impl_);
         }
     });
 }

@@ -753,6 +753,20 @@ struct decimal_parse_access final {
         out_of_range = false;
         return decimal::parse(text, &out_of_range);
     }
+
+    static constexpr void multiply_add_10(std::uint64_t& hi, std::uint64_t& lo, std::uint32_t add) noexcept {
+        decimal::multiply_add_10(hi, lo, add);
+    }
+
+    [[nodiscard]] static constexpr decimal from_parts(std::uint64_t hi, std::uint64_t lo, std::uint8_t scale, bool negative) noexcept {
+        decimal result;
+        result.hi_ = hi;
+        result.lo_ = lo;
+        result.scale_ = scale;
+        result.negative_ = negative;
+        result.normalize_zero();
+        return result;
+    }
 };
 }  // namespace detail
 
@@ -763,16 +777,24 @@ struct enum_entry final {
     std::string_view name_;
 };
 
-#define RUVIA_ENUM_VALUE(enumerator, wire_name)                      \
-    ::ruvia::enum_entry<std::remove_cvref_t<decltype(enumerator)>> { \
-        enumerator, wire_name                                        \
+namespace detail {
+
+template <typename enum_type, typename... entry_types>
+[[nodiscard]] constexpr auto make_enum_entries(entry_types... entries) noexcept {
+    static_assert(sizeof...(entry_types) > 0, "RUVIA_ENUM requires at least one RUVIA_ENUM_VALUE");
+    return ::std::array<::ruvia::enum_entry<enum_type>, sizeof...(entry_types)>{entries...};
+}
+
+}  // namespace detail
+
+#define RUVIA_ENUM_VALUE(enumerator, wire_name)                        \
+    ::ruvia::enum_entry<::std::remove_cvref_t<decltype(enumerator)>> { \
+        enumerator, wire_name                                          \
     }
 
 #define RUVIA_ENUM(enum_type, ...)                                                              \
-    [[nodiscard]] constexpr auto ruvia_enum_entries(std::type_identity<enum_type>) noexcept {   \
-        constexpr std::array entries{__VA_ARGS__};                                              \
-        static_assert(entries.size() > 0, "RUVIA_ENUM requires at least one RUVIA_ENUM_VALUE"); \
-        return entries;                                                                         \
+    [[nodiscard]] constexpr auto ruvia_enum_entries(::std::type_identity<enum_type>) noexcept { \
+        return ::ruvia::detail::make_enum_entries<enum_type>(__VA_ARGS__);                      \
     }
 
 namespace detail {
@@ -859,17 +881,14 @@ template <typename duration_type>
 
 template <typename duration_type>
 inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
-    if constexpr (!std::same_as<duration_type, std::chrono::microseconds>) {
-        // Compare in the source precision before scaling an untrusted count to microseconds.
-        constexpr auto first = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
-        constexpr auto end = std::chrono::sys_days{std::chrono::year{10000} / 1 / 1};
-        if (tp < first || tp >= end) {
-            throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
-        }
-    }
     using enum rfc3339_subsecond_precision;
     constexpr auto precision = std::same_as<duration_type, std::chrono::microseconds> ? microseconds : (std::same_as<duration_type, std::chrono::milliseconds> ? milliseconds : seconds);
-    append_rfc3339(out, utc_microseconds(tp), precision);
+    std::array<char, rfc3339_utc_max_size> buffer{};
+    const auto formatted = format_rfc3339_utc_to(tp, buffer, precision);
+    if (!formatted.has_value()) {
+        throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
+    }
+    out.append(*formatted);
 }
 
 template <typename t_type>
@@ -1312,7 +1331,7 @@ private:
             if (size() == items_.max_size()) {
                 throw std::length_error("model boxed array is too large");
             }
-            const auto growth = std::min(std::max(size(), std::size_t{1}), items_.max_size() - size());
+            const auto growth = (std::min)((std::max)(size(), std::size_t{1}), items_.max_size() - size());
             items_.reserve(size() + growth);
         }
         auto stored = std::make_unique<t_type>(std::forward<input_type>(value));

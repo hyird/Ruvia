@@ -224,8 +224,14 @@ bool json_parse_budget::skip_value(std::string_view& input, std::size_t depth) n
     return skip_json_value(input, depth, consume);
 }
 
-bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object) noexcept {
+bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object, std::size_t object_bytes, bool take_owned) noexcept {
     json_parse_budget budget(options);
+    if (!budget.consume_bytes(object_bytes)) {
+        return false;
+    }
+    if (take_owned && !budget.consume_owned_text(body.size())) {
+        return false;
+    }
     skip_json_whitespace(body);
     if (require_object && (body.empty() || body.front() != '{')) {
         return false;
@@ -292,29 +298,18 @@ std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool no
         return std::nullopt;
     }
 
-    std::array<char, max_digits + 3> fixed;
-    auto* out = fixed.data();
-    if (negative) {
-        *out++ = '-';
-    }
-    if (point <= 0) {
-        *out++ = '0';
-        *out++ = '.';
-        out = std::fill_n(out, -point, '0');
-    }
-    std::ptrdiff_t emitted = 0;
+    std::uint64_t hi = 0;
+    std::uint64_t lo = 0;
     for (const char ch : mantissa.substr(first, last - first + 1)) {
         if (ch != '.') {
-            *out++ = ch;
-            if (++emitted == point && emitted < digits) {
-                *out++ = '.';
-            }
+            decimal_parse_access::multiply_add_10(hi, lo, static_cast<std::uint32_t>(ch - '0'));
         }
     }
-    if (point > digits) {
-        out = std::fill_n(out, point - digits, '0');
+    for (std::ptrdiff_t i = digits; i < point; ++i) {
+        decimal_parse_access::multiply_add_10(hi, lo, 0);
     }
-    return decimal::try_parse(std::string_view(fixed.data(), static_cast<std::size_t>(out - fixed.data())));
+    const auto scale = static_cast<std::uint8_t>(point >= digits ? 0 : digits - point);
+    return decimal_parse_access::from_parts(hi, lo, scale, negative);
 }
 
 std::string json_wire_sink::finish() && {

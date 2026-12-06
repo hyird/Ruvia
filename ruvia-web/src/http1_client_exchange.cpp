@@ -48,7 +48,6 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/worker_timer.h"
-#include "transport_stream_end.h"
 
 namespace ruvia::detail {
 namespace {
@@ -482,7 +481,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         }
         connection_.throw_if_aborted();
         const auto decode_step_bytes = (!needs_transfer_scratch && (head_notified || state_value.collecting_body())) ? max_response_read_chunk_bytes : http_body_buffer_bytes;
-        const auto capacity = state_value.collecting_body() ? decode_step_bytes : std::min(decode_step_bytes, max_response_bytes - state_value.pending_.size());
+        const auto capacity = state_value.collecting_body() ? decode_step_bytes : (std::min)(decode_step_bytes, max_response_bytes - state_value.pending_.size());
         const auto decoded = [&] {
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
@@ -518,7 +517,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             const auto declared = body_framing.content_length();
             const auto remaining = declared > body_wire_consumed ? declared - body_wire_consumed : std::uint64_t{0};
             if (remaining > response_read_chunk_bytes) {
-                const auto ceiling = std::min(max_response_read_chunk_bytes, std::max(response_read_chunk_bytes, max_response_bytes));
+                const auto ceiling = (std::min)(max_response_read_chunk_bytes, (std::max)(response_read_chunk_bytes, max_response_bytes));
                 read_chunk_bytes = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, ceiling));
             }
         }
@@ -681,7 +680,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
             }
             const auto room = max_response_bytes - state_value.pending_.size();
             if (!read_buffer.empty()) {
-                const auto count = std::min(read_buffer.size(), room);
+                const auto count = (std::min)(read_buffer.size(), room);
                 state_value.append_in_flight_body(std::string_view(read_buffer.data(), count));
                 read_buffer.consume(count);
                 state_value.body_signal_.notify();
@@ -694,7 +693,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
             // read_timeout_ no longer applies; the tunnel's idle timeout counts
             // both directions. A WebSocket arms read inactivity only while its
             // application is receiving.
-            const auto read = co_await read_append(read_buffer, std::min(read_chunk_bytes, room), timeout, false);
+            const auto read = co_await read_append(read_buffer, (std::min)(read_chunk_bytes, room), timeout, false);
             restart_inactivity();
             if (!read.ok()) {
                 // Same rule as a message body: a TLS peer that drops TCP

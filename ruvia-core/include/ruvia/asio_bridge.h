@@ -3,9 +3,6 @@
 #include <coroutine>
 #include <exception>
 #include <memory>
-#include <optional>
-#include <stdexcept>
-#include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -26,7 +23,6 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 

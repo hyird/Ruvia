@@ -174,10 +174,11 @@ public:
         return http_response_coding_candidates(bit(http_content_coding::identity) | bit(http_content_coding::gzip) | bit(http_content_coding::deflate) | bit(http_content_coding::brotli) | bit(http_content_coding::zstd));
     }
 
-    constexpr http_response_coding_candidates& include(http_content_coding coding) noexcept {
+    constexpr http_response_coding_candidates& include(http_content_coding coding) & noexcept RUVIA_LIFETIMEBOUND {
         bits_ = static_cast<std::uint8_t>(bits_ | bit(coding));
         return *this;
     }
+    http_response_coding_candidates& include(http_content_coding) && = delete;
 
     [[nodiscard]] constexpr bool contains(http_content_coding coding) const noexcept {
         return (bits_ & bit(coding)) != 0;

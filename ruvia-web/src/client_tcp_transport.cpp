@@ -328,7 +328,7 @@ task<client_transport_result> client_tcp_transport::connect(operation_deadline t
     co_return result_value;
 }
 
-std::string_view client_tcp_transport::alpn() noexcept {
+std::string_view client_tcp_transport::alpn() & noexcept {
     return tls_started_ ? detail::tls_selected_alpn(*stream_->native_handle()) : std::string_view{};
 }
 
@@ -399,11 +399,15 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     std::size_t sync_written = 0;
     std::array<asio::const_buffer, 8> remaining_buffers{};
     std::size_t remaining_count = 0;
+    std::size_t buffer_count = 0;
+    for (auto it = asio::buffer_sequence_begin(buffers), end = asio::buffer_sequence_end(buffers); it != end && buffer_count <= remaining_buffers.size(); ++it) {
+        ++buffer_count;
+    }
 #if defined(_WIN32)
     constexpr std::size_t max_sync_write_bytes = std::size_t{64} * 1024;
-    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && total_bytes <= max_sync_write_bytes;
+    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && buffer_count <= remaining_buffers.size() && total_bytes <= max_sync_write_bytes;
 #else
-    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0;
+    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && buffer_count <= remaining_buffers.size();
 #endif
     if (allow_sync_write) {
         auto& socket = stream_->next_layer().socket();
@@ -433,6 +437,9 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
                     }
                     piece += skip;
                     skip = 0;
+                    if (remaining_count == remaining_buffers.size()) {
+                        std::terminate();
+                    }
                     remaining_buffers[remaining_count++] = piece;
                 }
             } else if (sync_error != asio::error::would_block && sync_error != asio::error::try_again && sync_error != asio::error::interrupted) {

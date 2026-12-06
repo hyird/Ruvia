@@ -81,7 +81,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/middleware.h"` | [8.1](#api-middleware-h) | — | 中间件与 `next` |
 | `"ruvia/security_middleware.h"` | [8.2](#api-security-middleware-h) | — | 安全响应头与 CSRF |
 | `"ruvia/rate_limiting.h"` | [8.3](#api-rate-limiting-h) | — | 限流 |
-| `"ruvia/session.h"` | [8.4](#api-session-h) | — | 零 Redis 依赖的服务端会话中间件、抽象 `session_store`、`session_store_resolver` 与 `session_cookie_policy` |
+| `"ruvia/session.h"` | [8.4](#api-session-h) | — | 零 Redis 依赖的服务端会话中间件、抽象 `session_store`、`run_session` 与 `session_cookie_policy` |
 | `"ruvia/request_stream.h"` | [9.1](#api-request-stream-h) | — | 请求流分发 |
 | `"ruvia/streaming.h"` | [9.2](#api-streaming-h) | — | 流式请求体、流式响应、SSE |
 | `"ruvia/websocket.h"` | [9.3](#api-websocket-h) | — | WebSocket 会话 |
@@ -273,7 +273,7 @@ int main() {
 }
 ```
 
-- **钩子顺序**：worker 能力就绪 → `workers()` 句柄发布 → `on_start` 钩子（`run()` 调用线程）→ 开放 TCP 准入；停止时准入关闭、连接正在关闭 → `on_stop` 钩子 → join 运行时。任一 `on_start` 失败或停止请求回滚启动，`on_stop` 仍运行。
+- **钩子顺序**：worker 能力就绪 → `worker_refs()` 句柄发布 → `on_start` 钩子（`run()` 调用线程）→ 开放 TCP 准入；停止时准入关闭、连接正在关闭 → `on_stop` 钩子 → join 运行时。任一 `on_start` 失败或停止请求回滚启动，`on_stop` 仍运行。
 - **信号**：默认 `external_owner` 不安装信号处理；`install` 让 `run()` 安装 `SIGINT`/`SIGTERM` 处理并调用 `request_stop()`。
 - **注册别名位置**：`http_client()` 直接取 `http_client_config`，其 `alias_` 也是独立多 origin `http_client` 的选择键；SQL 数据库与 Redis 连接池注册位于 [`ruvia::db`](ruvia-db.md#api-db-executor-h)（自由函数 `ruvia::use_db` / `ruvia::use_redis`）。
 - **回调整体替换**：`callbacks()` 每次替换整组 [`http_server_callbacks`](#api-http-server-h)，未列出的成员随之清除；旧集合在释放应用配置锁后析构，目标析构函数可调用 `request_stop()` 或查询应用状态。`on_start(nullptr)` / `on_stop(nullptr)` 同样在解锁后析构旧钩子。
@@ -563,6 +563,8 @@ else if (!result.ok()) { /* 按状态处理未交付结果 */ }
 | `class named_capability_index final` | 启动期一次性构建的只读排序索引，请求期零分配二分查找（`find(alias)`、`default_index()`） |
 | `struct erased_capability_ops final`、`class erased_capability_registry final` | 类型擦除 Worker 本地能力生命周期函数表（`destroy_`、`empty_`、`connect_`、`close_now_`、`join_`）及移动唯一 RAII 所有者 |
 | `struct worker_capability_extension final` | 宿主注册项：`key_`（`type_key<T>()`）、`start_order_`、`app_config_`、`create_`（支持经 `lookup_peer` 解析早先启动的同 Worker 能力，如 ORM 查询缓存解析 Redis 池）与 `ops_` |
+| `template <typename definition_type, typename host_type> host_type& register_capability_definition(host_type& host, worker_capability_extension extension, definition_type replacement, const char* running_message)` | 注册或原地替换 `extension.key_` 下的命名能力配置，并在宿主配置锁释放后销毁被替换项 |
+| `template <typename host_type> host_type& clear_capability_extension(host_type& host, const void* key, const char* running_message)` | 移除 `key` 对应的能力扩展并在配置锁释放后销毁其定义集合 |
 
 ---
 
@@ -1641,7 +1643,7 @@ ruvia::http_server server(loop,
 
 - **处理器参数**：缓冲与流式路由的闭包均以 `context&` 为首参，需要消费校验结果时追加[模型参数](#api-model-binding-h)。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以 `c.websocket()` / `c.tunnel()` 运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
-- **借入客户端与状态**：`bind_*` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `c.redis(alias)`、`c.db(alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h) 等基于它们的中间件在独立 `http_server` 下可用。借入任一客户端后，客户端查找只在本 router 借入集合内解析；借入任一状态后，状态查找同理；未借入的类别沿用宿主注册。
+- **借入客户端与状态**：`bind_*` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h) 等基于它们的中间件在独立 `http_server` 下可用。借入任一客户端后，客户端查找只在本 router 借入集合内解析；借入任一状态后，状态查找同理；未借入的类别沿用宿主注册。
 - **借入约束**：客户端必须运行在本 router 的 worker 上（否则 `std::invalid_argument`）；同类别别名唯一，`"default"` 为无别名查找所指；客户端与状态须覆盖全部分发——在服务本 router 的宿主 shutdown 完成后才关闭或销毁。
 
 #### 6.2.3 API 目录
@@ -1889,6 +1891,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | --- | --- | --- | --- |
 | `relative_path_` | `borrowed_text` | `{}` | 根下已解码的相对路径（如 `req().param("*")`），不再百分号解码 |
 | `content_type_` | `borrowed_text` | `{}` | 覆盖 Content-Type |
+| `negotiate_precompressed_` | `std::optional<bool>` | `{}` | 覆盖是否按 `Accept-Encoding` 协商预压缩变体（`.br`/`.zst`/`.gz`），默认跟随服务器压缩策略 |
 
 `borrowed_file_path`：`file()` 的路径，UTF-8 文本或 `std::filesystem::path` 左值（原生字符串原样使用）；`file()` 在返回任务前复制原生形式一次（文本加 NUL 终止，Windows 上转为 UTF-16）；像 `borrowed_text` 一样拒绝拥有型临时对象，按请求拼接的路径须由调用方具名持有。
 
@@ -1960,7 +1963,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &` | 在最终响应前发送无正文 1xx 头；字段在返回前复制；启动后线性输出，未启动的操作不阻塞最终响应，最终头提交后再启动抛异常；写失败抛 `std::system_error` 并结束连接（不经 `on_error`）；`operation` 超时/停止重置请求（HTTP/2、HTTP/3 重置流，HTTP/1 关闭连接）并抛 `timed_out` / `operation_canceled`；启动前已停止则不发送 |
 | `task<void> inform(const http_interim_response_head&, operation_options = {}) && = delete` | 拒绝在右值宿主上启动：冷操作借用宿主，宿主须为具名请求对象 |
 | `bool push(http_request_head_view request)` | 在本 HTTP/2 连接排入推送请求；`false` 表示对端禁用推送或流额度不足（[`http_request_head_view.h`](ruvia-http.md#api-http-request-head-view-h)） |
-| `void advertise_origins(std::span<const std::string_view> origins)` | 连接级 ORIGIN 帧（HTTP/2、HTTP/3，需 TLS） |
+| `void advertise_origins(argument_list<std::string_view> origins)` | 连接级 ORIGIN 帧（HTTP/2、HTTP/3，需 TLS） |
 | `void advertise_alternative_service(std::string_view value)` | 连接级 ALTSVC 帧（HTTP/2） |
 | `bool early_data() const noexcept` | 请求是否携带 0-RTT 早期数据 |
 | `const connection_info& connection() const& noexcept` | 连接元数据，借用本请求传输状态 |
@@ -1970,6 +1973,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `const worker_ref& worker() const& noexcept` | 本请求借用的 worker 句柄；需长于处理器时复制 |
 | `const worker_ref& worker() const&& = delete` | 拒绝从右值宿主借用 worker 句柄；需长于请求时复制 |
 | `::ruvia::stop_token stop_token() const noexcept` | 观察 worker 关闭（`application::request_stop()` 立即关闭全部连接，无排空阶段）与子请求显式取消；`db()`、`redis()`、`run_blocking()` 自动绑定；显式 token 与之合并；协作式取消。流式响应的 token 还观察客户端离开（HTTP/1 正文完整消费后对端 FIN/RST 或写失败、HTTP/2 本流 `RST_STREAM` 或连接终止）；缓冲路由不监测读侧终止；`request_stream` 回调中非隧道请求被放弃同样触发 |
+| `::ruvia::stop_token worker_stop_token() const noexcept` | 仅观察 worker 关闭（不含单请求断连或子请求取消），适用于 single-flight 缓存刷新等共享后台任务 |
 | `std::span<const http_header> trailers() const& noexcept` | 正文读至 EOF 后的完整 trailer 段 |
 | `std::span<const http_header> trailers() const&& = delete` | 拒绝从右值宿主借用 trailer 段 |
 | `std::optional<std::string_view> trailer(std::string_view name) const& noexcept` | 按名取 trailer |
@@ -1991,7 +1995,9 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_response body(static_text body, response_options options = {}) const` | 零拷贝静态正文 |
 | `http_response text(outbound_bytes body, response_options options = {}) const` | `text/plain; charset=UTF-8` + `nosniff`，options 中已有则保留 |
 | `http_response text(static_text body, response_options options = {}) const` | 同上，零拷贝 |
-| `template <typename t_type> requires detail::is_model_json_value<t_type> http_response json(const t_type& value, response_options options = {}) const` | 序列化 `RUVIA_MODEL`、模型数组/JSON 值或实体/实体行集（`any_entity` / `entity_rows<E>`）为 `application/json`（[`model_json.h`](ruvia-http.md#api-model-json-h)、[`entity_storage.h`](ruvia-db.md#api-entity-storage-h)） |
+| `template <typename t_type> requires ... http_response json(const t_type& value, response_options options = {}) const` | 序列化 `RUVIA_MODEL`、模型数组/JSON 值、实体/实体行集（[`entity_storage.h`](ruvia-db.md#api-entity-storage-h)）或满足 `to_json(value)` / `json_model_codec<t_type>::serialize(value)` 的类型为 `application/json` |
+| `http_response json_raw(outbound_bytes body, response_options options = {}) const` | 以已构造 JSON 字节生成 `application/json` 响应，按 `outbound_bytes` 契约复制视图或接管右值缓冲 |
+| `http_response json_raw(static_text body, response_options options = {}) const` | 零拷贝静态 `application/json` 响应 |
 | `http_response html(outbound_bytes body, response_options options = {}) const` | HTML 响应 |
 | `http_response html(static_text body, response_options options = {}) const` | HTML 响应，零拷贝 |
 | `http_response redirect(redirect_response_options options, response_options extra = {}) const` | 状态取自 `options`；`extra.status_` 或 `extra.headers_` 含 Location 抛 `std::invalid_argument` |
@@ -1999,7 +2005,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_response error(const http_error_info& info, response_options extra = {}) const` | 同上，保留 `validation_issues` |
 | `task<http_response> file(file_response_options options, response_options head = {}) &` | 在 worker 的阻塞池上打开文件，完成时状态、校验器、长度/Content-Range 与打开的句柄均已确定；`head.status_` 是完整正文时的状态（未设为 200）；If-Range 只认匹配的强 ETag；池等待受 `server_config::write_timeout_` 与 `stop_token()` 约束，无法完成抛 503 `file_read_unavailable`；路径不可用 404；选项在返回前复制；明文 TCP 直接从已打开句柄发送，发送前复检，文件被原地修改则中止 |
 | `task<http_response> file(file_response_options, response_options = {}) && = delete` | 拒绝在右值宿主上创建任务（任务借用宿主） |
-| `task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {})` | 从 [`static_root`](#api-static-root-h) 快照服务；`.`/`..`/空内部段/绝对路径/NUL 为 403，未索引 404，不可接受编码 406，文件已非索引版本 500 `static_file_changed`；`root` 须长于返回的任务 |
+| `task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {}) &` | 从 [`static_root`](#api-static-root-h) 快照服务；`.`/`..`/空内部段/绝对路径/NUL 为 403，未索引 404，不可接受编码 406，文件已非索引版本 500 `static_file_changed`；`root` 须长于返回的任务（宿主 `&&` 重载 `= delete`） |
 | `task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete` | 拒绝临时 `static_root`（会在任务读取前销毁） |
 
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
@@ -2435,7 +2441,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 
 #### 8.4.1 定位要点
 
-- **可插拔存储**：`session_middleware` 通过三种方式注入 [`session_store`](#api-session-h)——共享实例（`std::shared_ptr<session_store>`）、每 Worker 工厂（`session_store_factory`）或每请求解析器（`session_store_resolver`，用于按请求上下文解析 Worker 本地后端，如 [`redis_session_middleware`](ruvia-db.md#api-redis-session-h)）。自定义存储虚函数按值接收拥有型 `std::string`，可直接实现为惰性协程而不悬垂视图。
+- **可插拔存储**：`session_middleware` 支持共享实例（`std::shared_ptr<session_store>`）与每 Worker 工厂（`session_store_factory`）；跨上下文按请求解析存储（如 [`redis_session_middleware`](ruvia-db.md#api-redis-session-h)）直接复用公开原语 `run_session(...)`。自定义存储虚函数按值接收拥有型 `std::string`，可直接实现为惰性协程而不悬垂视图。
 - **加载**：`session_middleware` 只在 Cookie 中的 ID 恰为 48 个小写十六进制字符（本中间件铸造的固定长度）时读取，其他 ID 视为不存在且不触碰后端存储；会话 Cookie 重复出现视同缺失（不加载，写入时签发新 ID）。
 - **提交**：在响应头（含流头、WebSocket/CONNECT 握手）发送前，按 TTL 持久化变更或删除会话；新会话铸造随机 ID 写入 HttpOnly Cookie。提交开始后 `set()`、`clear()`、`regenerate()` 抛 `std::logic_error`，`payload()` 仍可读。
 - **冲突**：替换已过期或已撤销的会话失败为 HTTP `409`（code `session_conflict`）。
@@ -2486,7 +2492,7 @@ ruvia::task<ruvia::http_response> login(ruvia::context& c) {
 | `explicit session_cookie_policy(const session_config& config = {})` | 校验并复制 Cookie 与签名配置 |
 | `std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND` | Cookie 名视图（`const&& = delete`） |
 | `std::chrono::seconds ttl() const noexcept` | 会话 TTL |
-| `std::optional<std::string_view> verify_cookie_id(std::string_view cookie_value RUVIA_LIFETIMEBOUND) const` | 从原始 Cookie 值提取并（配置 `secret_` 时）验签 48 位小写十六进制会话 ID；篡改或格式不符返回 `nullopt`；仅 HMAC 计算本身失败（分配、OpenSSL）时抛异常 |
+| `std::optional<std::string_view> verify_cookie_id(std::string_view cookie_value RUVIA_LIFETIMEBOUND) const` | 从原始 Cookie 值提取并（配置 `secret_` 时）验签 48 位小写十六进制会话 ID；篡改或格式不符返回 `nullopt`；仅 HMAC 计算本身失败（分配、OpenSSL）时抛异常；临时拥有型字符串右值重载已删除 |
 | `std::string format_cookie_value(std::string_view session_id) const` | 格式化原始或 HMAC 签名后的 Cookie 值 |
 | `cookie_options cookie_attributes(bool connection_secure) const noexcept` / `deletion_cookie_attributes(bool connection_secure) const noexcept` | 签发或清除会话 Cookie 的属性选项 |
 | `static std::string generate_id()` | 生成密码学随机的 48 字符小写十六进制会话 ID |
@@ -2502,12 +2508,12 @@ ruvia::task<ruvia::http_response> login(ruvia::context& c) {
 | `virtual task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0` | 原子将已存在的 `old_session_id` 替换为携带 `payload` 与正 `ttl` 的 `new_session_id`；旧 ID 已过期/被撤销或新 ID 已存在返回 `false` |
 | `virtual task<bool> destroy(std::string session_id, operation_options options = {}) = 0` | 删除 `session_id`；条目存在且被删除返回 `true` |
 
-**工厂与解析器别名**
+**工厂与执行原语**
 
 | 声明 | 说明 |
 | --- | --- |
 | `using session_store_factory = std::function<std::shared_ptr<session_store>()>;` | 每 worker 工厂：向 `application` 或 `router` 注册 `session_middleware` 时为每个 worker 独立构造 worker 本地 `session_store` |
-| `using session_store_resolver = std::function<std::shared_ptr<session_store>(context&)>;` | 每请求解析器：在 `invoke(context&, next&)` 时按当前请求上下文解析 `session_store`（如 [`redis_session_middleware`](ruvia-db.md#api-redis-session-h) 用于绑定 Worker 本地 Redis 能力） |
+| `task<void> run_session(const session_cookie_policy& policy, function_ref<session_store&(context&)> resolve_store, context& c, next& next)`<br>`task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next)` | 执行一次会话周期：校验 Cookie、按需解析或直接使用 `session_store` 加载并在响应头提交前保存/轮换/清除 |
 
 `class session_middleware final`：
 
@@ -2515,7 +2521,6 @@ ruvia::task<ruvia::http_response> login(ruvia::context& c) {
 | --- | --- |
 | `explicit session_middleware(std::shared_ptr<session_store> store, const session_config& config = {})` | 使用调用方提供的共享 `session_store`（多 worker 下须线程安全）；`store` 为空抛 `std::invalid_argument` |
 | `explicit session_middleware(session_store_factory store_factory, const session_config& config = {})` | 每个 worker 构造中间件时调用 `store_factory()` 取得 worker 局部 `session_store` |
-| `explicit session_middleware(session_store_resolver store_resolver, const session_config& config = {})` | 每个请求调用 `store_resolver(c)` 解析 `session_store` |
 | `session_middleware(const session_middleware&) = delete` / `operator=(const session_middleware&) = delete` / `session_middleware(session_middleware&&) = delete` / `operator=(session_middleware&&) = delete` | 不可复制或移动：框架在每个 worker 原位构造实例 |
 | `task<void> invoke(context& c, next& next)` | 加载会话、绑定 `c.session()`、运行下游，并在响应头发送前提交 |
 
@@ -2540,7 +2545,7 @@ ruvia::task<ruvia::http_response> login(ruvia::context& c) {
 - **宿主表示策略**：`server_config::cors_` 与 `compression_` 同样作用于回调选择的每个响应。
 - **跳过的应用层**：路由、中间件、`document_root`、限流与 `on_error` 不自动参与；回调可显式 `co_await router::dispatch(stream)` 应用自己冻结的路由与中间件（见 [`"ruvia/router.h"`](#api-router-h)）。
 - **寿命**：对象由服务器拥有，不可复制或移动；只在回调任务运行期间有效，所有成员在该回调的 worker 上执行。多个 worker 可能共享同一回调目标（`application`）；`http_server_group` 为每个 worker 构建一个目标。
-- **共用成员**：继承 `worker_services_access<request_stream>`（worker 状态、`run_blocking`、`env()`、`client()`、`db()`、`redis()`，见 [`"ruvia/worker_services.h"`](#api-worker-services-h)）与 `request_exchange<request_stream>`（`conn()`、`stop_token()`、`policy()`、`stream()` / `stream_text()` / `stream_sse()`、`trailers()`、`request_multipart()`、`inform()`、`push()`、响应构造器、`file()` / `static_file()` 等，见 [`"ruvia/context.h"`](#api-context-h)），均绑定本请求的取消（含客户端放弃）。
+- **共用成员**：继承 `worker_services_access<request_stream>`（worker 状态、`run_blocking`、`env()`、`http_client()`、`ruvia::db()`、`ruvia::redis()`，见 [`"ruvia/worker_services.h"`](#api-worker-services-h)）与 `request_exchange<request_stream>`（`connection()`、`stop_token()`、`policy()`、`stream()` / `stream_text()` / `stream_sse()`、`trailers()`、`request_multipart()`、`inform()`、`push()`、响应构造器、`file()` / `static_file()` 等，见 [`"ruvia/context.h"`](#api-context-h)），均绑定本请求的取消（含客户端放弃）。
 
 #### 9.1.2 使用指引
 
@@ -3199,7 +3204,7 @@ ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, 
 | `protocol_` | [`websocket_connection_options`](ruvia-http.md#api-websocket-connection-h) | `{}` | 角色、协商的 `permessage-deflate` 参数与消息上限；客户端未设 `mask_key_generator_` 时以 CSPRNG 掩码（RFC 6455 §5.3）；设置 `inbound_` 时替换 `receive_storage_` |
 | `subprotocol_` | `std::string` | `{}` | 握手选中的子协议，未选中为空 |
 | `lifecycle_` | `websocket_lifecycle_options` | `{}` | 与路由相同的校验与规范化（未设 Pong 时限取 Ping 间隔）；非法值抛 `std::invalid_argument` |
-| `initial_bytes_` | `std::string_view` | `{}` | 握手读过 HTTP 头部的帧字节；构造返回前复制 |
+| `initial_bytes_` | `borrowed_text` | `{}` | 握手读过 HTTP 头部的帧字节；构造返回前复制 |
 | `inbound_` | `inbound_buffer_account*` | `nullptr` | 读缓冲、分片重组与解压输出计入该账户，超限的读取抛 `std::bad_alloc`；空指针不计费 |
 
 #### 9.6.4 `class websocket_session final`
@@ -4736,6 +4741,8 @@ auto res = app.dispatch(
 | `[[nodiscard]] constexpr std::size_t hmac_digest_size(hmac_digest digest) noexcept` | `32` / `48` / `64`；非枚举值返回 `0` |
 | `[[nodiscard]] bool compute_hmac(hmac_digest digest, byte_view key, byte_view message, mutable_byte_view output) noexcept`<br>`[[nodiscard]] inline bool compute_hmac(hmac_digest digest, std::string_view key, std::string_view message, mutable_byte_view output) noexcept` | 把 `hmac_digest_size(digest)` 字节的 HMAC 写到 `output` 前部；`key` 或 `message` 超过 `hmac_max_input_size`、`output` 小于摘要长度、非枚举算法或 OpenSSL 失败返回 `false` |
 | `[[nodiscard]] bool fill_random_bytes(mutable_byte_view bytes) noexcept` | 以 OpenSSL CSPRNG 填满调用方缓冲；生成器无法产出时返回 `false` |
+| `inline constexpr std::size_t secure_token_size = 48` | CSPRNG 随机令牌（24 字节 / 192 位）的小写十六进制字符宽度 |
+| `[[nodiscard]] std::string_view generate_secure_token(std::span<char, secure_token_size> buffer RUVIA_LIFETIMEBOUND)` | 以 OpenSSL CSPRNG 生成 48 字符小写十六进制随机令牌并写入 `buffer`，返回借用 `buffer` 的视图；CSPRNG 失败抛 `std::runtime_error` |
 | `inline constexpr std::size_t cookie_signature_size = 44` | 签名 Cookie 的 Base64(HMAC-SHA256) 字符宽度 |
 | `void write_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value)` | 计算带长度分帧的 `(name, value)` HMAC-SHA256 签名并写入 44 字节 `output`（绑定 Cookie 名防跨名替换） |
 | `[[nodiscard]] std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value)` | 生成绑定 Cookie `name` 的 `"<value>.<signature>"` 签名字符串 |

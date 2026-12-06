@@ -237,9 +237,13 @@ http3_transport_status http3_connection::bind_control_streams(http_stream_id con
     impl_->control_stream_id_ = *native_control;
     impl_->control_streams_bound_ = true;
     if (impl_->role_ == http_connection_role::server && impl_->peer_draining_ && !impl_->final_goaway_submitted_) {
-        if (nghttp3_conn_shutdown(impl_->connection_.get()) == 0) {
-            impl_->final_goaway_submitted_ = true;
+        const int shutdown_result = nghttp3_conn_shutdown(impl_->connection_.get());
+        impl_->throw_if_no_memory(shutdown_result);
+        if (shutdown_result != 0) {
+            impl_->connection_error_ = http3_error_code::internal_error;
+            return impl_->transport_status_from(shutdown_result);
         }
+        impl_->final_goaway_submitted_ = true;
     }
     return http3_transport_status::accepted;
 }

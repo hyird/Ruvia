@@ -373,9 +373,9 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         for (int i = 0; i < 4; ++i) {
-            const auto rows = co_await handle.query("SELECT 1 AS val");
+            const auto rows = co_await executor.query("SELECT 1 AS val");
             EXPECT_EQ(rows.size(), std::size_t{1});
             bool invalid_double = false;
             bool invalid_float = false;
@@ -393,7 +393,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             EXPECT_TRUE(invalid_float);
         }
         {
-            const auto rows = co_await handle.query("SELECT 1 AS val");
+            const auto rows = co_await executor.query("SELECT 1 AS val");
             bool invalid_format = false;
             try {
                 (void)rows.front().find("val").value_->as<std::int64_t>();
@@ -403,7 +403,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             EXPECT_TRUE(invalid_format);
         }
         {
-            const auto rows = co_await handle.query("SELECT 1 AS val");
+            const auto rows = co_await executor.query("SELECT 1 AS val");
             bool out_of_range = false;
             try {
                 (void)rows.front().find("val").value_->as<std::int64_t>();
@@ -413,7 +413,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             EXPECT_TRUE(out_of_range);
         }
 
-        auto repo = handle.repository<numeric_decode_entity>();
+        auto repo = executor.repository<numeric_decode_entity>();
         for (int i = 0; i < 2; ++i) {
             bool invalid_array_float = false;
             try {
@@ -448,7 +448,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             EXPECT_TRUE(array_int_out_of_range);
         }
         {
-            const auto rows = co_await handle.query("SELECT 1 AS val");
+            const auto rows = co_await executor.query("SELECT 1 AS val");
             EXPECT_EQ(rows.size(), std::size_t{1});
             if (!rows.empty()) {
                 const auto max_ts = rows.front().find("val").value_->as<utc_microseconds>();
@@ -481,10 +481,10 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
+        auto executor = connected.db();
         std::optional<mapped_user> owned;
         {
-            const auto rows = co_await handle.query("SELECT name, id, ignored FROM users");
+            const auto rows = co_await executor.query("SELECT name, id, ignored FROM users");
             owned.emplace(decode_db_row<mapped_user>(rows.front()));
             const auto batch = decode_db_rows<mapped_user>(rows);
             EXPECT_EQ(batch[0].get<"id">(), 7);
@@ -495,7 +495,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
         using array_type = std::vector<std::optional<std::string>>;
         array_type values;
         {
-            const auto rows = co_await handle.query("SELECT values FROM arrays");
+            const auto rows = co_await executor.query("SELECT values FROM arrays");
             values = decode_db_field<array_type>(*rows.front().find("values").value_);
         }
         EXPECT_EQ(values.size(), std::size_t{3});
@@ -505,7 +505,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
             EXPECT_EQ(values[2], "NULL");
         }
         {
-            const auto rows = co_await handle.query("SELECT NULL AS v");
+            const auto rows = co_await executor.query("SELECT NULL AS v");
             const auto& field = *rows.front().find("v").value_;
             EXPECT_FALSE(decode_db_field<std::optional<std::string>>(field));
             EXPECT_FALSE(decode_db_field<std::optional<array_type>>(field));
@@ -521,7 +521,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
             expect_unexpected_null.template operator()<array_type>();
         }
         for (const auto expected : {conversion_error::code_type::missing_column, conversion_error::code_type::invalid_format}) {
-            const auto rows = co_await handle.query("SELECT * FROM invalid_mapping");
+            const auto rows = co_await executor.query("SELECT * FROM invalid_mapping");
             bool rejected = false;
             try {
                 (void)decode_db_row<mapped_user>(rows.front());
@@ -542,8 +542,8 @@ TEST(Ruvia, db_row_column_lookup_reports_absent_found_and_repeated) {
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
-        const auto rows = co_await handle.query("SELECT id, id, name FROM users");
+        auto executor = connected.db();
+        const auto rows = co_await executor.query("SELECT id, id, name FROM users");
         const auto& row = rows.front();
         const auto found = row.find("name");
         EXPECT_TRUE(found.status_ == unique_lookup_status::found);
@@ -621,14 +621,14 @@ TEST(Ruvia, db_transaction_options_support_cold_cancellation_and_reject_invalid_
         auto& context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         test::with_connected_db_client(attachment, db_config{.driver_ = driver}, [&](db_client& client) -> task<void> {
-            auto handle = client.db();
+            auto executor = client.db();
             stop_source cancellation;
             cancellation.request_stop();
-            auto cancelled = handle.with_options({.stop_token_ = cancellation.token()});
+            auto cancelled = executor.with_options({.stop_token_ = cancellation.token()});
             auto exercise = [&]() -> task<void> {
                 for (int iteration = 0; iteration < 8; ++iteration) {
                     {
-                        const auto cold = handle.begin_transaction({.isolation_ = db_transaction_isolation::serializable, .access_mode_ = db_transaction_access_mode::read_only});
+                        const auto cold = executor.begin_transaction({.isolation_ = db_transaction_isolation::serializable, .access_mode_ = db_transaction_access_mode::read_only});
                     }
                     bool observed_cancellation = false;
                     bool observed_invalid = false;
@@ -641,7 +641,7 @@ TEST(Ruvia, db_transaction_options_support_cold_cancellation_and_reject_invalid_
                     } catch (const db_error& error) {
                         observed_cancellation = error.code() == backend_error_code::cancelled;
                     }
-                    auto invalid = handle.begin_transaction(options);
+                    auto invalid = executor.begin_transaction(options);
                     options = {};
                     try {
                         auto transaction = co_await std::move(invalid);
@@ -700,8 +700,8 @@ TEST(Ruvia, db_transaction_can_prepare_cold_operations_while_a_statement_is_runn
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
-        auto transaction = co_await handle.begin_transaction();
+        auto executor = connected.db();
+        auto transaction = co_await executor.begin_transaction();
         bool first_completed = false;
         task_scope running(connected.worker());
         const auto first = [&]() -> task<void> {
@@ -782,8 +782,8 @@ TEST(Ruvia, db_stream_cold_reads_and_close_wait_for_the_started_read_to_finish) 
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto handle = connected.db();
-        auto stream = co_await handle.query_stream("SELECT v FROM records");
+        auto executor = connected.db();
+        auto stream = co_await executor.query_stream("SELECT v FROM records");
         const auto prefetched = co_await stream.read();
         EXPECT_TRUE(prefetched && prefetched->find("v").value_->as<std::string_view>() == "prefetched");
         bool first_completed = false;
@@ -1475,8 +1475,8 @@ TEST(Ruvia, db_mariadb_releasing_replaced_unicode_savepoint_does_not_leave_trans
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto handle = connected.db();
-        auto transaction = co_await handle.begin_transaction();
+        const auto executor = connected.db();
+        auto transaction = co_await executor.begin_transaction();
         co_await transaction.savepoint("étape");
         co_await transaction.savepoint("ÉTAPE");
         co_await transaction.release_savepoint("ÉTAPE");
@@ -1490,7 +1490,7 @@ TEST(Ruvia, db_mariadb_releasing_replaced_unicode_savepoint_does_not_leave_trans
         if (transaction.active()) {
             co_return;
         }
-        const auto rows = co_await handle.query("SELECT v FROM records");
+        const auto rows = co_await executor.query("SELECT v FROM records");
         EXPECT_EQ(rows.size(), std::size_t{1});
         if (!rows.empty()) {
             EXPECT_EQ(rows.front().find("v").value_->value(), "available");
@@ -1635,8 +1635,8 @@ TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto handle = connected.db();
-        auto transaction = co_await handle.begin_transaction();
+        const auto executor = connected.db();
+        auto transaction = co_await executor.begin_transaction();
         task_scope replies(connected.worker());
         const auto release_replies = [&]() -> task<void> {
             // Each reply takes less than a second; the two together take
@@ -1656,7 +1656,7 @@ TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands
         co_await replies.join();
         EXPECT_FALSE(transaction.active());
         if (!transaction.active()) {
-            const auto rows = co_await handle.query("SELECT v FROM records");
+            const auto rows = co_await executor.query("SELECT v FROM records");
             EXPECT_EQ(rows.size(), std::size_t{1});
             if (!rows.empty()) {
                 EXPECT_EQ(rows.front().find("v").value_->value(), "clean");
@@ -1680,7 +1680,7 @@ constexpr std::array drivers{
 };
 
 // What the peer answers, in order, on its one connection.
-enum class step {
+enum class step : std::uint8_t {
     begin,
     // One row inside the transaction.
     row,

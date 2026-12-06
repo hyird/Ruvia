@@ -382,6 +382,17 @@ public:
         }
     }
 
+    void record_stream_shutdown_error(int result) noexcept {
+        if (result == NGTCP2_ERR_NOMEM) {
+            if (!memory_.failed() && !callback_error_) {
+                callback_error_ = std::make_exception_ptr(std::bad_alloc{});
+            }
+        } else {
+            memory_.clear_allocation_failure();
+        }
+        (void)fail_transport(result);
+    }
+
     [[nodiscard]] static impl& self(void* user_data) noexcept {
         return *static_cast<impl*>(user_data);
     }
@@ -996,8 +1007,7 @@ void http3_quic_connection::reset_stream(http_stream_id stream_id, http3_error_c
     }
     const int result = ngtcp2_conn_shutdown_stream(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-        impl_->memory_.clear_allocation_failure();
-        (void)impl_->fail_transport(result);
+        impl_->record_stream_shutdown_error(result);
     }
 }
 
@@ -1017,8 +1027,7 @@ void http3_quic_connection::reset_send_stream(http_stream_id stream_id, http3_er
     }
     const int result = ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-        impl_->memory_.clear_allocation_failure();
-        (void)impl_->fail_transport(result);
+        impl_->record_stream_shutdown_error(result);
     }
 }
 
@@ -1032,8 +1041,7 @@ void http3_quic_connection::stop_receiving(http_stream_id stream_id, http3_error
     }
     const int result = ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
     if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-        impl_->memory_.clear_allocation_failure();
-        (void)impl_->fail_transport(result);
+        impl_->record_stream_shutdown_error(result);
         return;
     }
     try {

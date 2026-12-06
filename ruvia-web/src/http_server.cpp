@@ -184,10 +184,10 @@ task<void> run_posted_control(worker_ref caller, post_type post, command_type co
     }
 }
 
-}  // namespace
-
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept;
 void fail_server_group(const std::weak_ptr<http_server_group_state>& group, const std::exception_ptr& failure) noexcept;
+
+}  // namespace
 
 class http_server_state final : public std::enable_shared_from_this<http_server_state> {
     struct service final {
@@ -484,11 +484,31 @@ private:
         group_retirement_.reset();
     }
     void subscribe_closed(runtime_control_completion::receipt receipt) {
-        {
-            std::lock_guard lock(closed_mutex_);
-            if (!closed_.load(std::memory_order_acquire)) {
-                closed_waiters_.push_back(std::move(receipt));
-                return;
+        for (;;) {
+            std::vector<runtime_control_completion::receipt> grown;
+            std::size_t needed_capacity = 0;
+            {
+                std::lock_guard lock(closed_mutex_);
+                if (closed_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (closed_waiters_.size() < closed_waiters_.capacity()) {
+                    closed_waiters_.push_back(std::move(receipt));
+                    return;
+                }
+                needed_capacity = (std::max)(closed_waiters_.capacity() * 2U, std::size_t{4});
+            }
+            grown.reserve(needed_capacity);
+            std::vector<runtime_control_completion::receipt> retired;
+            {
+                std::lock_guard lock(closed_mutex_);
+                if (!closed_.load(std::memory_order_acquire) && closed_waiters_.capacity() < grown.capacity()) {
+                    for (auto& existing : closed_waiters_) {
+                        grown.push_back(std::move(existing));
+                    }
+                    retired.swap(closed_waiters_);
+                    closed_waiters_.swap(grown);
+                }
             }
         }
         receipt.complete();
@@ -667,12 +687,43 @@ public:
         }
     }
     void stage(std::shared_ptr<owned_listen_configs> input) {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("listen() is only available before HTTP server group startup");
+        for (;;) {
+            require_open();
+            std::vector<std::shared_ptr<owned_listen_configs>> grown;
+            bool rejected_started = false;
+            std::size_t needed_capacity = 0;
+            {
+                std::lock_guard lock(config_mutex_);
+                if (startup_requested_) {
+                    rejected_started = true;
+                } else if (staged_.size() < staged_.capacity()) {
+                    staged_.push_back(std::move(input));
+                    return;
+                } else {
+                    needed_capacity = (std::max)(staged_.capacity() * 2U, std::size_t{4});
+                }
+            }
+            if (rejected_started) {
+                throw std::logic_error("listen() is only available before HTTP server group startup");
+            }
+            grown.reserve(needed_capacity);
+            std::vector<std::shared_ptr<owned_listen_configs>> retired;
+            {
+                std::lock_guard lock(config_mutex_);
+                if (startup_requested_) {
+                    rejected_started = true;
+                } else if (staged_.capacity() < grown.capacity()) {
+                    for (auto& existing : staged_) {
+                        grown.push_back(std::move(existing));
+                    }
+                    retired.swap(staged_);
+                    staged_.swap(grown);
+                }
+            }
+            if (rejected_started) {
+                throw std::logic_error("listen() is only available before HTTP server group startup");
+            }
         }
-        staged_.push_back(std::move(input));
     }
     void trusted_proxies(trusted_proxy_config config) {
         {
@@ -1415,6 +1466,8 @@ private:
     std::size_t http3_slot_count_{};
 };
 
+namespace {
+
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept {
     if (const auto owner = group.lock()) {
         owner->close();
@@ -1426,6 +1479,8 @@ void fail_server_group(const std::weak_ptr<http_server_group_state>& group, cons
     }
 }
 
+}  // namespace
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -1433,7 +1488,8 @@ namespace ruvia {
 namespace {
 // The one add chain of every host: inputs are owned before the cold task
 // exists, so a dropped task still closes inherited sockets and cleanses secrets.
-task<prepared_listener> prepare_owned(detail::listener_backend& backend, worker_ref caller, detail::owned_listen_configs input) {
+template <typename backend_type>
+task<prepared_listener> prepare_owned(backend_type& backend, worker_ref caller, detail::owned_listen_configs input) {
     auto transaction = detail::prepared_listener_access::make(caller);
     return detail::prepared_listener_access::launch(transaction, backend.add(std::move(caller), std::move(input), transaction));
 }
@@ -1550,7 +1606,7 @@ http_server_stats listener_controls::stats() const {
 http_server_group::http_server_group(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
     http_server_group(std::make_shared<detail::http_server_group_state>(loops, std::move(callbacks), config)) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
-    listener_controls(state),
+    listener_controls(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {
     state_->bind_stop();
 }

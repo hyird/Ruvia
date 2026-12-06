@@ -1432,7 +1432,7 @@ TEST(Ruvia, server_answers_an_uncommittable_route_response_with_a_closing_error)
     EXPECT_TRUE(response.find("\r\nConnection: close\r\n") != std::string::npos);
 }
 
-TEST(Ruvia, context_request_header_fields_work_with_conditional_request_helpers) {
+TEST(Ruvia, context_request_header_fields_work_with_conditional_request_evaluation) {
     auto request = make_request("/", {
                                          http_header_view{"If-None-Match", R"("v1")"},
                                          http_header_view{"If-None-Match", R"("v2")"},

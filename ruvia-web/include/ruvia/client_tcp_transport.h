@@ -83,15 +83,18 @@ public:
     [[nodiscard]] executor_type get_executor() noexcept {
         return socket_.get_executor();
     }
-    [[nodiscard]] lowest_layer_type& lowest_layer() noexcept {
+    [[nodiscard]] lowest_layer_type& lowest_layer() & noexcept RUVIA_LIFETIMEBOUND {
         return *this;
     }
-    [[nodiscard]] const lowest_layer_type& lowest_layer() const noexcept {
+    lowest_layer_type& lowest_layer() && = delete;
+    [[nodiscard]] const lowest_layer_type& lowest_layer() const& noexcept RUVIA_LIFETIMEBOUND {
         return *this;
     }
-    [[nodiscard]] asio::ip::tcp::socket& socket() noexcept {
+    const lowest_layer_type& lowest_layer() const&& = delete;
+    [[nodiscard]] asio::ip::tcp::socket& socket() & noexcept RUVIA_LIFETIMEBOUND {
         return socket_;
     }
+    asio::ip::tcp::socket& socket() && = delete;
     void replace_socket(asio::ip::tcp::socket socket) noexcept {
         if (writes_ != 0) {
             std::terminate();
@@ -355,7 +358,8 @@ public:
     [[nodiscard]] std::chrono::steady_clock::duration tls_duration() const noexcept {
         return tls_duration_;
     }
-    [[nodiscard]] std::string_view alpn() noexcept;
+    [[nodiscard]] std::string_view alpn() & noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view alpn() && = delete;
     [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout);
     [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout);
     [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout);
@@ -377,10 +381,11 @@ public:
     }
     void cancel_wait() noexcept;
 
-    [[nodiscard]] asio::ssl::stream<client_tls_socket>& stream() noexcept {
+    [[nodiscard]] asio::ssl::stream<client_tls_socket>& stream() & noexcept RUVIA_LIFETIMEBOUND {
         tls_close_ready_ = false;
         return *stream_;
     }
+    asio::ssl::stream<client_tls_socket>& stream() && = delete;
 
 private:
     struct lane_deadline final {

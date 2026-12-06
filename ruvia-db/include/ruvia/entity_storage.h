@@ -125,7 +125,7 @@ struct std::is_error_code_enum<ruvia::backend_error_code> : std::true_type {};
 
 namespace ruvia::detail {
 
-enum class text_scalar_parse_error {
+enum class text_scalar_parse_error : std::uint8_t {
     invalid_format,
     out_of_range,
 };
@@ -414,7 +414,7 @@ void commit_entity_value(value_type& target, value_type&& owned) noexcept {
     }
 }
 template <typename t_type>
-struct entity_value_slot {
+struct entity_value_slot final {
     enum class state_type : unsigned char { unset,
         null,
         value };

@@ -17,21 +17,21 @@
 #include <openssl/evp.h>
 
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/ip_address.h"
 
 namespace ruvia {
 namespace {
 
-template <std::size_t digest_bytes>
-class evp_digest_hasher final {
+class md5_hasher final {
 public:
-    evp_digest_hasher() :
+    md5_hasher() :
         ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
         if (!ctx_) {
             throw std::bad_alloc();
         }
-        if (EVP_DigestInit_ex(ctx_.get(), algorithm(), nullptr) != 1) {
+        if (EVP_DigestInit_ex(ctx_.get(), EVP_md5(), nullptr) != 1) {
             throw std::runtime_error("OpenSSL EVP_DigestInit_ex failed");
         }
     }
@@ -60,28 +60,19 @@ public:
         }
     }
 
-    [[nodiscard]] std::array<char, digest_bytes * 2U> finish_hex() {
+    [[nodiscard]] std::array<char, 32> finish_hex() {
         flush_buffer();
-        std::array<std::uint8_t, digest_bytes> digest{};
+        std::array<std::uint8_t, 16> digest{};
         unsigned int written = 0;
-        if (EVP_DigestFinal_ex(ctx_.get(), digest.data(), &written) != 1 || written != digest_bytes) {
+        if (EVP_DigestFinal_ex(ctx_.get(), digest.data(), &written) != 1 || written != digest.size()) {
             throw std::runtime_error("OpenSSL EVP_DigestFinal_ex failed");
         }
-        std::array<char, digest_bytes * 2U> out{};
+        std::array<char, 32> out{};
         (void)encode_lower_hex(out, as_bytes(std::span<const std::uint8_t>(digest)));
         return out;
     }
 
 private:
-    [[nodiscard]] static const EVP_MD* algorithm() noexcept {
-        if constexpr (digest_bytes == 16U) {
-            return EVP_md5();
-        } else {
-            static_assert(digest_bytes == 32U);
-            return EVP_sha256();
-        }
-    }
-
     void flush_buffer() {
         if (buffered_ == 0U) {
             return;
@@ -96,9 +87,6 @@ private:
     std::array<char, 64> buffer_{};
     std::size_t buffered_{0};
 };
-
-using md5_hasher = evp_digest_hasher<16>;
-using sha256_hasher = evp_digest_hasher<32>;
 
 [[nodiscard]] std::array<char, 32> md5_hex_lower(std::string_view input) {
     md5_hasher hasher;
@@ -182,7 +170,7 @@ void emit_peetprint_bytes(sink_type& out, std::uint16_t legacy_version, std::spa
     emit_decimal_list(out, signature_algorithms);
 }
 
-void hash_hex_u16(sha256_hasher& hasher, std::uint16_t value) {
+void hash_hex_u16(sha256& hasher, std::uint16_t value) {
     const std::array<char, 4> digits = {
         lower_hex_digit(value >> 12U),
         lower_hex_digit(value >> 8U),
@@ -192,13 +180,19 @@ void hash_hex_u16(sha256_hasher& hasher, std::uint16_t value) {
     hasher.update(std::string_view(digits.data(), digits.size()));
 }
 
-void append_sorted_u16_hex_list(sha256_hasher& hasher, std::span<const std::uint16_t> items) {
+void append_sorted_u16_hex_list(sha256& hasher, std::span<const std::uint16_t> items) {
     for (std::size_t index = 0; index < items.size(); ++index) {
         if (index != 0) {
-            hasher.update_char(',');
+            hasher.update(std::string_view(",", 1));
         }
         hash_hex_u16(hasher, items[index]);
     }
+}
+
+void append_sha256_hex_prefix_12(std::string& out, sha256& hasher) {
+    std::array<char, sha256_digest_size * 2U> hex{};
+    (void)encode_lower_hex(hex, hasher.finish());
+    out.append(hex.data(), 12U);
 }
 
 [[nodiscard]] std::string_view ja4_version_code(std::uint16_t version) noexcept {
@@ -306,10 +300,9 @@ std::string tls_client_hello::ja4(bool quic) const {
             sorted_ciphers = heap_ciphers;
         }
         std::ranges::sort(sorted_ciphers);
-        sha256_hasher hasher;
+        sha256 hasher;
         append_sorted_u16_hex_list(hasher, sorted_ciphers);
-        const auto hash_b = hasher.finish_hex();
-        out.append(hash_b.data(), 12U);
+        append_sha256_hex_prefix_12(out, hasher);
     }
     out.push_back('_');
 
@@ -336,14 +329,13 @@ std::string tls_client_hello::ja4(bool quic) const {
     if (filtered_exts.empty() && signature_algorithms_.empty()) {
         out.append("000000000000");
     } else {
-        sha256_hasher hasher;
+        sha256 hasher;
         append_sorted_u16_hex_list(hasher, filtered_exts);
         if (!signature_algorithms_.empty()) {
-            hasher.update_char('_');
+            hasher.update(std::string_view("_", 1));
             append_sorted_u16_hex_list(hasher, signature_algorithms_);
         }
-        const auto hash_c = hasher.finish_hex();
-        out.append(hash_c.data(), 12U);
+        append_sha256_hex_prefix_12(out, hasher);
     }
 
     return out;

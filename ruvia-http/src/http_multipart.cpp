@@ -26,6 +26,8 @@
 
 namespace ruvia::detail {
 
+namespace {
+
 [[nodiscard]] inline bool http_mime_token_char(char value) noexcept {
     const auto byte = static_cast<unsigned char>(value);
     if (byte <= 0x20 || byte >= 0x7F) {
@@ -295,7 +297,7 @@ struct http_multipart_delimiter_result final {
         cursor_value += 2;
     }
 
-    cursor_value = std::max(cursor_value, padding_cursor);
+    cursor_value = (std::max)(cursor_value, padding_cursor);
     // transport-padding is *LWSP-char (RFC 2046 section 5.1.1): SP / HTAB.
     while (cursor_value < input.size() && is_http_ows_char(input[cursor_value])) {
         ++cursor_value;
@@ -498,6 +500,8 @@ using http_multipart_part_header_parse_result = tl::expected<http_multipart_part
         .filename_present_ = filename.has_value(),
     };
 }
+
+}  // namespace
 
 struct multipart_part_access final {
     using text_storage_type = multipart_part::text_storage_type;

@@ -27,6 +27,8 @@
 
 namespace ruvia::detail {
 
+namespace {
+
 template <std::size_t n>
 [[nodiscard]] consteval http_response_header static_response_header(std::string_view name, const char (&bytes_value)[n], std::uint32_t known_bit) {
     static_assert(n > 1 && response_header_storage_size_fits(0, n - 1));
@@ -189,6 +191,7 @@ inline constexpr auto content_type_headers = static_response_headers("Content-Ty
     }
 }
 
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -845,7 +848,7 @@ void http_response_headers::transfer_from(const http_response_headers& source, h
             const auto existing_count = [&] {
                 std::size_t count = 0;
                 const auto* const items = staged.data();
-                for (std::size_t index = 0, limit = std::min(original_size, staged.size()); index < limit; ++index) {
+                for (std::size_t index = 0, limit = (std::min)(original_size, staged.size()); index < limit; ++index) {
                     if (matches_header(items[index])) {
                         ++count;
                     }

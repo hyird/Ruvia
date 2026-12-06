@@ -140,7 +140,7 @@ std::optional<http_chunk_size_line> parse_http_chunk_size_line(std::string_view 
 
     // The shortest spelling of a size drops its leading zeros but keeps one
     // digit for a zero size.
-    const auto significant_digits = std::max<std::size_t>(cursor_value - leading_zero_digits, 1);
+    const auto significant_digits = (std::max<std::size_t>)(cursor_value - leading_zero_digits, 1);
     return http_chunk_size_line{.size_ = parsed_value, .overhead_bytes_ = value.size() - significant_digits};
 }
 
@@ -299,7 +299,7 @@ http1_chunk_decode_result http1_chunked_body_decoder::decode(std::string_view av
                 break;
             }
             case progress::body: {
-                const auto bytes_value = std::min({remaining_, available.size() - cursor, max_body_bytes});
+                const auto bytes_value = (std::min)({remaining_, available.size() - cursor, max_body_bytes});
                 if (bytes_value == 0) {
                     return http1_chunk_decode_result(cursor, decode_need_input{});
                 }

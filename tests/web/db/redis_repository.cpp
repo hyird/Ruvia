@@ -774,10 +774,10 @@ TEST(Ruvia, redis_repository_pre_cancelled_operations_report_cancellation) {
     auto& io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto handle = client.redis();
+        const auto executor = client.redis();
         ruvia::stop_source cancellation;
         cancellation.request_stop();
-        const auto repository = handle.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
+        const auto repository = executor.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
         const std::string id(2048, 'i');
 
         auto exercise = [&]() -> ruvia::task<void> {
@@ -801,10 +801,10 @@ TEST(Ruvia, redis_repository_input_may_die_before_a_cancelled_await) {
     auto& io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto handle = client.redis();
+        const auto executor = client.redis();
         ruvia::stop_source cancellation;
         cancellation.request_stop();
-        const auto repository = handle.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
+        const auto repository = executor.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
 
         std::optional<test_redis_user> input;
         input.emplace();
@@ -1294,7 +1294,7 @@ RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::st
 // cancellation run on its own thread, including cleanup after a failed test.
 class redis_peer final {
 public:
-    enum class mode_type { normal,
+    enum class mode_type : std::uint8_t { normal,
         coalesced_pings,
         coalesced_arrays,
         coalesced_large,
@@ -1798,8 +1798,8 @@ ruvia::task<void> check_reconnect_after_budget_rejection(ruvia::redis_client& cl
 
 ruvia::task<void> blocked_command(ruvia::redis_client& client, ruvia::stop_token stop = {}) {
     co_await client.connect();
-    auto handle = client.redis().with_options({.stop_token_ = std::move(stop)});
-    auto copied = handle;
+    auto executor = client.redis().with_options({.stop_token_ = std::move(stop)});
+    auto copied = executor;
     (void)co_await copied.with_options({}).command("STALL");
 }
 
@@ -1823,8 +1823,8 @@ ruvia::task<void> check_runtime_handle_timeout(ruvia::event_loop loop, ruvia::re
     auto worker_value = loop.worker();
     ruvia::redis_client client(loop, config);
     co_await client.connect();
-    auto handle = client.redis().with_options({.timeout_ = std::chrono::seconds(5)});
-    auto copied = handle;
+    auto executor = client.redis().with_options({.timeout_ = std::chrono::seconds(5)});
+    auto copied = executor;
     auto inherited = copied.with_options({});
     auto shortened = inherited.with_options({.timeout_ = std::chrono::milliseconds(100)});
     auto derived = shortened.with_options({.timeout_ = std::chrono::seconds(5)});

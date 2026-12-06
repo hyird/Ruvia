@@ -53,7 +53,7 @@ void text(std::string& out, std::string_view value) {
 }
 // A cache entry comes from an external store, so a truncated or malformed
 // entry is an ordinary outcome: every read reports it as std::nullopt.
-struct reader {
+struct reader final {
     std::string_view bytes_;
     template <typename integer_type>
     std::optional<integer_type> number() noexcept {

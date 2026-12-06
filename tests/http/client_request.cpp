@@ -1640,7 +1640,7 @@ TEST(Ruvia, http1_streaming_request_rejects_forbidden_trailer_without_mutating_b
 }
 
 TEST(Ruvia, http1_streaming_request_finish_accepts_trailers_borrowed_from_output) {
-    enum class alias_kind { name,
+    enum class alias_kind : std::uint8_t { name,
         value,
         disjoint,
         overlapping,

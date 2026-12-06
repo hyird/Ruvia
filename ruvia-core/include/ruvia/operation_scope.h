@@ -1,8 +1,6 @@
 #pragma once
 
 #include <coroutine>
-#include <cstdint>
-#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <utility>

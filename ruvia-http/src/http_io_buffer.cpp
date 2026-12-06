@@ -99,7 +99,7 @@ void http_io_buffer::append(std::string_view bytes) {
 }
 
 void http_io_buffer::consume(std::size_t bytes) noexcept {
-    begin_ += std::min(bytes, size());
+    begin_ += (std::min)(bytes, size());
     if (begin_ == end_) {
         clear();
     }
@@ -115,7 +115,7 @@ void http_io_buffer::reserve(std::size_t bytes) {
 }
 
 void http_io_buffer::shrink_to(std::size_t bytes) {
-    const auto target = std::max(size(), bytes);
+    const auto target = (std::max)(size(), bytes);
     if (capacity_ > target) {
         reallocate(target);
     }
@@ -138,7 +138,7 @@ std::size_t http_io_buffer::room_capacity(std::size_t bytes) const {
         return capacity_;
     }
     const auto doubled = capacity_ > max_io_buffer_bytes / 2 ? max_io_buffer_bytes : capacity_ * 2;
-    return std::max(size() + bytes, doubled);
+    return (std::max)(size() + bytes, doubled);
 }
 
 void http_io_buffer::make_room(std::size_t bytes) {

@@ -18,11 +18,11 @@
 #include <variant>
 #include <vector>
 
-#include "connection_lifecycle.h"
 #include "inline_storage.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/utf8.h"
@@ -136,7 +136,7 @@ struct decimal_parts final {
     for (const char digit : digits) {
         value = value * 10 + digit - '0';
     }
-    return std::min(value, 64);
+    return (std::min)(value, 64);
 }
 
 [[nodiscard]] int clipped_difference(std::string_view left, std::string_view right) noexcept {
@@ -163,8 +163,8 @@ struct decimal_parts final {
         if (borrow != 0) {
             digit += 10;
         }
-        value = std::min(64, value + digit * place);
-        place = std::min(64, place * 10);
+        value = (std::min)(64, value + digit * place);
+        place = (std::min)(64, place * 10);
     }
     return negative ? -value : value;
 }
@@ -187,7 +187,7 @@ struct decimal_view final {
     if (parts.exponent_.empty()) {
         order = shift_negative ? -clipped_shift : clipped_shift;
     } else if (shift_negative == parts.exponent_negative_) {
-        order = std::min(64, clipped_shift + clipped_unsigned(parts.exponent_));
+        order = (std::min)(64, clipped_shift + clipped_unsigned(parts.exponent_));
         if (shift_negative) {
             order = -order;
         }
@@ -388,10 +388,10 @@ template <typename visitor_type>
     };
     auto input = json;
     auto& visitor_ref = visitor;
-    const auto json_begin = reinterpret_cast<std::uintptr_t>(json.data());
-    const bool consumed = consume_json_object_fields(input, 0, [&](std::string_view name, std::string_view& value_input) {
-        const auto name_begin = reinterpret_cast<std::uintptr_t>(name.data());
-        if (name_begin >= json_begin && name_begin - json_begin <= json.size() && name.size() <= json.size() - (name_begin - json_begin)) {
+    std::string decoded_key;
+    const bool consumed = consume_json_object_members(input, 0, &decoded_key, [&](const json_string_token& key, std::string_view& value_input) {
+        const std::string_view name = json_string_text(key, decoded_key);
+        if (key.encoding() == json_string_encoding::literal) {
             record_name(name);
         } else {
             record_name(decoded_names.emplace_front(name));
@@ -832,56 +832,31 @@ std::optional<std::string_view> jwt_payload::claim(std::string_view name) const&
 }
 
 std::string sign_jwt(const jwt_sign_options& options) {
-    return detail::sign_jwt_with_custom_json({}, options);
+    return detail::sign_jwt_with_custom_members({}, {}, options);
 }
 
 namespace detail {
 
-std::string sign_jwt_with_custom_json(std::string_view custom_object_json, const jwt_sign_options& options) {
+std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options) {
     validate_jwt_custom_claims(options.claims_);
-    std::string_view custom_members{};
-    if (!custom_object_json.empty()) {
-        std::vector<std::string> model_claim_names;
-        auto scan = custom_object_json;
-        const bool valid_custom = consume_json_object_fields(scan, 0, [&](std::string_view name, std::string_view& value_input) {
-            if (name.empty() || jwt_is_reserved_claim(name)) {
-                throw std::invalid_argument("JWT custom claim name is empty or reserved");
-            }
-            if (!::ruvia::is_valid_utf8(name)) {
-                throw std::invalid_argument("JWT custom claim name must be well-formed UTF-8");
-            }
-            for (const auto& existing : options.claims_) {
-                if (existing.name_.view() == name) {
-                    throw std::invalid_argument("JWT custom claim names must be unique");
-                }
-            }
-            for (const auto& prev : model_claim_names) {
-                if (prev == name) {
-                    throw std::invalid_argument("JWT custom claim names must be unique");
-                }
-            }
-            model_claim_names.emplace_back(name);
-            return skip_json_value(value_input, 1);
-        });
-        skip_json_whitespace(scan);
-        if (!valid_custom || !scan.empty()) {
-            throw std::invalid_argument("JWT custom claims JSON must be a valid JSON object");
+    for (std::size_t i = 0; i < custom_member_names.size(); ++i) {
+        const auto name = custom_member_names[i];
+        if (name.empty() || jwt_is_reserved_claim(name)) {
+            throw std::invalid_argument("JWT custom claim name is empty or reserved");
         }
-        auto trimmed = custom_object_json;
-        skip_json_whitespace(trimmed);
-        // Strip outer '{' and '}'
-        trimmed.remove_prefix(1);
-        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t' || trimmed.back() == '\r' || trimmed.back() == '\n')) {
-            trimmed.remove_suffix(1);
+        if (!::ruvia::is_valid_utf8(name)) {
+            throw std::invalid_argument("JWT custom claim name must be well-formed UTF-8");
         }
-        if (!trimmed.empty() && trimmed.back() == '}') {
-            trimmed.remove_suffix(1);
+        for (const auto& existing : options.claims_) {
+            if (existing.name_.view() == name) {
+                throw std::invalid_argument("JWT custom claim names must be unique");
+            }
         }
-        skip_json_whitespace(trimmed);
-        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t' || trimmed.back() == '\r' || trimmed.back() == '\n')) {
-            trimmed.remove_suffix(1);
+        for (std::size_t j = 0; j < i; ++j) {
+            if (custom_member_names[j] == name) {
+                throw std::invalid_argument("JWT custom claim names must be unique");
+            }
         }
-        custom_members = trimmed;
     }
     if ((options.expires_in_.has_value() && options.expires_in_->count() < 0) || (options.not_before_delay_.has_value() && options.not_before_delay_->count() < 0)) {
         throw std::invalid_argument("JWT signing time offsets must not be negative");

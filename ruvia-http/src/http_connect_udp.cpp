@@ -58,7 +58,7 @@ enum class capsule_protocol_state : std::uint8_t {
     valid_true,
     invalid,
 };
-struct handshake_fields {
+struct handshake_fields final {
     capsule_protocol_state capsule_protocol_{capsule_protocol_state::absent};
     bool upgrade_{false}, upgrade_field_{false}, connection_{false}, connection_field_{false};
     bool host_{false}, forbidden_{false}, http2_forbidden_{false};

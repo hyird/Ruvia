@@ -12,7 +12,7 @@
 namespace ruvia {
 
 template <std::size_t n>
-struct fixed_string {
+struct fixed_string final {
     char value_[n]{};
 
     constexpr fixed_string() noexcept = default;

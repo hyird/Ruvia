@@ -41,7 +41,6 @@
 #include "connection_scanner.h"
 #include "context_access.h"
 #include "http1_session_state.h"
-#include "ip_address_conversion.h"
 #include "rate_limit.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
@@ -546,9 +545,9 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
                 } catch (...) {
                     ruvia::report_unhandled_failure("TLS session ticket key rotation", std::current_exception());
                 }
-                next = std::min(next, deadline_after(now, tls_ticket_key_retry_delay));
+                next = (std::min)(next, deadline_after(now, tls_ticket_key_retry_delay));
             }
-            next = std::min(next, ring.next_rotation(now));
+            next = (std::min)(next, ring.next_rotation(now));
         }
         if (next == std::chrono::steady_clock::time_point::max() || co_await sleep_until(worker_, next, stop_token_) == sleep_status::stop_requested) {
             break;
@@ -559,21 +558,40 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
 }
 void worker_connections::prepare_listener_gauge(std::size_t index, const asio::ip::tcp::endpoint& endpoint) {
     auto gauge = std::make_shared<listener_gauge>(endpoint, connection_count_);
-    std::lock_guard lock(gauges_mutex_);
-    if (gauges_.size() <= index) {
-        gauges_.resize(index + 1);
+    std::shared_ptr<listener_gauge> retired;
+    std::vector<std::shared_ptr<listener_gauge>> grown;
+    {
+        std::unique_lock lock(gauges_mutex_);
+        if (gauges_.size() <= index) {
+            lock.unlock();
+            grown.resize(index + 1);
+            lock.lock();
+            if (gauges_.size() <= index) {
+                for (std::size_t i = 0; i < gauges_.size(); ++i) {
+                    grown[i].swap(gauges_[i]);
+                }
+                gauges_.swap(grown);
+            }
+        }
+        retired = std::exchange(gauges_[index], std::move(gauge));
     }
-    gauges_[index] = std::move(gauge);
 }
 
 std::shared_ptr<connection_count> worker_connections::listener_connections(const asio::ip::tcp::endpoint& endpoint) const {
-    std::lock_guard lock(gauges_mutex_);
-    for (auto it = gauges_.rbegin(); it != gauges_.rend(); ++it) {
-        if (*it && (*it)->published_.load(std::memory_order_relaxed) && (*it)->endpoint_ == endpoint) {
-            return std::shared_ptr<connection_count>(*it, &(*it)->count_);
+    std::shared_ptr<connection_count> found;
+    {
+        std::lock_guard lock(gauges_mutex_);
+        for (auto it = gauges_.rbegin(); it != gauges_.rend(); ++it) {
+            if (*it && (*it)->published_.load(std::memory_order_relaxed) && (*it)->endpoint_ == endpoint) {
+                found = std::shared_ptr<connection_count>(*it, &(*it)->count_);
+                break;
+            }
         }
     }
-    throw std::invalid_argument("no listener serves this endpoint");
+    if (!found) {
+        throw std::invalid_argument("no listener serves this endpoint");
+    }
+    return found;
 }
 
 http_server_stats worker_connections::stats() const {
@@ -582,17 +600,26 @@ http_server_stats worker_connections::stats() const {
     result.connections_refused_ = refused_.load(std::memory_order_relaxed);
     result.connection_failures_ = failures_.load(std::memory_order_relaxed);
     result.accept_failures_ = accept_failures_.load(std::memory_order_relaxed);
-    std::lock_guard lock(gauges_mutex_);
-    for (const auto& gauge : gauges_) {
-        if (!gauge) {
-            continue;
+    for (;;) {
+        std::size_t expected = 0;
+        {
+            std::lock_guard lock(gauges_mutex_);
+            if (result.listeners_.capacity() >= gauges_.size()) {
+                for (const auto& gauge : gauges_) {
+                    if (!gauge) {
+                        continue;
+                    }
+                    const auto active = gauge->count_.active();
+                    if (gauge->serving_.load(std::memory_order_relaxed) || active != 0) {
+                        result.listeners_.push_back({.address_ = to_ip_address(gauge->endpoint_.address()), .port_ = gauge->endpoint_.port(), .active_connections_ = active});
+                    }
+                }
+                return result;
+            }
+            expected = gauges_.size();
         }
-        const auto active = gauge->count_.active();
-        if (gauge->serving_.load(std::memory_order_relaxed) || active != 0) {
-            result.listeners_.push_back({.address_ = to_ip_address(gauge->endpoint_.address()), .port_ = gauge->endpoint_.port(), .active_connections_ = active});
-        }
+        result.listeners_.reserve(expected);
     }
-    return result;
 }
 
 #if !defined(_WIN32)

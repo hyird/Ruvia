@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -195,7 +194,7 @@ struct task_promise_completed final {};
 template <typename t_type>
 struct task_promise_value final {
     template <typename input_type>
-        requires std::constructible_from<t_type, input_type&&>
+        requires(!std::same_as<std::remove_cvref_t<input_type>, task_promise_value>) && std::constructible_from<t_type, input_type&&>
     explicit task_promise_value(input_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, input_type&&>) :
         value_(std::forward<input_type>(value)) {}
 
@@ -406,9 +405,9 @@ private:
     }
 
     void start() noexcept {
-        const auto handle = coroutine();
+        const auto coroutine_value = coroutine();
         header_->mark_started();
-        handle.resume();
+        coroutine_value.resume();
     }
 
     void prepare_direct_completion() noexcept {
@@ -464,10 +463,10 @@ public:
     }
 
     [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
-        const auto handle = task_.coroutine();
-        handle.promise().control_.set_continuation(continuation);
+        const auto callee = task_.coroutine();
+        callee.promise().control_.set_continuation(continuation);
         task_.header_->mark_started();
-        return handle;
+        return callee;
     }
 
     t_type await_resume() {

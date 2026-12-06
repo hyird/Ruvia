@@ -14,7 +14,7 @@ template <typename t_type>
 class wait_value final {
 public:
     template <typename u_type>
-        requires std::constructible_from<t_type, u_type&&>
+        requires(!std::same_as<std::remove_cvref_t<u_type>, wait_value>) && std::constructible_from<t_type, u_type&&>
     explicit wait_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) :
         value_(std::forward<u_type>(value)) {}
 
@@ -63,7 +63,7 @@ public:
         return has_value();
     }
 
-    std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
+    [[nodiscard]] std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
         requires(!std::is_void_v<t_type>)
     {
         const auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
@@ -84,14 +84,25 @@ public:
     std::add_lvalue_reference_t<const t_type> value() const&&
         requires(!std::is_void_v<t_type>)
     = delete;
+    void value() const&&
+        requires std::is_void_v<t_type>
+    = delete;
 
-    t_type take_value() && {
+    [[nodiscard]] t_type take_value() &&
+        requires(!std::is_void_v<t_type>)
+    {
         auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
         if (result_value == nullptr) {
             throw std::logic_error("worker wait result has no value");
         }
-        if constexpr (!std::is_void_v<t_type>) {
-            return std::move(result_value->value_);
+        return std::move(result_value->value_);
+    }
+
+    void take_value() &&
+        requires std::is_void_v<t_type>
+    {
+        if (!has_value()) {
+            throw std::logic_error("worker wait result has no value");
         }
     }
 

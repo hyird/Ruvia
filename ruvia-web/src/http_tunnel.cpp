@@ -196,6 +196,9 @@ public:
     [[nodiscard]] task<bool> send_datagram(std::string_view bytes, const operation_steps& steps) {
         return tunnel_->write_datagram_(tunnel_->target_, bytes, next_step(steps, "capsule write"));
     }
+    [[nodiscard]] task<void> write_raw(std::string bytes, const operation_steps& steps) {
+        return tunnel_->write_(tunnel_->target_, std::move(bytes), next_step(steps, "capsule write"));
+    }
     [[nodiscard]] std::size_t write_limit(std::size_t bytes) const noexcept {
         // A client tunnel bounds each write; the server can send the whole frame.
         return memory_pin_ ? memory_pin_->state_->tunnel_->config_.max_chunk_bytes_ : bytes;
@@ -247,6 +250,7 @@ public:
 private:
     http_capsule_stream_state* state_;
 };
+namespace {
 struct capsule_write_input final {
     capsule_state_pin pin_;
     std::string bytes_;
@@ -276,6 +280,7 @@ private:
     bool aborts_{true};
     operation_lane_lease lane_;
 };
+}  // namespace
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -437,64 +442,70 @@ task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload
     }
     return write_frame(as_chars(byte_view(header.data(), *encoded)), std::move(payload_value), false, std::move(operation));
 }
+namespace {
+
+[[nodiscard]] task<void> write_capsule_frame(detail::capsule_write_input input) {
+    auto& state_value = input.pin_.state();
+    state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
+    const ruvia::operation_steps steps(std::move(input.operation_));
+    detail::running_capsule_operation running(state_value, true);
+    if (state_value.send_ended_) {
+        throw std::logic_error("capsule sending direction is closed");
+    }
+    try {
+        if (input.datagram_) {
+            if (co_await state_value.send_datagram(input.bytes_, steps)) {
+                co_return;
+            }
+            std::array<std::byte, 16> header{};
+            const auto encoded = encode_http_capsule_header(header, http_datagram_capsule_type, input.bytes_.size());
+            if (!encoded) {
+                throw std::length_error("HTTP Datagram exceeds capsule bound");
+            }
+            input.bytes_.insert(0, as_chars(byte_view(header.data(), *encoded)));
+        }
+        const auto limit = state_value.write_limit(input.bytes_.size());
+        if (input.bytes_.size() <= limit) {
+            co_await state_value.write_raw(std::move(input.bytes_), steps);
+        } else {
+            std::string_view remaining = input.bytes_;
+            while (!remaining.empty()) {
+                const auto chunk = remaining.substr(0, limit);
+                co_await state_value.write_raw(std::string(chunk), steps);
+                remaining.remove_prefix(chunk.size());
+            }
+        }
+    } catch (...) {
+        state_value.abort();
+        throw;
+    }
+}
+
+[[nodiscard]] task<void> finish_capsule_stream(detail::capsule_state_pin pin, operation_options finish_operation) {
+    auto& state_value = pin.state();
+    state_value.throw_if_stopped_before_start(finish_operation, "capsule finish");
+    detail::running_capsule_operation running(state_value, true);
+    if (!state_value.send_ended_) {
+        co_await state_value.finish_output(std::move(finish_operation));
+        state_value.send_ended_ = true;
+    }
+}
+
+}  // namespace
+
 task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
-    const auto write = +[](detail::capsule_write_input input) -> task<void> {
-        auto& state_value = input.pin_.state();
-        state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
-        const ruvia::operation_steps steps(std::move(input.operation_));
-        detail::running_capsule_operation running(state_value, true);
-        if (state_value.send_ended_) {
-            throw std::logic_error("capsule sending direction is closed");
-        }
-        try {
-            if (input.datagram_) {
-                if (co_await state_value.send_datagram(input.bytes_, steps)) {
-                    co_return;
-                }
-                std::array<std::byte, 16> header{};
-                const auto encoded = encode_http_capsule_header(header, http_datagram_capsule_type, input.bytes_.size());
-                if (!encoded) {
-                    throw std::length_error("HTTP Datagram exceeds capsule bound");
-                }
-                input.bytes_.insert(0, as_chars(byte_view(header.data(), *encoded)));
-            }
-            const auto limit = state_value.write_limit(input.bytes_.size());
-            if (input.bytes_.size() <= limit) {
-                co_await state_value.tunnel_->write_(state_value.tunnel_->target_, std::move(input.bytes_), state_value.next_step(steps, "capsule write"));
-            } else {
-                std::string_view remaining = input.bytes_;
-                while (!remaining.empty()) {
-                    const auto chunk = remaining.substr(0, limit);
-                    co_await state_value.tunnel_->write_(state_value.tunnel_->target_, std::string(chunk), state_value.next_step(steps, "capsule write"));
-                    remaining.remove_prefix(chunk.size());
-                }
-            }
-        } catch (...) {
-            state_value.abort();
-            throw;
-        }
-    };
     auto bytes_value = std::move(payload_value).take_string();
     if (!prefix.empty()) {
         bytes_value.insert(0, prefix);
     }
-    return state_->output_scope_.attach(write(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
+    return state_->output_scope_.attach(write_capsule_frame(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
 }
 task<void> http_capsule_stream::finish(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
     state_->require();
-    const auto finish_value = +[](detail::capsule_state_pin pin, operation_options finish_operation) -> task<void> {
-        auto& state_value = pin.state();
-        state_value.throw_if_stopped_before_start(finish_operation, "capsule finish");
-        detail::running_capsule_operation running(state_value, true);
-        if (!state_value.send_ended_) {
-            co_await state_value.finish_output(std::move(finish_operation));
-            state_value.send_ended_ = true;
-        }
-    };
-    return state_->output_scope_.attach(finish_value(detail::capsule_state_pin(*state_), std::move(operation)));
+    return state_->output_scope_.attach(finish_capsule_stream(detail::capsule_state_pin(*state_), std::move(operation)));
 }
 
 http_datagram_stream::http_datagram_stream(http_capsule_stream&& stream, http_datagram_mode mode) :

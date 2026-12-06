@@ -41,6 +41,7 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/client_tcp_transport.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_server_response.h"
@@ -650,7 +651,7 @@ TEST(Ruvia, http_client_tls_upsert_without_blocking_pool_fails_without_publicati
 
 namespace ruvia::test::dynamic_origin_tests {
 
-enum class cancellation_case { timeout,
+enum class cancellation_case : std::uint8_t { timeout,
     caller_stop,
     owner_close };
 
@@ -1740,7 +1741,7 @@ namespace resolve_cancellation_tests {
 
 using namespace std::chrono_literals;
 
-enum class stop_kind { timeout,
+enum class stop_kind : std::uint8_t { timeout,
     cancellation,
     client_close,
     worker_stop };
@@ -2193,4 +2194,95 @@ TEST(Ruvia, http1_client_rejected_keep_alive_connect_retires_the_proxy_connectio
     }
     EXPECT_EQ(accepted, 2U);
     EXPECT_TRUE(after_rejection.empty());
+}
+
+namespace ruvia::test::dynamic_origin_tests {
+
+ruvia::task<void> run_scatter_gather_write_test(ruvia::event_loop_attachment& attachment) {
+    const auto loop = attachment.loop();
+    auto& io = ruvia::asio_context(loop);
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto port = acceptor.local_endpoint().port();
+
+    std::string received;
+    std::exception_ptr accept_failure;
+    bool peer_complete = false;
+    ruvia::worker_signal peer_done(loop.worker());
+    asio::co_spawn(ruvia::asio_executor(loop), [&]() -> asio::awaitable<void> {
+        auto peer_socket = co_await acceptor.async_accept(asio::use_awaitable);
+        std::array<char, 256> buffer{};
+        for (;;) {
+            std::error_code read_error;
+            const std::size_t n = co_await peer_socket.async_read_some(asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, read_error));
+            if (n > 0) {
+                received.append(buffer.data(), n);
+            }
+            if (read_error == asio::error::eof) {
+                break;
+            }
+            if (read_error) {
+                throw std::system_error(read_error);
+            }
+        }
+    }, [&](std::exception_ptr failure) {
+        accept_failure = std::move(failure);
+        peer_complete = true;
+        peer_done.notify();
+    });
+
+    asio::ssl::context tls_context(asio::ssl::context::tls_client);
+    ruvia::client_wire_counters counters{};
+    const ruvia::client_tcp_endpoint endpoint{
+        .host_ = "127.0.0.1",
+        .port_ = port,
+        .tls_ = nullptr,
+        .tcp_ = {},
+    };
+    ruvia::client_tcp_transport transport(io, tls_context, loop.worker(), endpoint, counters);
+    const auto deadline = ruvia::operation_deadline(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    const auto connect_result = co_await transport.connect(deadline);
+    EXPECT_TRUE(connect_result.ok());
+
+    constexpr std::array<std::string_view, 10> segments{
+        "seg0-",
+        "seg1-",
+        "seg2-",
+        "seg3-",
+        "seg4-",
+        "seg5-",
+        "seg6-",
+        "seg7-",
+        "seg8-",
+        "seg9-",
+    };
+    std::array<asio::const_buffer, 10> buffers{};
+    std::string expected;
+    for (std::size_t idx = 0; idx < segments.size(); ++idx) {
+        buffers[idx] = asio::buffer(segments[idx]);
+        expected.append(segments[idx]);
+    }
+    const auto write_result = co_await transport.write(std::span<const asio::const_buffer>(buffers), deadline);
+    EXPECT_TRUE(write_result.ok());
+    EXPECT_EQ(write_result.bytes_, expected.size());
+    EXPECT_EQ(counters.sent_, expected.size());
+    transport.close();
+
+    while (!peer_complete) {
+        (void)co_await peer_done.wait();
+    }
+    if (accept_failure) {
+        std::rethrow_exception(accept_failure);
+    }
+    EXPECT_EQ(received, expected);
+    attachment.request_stop();
+}
+
+}  // namespace ruvia::test::dynamic_origin_tests
+
+TEST(Ruvia, client_tcp_transport_scatter_gather_write_sends_more_than_eight_buffers) {
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    auto root = attachment.loop().submit(ruvia::test::dynamic_origin_tests::run_scatter_gather_write_test(attachment)).take_value();
+    attachment.run();
+    std::move(root).take_value();
 }

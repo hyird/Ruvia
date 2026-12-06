@@ -16,7 +16,6 @@
 #include "connection_lifecycle.h"
 #include "context_access.h"
 #include "inline_storage.h"
-#include "operation_steps.h"
 #include "route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -35,6 +34,7 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
 #include "transport_stream_end.h"
+
 namespace {
 
 constexpr const char* response_stream_lane_in_progress = "response stream output operation is already in progress";

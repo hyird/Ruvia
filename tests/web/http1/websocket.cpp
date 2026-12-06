@@ -765,7 +765,7 @@ TEST(Ruvia, http1_websocket_longest_heartbeat_never_aborts_a_slow_write) {
             std::array<char, 65536> input{};
             while (received < stalled_payload_size) {
                 const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    client.async_read_some(asio::buffer(input.data(), std::min(input.size(), stalled_payload_size - received)), std::move(handler));
+                    client.async_read_some(asio::buffer(input.data(), (std::min)(input.size(), stalled_payload_size - received)), std::move(handler));
                 });
                 if (read.code()) {
                     throw std::system_error(read.code());

@@ -21,7 +21,6 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
-#include "worker_capability_registration.h"
 
 namespace ruvia::detail {
 
@@ -152,7 +151,7 @@ application& use_db(application& app, db_config config) {
 }
 
 application& use_db(application& app, std::nullptr_t) {
-    return detail::clear_capability_extension(app, detail::db_capability_key(), "cannot configure database while app is running");
+    return clear_capability_extension(app, detail::db_capability_key(), "cannot configure database while app is running");
 }
 
 test_app& use_db(test_app& app, db_registration_config config) {
@@ -164,7 +163,7 @@ test_app& use_db(test_app& app, db_config config) {
 }
 
 test_app& use_db(test_app& app, std::nullptr_t) {
-    return detail::clear_capability_extension(app, detail::db_capability_key(), "cannot configure database after test_app first dispatch()");
+    return clear_capability_extension(app, detail::db_capability_key(), "cannot configure database after test_app first dispatch()");
 }
 
 router& bind_db(router& target, std::string_view alias, const db_client& client) {

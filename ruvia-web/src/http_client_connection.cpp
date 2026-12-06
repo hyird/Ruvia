@@ -13,7 +13,7 @@
 #include "http2_client_session.h"
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
-#include "ip_address_conversion.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/dns_resolver.h"
@@ -42,12 +42,14 @@ constexpr std::size_t connection_read_buffer_retained_bytes = std::size_t{16} * 
     return alpn == client_alpn::http2 || alpn == client_alpn::negotiate;
 }
 
+[[nodiscard]] task<dns_resolve_result> resolve_pool_addresses(void* context, dns_resolver& resolver, const operation_deadline& timeout, std::string_view host, std::uint16_t port) {
+    return static_cast<http_client_pool*>(context)->resolve_addresses(host, port, resolver, timeout);
+}
+
 [[nodiscard]] client_tcp_endpoint http_client_endpoint(http_client_pool& pool, std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, client_alpn alpn) noexcept {
     const auto& config = pool.config();
     const bool https = config.scheme_ == http_scheme::https;
-    return {.host_ = dial_host, .port_ = dial_port, .tls_ = https ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = https ? client_alpn_bytes(alpn) : std::span<const unsigned char>{}, .identity_host_ = server_name, .resolve_context_ = &pool, .resolve_ = [](void* context, dns_resolver& resolver, const operation_deadline& timeout, std::string_view host, std::uint16_t port) -> task<dns_resolve_result> {
-        return static_cast<http_client_pool*>(context)->resolve_addresses(host, port, resolver, timeout);
-    }};
+    return {.host_ = dial_host, .port_ = dial_port, .tls_ = https ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = https ? client_alpn_bytes(alpn) : std::span<const unsigned char>{}, .identity_host_ = server_name, .resolve_context_ = &pool, .resolve_ = &resolve_pool_addresses};
 }
 
 }  // namespace

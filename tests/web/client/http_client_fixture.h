@@ -33,14 +33,14 @@ public:
     explicit test_worker(asio::io_context& io) :
         attachment_(ruvia::event_loop_attachment(io, {.queue_capacity_ = 8})),
         loop_(attachment_.loop()),
-        handle_(loop_.worker()) {}
+        worker_(loop_.worker()) {}
 
     test_worker(const test_worker&) = delete;
     test_worker& operator=(const test_worker&) = delete;
 
     ruvia::event_loop_attachment attachment_;
     ruvia::event_loop loop_;
-    ruvia::worker_ref handle_;
+    ruvia::worker_ref worker_;
 };
 
 [[nodiscard]] inline ruvia::http_client_config local_http_client_config(std::string_view base_url) {

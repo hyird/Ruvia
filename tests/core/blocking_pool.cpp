@@ -98,10 +98,6 @@ task<void> exercise_completion_during_suspend(worker_ref worker, bool& success) 
     success = true;
 }
 
-}  // namespace ruvia::test::blocking_pool_tests
-
-namespace {
-
 using ruvia::blocking_pool;
 using ruvia::blocking_pool_options;
 
@@ -169,7 +165,7 @@ struct reentrant_discarded_task final {
     }
 };
 
-enum class move_action { query,
+enum class move_action : std::uint8_t { query,
     post,
     stop,
     join,
@@ -683,9 +679,10 @@ bool test_stop_drains_without_running_queued_tasks() {
     return stopped.queued_ == 0 && stopped.running_ == 1 && stopped.discarded_ == queued_task_count * 2 && state.destroyed_.load(std::memory_order_relaxed) == queued_task_count && state.rejected_.load(std::memory_order_relaxed) == queued_task_count && state.ran_.load(std::memory_order_relaxed) == 0 && finished.running_ == 0 && finished.completed_ == 1;
 }
 
-}  // namespace
+}  // namespace ruvia::test::blocking_pool_tests
 
 TEST(Ruvia, blocking_pool_results_and_worker_progress) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool results = false;
     bool worker_stays_free = false;
     {
@@ -706,6 +703,7 @@ TEST(Ruvia, blocking_pool_results_and_worker_progress) {
 }
 
 TEST(Ruvia, blocking_pool_cross_thread_completion_preserves_results) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool success = false;
     blocking_pool pool({.thread_count_ = 1});
     asio::io_context io_context;
@@ -717,6 +715,7 @@ TEST(Ruvia, blocking_pool_cross_thread_completion_preserves_results) {
 }
 
 TEST(Ruvia, blocking_pool_receiver_move_failure_is_reported) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool success = false;
     blocking_pool pool({.thread_count_ = 1});
     asio::io_context io_context;
@@ -728,6 +727,7 @@ TEST(Ruvia, blocking_pool_receiver_move_failure_is_reported) {
 }
 
 TEST(Ruvia, blocking_pool_timeout_releases_the_waiter) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool timeout = false;
     std::weak_ptr<int> abandoned_resource;
     {
@@ -745,6 +745,7 @@ TEST(Ruvia, blocking_pool_timeout_releases_the_waiter) {
 }
 
 TEST(Ruvia, blocking_pool_timeout_saturates) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool saturating_timeout = false;
     {
         thread_gate gate;
@@ -761,6 +762,7 @@ TEST(Ruvia, blocking_pool_timeout_saturates) {
 }
 
 TEST(Ruvia, blocking_pool_stop_releases_queued_waiters) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool stopped_pool = false;
     std::weak_ptr<int> discarded_resource;
     {
@@ -779,6 +781,7 @@ TEST(Ruvia, blocking_pool_stop_releases_queued_waiters) {
 }
 
 TEST(Ruvia, blocking_pool_full_queue_rejects_work) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool queue_full = false;
     {
         thread_gate gate;
@@ -795,6 +798,7 @@ TEST(Ruvia, blocking_pool_full_queue_rejects_work) {
 }
 
 TEST(Ruvia, blocking_pool_preserves_fifo_and_recovers_queue_capacity) {
+    using namespace ruvia::test::blocking_pool_tests;
     for (const std::size_t capacity : {1, 3, 8}) {
         std::size_t next = 0;
         std::array<std::size_t, 8> observed{};
@@ -827,6 +831,7 @@ TEST(Ruvia, blocking_pool_preserves_fifo_and_recovers_queue_capacity) {
 }
 
 TEST(Ruvia, blocking_pool_worker_stop_releases_the_waiter) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool worker_stopping = false;
     {
         thread_gate gate;
@@ -843,6 +848,7 @@ TEST(Ruvia, blocking_pool_worker_stop_releases_the_waiter) {
 }
 
 TEST(Ruvia, blocking_pool_stopped_worker_rejects_work) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool stopped_worker = false;
     std::atomic_bool stopped_worker_task_ran{false};
     {
@@ -859,6 +865,7 @@ TEST(Ruvia, blocking_pool_stopped_worker_rejects_work) {
 }
 
 TEST(Ruvia, blocking_pool_rejects_settled_operations_before_submission) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool settled_before_submit = false;
     std::atomic_bool settled_task_ran{false};
     {
@@ -882,6 +889,7 @@ TEST(Ruvia, blocking_pool_rejects_settled_operations_before_submission) {
 }
 
 TEST(Ruvia, blocking_pool_worker_without_pool_reports_unavailable) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool unavailable = false;
     std::atomic_bool ran{false};
     asio::io_context io_context;
@@ -893,6 +901,7 @@ TEST(Ruvia, blocking_pool_worker_without_pool_reports_unavailable) {
 }
 
 TEST(Ruvia, standalone_loops_own_a_default_blocking_pool) {
+    using namespace ruvia::test::blocking_pool_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     const auto loop = attachment.loop();
@@ -912,6 +921,7 @@ TEST(Ruvia, standalone_loops_own_a_default_blocking_pool) {
 }
 
 TEST(Ruvia, blocking_pool_rejects_empty_tasks) {
+    using namespace ruvia::test::blocking_pool_tests;
     bool rejects_empty_task = false;
     {
         blocking_pool pool(blocking_pool_options{.thread_count_ = 1});
@@ -928,34 +938,42 @@ TEST(Ruvia, blocking_pool_rejects_empty_tasks) {
 }
 
 TEST(Ruvia, blocking_pool_default_sizing_is_bounded) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(blocking_pool_defaults_are_bounded_by_cpu_policy());
 }
 
 TEST(Ruvia, blocking_pool_destruction_does_not_join_running_work) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_destruction_does_not_join_running_callable());
 }
 
 TEST(Ruvia, blocking_pool_destruction_joins_idle_threads) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_destruction_joins_idle_threads());
 }
 
 TEST(Ruvia, blocking_pool_join_waits_for_running_work) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_join_stops_and_waits_for_running_callable());
 }
 
 TEST(Ruvia, blocking_pool_join_rejects_its_own_thread) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_join_rejects_pool_thread_before_stopping());
 }
 
 TEST(Ruvia, blocking_pool_stop_discards_queued_work_without_running_it) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_stop_drains_without_running_queued_tasks());
 }
 
 TEST(Ruvia, blocking_pool_callable_moves_and_destruction_allow_reentry) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_callable_moves_and_destruction_can_query_pool());
 }
 
 TEST(RuviaDeathTest, blocking_pool_join_rejects_reentry_during_reserved_post) {
+    using namespace ruvia::test::blocking_pool_tests;
     ASSERT_EXIT(
         {
             // Isolate a self-wait regression so it cannot stall the other tests.
@@ -988,10 +1006,12 @@ TEST(RuviaDeathTest, blocking_pool_join_rejects_reentry_during_reserved_post) {
 }
 
 TEST(Ruvia, blocking_pool_callable_move_can_stop_before_publication) {
+    using namespace ruvia::test::blocking_pool_tests;
     EXPECT_TRUE(test_callable_move_can_stop_pool_before_publication());
 }
 
 TEST(Ruvia, blocking_pool_join_waits_for_discard_cleanup_and_allows_reentrant_join) {
+    using namespace ruvia::test::blocking_pool_tests;
     thread_gate gate;
     std::binary_semaphore discard_started{0};
     std::binary_semaphore release_discard{0};
@@ -1055,6 +1075,7 @@ TEST(Ruvia, blocking_pool_join_waits_for_discard_cleanup_and_allows_reentrant_jo
 }
 
 TEST(Ruvia, blocking_pool_rejects_overflowing_capacity_options) {
+    using namespace ruvia::test::blocking_pool_tests;
     constexpr std::size_t wrapped_threads = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 6);
     for (const blocking_pool_options options : {
              blocking_pool_options{.thread_count_ = wrapped_threads, .queue_capacity_ = 0},
@@ -1073,6 +1094,7 @@ TEST(Ruvia, blocking_pool_rejects_overflowing_capacity_options) {
 }
 
 TEST(Ruvia, blocking_pool_post_returns_rejected_callable) {
+    using namespace ruvia::test::blocking_pool_tests;
     std::promise<void> started;
     auto running = started.get_future();
     std::promise<void> release;
@@ -1116,6 +1138,7 @@ TEST(Ruvia, blocking_pool_post_returns_rejected_callable) {
 }
 
 TEST(Ruvia, blocking_pool_idle_stop_is_permanent_only_for_that_instance) {
+    using namespace ruvia::test::blocking_pool_tests;
     std::promise<int> completion;
     auto result = completion.get_future();
     blocking_pool stopped({.thread_count_ = 2, .queue_capacity_ = 1});
@@ -1142,6 +1165,7 @@ TEST(Ruvia, blocking_pool_idle_stop_is_permanent_only_for_that_instance) {
 }
 
 namespace {
+using namespace ruvia::test::blocking_pool_tests;
 
 template <typename result_type>
 concept blocking_result_allows_rvalue_error = requires(result_type r) { std::move(r).error(); };
@@ -1149,6 +1173,7 @@ concept blocking_result_allows_rvalue_error = requires(result_type r) { std::mov
 }  // namespace
 
 TEST(Ruvia, blocking_result_zero_copy_extraction_and_rvalue_borrow_guards) {
+    using namespace ruvia::test::blocking_pool_tests;
     static_assert(!blocking_result_allows_rvalue_error<const ruvia::blocking_result<std::string>>);
 
     std::string raw(200, 'b');
@@ -1164,6 +1189,7 @@ TEST(Ruvia, blocking_result_zero_copy_extraction_and_rvalue_borrow_guards) {
 }
 
 namespace {
+using namespace ruvia::test::blocking_pool_tests;
 
 using stateless_fn = decltype([] {
     return 1;
@@ -1289,16 +1315,19 @@ void expect_queued_offload_to_skip(bool joined, blocking_status expected) {
 }  // namespace
 
 TEST(Ruvia, blocking_pool_queued_cancellation_and_timeout_beat_claim) {
+    using namespace ruvia::test::blocking_pool_tests;
     expect_queued_offload_to_skip(false, blocking_status::cancelled);
     expect_queued_offload_to_skip(false, blocking_status::timed_out);
 }
 
 TEST(Ruvia, blocking_pool_joined_queued_cancellation_and_timeout_beat_claim) {
+    using namespace ruvia::test::blocking_pool_tests;
     expect_queued_offload_to_skip(true, blocking_status::cancelled);
     expect_queued_offload_to_skip(true, blocking_status::timed_out);
 }
 
 TEST(Ruvia, blocking_pool_cold_work_owns_move_only_argument_until_submission) {
+    using namespace ruvia::test::blocking_pool_tests;
     offload_test_driver driver(1);
     ASSERT_EQ(driver.pool_.post([&] {
         EXPECT_TRUE(driver.hold_pool_thread());
@@ -1357,6 +1386,7 @@ TEST(Ruvia, blocking_pool_cold_work_owns_move_only_argument_until_submission) {
 }
 
 TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancellation) {
+    using namespace ruvia::test::blocking_pool_tests;
     std::atomic_bool cancelled_call_ran{false};
     std::atomic_bool refused_call_ran{false};
     auto cancelled_payload = std::make_shared<int>(17);
@@ -1423,6 +1453,7 @@ TEST(Ruvia, blocking_pool_delivers_queued_move_only_result_after_pending_cancell
 }
 
 TEST(Ruvia, blocking_pool_running_cancellation_retires_result_before_queued_handoff) {
+    using namespace ruvia::test::blocking_pool_tests;
     ruvia::stop_source source;
     offload_test_driver driver(1);
     const auto worker = driver.loop_.worker();
@@ -1475,6 +1506,7 @@ TEST(Ruvia, blocking_pool_running_cancellation_retires_result_before_queued_hand
 }
 
 TEST(Ruvia, blocking_pool_join_delivers_running_value_or_exception_after_cancellation) {
+    using namespace ruvia::test::blocking_pool_tests;
     for (const bool throws : {false, true}) {
         SCOPED_TRACE(throws ? "exception" : "value");
         ruvia::stop_source source;
@@ -1545,6 +1577,7 @@ TEST(Ruvia, blocking_pool_join_delivers_running_value_or_exception_after_cancell
 }
 
 TEST(Ruvia, blocking_pool_late_result_honors_deadline_unless_joined) {
+    using namespace ruvia::test::blocking_pool_tests;
     for (const bool joined : {false, true}) {
         SCOPED_TRACE(joined ? "run_blocking_joined" : "run_blocking");
         std::binary_semaphore sentinel{0};
@@ -1583,6 +1616,7 @@ TEST(Ruvia, blocking_pool_late_result_honors_deadline_unless_joined) {
 }
 
 TEST(Ruvia, event_loop_pool_join_joins_owned_blocking_pool_only) {
+    using namespace ruvia::test::blocking_pool_tests;
     // Owned blocking pool: event_loop_pool::join() must wait for running pool
     // tasks to complete rather than letting ~blocking_pool() detach them.
     {
@@ -1658,6 +1692,7 @@ TEST(Ruvia, event_loop_pool_join_joins_owned_blocking_pool_only) {
 }
 
 TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_error) {
+    using namespace ruvia::test::blocking_pool_tests;
     // Result type identical to variant's other alternatives (exception_ptr, blocking_status).
     auto err_val = std::make_exception_ptr(std::runtime_error("payload"));
     auto completed_ptr = ruvia::blocking_result<std::exception_ptr>::from_value(err_val);

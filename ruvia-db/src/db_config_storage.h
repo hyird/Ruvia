@@ -114,8 +114,7 @@ struct db_cache_config_storage final {
     std::string key_prefix_;
 };
 
-// Worker/app-owned copy of the public startup configuration. Retained runtime
-// state is explicitly rebound to its owning PMR domain here.
+// Worker/app-owned copy of the public startup configuration.
 struct db_config_storage final {
     db_config_storage(const db_config& source_value) :
         db_config_storage(validated_db_config(source_value)) {}

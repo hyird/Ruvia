@@ -95,7 +95,7 @@ public:
     // route's controller and route middleware. Arguments are retained at
     // registration; route model validators must be declared on their route.
     template <middleware middleware_type, typename... args_types>
-    host_type& use(args_types&&... args) & {
+    host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::forward<args_types>(args)...));
     }
     template <middleware middleware_type, typename... args_types>
@@ -112,7 +112,7 @@ public:
     // with the separately named scope. A "/" prefix throws
     // std::invalid_argument: use<T>() is the only host-wide spelling.
     template <middleware middleware_type, typename... args_types>
-    host_type& use_at(const middleware_scope_options& options, args_types&&... args) & {
+    host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add_middleware(detail::make_scoped_app_middleware<middleware_type>(options, std::forward<args_types>(args)...));
     }
     template <middleware middleware_type, typename... args_types>
@@ -121,14 +121,14 @@ public:
     // One recipe per type; every worker of the host owns an independent
     // instance. A request or posted job only borrows its own worker's instance.
     template <typename state_type, typename factory_type>
-    host_type& use_worker_state(factory_type&& factory) & {
+    host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::make<state_type>(std::forward<factory_type>(factory)));
     }
     template <typename state_type, typename factory_type>
     host_type& use_worker_state(factory_type&&) && = delete;
 
     template <typename state_type>
-    host_type& use_worker_state() & {
+    host_type& use_worker_state() & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::make_default_worker_state<state_type>());
     }
     template <typename state_type>
@@ -136,13 +136,13 @@ public:
 
     // The host-wide fallbacks; registering one a second time throws
     // std::invalid_argument instead of silently replacing the first.
-    host_type& on_error(http_error_handler handler) &;
+    host_type& on_error(http_error_handler handler) & RUVIA_LIFETIMEBOUND;
     host_type& on_error(http_error_handler handler) && = delete;
-    host_type& on_not_found(http_not_found_handler handler) &;
+    host_type& on_not_found(http_not_found_handler handler) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found(http_not_found_handler handler) && = delete;
-    host_type& on_error(std::nullptr_t) &;
+    host_type& on_error(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     host_type& on_error(std::nullptr_t) && = delete;
-    host_type& on_not_found(std::nullptr_t) &;
+    host_type& on_not_found(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found(std::nullptr_t) && = delete;
     // Path-prefix-scoped fallbacks, the Hono sub-app scoping analog: the
     // deepest matching registered prefix wins, matching on whole path
@@ -152,9 +152,9 @@ public:
     // twice ("/api", "/api/", "/%61pi") throws std::invalid_argument instead
     // of silently choosing by call order, and so does the prefix "/", which
     // would shadow the prefix-less form.
-    host_type& on_error(scoped_error_handler_options options) &;
+    host_type& on_error(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND;
     host_type& on_error(scoped_error_handler_options options) && = delete;
-    host_type& on_not_found(scoped_not_found_handler_options options) &;
+    host_type& on_not_found(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found(scoped_not_found_handler_options options) && = delete;
 
     // The rate limit every request of the host passes, matched or not, keyed
@@ -165,9 +165,9 @@ public:
     //
     // Worker-local: each worker counts independently, so an application with
     // N workers admits up to N times this rule. Size it accordingly.
-    host_type& rate_limit(rate_limit_config config) &;
+    host_type& rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND;
     host_type& rate_limit(rate_limit_config config) && = delete;
-    host_type& rate_limit(std::nullptr_t) &;
+    host_type& rate_limit(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
     host_type& rate_limit(std::nullptr_t) && = delete;
 
 private:

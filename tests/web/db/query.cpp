@@ -606,7 +606,7 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
             db_expr::call("pg_catalog.generate_series", {db_expr::value(wide - 2), db_expr::value(wide)}), order_direction::asc);
         const auto ascending_rows = co_await db.query(ascending.query());
         EXPECT_EQ(ascending_rows.size(), 3U);
-        for (std::size_t index = 0; index < std::min(ascending_rows.size(), std::size_t{3}); ++index) {
+        for (std::size_t index = 0; index < (std::min)(ascending_rows.size(), std::size_t{3}); ++index) {
             EXPECT_EQ(ascending_rows[index].find("value").value_->as<std::uint64_t>(), wide - 2 + index);
             EXPECT_EQ(ascending_rows[index].find("type").value_->value(), "numeric");
         }
@@ -617,7 +617,7 @@ TEST_P(pg_query_live_test, generates_bound_integer_series_without_overriding_typ
         const auto descending_rows = co_await db.query(descending.query());
         constexpr std::array descending_values{edge + 3, edge + 1, edge - 1};
         EXPECT_EQ(descending_rows.size(), descending_values.size());
-        for (std::size_t index = 0; index < std::min(descending_rows.size(), descending_values.size()); ++index) {
+        for (std::size_t index = 0; index < (std::min)(descending_rows.size(), descending_values.size()); ++index) {
             EXPECT_EQ(descending_rows[index].find("value").value_->as<std::int64_t>(), descending_values[index]);
             EXPECT_EQ(descending_rows[index].find("type").value_->value(), "bigint");
         }
@@ -1729,7 +1729,7 @@ TEST(Ruvia, db_query_postgresql_call_rejects_unqualified_sql_syntax) {
     EXPECT_EQ(db_query::render_expression(db_expr::call("nullif", args), db_driver::mariadb), "nullif(`left`, `right`)");
 }
 
-TEST(Ruvia, db_query_expression_helpers_render_postgresql_and_reject_empty_inputs) {
+TEST(Ruvia, db_query_expression_builders_render_postgresql_and_reject_empty_inputs) {
     pg_query query;
     const auto left = db_expr::column("left");
     const auto right = db_expr::column("right");
@@ -3560,7 +3560,7 @@ TEST(Ruvia, db_query_rvalue_composition_matches_copying_and_consumes_the_argumen
     }));
 }
 
-enum class query_composition { scalar,
+enum class query_composition : std::uint8_t { scalar,
     exists,
     source,
     join,

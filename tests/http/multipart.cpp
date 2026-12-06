@@ -1990,7 +1990,7 @@ TEST(Ruvia, http_capsule_pull_decoder_stops_at_each_capsule_and_commits_fin_afte
         std::size_t offset{}, complete_value{};
         std::string all_payload;
         while (offset != wire.size()) {
-            const auto count = std::min(block, wire.size() - offset);
+            const auto count = (std::min)(block, wire.size() - offset);
             const auto result_value = decoder.feed_one(ruvia::as_bytes(wire).subspan(offset, count), offset + count == wire.size(), capsule, &captured);
             EXPECT_TRUE(result_value.consumed_bytes() > 0 && result_value.consumed_bytes() <= count);
             offset += result_value.consumed_bytes();
@@ -2040,7 +2040,7 @@ TEST(Ruvia, http_capsule_retention_skips_dropped_capsules_beyond_the_length_limi
         std::vector<std::string> kept;
         std::size_t offset{};
         while (offset != wire.size()) {
-            const auto count = std::min(block, wire.size() - offset);
+            const auto count = (std::min)(block, wire.size() - offset);
             const auto result_value = decoder.feed_one(ruvia::as_bytes(wire).subspan(offset, count), offset + count == wire.size(), capsule, &captured, ruvia::http_capsule_retention::udp_payloads);
             EXPECT_TRUE(!result_value.holds<ruvia::http_capsule_decode_failure>());
             if (result_value.holds<ruvia::http_capsule_decode_failure>()) {
@@ -2597,7 +2597,7 @@ TEST(Ruvia, sse_parser_consumes_a_complete_crlf_blank_line_before_returning) {
         const auto* event = first.get_if<ruvia::sse_event>();
         ASSERT_NE(event, nullptr);
         EXPECT_EQ(event->data(), "first");
-        EXPECT_EQ(first.consumed_bytes(), std::min(first_size, chunk.size()));
+        EXPECT_EQ(first.consumed_bytes(), (std::min)(first_size, chunk.size()));
         EXPECT_EQ(parse_chunks(parser, {wire.substr(first.consumed_bytes())}), (std::vector<parsed_event>{{"message", "second", ""}}));
     }
 }

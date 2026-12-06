@@ -31,9 +31,9 @@
 #include <openssl/params.h>
 #include <openssl/ssl.h>
 
-#include "ip_address_conversion.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/crypto.h"
 #include "ruvia/dns_resolver.h"
@@ -240,42 +240,49 @@ bool tls_session_ticket_key_ring::copy_to(std::chrono::steady_clock::time_point 
     std::optional<tls_session_ticket_key> retired_current;
     std::optional<tls_session_ticket_key> retired_target_current;
     std::optional<tls_session_ticket_key> retired_target_previous;
+    std::optional<tls_session_ticket_key> next_current;
+    std::optional<tls_session_ticket_key> next_previous;
     std::optional<tls_session_ticket_key> candidate;
     bool needs_generation = false;
+    bool has_current = false;
     {
         const std::lock_guard lock(mutex_);
         const auto epoch = epoch_at(now);
         needs_generation = epoch > epoch_ || !current_.has_value();
         if (!needs_generation) {
-            retired_target_current = std::exchange(target.current_, current_);
-            retired_target_previous = std::exchange(target.previous_, previous_);
-            return current_.has_value();
+            next_current = current_;
+            next_previous = previous_;
+            has_current = current_.has_value();
         }
     }
+    if (!needs_generation) {
+        retired_target_current = std::exchange(target.current_, std::move(next_current));
+        retired_target_previous = std::exchange(target.previous_, std::move(next_previous));
+        return has_current;
+    }
     candidate = generate_ticket_key();
-    bool has_current = false;
     {
         const std::lock_guard lock(mutex_);
         const auto epoch = epoch_at(now);
         if (epoch > epoch_) {
             // The previous key's validity ended with the old epoch; the current
             // key stays valid for decryption through exactly one more epoch.
-            retired_previous = std::move(previous_);
-            previous_.reset();
+            retired_previous.swap(previous_);
             if (epoch == epoch_ + 1) {
                 previous_ = current_;
             }
-            retired_current = std::move(current_);
-            current_.reset();
+            retired_current.swap(current_);
             epoch_ = epoch;
         }
         if (!current_.has_value() && candidate.has_value()) {
-            current_ = std::exchange(candidate, std::nullopt);
+            current_.swap(candidate);
         }
-        retired_target_current = std::exchange(target.current_, current_);
-        retired_target_previous = std::exchange(target.previous_, previous_);
+        next_current = current_;
+        next_previous = previous_;
         has_current = current_.has_value();
     }
+    retired_target_current = std::exchange(target.current_, std::move(next_current));
+    retired_target_previous = std::exchange(target.previous_, std::move(next_previous));
     return has_current;
 }
 

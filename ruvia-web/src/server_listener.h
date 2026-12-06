@@ -502,22 +502,53 @@ struct owned_tls_config final {
 // http_server_group implement it. Every input is owned and every endpoint
 // resolved before the call; a returned cold task never borrows the backend
 // object (each implementation pins its state by shared_ptr).
-class listener_backend {
+class listener_backend final {
 public:
-    listener_backend() = default;
-    virtual ~listener_backend() = default;
+    struct operations final {
+        task<void> (*add_)(void*, worker_ref, owned_listen_configs, std::shared_ptr<prepared_listener_state>);
+        task<void> (*remove_)(void*, worker_ref, asio::ip::tcp::endpoint, listener_remove_options);
+        task<void> (*wait_connections_)(void*, worker_ref, asio::ip::tcp::endpoint, operation_options);
+        task<void> (*replace_tls_)(void*, worker_ref, asio::ip::tcp::endpoint, owned_tls_config);
+        task<bool> (*close_connection_)(void*, worker_ref, std::uint64_t);
+#ifndef _WIN32
+        task<listener_sockets> (*duplicate_)(void*, worker_ref, asio::ip::tcp::endpoint);
+#endif
+        http_server_stats (*stats_)(const void*);
+    };
+
+    listener_backend(std::shared_ptr<void> target, const operations& ops) noexcept :
+        target_(std::move(target)),
+        ops_(&ops) {}
     listener_backend(const listener_backend&) = delete;
     listener_backend& operator=(const listener_backend&) = delete;
 
-    [[nodiscard]] virtual task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) = 0;
-    [[nodiscard]] virtual task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) = 0;
-    [[nodiscard]] virtual task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) = 0;
-    [[nodiscard]] virtual task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) = 0;
-    [[nodiscard]] virtual task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) = 0;
+    [[nodiscard]] task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
+        return ops_->add_(target_.get(), std::move(caller), std::move(input), std::move(transaction));
+    }
+    [[nodiscard]] task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
+        return ops_->remove_(target_.get(), std::move(caller), std::move(target), options);
+    }
+    [[nodiscard]] task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
+        return ops_->wait_connections_(target_.get(), std::move(caller), std::move(target), std::move(options));
+    }
+    [[nodiscard]] task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) {
+        return ops_->replace_tls_(target_.get(), std::move(caller), std::move(target), std::move(config));
+    }
+    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) {
+        return ops_->close_connection_(target_.get(), std::move(caller), connection_id);
+    }
 #ifndef _WIN32
-    [[nodiscard]] virtual task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) = 0;
+    [[nodiscard]] task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) {
+        return ops_->duplicate_(target_.get(), std::move(caller), std::move(target));
+    }
 #endif
-    [[nodiscard]] virtual http_server_stats stats() const = 0;
+    [[nodiscard]] http_server_stats stats() const {
+        return ops_->stats_(target_.get());
+    }
+
+private:
+    std::shared_ptr<void> target_;
+    const operations* ops_;
 };
 
 // Validates every TLS setting of one listener before any credential is read,

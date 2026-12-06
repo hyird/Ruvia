@@ -387,7 +387,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
             encoded = state_value.buffered_;
         }
 
-        const auto decoded_limit = std::min(max_decoded_bytes, state_value.buffered_limit_);
+        const auto decoded_limit = (std::min)(max_decoded_bytes, state_value.buffered_limit_);
         auto decoded = decode_http_content(parsed_coding.codings(), encoded, {.max_decoded_bytes_ = decoded_limit});
         if (decoded) {
             {
@@ -1004,7 +1004,7 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
             co_return std::nullopt;
         }
         const auto available = state_value.buffered_.size() - state_value.offset_;
-        const auto count = std::min(response_body_read_chunk_bytes, available);
+        const auto count = (std::min)(response_body_read_chunk_bytes, available);
         const auto chunk = std::string_view(state_value.buffered_).substr(state_value.offset_, count);
         state_value.offset_ += count;
         state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(count));
@@ -1029,7 +1029,7 @@ task<http_client_response_bytes> http_client_response::collect_body(std::size_t 
 }
 
 bool http_client_response::try_parse_ready_response_body(detail::http_client_response_state& state_value, std::size_t max_bytes, const operation_options& operation, function_ref<void(std::string_view)> parse) {
-    const auto effective_limit = std::min(max_bytes, state_value.buffered_limit_);
+    const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
     const operation_deadline deadline(operation.timeout_);
     if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !operation.stop_token_.stop_requested() && !deadline.expired()) {
         return false;
@@ -1116,7 +1116,7 @@ task<result_type> detail::http_client_response_state::collect_body(std::size_t m
     operation.timeout_ = deadline.timeout();
     const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
     state_value.release_consumed_body_prefix();
-    const auto effective_limit = std::min(max_bytes, state_value.buffered_limit_);
+    const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
     if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
         state_value.collection_limit_ = effective_limit;
         if (state_value.pool_ != nullptr) {

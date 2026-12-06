@@ -534,7 +534,7 @@ private:
     friend class context;
     template <typename host_type>
     friend class request_exchange;
-    enum class target_type { selected,
+    enum class target_type : std::uint8_t { selected,
         policy };
     context_response_editor(context& owner, target_type target) noexcept :
         owner_(&owner),
@@ -810,11 +810,12 @@ private:
     [[nodiscard]] static http_response json_serialized(std::string&& body, const response_options& options);
 };
 
-// Worker resources (worker_state<T>(), run_blocking(), env(), http_client(), db(),
-// redis()) come from worker_services_access. Inside a router dispatch they see
-// that router's worker states and clients; executors and clients bind this
-// request's operation lifetime and stop_token(). The connection, streaming
-// and response-builder members come from request_exchange.
+// Worker resources (worker_state<T>(), run_blocking(), env(), worker_services_access::http_client(),
+// db(), redis()) resolve through worker_services_access (including standalone
+// utilities like db_from_services(services) / redis_from_services(services)). Inside a
+// router dispatch they see that router's worker states and clients; executors and
+// clients bind this request's operation lifetime and stop_token(). The connection,
+// streaming and response-builder members come from request_exchange.
 class context final : public worker_services_access<context>, public request_exchange<context> {
 private:
     friend class worker_services_access<context>;
