@@ -49,7 +49,7 @@ refer to anonymous-namespace types with translation-unit-local linkage.
 
 ## Errors
 
-`AGENTS.md` §4 decides which outcomes are values and which throw; this section
+`AGENTS.md` §3 decides which outcomes are values and which throw; this section
 fixes the shapes. Use one shape per API family:
 
 | outcome | Shape | example |
