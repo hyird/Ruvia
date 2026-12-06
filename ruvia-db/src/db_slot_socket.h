@@ -9,6 +9,9 @@
 #include <system_error>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 
 #include <asio/ip/tcp.hpp>
@@ -77,7 +80,7 @@ struct db_slot_socket final {
     using native_socket_type = std::uintptr_t;
     using waitable_type = asio::ip::tcp::socket;
     asio::ip::tcp::socket socket_;
-    static constexpr native_socket_type invalid_socket = std::numeric_limits<native_socket_type>::max();
+    static constexpr native_socket_type invalid_socket = (std::numeric_limits<native_socket_type>::max)();
 #else
     using native_socket_type = asio::posix::stream_descriptor::native_handle_type;
     using waitable_type = asio::posix::stream_descriptor;

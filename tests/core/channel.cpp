@@ -1157,7 +1157,7 @@ ruvia::task<void> verify_send_wait_observes_worker_stop(ruvia::event_loop_attach
 
 }  // namespace ruvia::test::channel_tests
 
-TEST(Ruvia, ChannelLifecycle) {
+TEST(Ruvia, channel_lifecycle) {
     using namespace ruvia::test::channel_tests;
     bool success = false;
     bool cold_receive_operations_safe = false;
@@ -1258,7 +1258,7 @@ TEST(Ruvia, ChannelLifecycle) {
     EXPECT_TRUE(failed_receive_move_releases_slot);
 }
 
-TEST(Ruvia, ChannelSendPinsStateDuringReentrantRebinding) {
+TEST(Ruvia, channel_send_pins_state_during_reentrant_rebinding) {
     using namespace ruvia::test::channel_tests;
     for (const bool fail_move : {false, true}) {
         SCOPED_TRACE(fail_move);
@@ -1292,11 +1292,11 @@ TEST(Ruvia, ChannelSendPinsStateDuringReentrantRebinding) {
     }
 }
 
-TEST(Ruvia, ChannelRejectedPayloadMovesCanCloseChannel) {
+TEST(Ruvia, channel_rejected_payload_moves_can_close_channel) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_rejected_payload_moves_can_close_the_channel());
 }
 
-TEST(Ruvia, ChannelTreatsEmptyCallableAsPayload) {
+TEST(Ruvia, channel_treats_empty_callable_as_payload) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
@@ -1329,23 +1329,23 @@ TEST(Ruvia, ChannelTreatsEmptyCallableAsPayload) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelRetiredReceiverStorageIsReleased) {
+TEST(Ruvia, channel_retired_receiver_storage_is_released) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_retired_receiver_storage_is_released());
 }
 
-TEST(Ruvia, ChannelRetiredPayloadDestructorsCanTearDownChannel) {
+TEST(Ruvia, channel_retired_payload_destructors_can_tear_down_channel) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_retired_payload_destructors_can_tear_down_the_channel());
 }
 
-TEST(Ruvia, ChannelReentrantPayloadMovesAndDestruction) {
+TEST(Ruvia, channel_reentrant_payload_moves_and_destruction) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_reentrant_payload_moves_and_destruction());
 }
 
-TEST(Ruvia, ChannelSendReservationDoesNotBlockOtherProducers) {
+TEST(Ruvia, channel_send_reservation_does_not_block_other_producers) {
     EXPECT_TRUE(ruvia::test::channel_tests::test_send_reservation_does_not_block_other_producers());
 }
 
-TEST(Ruvia, ChannelSendWaitWaitsForSpaceAndReturnsUndeliveredValues) {
+TEST(Ruvia, channel_send_wait_waits_for_space_and_returns_undelivered_values) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto loop_for_worker_value = attachment.loop();
@@ -1363,7 +1363,7 @@ TEST(Ruvia, ChannelSendWaitWaitsForSpaceAndReturnsUndeliveredValues) {
     EXPECT_TRUE(undelivered);
 }
 
-TEST(Ruvia, ChannelRefillsToCapacityAfterDrain) {
+TEST(Ruvia, channel_refills_to_capacity_after_drain) {
     using namespace ruvia;
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1392,7 +1392,7 @@ TEST(Ruvia, ChannelRefillsToCapacityAfterDrain) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelPendingReceiveSurvivesReceiverMoveUntilRetirement) {
+TEST(Ruvia, channel_pending_receive_survives_receiver_move_until_retirement) {
     using namespace ruvia;
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1441,7 +1441,7 @@ TEST(Ruvia, ChannelPendingReceiveSurvivesReceiverMoveUntilRetirement) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelAlternatesMoveOnlyHandoffsAndBackpressure) {
+TEST(Ruvia, channel_alternates_move_only_handoffs_and_backpressure) {
     using namespace ruvia;
     using value_type = std::unique_ptr<int>;
     asio::io_context io_context;
@@ -1501,14 +1501,14 @@ TEST(Ruvia, ChannelAlternatesMoveOnlyHandoffsAndBackpressure) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelCloseDrainsAcceptedMoveOnlyValues) {
+TEST(Ruvia, channel_close_drains_accepted_move_only_values) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_close_drains_accepted_move_only_values(loop.worker()));
 }
 
-TEST(Ruvia, ChannelSenderAliasCannotRefillDuringCloseDrain) {
+TEST(Ruvia, channel_sender_alias_cannot_refill_during_close_drain) {
     using namespace ruvia;
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1540,7 +1540,7 @@ TEST(Ruvia, ChannelSenderAliasCannotRefillDuringCloseDrain) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelReceiverCloseReturnsEveryWaitingSend) {
+TEST(Ruvia, channel_receiver_close_returns_every_waiting_send) {
     using namespace ruvia;
     using ruvia::test::channel_tests::buffered_payload;
     asio::io_context io_context;
@@ -1591,7 +1591,7 @@ TEST(Ruvia, ChannelReceiverCloseReturnsEveryWaitingSend) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, ChannelPendingReceiveDistinguishesCloseFromLastSenderRelease) {
+TEST(Ruvia, channel_pending_receive_distinguishes_close_from_last_sender_release) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
@@ -1600,21 +1600,21 @@ TEST(Ruvia, ChannelPendingReceiveDistinguishesCloseFromLastSenderRelease) {
         ruvia::test::channel_tests::verify_close_or_release_with_pending_receive(loop.worker(), false));
 }
 
-TEST(Ruvia, ChannelBufferedReceiveAndSendWaitCancellation) {
+TEST(Ruvia, channel_buffered_receive_and_send_wait_cancellation) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_buffered_receive_and_send_wait_cancellation(loop.worker()));
 }
 
-TEST(Ruvia, ChannelSendWaitExpiresBeforeCapacityIsReleased) {
+TEST(Ruvia, channel_send_wait_expires_before_capacity_is_released) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_expires_before_capacity_is_released(loop.worker()));
 }
 
-TEST(Ruvia, ChannelSendWaitArbitratesReleaseBeforeSuspension) {
+TEST(Ruvia, channel_send_wait_arbitrates_release_before_suspension) {
     using namespace ruvia::test::channel_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
@@ -1625,14 +1625,14 @@ TEST(Ruvia, ChannelSendWaitArbitratesReleaseBeforeSuspension) {
         verify_send_wait_release_before_suspend(loop.worker(), send_wait_release_order::stop_after_release));
 }
 
-TEST(Ruvia, ChannelReceiveExpiresBeforeNewPublication) {
+TEST(Ruvia, channel_receive_expires_before_new_publication) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_receive_expires_before_new_publication(loop.worker()));
 }
 
-TEST(Ruvia, ChannelPendingWaitsExpireBeforeClose) {
+TEST(Ruvia, channel_pending_waits_expire_before_close) {
     for (const bool retire_receiver : {false, true}) {
         SCOPED_TRACE(retire_receiver);
         asio::io_context io_context;
@@ -1642,14 +1642,14 @@ TEST(Ruvia, ChannelPendingWaitsExpireBeforeClose) {
     }
 }
 
-TEST(Ruvia, ChannelSendWaitKeepsChannelAfterFailedMove) {
+TEST(Ruvia, channel_send_wait_keeps_channel_after_failed_move) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto worker_loop_9 = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_survives_payload_move_failure(worker_loop_9.worker()));
 }
 
-TEST(Ruvia, ChannelSendWaitObservesWorkerStop) {
+TEST(Ruvia, channel_send_wait_observes_worker_stop) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
     const auto loop_for_worker_value = attachment.loop();
@@ -1659,7 +1659,7 @@ TEST(Ruvia, ChannelSendWaitObservesWorkerStop) {
     EXPECT_TRUE(success);
 }
 
-TEST(Ruvia, ChannelSendWaitRejectsWhenAwaitingWorkerStops) {
+TEST(Ruvia, channel_send_wait_rejects_when_awaiting_worker_stops) {
     using value_type = std::unique_ptr<int>;
     using ruvia::channel_send_status;
     asio::io_context receiving_context;
@@ -1706,7 +1706,7 @@ TEST(Ruvia, ChannelSendWaitRejectsWhenAwaitingWorkerStops) {
     receiving_attachment.run();
 }
 
-TEST(Ruvia, ChannelSendWaitResumesOnTheAwaitingWorker) {
+TEST(Ruvia, channel_send_wait_resumes_on_the_awaiting_worker) {
     ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 16});
     const auto receiving = loops.loop(0);
     const auto sending = loops.loop(1);
@@ -1736,4 +1736,46 @@ TEST(Ruvia, ChannelSendWaitResumesOnTheAwaitingWorker) {
     EXPECT_EQ(std::move(consumed).take_value(), 6);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, channel_receive_awaiter_reclaims_ready_node_when_destroyed_before_resume) {
+    struct destroyed_probe final {
+        int* destroyed_{nullptr};
+        bool armed_{true};
+
+        explicit destroyed_probe(int& destroyed) noexcept :
+            destroyed_(&destroyed) {}
+        destroyed_probe(destroyed_probe&& other) noexcept :
+            destroyed_(other.destroyed_),
+            armed_(std::exchange(other.armed_, false)) {}
+        destroyed_probe& operator=(destroyed_probe&& other) noexcept {
+            destroyed_ = other.destroyed_;
+            armed_ = std::exchange(other.armed_, false);
+            return *this;
+        }
+        ~destroyed_probe() {
+            if (armed_ && destroyed_ != nullptr) {
+                ++*destroyed_;
+            }
+        }
+    };
+
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    int destroyed = 0;
+    asio::post(io_context, [&] {
+        auto [sender, receiver] = ruvia::make_channel<destroyed_probe>(worker, {.capacity_ = 1});
+        EXPECT_TRUE(sender.send(destroyed_probe(destroyed)).accepted());
+        EXPECT_EQ(destroyed, 0);
+        {
+            auto op = receiver.receive();
+            EXPECT_TRUE(op.await_ready());
+        }
+        EXPECT_EQ(destroyed, 1);
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_EQ(destroyed, 1);
 }

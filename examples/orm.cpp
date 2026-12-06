@@ -95,7 +95,7 @@ task<void> demonstrate(db_client& db) {
     std::cout << "page=" << page.size() << ", matching=" << matching << '\n';
 
     auto summary = devices.query_builder("d");
-    const db_order_term summary_order[]{{db_expr::column("id", "d")}};
+    const std::array<db_order_term, 1> summary_order{{{db_expr::column("id", "d")}}};
     summary.select({{"id"}, {"label", db_expr::call("upper", {db_expr::column("name", "d")})}, {"rank", db_expr::call("row_number").over({.order_by_ = summary_order})}});
     const auto summaries = co_await summary.get_many<device_summary>();
     for (const auto& item : summaries) {

@@ -74,7 +74,7 @@ return redis.call('DEL', KEYS[1])
 )lua";
 
 void append_prefixed_resp_bulk(std::string& output, std::string_view prefix, std::string_view suffix) {
-    if (suffix.size() > std::numeric_limits<std::size_t>::max() - prefix.size()) {
+    if (suffix.size() > (std::numeric_limits<std::size_t>::max)() - prefix.size()) {
         throw std::length_error("redis RESP command is too large");
     }
     const auto size = prefix.size() + suffix.size();
@@ -103,7 +103,7 @@ redis_encoded_script_call make_redis_orm_delete_call(std::string_view storage_pr
         throw std::invalid_argument("Redis entity ID must not be empty");
     }
     const auto sha1 = redis_orm_delete_script().sha1();
-    if (id.size() > std::numeric_limits<std::size_t>::max() - storage_prefix.size()) {
+    if (id.size() > (std::numeric_limits<std::size_t>::max)() - storage_prefix.size()) {
         throw std::length_error("redis RESP command is too large");
     }
     const std::size_t key_size = storage_prefix.size() + id.size();
@@ -331,7 +331,7 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
         }
         return value.text();
     }
-    constexpr auto max_signed = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    constexpr auto max_signed = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
     switch (value.kind()) {
         case redis_literal_kind::signed_integer:
             if (column_kind == redis_column_kind::unsigned_value && value.signed_value() < 0) {
@@ -675,7 +675,7 @@ void require_exact_numeric_text(std::string_view value) {
 }
 
 void append_hex_tag_resp_bulk(std::string& output, std::string_view value) {
-    if (value.size() > (std::numeric_limits<std::size_t>::max() - 1U) / 2U) {
+    if (value.size() > ((std::numeric_limits<std::size_t>::max)() - 1U) / 2U) {
         throw std::length_error("redis RESP command is too large");
     }
     const std::size_t encoded_size = 1U + value.size() * 2U;
@@ -959,7 +959,7 @@ redis_orm_write_builder::redis_orm_write_builder(std::string_view storage_prefix
     if (options.ttl_ && (options.persist_ || options.ttl_->count() <= 0 || options.ttl_->count() > 9007199254740991LL)) {
         throw std::invalid_argument("entity TTL must be positive, at most 2^53-1 milliseconds, and cannot combine with persist");
     }
-    if (id.size() > std::numeric_limits<std::size_t>::max() - storage_prefix.size()) {
+    if (id.size() > (std::numeric_limits<std::size_t>::max)() - storage_prefix.size()) {
         throw std::length_error("redis RESP command is too large");
     }
     std::size_t total_args = 8;

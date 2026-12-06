@@ -9,12 +9,16 @@
 #include <vector>
 
 #include "context_access.h"
+#include "context_services.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/task.h"
 #include "ruvia/utf8.h"
@@ -211,14 +215,31 @@ task<http_response> detail::invoke_error_handler(context& context_value, http_er
                 throw;
             }
             co_return make_default_error_response(nested.info());
+        } catch (const http_protocol_error& nested) {
+            if (detail::context_access::output_committed(context_value)) {
+                throw;
+            }
+            co_return make_default_error_response(http_error_info({.status_ = nested.status(), .code_ = nested.code(), .message_ = nested.what()}));
+        } catch (const ruvia::inbound_buffer_limit_error&) {
+            if (detail::context_access::output_committed(context_value)) {
+                throw;
+            }
+            co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"}));
+        } catch (const blocking_operation_rejected& nested) {
+            if (detail::context_access::output_committed(context_value)) {
+                throw;
+            }
+            co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = nested.what()}));
         } catch (...) {
+            const auto nested = std::current_exception();
+            detail::rethrow_if_inbound_request_cancellation(nested, detail::context_access::services(context_value));
             if (detail::context_access::output_committed(context_value)) {
                 throw;
             }
             // The error handler itself threw: nothing above it observes the
             // failure, so report it server-side, keep transport output
             // deterministic, and avoid echoing exception detail to the client.
-            ruvia::report_unhandled_failure("error handler", std::current_exception());
+            ruvia::report_unhandled_failure("error handler", nested);
             co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::internal_server_error, .code_ = "error_handler_failed", .message_ = "error handler failed"}));
         }
     }

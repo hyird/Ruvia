@@ -653,3 +653,7 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
     EXPECT_NE(head.view().find("\r\nContent-Range: bytes 18446744073709551613-18446744073709551614/18446744073709551615\r\n"), std::string_view::npos);
     EXPECT_NE(head.view().find("\r\nContent-Length: 2\r\n"), std::string_view::npos);
 }
+
+TEST(RuviaHttpPublicApi, byte_range_order_policy_rejects_out_of_range_enum) {
+    EXPECT_THROW((void)ruvia::resolve_http_byte_range_set("bytes=0-1", 10, {.order_policy_ = static_cast<ruvia::http_byte_range_order_policy>(99)}), std::invalid_argument);
+}

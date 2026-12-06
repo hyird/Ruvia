@@ -205,7 +205,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
     first_file_opened_ = true;
     for (;;) {
         if (range_remaining_ != 0) {
-            const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(std::min(max_bytes, response_file_read_ahead_bytes), range_remaining_));
+            const auto bytes = static_cast<std::size_t>((std::min<std::uint64_t>)((std::min)(max_bytes, response_file_read_ahead_bytes), range_remaining_));
             auto filled = fill(bytes, bytes == range_remaining_);
             const auto* ready = std::get_if<bool>(&filled);
             if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled)))) {

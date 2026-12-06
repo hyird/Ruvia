@@ -132,7 +132,7 @@ bool wait_bounds::arm_deadline(void* owner, end_type end, bool watch_worker) & {
         end(owner, outcome == worker_timer_status::expired ? wait_status::timed_out : wait_status::worker_stopping);
     };
     static_assert(detail::move_only_function_fits_inline<decltype(completion)>);
-    return timer_.schedule(*worker_, deadline.value_or(std::chrono::steady_clock::time_point::max()), std::move(completion));
+    return timer_.schedule(*worker_, deadline.value_or((std::chrono::steady_clock::time_point::max)()), std::move(completion));
 }
 
 // Only a cold operation may move; a started one is referenced by its timer
@@ -188,7 +188,7 @@ sleep_status sleep_operation::await_resume() const noexcept {
 
 // A non-positive duration is a target that has already passed.
 sleep_operation sleep_for(const worker_ref& worker_value, timeout_duration duration, stop_token stop_token_value) noexcept {
-    auto target = operation_timeout::try_from_value(duration).value_or(operation_timeout(std::chrono::steady_clock::time_point::min()));
+    auto target = operation_timeout::try_from_value(duration).value_or(operation_timeout((std::chrono::steady_clock::time_point::min)()));
     return sleep_operation(worker_value, target, std::move(stop_token_value));
 }
 
@@ -208,10 +208,14 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     }
     registration.scheduling_ = true;
     struct scheduling_guard final {
-        bool& scheduling_;
+        explicit scheduling_guard(bool& scheduling) noexcept :
+            scheduling_(scheduling) {}
+        scheduling_guard(const scheduling_guard&) = delete;
+        scheduling_guard& operator=(const scheduling_guard&) = delete;
         ~scheduling_guard() {
             scheduling_ = false;
         }
+        bool& scheduling_;
     } guard{registration.scheduling_};
     if (registration.dispatcher_ != nullptr) {
         // The previous binding may belong to another worker; its slot state is

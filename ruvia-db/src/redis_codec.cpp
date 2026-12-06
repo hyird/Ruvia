@@ -30,14 +30,14 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] std::size_t resp_decimal_size(std::size_t value) {
-    if (value > std::numeric_limits<std::uint64_t>::max()) {
+    if (value > (std::numeric_limits<std::uint64_t>::max)()) {
         throw std::length_error("redis RESP length is too large");
     }
     return decimal_size(static_cast<std::uint64_t>(value));
 }
 
 [[nodiscard]] std::size_t resp_argument_count(std::size_t prefix_count, std::size_t rest_count) {
-    if (prefix_count > std::numeric_limits<std::size_t>::max() - rest_count) {
+    if (prefix_count > (std::numeric_limits<std::size_t>::max)() - rest_count) {
         throw std::length_error("redis RESP command is too large");
     }
     return prefix_count + rest_count;
@@ -72,7 +72,7 @@ void serialize_resp_command_impl(std::string& output, const args_type& args, std
 template <typename args_type>
 void append_resp_command_impl(std::string& output, const args_type& args, std::span<const std::string_view> prefix = {}) {
     const auto serialized_size = resp_serialized_size(args, prefix);
-    if (serialized_size > std::numeric_limits<std::size_t>::max() - output.size()) {
+    if (serialized_size > (std::numeric_limits<std::size_t>::max)() - output.size()) {
         throw std::length_error("redis RESP output is too large");
     }
     output.reserve(output.size() + serialized_size);
@@ -86,7 +86,7 @@ void append_resp_command_impl(std::string& output, const args_type& args, std::s
 }  // namespace
 
 void add_resp_serialized_size(std::size_t& current, std::size_t amount) {
-    if (amount > std::numeric_limits<std::size_t>::max() - current) {
+    if (amount > (std::numeric_limits<std::size_t>::max)() - current) {
         throw std::length_error("redis RESP command is too large");
     }
     current += amount;
@@ -104,12 +104,12 @@ std::size_t resp_header_serialized_size(std::size_t arg_count) {
 }
 
 std::optional<std::size_t> try_resp_bulk_serialized_size(std::size_t arg_bytes) noexcept {
-    if (arg_bytes > std::numeric_limits<std::uint64_t>::max()) {
+    if (arg_bytes > (std::numeric_limits<std::uint64_t>::max)()) {
         return std::nullopt;
     }
     // '$', length digits, CRLF, payload, CRLF.
     const auto framing = std::size_t{5} + decimal_size(static_cast<std::uint64_t>(arg_bytes));
-    if (arg_bytes > std::numeric_limits<std::size_t>::max() - framing) {
+    if (arg_bytes > (std::numeric_limits<std::size_t>::max)() - framing) {
         return std::nullopt;
     }
     return arg_bytes + framing;
@@ -195,7 +195,7 @@ redisReplyObjectFunctions redis_reply_builder::functions_{
 
 redis_reply_builder::redis_reply_builder(std::optional<std::size_t> max_reply_bytes, std::size_t max_depth) noexcept :
     max_reply_bytes_(max_reply_bytes),
-    maximum_elements_(max_reply_bytes.has_value() ? *max_reply_bytes / 3 : std::numeric_limits<std::size_t>::max()),
+    maximum_elements_(max_reply_bytes.has_value() ? *max_reply_bytes / 3 : (std::numeric_limits<std::size_t>::max)()),
     remaining_elements_(maximum_elements_),
     max_depth_(max_depth) {}
 
@@ -209,7 +209,7 @@ redisReader* redis_reply_builder::create_reader() {
         // Rejects an oversized array header before any element arrives.
         // Every element requires at least three RESP bytes (e.g. "+\r\n").
         const auto elements = (std::max<std::size_t>)(1, *max_reply_bytes_ / 3);
-        reader_value->maxelements = static_cast<long long>(std::min(elements, static_cast<std::size_t>(REDIS_READER_MAX_ARRAY_ELEMENTS)));
+        reader_value->maxelements = static_cast<long long>((std::min)(elements, static_cast<std::size_t>(REDIS_READER_MAX_ARRAY_ELEMENTS)));
     }
     reader_ = reader_value;
     return reader_value;
@@ -527,7 +527,7 @@ redis_ttl decode_redis_ttl(redis_value&& value, bool seconds_precision) {
     auto milliseconds = integer;
     if (seconds_precision) {
         constexpr auto scale = milliseconds_type(std::chrono::seconds(1)).count();
-        if (integer > milliseconds_type::max().count() / scale) {
+        if (integer > (milliseconds_type::max)().count() / scale) {
             throw redis_error(backend_error_code::protocol_error, "redis TTL reply exceeds milliseconds range");
         }
         milliseconds *= scale;

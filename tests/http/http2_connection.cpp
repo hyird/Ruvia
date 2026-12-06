@@ -593,7 +593,7 @@ TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
         append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, std::string_view(setting.data(), setting.size()));
         ASSERT_TRUE(server.feed(settings) == ruvia::http2_feed_status::accepted);
         (void)ruvia::test::drain_output(server);
-        decoder.set_max_dynamic_table_size(std::min(capacity, std::uint32_t{4096}));
+        decoder.set_max_dynamic_table_size((std::min)(capacity, std::uint32_t{4096}));
         for (unsigned round = 0; round != 3; ++round) {
             const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/table"});
             ASSERT_TRUE(submitted.has_value());
@@ -3122,4 +3122,23 @@ TEST(RuviaHttpPublicApi, http2_fingerprint_collector_formats_settings_window_pri
     EXPECT_TRUE(collector.complete());
     EXPECT_FALSE(collector.failed());
     EXPECT_EQ(collector.fingerprint(), "1:65536;2:0;4:6291456;6:262144|15663105|3:0:0:201|m,a,s,p");
+}
+
+TEST(Ruvia, http2_fingerprint_collector_enforces_remaining_byte_budget_without_underflow) {
+    ruvia::http2_fingerprint_collector collector({.max_frames_ = 32, .max_bytes_ = 16});
+    ruvia::http2_frame_metadata first{};
+    first.type_ = ruvia::http2_frame_type::window_update;
+    first.stream_id_ = 0;
+    first.window_increment_ = 1;
+    first.payload_length_ = 4;  // 9 + 4 = 13 bytes seen; remaining = 3 < 9
+    collector.observe_frame(first);
+    ASSERT_FALSE(collector.failed());
+
+    ruvia::http2_frame_metadata second{};
+    second.type_ = ruvia::http2_frame_type::window_update;
+    second.stream_id_ = 0;
+    second.window_increment_ = 1;
+    second.payload_length_ = 0;
+    collector.observe_frame(second);
+    EXPECT_TRUE(collector.failed());
 }

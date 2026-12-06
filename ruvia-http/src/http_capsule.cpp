@@ -183,7 +183,7 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
                     }
                 }
             } else if (mode_ == payload_mode::skip) {
-                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), remaining_));
+                const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), remaining_));
                 input = input.subspan(count);
                 remaining_ -= count;
                 payload_ = remaining_ != 0;
@@ -216,7 +216,7 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
                     }
                 }
             } else {
-                auto count = static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), remaining_));
+                auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), remaining_));
                 auto part = input.first(count);
                 input = input.subspan(count);
                 remaining_ -= count;

@@ -50,7 +50,7 @@ const std::string buffered_body = [] {
     std::string bytes;
     bytes.reserve(total_size);
     for (std::size_t offset = 0; offset < total_size; offset += chunk_size) {
-        bytes.append(std::min(chunk_size, total_size - offset), static_cast<char>('a' + offset / chunk_size));
+        bytes.append((std::min)(chunk_size, total_size - offset), static_cast<char>('a' + offset / chunk_size));
     }
     return bytes;
 }();

@@ -201,7 +201,7 @@ private:
     };
 
     [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity) {
-        if (capacity == 0 || capacity > std::numeric_limits<std::size_t>::max() / 2) {
+        if (capacity == 0 || capacity > (std::numeric_limits<std::size_t>::max)() / 2) {
             throw std::invalid_argument("worker queue capacity is out of range");
         }
         return capacity;

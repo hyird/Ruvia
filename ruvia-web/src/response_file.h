@@ -511,7 +511,7 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
         OVERLAPPED position{};
         position.Offset = static_cast<DWORD>(offset & UINT64_C(0xffffffff));
         position.OffsetHigh = static_cast<DWORD>(offset >> 32);
-        const auto requested = static_cast<DWORD>(std::min<std::size_t>(size, static_cast<std::size_t>(UINT32_C(0x7fffffff))));
+        const auto requested = static_cast<DWORD>((std::min<std::size_t>)(size, static_cast<std::size_t>(UINT32_C(0x7fffffff))));
         DWORD count = 0;
         if (::ReadFile(descriptor, output, requested, &count, &position) == 0) {
             const auto error = ::GetLastError();

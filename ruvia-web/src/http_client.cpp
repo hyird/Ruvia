@@ -155,7 +155,7 @@ void http_client_registry::publish(std::string alias, pool_owner_type replacemen
         retirements_.spawn(retire_origin(position, std::move(replacement), std::move(joining)));
         return;
     }
-    if (next_origin_order_ == std::numeric_limits<std::size_t>::max()) {
+    if (next_origin_order_ == (std::numeric_limits<std::size_t>::max)()) {
         throw std::length_error("HTTP client origin registration order is exhausted");
     }
     aliases_.insert(position, alias_binding{std::move(alias), std::move(replacement), next_origin_order_});

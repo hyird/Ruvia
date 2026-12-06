@@ -558,9 +558,11 @@ public:
             }
         }
         struct joining_guard final {
-            impl_type& owner_;
-            detail::runtime_thread& thread_;
-            bool active_{true};
+            explicit joining_guard(impl_type& owner, detail::runtime_thread& thread) noexcept :
+                owner_(owner),
+                thread_(thread) {}
+            joining_guard(const joining_guard&) = delete;
+            joining_guard& operator=(const joining_guard&) = delete;
             ~joining_guard() {
                 if (!active_) {
                     return;
@@ -574,6 +576,9 @@ public:
                 }
                 owner_.condition_.notify_all();
             }
+            impl_type& owner_;
+            detail::runtime_thread& thread_;
+            bool active_{true};
         } guard{*this, joining_thread};
         if (drain_unstarted) {
             try {
@@ -700,12 +705,15 @@ worker_runtime::thread_join_operation::thread_join_operation(worker_runtime& own
     caller_(std::move(caller)) {}
 
 worker_runtime::thread_join_operation::~thread_join_operation() {
-    if (started_ && !resumed_) {
+    if (suspended_) {
         std::terminate();
     }
 }
 
 bool worker_runtime::thread_join_operation::await_ready() {
+    if (started_) {
+        throw std::logic_error("worker thread join preparation cannot be awaited twice");
+    }
     if (!caller_.is_current()) {
         throw std::logic_error("worker thread join preparation must run on its caller worker");
     }
@@ -726,6 +734,7 @@ bool worker_runtime::thread_join_operation::await_suspend(std::coroutine_handle<
     if (!owner_->impl_->stop_dispatching_) {
         return false;
     }
+    suspended_ = true;
     continuation_ = continuation;
     next_ = owner_->impl_->thread_waiters_;
     owner_->impl_->thread_waiters_ = this;
@@ -733,7 +742,7 @@ bool worker_runtime::thread_join_operation::await_suspend(std::coroutine_handle<
 }
 
 std::uintptr_t worker_runtime::thread_join_operation::await_resume() {
-    resumed_ = true;
+    suspended_ = false;
     return owner_->impl_->prepare_thread_join();
 }
 

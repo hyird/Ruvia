@@ -6,11 +6,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <optional>
 #include <span>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <asio/associator.hpp>
 #include <asio/bind_cancellation_slot.hpp>
@@ -29,6 +32,7 @@
 #include "connection_scanner.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -88,6 +92,74 @@ private:
     inbound_socket_stream* stream_;
 };
 
+// An already-read byte prefix passed to adopt(), accounted against the worker
+// and connection inbound buffer budgets until consumed or cleared.
+class adopted_prefix final {
+public:
+    adopted_prefix() noexcept = default;
+
+    adopted_prefix(inbound_buffer_budget* budget, std::size_t connection_limit, std::span<const std::byte> bytes) {
+        if (!bytes.empty()) {
+            state_ = std::make_unique<state>(budget, connection_limit, bytes);
+        }
+    }
+
+    adopted_prefix(adopted_prefix&&) noexcept = default;
+    adopted_prefix& operator=(adopted_prefix&&) noexcept = default;
+    adopted_prefix(const adopted_prefix&) = delete;
+    adopted_prefix& operator=(const adopted_prefix&) = delete;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return state_ == nullptr || state_->offset_ >= state_->bytes_.size();
+    }
+
+    [[nodiscard]] std::span<const std::byte> span() const noexcept {
+        if (empty()) {
+            return {};
+        }
+        return std::span<const std::byte>(state_->bytes_).subspan(state_->offset_);
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return span().size();
+    }
+
+    void consume(std::size_t count) noexcept {
+        if (state_ == nullptr || count == 0) {
+            return;
+        }
+        const auto available = state_->bytes_.size() - state_->offset_;
+        if (count >= available) {
+            state_.reset();
+            return;
+        }
+        state_->offset_ += count;
+        state_->reservation_.shrink_to(available - count);
+    }
+
+    void clear() noexcept {
+        state_.reset();
+    }
+
+private:
+    struct state final {
+        std::optional<inbound_buffer_account> account_;
+        inbound_buffer_reservation reservation_;
+        std::vector<std::byte> bytes_;
+        std::size_t offset_{0};
+
+        state(inbound_buffer_budget* budget, std::size_t connection_limit, std::span<const std::byte> data) {
+            if (budget != nullptr) {
+                account_.emplace(*budget, connection_limit);
+                reservation_ = account_->reserve(data.size());
+            }
+            bytes_.assign(data.begin(), data.end());
+        }
+    };
+
+    std::unique_ptr<state> state_;
+};
+
 // The caller owns the socket and the already-read prefix until all I/O joins.
 // Prefix delivery is asynchronous, like socket reads, and never reads a byte twice.
 // Its address stays fixed until pending I/O joins.
@@ -100,11 +172,19 @@ public:
     using executor_type = asio::ip::tcp::socket::executor_type;
     using lowest_layer_type = asio::ip::tcp::socket;
 
-    explicit inbound_socket_stream(asio::ip::tcp::socket& socket, std::span<const std::byte> prefix = {}, connection_lifecycle* lifecycle = nullptr) noexcept :
+    explicit inbound_socket_stream(asio::ip::tcp::socket& socket, adopted_prefix prefix = {}, connection_lifecycle* lifecycle = nullptr) noexcept :
         socket_(socket),
         io_executor_(worker_io_executor(socket)),
-        prefix_(prefix),
+        prefix_(std::move(prefix)),
         lifecycle_(lifecycle) {}
+
+    [[nodiscard]] std::span<const std::byte> prefix() const noexcept {
+        return prefix_.span();
+    }
+
+    [[nodiscard]] adopted_prefix take_prefix() noexcept {
+        return std::move(prefix_);
+    }
 
     inbound_socket_stream(const inbound_socket_stream&) = delete;
     inbound_socket_stream& operator=(const inbound_socket_stream&) = delete;
@@ -277,13 +357,14 @@ private:
     }
     template <typename buffers_type>
     std::size_t consume_prefix(const buffers_type& buffers) noexcept {
-        const auto bytes = asio::buffer_copy(buffers, asio::buffer(prefix_.data(), prefix_.size()));
-        prefix_ = prefix_.subspan(bytes);
+        const auto unread = prefix_.span();
+        const auto bytes = asio::buffer_copy(buffers, asio::buffer(unread.data(), unread.size()));
+        prefix_.consume(bytes);
         return bytes;
     }
     asio::ip::tcp::socket& socket_;
     asio::io_context::executor_type io_executor_;
-    std::span<const std::byte> prefix_;
+    adopted_prefix prefix_;
     connection_lifecycle* lifecycle_;
     // A hot producer must yield through the event loop periodically. Each
     // non-blocking send and each inline completion spends one; a completion

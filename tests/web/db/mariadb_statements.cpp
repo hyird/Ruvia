@@ -1715,7 +1715,7 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
             EXPECT_EQ(row.find("utf8_text").value_->value(), input_text.empty() ? std::string_view{} : truncated);
 
             std::array<std::byte, 5> padded{};
-            std::ranges::copy(expected_bytes.first(std::min(expected_bytes.size(), padded.size())), padded.begin());
+            std::ranges::copy(expected_bytes.first((std::min)(expected_bytes.size(), padded.size())), padded.begin());
             const auto check_bytes = [&](std::string_view name, byte_view expected) {
                 SCOPED_TRACE(name);
                 const auto& field = *row.find(name).value_;

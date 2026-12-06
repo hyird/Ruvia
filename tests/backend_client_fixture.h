@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 
+#include <gtest/gtest.h>
+
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/ip/tcp.hpp>
@@ -208,21 +210,32 @@ public:
     backend_startup_peer(std::vector<maria_reply> replies, after_startup behavior, std::size_t connections = 1, bool session_tracking = true) :
         backend_startup_peer(protocol::mariadb, false, behavior, {}, {}, std::move(replies), connections, session_tracking) {}
 
-    ~backend_startup_peer() noexcept(false) {
-        asio::post(io_, [this] {
-            closing_ = true;
-            std::error_code ignored;
-            acceptor_.close(ignored);
-            for (auto& socket : sockets_) {
-                socket.close(ignored);
+    ~backend_startup_peer() noexcept {
+        const int unwinding = std::uncaught_exceptions();
+        try {
+            asio::post(io_, [this] {
+                closing_ = true;
+                std::error_code ignored;
+                acceptor_.close(ignored);
+                for (auto& socket : sockets_) {
+                    socket.close(ignored);
+                }
+                gate_.cancel();
+                work_.reset();
+            });
+            thread_.join();
+            done_.get();
+            for (auto& session : sessions_) {
+                session.get();
             }
-            gate_.cancel();
-            work_.reset();
-        });
-        thread_.join();
-        done_.get();
-        for (auto& session : sessions_) {
-            session.get();
+        } catch (const std::exception& error) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "backend_startup_peer failed: " << error.what();
+            }
+        } catch (...) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "backend_startup_peer failed with unknown exception";
+            }
         }
     }
 

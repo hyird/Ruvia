@@ -139,7 +139,7 @@ task<void> run(db_client& db, event_loop_attachment& attachment) {
             co_await students.upsert(student);
         }
         auto memberships = db.db().repository<student_course>();
-        const borrowed_text membership_keys[]{"student_id", "course_id"};
+        const std::array<borrowed_text, 2> membership_keys{"student_id", "course_id"};
         for (const auto [student_id, course_id] : {std::pair{1LL, 1LL}, std::pair{1LL, 2LL}, std::pair{2LL, 2LL}}) {
             student_course membership;
             membership.set<"student_id">(student_id);
@@ -168,8 +168,8 @@ task<void> run(db_client& db, event_loop_attachment& attachment) {
         if (co_await next_page.get_count() != 2) {
             throw std::runtime_error("relation count did not count root entities");
         }
-        const borrowed_text user_relations[]{"profile"};
-        const borrowed_text profile_relations[]{"user"};
+        const std::array<borrowed_text, 1> user_relations{"profile"};
+        const std::array<borrowed_text, 1> profile_relations{"user"};
         auto user_rows = co_await users.find({.relations_ = user_relations});
         auto profile_rows = co_await profiles.find({.relations_ = profile_relations});
         if (user_rows.size() != 1 || profile_rows.size() != 1 || user_rows[0].get<"profile">().get<"id">() != 1 || profile_rows[0].get<"user">().get<"id">() != 1) {
@@ -182,7 +182,7 @@ task<void> run(db_client& db, event_loop_attachment& attachment) {
         if (course_rows.size() != 1 || student_count != 2 || course_rows[0].get<"courses">().size() != 2) {
             throw std::runtime_error("many-to-many pagination truncated the courses");
         }
-        const borrowed_text student_relations[]{"students"};
+        const std::array<borrowed_text, 1> student_relations{"students"};
         auto inverse_courses = co_await courses.find_first({.where_ = course::column<"id">() == 2, .relations_ = student_relations});
         if (!inverse_courses || inverse_courses->get<"students">().size() != 2) {
             throw std::runtime_error("inverse many-to-many mapping failed");

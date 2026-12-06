@@ -23,10 +23,12 @@
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
 
+namespace ruvia::examples::redis_orm_example {
+
 RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
 
 // Validated once and shared read-only by every worker; repositories borrow it.
-const ruvia::redis_search_mapping& cached_user_mapping() {
+[[nodiscard]] const ruvia::redis_search_mapping& cached_user_mapping() {
     static const auto mapping = ruvia::redis_search_mapping::create<cached_user>({
         .indexes_ = {
             {.column_ = "name", .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true},
@@ -93,7 +95,10 @@ private:
     }
 };
 
+}  // namespace ruvia::examples::redis_orm_example
+
 int main(int argc, char** argv) {
+    using namespace ruvia::examples::redis_orm_example;
     try {
         const bool create_index = argc == 2 && std::string_view(argv[1]) == "--create-index";
         bool failed = false;

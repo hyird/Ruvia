@@ -43,7 +43,7 @@ inline void append_http_text(std::string& output, std::string_view text) {
     if (text.empty()) {
         return;
     }
-    if (!output.empty() && address_within_closed_range(text.data(), output.data(), output.size())) {
+    if (address_within_closed_range(text.data(), output.data(), output.size())) {
         const auto offset = static_cast<std::size_t>(text.data() - output.data());
         if (text.size() - 1 == output.size() - offset) {
             if (text.size() > output.max_size() - output.size()) {

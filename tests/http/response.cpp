@@ -1351,7 +1351,7 @@ concept outbound_bytes_allows_lvalue_take_string = requires(bytes_type& b) { b.t
 
 }  // namespace
 
-TEST(Ruvia, OutboundBytesOwnsBorrowedAndTemporaryInputsAtConstruction) {
+TEST(Ruvia, outbound_bytes_owns_borrowed_and_temporary_inputs_at_construction) {
     std::string text(128, 't');
     ruvia::outbound_bytes copied_text(text);
     text.assign(128, 'x');
@@ -1367,7 +1367,7 @@ TEST(Ruvia, OutboundBytesOwnsBorrowedAndTemporaryInputsAtConstruction) {
     EXPECT_EQ(std::move(temporary_bytes).take_string(), std::string("a\0b", 3));
 }
 
-TEST(Ruvia, OutboundBytesTakesOverExactStringRvaluesWithoutCopying) {
+TEST(Ruvia, outbound_bytes_takes_over_exact_string_rvalues_without_copying) {
     std::string text(512, 't');
     const auto* const storage = text.data();
     ruvia::outbound_bytes bytes(std::move(text));
@@ -1382,7 +1382,7 @@ TEST(Ruvia, OutboundBytesTakesOverExactStringRvaluesWithoutCopying) {
     EXPECT_EQ(copied.view(), immutable);
 }
 
-TEST(Ruvia, OutboundBytesPreservesEmptyInputs) {
+TEST(Ruvia, outbound_bytes_preserves_empty_inputs) {
     std::array<ruvia::outbound_bytes, 5> empty_values{
         ruvia::outbound_bytes{},
         ruvia::outbound_bytes(std::string_view{}),
@@ -1399,7 +1399,7 @@ TEST(Ruvia, OutboundBytesPreservesEmptyInputs) {
     }
 }
 
-TEST(Ruvia, OutboundBytesExposesByteSpanAndEnforcesOwnershipQualifiers) {
+TEST(Ruvia, outbound_bytes_exposes_byte_span_and_enforces_ownership_qualifiers) {
     static_assert(!outbound_bytes_allows_rvalue_bytes<ruvia::outbound_bytes>);
     static_assert(!outbound_bytes_allows_lvalue_take_string<ruvia::outbound_bytes>);
 
@@ -1423,4 +1423,18 @@ TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
     auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
     const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
     EXPECT_FALSE(prepared.has_value());
+}
+
+TEST(Ruvia, apply_content_encoding_drops_malformed_etag_and_weakens_strong_etag) {
+    for (const std::string_view malformed : {"unquoted", R"("a" "b")"}) {
+        ruvia::http_response response;
+        response.header("ETag", malformed);
+        response.apply_content_encoding("gzip");
+        EXPECT_FALSE(response.header("ETag").has_value()) << malformed;
+    }
+
+    ruvia::http_response strong;
+    strong.header("ETag", R"("v1")");
+    strong.apply_content_encoding("gzip");
+    EXPECT_EQ(strong.header("ETag"), std::string_view(R"(W/"v1")"));
 }

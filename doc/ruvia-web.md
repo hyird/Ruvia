@@ -228,7 +228,7 @@ flowchart LR
 | `blocking_operation_rejected`（[ruvia-core.md](ruvia-core.md#api-blocking-pool-h)） | `503` | `blocking_pool_unavailable` | — |
 | 其他任何异常 | `500` | `internal_error` | 不回显 `what()`；`c.exception()` 保留原异常；未配置 `on_error` 时经 `report_unhandled_failure` 上报 |
 
-- **处理器自身失败**：`on_error` 处理器再抛 `http_error` 时按其信息写默认错误体；抛其他异常时上报并写 `500 error_handler_failed`。
+- **处理器自身失败**：`on_error` 处理器再抛 `http_error`、`http_protocol_error`、入站缓冲预算超限或 `blocking_operation_rejected` 时按上表状态与 `code` 写默认错误体（不上报未处理故障）；入站请求取消直接传播而不上报；抛其他异常时上报并写 `500 error_handler_failed`。
 - **已提交输出**：流式响应或协议升级一经提交，后续异常不再改写响应，连接被关闭。
 - **启动失败**：`application::run()` 把首个失败重抛给调用方（规则见 [4.1](#api-app-h)），调用方用 `exception_text()`（[7.2](#api-http-error-h)）打印。
 - **后台故障**：脱离请求的未捕获异常经 core 的 `report_unhandled_failure`（[ruvia-core.md](ruvia-core.md#api-failure-report-h)）带限流上报。
@@ -2726,14 +2726,14 @@ ruvia::task<void> stream_events(ruvia::context& c) {
 | `task<stream_commit_result> commit(operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `task<void> write(outbound_bytes chunk, operation_options operation = {}) &` | 仅在 `commit` 返回 `body` 后写正文，提交前或完成后调用抛 `std::logic_error`；接管构造时已拥有的字节（视图输入在构造时复制，`std::string` / `std::vector<std::byte>` / `ruvia::bytes` 右值直接移入，见 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)），输出缓冲与写超时作用域保留至传输完成 |
 | `task<void> write(outbound_bytes, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
-| `task<void> writeln(std::string_view chunk, operation_options operation = {}) &` | 写入文本并追加 `\n`，前置条件同 `write` |
-| `task<void> writeln(std::string_view, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
+| `task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &` | 写入文本并追加 `\n`，前置条件同 `write` |
+| `task<void> writeln(outbound_bytes, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &` | 仅在正文阶段挂起生产者：正常到期返回 `elapsed`，`context::stop_token()` 或 `stop` 取消（含客户端断开）返回 `stop_requested`；`duration` 是睡眠目标而非操作时限，故不接受 `operation_options`；提交前或完成后调用抛 `std::logic_error`；HTTP/2 对端终止作为传输错误报告 |
 | `task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `bool aborted() const noexcept` | 只报告已观察到的真实失败或取消（写失败、HTTP/1 请求体完整消费后的 FIN/RST、HTTP/2 流终止）；正常完成不为 `true`；`false` 不保证对端仍连接 |
 | `bool committed() const noexcept` | 响应头是否已提交 |
-| `task<void> finish(std::span<const http_header_view> trailers = {}, operation_options operation = {}) &` | 正常结束正文并可附 Trailer；调用返回前检查字段数和字节预算，超限抛 `std::invalid_argument`，否则复制。未提交时可用于提交空响应；HTTP/1.0 等无法承载的可选 Trailer 被省略；禁止 Trailer 的状态在未发头前拒绝非空 Trailer；已完成后空 `finish()` 幂等，预算内的非空 Trailer 抛 `std::logic_error`。生产正文仍须先显式 `commit()` |
-| `task<void> finish(std::span<const http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
+| `task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &` | 正常结束正文并可附 Trailer；调用返回前检查字段数和字节预算，超限抛 `std::invalid_argument`，否则复制。未提交时可用于提交空响应；HTTP/1.0 等无法承载的可选 Trailer 被省略；禁止 Trailer 的状态在未发头前拒绝非空 Trailer；已完成后空 `finish()` 幂等，预算内的非空 Trailer 抛 `std::logic_error`。生产正文仍须先显式 `commit()` |
+| `task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 
 #### 9.2.7 `class sse_writer final`
 
@@ -2753,8 +2753,8 @@ ruvia::task<void> stream_events(ruvia::context& c) {
 | `task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `bool aborted() const noexcept` | 句柄失效（响应流寿命结束）或底层流已中止时为 `true` |
 | `bool committed() const noexcept` | 底层流是否已提交 |
-| `task<void> finish(std::span<const http_header_view> trailers = {}, operation_options operation = {}) &` | 同 `response_stream_writer::finish` |
-| `task<void> finish(std::span<const http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
+| `task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &` | 同 `response_stream_writer::finish` |
+| `task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 
 #### 9.2.8 `class multipart_reader final`
 
@@ -3870,8 +3870,8 @@ co_return c.text(body.text());
 | `http_client_request& operator=(http_client_request&&) = delete` | 禁止移动赋值：构建器拥有请求输入且只能被消费一次 |
 | `http_client_request& header(std::string_view name, std::string_view value) &` | 替换首个同名字段（不区分大小写）；若不存在则追加 |
 | `http_client_request&& header(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
-| `http_client_request& headers(std::span<const http_header_view> fields) &` | 复制并按输入顺序追加所有字段，包括同名字段 |
-| `http_client_request&& headers(std::span<const http_header_view> fields) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
+| `http_client_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND` | 复制并按输入顺序追加所有字段，包括同名字段 |
+| `http_client_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_request& query(std::string_view name, std::string_view value) &` | 追加查询参数 |
 | `http_client_request&& query(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_request& body(outbound_bytes bytes) &` | 设置拥有型正文（精确 `std::string` 右值零拷贝） |
@@ -3882,8 +3882,8 @@ co_return c.text(body.text());
 | `http_client_request&& on_redirect(http_client_redirect_observer observer) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_request& on_redirect(http_client_async_redirect_observer observer) &` | 异步版本 |
 | `http_client_request&& on_redirect(http_client_async_redirect_observer observer) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
-| `template <typename value_type> requires detail::is_model_json_value<value_type> http_client_request& json(const value_type& value) &` | 按 Model JSON 契约编码为正文并设置 `Content-Type: application/json`（见 [`"ruvia/model_json.h"`](ruvia-http.md#api-model-json-h)） |
-| `template <typename value_type> requires detail::is_model_json_value<value_type> http_client_request&& json(const value_type& value) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
+| `template <typename value_type> requires /* 支持 json_model_codec<value_type>::serialize(value) 或 to_json(value) */ http_client_request& json(const value_type& value) & RUVIA_LIFETIMEBOUND` | 序列化 `RUVIA_MODEL`、模型数组/JSON 值、实体/实体行集（[`entity_storage.h`](ruvia-db.md#api-entity-storage-h)）或满足 `to_json(value)` / `json_model_codec<value_type>::serialize(value)` 的类型为 `application/json` 正文（见 [`"ruvia/model_json.h"`](ruvia-http.md#api-model-json-h)） |
+| `template <typename value_type> requires /* 同上 */ http_client_request&& json(const value_type& value) && RUVIA_LIFETIMEBOUND` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_request& redirects(std::size_t maximum) &` | 最大重定向次数（默认 5） |
 | `http_client_request&& redirects(std::size_t maximum) &&` | 右值版本：返回 `http_client_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `task<http_client_response> send() &&` | 一次交换 |
@@ -3905,8 +3905,8 @@ co_return c.text(body.text());
 | `http_client_connect_request& operator=(http_client_connect_request&&) = delete` | 禁止移动赋值：构建器拥有请求输入且只能被消费一次 |
 | `http_client_connect_request& header(std::string_view name, std::string_view value) &` | 替换首个同名字段（不区分大小写）；若不存在则追加 |
 | `http_client_connect_request&& header(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
-| `http_client_connect_request& headers(std::span<const http_header_view> fields) &` | 复制并按输入顺序追加所有字段，包括同名字段 |
-| `http_client_connect_request&& headers(std::span<const http_header_view> fields) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
+| `http_client_connect_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND` | 复制并按输入顺序追加所有字段，包括同名字段 |
+| `http_client_connect_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_connect_request& configure(http_client_request_options options) &` | 每请求选项 |
 | `http_client_connect_request&& configure(http_client_request_options options) &&` | 右值版本：返回 `http_client_connect_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_connect_request& protocol(std::string_view value) &` | 扩展 CONNECT 的 `:protocol` |
@@ -3926,8 +3926,8 @@ co_return c.text(body.text());
 | `http_client_websocket_request& operator=(const http_client_websocket_request&) = delete` | 禁止复制赋值：构建器拥有请求输入且只能被消费一次 |
 | `http_client_websocket_request(http_client_websocket_request&&) = default` | 移动构造 |
 | `http_client_websocket_request& operator=(http_client_websocket_request&&) = delete` | 禁止移动赋值：构建器拥有请求输入且只能被消费一次 |
-| `http_client_websocket_request& headers(std::span<const http_header_view> fields) &` | 追加应用字段 |
-| `http_client_websocket_request&& headers(std::span<const http_header_view> fields) &&` | 右值版本：返回 `http_client_websocket_request&&`，供临时对象链式调用后直接调用终结方法 |
+| `http_client_websocket_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND` | 追加应用字段 |
+| `http_client_websocket_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND` | 右值版本：返回 `http_client_websocket_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_websocket_request& header(std::string_view name, std::string_view value) &` | 追加应用字段 |
 | `http_client_websocket_request&& header(std::string_view name, std::string_view value) &&` | 右值版本：返回 `http_client_websocket_request&&`，供临时对象链式调用后直接调用终结方法 |
 | `http_client_websocket_request& configure(http_client_request_options options) &` | 每请求选项 |
@@ -4063,8 +4063,8 @@ co_return c.text(body.text());
 | `http_client_request_body_writer& operator=(const http_client_request_body_writer&) = delete` | 禁止复制赋值：嵌入交换的唯一上传通道 |
 | `task<void> write(outbound_bytes bytes, operation_options operation = {}) &` | 写一块；超时/停止中止交换 |
 | `task<void> write(outbound_bytes, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
-| `task<void> finish(std::span<const http_header_view> trailers = {}, operation_options operation = {}) &` | 结束正文并可附 Trailer |
-| `task<void> finish(std::span<const http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
+| `task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &` | 结束正文并可附 Trailer |
+| `task<void> finish(argument_list<http_header_view> = {}, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `bool complete() const noexcept` | 请求内容是否已完整发送 |
 | `bool writable() const noexcept` | `write()` / `finish()` 是否仍可启动：内容已结束或 `finish()` 已开始、`abandon()` 之后、交换自行停止上传（提前收到完成交换的最终响应或失败）时为 `false`；`false` 从不让之后的响应变为失败 |
 | `void abandon() & noexcept` | 停止发送而不使交换失败：HTTP/1 响应后关闭连接，HTTP/2、HTTP/3 只结束发送方向（RFC 9113 §8.1、RFC 9114 §4.1）；运行中的 `write()` / `finish()` 以 `operation_canceled` 完成；幂等，`complete()` 后无操作 |

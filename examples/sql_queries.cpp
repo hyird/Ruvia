@@ -58,8 +58,8 @@ void postgres_queries() {
     print_pg_query(claim);
 
     ruvia::db_query ranked;
-    const db_expr partitions[]{db_expr::column("state")};
-    const ruvia::db_order_term window_order[]{{db_expr::column("id")}};
+    const std::array<db_expr, 1> partitions{db_expr::column("state")};
+    const std::array<ruvia::db_order_term, 1> window_order{{{db_expr::column("id")}}};
     ranked.select({db_expr::column("id"), db_expr::call("row_number").over({.partition_by_ = partitions, .order_by_ = window_order}).as("rank")}).from("jobs");
     print_query(ranked, ruvia::db_driver::postgresql);
     // Expressions own their values and nested queries, so one db_expr may feed

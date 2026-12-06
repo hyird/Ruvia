@@ -35,6 +35,7 @@ class env;
 class http_client;
 class http_client_ref;
 class request_io_metrics;
+class request_stream;
 class web_worker_context;
 
 namespace detail {
@@ -247,6 +248,7 @@ public:
 
 private:
     friend class ::ruvia::context;
+    friend class ::ruvia::request_stream;
     friend class ::ruvia::web_worker_context;
 
     // `io_metrics` is the request's counter block, null for a posted job.
@@ -259,6 +261,12 @@ private:
         operation_scope_(&operation_scope),
         io_metrics_(io_metrics),
         env_(env) {}
+
+    [[nodiscard]] constexpr worker_services with_operation_scope(::ruvia::operation_scope& scope) const noexcept {
+        auto copy = *this;
+        copy.operation_scope_ = &scope;
+        return copy;
+    }
 
     template <blocking_callable callable_type>
     [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> dispatch_blocking(callable_type callable, blocking_cancellation cancellation, operation_options options, bool join_started) const {
@@ -277,9 +285,9 @@ private:
             options.stop_token_ = *base_token;
         }
         if (!base_token->stoppable() || options.stop_token_ == *base_token) {
-            return join_started ? ruvia::run_blocking_joined(*worker_, std::move(callable), std::move(options)) : ruvia::run_blocking(*worker_, std::move(callable), std::move(options));
+            return operation_scope_->attach(join_started ? ruvia::run_blocking_joined(*worker_, std::move(callable), std::move(options)) : ruvia::run_blocking(*worker_, std::move(callable), std::move(options)));
         }
-        return run_blocking_combined(*worker_, *base_token, std::move(callable), std::move(options), join_started);
+        return operation_scope_->attach(run_blocking_combined(*worker_, *base_token, std::move(callable), std::move(options), join_started));
     }
 
     template <blocking_callable callable_type>

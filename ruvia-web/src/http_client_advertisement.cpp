@@ -25,7 +25,7 @@ public:
 
     void retain(std::size_t bytes_value) noexcept {
         require_current();
-        if (references_ == std::numeric_limits<std::size_t>::max() || bytes_value > std::numeric_limits<std::size_t>::max() - retained_bytes_) {
+        if (references_ == (std::numeric_limits<std::size_t>::max)() || bytes_value > (std::numeric_limits<std::size_t>::max)() - retained_bytes_) {
             std::terminate();
         }
         ++references_;

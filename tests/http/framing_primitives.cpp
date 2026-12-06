@@ -131,7 +131,7 @@ TEST(RuviaHttpPrimitives, chunk_header_copies_keep_their_wire_prefix) {
 }
 
 TEST(RuviaHttpPrimitives, borrowed_text_preserves_custom_traits_string_bytes) {
-    struct traits : std::char_traits<char> {};
+    struct traits final : std::char_traits<char> {};
     using string_type = std::basic_string<char, traits>;
     static_assert(!std::is_constructible_v<ruvia::borrowed_text, string_type&&>);
     static_assert(!std::is_assignable_v<ruvia::borrowed_text&, string_type&&>);

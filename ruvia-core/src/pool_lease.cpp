@@ -225,6 +225,9 @@ pool_lease_acquire_operation::~pool_lease_acquire_operation() {
         if (queued_) {
             cancel_registrations();
         }
+        if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
+            owner_->release(unconsumed->value());
+        }
         on_leave_ = nullptr;
         on_leave_context_ = nullptr;
         --owner_->reserved_acquires_;

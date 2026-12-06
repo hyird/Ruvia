@@ -35,6 +35,7 @@ namespace {
 // No application error handler takes part.
 void complete_request_stream(context& context_value, std::exception_ptr failure) {
     const auto& services = context_access::services(context_value);
+    rethrow_if_inbound_request_cancellation(failure, services);
     if (services.connection_aborted() || services.request_reset() || context_access::output_committed(context_value)) {
         if (failure != nullptr) {
             std::rethrow_exception(failure);

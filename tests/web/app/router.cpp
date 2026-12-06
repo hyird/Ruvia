@@ -25,6 +25,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_server.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
@@ -1063,29 +1064,72 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
         EXPECT_EQ(proxy_resp.body(), "from-standalone-router");
 
         // Also verify macro-mounted controller directly on standalone_router via upstream_client.
-        auto check_macro_on_router = [&]() -> ruvia::task<std::string> {
-            auto resp = co_await upstream_client.ref("upstream").get("/public-api-surface/ping").send();
+        const auto check_macro_on_router = [](ruvia::http_client& client) -> ruvia::task<std::string> {
+            auto resp = co_await client.ref("upstream").get("/public-api-surface/ping").send();
             const auto body = co_await resp.collect_body();
             auto text = std::string(body.text());
-            auto typed = co_await upstream_client.ref("upstream").get("/typed?title=received").send();
+            auto typed = co_await client.ref("upstream").get("/typed?title=received").send();
             EXPECT_EQ(typed.status(), ruvia::http_status::ok);
             const auto typed_body = co_await typed.collect_body();
             EXPECT_EQ(typed_body.text(), "received");
-            co_await upstream_client.shutdown();
+            co_await client.shutdown();
             co_return text;
         };
-        auto submitted_task = app.loop().submit(check_macro_on_router()).take_value();
+        auto submitted_task = app.loop().submit(check_macro_on_router(upstream_client)).take_value();
         while (!submitted_task.ready()) {
             (void)app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
         }
         EXPECT_EQ(std::move(submitted_task).take_value(), "standalone-pong");
     }
 
-    auto teardown = [&]() -> ruvia::task<void> {
-        co_await standalone_server->shutdown();
-        standalone_server.reset();
-        standalone_router.reset();
+    const auto teardown = [](std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone) -> ruvia::task<void> {
+        co_await server->shutdown();
+        server.reset();
+        standalone.reset();
     };
-    server_loop.submit(teardown()).take_value().take_value();
+    server_loop.submit(teardown(standalone_server, standalone_router)).take_value().take_value();
     pool.join();
+}
+
+namespace error_503_handler_test {
+
+class error_503_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/err503")
+    RUVIA_ROUTES_BEGIN(error_503_controller)
+    RUVIA_GET("/blocking", trigger);
+    RUVIA_GET("/buffer", trigger);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::task<ruvia::http_response> trigger(ruvia::context&) {
+        throw std::runtime_error("trigger");
+        co_return ruvia::http_response{};
+    }
+};
+
+}  // namespace error_503_handler_test
+
+TEST(Ruvia, router_on_error_maps_blocking_and_inbound_buffer_exceptions_to_503) {
+    ruvia::test_app app;
+    app.controllers<error_503_handler_test::error_503_controller>();
+    app.on_error([](ruvia::context& context, ruvia::http_error_info) -> ruvia::task<ruvia::http_response> {
+        if (context.request().path() == "/err503/blocking") {
+            ruvia::stop_source stopped;
+            stopped.request_stop();
+            (co_await context.run_blocking([] {}, {.stop_token_ = stopped.token()})).take_value();
+        }
+        throw ruvia::inbound_buffer_limit_error();
+        co_return ruvia::http_response{};
+    });
+
+    const auto blocking = app.dispatch(ruvia::test_request::get("/err503/blocking"));
+    EXPECT_EQ(blocking.status(), ruvia::http_status::service_unavailable);
+    EXPECT_NE(blocking.body().find("blocking_pool_unavailable"), std::string_view::npos);
+    EXPECT_EQ(blocking.body().find("error_handler_failed"), std::string_view::npos);
+
+    const auto buffer = app.dispatch(ruvia::test_request::get("/err503/buffer"));
+    EXPECT_EQ(buffer.status(), ruvia::http_status::service_unavailable);
+    EXPECT_NE(buffer.body().find("inbound_buffer_limit"), std::string_view::npos);
+    EXPECT_EQ(buffer.body().find("error_handler_failed"), std::string_view::npos);
 }

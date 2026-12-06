@@ -103,7 +103,7 @@ void http_client_response_memory_domain::require_current() const noexcept {
 
 void http_client_response_memory_domain::retain() noexcept {
     require_current();
-    if (references_ == std::numeric_limits<std::size_t>::max()) {
+    if (references_ == (std::numeric_limits<std::size_t>::max)()) {
         std::terminate();
     }
     ++references_;
@@ -374,7 +374,7 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
         } else if (buffered_bytes == 0) {
             encoded = state_value.pending_;
         } else {
-            if (state_value.pending_.size() > std::numeric_limits<std::size_t>::max() - buffered_bytes) {
+            if (state_value.pending_.size() > (std::numeric_limits<std::size_t>::max)() - buffered_bytes) {
                 throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
             }
             // Encoded bytes have no outstanding consumer borrow, and the
@@ -735,7 +735,7 @@ std::vector<http_header> http_client_response::take_trailers() && {
 
 void detail::http_client_response_state::retain_reference() noexcept {
     check_response_operation_affinity(this);
-    if (references_ == std::numeric_limits<std::size_t>::max()) {
+    if (references_ == (std::numeric_limits<std::size_t>::max)()) {
         std::terminate();
     }
     ++references_;

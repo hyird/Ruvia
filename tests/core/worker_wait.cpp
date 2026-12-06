@@ -257,7 +257,7 @@ task<void> exercise_slot_reuse(const worker_ref& worker) {
     EXPECT_EQ((co_await semaphore.acquire({.timeout_ = expired})).status(), wait_status::timed_out);
 }
 
-TEST(Ruvia, PublicWorkerWaitBlocksComposeBoundSemaphore) {
+TEST(Ruvia, public_worker_wait_blocks_compose_bound_semaphore) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();
@@ -273,14 +273,14 @@ TEST(Ruvia, PublicWorkerWaitBlocksComposeBoundSemaphore) {
     EXPECT_TRUE(outcomes.released_);
 }
 
-TEST(Ruvia, PublicWorkerWaitSlotReusesBeforeCompletedAwaiterRetires) {
+TEST(Ruvia, public_worker_wait_slot_reuses_before_completed_awaiter_retires) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     run_worker_tasks(attachment, exercise_slot_reuse(loop.worker()));
 }
 
-TEST(Ruvia, PublicWorkerWaitBlocksObserveWorkerStopping) {
+TEST(Ruvia, public_worker_wait_blocks_observe_worker_stopping) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();
@@ -305,7 +305,7 @@ struct counting_observer final {
     bool complete_after_stopping_{false};
 };
 
-TEST(Ruvia, WorkerShutdownRegistrationRunsBothPhasesOnce) {
+TEST(Ruvia, worker_shutdown_registration_runs_both_phases_once) {
     auto observer = std::make_shared<counting_observer>();
     auto dropped = std::make_shared<counting_observer>();
     {
@@ -327,7 +327,7 @@ TEST(Ruvia, WorkerShutdownRegistrationRunsBothPhasesOnce) {
     EXPECT_FALSE(worker_ref{}.register_shutdown(observer, &counting_observer::registration_));
 }
 
-TEST(Ruvia, WorkerCompletionLaneBypassesFullQueue) {
+TEST(Ruvia, worker_completion_lane_bypasses_full_queue) {
     asio::io_context io_context;
     auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 1});
     const auto loop_for_worker_value = attachment.loop();
@@ -370,7 +370,7 @@ TEST(Ruvia, WorkerCompletionLaneBypassesFullQueue) {
     EXPECT_FALSE(worker_ref{}.defer_completion([] {}));
 }
 
-TEST(Ruvia, WorkerWaitResultFactoriesFixCategory) {
+TEST(Ruvia, worker_wait_result_factories_fix_category) {
     const auto value = wait_result<int>::from_value(7);
     EXPECT_EQ(value.status(), wait_status::value);
     EXPECT_EQ(value.value(), 7);
@@ -1020,7 +1020,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
 
 }  // namespace ruvia::test::worker_wait_one_shot_tests
 
-TEST(Ruvia, OneShotLifecycle) {
+TEST(Ruvia, one_shot_lifecycle) {
     using namespace ruvia::test::worker_wait_one_shot_tests;
     bool success = false;
     bool cold_wait_operations_safe = false;
@@ -1088,28 +1088,28 @@ TEST(Ruvia, OneShotLifecycle) {
     EXPECT_TRUE(cancellation_during_completion);
 }
 
-TEST(Ruvia, OneShotWaitExpiresBeforeNewCompletion) {
+TEST(Ruvia, one_shot_wait_expires_before_new_completion) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_completion_after_wait_deadline(loop.worker()));
 }
 
-TEST(Ruvia, OneShotClosePreservesEndedWait) {
+TEST(Ruvia, one_shot_close_preserves_ended_wait) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_close_preserves_ended_wait(loop.worker()));
 }
 
-TEST(Ruvia, OneShotCommittedMoveOnlyValueSurvivesStopAndCloseBeforeResume) {
+TEST(Ruvia, one_shot_committed_move_only_value_survives_stop_and_close_before_resume) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_committed_move_only_delivery(loop.worker()));
 }
 
-TEST(Ruvia, OneShotCompletionPinsStateDuringReentrantRebinding) {
+TEST(Ruvia, one_shot_completion_pins_state_during_reentrant_rebinding) {
     using namespace ruvia::test::one_shot_tests;
     for (const bool fail_move : {false, true}) {
         SCOPED_TRACE(fail_move);
@@ -1147,7 +1147,7 @@ TEST(Ruvia, OneShotCompletionPinsStateDuringReentrantRebinding) {
     }
 }
 
-TEST(Ruvia, OneShotDeliversPayloadWithoutIntermediateMoves) {
+TEST(Ruvia, one_shot_delivers_payload_without_intermediate_moves) {
     asio::io_context io;
     auto attachment = ruvia::event_loop_attachment(io, {.queue_capacity_ = 8});
     bool success = false;
@@ -1156,23 +1156,23 @@ TEST(Ruvia, OneShotDeliversPayloadWithoutIntermediateMoves) {
     EXPECT_TRUE(success);
 }
 
-TEST(Ruvia, OneShotCompletionMoveCanCloseReceiver) {
+TEST(Ruvia, one_shot_completion_move_can_close_receiver) {
     EXPECT_TRUE(ruvia::test::one_shot_tests::test_completion_move_can_close_receiver(false));
 }
 
-TEST(Ruvia, OneShotCompletionMoveCanStopWorker) {
+TEST(Ruvia, one_shot_completion_move_can_stop_worker) {
     EXPECT_TRUE(ruvia::test::one_shot_tests::test_completion_move_can_close_receiver(true));
 }
 
-TEST(Ruvia, OneShotConcurrentCompletionReservation) {
+TEST(Ruvia, one_shot_concurrent_completion_reservation) {
     EXPECT_TRUE(ruvia::test::one_shot_tests::test_concurrent_completion_reservation(false));
 }
 
-TEST(Ruvia, OneShotConcurrentCompletionReservationAfterThrow) {
+TEST(Ruvia, one_shot_concurrent_completion_reservation_after_throw) {
     EXPECT_TRUE(ruvia::test::one_shot_tests::test_concurrent_completion_reservation(true));
 }
 
-TEST(Ruvia, WorkerDeliveryFailedExtractionRetainsRejectedPayload) {
+TEST(Ruvia, worker_delivery_failed_extraction_retains_rejected_payload) {
     using namespace ruvia::test::one_shot_tests;
     payload_state state;
     state.reenter_ = [] {};
@@ -1196,7 +1196,7 @@ TEST(Ruvia, WorkerDeliveryFailedExtractionRetainsRejectedPayload) {
     EXPECT_EQ(state.destroyed_, 1);
 }
 
-TEST(Ruvia, WorkerDeliveryExtractionDuringUnwindCommitsOnlyOnSuccess) {
+TEST(Ruvia, worker_delivery_extraction_during_unwind_commits_only_on_success) {
     using namespace ruvia::test::one_shot_tests;
     using result_type = ruvia::one_shot_complete_result<payload>;
     struct extract_on_unwind final {
@@ -1243,7 +1243,7 @@ TEST(Ruvia, WorkerDeliveryExtractionDuringUnwindCommitsOnlyOnSuccess) {
     }
 }
 
-TEST(Ruvia, WorkerDeliveryRejectedAccessBypassesPayloadAddressOperator) {
+TEST(Ruvia, worker_delivery_rejected_access_bypasses_payload_address_operator) {
     struct non_addressable final {
         int value_;
         non_addressable* operator&() = delete;
@@ -1760,7 +1760,7 @@ ruvia::task<void> exercise_acquire_observes_worker_stop(ruvia::event_loop_attach
 
 }  // namespace ruvia::test::worker_wait_lease_tests
 
-TEST(Ruvia, PoolLeaseSchedulerLifecycle) {
+TEST(Ruvia, pool_lease_scheduler_lifecycle) {
     using namespace ruvia::test::worker_wait_lease_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1791,38 +1791,38 @@ TEST(Ruvia, PoolLeaseSchedulerLifecycle) {
     EXPECT_TRUE(committed_handoff_success);
 }
 
-TEST(Ruvia, PoolLeaseCloseRejectsAcquiresAfterOutstandingLeaseReturns) {
+TEST(Ruvia, pool_lease_close_rejects_acquires_after_outstanding_lease_returns) {
     asio::io_context io_context;
     ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_close_with_outstanding_lease(loop.worker()));
 }
 
-TEST(Ruvia, SchedulerOwnsTimeoutForLazyAcquires) {
+TEST(Ruvia, scheduler_owns_timeout_for_lazy_acquires) {
     using namespace ruvia::test::worker_wait_lease_tests;
     EXPECT_TRUE(test_scheduler_owns_timeout_for_lazy_acquires());
 }
 
-TEST(Ruvia, SchedulerRetainsWorkerBindingForLazyAcquires) {
+TEST(Ruvia, scheduler_retains_worker_binding_for_lazy_acquires) {
     using namespace ruvia::test::worker_wait_lease_tests;
     EXPECT_TRUE(test_scheduler_retains_worker_binding_for_lazy_acquires());
 }
 
-TEST(Ruvia, PoolLeaseHandoffDrainsAfterCancellingQueueEnds) {
+TEST(Ruvia, pool_lease_handoff_drains_after_cancelling_queue_ends) {
     asio::io_context io_context;
     ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_handoff_after_cancelling_queue_ends(loop.worker()));
 }
 
-TEST(Ruvia, PoolLeaseReleaseSkipsExpiredHeadBeforeTimerDispatch) {
+TEST(Ruvia, pool_lease_release_skips_expired_head_before_timer_dispatch) {
     asio::io_context io_context;
     ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_release_at_wait_deadline(loop.worker()));
 }
 
-TEST(Ruvia, PoolLeaseAcquireCompletesWithWorkerStopping) {
+TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
     using namespace ruvia::test::worker_wait_lease_tests;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1833,7 +1833,7 @@ TEST(Ruvia, PoolLeaseAcquireCompletesWithWorkerStopping) {
     EXPECT_TRUE(success);
 }
 
-TEST(Ruvia, PoolLeaseSchedulerTryAcquire) {
+TEST(Ruvia, pool_lease_scheduler_try_acquire) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
@@ -1862,4 +1862,69 @@ TEST(Ruvia, PoolLeaseSchedulerTryAcquire) {
     });
     attachment.run();
     EXPECT_TRUE(ok);
+}
+
+TEST(Ruvia, one_shot_wait_awaiter_destroys_ready_value_when_destroyed_before_resume) {
+    struct destroyed_probe final {
+        int* destroyed_{nullptr};
+        bool armed_{true};
+
+        explicit destroyed_probe(int& destroyed) noexcept :
+            destroyed_(&destroyed) {}
+        destroyed_probe(destroyed_probe&& other) noexcept :
+            destroyed_(other.destroyed_),
+            armed_(std::exchange(other.armed_, false)) {}
+        destroyed_probe& operator=(destroyed_probe&& other) noexcept {
+            destroyed_ = other.destroyed_;
+            armed_ = std::exchange(other.armed_, false);
+            return *this;
+        }
+        ~destroyed_probe() {
+            if (armed_ && destroyed_ != nullptr) {
+                ++*destroyed_;
+            }
+        }
+    };
+
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    int destroyed = 0;
+    asio::post(io_context, [&] {
+        auto [completion, receiver] = ruvia::make_one_shot<destroyed_probe>(worker);
+        EXPECT_TRUE(completion.complete(destroyed_probe(destroyed)).accepted());
+        EXPECT_EQ(destroyed, 0);
+        {
+            auto op = receiver.wait();
+            EXPECT_TRUE(op.await_ready());
+        }
+        EXPECT_EQ(destroyed, 1);
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_EQ(destroyed, 1);
+}
+
+TEST(Ruvia, pool_lease_acquire_awaiter_releases_slot_when_destroyed_before_resume) {
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    bool released = false;
+    asio::post(io_context, [&] {
+        ruvia::pool_lease_scheduler pool(1, worker);
+        {
+            auto op = pool.acquire();
+            EXPECT_TRUE(op.await_ready());
+        }
+        const auto slot = pool.try_acquire();
+        released = slot.has_value();
+        if (slot.has_value()) {
+            pool.release(*slot);
+        }
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_TRUE(released);
 }

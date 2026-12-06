@@ -69,10 +69,14 @@ struct one_shot_state {
     template <typename consume_type>
     [[nodiscard]] auto take_ready(consume_type&& consume) {
         struct ready_consumption final {
-            std::optional<t_type>& value_;
+            explicit ready_consumption(std::optional<t_type>& value) noexcept :
+                value_(value) {}
+            ready_consumption(const ready_consumption&) = delete;
+            ready_consumption& operator=(const ready_consumption&) = delete;
             ~ready_consumption() {
                 value_.reset();
             }
+            std::optional<t_type>& value_;
         } consumption{ready_value_};
         // Construct the final outcome directly from the slot; an intermediate
         // payload would add a potentially throwing move before publication.
@@ -221,6 +225,12 @@ public:
         wait_operation& operator=(const wait_operation&) = delete;
         wait_operation& operator=(wait_operation&&) = delete;
         void operator&() const = delete;
+
+        ~wait_operation() {
+            if (auto unconsumed = wait_.detach_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
+                wait_.state().ready_value_.reset();
+            }
+        }
 
         [[nodiscard]] bool await_ready() {
             wait_.start("one-shot wait must run on its bound worker");

@@ -56,7 +56,7 @@ namespace {
     if (timeout.value().count() <= 0) {
         throw std::invalid_argument("database migration lock timeout must be greater than zero");
     }
-    if (timeout.value().count() > std::numeric_limits<std::int32_t>::max()) {
+    if (timeout.value().count() > (std::numeric_limits<std::int32_t>::max)()) {
         throw std::invalid_argument("database migration lock timeout cannot be represented as PostgreSQL milliseconds");
     }
     return static_cast<std::uint64_t>(timeout.value().count());

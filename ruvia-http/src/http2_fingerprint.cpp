@@ -32,12 +32,12 @@ void http2_fingerprint_collector::observe_frame(const http2_frame_metadata& fram
     }
     try {
         ++frames_seen_;
-        const std::size_t frame_bytes = 9U + static_cast<std::size_t>(frame.payload_length_);
-        if (frames_seen_ > max_frames_ || frame_bytes > max_bytes_ - bytes_seen_) {
+        const std::size_t remaining = max_bytes_ - bytes_seen_;
+        if (frames_seen_ > max_frames_ || remaining < 9U || frame.payload_length_ > remaining - 9U) {
             phase_ = phase::failed;
             return;
         }
-        bytes_seen_ += frame_bytes;
+        bytes_seen_ += 9U + static_cast<std::size_t>(frame.payload_length_);
 
         const auto append_priority = [&](const http2_received_priority& pri) {
             if (!priorities_.empty()) {
@@ -120,12 +120,12 @@ void http2_fingerprint_collector::observe_header(const http2_header_metadata& he
                 if (header.stream_id_ != first_request_stream_id_) {
                     return;
                 }
-                const std::size_t field_bytes = header.name_.size() + header.value_.size();
-                if (field_bytes > max_bytes_ - bytes_seen_) {
+                const std::size_t remaining = max_bytes_ - bytes_seen_;
+                if (header.name_.size() > remaining || header.value_.size() > remaining - header.name_.size()) {
                     phase_ = phase::failed;
                     return;
                 }
-                bytes_seen_ += field_bytes;
+                bytes_seen_ += header.name_.size() + header.value_.size();
                 if (!header.name_.empty() && header.name_.front() == ':') {
                     if (saw_regular_header_) {
                         phase_ = phase::failed;

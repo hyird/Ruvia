@@ -81,12 +81,25 @@ namespace detail {
         }
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
             value = value.substr(1, value.size() - 2);
-            // Quoted-pair inside "utf-8" (e.g. \"u...) is rejected unless plain ASCII utf-8.
-            if (value.find('\\') != std::string_view::npos) {
+            constexpr std::string_view expected = "utf-8";
+            std::size_t matched = 0;
+            for (std::size_t pos = 0; pos < value.size(); ++pos) {
+                char ch = value[pos];
+                if (ch == '\\') {
+                    if (pos + 1 >= value.size()) {
+                        return false;
+                    }
+                    ch = value[++pos];
+                }
+                if (matched == expected.size() || http_ascii_to_lower(static_cast<unsigned char>(ch)) != static_cast<unsigned char>(expected[matched])) {
+                    return false;
+                }
+                ++matched;
+            }
+            if (matched != expected.size()) {
                 return false;
             }
-        }
-        if (!http_ascii_equals_ignore_case(value, "utf-8")) {
+        } else if (!http_ascii_equals_ignore_case(value, "utf-8")) {
             return false;
         }
     }

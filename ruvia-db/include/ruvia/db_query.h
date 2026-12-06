@@ -563,8 +563,8 @@ public:
     }
     [[nodiscard]] static inline db_expr count(const db_expr& arg, bool distinct = false);
     [[nodiscard]] static inline db_expr sum(const db_expr& arg, bool distinct = false);
-    [[nodiscard]] static inline db_expr min(const db_expr& arg);
-    [[nodiscard]] static inline db_expr max(const db_expr& arg);
+    [[nodiscard]] static inline db_expr(min)(const db_expr& arg);
+    [[nodiscard]] static inline db_expr(max)(const db_expr& arg);
     [[nodiscard]] static inline db_expr avg(const db_expr& arg, bool distinct = false);
 
     [[nodiscard]] bool empty() const noexcept {
@@ -956,10 +956,10 @@ inline db_expr db_expr::count(const db_expr& arg, bool distinct) {
 inline db_expr db_expr::sum(const db_expr& arg, bool distinct) {
     return aggregate("sum", std::span<const db_expr>(&arg, 1), distinct);
 }
-inline db_expr db_expr::min(const db_expr& arg) {
+inline db_expr(db_expr::min)(const db_expr& arg) {
     return aggregate("min", std::span<const db_expr>(&arg, 1));
 }
-inline db_expr db_expr::max(const db_expr& arg) {
+inline db_expr(db_expr::max)(const db_expr& arg) {
     return aggregate("max", std::span<const db_expr>(&arg, 1));
 }
 inline db_expr db_expr::avg(const db_expr& arg, bool distinct) {

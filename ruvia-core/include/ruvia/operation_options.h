@@ -132,7 +132,7 @@ struct operation_options final {
                 const auto now = operation_timeout::clock_type::now();
                 const auto current_deadline = current.deadline_from(now);
                 const auto candidate_deadline = candidate.deadline_from(now);
-                merged.timeout_ = operation_timeout(std::min(current_deadline, candidate_deadline));
+                merged.timeout_ = operation_timeout((std::min)(current_deadline, candidate_deadline));
             }
         }
     }

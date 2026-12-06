@@ -335,7 +335,7 @@ bool http2_client_session::feed(std::string_view bytes_value) {
 
 void http2_client_session::publish_state() noexcept {
     state_signal_.notify();
-    const auto capacity = usable() ? connection_->available_request_streams(std::numeric_limits<std::size_t>::max()) : 0;
+    const auto capacity = usable() ? connection_->available_request_streams((std::numeric_limits<std::size_t>::max)()) : 0;
     if (capacity > request_capacity_) {
         capacity_signal_.notify();
         handler_.on_http2_capacity();
@@ -727,7 +727,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
             }
         } else if (alias_route() && service->origin_.size() > 8 && http_ascii_equals_ignore_case(std::string_view(service->origin_).substr(0, 8), "https://") && http_authorities_equal(borrowed_text(std::string_view(service->origin_).substr(8)), borrowed_text(std::string_view(pool_.config().authority_)), 443)) {
             const http_header_view field("alt-svc", service->field_value_);
-            pool_.observe_alt_svc(http_client_route{.origin_ = pool_.config().origin(), .authority_ = pool_.config().authority_, .dial_host_ = pool_.config().dial_host_, .dial_port_ = pool_.config().dial_port_, .server_name_ = pool_.config().host_, .alias_origin_ = true, .versions_ = pool_.config().versions_}, std::span<const http_header_view>(&field, 1));
+            pool_.observe_alt_svc(http_client_route{.origin_ = pool_.config().origin(), .authority_ = pool_.config().authority_, .dial_host_ = pool_.config().dial_host_, .dial_port_ = pool_.config().dial_port_, .server_name_ = pool_.config().tls_.tls_host(pool_.config().host_), .alias_origin_ = true, .alias_transport_ = true, .versions_ = pool_.config().versions_}, std::span<const http_header_view>(&field, 1));
         }
     }
     if (const auto* push = event.push_promise()) {
@@ -1307,10 +1307,15 @@ void http_client_pool::accept_http2_push(http_client_connection& connection, con
         connection.register_http2_stream(driver->stream_);
         driver->registered_ = true;
         ++active_pushes_;
-        // Register before the reader drains another event. The driver is address
-        // stable and its destructor unregisters on cold spawn failure as well.
-        background_tasks_.spawn(run_http2_push(std::move(driver)));
+        // Enqueue the handle before spawning the push task: Prepare-Commit-Cancel
+        // guarantees no orphan background task if pushes_.push_back throws.
         pushes_.push_back(http_client_push(std::move(response)));
+        try {
+            background_tasks_.spawn(run_http2_push(std::move(driver)));
+        } catch (...) {
+            pushes_.pop_back();
+            throw;
+        }
         ++received_pushes_;
     } catch (...) {
         ++rejected_pushes_;

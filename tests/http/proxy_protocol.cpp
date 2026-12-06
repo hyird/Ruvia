@@ -276,8 +276,8 @@ TEST(Ruvia, proxy_protocol_v2_local_skips_opaque_block_and_preserves_payload) {
 }
 
 TEST(Ruvia, proxy_protocol_v2_unix_preserves_tlvs_and_payload) {
-    std::string source("/tmp/proxy-client.sock");
-    std::string destination("/tmp/proxy-server.sock");
+    std::string source("/run/proxy-client.sock");
+    std::string destination("/run/proxy-server.sock");
     source.resize(108, '\0');
     destination.resize(108, '\0');
     constexpr std::string_view connection_id = "550e8400-e29b-41d4-a716-446655440000";

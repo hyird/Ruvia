@@ -37,6 +37,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
@@ -1177,7 +1178,7 @@ TEST(Ruvia, abandoned_file_response_does_not_hold_the_worker) {
 
 }  // namespace file_response_transfer_test
 
-namespace ruvia::test {
+namespace response_stream_body_test {
 
 struct context_body_read_observation final {
     std::string body_{};
@@ -1186,8 +1187,8 @@ struct context_body_read_observation final {
 
 inline std::unique_ptr<ruvia::task<std::string_view>> make_expired_context_text_read() {
     std::unique_ptr<ruvia::task<std::string_view>> operation;
-    (void)with_context(ruvia::test_request::post("/").body("body"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-        operation.reset(new ruvia::task<std::string_view>(context_value.request().body_text()));
+    (void)ruvia::test::with_context(ruvia::test_request::post("/").body("body"), [&](ruvia::context& context_value) -> ruvia::task<void> {
+        operation = std::make_unique<ruvia::task<std::string_view>>(context_value.request().body_text());
         co_return;
     });
     return operation;
@@ -1203,7 +1204,7 @@ inline ruvia::task<void> await_expired_context_text_read(ruvia::task<std::string
 
 inline context_body_read_observation read_context_gzip_body(std::string_view encoded) {
     context_body_read_observation observation;
-    (void)with_context(ruvia::test_request::post("/").header("Content-Encoding", "gzip").body(encoded), [&](ruvia::context& context_value) -> ruvia::task<void> {
+    (void)ruvia::test::with_context(ruvia::test_request::post("/").header("Content-Encoding", "gzip").body(encoded), [&](ruvia::context& context_value) -> ruvia::task<void> {
         try {
             observation.body_ = co_await context_value.request().body_text();
         } catch (const ruvia::http_protocol_error& error) {
@@ -1214,7 +1215,7 @@ inline context_body_read_observation read_context_gzip_body(std::string_view enc
     return observation;
 }
 
-}  // namespace ruvia::test
+}  // namespace response_stream_body_test
 
 namespace request_body_limits_test {
 
@@ -1654,23 +1655,23 @@ TEST(Ruvia, web_request_decode_accepts_gzip_content) {
         const std::string plain(size, 'x');
         const std::string encoded = gzip_compress(plain);
         EXPECT_TRUE(!encoded.empty());
-        const auto observation_value = read_context_gzip_body(encoded);
+        const auto observation_value = response_stream_body_test::read_context_gzip_body(encoded);
         EXPECT_TRUE(!observation_value.error_status_.has_value());
         EXPECT_EQ(observation_value.body_, plain);
     }
 }
 
 TEST(Ruvia, web_request_decode_accepts_empty_encoded_representation) {
-    const auto observation_value = read_context_gzip_body({});
+    const auto observation_value = response_stream_body_test::read_context_gzip_body({});
     EXPECT_TRUE(!observation_value.error_status_.has_value());
     EXPECT_TRUE(observation_value.body_.empty());
 }
 
 TEST(Ruvia, context_request_cold_operation_rejects_after_request_scope_closes) {
-    auto operation = make_expired_context_text_read();
+    auto operation = response_stream_body_test::make_expired_context_text_read();
     bool rejected = false;
     asio::io_context io(1);
-    auto future = asio::co_spawn(io, ruvia::as_awaitable(await_expired_context_text_read(*operation, rejected)), asio::use_future);
+    auto future = asio::co_spawn(io, ruvia::as_awaitable(response_stream_body_test::await_expired_context_text_read(*operation, rejected)), asio::use_future);
     io.run();
     future.get();
     EXPECT_TRUE(rejected);
@@ -1934,3 +1935,67 @@ TEST(Ruvia, streamed_multipart_reader_refuses_content_coded_bodies) {
 }
 
 }  // namespace request_body_limits_test
+
+TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) {
+    ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &blocking});
+    loops.start();
+    const auto loop = loops.loop(0);
+
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    const auto endpoint = port.endpoint();
+
+    std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>> escaped_cold_op;
+    int blocking_result_value = 0;
+
+    std::unique_ptr<ruvia::http_server> server;
+    const auto start_server = [](ruvia::event_loop server_loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t listen_port, int* ran_value, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>* cold_out) -> ruvia::task<void> {
+        target = std::make_unique<ruvia::http_server>(server_loop, ruvia::http_server_callbacks{
+                                                                       .request_stream_ = [ran_value, cold_out](ruvia::request_stream& stream) -> ruvia::task<void> {
+            const auto executed = co_await stream.run_blocking([] {
+                return 7;
+            });
+            *ran_value = executed.value();
+            *cold_out = std::make_unique<ruvia::task<ruvia::blocking_result<int>>>(stream.run_blocking([] {
+                return 9;
+            }));
+            auto& writer = stream.stream_text();
+            if (co_await writer.commit() == ruvia::stream_commit_result::body) {
+                co_await writer.write("ok");
+                co_await writer.finish();
+            }
+        },
+                                                                   });
+        target->listen({.address_ = "127.0.0.1", .http_ = listen_port, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        co_await target->start();
+    };
+    loop.submit(start_server(loop, server, endpoint.port(), &blocking_result_value, &escaped_cold_op)).take_value().take_value();
+
+    asio::ip::tcp::socket client(io);
+    client.connect(endpoint);
+    asio::write(client, asio::buffer("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    const auto reply = ruvia::test::read_to_end(client);
+    EXPECT_TRUE(reply.starts_with("HTTP/1.1 200"));
+    EXPECT_EQ(blocking_result_value, 7);
+    ASSERT_NE(escaped_cold_op, nullptr);
+
+    const auto await_escaped = [](std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>& cold_op) -> ruvia::task<bool> {
+        try {
+            (void)co_await std::move(*cold_op);
+            co_return false;
+        } catch (const std::logic_error&) {
+            co_return true;
+        }
+    };
+    EXPECT_TRUE(loop.submit(await_escaped(escaped_cold_op)).take_value().take_value());
+
+    const auto stop_server = [](std::unique_ptr<ruvia::http_server>& target, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>& cold_op) -> ruvia::task<void> {
+        co_await target->shutdown();
+        cold_op.reset();
+        target.reset();
+    };
+    loop.submit(stop_server(server, escaped_cold_op)).take_value().take_value();
+    loops.request_stop();
+    loops.join();
+}

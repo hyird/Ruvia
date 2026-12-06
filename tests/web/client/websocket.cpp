@@ -842,7 +842,7 @@ TEST(Ruvia, websocket_client_heartbeat_pings_after_a_blocked_message_write) {
             std::array<unsigned char, 4> mask{};
             co_await asio::async_read(socket, asio::buffer(mask), asio::use_awaitable);
             for (auto remaining = payload_bytes; remaining != 0;) {
-                const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, discard.size()));
+                const auto chunk = static_cast<std::size_t>((std::min<std::uint64_t>)(remaining, discard.size()));
                 co_await asio::async_read(socket, asio::buffer(discard.data(), chunk), asio::use_awaitable);
                 remaining -= chunk;
             }

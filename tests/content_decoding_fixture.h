@@ -98,13 +98,13 @@ inline std::string gzip_compress(std::string_view wire_bytes) {
     stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire_bytes.data()));
     stream.avail_in = static_cast<uInt>(wire_bytes.size());
     std::string out;
-    char buffer[16384];
+    std::array<char, 16384> buffer{};
     int status = Z_OK;
     do {
-        stream.next_out = reinterpret_cast<Bytef*>(buffer);
-        stream.avail_out = sizeof(buffer);
+        stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
+        stream.avail_out = static_cast<uInt>(buffer.size());
         status = deflate(&stream, Z_FINISH);
-        out.append(buffer, sizeof(buffer) - stream.avail_out);
+        out.append(buffer.data(), buffer.size() - stream.avail_out);
     } while (status == Z_OK);
     (void)deflateEnd(&stream);
     return out;
@@ -119,7 +119,7 @@ inline transfer_decode_observation append_transfer_decoded(http_transfer_coding_
     std::array<char, std::size_t{8} * 1024> window{};
     for (;;) {
         const auto result_value = decoder.decode(input, window);
-        input.remove_prefix(std::min(input.size(), result_value.consumed_bytes()));
+        input.remove_prefix((std::min)(input.size(), result_value.consumed_bytes()));
         if (const auto* decoded = result_value.get_if<ruvia::decode_output>()) {
             output.append(decoded->bytes());
             continue;
@@ -196,12 +196,12 @@ inline http_content_decode_error decode_error(http_content_coding coding, std::s
 }
 
 inline std::string chunked(std::string_view body) {
-    char size[2 * sizeof(std::size_t)];
-    const auto [end, ec] = std::to_chars(size, size + sizeof(size), body.size(), 16);
+    std::array<char, 2 * sizeof(std::size_t)> size{};
+    const auto [end, ec] = std::to_chars(size.data(), size.data() + size.size(), body.size(), 16);
     if (ec != std::errc{}) {
         return {};
     }
-    std::string wire(size, end);
+    std::string wire(size.data(), end);
     wire.append("\r\n");
     wire.append(body);
     wire.append("\r\n0\r\n\r\n");

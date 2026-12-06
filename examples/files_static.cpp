@@ -21,7 +21,7 @@
 #include "ruvia/middleware.h"
 namespace {
 
-std::unique_ptr<ruvia::static_root> g_assets;
+std::unique_ptr<ruvia::static_root> assets;
 
 std::filesystem::path examples_root() {
     return std::filesystem::path(RUVIA_EXAMPLES_SOURCE_DIR);
@@ -53,13 +53,13 @@ private:
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::context& c) {
-        return c.static_file(*g_assets, {.relative_path_ = c.request().param("*").value_or("index.html")});
+        return c.static_file(*assets, {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
 
 int main() {
     try {
-        g_assets = std::make_unique<ruvia::static_root>(examples_root() / "public",
+        assets = std::make_unique<ruvia::static_root>(examples_root() / "public",
             ruvia::static_root_options{
                 .cache_control_ = "public, max-age=3600",
                 .index_file_ = "index.html",

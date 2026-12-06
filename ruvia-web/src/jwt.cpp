@@ -182,7 +182,7 @@ struct decimal_view final {
     }
     const bool shift_negative = parts.first_nonzero_ > parts.integer_end_;
     const auto shift = shift_negative ? parts.first_nonzero_ - parts.integer_end_ - 1 : parts.integer_end_ - parts.first_nonzero_;
-    const int clipped_shift = static_cast<int>(std::min<std::size_t>(shift, 64));
+    const int clipped_shift = static_cast<int>((std::min<std::size_t>)(shift, 64));
     int order;
     if (parts.exponent_.empty()) {
         order = shift_negative ? -clipped_shift : clipped_shift;
@@ -908,7 +908,7 @@ std::string sign_jwt_with_custom_members(std::string_view custom_members, std::s
     const auto encoded_payload_size = base64_encoded_size(payload.size(), base64_padding::forbidden);
     const auto signature_size = base64_encoded_size(hmac_digest_size(digest), base64_padding::forbidden);
     const auto payload_offset = encoded_header.size() + 1;
-    if (encoded_payload_size > std::numeric_limits<std::size_t>::max() - 1 - payload_offset || signature_size > std::numeric_limits<std::size_t>::max() - (payload_offset + encoded_payload_size + 1)) {
+    if (encoded_payload_size > (std::numeric_limits<std::size_t>::max)() - 1 - payload_offset || signature_size > (std::numeric_limits<std::size_t>::max)() - (payload_offset + encoded_payload_size + 1)) {
         throw std::length_error("JWT token is too large");
     }
     const auto signing_input_size = payload_offset + encoded_payload_size;
@@ -1120,8 +1120,8 @@ std::optional<std::chrono::system_clock::time_point> jwt_numeric_date::to_time_p
     for (int position = 0; position < tick_order; ++position) {
         ticks = ticks * 10 + static_cast<unsigned>(detail::next_digit(date.digits_) - '0');
     }
-    constexpr auto minimum = std::numeric_limits<system_clock::rep>::min();
-    constexpr auto maximum = std::numeric_limits<system_clock::rep>::max();
+    constexpr auto minimum = (std::numeric_limits<system_clock::rep>::min)();
+    constexpr auto maximum = (std::numeric_limits<system_clock::rep>::max)();
     const auto limit = date.negative_ ? detail::unsigned_magnitude(minimum) : static_cast<std::uint64_t>(maximum);
     if (ticks > limit) {
         return std::nullopt;

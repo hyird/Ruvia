@@ -709,7 +709,7 @@ public:
             static const std::size_t sso_capacity = std::string{}.capacity();
             const auto buffered_heap = string_heap_bytes(buffered_);
             const auto next_pending_heap = target > sso_capacity ? target : 0;
-            if (next_pending_heap > std::numeric_limits<std::size_t>::max() - buffered_heap) {
+            if (next_pending_heap > (std::numeric_limits<std::size_t>::max)() - buffered_heap) {
                 throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
             }
             body_reservation_.resize_to(buffered_heap + next_pending_heap);

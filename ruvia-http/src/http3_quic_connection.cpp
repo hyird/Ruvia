@@ -181,7 +181,7 @@ public:
         http3_(role, http3_options_, options.initial_max_streams_bidi_) {
         ngtcp2_ccerr_default(&close_error_);
         const bool server = role == http_connection_role::server;
-        if (options.max_udp_payload_size_ == 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.empty()) || options.active_connection_id_limit_ < 2) {
+        if (options.handshake_timeout_.count() < 0 || options.idle_timeout_.count() < 0 || options.max_udp_payload_size_ == 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.empty()) || options.active_connection_id_limit_ < 2) {
             throw std::invalid_argument("invalid HTTP/3 QUIC connection options");
         }
         if (server != options.original_destination_connection_id_.has_value() || (!server && (options.retry_source_connection_id_.has_value() || !options.retry_token_.empty() || options.stateless_reset_token_.has_value() || options.disable_active_migration_))) {

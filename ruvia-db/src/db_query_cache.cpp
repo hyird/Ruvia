@@ -719,7 +719,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         joined->awaited_ = true;
         const auto& signal = joined->invalidated_ ? joined->completion() : joined->done_;
         const stop_group wake{options.stop_token_, signal.token()};
-        const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
+        const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
         check_wait(woken, signal, options.stop_token_, deadline);
         if (!joined->invalidated_ && joined->result_ != nullptr) {
             if (auto rows = decode_cached_rows(*joined->result_, deadline, ignore_errors_)) {
@@ -835,7 +835,7 @@ task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::strin
             const auto& signal = writer->completion();
             if (!signal.stop_requested()) {
                 const stop_group wake{options.stop_token_, signal.token()};
-                const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
+                const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
                 check_wait(woken, signal, options.stop_token_, deadline);
             }
         }

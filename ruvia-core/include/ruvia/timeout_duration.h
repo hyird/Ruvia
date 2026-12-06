@@ -31,17 +31,17 @@ template <typename target_type, typename rep_type, typename period_type>
         auto count = raw / factor::den;
         if constexpr (factor::den > 1) {
             if (raw > 0 && raw % factor::den != 0) {
-                if (std::cmp_greater_equal(count, target_type::max().count() / factor::num)) {
-                    return target_type::max();
+                if (std::cmp_greater_equal(count, (target_type::max)().count() / factor::num)) {
+                    return (target_type::max)();
                 }
                 ++count;
             }
         }
-        if (std::cmp_greater(count, target_type::max().count() / factor::num)) {
-            return target_type::max();
+        if (std::cmp_greater(count, (target_type::max)().count() / factor::num)) {
+            return (target_type::max)();
         }
-        if (std::cmp_less(count, target_type::min().count() / factor::num)) {
-            return target_type::min();
+        if (std::cmp_less(count, (target_type::min)().count() / factor::num)) {
+            return (target_type::min)();
         }
         return target_type(static_cast<typename target_type::rep>(count) * factor::num);
     } else if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits) {
@@ -50,12 +50,12 @@ template <typename target_type, typename rep_type, typename period_type>
         const bool negative = std::cmp_less(static_cast<count_type>(value.count()), 0);
         const auto raw = static_cast<std::uintmax_t>(value.count());
         const auto magnitude = negative ? std::uintmax_t{0} - raw : raw;
-        const auto limit = negative ? std::uintmax_t{0} - static_cast<std::uintmax_t>(target_type::min().count()) : static_cast<std::uintmax_t>(target_type::max().count());
+        const auto limit = negative ? std::uintmax_t{0} - static_cast<std::uintmax_t>((target_type::min)().count()) : static_cast<std::uintmax_t>((target_type::max)().count());
         constexpr auto numerator = static_cast<std::uintmax_t>(factor::num);
         constexpr auto denominator = static_cast<std::uintmax_t>(factor::den);
         const auto whole = magnitude / denominator;
         if (whole > limit / numerator) {
-            return negative ? target_type::min() : target_type::max();
+            return negative ? (target_type::min)() : (target_type::max)();
         }
         const auto integral = whole * numerator;
         const auto remainder = magnitude % denominator;
@@ -88,7 +88,7 @@ template <typename target_type, typename rep_type, typename period_type>
             ++fraction;
         }
         if (fraction >= limit - integral) {
-            return negative ? target_type::min() : target_type::max();
+            return negative ? (target_type::min)() : (target_type::max)();
         }
         const auto ticks = static_cast<target_rep>(integral + fraction);
         if constexpr (std::is_signed_v<target_rep>) {
@@ -112,10 +112,10 @@ template <typename target_type, typename rep_type, typename period_type>
             // the result back into the integral tick range.
             constexpr auto max_input = (std::numeric_limits<long double>::max)() / static_cast<long double>(factor::num);
             if (input >= max_input) {
-                return target_type::max();
+                return (target_type::max)();
             }
             if (input <= -max_input) {
-                return target_type::min();
+                return (target_type::min)();
             }
         }
         using wide_type = std::chrono::duration<long double, typename target_type::period>;
@@ -124,13 +124,13 @@ template <typename target_type, typename rep_type, typename period_type>
         if (count == 0.0L && value.count() > 0) {
             return target_type(1);
         }
-        const auto maximum = static_cast<long double>(target_type::max().count());
+        const auto maximum = static_cast<long double>((target_type::max)().count());
         if (count >= maximum) {
-            return target_type::max();
+            return (target_type::max)();
         }
-        const auto minimum = static_cast<long double>(target_type::min().count());
+        const auto minimum = static_cast<long double>((target_type::min)().count());
         if (count <= minimum) {
-            return target_type::min();
+            return (target_type::min)();
         }
         // The checked conversion truncates toward zero. Advance only for a
         // positive fraction so this also works in C++20 constant expressions.

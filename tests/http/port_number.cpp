@@ -346,4 +346,6 @@ TEST(Ruvia, checked_integer_scalars_reject_out_of_domain_inputs) {
     EXPECT_EQ(ruvia::port_number::try_from_value(443).value().value(), std::uint16_t{443});
     EXPECT_FALSE(ruvia::http_content_length::try_from_value(-1).has_value());
     EXPECT_EQ(ruvia::http_content_length::try_from_value(std::uint64_t{42}).value().value(), std::uint64_t{42});
+    EXPECT_FALSE(ruvia::parse_http_authority("example.test", static_cast<ruvia::http_authority_policy>(99)).has_value());
+    EXPECT_FALSE(ruvia::parse_http_url("http://example.test/", static_cast<ruvia::http_authority_policy>(99)).has_value());
 }

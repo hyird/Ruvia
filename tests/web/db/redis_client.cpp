@@ -3340,6 +3340,17 @@ TEST(Ruvia, redis_owned_results_outlive_client_retirement_and_destruction) {
     EXPECT_EQ(retained->string(), std::string_view(expected));
 }
 
+ruvia::task<void> verify_tls_connect_defers_credential_io(ruvia::redis_client& client) {
+    bool failed = false;
+    try {
+        co_await client.connect();
+    } catch (const std::system_error&) {
+        failed = true;
+    }
+    EXPECT_TRUE(failed);
+    co_await client.shutdown();
+}
+
 TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(io);
@@ -3347,16 +3358,7 @@ TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
     ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = 6379};
     config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
     ruvia::redis_client client(attachment.loop(), config);
-    ruvia::test::run_worker_tasks(attachment, [&]() -> ruvia::task<void> {
-        bool failed = false;
-        try {
-            co_await client.connect();
-        } catch (const std::system_error&) {
-            failed = true;
-        }
-        EXPECT_TRUE(failed);
-        co_await client.shutdown();
-    }());
+    ruvia::test::run_worker_tasks(attachment, verify_tls_connect_defers_credential_io(client));
 }
 
 }  // namespace redis_subscription_tests

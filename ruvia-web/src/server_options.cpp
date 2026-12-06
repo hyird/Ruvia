@@ -90,8 +90,9 @@ void http_server_options::set_server(const server_config& config) {
     if (config.cors_) {
         cors.emplace(*config.cors_);
     }
-    server_ = config;
-    compression_ = config.compression_;
+    server_config staged = config;
+    server_ = std::move(staged);
+    compression_ = server_.compression_;
     cors_ = std::move(cors);
 }
 

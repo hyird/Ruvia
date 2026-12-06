@@ -70,11 +70,11 @@ ruvia::task<ruvia::http_response> notes_missing(ruvia::context& c) {
     co_return c.text("no such note", {.status_ = ruvia::http_status::not_found});
 }
 
-int g_failures = 0;
+int failures = 0;
 
 void expect(bool condition, const char* what) {
     if (!condition) {
-        ++g_failures;
+        ++failures;
         std::fprintf(stderr, "FAILED: %s\n", what);
     }
 }
@@ -111,8 +111,8 @@ int main() {
     expect(missing.status() == ruvia::http_status::not_found, "miss is 404");
     expect(missing.body() == "no such note", "prefix not_found rendered the miss");
 
-    if (g_failures == 0) {
+    if (failures == 0) {
         std::puts("testing facade example: all checks passed");
     }
-    return g_failures == 0 ? 0 : 1;
+    return failures == 0 ? 0 : 1;
 }

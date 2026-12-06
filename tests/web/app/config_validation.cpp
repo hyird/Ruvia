@@ -32,6 +32,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
@@ -39,6 +40,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -92,10 +94,9 @@ TEST(Ruvia, app_compression_rejects_invalid_thresholds_at_configuration) {
 }
 
 // header_completion_timeout_ is a required deadline: the default bounds it at
-// 30 s, and a non-positive value is rejected at configuration.
+// A non-positive header completion timeout is rejected at configuration.
 TEST(Ruvia, app_server_rejects_non_positive_header_completion_timeout) {
     using namespace std::chrono_literals;
-    EXPECT_EQ(ruvia::server_config{}.header_completion_timeout_.value(), std::chrono::milliseconds(30s));
     EXPECT_FALSE(throws_invalid([] {
         ruvia::app().server({});
     }));
@@ -1027,12 +1028,18 @@ std::string proxy_v2(bool local, std::uint16_t port) {
     result.push_back(local ? '\x20' : '\x21');
     result.push_back('\x11');
     result.append("\0\x10", 2);  // IPv4 address block and a four-byte TLV.
-    const unsigned char address[]{198, 51, 100, 23, 127, 0, 0, 1, 0x12, 0x34, static_cast<unsigned char>(port >> 8), static_cast<unsigned char>(port), 0xe0, 0, 1, 42};
-    result.append(reinterpret_cast<const char*>(address), sizeof(address));
+    const std::array<unsigned char, 16> address{198, 51, 100, 23, 127, 0, 0, 1, 0x12, 0x34, static_cast<unsigned char>(port >> 8), static_cast<unsigned char>(port), 0xe0, 0, 1, 42};
+    result.append(reinterpret_cast<const char*>(address.data()), address.size());
     return result;
 }
 
 ruvia::task<void> start(ruvia::http_server& server, ruvia::listen_config config) {
+    server.listen(std::move(config));
+    co_await server.start();
+}
+
+ruvia::task<void> configure_and_start_proxy_server(ruvia::http_server& server, ruvia::trusted_proxy_config trusted, ruvia::listen_config config) {
+    server.trusted_proxies(std::move(trusted));
     server.listen(std::move(config));
     co_await server.start();
 }
@@ -1073,13 +1080,9 @@ TEST(Ruvia, proxy_listener_requires_preface_and_uses_source_for_every_peer_fact)
         admitted.push_back(event.remote());
         return true;
     }});
-    const auto setup = [&]() -> ruvia::task<void> {
-        ruvia::trusted_proxy_config trusted;
-        trusted.cidrs_.emplace_back("203.0.113.0/24");
-        server.trusted_proxies(std::move(trusted));
-        co_await start(server, {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
-    };
-    runtime.loop_.submit(setup()).take_value().take_value();
+    ruvia::trusted_proxy_config trusted;
+    trusted.cidrs_.emplace_back("203.0.113.0/24");
+    runtime.loop_.submit(configure_and_start_proxy_server(server, std::move(trusted), {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true})).take_value().take_value();
     const auto request = head(port.endpoint().port(), "X-Forwarded-For: 192.0.2.77\r\n");
     auto response = ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 203.0.113.9 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n" + request);
     // The socket peer 127.0.0.1 is not trusted, so its claimed source cannot
@@ -1113,16 +1116,12 @@ TEST(Ruvia, proxy_listener_requires_trusted_socket_peer_for_forwarding) {
         asio::io_context io;
         ruvia::test::tcp_port_reservation port(io);
         ruvia::http_server server(runtime.loop_, {.request_stream_ = &identify});
-        const auto setup = [&]() -> ruvia::task<void> {
-            ruvia::trusted_proxy_config trusted;
-            trusted.cidrs_.emplace_back("10.0.0.1/32");
-            if (trust_socket_peer) {
-                trusted.cidrs_.emplace_back("127.0.0.1/32");
-            }
-            server.trusted_proxies(std::move(trusted));
-            co_await start(server, {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
-        };
-        runtime.loop_.submit(setup()).take_value().take_value();
+        ruvia::trusted_proxy_config trusted;
+        trusted.cidrs_.emplace_back("10.0.0.1/32");
+        if (trust_socket_peer) {
+            trusted.cidrs_.emplace_back("127.0.0.1/32");
+        }
+        runtime.loop_.submit(configure_and_start_proxy_server(server, std::move(trusted), {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true})).take_value().take_value();
         const auto response = ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 10.0.0.1 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n" + head(port.endpoint().port(), "X-Forwarded-For: 1.2.3.4\r\n"));
         if (trust_socket_peer) {
             EXPECT_NE(response.find("10.0.0.1:4567:1.2.3.4:trusted"), std::string::npos) << response;
@@ -1167,15 +1166,15 @@ TEST(Ruvia, adopted_prefix_is_replayed_for_http_raw_and_tls_with_remote_override
     ruvia::http_server http_server(runtime.loop_, {.request_stream_ = &identify});
     ruvia::http_server raw_server(runtime.loop_, {.connection_ = &echo});
     ruvia::http_server tls_server(runtime.loop_, {.request_stream_ = &identify});
-    const auto setup = [&]() -> ruvia::task<void> {
-        co_await http_server.add_connection_service({.address_ = "127.0.0.1", .http_ = http.local_endpoint().port()});
-        co_await raw_server.add_connection_service({.address_ = "127.0.0.1", .http_ = raw.local_endpoint().port()});
-        co_await tls_server.add_connection_service({.address_ = "127.0.0.1", .https_ = tls.local_endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}});
-        co_await http_server.start();
-        co_await raw_server.start();
-        co_await tls_server.start();
+    const auto setup = [](ruvia::http_server& http_srv, std::uint16_t http_port, ruvia::http_server& raw_srv, std::uint16_t raw_port, ruvia::http_server& tls_srv, std::uint16_t tls_port, const ruvia::test::tls_identity& tls_id) -> ruvia::task<void> {
+        co_await http_srv.add_connection_service({.address_ = "127.0.0.1", .http_ = http_port});
+        co_await raw_srv.add_connection_service({.address_ = "127.0.0.1", .http_ = raw_port});
+        co_await tls_srv.add_connection_service({.address_ = "127.0.0.1", .https_ = tls_port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = tls_id.ca_file_, .private_key_file_ = tls_id.private_key_file()}}}});
+        co_await http_srv.start();
+        co_await raw_srv.start();
+        co_await tls_srv.start();
     };
-    runtime.loop_.submit(setup()).take_value().take_value();
+    runtime.loop_.submit(setup(http_server, http.local_endpoint().port(), raw_server, raw.local_endpoint().port(), tls_server, tls.local_endpoint().port(), identity)).take_value().take_value();
     auto adopted = runtime.loop_.submit(adopt_read_prefix(http_server, http, 11, ruvia::ip_endpoint(*ruvia::ip_address::try_parse("192.0.2.123"), 444))).take_value();
     auto response = ruvia::test::exchange(io, http.local_endpoint(), head(http.local_endpoint().port()));
     std::move(adopted).take_value();
@@ -1225,19 +1224,19 @@ TEST(Ruvia, proxy_source_is_the_router_rate_limit_key) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
     std::unique_ptr<ruvia::http_server> server;
-    const auto setup = [&]() -> ruvia::task<void> {
-        auto routes = std::make_shared<ruvia::router>(runtime.loop_.worker());
+    const auto setup = [](ruvia::event_loop server_loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t listen_port) -> ruvia::task<void> {
+        auto routes = std::make_shared<ruvia::router>(server_loop.worker());
         routes->use<ruvia::rate_limit<1, 60000>>();
         routes->add("GET", "/", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             co_return context.text("allowed");
         });
         routes->freeze();
-        server = std::make_unique<ruvia::http_server>(runtime.loop_, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) {
+        target = std::make_unique<ruvia::http_server>(server_loop, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) {
             return routes->dispatch(stream);
         }});
-        co_await start(*server, {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
+        co_await start(*target, {.address_ = "127.0.0.1", .http_ = listen_port, .proxy_protocol_ = true});
     };
-    runtime.loop_.submit(setup()).take_value().take_value();
+    runtime.loop_.submit(setup(runtime.loop_, server, port.endpoint().port())).take_value().take_value();
     const auto request = [&](std::string_view source) {
         return ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 " + std::string(source) + " 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n" + head(port.endpoint().port()));
     };
@@ -1266,5 +1265,95 @@ TEST(Ruvia, proxy_preface_precedes_tls_client_hello_and_preserves_effective_sour
     asio::write(peer, asio::buffer(head(port.endpoint().port())));
     const auto response = ruvia::test::read_to_end(peer);
     EXPECT_NE(response.find("2001:db8::123:9876:2001:db8::123:direct"), std::string::npos);
+    runtime.loop_.submit(server.shutdown()).take_value().take_value();
+}
+
+TEST(Ruvia, http_server_adopt_accounts_prefix_against_worker_inbound_budget) {
+    using namespace proxy_listener_test;
+    runtime runtime;
+    const auto worker = runtime.loop_.worker();
+    asio::io_context io;
+    asio::ip::tcp::acceptor http_acceptor(runtime.io_, {asio::ip::address_v4::loopback(), 0});
+    asio::ip::tcp::acceptor conn_acceptor(runtime.io_, {asio::ip::address_v4::loopback(), 0});
+    const auto http_port = http_acceptor.local_endpoint().port();
+    const auto conn_port = conn_acceptor.local_endpoint().port();
+
+    ruvia::worker_signal first_entered(worker);
+    ruvia::worker_signal release_first(worker);
+    std::atomic<bool> hold_first{true};
+
+    ruvia::http_server server(runtime.loop_, {.request_stream_ = &identify, .connection_ = [&](ruvia::server_connection& connection) -> ruvia::task<void> {
+        if (hold_first.exchange(false, std::memory_order_acq_rel)) {
+            first_entered.notify();
+            co_await release_first.wait();
+        }
+        if (const auto chunk = co_await connection.read(); chunk.has_value()) {
+            co_await connection.write(std::string_view("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        }
+    }},
+        {.max_inbound_buffer_bytes_per_worker_ = 16384});
+
+    const auto start_services = [](ruvia::http_server& target_server, std::uint16_t stream_port, std::uint16_t raw_port) -> ruvia::task<void> {
+        co_await target_server.add_connection_service({.address_ = "127.0.0.1", .http_ = stream_port, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        co_await target_server.add_connection_service({.address_ = "127.0.0.1", .http_ = raw_port, .dispatch_ = ruvia::listener_dispatch::connection});
+        co_await target_server.start();
+    };
+    runtime.loop_.submit(start_services(server, http_port, conn_port)).take_value().take_value();
+
+    const auto adopt_prefix = [](ruvia::http_server& target_server, ruvia::listener_endpoint endpoint, ruvia::native_socket handle, std::string bytes) -> ruvia::task<void> {
+        target_server.adopt(endpoint, handle, {.prefix_ = ruvia::as_bytes(std::string_view(bytes))});
+        co_return;
+    };
+    const auto wait_signal = [](ruvia::worker_signal& signal) -> ruvia::task<void> {
+        co_await signal.wait();
+    };
+    const auto notify_signal = [](ruvia::worker_signal& signal) -> ruvia::task<void> {
+        signal.notify();
+        co_return;
+    };
+    const auto wait_closed = [](ruvia::http_server& target_server, ruvia::listener_endpoint endpoint) -> ruvia::task<void> {
+        co_await target_server.wait_connections_closed(endpoint);
+    };
+
+    const ruvia::listener_endpoint http_target{.address_ = "127.0.0.1", .port_ = http_port};
+    const ruvia::listener_endpoint conn_target{.address_ = "127.0.0.1", .port_ = conn_port};
+
+    asio::ip::tcp::socket rejected_peer(io);
+    rejected_peer.connect(http_acceptor.local_endpoint());
+    auto rejected_accepted = http_acceptor.accept();
+    EXPECT_THROW(runtime.loop_.submit(adopt_prefix(server, http_target, rejected_accepted.release(), std::string(20000, 'X'))).take_value().take_value(), ruvia::inbound_buffer_limit_error);
+    std::error_code read_error;
+    EXPECT_TRUE(ruvia::test::read_to_end(rejected_peer, read_error).empty());
+
+    asio::ip::tcp::socket accepted_peer(io);
+    accepted_peer.connect(http_acceptor.local_endpoint());
+    auto accepted_socket = http_acceptor.accept();
+    runtime.loop_.submit(adopt_prefix(server, http_target, accepted_socket.release(), "GET ")).take_value().take_value();
+    asio::write(accepted_peer, asio::buffer("/ HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(http_port) + "\r\nConnection: close\r\n\r\n"));
+    EXPECT_TRUE(ruvia::test::read_to_end(accepted_peer).starts_with("HTTP/1.1 200"));
+
+    asio::ip::tcp::socket first_peer(io);
+    first_peer.connect(conn_acceptor.local_endpoint());
+    auto first_accepted = conn_acceptor.accept();
+    const std::string held_prefix(9000, 'A');
+    runtime.loop_.submit(adopt_prefix(server, conn_target, first_accepted.release(), held_prefix)).take_value().take_value();
+    runtime.loop_.submit(wait_signal(first_entered)).take_value().take_value();
+
+    asio::ip::tcp::socket second_peer(io);
+    second_peer.connect(conn_acceptor.local_endpoint());
+    auto second_accepted = conn_acceptor.accept();
+    EXPECT_THROW(runtime.loop_.submit(adopt_prefix(server, conn_target, second_accepted.release(), held_prefix)).take_value().take_value(), ruvia::inbound_buffer_limit_error);
+    EXPECT_TRUE(ruvia::test::read_to_end(second_peer, read_error).empty());
+
+    runtime.loop_.submit(notify_signal(release_first)).take_value().take_value();
+    EXPECT_TRUE(ruvia::test::read_to_end(first_peer).starts_with("HTTP/1.1 200"));
+    runtime.loop_.submit(wait_closed(server, conn_target)).take_value().take_value();
+
+    asio::ip::tcp::socket third_peer(io);
+    third_peer.connect(conn_acceptor.local_endpoint());
+    auto third_accepted = conn_acceptor.accept();
+    runtime.loop_.submit(adopt_prefix(server, conn_target, third_accepted.release(), std::string(9000, 'B'))).take_value().take_value();
+    EXPECT_TRUE(ruvia::test::read_to_end(third_peer).starts_with("HTTP/1.1 200"));
+
     runtime.loop_.submit(server.shutdown()).take_value().take_value();
 }

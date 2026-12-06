@@ -29,11 +29,11 @@ namespace ruvia::detail {
 
 redis_encoded_script_call make_redis_encoded_script_call(std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args) {
     std::size_t arg_count = 3;
-    if (keys.size() > std::numeric_limits<std::size_t>::max() - arg_count) {
+    if (keys.size() > (std::numeric_limits<std::size_t>::max)() - arg_count) {
         throw std::length_error("Redis script argument count is not representable");
     }
     arg_count += keys.size();
-    if (args.size() > std::numeric_limits<std::size_t>::max() - arg_count) {
+    if (args.size() > (std::numeric_limits<std::size_t>::max)() - arg_count) {
         throw std::length_error("Redis script argument count is not representable");
     }
     arg_count += args.size();

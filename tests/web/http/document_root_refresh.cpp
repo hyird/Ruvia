@@ -529,6 +529,49 @@ TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
     EXPECT_FALSE(publisher.refresh_now());
 }
 
+namespace {
+
+void configure_standalone_router(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::document_root_publisher& publisher) {
+    standalone_router = std::make_unique<ruvia::router>(worker);
+    ruvia::document_root_publisher moved_source(publisher);
+    ruvia::document_root_publisher moved_target(std::move(moved_source));
+    EXPECT_FALSE(moved_source.valid());
+    EXPECT_THROW(standalone_router->set_document_root(moved_source), std::invalid_argument);
+    standalone_router->get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.text("pong");
+    });
+    standalone_router->set_document_root(std::move(moved_target));
+    standalone_router->freeze();
+    EXPECT_THROW(standalone_router->set_document_root(publisher), std::logic_error);
+}
+
+}  // namespace
+
+namespace document_root_refresh_test {
+
+ruvia::task<void> setup_router_on_worker(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::document_root_publisher& publisher) {
+    configure_standalone_router(worker, standalone_router, publisher);
+    co_return;
+}
+
+ruvia::task<void> start_router_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::uint16_t port) {
+    server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                            .request_stream_ = [&](ruvia::request_stream& stream) {
+        return standalone_router->dispatch(stream);
+    },
+                                                        });
+    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    co_await server->start();
+}
+
+ruvia::task<void> shutdown_router_server(std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router) {
+    co_await server->shutdown();
+    server.reset();
+    standalone_router.reset();
+}
+
+}  // namespace document_root_refresh_test
+
 TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_and_http_server) {
     const ruvia::test::scoped_temp_directory directory("ruvia-router-document-root");
     const auto root = directory.path() / "www";
@@ -549,39 +592,14 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     const auto loop = pool.loop(0);
 
     std::unique_ptr<ruvia::router> standalone_router;
-    loop.submit([&]() -> ruvia::task<void> {
-        standalone_router = std::make_unique<ruvia::router>(loop.worker());
-        ruvia::document_root_publisher moved_source(publisher);
-        ruvia::document_root_publisher moved_target(std::move(moved_source));
-        EXPECT_FALSE(moved_source.valid());
-        EXPECT_THROW(standalone_router->set_document_root(moved_source), std::invalid_argument);
-        standalone_router->get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("pong");
-        });
-        standalone_router->set_document_root(std::move(moved_target));
-        standalone_router->freeze();
-        EXPECT_THROW(standalone_router->set_document_root(publisher), std::logic_error);
-        co_return;
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(document_root_refresh_test::setup_router_on_worker(loop.worker(), standalone_router, publisher)).take_value().take_value();
 
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::tcp_port_reservation port(io);
     const auto endpoint = port.endpoint();
 
     std::unique_ptr<ruvia::http_server> server;
-    loop.submit([&]() -> ruvia::task<void> {
-        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
-                                                                .request_stream_ = [&](ruvia::request_stream& stream) {
-            return standalone_router->dispatch(stream);
-        },
-                                                            });
-        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-        co_await server->start();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(document_root_refresh_test::start_router_server(loop, server, standalone_router, endpoint.port())).take_value().take_value();
 
     const auto ping = exchange(io, endpoint, "/api/ping");
     EXPECT_TRUE(ping.starts_with("HTTP/1.1 200"));
@@ -611,13 +629,7 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     EXPECT_TRUE(after_refresh.starts_with("HTTP/1.1 200"));
     EXPECT_TRUE(after_refresh.ends_with("updated-on-demand-router-doc"));
 
-    loop.submit([&]() -> ruvia::task<void> {
-        co_await server->shutdown();
-        server.reset();
-        standalone_router.reset();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(document_root_refresh_test::shutdown_router_server(server, standalone_router)).take_value().take_value();
     pool.request_stop();
     pool.join();
 }

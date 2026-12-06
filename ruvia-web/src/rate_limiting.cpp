@@ -125,13 +125,6 @@ struct wide_unsigned final {
 };
 
 [[nodiscard]] constexpr wide_unsigned multiply_wide(std::uint64_t left, std::uint64_t right) noexcept {
-#if defined(__SIZEOF_INT128__)
-    if (!std::is_constant_evaluated()) {
-        __extension__ using uint128_type = unsigned __int128;
-        const auto product = static_cast<uint128_type>(left) * static_cast<uint128_type>(right);
-        return {.high_ = static_cast<std::uint64_t>(product >> 64), .low_ = static_cast<std::uint64_t>(product)};
-    }
-#endif
     constexpr std::uint64_t half_mask = 0xffff'ffffULL;
     const auto low_low = (left & half_mask) * (right & half_mask);
     const auto low_high = (left & half_mask) * (right >> 32);
@@ -143,7 +136,7 @@ struct wide_unsigned final {
 
 // Requires a nonzero value.
 [[nodiscard]] constexpr wide_unsigned wide_predecessor(wide_unsigned value) noexcept {
-    return value.low_ == 0 ? wide_unsigned{.high_ = value.high_ - 1, .low_ = std::numeric_limits<std::uint64_t>::max()} : wide_unsigned{.high_ = value.high_, .low_ = value.low_ - 1};
+    return value.low_ == 0 ? wide_unsigned{.high_ = value.high_ - 1, .low_ = (std::numeric_limits<std::uint64_t>::max)()} : wide_unsigned{.high_ = value.high_, .low_ = value.low_ - 1};
 }
 
 // floor(dividend / divisor). Requires dividend.high_ < divisor, which is
@@ -152,13 +145,6 @@ struct wide_unsigned final {
     if (dividend.high_ == 0) {
         return dividend.low_ / divisor;
     }
-#if defined(__SIZEOF_INT128__)
-    if (!std::is_constant_evaluated()) {
-        __extension__ using uint128_type = unsigned __int128;
-        const auto combined = (static_cast<uint128_type>(dividend.high_) << 64) | static_cast<uint128_type>(dividend.low_);
-        return static_cast<std::uint64_t>(combined / divisor);
-    }
-#endif
     auto remainder = dividend.high_;
     std::uint64_t quotient = 0;
     for (int bit = 63; bit >= 0; --bit) {

@@ -1688,9 +1688,8 @@ public:
 
 constexpr ruvia::erased_capability_ops custom_extension_ops{
     .destroy_ = [](void* raw) noexcept {
-    auto* const reg = static_cast<custom_worker_registry*>(raw);
-    reg->events_->log_.emplace_back("destroy");
-    delete reg;
+    const std::unique_ptr<custom_worker_registry> owner(static_cast<custom_worker_registry*>(raw));
+    owner->events_->log_.emplace_back("destroy");
 },
     .empty_ = [](const void*) noexcept {
     return false;
@@ -1724,7 +1723,7 @@ TEST(Ruvia, testing_facade_supports_install_and_custom_worker_capability_extensi
                     .create_ = [](asio::io_context&, const ruvia::worker_ref&, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
                     auto* const events = const_cast<custom_extension_events*>(static_cast<const custom_extension_events*>(config));
                     events->log_.emplace_back("create");
-                    return new custom_worker_registry{events};
+                    return std::make_unique<custom_worker_registry>(custom_worker_registry{events}).release();
                 },
                     .ops_ = custom_extension_ops,
                 });
@@ -1757,9 +1756,8 @@ TEST(Ruvia, testing_facade_rolls_back_connected_extensions_when_later_connect_th
 
     constexpr ruvia::erased_capability_ops first_ops{
         .destroy_ = [](void* raw) noexcept {
-        auto* const instance = static_cast<first_instance*>(raw);
-        instance->events_->log_.emplace_back("destroy-1");
-        delete instance;
+        const std::unique_ptr<first_instance> owner(static_cast<first_instance*>(raw));
+        owner->events_->log_.emplace_back("destroy-1");
     },
         .empty_ = [](const void*) noexcept {
         return false;
@@ -1780,9 +1778,8 @@ TEST(Ruvia, testing_facade_rolls_back_connected_extensions_when_later_connect_th
 
     constexpr ruvia::erased_capability_ops second_ops{
         .destroy_ = [](void* raw) noexcept {
-        auto* const instance = static_cast<second_instance*>(raw);
-        instance->events_->log_.emplace_back("destroy-2");
-        delete instance;
+        const std::unique_ptr<second_instance> owner(static_cast<second_instance*>(raw));
+        owner->events_->log_.emplace_back("destroy-2");
     },
         .empty_ = [](const void*) noexcept {
         return false;
@@ -1810,7 +1807,7 @@ TEST(Ruvia, testing_facade_rolls_back_connected_extensions_when_later_connect_th
             .create_ = [](asio::io_context&, const ruvia::worker_ref&, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
             auto* const out = const_cast<rollback_events*>(static_cast<const rollback_events*>(config));
             out->log_.emplace_back("create-2");
-            return new second_instance{out};
+            return std::make_unique<second_instance>(second_instance{out}).release();
         },
             .ops_ = second_ops,
         });
@@ -1821,7 +1818,7 @@ TEST(Ruvia, testing_facade_rolls_back_connected_extensions_when_later_connect_th
             .create_ = [](asio::io_context&, const ruvia::worker_ref& worker_value, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
             auto* const out = const_cast<rollback_events*>(static_cast<const rollback_events*>(config));
             out->log_.emplace_back("create-1");
-            return new first_instance{out, worker_value};
+            return std::make_unique<first_instance>(first_instance{out, worker_value}).release();
         },
             .ops_ = first_ops,
         });

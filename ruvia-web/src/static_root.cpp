@@ -135,7 +135,7 @@ void share_memory_variant(detail::static_root_entry& entry_value, const detail::
 // A file that changed (or vanished) since it was indexed yields nothing: only
 // that entry loses its variants and stays file-backed, validated per request.
 [[nodiscard]] std::optional<std::string> read_static_root_entry_bytes(const detail::static_root_state& state_value, const detail::static_root_entry& entry_value) {
-    if (entry_value.size_ > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    if (entry_value.size_ > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) {
         throw std::runtime_error("static file is too large to buffer");
     }
     const auto size = static_cast<std::size_t>(entry_value.size_);

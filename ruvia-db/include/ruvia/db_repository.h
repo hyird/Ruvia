@@ -56,7 +56,7 @@ namespace detail {
 // selected path and result-column name; it never retains an AST or row view.
 class db_relation_plan final {
 public:
-    static constexpr std::size_t root = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t root = (std::numeric_limits<std::size_t>::max)();
     struct node_type final {
         node_type() = default;
         std::size_t parent_{root};

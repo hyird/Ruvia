@@ -492,8 +492,8 @@ template <typename target_type, typename source_type>
     using factor = std::ratio_divide<typename source_type::period, typename target_type::period>;
     if constexpr (factor::num > 1) {
         const auto count = value.time_since_epoch().count();
-        return std::cmp_less_equal(count, target_type::duration::max().count() / factor::num) &&
-            std::cmp_greater_equal(count, target_type::duration::min().count() / factor::num);
+        return std::cmp_less_equal(count, (target_type::duration::max)().count() / factor::num) &&
+            std::cmp_greater_equal(count, (target_type::duration::min)().count() / factor::num);
     } else {
         return true;
     }

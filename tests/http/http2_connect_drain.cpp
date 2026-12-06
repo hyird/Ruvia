@@ -1409,7 +1409,7 @@ TEST(Ruvia, hpack_encoder_uses_canonical_wire_indices_for_every_static_entry) {
     }
 }
 
-namespace http2_receive_credit_test {
+namespace {
 
 std::size_t advertised_receive_window(std::string_view output) {
     output.remove_prefix(ruvia::http2_client_preface.size());
@@ -1443,6 +1443,8 @@ void append_body(std::string& wire, std::size_t bytes) {
         bytes -= count;
     }
 }
+
+}  // namespace
 
 // Acknowledging a credit for the whole advertised receive window restores
 // exactly one window on the connection and on the stream.
@@ -1511,9 +1513,7 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     EXPECT_TRUE(client.connection_error() == ruvia::http2_error_code::flow_control_error);
 }
 
-}  // namespace http2_receive_credit_test
-
-namespace http2_request_pseudo_headers_test {
+namespace {
 
 using pseudo_header = ruvia::http2_request_pseudo_header;
 
@@ -1540,6 +1540,8 @@ void encode_pseudo_header(std::string& block, pseudo_header header) {
 bool same_order(std::span<const pseudo_header> actual, std::span<const pseudo_header> expected) {
     return std::equal(actual.begin(), actual.end(), expected.begin(), expected.end());
 }
+
+}  // namespace
 
 TEST(Ruvia, http2_request_pseudo_headers_preserve_every_regular_order) {
     std::array order{pseudo_header::method, pseudo_header::scheme, pseudo_header::authority, pseudo_header::path};
@@ -1810,9 +1812,7 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
     EXPECT_THROW((void)ruvia::http2_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
 }
 
-}  // namespace http2_request_pseudo_headers_test
-
-namespace http2_receive_metadata_test {
+namespace {
 
 template <typename value_type>
 concept settings_borrowable = requires(value_type&& value) { std::forward<value_type>(value).settings(); };
@@ -1939,6 +1939,8 @@ std::string server_preface() {
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
     return wire;
 }
+
+}  // namespace
 
 TEST(Ruvia, http2_receive_frame_metadata_off_produces_no_metadata_events) {
     for (const auto role : {ruvia::http_connection_role::server, ruvia::http_connection_role::client}) {
@@ -2190,6 +2192,8 @@ TEST(Ruvia, http2_receive_window_overflow_does_not_publish_rejected_credit) {
     EXPECT_TRUE(server.connection_error() == ruvia::http2_error_code::flow_control_error);
 }
 
+namespace {
+
 struct wire_observation_log final {
     std::vector<ruvia::http2_frame_metadata> frames_;
     struct field final {
@@ -2221,6 +2225,8 @@ struct wire_observation_log final {
         }
     }
 };
+
+}  // namespace
 
 TEST(Ruvia, http2_wire_observers_preserve_raw_settings_priority_and_fragmented_hpack) {
     for (const auto fragment : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
@@ -2518,5 +2524,3 @@ TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_i
     EXPECT_FALSE(take_request_head(server).has_value());
     EXPECT_TRUE(server.stream_aborted(1));
 }
-
-}  // namespace http2_receive_metadata_test

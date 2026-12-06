@@ -224,6 +224,8 @@ TEST(Ruvia, model_binding_accepts_structured_json_suffixes_and_custom_validation
 
     EXPECT_TRUE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded"));
     EXPECT_TRUE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded; charset=UTF-8"));
+    EXPECT_TRUE(ruvia::is_form_urlencoded_media_type(R"(application/x-www-form-urlencoded; charset="\u\t\f\-8")"));
+    EXPECT_FALSE(ruvia::is_form_urlencoded_media_type(R"(application/x-www-form-urlencoded; charset="\l\a\t\i\n1")"));
     EXPECT_FALSE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded; charset=latin1"));
 
     ruvia::test_app app;

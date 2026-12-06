@@ -561,7 +561,7 @@ public:
                     throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number");
                 }
                 if constexpr (std::same_as<t_type, float>) {
-                    if (double_val->value_ < std::numeric_limits<float>::lowest() || double_val->value_ > std::numeric_limits<float>::max()) {
+                    if (double_val->value_ < std::numeric_limits<float>::lowest() || double_val->value_ > (std::numeric_limits<float>::max)()) {
                         throw conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number");
                     }
                     const auto narrowed = static_cast<float>(double_val->value_);
@@ -1183,7 +1183,7 @@ struct db_result_access final {
     }
 
     static void reserve_result(db_rows& result_value, std::size_t row_count, std::size_t field_count) {
-        if (field_count != 0 && row_count > std::numeric_limits<std::size_t>::max() / field_count) {
+        if (field_count != 0 && row_count > (std::numeric_limits<std::size_t>::max)() / field_count) {
             throw std::length_error("database result dimensions overflow");
         }
         result_value.rows_.reserve(row_count);

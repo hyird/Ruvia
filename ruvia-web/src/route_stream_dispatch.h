@@ -337,11 +337,14 @@ task<response_stream_dispatch_result> dispatch_response_stream_with(sink& sink_v
         auto result = sink_value.committed() ? response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(sink_value)) : response_stream_dispatch_result::make_aborted_before_commit();
         // The transport is already closed, but a real callback failure still
         // belongs to its configured outlet. Snapshot before invoking user code.
-        const auto failure = services.connection_failure();
-        const auto remote = services.remote_address();
-        failure.invoke(remote, exception);
+        if (!is_inbound_request_cancellation(exception, services)) {
+            const auto failure = services.connection_failure();
+            const auto remote = services.remote_address();
+            failure.invoke(remote, exception);
+        }
         co_return result;
     }
+    rethrow_if_inbound_request_cancellation(exception, services);
 
     if (sink_value.committed()) {
         // Past the point of no return: the status cannot be changed and no

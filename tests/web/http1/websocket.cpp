@@ -396,7 +396,7 @@ void check_fair_handoff(bool peer_close) {
                     EXPECT_EQ(messages, std::size_t{0});
                     EXPECT_EQ(length, stalled_payload_size);
                     while (length != 0) {
-                        const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), length));
+                        const auto size = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), length));
                         co_await receive(input.data(), size);
                         EXPECT_TRUE(std::string_view(input.data(), size).find_first_not_of('w') == std::string_view::npos);
                         length -= size;

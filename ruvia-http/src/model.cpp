@@ -431,7 +431,7 @@ std::optional<std::string_view> json_value::find_pointer(std::string_view pointe
 
 void append_json(std::string& output, const json_value& value) {
     const auto view = value.view();
-    if (!output.empty() && !view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
+    if (!view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
         std::string staged(view);
         output.append(staged);
         return;
@@ -441,7 +441,7 @@ void append_json(std::string& output, const json_value& value) {
 
 void append_json(std::string& output, const json_object& value) {
     const auto view = value.view();
-    if (!output.empty() && !view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
+    if (!view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
         std::string staged(view);
         output.append(staged);
         return;

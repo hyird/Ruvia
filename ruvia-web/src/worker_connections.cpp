@@ -525,7 +525,7 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
     rotating_ticket_keys_ = true;
     for (;;) {
         const auto now = std::chrono::steady_clock::now();
-        auto next = std::chrono::steady_clock::time_point::max();
+        auto next = (std::chrono::steady_clock::time_point::max)();
         for (auto& configured : listeners_) {
             if (configured == nullptr) {
                 continue;
@@ -549,7 +549,7 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
             }
             next = (std::min)(next, ring.next_rotation(now));
         }
-        if (next == std::chrono::steady_clock::time_point::max() || co_await sleep_until(worker_, next, stop_token_) == sleep_status::stop_requested) {
+        if (next == (std::chrono::steady_clock::time_point::max)() || co_await sleep_until(worker_, next, stop_token_) == sleep_status::stop_requested) {
             break;
         }
     }
@@ -693,10 +693,10 @@ void worker_connections::report_accept_failure(std::exception_ptr failure, bool 
 // carries none of the TLS stream, handshake and certificate state. Both keep
 // the remote address outside their try so the failure report can name the
 // peer; it stays empty if the failure happened before the address was resolved.
-task<void> worker_connections::run_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix) {
+task<void> worker_connections::run_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix) {
     auto& socket = connection.socket();
     auto& lifecycle = connection.lifecycle();
-    inbound_socket_stream input(socket, prefix, &lifecycle);
+    inbound_socket_stream input(socket, std::move(prefix), &lifecycle);
     std::string remote_address;
     std::uint16_t remote_port = 0;
     try {
@@ -724,10 +724,10 @@ task<void> worker_connections::run_session(http_server_session_config& listener_
     }
 }
 
-task<void> worker_connections::run_tls_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix) {
+task<void> worker_connections::run_tls_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix) {
     auto& socket = connection.socket();
     auto& lifecycle = connection.lifecycle();
-    inbound_socket_stream input(socket, prefix, &lifecycle);
+    inbound_socket_stream input(socket, std::move(prefix), &lifecycle);
     std::string remote_address;
     std::uint16_t remote_port = 0;
     try {
@@ -744,8 +744,9 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         if (listener_value.accepts_plaintext()) {
             // Peek one byte under the same initial-read clocks used by TLS.
             // The TLS handshake below does not receive a fresh deadline.
-            unsigned char first = prefix.empty() ? 0 : std::to_integer<unsigned char>(prefix.front());
-            if (prefix.empty()) {
+            const auto initial_prefix = input.prefix();
+            unsigned char first = initial_prefix.empty() ? 0 : std::to_integer<unsigned char>(initial_prefix.front());
+            if (initial_prefix.empty()) {
                 const auto completion = co_await ruvia::async_asio<std::size_t>([&socket, &first](auto handler) {
                     socket.async_receive(asio::buffer(&first, 1), asio::socket_base::message_peek, std::move(handler));
                 });
@@ -756,7 +757,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
             }
             if (first != 0x16) {
                 handshake_guard.reset();
-                co_await run_session(listener_value, std::move(connection), remote, connection_id, std::move(prefix));
+                co_await run_session(listener_value, std::move(connection), remote, connection_id, input.take_prefix());
                 co_return;
             }
         }
@@ -835,10 +836,14 @@ void worker_connections::report_session_failure(tcp_socket_type& socket, std::st
 
 void worker_connections::adopt_connection(std::size_t index, native_socket native, adopt_options options) {
     struct native_owner final {
-        native_socket socket_;
+        explicit native_owner(native_socket socket) noexcept :
+            socket_(socket) {}
+        native_owner(const native_owner&) = delete;
+        native_owner& operator=(const native_owner&) = delete;
         ~native_owner() {
             close_native_socket(socket_);
         }
+        native_socket socket_;
     } owner{native};
     tcp_socket_type socket(io_);
     if (!worker_.is_current() || index >= listeners_.size() || listeners_[index] == nullptr || !listeners_[index]->admitting_ || !http_server_worker_running(state_)) {
@@ -869,7 +874,7 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
     if (!http_server_worker_running(state_) || index >= listeners_.size() || listeners_[index] == nullptr || !listeners_[index]->admitting_) {
         return;
     }
-    std::vector<std::byte> prefix(options.prefix_.begin(), options.prefix_.end());
+    adopted_prefix prefix(options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_, options.prefix_);
     if (listeners_[index]->session_.proxy_protocol_) {
         const auto& max_connections = options_.server_.max_connections_per_worker_;
         if (max_connections.has_value() && saturating_add(connection_count_.active(), pending_preparations_) >= *max_connections && !scanner_.evict_oldest_reusable()) {
@@ -884,7 +889,7 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
     }
 }
 
-task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote) {
+task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, adopted_prefix prefix, std::optional<ip_endpoint> remote) {
     try {
         stop_group stop{stop_token_, listeners_[index]->admission_stop_.token()};
         operation_interrupt_source source;
@@ -896,8 +901,8 @@ task<void> worker_connections::prepare_connection(std::size_t index, pending_pre
         }, "PROXY protocol header");
         proxy_protocol_parser parser;
         std::array<std::byte, 1024> buffer;
-        std::span<const std::byte> input = prefix;
-        auto bytes_read = prefix.size();
+        std::span<const std::byte> input = prefix.span();
+        auto bytes_read = input.size();
         for (;;) {
             const auto parsed = parser.parse(input);
             // A malformed preface, or a datagram transport on this TCP
@@ -913,12 +918,21 @@ task<void> worker_connections::prepare_connection(std::size_t index, pending_pre
                 if (header.source()) {
                     remote = header.source();
                 }
-                std::vector<std::byte> remaining(input.begin() + parsed.consumed_bytes(), input.end());
+                adopted_prefix remaining;
+                if (!prefix.empty()) {
+                    prefix.consume(parsed.consumed_bytes());
+                    remaining = std::move(prefix);
+                } else {
+                    const auto tail = input.subspan(parsed.consumed_bytes());
+                    remaining = adopted_prefix(options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_, tail);
+                }
                 interrupt.throw_if_interrupted();
                 pending.release();
                 admit_socket(index, std::move(socket), remote, std::move(remaining), bytes_read);
                 co_return;
             }
+            // Release the consumed adopt prefix before suspending on socket I/O.
+            prefix.clear();
             const auto completion = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
                 socket.async_read_some(asio::buffer(buffer), std::move(handler));
             });
@@ -936,7 +950,7 @@ task<void> worker_connections::prepare_connection(std::size_t index, pending_pre
     }
 }
 
-void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_type socket, std::optional<ip_endpoint> effective_remote, std::vector<std::byte> prefix, std::size_t bytes_read) {
+void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_type socket, std::optional<ip_endpoint> effective_remote, adopted_prefix prefix, std::size_t bytes_read) {
     assert(worker_.is_current());
     if (!http_server_worker_running(state_) || listener_index >= listeners_.size() || listeners_[listener_index] == nullptr || !listeners_[listener_index]->admitting_) {
         return;

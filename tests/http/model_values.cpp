@@ -1411,6 +1411,8 @@ TEST(Ruvia, model_owned_moves_preserve_buffers) {
     EXPECT_EQ(target.get<"children">()->front().get<"name">().data(), child_ptr);
 }
 
+namespace {
+
 static_assert(!std::is_copy_constructible_v<resource_parent>);
 
 static_assert(!std::is_move_assignable_v<ruvia::json_field_lookup<ruvia::string>>);
@@ -1427,6 +1429,8 @@ template <typename container_type>
 concept offers_rvalue_clear = requires(container_type c) { std::move(c).clear(); };
 template <typename container_type>
 concept offers_rvalue_resize = requires(container_type c) { std::move(c).resize(1); };
+
+}  // namespace
 
 TEST(Ruvia, model_value_containers_enforce_lvalue_mutation_and_zero_copy_take) {
     static_assert(!offers_rvalue_assign<ruvia::string, std::string>);
@@ -1507,4 +1511,20 @@ TEST(Ruvia, model_value_contracts_try_from_value_array_assign_and_error_take_mes
     EXPECT_FALSE(expected_msg.empty());
     const std::string moved_msg = std::move(parse_err).take_message();
     EXPECT_EQ(moved_msg, expected_msg);
+}
+
+TEST(Ruvia, map_insert_or_assign_accepts_key_borrowed_from_moved_value_and_converts_integer_to_float) {
+    ruvia::array<double> floats;
+    floats.emplace_back(std::int64_t{42});
+    ASSERT_EQ(floats.size(), std::size_t{1});
+    EXPECT_DOUBLE_EQ(floats[0], 42.0);
+
+    const std::string long_text(200, 'k');
+    ruvia::string value(long_text);
+    ruvia::map<ruvia::string> mapping;
+    const auto& inserted = mapping.insert_or_assign(value.view(), std::move(value));
+    EXPECT_EQ(inserted.view(), long_text);
+    ASSERT_EQ(mapping.size(), std::size_t{1});
+    EXPECT_EQ(mapping.begin()->key_.view(), long_text);
+    EXPECT_TRUE(mapping.contains(long_text));
 }

@@ -25,7 +25,7 @@
 | --- | --- | --- | --- |
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`、`ASIO_NO_DEPRECATED`、`ASIO_DISABLE_SMALL_BLOCK_RECYCLING`、`ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING`（`ruvia::core`） | 构建 `ruvia::core` |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
-| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
+| `RUVIA_BUILD_WEB` | `ON` | `OPENSSL_API_COMPAT=30000`、`OPENSSL_NO_DEPRECATED`（`ruvia::web`） | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
 | `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头）；开启任一 DB/Redis 驱动即构建此组件，不改写该缓存开关；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
@@ -117,17 +117,17 @@ ruvia_link_controllers(my_service user_controllers)
 | 示例文件 | CMake Target | 所需开关 | 核心演示内容 |
 | --- | --- | --- | --- |
 | [basic_http.cpp](../examples/basic_http.cpp) | `ruvia_example_basic_http` | 默认 | 控制器与嵌套路由组、中间件、路径参数 `:id` 与通配符 `*`、Query/Header/Cookie 读取、文本/JSON/重定向/错误响应、`url_for`、全局与前缀级 `on_error` / `on_not_found` |
-| [api_surface.cpp](../examples/api_surface.cpp) | `ruvia_example_api_surface` | 默认 | `context` / `context_request` / `http_response` 完整接口：`accepts` 协商、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、缓冲式 `multipart()`、签名 Cookie、流式 `PUT` / `PATCH` |
-| [models_validation.cpp](../examples/models_validation.cpp) | `ruvia_example_models_validation` | 默认 | `RUVIA_MODEL` 原生标量与富类型声明、`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` / `RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS` 校验规则、递归模型 `boxed_array`、`ruvia::bytes`（Base64 / Base64URL / Hex）、`json_body` / `strict_json_body` 等自动请求绑定校验与 `json_if` / `form_if` |
-| [model_values.cpp](../examples/model_values.cpp) | `ruvia_example_model_values` | 默认 | 独立使用 `ruvia::http` 的 `parse_json` / `parse_json_borrowed` / `to_json` / `parse_form`、`uuid` / `decimal` / `civil_date` / `utc_*` / `RUVIA_ENUM` / `map` / `tagged_variant` 与动态 JSON 视图 |
+| [api_surface.cpp](../examples/api_surface.cpp) | `ruvia_example_api_surface` | 默认 | `context` / `context_request` / `http_response` 完整接口：`negotiate` 内容协商、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、缓冲式 `multipart()`、签名 Cookie、流式 `PUT` / `PATCH` |
+| [models_validation.cpp](../examples/models_validation.cpp) | `ruvia_example_models_validation` | 默认 | `RUVIA_MODEL` 原生标量与富类型声明、`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` / `RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS` 校验规则、递归模型 `boxed_array`、`ruvia::bytes`（Base64）、`json_body` / `form_body` / `query_model` / `path_model` / `header_model` / `cookie_model` 等自动请求绑定校验与 `json_if` / `form_if` |
+| [model_values.cpp](../examples/model_values.cpp) | `ruvia_example_model_values` | 默认 | 独立使用 `ruvia::http` 的 `parse_json` / `to_json` / `parse_form`、`ruvia::string` / `ruvia::bytes` / `ruvia::array` / `ruvia::boxed_array`、`model_parse_options` 与动态 JSON 视图（`json_value` / `json_object`） |
 | [middleware_next.cpp](../examples/middleware_next.cpp) | `ruvia_example_middleware_next` | 默认 | 中间件职责链、前置/后置响应头处理、`co_await next_value()` 与 `c.respond(...)` 短路拦截 |
 | [request_policies.cpp](../examples/request_policies.cpp) | `ruvia_example_request_policies` | 默认 | 路由级请求体大小限制 `body_limit<N>`、请求级状态 `bind_request_state` / `request_state`、子请求 `c.dispatch(...)` 与 `csrf_middleware` |
 | [files_static.cpp](../examples/files_static.cpp) | `ruvia_example_files_static` | 默认 | 单文件响应 `c.file()`、不可变静态快照 `static_root` 与 `c.static_file()`、定时刷新 `document_root`、Range、ETag 与预压缩 |
 | [streaming.cpp](../examples/streaming.cpp) | `ruvia_example_streaming` | 默认 | 流式请求体 `request_body()`、流式 Multipart `request_multipart()`、分块文本流 `stream_text()` 与 SSE `stream_sse()` |
-| [http_features.cpp](../examples/http_features.cpp) | `ruvia_example_http_features` | 默认 | `103 Early Hints`（`c.inform`）、RFC 9218 优先级（`c.priority`）、HTTP/2 Server Push（`c.push`）、`ORIGIN` / `ALTSVC` 通告与请求/响应 Trailer |
+| [http_features.cpp](../examples/http_features.cpp) | `ruvia_example_http_features` | 默认 | `103 Early Hints`（`c.inform`）、RFC 9218 优先级（`response_options::priority_`）、HTTP/2 Server Push（`c.push`）、`ORIGIN` / `ALTSVC` 通告与请求/响应 Trailer |
 | [websocket.cpp](../examples/websocket.cpp) | `ruvia_example_websocket` | 默认 | WebSocket 服务端路由（`RUVIA_GET_WS`）、子协议协商、心跳与关闭握手、零拷贝帧回显 |
-| [http_client.cpp](../examples/http_client.cpp) | `ruvia_example_http_client` | 默认 | 独立事件循环 HTTP 客户端 |
-| [http_client_advanced.cpp](../examples/http_client_advanced.cpp) | `ruvia_example_http_client_advanced` | 默认 | 请求策略、流式响应与隧道 |
+| [http_client.cpp](../examples/http_client.cpp) | `ruvia_example_http_client` | 默认 | 控制器内 `c.http_client()` 出站请求与 `pipe_to` 流式响应透传 |
+| [http_client_advanced.cpp](../examples/http_client_advanced.cpp) | `ruvia_example_http_client_advanced` | 默认 | 独立 `event_loop_pool` 上的 `http_client`：流式上传、Trailer、`100-continue`、Server Push、`ORIGIN` / `ALTSVC` 通告、重定向观测与 `result_budget_` |
 | [websocket_client.cpp](../examples/websocket_client.cpp) | `ruvia_example_websocket_client` | 默认 | 出站 WebSocket 会话 |
 | [tunnels.cpp](../examples/tunnels.cpp) | `ruvia_example_tunnels` | 默认 | HTTP/1.1 & HTTP/2 `CONNECT` 字节流隧道与 RFC 9298 `CONNECT-UDP` 数据报隧道 |
 | [runtime_config.cpp](../examples/runtime_config.cpp) | `ruvia_example_runtime_config` | 默认 | `.env` 加载、全局与前缀中间件、连接与入站缓冲预算限制、协商压缩、CORS、TLS / mTLS / SNI 与 HTTP 自动跳转 HTTPS |
@@ -135,7 +135,7 @@ ruvia_link_controllers(my_service user_controllers)
 | [workers_blocking.cpp](../examples/workers_blocking.cpp) | `ruvia_example_workers_blocking` | 默认 | Worker 局部状态 `use_worker_state<T>()`、跨 Worker 任务投递 `worker.post(...)` 与 `c.run_blocking(...)` 阻塞池卸载 |
 | [testing.cpp](../examples/testing.cpp) | `ruvia_example_testing` | 默认 | 使用 `test_app`、`test_request`、`dispatch_response` 在内存内无 Socket 测试完整路由与中间件管线 |
 | [auth_jwt.cpp](../examples/auth_jwt.cpp) | `ruvia_example_auth_jwt` | 默认 | HMAC-SHA256/384/512 JWT 签发 `sign_jwt` / `sign_jwt_claims`、Bearer 提取 `extract_bearer_token`、值语义校验 `verify_jwt` / `verify_jwt_claims` 与鉴权中间件 |
-| [database.cpp](../examples/database.cpp) | `ruvia_example_database` | `MARIADB` 或 `POSTGRESQL` | 数据库连接池配置、启动迁移 `db_migrator::run`、参数化查询、编译期 SQL 校验模板、流式游标 `query_stream`、事务与嵌套 `savepoint` |
+| [database.cpp](../examples/database.cpp) | `ruvia_example_database` | `MARIADB` 或 `POSTGRESQL` | 数据库连接池配置、启动迁移 `db_migrator::run`、参数化查询、编译期 SQL 校验模板、流式游标 `query_stream` 与显式事务 |
 | [sql_queries.cpp](../examples/sql_queries.cpp) | `ruvia_example_sql_queries` | `MARIADB` 或 `POSTGRESQL` | 跨方言 SQL/DDL 构建器 `db_query` / `db_schema`，以及 `"ruvia/db_pg.h"` 的 PostgreSQL 专有 `pg_query` / `pg_schema` / `pg_procedure` 与 `pg_timescale` 策略生成 |
 | [orm.cpp](../examples/orm.cpp) | `ruvia_example_orm` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 强类型 ORM：实体与投影宏、Upsert / FindAndCount / Update / Increment、`query_builder`、窗口函数、`RETURNING`、事务抢占与 Redis 查询缓存 |
 | [orm_columns.cpp](../examples/orm_columns.cpp) | `ruvia_example_orm_columns` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL `STORED` 生成列与事务隔离级别（`repeatable_read`）/ 只读事务模式（`read_only`） |

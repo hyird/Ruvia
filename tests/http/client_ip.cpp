@@ -45,3 +45,10 @@ TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     EXPECT_TRUE(from_rfc7239->from_forwarded_header());
     EXPECT_EQ(from_rfc7239->address().to_string(), "2001:db8:2::42");
 }
+
+TEST(RuviaHttpPublicApi, client_ip_extractor_rejects_invalid_forwarded_header_kind) {
+    ruvia::http_client_ip_options config;
+    config.enabled_ = true;
+    config.forwarding_headers_.emplace_back("X-Real-IP", static_cast<ruvia::http_forwarded_header_kind>(99));
+    EXPECT_THROW((void)ruvia::http_client_ip_extractor(config), std::invalid_argument);
+}

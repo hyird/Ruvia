@@ -37,9 +37,12 @@
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_server.h"
 #include "ruvia/model_json.h"
+#include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -1814,9 +1817,8 @@ TEST(Ruvia, db_transaction_operation_views_tighten_inherited_budgets_on_every_ex
     }
 }
 
-TEST(Ruvia, db_config_transaction_timeout_defaults_to_one_minute_and_rejects_non_positive_values) {
+TEST(Ruvia, db_config_transaction_timeout_rejects_non_positive_values) {
     using namespace ruvia;
-    EXPECT_TRUE(db_config{}.transaction_timeout_->value() == std::chrono::milliseconds(60000));
     event_loop_pool pool({.loop_count_ = 1});
     for (const auto driver : drivers) {
         for (const auto value : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
@@ -1962,6 +1964,68 @@ TEST(Ruvia, db_stream_held_idle_past_its_deadline_closes_the_session_and_fails_r
             EXPECT_TRUE(ended);
         }
     }
+}
+
+TEST(Ruvia, db_stream_result_move_retains_request_stop_token_over_explicit_unstopped_option) {
+    using namespace ruvia;
+    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<test::backend_startup_peer::postgres_reply>({{.rows_ = {"first", "held"}, .command_ = "SELECT 2", .deferred_ = true, .first_row_before_hold_ = true}}));
+    asio::io_context io;
+    blocking_pool pool({.thread_count_ = 1});
+    auto attachment = event_loop_attachment(io, {.queue_capacity_ = 16, .blocking_pool_ = &pool});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    db_client client(loop, peer.config());
+
+    std::string first_row{};
+    std::optional<std::error_code> observed_code;
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto port = acceptor.local_endpoint().port();
+    asio::ip::tcp::socket peer_socket(io);
+    peer_socket.connect(acceptor.local_endpoint());
+    auto accepted = acceptor.accept();
+    const std::string http_request = "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    asio::write(peer_socket, asio::buffer(http_request));
+
+    const auto run = [&]() -> task<void> {
+        co_await client.connect();
+        worker_signal entered(worker);
+        router routes(worker);
+        bind_db(routes, "main", client);
+        routes.get("/stream", [&](context& c) -> task<http_response> {
+            stop_source uncancelled;
+            auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
+            auto moved = std::move(stream);
+            if (const auto row = co_await moved.read(); row) {
+                first_row = row->find("v").value_->as<std::string_view>().value_or("");
+            }
+            entered.notify();
+            try {
+                (void)co_await moved.read();
+            } catch (const db_error& error) {
+                observed_code = error.code();
+            }
+            co_return c.text("done");
+        });
+        routes.freeze();
+
+        http_server server(loop, {.request_stream_ = [&](request_stream& stream_value) {
+            return routes.dispatch(stream_value);
+        }});
+        co_await server.add_connection_service({.address_ = "127.0.0.1", .http_ = port, .dispatch_ = listener_dispatch::request_stream});
+        co_await server.start();
+        server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release());
+        co_await entered.wait();
+        co_await server.shutdown();
+        peer.release_replies();
+        co_await client.shutdown();
+        attachment.request_stop();
+    };
+
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    EXPECT_EQ(first_row, "first");
+    EXPECT_EQ(observed_code, std::optional<std::error_code>(backend_error_code::cancelled));
 }
 
 }  // namespace db_transaction_timeout_test

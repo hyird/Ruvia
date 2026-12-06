@@ -21,7 +21,9 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
-static bool has_ruvia_code_prefix(const ruvia::string& code) {
+namespace ruvia::examples::models_validation_example {
+
+[[nodiscard]] bool has_ruvia_code_prefix(const ruvia::string& code) {
     return code.view().starts_with("CY-");
 }
 
@@ -136,7 +138,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> category(ruvia::context& c) {
-        ::category root;
+        models_validation_example::category root;
         root.set<"name">("root");
         root.ensure<"children">().emplace_back().set<"name">("leaf");
         co_return c.json(root);
@@ -166,6 +168,8 @@ private:
         co_return c.text(std::move(body));
     }
 };
+
+}  // namespace ruvia::examples::models_validation_example
 
 int main() {
     try {

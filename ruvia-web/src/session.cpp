@@ -406,7 +406,7 @@ void validate_session_ttl(std::chrono::seconds ttl) {
     if (ttl.count() <= 0) {
         throw std::invalid_argument("session TTL must be greater than zero");
     }
-    if (ttl > std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max())) {
+    if (ttl > std::chrono::duration_cast<std::chrono::seconds>((std::chrono::milliseconds::max)())) {
         throw std::invalid_argument("session TTL must be representable in milliseconds");
     }
 }

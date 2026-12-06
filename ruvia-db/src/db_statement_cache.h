@@ -86,7 +86,7 @@ public:
         const auto free_entry = std::ranges::find(entries_, std::uint64_t{0}, &entry::generation_);
         const bool has_free_entry = free_entry != entries_.end();
         if (!has_free_entry && entries_.size() < capacity && entries_.size() == entries_.capacity()) {
-            entries_.reserve(std::min(capacity, (std::max<std::size_t>)(entries_.size() * 2, 8)));
+            entries_.reserve((std::min)(capacity, (std::max<std::size_t>)(entries_.size() * 2, 8)));
         }
         std::string key_sql(sql);
         std::vector<unsigned int> key_types(types.begin(), types.end());

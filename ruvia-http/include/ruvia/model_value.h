@@ -237,10 +237,17 @@ auto prepare_model_value(const void* destination, argument_types&&... arguments)
             }(std::forward<argument_types>(arguments)...);
         } else if constexpr (sizeof...(argument_types) == 0 && std::default_initializable<value_type>) {
             return value_type();
-        } else if constexpr (sizeof...(argument_types) == 1 && is_model_integer<value_type> && (is_model_integer<argument_types> && ...)) {
+        } else if constexpr (sizeof...(argument_types) == 1 && is_model_integer<value_type>) {
+            static_assert((is_model_integer<argument_types> && ...), "integer model elements require a standard integer value");
             return checked_model_integer<value_type>(std::forward<argument_types>(arguments)...);
-        } else if constexpr (sizeof...(argument_types) == 1 && is_model_floating<value_type> && (std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
-            return checked_model_float<value_type>(std::forward<argument_types>(arguments)...);
+        } else if constexpr (sizeof...(argument_types) == 1 && is_model_floating<value_type>) {
+            if constexpr ((std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
+                return checked_model_float<value_type>(std::forward<argument_types>(arguments)...);
+            } else if constexpr ((is_model_integer<argument_types> && ...)) {
+                return (static_cast<value_type>(std::forward<argument_types>(arguments)), ...);
+            } else {
+                static_assert((is_model_integer<argument_types> && ...), "floating-point model elements require a floating-point or standard integer value");
+            }
         } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool>) {
             static_assert(((std::same_as<std::remove_cvref_t<argument_types>, bool> ||
                                std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
@@ -1514,14 +1521,15 @@ public:
 
     template <typename... args_type>
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        v_type prepared = detail::prepare_model_value<v_type>(this, std::forward<args_type>(args)...);
         for (auto& entry : entries_) {
             if (entry.key_.view() == key) {
+                v_type prepared = detail::prepare_model_value<v_type>(this, std::forward<args_type>(args)...);
                 entry.value_ = std::move(prepared);
                 return entry.value_;
             }
         }
         string owned_key(key);
+        v_type prepared = detail::prepare_model_value<v_type>(this, std::forward<args_type>(args)...);
         return entries_.emplace_back(entry_type{std::move(owned_key), std::move(prepared)}).value_;
     }
     template <typename... args_type>

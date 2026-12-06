@@ -511,15 +511,104 @@ TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
     EXPECT_FALSE(scoped_limiter.decide("client-a", {.max_requests_ = 1, .window_ = seconds{10}}, 2, now).allowed());
 }
 
+namespace server_observation_access_test {
+
+struct captured_access final {
+    std::string method_{};
+    std::string path_{};
+    std::string route_pattern_{};
+    ruvia::http_status_code status_{ruvia::http_status::ok};
+    std::uint64_t bytes_sent_{0};
+    std::vector<std::pair<std::string, std::string>> attributes_{};
+};
+
+void build_access_router(std::unique_ptr<ruvia::router>& target, const ruvia::worker_ref& worker) {
+    target = std::make_unique<ruvia::router>(worker);
+    target->get("/users/:id", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        std::string body("user-");
+        body.append(c.request().param("id").value_or(""));
+        co_return c.text(std::move(body));
+    });
+    target->freeze();
+}
+
+void build_metrics_router(std::unique_ptr<ruvia::router>& target, const ruvia::worker_ref& worker) {
+    target = std::make_unique<ruvia::router>(worker);
+    target->get("/metrics", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        auto* const metrics = c.worker_services().io_metrics();
+        {
+            const ruvia::scoped_request_io_timer first(metrics, "search");
+        }
+        {
+            const ruvia::scoped_request_io_timer second(metrics, "search");
+        }
+        {
+            const ruvia::scoped_request_io_timer third(metrics, "db");
+        }
+        co_return c.text("ok");
+    });
+    target->freeze();
+}
+
+ruvia::task<void> start_access_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::vector<captured_access>& logs, std::uint16_t port) {
+    server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                            .request_stream_ = [&](ruvia::request_stream& stream) {
+        return standalone_router->dispatch(stream);
+    },
+                                                            .access_ = [&](const ruvia::access_log_record& record) noexcept {
+        try {
+            captured_access entry{
+                .method_ = std::string(record.method()),
+                .path_ = std::string(record.path()),
+                .route_pattern_ = std::string(record.route_pattern()),
+                .status_ = record.status(),
+                .bytes_sent_ = record.bytes_sent(),
+            };
+            for (const auto& attr : record.attributes()) {
+                entry.attributes_.emplace_back(std::string(attr.key_), std::string(attr.value_));
+            }
+            std::lock_guard lock(mutex);
+            logs.push_back(std::move(entry));
+        } catch (...) {
+        }
+    },
+                                                        });
+    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    co_await server->start();
+}
+
+ruvia::task<void> start_metrics_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::size_t& entry_count, std::size_t& search_count, std::size_t& db_count, std::size_t& missing_count, std::uint16_t port) {
+    server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
+                                                            .request_stream_ = [&](ruvia::request_stream& stream) {
+        return standalone_router->dispatch(stream);
+    },
+                                                            .access_ = [&](const ruvia::access_log_record& record) noexcept {
+        std::lock_guard lock(mutex);
+        entry_count = record.outbound_io().size();
+        search_count = record.outbound_io("search").count_;
+        db_count = record.outbound_io("db").count_;
+        missing_count = record.outbound_io("missing").count_;
+    },
+                                                        });
+    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    co_await server->start();
+}
+
+ruvia::task<void> shutdown_access_server(std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router) {
+    co_await server->shutdown();
+    server.reset();
+    standalone_router.reset();
+}
+
+ruvia::task<void> run_sync(std::function<void()> fn) {
+    fn();
+    co_return;
+}
+
+}  // namespace server_observation_access_test
+
 TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
-    struct captured_access final {
-        std::string method_{};
-        std::string path_{};
-        std::string route_pattern_{};
-        ruvia::http_status_code status_{ruvia::http_status::ok};
-        std::uint64_t bytes_sent_{0};
-        std::vector<std::pair<std::string, std::string>> attributes_{};
-    };
+    using server_observation_access_test::captured_access;
 
     std::mutex mutex;
     std::vector<captured_access> logs;
@@ -529,16 +618,9 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
     const auto loop = pool.loop(0);
 
     std::unique_ptr<ruvia::router> standalone_router;
-    loop.submit([&]() -> ruvia::task<void> {
-        standalone_router = std::make_unique<ruvia::router>(loop.worker());
-        standalone_router->get("/users/:id", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-            std::string body("user-");
-            body.append(c.request().param("id").value_or(""));
-            co_return c.text(std::move(body));
-        });
-        standalone_router->freeze();
-        co_return;
-    }())
+    loop.submit(server_observation_access_test::run_sync([&] {
+        server_observation_access_test::build_access_router(standalone_router, loop.worker());
+    }))
         .take_value()
         .take_value();
 
@@ -547,46 +629,13 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
     const auto endpoint = port.endpoint();
 
     std::unique_ptr<ruvia::http_server> server;
-    loop.submit([&]() -> ruvia::task<void> {
-        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
-                                                                .request_stream_ = [&](ruvia::request_stream& stream) {
-            return standalone_router->dispatch(stream);
-        },
-                                                                .access_ = [&](const ruvia::access_log_record& record) noexcept {
-            try {
-                captured_access entry{
-                    .method_ = std::string(record.method()),
-                    .path_ = std::string(record.path()),
-                    .route_pattern_ = std::string(record.route_pattern()),
-                    .status_ = record.status(),
-                    .bytes_sent_ = record.bytes_sent(),
-                };
-                for (const auto& attr : record.attributes()) {
-                    entry.attributes_.emplace_back(std::string(attr.key_), std::string(attr.value_));
-                }
-                std::lock_guard lock(mutex);
-                logs.push_back(std::move(entry));
-            } catch (...) {
-            }
-        },
-                                                            });
-        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-        co_await server->start();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(server_observation_access_test::start_access_server(loop, server, standalone_router, mutex, logs, endpoint.port())).take_value().take_value();
 
     const auto response = ruvia::test::exchange(io, endpoint, "GET /users/42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
     EXPECT_TRUE(response.ends_with("user-42"));
 
-    loop.submit([&]() -> ruvia::task<void> {
-        co_await server->shutdown();
-        server.reset();
-        standalone_router.reset();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(server_observation_access_test::shutdown_access_server(server, standalone_router)).take_value().take_value();
     pool.request_stop();
     pool.join();
 
@@ -610,24 +659,9 @@ TEST(Ruvia, access_log_records_generalized_outbound_io_metrics_by_category) {
     auto loop = pool.loop(0);
 
     std::unique_ptr<ruvia::router> standalone_router;
-    loop.submit([&]() -> ruvia::task<void> {
-        standalone_router = std::make_unique<ruvia::router>(loop.worker());
-        standalone_router->get("/metrics", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-            auto* const metrics = c.worker_services().io_metrics();
-            {
-                const ruvia::scoped_request_io_timer first(metrics, "search");
-            }
-            {
-                const ruvia::scoped_request_io_timer second(metrics, "search");
-            }
-            {
-                const ruvia::scoped_request_io_timer third(metrics, "db");
-            }
-            co_return c.text("ok");
-        });
-        standalone_router->freeze();
-        co_return;
-    }())
+    loop.submit(server_observation_access_test::run_sync([&] {
+        server_observation_access_test::build_metrics_router(standalone_router, loop.worker());
+    }))
         .take_value()
         .take_value();
 
@@ -642,35 +676,12 @@ TEST(Ruvia, access_log_records_generalized_outbound_io_metrics_by_category) {
     std::size_t missing_count = 99;
 
     std::unique_ptr<ruvia::http_server> server;
-    loop.submit([&]() -> ruvia::task<void> {
-        server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
-                                                                .request_stream_ = [&](ruvia::request_stream& stream) {
-            return standalone_router->dispatch(stream);
-        },
-                                                                .access_ = [&](const ruvia::access_log_record& record) noexcept {
-            std::lock_guard lock(mutex);
-            entry_count = record.outbound_io().size();
-            search_count = record.outbound_io("search").count_;
-            db_count = record.outbound_io("db").count_;
-            missing_count = record.outbound_io("missing").count_;
-        },
-                                                            });
-        server->listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-        co_await server->start();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(server_observation_access_test::start_metrics_server(loop, server, standalone_router, mutex, entry_count, search_count, db_count, missing_count, endpoint.port())).take_value().take_value();
 
     const auto response = ruvia::test::exchange(io, endpoint, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
 
-    loop.submit([&]() -> ruvia::task<void> {
-        co_await server->shutdown();
-        server.reset();
-        standalone_router.reset();
-    }())
-        .take_value()
-        .take_value();
+    loop.submit(server_observation_access_test::shutdown_access_server(server, standalone_router)).take_value().take_value();
     pool.request_stop();
     pool.join();
 

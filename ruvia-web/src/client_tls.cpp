@@ -299,7 +299,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
             sleep_status woken{};
             {
                 stop_group wake{options.stop_token_, running};
-                woken = co_await sleep_until(worker, deadline.deadline().value_or(std::chrono::steady_clock::time_point::max()), wake.token());
+                woken = co_await sleep_until(worker, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
             }
             check();
             if (woken == sleep_status::stop_requested && !running.stop_requested()) {

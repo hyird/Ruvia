@@ -139,7 +139,7 @@ task<void> observe_task_result_construction() {
     }
 }
 
-TEST(Ruvia, TaskResultConstructionAndExtractionPreserveExceptions) {
+TEST(Ruvia, task_result_construction_and_extraction_preserve_exceptions) {
     event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
     auto root = loop.submit(observe_task_result_construction()).take_value();
@@ -150,7 +150,7 @@ TEST(Ruvia, TaskResultConstructionAndExtractionPreserveExceptions) {
     std::move(root).take_value();
 }
 
-TEST(Ruvia, WorkerRootThrowingExtractionReleasesCompletedResult) {
+TEST(Ruvia, worker_root_throwing_extraction_releases_completed_result) {
     task_result_source source;
     std::exception_ptr reported;
     asio::io_context context;
@@ -208,7 +208,7 @@ task<root_assignment_result> make_root_assignment_result(root_assignment_result 
     co_return std::move(value);
 }
 
-TEST(Ruvia, WorkerRootMoveAssignmentCapturesSourceBeforeRetiringOldResult) {
+TEST(Ruvia, worker_root_move_assignment_captures_source_before_retiring_old_result) {
     ruvia::move_only_function<void()> retirement;
     event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
@@ -234,7 +234,7 @@ TEST(Ruvia, WorkerRootMoveAssignmentCapturesSourceBeforeRetiringOldResult) {
     EXPECT_EQ(std::move(source).take_value().value_, 99);
 }
 
-TEST(Ruvia, WorkerRootMoveAssignmentCanTakeSourceOwnedByOldResult) {
+TEST(Ruvia, worker_root_move_assignment_can_take_source_owned_by_old_result) {
     for (const bool fail : {false, true}) {
         SCOPED_TRACE(fail);
         ruvia::move_only_function<void()> retirement;
@@ -283,7 +283,7 @@ task<int> resume_root_after_stop(const worker_ref& worker, std::promise<std::cor
     co_return 42;
 }
 
-TEST(Ruvia, WorkerRuntimeStopAdmissionWaitsForStartedRootResumption) {
+TEST(Ruvia, worker_runtime_stop_admission_waits_for_started_root_resumption) {
     std::promise<std::coroutine_handle<>> suspended;
     auto continuation = suspended.get_future();
     worker_runtime runtime({.queue_capacity_ = 1});
@@ -309,7 +309,7 @@ TEST(Ruvia, WorkerRuntimeStopAdmissionWaitsForStartedRootResumption) {
     EXPECT_EQ(std::move(root).take_value(), 42);
 }
 
-TEST(Ruvia, WorkerPoolDrainsStartedRootResumptionAfterAdmissionCloses) {
+TEST(Ruvia, worker_pool_drains_started_root_resumption_after_admission_closes) {
     std::promise<std::coroutine_handle<>> suspended;
     auto continuation = suspended.get_future();
     event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
@@ -337,7 +337,7 @@ task<root_assignment_result> signal_root_result(worker_signal& signal, bool& sta
     co_return root_assignment_result(42, &retirement);
 }
 
-TEST(Ruvia, WorkerAttachmentRetiresAbandonedRootResultBeforeClosingCleanupAdmission) {
+TEST(Ruvia, worker_attachment_retires_abandoned_root_result_before_closing_cleanup_admission) {
     asio::io_context context;
     const auto failure = std::make_exception_ptr(std::runtime_error("abandoned result cleanup failed"));
     std::exception_ptr reported;
@@ -2835,131 +2835,131 @@ bool test_root_tasks_join_nested_scopes_during_stop() {
 
 }  // namespace ruvia::test::runtime_worker_tests
 
-TEST(Ruvia, WorkerPostBorrowAndRejectedCallableOwnership) {
+TEST(Ruvia, worker_post_borrow_and_rejected_callable_ownership) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_event_loop_post_borrow_and_rejected_callable_ownership());
 }
-TEST(Ruvia, WorkerPostProtectsReentrantInlineMove) {
+TEST(Ruvia, worker_post_protects_reentrant_inline_move) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_event_loop_post_protects_reentrant_inline_move());
 }
-TEST(Ruvia, WorkerPostProtectsReentrantHeapCopy) {
+TEST(Ruvia, worker_post_protects_reentrant_heap_copy) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_event_loop_post_protects_reentrant_heap_copy());
 }
-TEST(Ruvia, WorkerRefCallableLifetime) {
+TEST(Ruvia, worker_ref_callable_lifetime) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_ref_callable_lifetime());
 }
-TEST(Ruvia, WorkerPostFactoryKeepsEndpointThroughOwnerRetirement) {
+TEST(Ruvia, worker_post_factory_keeps_endpoint_through_owner_retirement) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_post_factory_keeps_endpoint_through_owner_retirement());
 }
-TEST(Ruvia, WorkerPostFactoryExceptionReleasesAdmission) {
+TEST(Ruvia, worker_post_factory_exception_releases_admission) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_post_factory_exception_releases_admission());
 }
-TEST(Ruvia, WorkerPostFactoryCloseDrainsAdmittedCallback) {
+TEST(Ruvia, worker_post_factory_close_drains_admitted_callback) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_post_factory_close_drains_admitted_callback());
 }
-TEST(Ruvia, WorkerPostOutcomeInvariantsAndEmptyCallbacks) {
+TEST(Ruvia, worker_post_outcome_invariants_and_empty_callbacks) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_post_outcome_invariants_and_empty_callbacks());
 }
-TEST(Ruvia, WorkerAttachmentEscapedRefDetachesOnRetirement) {
+TEST(Ruvia, worker_attachment_escaped_ref_detaches_on_retirement) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_attachment_escaped_worker_detaches_on_retirement());
 }
-TEST(Ruvia, WorkerQueueCallableDestructionCanInspectWorker) {
+TEST(Ruvia, worker_queue_callable_destruction_can_inspect_worker) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_queue_callable_destruction_can_inspect_worker());
 }
-TEST(Ruvia, WorkerSignalIsWorkerAffine) {
+TEST(Ruvia, worker_signal_is_worker_affine) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_signal_is_worker_affine());
 }
-TEST(Ruvia, WorkerSignalPendingLatchSurvivesDiscardAndWake) {
+TEST(Ruvia, worker_signal_pending_latch_survives_discard_and_wake) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_signal_pending_latch_survives_cold_wait_discard_and_scheduled_wake());
 }
-TEST(Ruvia, WorkerCompletedSignalWaitReleasesOwner) {
+TEST(Ruvia, worker_completed_signal_wait_releases_owner) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_completed_signal_wait_releases_owner());
 }
-TEST(Ruvia, WorkerSignalHasNoWaiterLimit) {
+TEST(Ruvia, worker_signal_has_no_waiter_limit) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_signal_has_no_arbitrary_waiter_limit());
 }
-TEST(Ruvia, WorkerSignalRechecksColdWaitAffinity) {
+TEST(Ruvia, worker_signal_rechecks_cold_wait_affinity) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_signal_rechecks_affinity_when_cold_wait_starts());
 }
-TEST(Ruvia, WorkerDispatchAndAffinity) {
+TEST(Ruvia, worker_dispatch_and_affinity) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_dispatch_and_affinity());
 }
-TEST(Ruvia, WorkerBoundedQueue) {
+TEST(Ruvia, worker_bounded_queue) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_bounded_queue());
 }
-TEST(Ruvia, WorkerCancellationWithFullQueue) {
+TEST(Ruvia, worker_cancellation_with_full_queue) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_cancellation_reaches_worker_with_saturated_or_closed_queue(false));
 }
-TEST(Ruvia, WorkerCancellationWithClosedQueue) {
+TEST(Ruvia, worker_cancellation_with_closed_queue) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_cancellation_reaches_worker_with_saturated_or_closed_queue(true));
 }
-TEST(Ruvia, WorkerQueuedCancellationAfterOwnerRetirement) {
+TEST(Ruvia, worker_queued_cancellation_after_owner_retirement) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_queued_cancellation_releases_queue_after_owner_retirement());
 }
-TEST(Ruvia, WorkerCancellationAfterEndpointDetach) {
+TEST(Ruvia, worker_cancellation_after_endpoint_detach) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_cancellation_after_endpoint_detach_does_not_touch_retired_owner());
 }
-TEST(Ruvia, WorkerExternalEventLoopAttachment) {
+TEST(Ruvia, worker_external_event_loop_attachment) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_external_event_loop_attachment());
 }
-TEST(Ruvia, WorkerAttachmentRunFailureRetiresThroughAsyncCleanup) {
+TEST(Ruvia, worker_attachment_run_failure_retires_through_async_cleanup) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_attachment_run_failure_retires_through_async_cleanup());
 }
-TEST(Ruvia, WorkerAbandonedAttachmentFailureRetiresNativeRun) {
+TEST(Ruvia, worker_abandoned_attachment_failure_retires_native_run) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_abandoned_attachment_root_failure_retires(false));
 }
-TEST(Ruvia, WorkerAbandonedAttachmentFailureRetiresAttachmentRun) {
+TEST(Ruvia, worker_abandoned_attachment_failure_retires_attachment_run) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_abandoned_attachment_root_failure_retires(true));
 }
-TEST(Ruvia, WorkerPoolReportedFailureStopsEveryLoopAndJoinRethrows) {
+TEST(Ruvia, worker_pool_reported_failure_stops_every_loop_and_join_rethrows) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_pool_reported_failure_stops_every_loop_and_join_rethrows());
 }
-TEST(Ruvia, WorkerPoolFailureHandoffDuringDestructorReport) {
+TEST(Ruvia, worker_pool_failure_handoff_during_destructor_report) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_pool_failure_handoff_during_destructor_report());
 }
-TEST(Ruvia, WorkerPoolReportsDistinctFailureFromAnotherLoop) {
+TEST(Ruvia, worker_pool_reports_distinct_failure_from_another_loop) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_pool_reports_distinct_failure_from_another_loop());
 }
-TEST(Ruvia, WorkerRunReportsFailureAfterDeliveredOne) {
+TEST(Ruvia, worker_run_reports_failure_after_delivered_one) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_worker_run_reports_failure_after_delivered_one());
 }
-TEST(Ruvia, WorkerPoolFailureReportWorksAfterQueueClosure) {
+TEST(Ruvia, worker_pool_failure_report_works_after_queue_closure) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_pool_failure_report_works_after_queue_closure());
 }
-TEST(Ruvia, WorkerAttachmentReportFailurePreservesNativeRunOwnership) {
+TEST(Ruvia, worker_attachment_report_failure_preserves_native_run_ownership) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_attachment_report_failure_keeps_native_run_ownership());
 }
-TEST(Ruvia, WorkerAttachmentOnlyReportsUnconsumedRootFailures) {
+TEST(Ruvia, worker_attachment_only_reports_unconsumed_root_failures) {
     using namespace ruvia::test::runtime_worker_tests;
     asio::io_context context;
     int reports = 0;
@@ -2998,7 +2998,7 @@ TEST(Ruvia, WorkerAttachmentOnlyReportsUnconsumedRootFailures) {
     EXPECT_FALSE(attachment.valid());
 }
 
-TEST(Ruvia, WorkerAttachmentFailureReceiverSurvivesReentrantOwnerDestructionAndThrow) {
+TEST(Ruvia, worker_attachment_failure_receiver_survives_reentrant_owner_destruction_and_throw) {
     using namespace ruvia::test::runtime_worker_tests;
     asio::io_context context;
     std::optional<ruvia::event_loop_attachment> attachment;
@@ -3048,11 +3048,11 @@ TEST(Ruvia, WorkerAttachmentFailureReceiverSurvivesReentrantOwnerDestructionAndT
     EXPECT_TRUE(observed.expired());
 }
 
-TEST(Ruvia, WorkerExternalAttachmentRetainsStateUntilCleanup) {
+TEST(Ruvia, worker_external_attachment_retains_state_until_cleanup) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_external_attachment_retains_state_until_context_cleanup());
 }
-TEST(Ruvia, WorkerAttachmentCanReattachBeforePreviousRunReturns) {
+TEST(Ruvia, worker_attachment_can_reattach_before_previous_run_returns) {
     using namespace ruvia::test::runtime_worker_tests;
     asio::io_context context;
     ruvia::event_loop_attachment first(context, {.blocking_pool_ = nullptr});
@@ -3099,51 +3099,51 @@ TEST(Ruvia, WorkerAttachmentCanReattachBeforePreviousRunReturns) {
     EXPECT_TRUE(timer_expired);
     EXPECT_FALSE(replacement->valid());
 }
-TEST(Ruvia, WorkerExternalAttachmentHandlesContextDestruction) {
+TEST(Ruvia, worker_external_attachment_handles_context_destruction) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_external_attachment_handles_context_destruction());
 }
-TEST(Ruvia, WorkerStoppedAttachmentQueuedPostHandlesContextDestruction) {
+TEST(Ruvia, worker_stopped_attachment_queued_post_handles_context_destruction) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stopped_attachment_with_queued_post_handles_context_destruction());
 }
-TEST(Ruvia, WorkerFailurePropagation) {
+TEST(Ruvia, worker_failure_propagation) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_failure_propagation());
 }
-TEST(Ruvia, WorkerJoinBeforeStartDrainsOnOwners) {
+TEST(Ruvia, worker_join_before_start_drains_on_owners) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_join_before_start_drains_on_owners());
 }
-TEST(Ruvia, WorkerStopBeforeStartPropagatesFailure) {
+TEST(Ruvia, worker_stop_before_start_propagates_failure) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stop_before_start_propagates_failure());
 }
-TEST(Ruvia, WorkerJoinRejectsPoolWorker) {
+TEST(Ruvia, worker_join_rejects_pool_worker) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_join_rejects_pool_worker());
 }
-TEST(Ruvia, WorkerExecutorFailureDrainsShutdownOnOwners) {
+TEST(Ruvia, worker_executor_failure_drains_shutdown_on_owners) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_executor_failure_drains_shutdown_on_owners());
 }
-TEST(Ruvia, WorkerEscapedRefDetaches) {
+TEST(Ruvia, worker_escaped_ref_detaches) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_escaped_worker_ref_becomes_detached_endpoint());
 }
-TEST(Ruvia, WorkerAbandonedRootTaskCompletesWhenQueueDrainFails) {
+TEST(Ruvia, worker_abandoned_root_task_completes_when_queue_drain_fails) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_abandoned_root_task_completes_when_queue_drain_fails());
 }
-TEST(Ruvia, WorkerStopCallbackFailureReachesJoin) {
+TEST(Ruvia, worker_stop_callback_failure_reaches_join) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stop_callback_failure_reaches_join());
 }
-TEST(Ruvia, WorkerStopCallbackFactoryFailureKeepsOtherCallbacksRunning) {
+TEST(Ruvia, worker_stop_callback_factory_failure_keeps_other_callbacks_running) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stop_callback_factory_failure_does_not_skip_other_callbacks());
 }
-TEST(Ruvia, WorkerStopCallbackRejectsEmptyTaskWithoutSkippingCleanup) {
+TEST(Ruvia, worker_stop_callback_rejects_empty_task_without_skipping_cleanup) {
     using namespace ruvia::test::runtime_worker_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 4});
     const auto loop = loops.loop(0);
@@ -3168,69 +3168,69 @@ TEST(Ruvia, WorkerStopCallbackRejectsEmptyTaskWithoutSkippingCleanup) {
     EXPECT_TRUE(cleaned_up);
 }
 
-TEST(Ruvia, WorkerAsyncStopCallbacksStartTogetherAndKeepCapturesAlive) {
+TEST(Ruvia, worker_async_stop_callbacks_start_together_and_keep_captures_alive) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_async_stop_callbacks_start_together_and_keep_captures_alive());
 }
-TEST(Ruvia, WorkerResetStopRegistrationCancelsDeferredUnstartedCallback) {
+TEST(Ruvia, worker_reset_stop_registration_cancels_deferred_unstarted_callback) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_reset_stop_registration_cancels_deferred_unstarted_callback());
 }
-TEST(Ruvia, WorkerDestroyedStopRegistrationCancelsDeferredCallback) {
+TEST(Ruvia, worker_destroyed_stop_registration_cancels_deferred_callback) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_stop_registration_cancels_deferred_callback(true));
 }
-TEST(Ruvia, WorkerOverwrittenStopRegistrationCancelsDeferredCallback) {
+TEST(Ruvia, worker_overwritten_stop_registration_cancels_deferred_callback) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_stop_registration_cancels_deferred_callback(false));
 }
-TEST(Ruvia, WorkerMovedStopRegistrationPreservesIncomingCallback) {
+TEST(Ruvia, worker_moved_stop_registration_preserves_incoming_callback) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_move_stop_registration_preserves_incoming_callback());
 }
-TEST(Ruvia, WorkerStopRegistrationReentrantRetirementPreservesReplacement) {
+TEST(Ruvia, worker_stop_registration_reentrant_retirement_preserves_replacement) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stop_registration_reentrant_retirement_preserves_replacement());
 }
-TEST(Ruvia, WorkerDestroyedStopRegistrationKeepsStartedCallbackAlive) {
+TEST(Ruvia, worker_destroyed_stop_registration_keeps_started_callback_alive) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(true, false));
 }
-TEST(Ruvia, WorkerOverwrittenStopRegistrationKeepsStartedCallbackAlive) {
+TEST(Ruvia, worker_overwritten_stop_registration_keeps_started_callback_alive) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(false, false));
 }
-TEST(Ruvia, WorkerDestroyedStopRegistrationPreservesStartedCallbackFailure) {
+TEST(Ruvia, worker_destroyed_stop_registration_preserves_started_callback_failure) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(true, true));
 }
-TEST(Ruvia, WorkerOverwrittenStopRegistrationPreservesStartedCallbackFailure) {
+TEST(Ruvia, worker_overwritten_stop_registration_preserves_started_callback_failure) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(false, true));
 }
-TEST(Ruvia, WorkerStopRegistrationMoveCanStopAttachment) {
+TEST(Ruvia, worker_stop_registration_move_can_stop_attachment) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_stop_registration_move_can_stop_attachment());
 }
-TEST(Ruvia, WorkerRootTasksJoinNestedScopesDuringStop) {
+TEST(Ruvia, worker_root_tasks_join_nested_scopes_during_stop) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_root_tasks_join_nested_scopes_during_stop());
 }
-TEST(Ruvia, WorkerRootResultMovesAreReentrantAndPreserveOwner) {
+TEST(Ruvia, worker_root_result_moves_are_reentrant_and_preserve_owner) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_root_task_result_moves_outside_lock_and_preserves_reentrant_owner());
 }
-TEST(Ruvia, WorkerRootResultOwnsHeapStoragePastPoolRetirement) {
+TEST(Ruvia, worker_root_result_owns_heap_storage_past_pool_retirement) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_root_task_result_owns_heap_storage_past_pool_retirement());
 }
-TEST(Ruvia, WorkerRootTaskDeliversConstResult) {
+TEST(Ruvia, worker_root_task_delivers_const_result) {
     using namespace ruvia::test::runtime_worker_tests;
     EXPECT_TRUE(test_root_task_delivers_const_result());
 }
 
 #if defined(_WIN32)
-TEST(Ruvia, WorkerNativeThreadWaitDoesNotWaitForRunningOrColdCleanup) {
+TEST(Ruvia, worker_native_thread_wait_does_not_wait_for_running_or_cold_cleanup) {
     ruvia::event_loop_pool pool({.loop_count_ = 1});
     pool.start();
     const auto caller = pool.loop(0);
@@ -3351,7 +3351,7 @@ private:
 
 }  // namespace ruvia::test::runtime_worker_lifecycle_tests
 
-TEST(Ruvia, WorkerAttachmentConcurrentRetirementAndCurrentLookup) {
+TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
     asio::io_context reader_io;
     ruvia::event_loop_attachment reader_attachment(reader_io, {.queue_capacity_ = 8});
     const auto reader_loop = reader_attachment.loop();
@@ -3394,7 +3394,7 @@ TEST(Ruvia, WorkerAttachmentConcurrentRetirementAndCurrentLookup) {
     EXPECT_TRUE(lookup_ok.load(std::memory_order_acquire));
 }
 
-TEST(Ruvia, ClientLifecycleConnectFailureConcurrentlyWithRequestClose) {
+TEST(Ruvia, client_lifecycle_connect_failure_concurrently_with_request_close) {
     using ruvia::test::runtime_worker_lifecycle_tests::lifecycle_mock_owner;
     using ruvia::test::runtime_worker_lifecycle_tests::trigger_close_while_connecting;
 
@@ -3416,4 +3416,50 @@ TEST(Ruvia, ClientLifecycleConnectFailureConcurrentlyWithRequestClose) {
 
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, event_loop_pool_retires_abandoned_root_cleanup_before_join_returns) {
+    struct deferred_cleanup_guard final {
+        ruvia::event_loop loop_;
+        std::atomic<bool>* cleanup_ran_;
+        bool armed_{true};
+
+        deferred_cleanup_guard(ruvia::event_loop loop, std::atomic<bool>& cleanup_ran) noexcept :
+            loop_(std::move(loop)),
+            cleanup_ran_(&cleanup_ran) {}
+        deferred_cleanup_guard(deferred_cleanup_guard&& other) noexcept :
+            loop_(std::move(other.loop_)),
+            cleanup_ran_(other.cleanup_ran_),
+            armed_(std::exchange(other.armed_, false)) {}
+        deferred_cleanup_guard& operator=(deferred_cleanup_guard&&) = delete;
+        ~deferred_cleanup_guard() {
+            if (armed_) {
+                EXPECT_TRUE(loop_.defer_cleanup([ran = cleanup_ran_] {
+                    ran->store(true, std::memory_order_release);
+                }));
+            }
+        }
+    };
+
+    const auto make_result = [](ruvia::event_loop loop, std::atomic<bool>& ran, std::promise<void>& started) -> ruvia::task<deferred_cleanup_guard> {
+        started.set_value();
+        const auto worker = loop.worker();
+        (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10));
+        co_return deferred_cleanup_guard(std::move(loop), ran);
+    };
+
+    std::atomic<bool> cleanup_ran{false};
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    {
+        const auto loop = pool.loop(0);
+        auto abandoned = loop.submit(make_result(loop, cleanup_ran, started)).take_value();
+        (void)abandoned;
+        pool.start();
+        started_future.get();
+    }
+    pool.request_stop();
+    pool.join();
+    EXPECT_TRUE(cleanup_ran.load(std::memory_order_acquire));
 }

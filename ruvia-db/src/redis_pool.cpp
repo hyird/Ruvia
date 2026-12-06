@@ -56,7 +56,7 @@ void encode_and_release_redis_source(std::string& write_buffer, std::vector<redi
         if (wire.empty()) {
             throw std::invalid_argument("redis command must not be empty");
         }
-        if (wire.size() > std::numeric_limits<std::size_t>::max() - serialized_bytes) {
+        if (wire.size() > (std::numeric_limits<std::size_t>::max)() - serialized_bytes) {
             throw std::length_error("redis RESP request is too large");
         }
         serialized_bytes += wire.size();
@@ -679,6 +679,7 @@ void redis_pool::release_slot(std::size_t slot) noexcept {
             head.failure_ = std::current_exception();
             head.phase_ = shared_phase::settled;
             settle_shared_member(head, shared_event::failed);
+            dispatch_shareable();
             return;
         }
     }

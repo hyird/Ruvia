@@ -33,7 +33,7 @@ public:
     explicit environment(const ruvia::env* dotenv = nullptr) noexcept :
         dotenv_(dotenv) {}
 
-    std::optional<std::string_view> get(std::string_view name) const {
+    [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const {
         const std::string key(name);
         if (const auto* value = std::getenv(key.c_str())) {
             return std::string_view(value);
@@ -43,7 +43,7 @@ public:
 
     template <typename value_type>
         requires std::is_arithmetic_v<value_type>
-    std::optional<value_type> get(std::string_view name) const {
+    [[nodiscard]] std::optional<value_type> get(std::string_view name) const {
         const auto text = get(name);
         if (!text) {
             return std::nullopt;
@@ -66,7 +66,7 @@ public:
     }
 
     // A file setting; an absent or empty value selects none.
-    std::optional<std::filesystem::path> path(std::string_view name) const {
+    [[nodiscard]] std::optional<std::filesystem::path> path(std::string_view name) const {
         const auto text = get(name);
         if (!text || text->empty()) {
             return std::nullopt;
@@ -83,7 +83,7 @@ private:
 // explicitly selected for a trusted local server. RUVIA_DB_CA selects a CA;
 // RUVIA_DB_CERT/KEY supply a client identity; RUVIA_DB_SERVER_NAME overrides
 // the verified name for drivers that support it. An unset CA uses system trust.
-inline ruvia::client_tls_config backend_tls(std::string_view prefix, const environment& env = environment{}) {
+[[nodiscard]] inline ruvia::client_tls_config backend_tls(std::string_view prefix, const environment& env = environment{}) {
     const std::string base(prefix);
     ruvia::client_tls_config config{
         .mode_ = env.get<bool>(base + "_TLS").value_or(true) ? ruvia::client_tls_mode::verify_identity : ruvia::client_tls_mode::disabled,
@@ -111,7 +111,7 @@ inline void assign_setting(std::string& target, const environment& env, std::str
 }
 
 #ifdef RUVIA_ENABLE_DATABASE
-inline ruvia::db_config database_config(const environment& env, ruvia::db_driver driver) {
+[[nodiscard]] inline ruvia::db_config database_config(const environment& env, ruvia::db_driver driver) {
     ruvia::db_config config{.driver_ = driver};
     assign_setting(config.host_, env, "RUVIA_DB_HOST");
     assign_setting(config.username_, env, "RUVIA_DB_USER");
@@ -131,7 +131,7 @@ inline ruvia::db_config database_config(const environment& env, ruvia::db_driver
 #endif
 
 #ifdef RUVIA_ENABLE_REDIS
-inline ruvia::redis_config redis_config(const environment& env, std::string_view prefix = "RUVIA_REDIS") {
+[[nodiscard]] inline ruvia::redis_config redis_config(const environment& env, std::string_view prefix = "RUVIA_REDIS") {
     const std::string base(prefix);
     ruvia::redis_config config;
     assign_setting(config.host_, env, base + "_HOST");

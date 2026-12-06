@@ -76,11 +76,11 @@ private:
 
 [[nodiscard]] std::size_t resolve_queue_capacity(std::size_t requested, std::size_t thread_count) {
     constexpr std::size_t default_per_thread_capacity = 64;
-    if (requested == 0 && thread_count > std::numeric_limits<std::size_t>::max() / default_per_thread_capacity) {
+    if (requested == 0 && thread_count > (std::numeric_limits<std::size_t>::max)() / default_per_thread_capacity) {
         throw std::invalid_argument("blocking pool storage capacity is out of range");
     }
     const auto capacity = requested != 0 ? requested : thread_count * default_per_thread_capacity;
-    if (thread_count > std::numeric_limits<std::size_t>::max() - capacity) {
+    if (thread_count > (std::numeric_limits<std::size_t>::max)() - capacity) {
         throw std::invalid_argument("blocking pool storage capacity is out of range");
     }
     return capacity;
@@ -185,12 +185,14 @@ struct blocking_pool::impl_type final {
 
     void run(std::size_t index) noexcept {
         struct current_pool_guard final {
-            const void* previous_;
             explicit current_pool_guard(const impl_type* pool) noexcept :
                 previous_(std::exchange(g_current_blocking_pool, pool)) {}
+            current_pool_guard(const current_pool_guard&) = delete;
+            current_pool_guard& operator=(const current_pool_guard&) = delete;
             ~current_pool_guard() {
                 g_current_blocking_pool = previous_;
             }
+            const void* previous_;
         } current_guard(this);
         std::unique_lock lock(mutex_);
         for (;;) {
@@ -292,9 +294,11 @@ struct blocking_pool::impl_type final {
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
         struct joining_guard final {
-            impl_type& owner_;
-            std::vector<detail::runtime_thread>& threads_;
-            bool active_{false};
+            explicit joining_guard(impl_type& owner, std::vector<detail::runtime_thread>& threads) noexcept :
+                owner_(owner),
+                threads_(threads) {}
+            joining_guard(const joining_guard&) = delete;
+            joining_guard& operator=(const joining_guard&) = delete;
             ~joining_guard() {
                 if (!active_) {
                     return;
@@ -306,6 +310,9 @@ struct blocking_pool::impl_type final {
                     owner_.condition_.notify_all();
                 }
             }
+            impl_type& owner_;
+            std::vector<detail::runtime_thread>& threads_;
+            bool active_{false};
         } guard{*this, joining_threads};
         {
             std::unique_lock lock(mutex_);

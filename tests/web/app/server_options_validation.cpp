@@ -412,18 +412,37 @@ TEST(Ruvia, app_callbacks_treat_null_function_targets_as_empty) {
 }
 
 TEST(Ruvia, noexcept_app_callback_retires_owner_before_target_destruction) {
+    struct retire_probe final {
+        int* destroyed_;
+        bool* owner_was_empty_;
+        ruvia::access_log_callback* callback_;
+        bool armed_{true};
+
+        retire_probe(int& destroyed, bool& owner_was_empty, ruvia::access_log_callback& target) noexcept :
+            destroyed_(&destroyed),
+            owner_was_empty_(&owner_was_empty),
+            callback_(&target) {}
+        retire_probe(retire_probe&& other) noexcept :
+            destroyed_(other.destroyed_),
+            owner_was_empty_(other.owner_was_empty_),
+            callback_(other.callback_),
+            armed_(std::exchange(other.armed_, false)) {}
+        ~retire_probe() noexcept {
+            if (armed_) {
+                ++*destroyed_;
+                *owner_was_empty_ = !*callback_;
+                if (*owner_was_empty_) {
+                    *callback_ = nullptr;
+                }
+            }
+        }
+    };
     int destroyed = 0;
     bool owner_was_empty = false;
     ruvia::access_log_callback callback;
-    const auto release = [&](int* value) noexcept {
-        ++destroyed;
-        owner_was_empty = !callback;
-        if (owner_was_empty) {
-            callback = nullptr;
-        }
-        delete value;
+    callback = [guard = retire_probe(destroyed, owner_was_empty, callback)](const ruvia::access_log_record&) noexcept {
+        (void)guard;
     };
-    callback = [guard = std::unique_ptr<int, decltype(release)>(new int{0}, release)](const ruvia::access_log_record&) noexcept {};
     callback = nullptr;
     EXPECT_TRUE(!callback);
     EXPECT_TRUE(owner_was_empty);
@@ -839,7 +858,7 @@ TEST(Ruvia, app_wide_route_declarations_are_rejected_instead_of_ignored) {
 
 }  // namespace route_middleware_config_test
 
-namespace ocsp_test {
+namespace {
 
 using namespace std::chrono_literals;
 using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
@@ -996,10 +1015,9 @@ void expect_status(SSL* ssl, const issued_identity& identity, const std::vector<
     EXPECT_EQ(status, V_OCSP_CERTSTATUS_GOOD);
 }
 
-}  // namespace ocsp_test
+}  // namespace
 
 TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs) {
-    using namespace ocsp_test;
     ruvia::test::tls_identity issuer("ocsp-issuer-ca");
     issued_identity primary(issuer, "primary", 1), exact(issuer, "exact", 2), wildcard(issuer, "wildcard", 3), local(issuer, "local", 4);
     issued_identity renewed_primary(issuer, "renewed-primary", 5), renewed_exact(issuer, "renewed-exact", 6);

@@ -71,7 +71,7 @@ struct channel_state final {
         if (capacity == 0) {
             throw std::invalid_argument("channel capacity must be nonzero");
         }
-        if (capacity == std::numeric_limits<std::size_t>::max()) {
+        if (capacity == (std::numeric_limits<std::size_t>::max)()) {
             throw std::length_error("channel capacity is too large");
         }
         return capacity + 1;
@@ -680,6 +680,12 @@ public:
         receive_operation& operator=(const receive_operation&) = delete;
         receive_operation& operator=(receive_operation&&) = delete;
         void operator&() const = delete;
+
+        ~receive_operation() {
+            if (auto unconsumed = wait_.detach_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
+                typename state_type::node_guard guard(wait_.state(), unconsumed->value());
+            }
+        }
 
         [[nodiscard]] bool await_ready() {
             wait_.start("channel receive must run on its bound worker");

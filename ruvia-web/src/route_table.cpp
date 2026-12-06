@@ -980,6 +980,7 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
 }
 
 task<http_response> detail::route_table::respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services, http_error_handler_ref error_handler) const {
+    detail::rethrow_if_inbound_request_cancellation(exception, services);
     if (error_handler == nullptr) {
         auto answer = make_default_exception_response(exception);
         if (answer.unexpected_) {
@@ -1033,6 +1034,7 @@ task<http_response> detail::route_table::respond_exception(context& context_valu
 }
 
 task<http_response> detail::route_table::respond_exception(context& context_value, std::exception_ptr exception, http_error_handler_ref error_handler) const {
+    detail::rethrow_if_inbound_request_cancellation(exception, detail::context_access::services(context_value));
     const auto error_info = classify_exception(exception);
     detail::context_access::set_error(context_value, exception);
     report_unexpected_failure(error_info, exception, error_handler);

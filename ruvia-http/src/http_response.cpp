@@ -20,6 +20,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
+#include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia {
@@ -288,8 +289,7 @@ void http_response::apply_encoded_representation(std::string_view content_encodi
     // entity-tag cannot be weakened unambiguously and is dropped (nginx gzip
     // filter, Pingora weaken_or_clear_etag).
     const auto current_etag = detail::http_response_header_state_access::known_header_value(headers_, detail::response_header_etag);
-    const auto etag_opaque = detail::http_trim_weak_etag_prefix(current_etag);
-    const bool etag_well_formed = etag_opaque.size() >= 2 && etag_opaque.front() == '"' && etag_opaque.back() == '"';
+    const bool etag_well_formed = is_valid_http_entity_tag(current_etag);
     http_response_headers::descriptor_stage update(headers_);
     update.stage("Content-Encoding", content_encoding, detail::response_header_content_encoding);
     if (etag_well_formed && !detail::http_is_weak_etag(current_etag)) {

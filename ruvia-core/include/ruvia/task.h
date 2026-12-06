@@ -488,10 +488,14 @@ private:
         }
         task_.prepare_direct_completion();
         struct complete_guard final {
-            task_awaiter& awaiter_;
+            explicit complete_guard(task_awaiter& awaiter) noexcept :
+                awaiter_(awaiter) {}
+            complete_guard(const complete_guard&) = delete;
+            complete_guard& operator=(const complete_guard&) = delete;
             ~complete_guard() {
                 awaiter_.task_.finish_direct_completion();
             }
+            task_awaiter& awaiter_;
         } complete_value{*this};
         return task_.coroutine().promise().result();
     }

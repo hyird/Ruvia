@@ -38,7 +38,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_runtime.h"
 
-namespace stop_token_test {
+namespace {
 
 struct callback_retirement_state final {
     ruvia::stop_registration* registration_;
@@ -103,7 +103,7 @@ private:
     std::unique_ptr<callback_payload> payload_;
 };
 
-}  // namespace stop_token_test
+}  // namespace
 
 TEST(Ruvia, stop_registration_self_reset_retires_each_callback_target_once) {
     ruvia::stop_source source;
@@ -114,8 +114,8 @@ TEST(Ruvia, stop_registration_self_reset_retires_each_callback_target_once) {
     EXPECT_TRUE(valid_fn != nullptr);
     EXPECT_TRUE(nullptr != valid_fn);
     ruvia::stop_registration registration;
-    stop_token_test::callback_retirement_state state{&registration};
-    source.token().register_callback(registration, stop_token_test::reset_registration_when_source_retires(state));
+    callback_retirement_state state{&registration};
+    source.token().register_callback(registration, reset_registration_when_source_retires(state));
     state.mark_next_move_ = true;
     source.request_stop();
     const bool unregistered = !registration.registered();
@@ -1236,7 +1236,7 @@ TEST(Ruvia, storage_survives_its_allocating_thread) {
     EXPECT_TRUE(preserved_after_growth);
 }
 
-namespace ruvia::test::asio_task_tests {
+namespace stop_token_asio_task_tests {
 
 struct alignas(4096) aligned_result final {
     explicit aligned_result(int value) :
@@ -1309,9 +1309,9 @@ struct counting_allocator {
     std::size_t* allocations_;
 };
 
-}  // namespace ruvia::test::asio_task_tests
+}  // namespace stop_token_asio_task_tests
 
-TEST(Ruvia, AsioTaskLifecycle) {
+TEST(Ruvia, asio_task_lifecycle) {
     {
         ruvia::asio_completion<void> ok_void(std::error_code{});
         ruvia::asio_completion<void> err_void(std::make_error_code(std::errc::invalid_argument));
@@ -1332,9 +1332,9 @@ TEST(Ruvia, AsioTaskLifecycle) {
     const auto worker_value = loop.worker();
     bool void_completed = false;
 
-    auto value = loop.submit(ruvia::test::asio_task_tests::make_value(worker_value, std::make_unique<ruvia::test::asio_task_tests::aligned_result>(42))).take_value();
-    auto no_value = loop.submit(ruvia::test::asio_task_tests::complete_void(worker_value, void_completed)).take_value();
-    auto failure = loop.submit(ruvia::test::asio_task_tests::fail()).take_value();
+    auto value = loop.submit(stop_token_asio_task_tests::make_value(worker_value, std::make_unique<stop_token_asio_task_tests::aligned_result>(42))).take_value();
+    auto no_value = loop.submit(stop_token_asio_task_tests::complete_void(worker_value, void_completed)).take_value();
+    auto failure = loop.submit(stop_token_asio_task_tests::fail()).take_value();
     std::promise<bool> same_loop_get_rejected;
     auto same_loop_get_result = same_loop_get_rejected.get_future();
     const auto probe_posted = loop.worker().post([&] {
@@ -1349,7 +1349,7 @@ TEST(Ruvia, AsioTaskLifecycle) {
 
     loops.start();
     bool valid = false;
-    std::optional<ruvia::test::asio_task_tests::aligned_result> result_value;
+    std::optional<stop_token_asio_task_tests::aligned_result> result_value;
     try {
         const auto same_loop_guard_held = same_loop_get_result.get();
         result_value.emplace(std::move(value).take_value());
@@ -1370,10 +1370,10 @@ TEST(Ruvia, AsioTaskLifecycle) {
     EXPECT_TRUE(valid);
 }
 
-TEST(Ruvia, AsioTaskAbandonedFailureReachesJoin) {
+TEST(Ruvia, asio_task_abandoned_failure_reaches_join) {
     ruvia::event_loop_pool abandoned_pool({.loop_count_ = 1});
     {
-        auto unobserved = abandoned_pool.loop(0).submit(ruvia::test::asio_task_tests::fail()).take_value();
+        auto unobserved = abandoned_pool.loop(0).submit(stop_token_asio_task_tests::fail()).take_value();
     }
     abandoned_pool.start();
     abandoned_pool.request_stop();
@@ -1386,17 +1386,17 @@ TEST(Ruvia, AsioTaskAbandonedFailureReachesJoin) {
     ADD_FAILURE() << "Expected abandoned root task failure";
 }
 
-TEST(Ruvia, AsyncStartUsesHandlerExecutorAndAllocator) {
+TEST(Ruvia, async_start_uses_handler_executor_and_allocator) {
     asio::io_context io_context;
     std::size_t allocations = 0;
     std::optional<int> delivered;
     bool failure_delivered = false;
-    ruvia::async_start(ruvia::test::asio_task_tests::answer(), asio::bind_allocator(ruvia::test::asio_task_tests::counting_allocator<int>(allocations), asio::bind_executor(io_context.get_executor(), [&delivered](ruvia::task_completion_result<int>&& result_value) {
+    ruvia::async_start(stop_token_asio_task_tests::answer(), asio::bind_allocator(stop_token_asio_task_tests::counting_allocator<int>(allocations), asio::bind_executor(io_context.get_executor(), [&delivered](ruvia::task_completion_result<int>&& result_value) {
         if (result_value.index() == 0) {
             delivered = std::get<0>(result_value);
         }
     })));
-    ruvia::async_start(ruvia::test::asio_task_tests::fail(), asio::bind_executor(io_context.get_executor(), [&failure_delivered](std::exception_ptr failure) {
+    ruvia::async_start(stop_token_asio_task_tests::fail(), asio::bind_executor(io_context.get_executor(), [&failure_delivered](std::exception_ptr failure) {
         failure_delivered = failure != nullptr;
     }));
     // Both tasks complete inline; delivery waits for the handler's executor.
@@ -1408,15 +1408,15 @@ TEST(Ruvia, AsyncStartUsesHandlerExecutorAndAllocator) {
     EXPECT_GT(allocations, 0U);
 }
 
-TEST(Ruvia, EventLoopSubmitReturnsRejectedTask) {
+TEST(Ruvia, event_loop_submit_returns_rejected_task) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
-    auto accepted = loop.submit(ruvia::test::asio_task_tests::answer());
+    auto accepted = loop.submit(stop_token_asio_task_tests::answer());
     ASSERT_TRUE(accepted.accepted());
     EXPECT_EQ(accepted.rejected(), nullptr);
     auto root = std::move(accepted).take_value();
 
-    auto full = loop.submit(ruvia::test::asio_task_tests::answer());
+    auto full = loop.submit(stop_token_asio_task_tests::answer());
     EXPECT_EQ(full.status(), ruvia::post_status::queue_full);
     ASSERT_NE(full.rejected(), nullptr);
     EXPECT_THROW(static_cast<void>(full.value()), std::logic_error);
@@ -1439,7 +1439,7 @@ TEST(Ruvia, EventLoopSubmitReturnsRejectedTask) {
 
     loops.request_stop();
     loops.join();
-    auto stopped = loop.submit(ruvia::test::asio_task_tests::answer());
+    auto stopped = loop.submit(stop_token_asio_task_tests::answer());
     EXPECT_EQ(stopped.status(), ruvia::post_status::stopping);
     EXPECT_NE(stopped.rejected(), nullptr);
     EXPECT_THROW(static_cast<void>(std::move(stopped).take_value()), std::logic_error);

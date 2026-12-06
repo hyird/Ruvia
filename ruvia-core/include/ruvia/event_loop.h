@@ -232,10 +232,14 @@ public:
         }
         if constexpr (!std::is_void_v<t_type>) {
             struct retire_value final {
-                std::optional<t_type>& value_;
+                explicit retire_value(std::optional<t_type>& value) noexcept :
+                    value_(value) {}
+                retire_value(const retire_value&) = delete;
+                retire_value& operator=(const retire_value&) = delete;
                 ~retire_value() {
                     value_.reset();
                 }
+                std::optional<t_type>& value_;
             } retire{value_};
             return std::move(*value_);
         }
@@ -248,13 +252,16 @@ private:
         auto self = std::move(state->self_pin_);
         // Deliver in a subsequent event-loop turn so frame teardown never runs
         // inside final_suspend. A single shared_ptr capture fits inline SBO.
+        // Hold the retirement lease past state_value.reset() so an abandoned
+        // result destructor running on the worker can still schedule cleanup.
         worker_ref_access::defer_or_terminate(bound_worker, [state_value = std::move(self)]() mutable {
+            auto lease = std::move(state_value->retirement_lease_);
             state_value->deliver_and_retire();
+            state_value.reset();
         });
     }
 
     void deliver_and_retire() noexcept {
-        const auto lease = std::move(retirement_lease_);
         task_->prepare_direct_completion();
         try {
             if constexpr (std::is_void_v<t_type>) {
@@ -357,13 +364,18 @@ private:
         }
         auto state_value = state_;
         struct retire_state final {
-            std::shared_ptr<detail::root_task_state<t_type>>& state_;
-            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
+            explicit retire_state(std::shared_ptr<detail::root_task_state<t_type>>& state, const std::shared_ptr<detail::root_task_state<t_type>>& expected) noexcept :
+                state_(state),
+                expected_(expected) {}
+            retire_state(const retire_state&) = delete;
+            retire_state& operator=(const retire_state&) = delete;
             ~retire_state() {
                 if (state_ == expected_ && !expected_->completion().valid()) {
                     state_.reset();
                 }
             }
+            std::shared_ptr<detail::root_task_state<t_type>>& state_;
+            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
         } retire{state_, state_value};
         return state_value->take_value();
     }

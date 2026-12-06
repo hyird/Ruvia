@@ -42,13 +42,13 @@ void validate_postgresql_string_param(std::string_view value) {
     if (value.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("PostgreSQL string parameter must not contain NUL bytes");
     }
-    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
         throw std::length_error("PostgreSQL parameter is too large");
     }
 }
 
 void validate_postgresql_bytes_param(byte_view value) {
-    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
         throw std::length_error("PostgreSQL binary parameter is too large");
     }
 }

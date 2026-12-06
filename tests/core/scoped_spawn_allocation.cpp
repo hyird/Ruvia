@@ -81,7 +81,7 @@ task<void> verify_spawn_rollback(const worker_ref& worker) {
 
 }  // namespace ruvia::test::scoped_spawn_allocation_tests
 
-TEST(Ruvia, TaskScopeRollsBackSpawnBeforeStartingChild) {
+TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     asio::io_context io;
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();

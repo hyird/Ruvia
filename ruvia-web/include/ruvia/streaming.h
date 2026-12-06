@@ -308,6 +308,8 @@ private:
     public:
         explicit read_guard_type(multipart_reader& reader_value) noexcept :
             reader_(reader_value) {}
+        read_guard_type(const read_guard_type&) = delete;
+        read_guard_type& operator=(const read_guard_type&) = delete;
 
         ~read_guard_type() {
             if (!committed_ && std::holds_alternative<receiving_state_type>(reader_.state_)) {

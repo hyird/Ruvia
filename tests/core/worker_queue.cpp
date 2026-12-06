@@ -464,19 +464,32 @@ TEST(Ruvia, worker_ref_defers_resumption_to_its_worker) {
     }
 }
 
-namespace ruvia::test::move_only_function_tests {
+namespace {
 
-struct counted_delete final {
-    int* destroyed_;
+struct counted_payload final {
+    std::unique_ptr<int> value_{};
+    int* destroyed_{nullptr};
 
-    void operator()(int* value) const noexcept {
-        ++*destroyed_;
-        delete value;
+    counted_payload(int value, int& destroyed) :
+        value_(std::make_unique<int>(value)),
+        destroyed_(&destroyed) {}
+    counted_payload(const counted_payload&) = delete;
+    counted_payload& operator=(const counted_payload&) = delete;
+    counted_payload(counted_payload&& other) noexcept = default;
+    counted_payload& operator=(counted_payload&& other) noexcept = default;
+    ~counted_payload() {
+        if (value_) {
+            value_.reset();
+            ++*destroyed_;
+        }
+    }
+
+    int operator*() const noexcept {
+        return *value_;
     }
 };
 
 using callback = ruvia::move_only_function<int()>;
-using payload = std::unique_ptr<int, counted_delete>;
 
 struct reentry_state final {
     callback* destination_{nullptr};
@@ -487,11 +500,11 @@ struct reentry_state final {
 
 struct replacing_target final {
     reentry_state* state_;
-    payload value_;
+    counted_payload value_;
 
     replacing_target(reentry_state* state, int value, int& destroyed) :
         state_(state),
-        value_(new int(value), {&destroyed}) {}
+        value_(value, destroyed) {}
 
     replacing_target(replacing_target&& other) noexcept :
         state_(std::exchange(other.state_, nullptr)),
@@ -524,14 +537,30 @@ callback make_replacing_target(int value, int& destroyed, bool heap_target, reen
     return callback(replacing_target(state, value, destroyed));
 }
 
-struct destroy_owner_delete final {
-    std::unique_ptr<callback>* owner_;
-    int* destroyed_;
+struct destroy_owner_payload final {
+    std::unique_ptr<int> value_{};
+    std::unique_ptr<callback>* owner_{nullptr};
+    int* destroyed_{nullptr};
 
-    void operator()(int* value) const noexcept {
-        ++*destroyed_;
-        delete value;
-        owner_->reset();
+    destroy_owner_payload(int value, std::unique_ptr<callback>& owner, int& destroyed) :
+        value_(std::make_unique<int>(value)),
+        owner_(&owner),
+        destroyed_(&destroyed) {}
+    destroy_owner_payload(const destroy_owner_payload&) = delete;
+    destroy_owner_payload& operator=(const destroy_owner_payload&) = delete;
+    destroy_owner_payload(destroy_owner_payload&& other) noexcept = default;
+    destroy_owner_payload& operator=(destroy_owner_payload&& other) noexcept = default;
+    ~destroy_owner_payload() {
+        if (value_) {
+            auto* const owner = owner_;
+            value_.reset();
+            ++*destroyed_;
+            owner->reset();
+        }
+    }
+
+    int operator*() const noexcept {
+        return *value_;
     }
 };
 
@@ -578,17 +607,16 @@ struct clear_reentry_target final {
     }
 };
 
-}  // namespace ruvia::test::move_only_function_tests
+}  // namespace
 
 TEST(Ruvia, move_assignment_extracts_source_owned_by_old_target) {
     using fn_type = ruvia::move_only_function<void()>;
-    using payload_type = std::unique_ptr<int, ruvia::test::move_only_function_tests::counted_delete>;
 
     for (const bool heap_target : {false, true}) {
         SCOPED_TRACE(heap_target);
         int calls = 0;
         int destroyed = 0;
-        auto nested = std::make_unique<fn_type>([value = payload_type(new int(42), {&destroyed}), &calls] {
+        auto nested = std::make_unique<fn_type>([value = counted_payload(42, destroyed), &calls] {
             calls += *value;
         });
         auto* const source = nested.get();
@@ -614,8 +642,6 @@ TEST(Ruvia, move_assignment_extracts_source_owned_by_old_target) {
 }
 
 TEST(Ruvia, move_assignment_reentrant_replacements_release_each_target) {
-    using namespace ruvia::test::move_only_function_tests;
-
     for (const bool heap_target : {false, true}) {
         for (const int reentry_count : {1, 4}) {
             SCOPED_TRACE(heap_target);
@@ -649,20 +675,17 @@ TEST(Ruvia, move_assignment_reentrant_replacements_release_each_target) {
 }
 
 TEST(Ruvia, move_assignment_retirement_can_destroy_destination_owner) {
-    using namespace ruvia::test::move_only_function_tests;
-    using owner_payload = std::unique_ptr<int, destroy_owner_delete>;
-
     for (const bool heap_target : {false, true}) {
         SCOPED_TRACE(heap_target);
         int destroyed = 0;
         auto owner = std::make_unique<callback>();
         if (heap_target) {
-            *owner = callback([value = owner_payload(new int(1), {&owner, &destroyed}), padding = std::array<char, 64>{}] {
+            *owner = callback([value = destroy_owner_payload(1, owner, destroyed), padding = std::array<char, 64>{}] {
                 (void)padding;
                 return *value;
             });
         } else {
-            *owner = callback([value = owner_payload(new int(1), {&owner, &destroyed})] {
+            *owner = callback([value = destroy_owner_payload(1, owner, destroyed)] {
                 return *value;
             });
         }
@@ -677,8 +700,6 @@ TEST(Ruvia, move_assignment_retirement_can_destroy_destination_owner) {
 }
 
 TEST(Ruvia, null_assignment_preserves_reentrant_replacement_lifetime) {
-    using namespace ruvia::test::move_only_function_tests;
-
     for (const bool heap_target : {false, true}) {
         SCOPED_TRACE(heap_target);
         bool original_alive = false;
@@ -1138,7 +1159,7 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     EXPECT_THROW(static_cast<void>(ruvia::asio_executor(loop)), std::logic_error);
 }
 
-namespace ruvia::test::worker_queue_tests {
+namespace worker_queue_cancellation_tests {
 
 struct noop_cancelable final {
     void cancel_operation_by_id(std::uint64_t) noexcept {}
@@ -1169,10 +1190,10 @@ struct noop_cancelable final {
     co_return;
 }
 
-}  // namespace ruvia::test::worker_queue_tests
+}  // namespace worker_queue_cancellation_tests
 
 TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error) {
-    using ruvia::test::worker_queue_tests::noop_cancelable;
+    using worker_queue_cancellation_tests::noop_cancelable;
 
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1195,7 +1216,7 @@ TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error
     ruvia::stop_source source;
     bool armed_twice_rejected = false;
     bool zero_id_rejected_on_worker = false;
-    auto root = loop.submit(ruvia::test::worker_queue_tests::verify_worker_cancellation_on_worker(target, attachment, source.token(), armed_twice_rejected, zero_id_rejected_on_worker)).take_value();
+    auto root = loop.submit(worker_queue_cancellation_tests::verify_worker_cancellation_on_worker(target, attachment, source.token(), armed_twice_rejected, zero_id_rejected_on_worker)).take_value();
     attachment.run();
     std::move(root).take_value();
     target->detach(target_object);

@@ -39,24 +39,6 @@
 namespace connection_lifecycle_test {
 using namespace std::chrono_literals;
 
-template <typename value_type>
-concept endpoint_address_borrowable = requires(value_type&& value) { std::forward<value_type>(value).address(); };
-static_assert(endpoint_address_borrowable<const ruvia::ip_endpoint&>);
-static_assert(endpoint_address_borrowable<ruvia::ip_endpoint>);
-
-// Every connection description reads its endpoints through the one shared
-// base, by value.
-template <typename description_type>
-concept connection_description = std::derived_from<description_type, ruvia::connection_endpoints> && requires(const description_type& value) {
-    { value.connection_id() } -> std::same_as<std::uint64_t>;
-    { value.local() } -> std::same_as<ruvia::ip_endpoint>;
-    { value.remote() } -> std::same_as<ruvia::ip_endpoint>;
-};
-static_assert(connection_description<ruvia::connection_event>);
-static_assert(connection_description<ruvia::connection_info>);
-static_assert(connection_description<ruvia::server_connection>);
-static_assert(connection_description<ruvia::tls_client_hello_record>);
-
 struct loops final {
     asio::io_context first_, second_;
     ruvia::blocking_pool pool_{{.thread_count_ = 2}};

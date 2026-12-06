@@ -263,7 +263,7 @@ void http_response_headers::clear() noexcept {
 
 void http_response_headers::spill(std::size_t min_capacity) {
     heap_.clear();
-    heap_.reserve(std::max<std::size_t>(inline_capacity * 2, min_capacity));
+    heap_.reserve((std::max<std::size_t>)(inline_capacity * 2, min_capacity));
     heap_.insert(heap_.end(), inline_.begin(), inline_.begin() + size_);
     size_ = heap_.size();
     spilled_ = true;

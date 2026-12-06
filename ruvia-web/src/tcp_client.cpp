@@ -351,7 +351,7 @@ task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) 
 task<void> tcp_client::write(std::span<const byte_view> chunks, operation_options operation) & {
     std::size_t total = 0;
     for (const auto chunk : chunks) {
-        if (std::numeric_limits<std::size_t>::max() - total < chunk.size()) {
+        if ((std::numeric_limits<std::size_t>::max)() - total < chunk.size()) {
             throw std::length_error("TCP client write chunks exceed size_t range");
         }
         total += chunk.size();

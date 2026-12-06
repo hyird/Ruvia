@@ -163,7 +163,7 @@ http_response_head_error http3_connection::impl::head_error_from(http_submit_sta
 }
 
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
-    const auto peer_limit = peer_settings_ ? peer_settings_->max_field_section_size_ : (remembered_settings_ ? remembered_settings_->max_field_section_size_ : std::numeric_limits<std::uint64_t>::max());
+    const auto peer_limit = peer_settings_ ? peer_settings_->max_field_section_size_ : (remembered_settings_ ? remembered_settings_->max_field_section_size_ : (std::numeric_limits<std::uint64_t>::max)());
     return (std::min)(max_field_section_size_, peer_limit);
 }
 

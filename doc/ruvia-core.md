@@ -485,7 +485,7 @@ flowchart LR
 
 | 声明 | 契约 |
 | --- | --- |
-| `enum class client_phase : unsigned char { fresh, connecting, connected, closing, closed };` | 独立客户端五阶段原子状态 |
+| `enum class client_phase : std::uint8_t { fresh, connecting, connected, closing, closed };` | 独立客户端五阶段原子状态 |
 | `template <typename owner_type> class client_lifecycle final` | 不可复制、不可移动；要求 `owner_type` 继承 `enable_shared_from_this<owner_type>`，提供静态 `client_name`、`throw_not_ready()` 及 `backend().connect(options)` / `backend().close_now()`（可选异步 `backend().join()`）；公开 `require_loop(loop)`、`bind_stop()`、`connect(options = {})`、`require_ready()`、`operation_scope()`、`token()`、`request_close() noexcept` 与 `shutdown()`；析构前未进入 `closed` 或仍有挂接操作时 `std::terminate()` |
 
 ---
@@ -1443,6 +1443,7 @@ flowchart LR
 | `[[nodiscard]] bool complete_or_publish(const char* occupied_message);` | 持锁调用：已取消或已过期时完成并返回 `true`；槽位已占用抛 `std::logic_error(occupied_message)`；否则发布为挂起等待者并返回 `false` |
 | `[[nodiscard]] bool suspend(std::coroutine_handle<> continuation);` | 先布置截止期再发布续体；定时器队列已停止时以 `worker_stopping` 完成；确实挂起后才注册停止回调 |
 | `[[nodiscard]] wait_result<T> take_value() &;` | 从左值等待物取得结果；右值重载已删除（`wait_result<T> take_value() && = delete`） |
+| `[[nodiscard]] std::optional<wait_result<T>> detach_ready_before_suspend() & noexcept;` | 从左值等待物取走挂起前已就绪但尚未恢复消费的结果（析构回滚用）；右值重载已删除（`&& = delete`） |
 
 - **唤醒**：结果经状态 Worker 的 `defer_resume` 恢复（见 [2.3](#23-同线程延迟唤醒)），截止期与 Worker 停止由定时器回调直接恢复。
 - **取消顺序**：自 `await_ready` 以来已请求的停止在注册时内联运行，持锁提交 `cancelled`；因此同一调用栈随后发送的值会入队，而不会交给已取消的接收者。

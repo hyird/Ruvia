@@ -171,7 +171,7 @@ private:
     }
 
     [[nodiscard]] ruvia::worker_services services() const noexcept {
-        return context_.services();
+        return context_.services().with_operation_scope(operation_scope_);
     }
 
     [[nodiscard]] context& exchange_context() const noexcept {
@@ -188,7 +188,7 @@ private:
     // Null unless tunnel_requested().
     const detail::request_stream_tunnel_accept* accept_tunnel_;
     const detail::request_stream_websocket_accept* accept_websocket_;
-    ::ruvia::operation_scope operation_scope_;
+    mutable ::ruvia::operation_scope operation_scope_;
     bool routed_{false};
 };
 

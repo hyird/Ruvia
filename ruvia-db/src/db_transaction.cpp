@@ -493,6 +493,7 @@ db_stream_result::db_stream_result(detail::db_pool_ref_type client, std::size_t 
 
 db_stream_result::db_stream_result(db_stream_result&& other) noexcept :
     request_link_(std::move(other.request_link_)),
+    request_stop_(std::move(other.request_stop_)),
     state_(std::move(other.state_)),
     io_metrics_(other.io_metrics_),
     registration_(std::move(other.registration_), *this) {}

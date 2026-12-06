@@ -838,8 +838,9 @@ inline void append_json(std::string& output, const t_type& value) {
         std::string staged = to_json(value);
         output.append(staged);
     } else {
-        output.reserve(detail::json_size_hint_value(value) + 1);
-        detail::append_json_value(output, value);
+        // An empty string still owns an addressable '\0' byte that nested
+        // model fields may borrow; build into an independent sink before moving.
+        output = to_json(value);
     }
 }
 

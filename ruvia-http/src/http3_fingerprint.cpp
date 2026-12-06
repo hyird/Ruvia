@@ -74,12 +74,12 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 if (field.stream_id_ != *first_request_stream_id_) {
                     return;
                 }
-                const std::size_t field_bytes = field.name_.size() + field.value_.size();
-                if (field_bytes > max_bytes_ - bytes_seen_) {
+                const std::size_t remaining = max_bytes_ - bytes_seen_;
+                if (field.name_.size() > remaining || field.value_.size() > remaining - field.name_.size()) {
                     phase_ = phase::failed;
                     return;
                 }
-                bytes_seen_ += field_bytes;
+                bytes_seen_ += field.name_.size() + field.value_.size();
                 if (!field.name_.empty() && field.name_.front() == ':') {
                     if (saw_regular_header_) {
                         phase_ = phase::failed;

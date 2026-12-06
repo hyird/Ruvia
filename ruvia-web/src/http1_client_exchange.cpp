@@ -207,7 +207,7 @@ task<client_transport_result> http1_client_exchange::read_append(http_io_buffer&
     if (read_space.empty() || (target.empty() && read_space.size() < max_bytes)) {
         read_space = target.prepare(max_bytes);
     } else {
-        read_space = read_space.first(std::min(max_bytes, read_space.size()));
+        read_space = read_space.first((std::min)(max_bytes, read_space.size()));
     }
     // Each read restarts the inactivity bound, inside the exchange deadline.
     auto read = co_await connection_.transport_.read_some(read_space, read_inactivity_bound ? timeout.constrained_by(response_->effective_read_timeout_) : timeout);
@@ -518,7 +518,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             const auto remaining = declared > body_wire_consumed ? declared - body_wire_consumed : std::uint64_t{0};
             if (remaining > response_read_chunk_bytes) {
                 const auto ceiling = (std::min)(max_response_read_chunk_bytes, (std::max)(response_read_chunk_bytes, max_response_bytes));
-                read_chunk_bytes = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, ceiling));
+                read_chunk_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(remaining, ceiling));
             }
         }
         const auto read = co_await read_append(read_buffer, read_chunk_bytes, timeout);

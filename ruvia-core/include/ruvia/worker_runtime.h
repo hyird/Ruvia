@@ -143,7 +143,7 @@ public:
         thread_join_operation* next_{};
         std::coroutine_handle<> continuation_{};
         bool started_{};
-        bool resumed_{};
+        bool suspended_{};
         friend class worker_runtime;
         friend class impl_type;
     };

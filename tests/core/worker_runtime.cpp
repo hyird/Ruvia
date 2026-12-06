@@ -1500,7 +1500,7 @@ ruvia::task<int> sleep_then_finish(ruvia::worker_ref worker_value, std::atomic_b
     co_return 11;
 }
 
-TEST(Ruvia, WorkerRuntimeLoopGatesStopAdmissionOnItsRoots) {
+TEST(Ruvia, worker_runtime_loop_gates_stop_admission_on_its_roots) {
     ruvia::worker_runtime runtime;
     std::atomic_bool root_finished{false};
     std::atomic_bool admitted_after_root{false};
@@ -1533,7 +1533,7 @@ TEST(Ruvia, WorkerRuntimeLoopGatesStopAdmissionOnItsRoots) {
     EXPECT_EQ(runtime.observe_failure(), nullptr);
 }
 
-TEST(Ruvia, WorkerRuntimeLoopReportsFailuresToItsRuntime) {
+TEST(Ruvia, worker_runtime_loop_reports_failures_to_its_runtime) {
     ruvia::worker_runtime runtime;
     runtime.configure({.startup_ = [&] {
         runtime.mark_ready();
@@ -1552,7 +1552,7 @@ TEST(Ruvia, WorkerRuntimeLoopReportsFailuresToItsRuntime) {
     EXPECT_NE(refused.rejected(), nullptr);
 }
 
-TEST(Ruvia, WorkerRefPostPayloadReturnsRefusedPayload) {
+TEST(Ruvia, worker_ref_post_payload_returns_refused_payload) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop_for_worker_value = loops.loop(0);
     const auto worker_value = loop_for_worker_value.worker();

@@ -713,7 +713,7 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
     if (bytes.empty()) {
         return;
     }
-    if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (bytes.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
         throw std::invalid_argument("TLS OCSP response is too large");
     }
     ERR_clear_error();

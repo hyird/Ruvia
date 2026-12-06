@@ -435,7 +435,7 @@ private:
     friend class router;
 
     static constexpr std::size_t routable_method_count = 7;
-    static constexpr std::size_t no_route_index = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t no_route_index = (std::numeric_limits<std::size_t>::max)();
 
     struct static_route_slot final {
         std::uint64_t hash_{};

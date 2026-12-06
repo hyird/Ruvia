@@ -10,8 +10,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <variant>
 #include <vector>
+
+#include <asio/error.hpp>
 
 #include "connection_lifecycle.h"
 #include "ruvia/borrowed_text.h"
@@ -36,6 +39,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 #include "server_options.h"
+#include "transport_stream_end.h"
 
 namespace ruvia {
 
@@ -896,6 +900,28 @@ private:
 inline void apply_alternative_service(http_response& response, std::string_view value) {
     if (!value.empty() && !response.header("Alt-Svc").has_value()) {
         response.header("Alt-Svc", value);
+    }
+}
+
+[[nodiscard]] inline bool is_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services) noexcept {
+    if (exception == nullptr || (!services.connection_aborted() && !services.request_reset() && !services.worker_stop_token().stop_requested())) {
+        return false;
+    }
+    try {
+        std::rethrow_exception(exception);
+    } catch (const inbound_transport_error&) {
+        return false;
+    } catch (const std::system_error& error) {
+        const auto& code = error.code();
+        return code == std::errc::operation_canceled || code == asio::error::operation_aborted || code == make_error_code(http_client_errc::closing);
+    } catch (...) {
+        return false;
+    }
+}
+
+inline void rethrow_if_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services) {
+    if (is_inbound_request_cancellation(exception, services)) {
+        throw inbound_transport_error(asio::error::operation_aborted, "inbound request cancelled");
     }
 }
 

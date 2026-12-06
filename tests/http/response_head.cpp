@@ -2068,7 +2068,7 @@ static_assert(!body_decode_available<ruvia::http1_body_decoder>);
 static_assert(body_finish_input_available<ruvia::http1_body_decoder&>);
 static_assert(!body_finish_input_available<ruvia::http1_body_decoder>);
 
-TEST(Ruvia, HttpHeaderLookupsBorrowOwnerStorageThroughTemporarySpans) {
+TEST(Ruvia, http_header_lookups_borrow_owner_storage_through_temporary_spans) {
     const std::vector<ruvia::http_header> fields{
         {"X-Test", std::string(128, 't')},
         {"x-test", "second"},
@@ -2089,7 +2089,7 @@ TEST(Ruvia, HttpHeaderLookupsBorrowOwnerStorageThroughTemporarySpans) {
     EXPECT_EQ(ruvia::find_unique_http_header(fields, "missing").status_, ruvia::unique_lookup_status::absent);
 }
 
-TEST(Ruvia, HttpHeaderLookupsAcceptTemporaryBorrowedMessages) {
+TEST(Ruvia, http_header_lookups_accept_temporary_borrowed_messages) {
     const std::array fields{http_header_view("X-Test", "value")};
     const auto first = ruvia::find_first_http_header(ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields), "x-test");
     ASSERT_TRUE(first.has_value());
@@ -2099,7 +2099,7 @@ TEST(Ruvia, HttpHeaderLookupsAcceptTemporaryBorrowedMessages) {
     EXPECT_EQ(unique.value_.data(), fields.front().value().data());
 }
 
-TEST(Ruvia, HttpHeaderOwnedReadersAcceptTemporaryOwners) {
+TEST(Ruvia, http_header_owned_readers_accept_temporary_owners) {
     const auto parsed = ruvia::parse_cache_control(std::vector<ruvia::http_header>{{"Cache-Control", "public, max-age=60"}});
     EXPECT_TRUE(parsed.is_public());
     EXPECT_EQ(parsed.max_age(), std::optional<std::uint64_t>{60});

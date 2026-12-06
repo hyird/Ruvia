@@ -582,7 +582,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 
 转换为 `decimal` 时，合法 NUMERIC 超出精度或标度范围报告 `out_of_range`；`NaN` 和不符合十进制语法的文本仍报告 `invalid_format`。
 
-**`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`http_header.h`](ruvia-http.md#api-http-header-h)。
+**`using db_field_lookup = unique_lookup<const db_field*>`**：`db_row::find()` 的结果；`status_` 为 `unique_lookup_status::absent` / `found` / `repeated`，仅 `found` 时 `value_` 有效并借用行存储。模板见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h)。
 
 **`class db_row final`**：借用 `db_rows`（或流）存储的一行。
 
@@ -898,14 +898,14 @@ auto report = ruvia::db_migrator::run(config, migrations);
 
 | 声明 | 说明 |
 | --- | --- |
-| `explicit db_migration(db_migration_options options)` | 构造（移入字符串） |
+| `explicit db_migration(db_migration_options options) noexcept` | 构造（移入字符串） |
 | `db_migration(const db_migration& other)` | 拷贝构造 |
 | `db_migration(db_migration&&) = default` | 移动构造 |
 | `db_migration& operator=(const db_migration&) = default` | 拷贝赋值 |
 | `db_migration& operator=(db_migration&&) = default` | 移动赋值 |
-| `std::string_view id() const& noexcept` | id |
+| `std::string_view id() const& noexcept RUVIA_LIFETIMEBOUND` | id |
 | `std::string_view id() const&& = delete` | 禁止从临时描述取视图 |
-| `std::string_view sql() const& noexcept` | SQL |
+| `std::string_view sql() const& noexcept RUVIA_LIFETIMEBOUND` | SQL |
 | `std::string_view sql() const&& = delete` | 禁止从临时描述取出悬垂的 SQL 视图 |
 | `constexpr db_migration_atomicity atomicity() const noexcept` | 原子性 |
 
@@ -1432,7 +1432,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 | `void add_constraint(std::string_view table, const db_schema_constraint& constraint)` | 加约束 |
 | `void drop_constraint(std::string_view table, std::string_view name, bool if_exists = false)` | 删约束 |
 | `void create_index(const db_index_definition& index)` | 建索引 |
-| `void create_view(std::string_view name, const db_query& query, bool replace = false)` | 视图 |
+| `template <typename query_type> void create_view(std::string_view name, const db_query_clauses<query_type>& query, bool replace = false)` | 视图（同时接受 `db_query` 与 `pg_query`） |
 | `void drop_view(std::string_view name, bool if_exists = false)` | 删视图 |
 | `void execute(const db_query& query)` | 追加一条无结果命令；返回行的查询抛 `std::invalid_argument` |
 | `std::vector<db_migration> compile(std::string_view id) const` | 生成迁移（批次规则见 [4.5.1](#api-db-schema-h)） |

@@ -126,8 +126,10 @@ private:
     // move leaves the payload in place, in the state its move left it.
     template <typename moved_type>
     struct consume_on_return final {
-        storage_type& storage_;
-        const int exceptions_{std::is_nothrow_move_constructible_v<moved_type> ? 0 : std::uncaught_exceptions()};
+        explicit consume_on_return(storage_type& storage) noexcept :
+            storage_(storage) {}
+        consume_on_return(const consume_on_return&) = delete;
+        consume_on_return& operator=(const consume_on_return&) = delete;
         ~consume_on_return() {
             if constexpr (std::is_nothrow_move_constructible_v<moved_type>) {
                 storage_.template emplace<0>();
@@ -135,6 +137,8 @@ private:
                 storage_.template emplace<0>();
             }
         }
+        storage_type& storage_;
+        const int exceptions_{std::is_nothrow_move_constructible_v<moved_type> ? 0 : std::uncaught_exceptions()};
     };
 
     status_type status_;

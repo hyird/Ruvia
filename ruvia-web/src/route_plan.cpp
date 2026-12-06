@@ -308,7 +308,7 @@ void detail::router::build_extension_index() {
     auto& indices = plan.extension_route_indices_;
     std::ranges::sort(indices, [&plan](std::size_t left, std::size_t right) noexcept {
         const auto order = compare_uri_paths(plan.routes_[left].path(), plan.routes_[right].path());
-        return order != 0 ? order < 0 : left < right;
+        return order != 0 ? order < 0 : plan.routes_[left].method_token() < plan.routes_[right].method_token();
     });
     plan.extension_methods_.reserve(indices.size());
     for (std::size_t first = 0; first < indices.size();) {

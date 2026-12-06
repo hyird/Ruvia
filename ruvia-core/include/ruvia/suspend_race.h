@@ -136,10 +136,14 @@ private:
     // Marks the state consumed once the return value is constructed.
     t_type consume([[maybe_unused]] storage_type& value) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
         struct mark_consumed final {
-            state_type& state_;
+            explicit mark_consumed(state_type& state) noexcept :
+                state_(state) {}
+            mark_consumed(const mark_consumed&) = delete;
+            mark_consumed& operator=(const mark_consumed&) = delete;
             ~mark_consumed() {
                 state_.template emplace<consumed_type>();
             }
+            state_type& state_;
         } consumed{state_};
         if constexpr (!std::is_void_v<t_type>) {
             return std::move(value);

@@ -98,10 +98,10 @@ std::span<char> connection_read_buffer::prepare_read() & {
     if (space.empty()) {
         // Storage may outgrow the protocol window to amortize a short consumed
         // prefix; only the bytes still allowed in that window are writable.
-        (void)storage_.prepare(std::min(initial_read_buffer_bytes, remaining));
+        (void)storage_.prepare((std::min)(initial_read_buffer_bytes, remaining));
         space = storage_.prepare_spare();
     }
-    return space.first(std::min(space.size(), remaining));
+    return space.first((std::min)(space.size(), remaining));
 }
 
 void connection_read_buffer::consume(std::size_t bytes) noexcept {
@@ -422,7 +422,7 @@ std::string_view stream_body_reader::initial_pipeline_remainder() const noexcept
         return {};
     }
     if (chunked()) {
-        return initial_body_and_pipeline_.substr(std::min(read_cursor_, initial_body_and_pipeline_.size()));
+        return initial_body_and_pipeline_.substr((std::min)(read_cursor_, initial_body_and_pipeline_.size()));
     }
     if (!known_length()) {
         return initial_body_and_pipeline_;
@@ -448,7 +448,7 @@ void stream_body_reader::materialize_initial_remainder(std::size_t extra_reserve
     if (initial_body_and_pipeline_.empty()) {
         return;
     }
-    const auto remainder = initial_body_and_pipeline_.substr(std::min(read_cursor_, initial_body_and_pipeline_.size()));
+    const auto remainder = initial_body_and_pipeline_.substr((std::min)(read_cursor_, initial_body_and_pipeline_.size()));
     buffer_.clear();
     if (!remainder.empty() || extra_reserve != 0) {
         const auto hard_limit = chunked() ? chunked_encoded_buffer_bytes : body_limit_.read_ceiling();
@@ -680,7 +680,7 @@ task<void> http1_peer_eof_monitor::read_peer() {
             char first_byte;
             const bool first_read = input_.capacity() == 0;
             if (!first_read && input_.size() == input_.capacity()) {
-                input_.reserve(std::min(allowance_, (std::max)(initial_read_buffer_bytes, input_.capacity() * 2)));
+                input_.reserve((std::min)(allowance_, (std::max)(initial_read_buffer_bytes, input_.capacity() * 2)));
             }
             const auto space = first_read ? std::span<char>(&first_byte, 1) : input_.prepare_spare();
             // Cancel this operation, not the socket's concurrent writer.
@@ -692,7 +692,7 @@ task<void> http1_peer_eof_monitor::read_peer() {
             // every returned byte before inspecting the shutdown state.
             if (first_read) {
                 if (completion.value() != 0) {
-                    input_.reserve(std::min(initial_read_buffer_bytes, allowance_));
+                    input_.reserve((std::min)(initial_read_buffer_bytes, allowance_));
                     input_.append(std::string_view(&first_byte, completion.value()));
                 }
             } else {

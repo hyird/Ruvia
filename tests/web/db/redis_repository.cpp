@@ -120,8 +120,19 @@ public:
     explicit redis_command_server(stalled_tag) :
         redis_command_server(std::vector<std::string>(), true, {}) {}
 
-    ~redis_command_server() noexcept(false) {
-        finish();
+    ~redis_command_server() noexcept {
+        const int unwinding = std::uncaught_exceptions();
+        try {
+            finish();
+        } catch (const std::exception& error) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "redis_command_server failed: " << error.what();
+            }
+        } catch (...) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "redis_command_server failed with unknown exception";
+            }
+        }
     }
 
     [[nodiscard]] std::uint16_t port() const {
@@ -2525,6 +2536,7 @@ TEST(Ruvia, redis_client_cold_connect_can_be_discarded_without_starting_the_pool
         ruvia::redis_client client(pool.loop(0), {.host_ = "127.0.0.1"});
         auto discarded = client.connect();
         (void)discarded;
+        EXPECT_THROW((void)client.redis(), std::logic_error);
     }
     pool.join();
 }

@@ -277,13 +277,13 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
             return cursor;
         }
         if (!cookie_overflowed) {
-            scratch.overflow_cookie_header_.reserve(std::max(inline_cookie_size + total_needed, scratch.inline_cookie_header_.size() * 2));
+            scratch.overflow_cookie_header_.reserve((std::max)(inline_cookie_size + total_needed, scratch.inline_cookie_header_.size() * 2));
             scratch.overflow_cookie_header_.append(scratch.inline_cookie_header_.data(), inline_cookie_size);
             cookie_overflowed = true;
         }
         const auto old_size = scratch.overflow_cookie_header_.size();
         if (old_size + total_needed > scratch.overflow_cookie_header_.capacity()) {
-            scratch.overflow_cookie_header_.reserve(std::max(old_size + total_needed, scratch.overflow_cookie_header_.capacity() * 2));
+            scratch.overflow_cookie_header_.reserve((std::max)(old_size + total_needed, scratch.overflow_cookie_header_.capacity() * 2));
         }
         scratch.overflow_cookie_header_.resize(old_size + total_needed);
         char* cursor = scratch.overflow_cookie_header_.data() + old_size;

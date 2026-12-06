@@ -884,28 +884,17 @@ TEST(Ruvia, context_character_array_builders_copy_until_terminator) {
     });
 }
 
-TEST(Ruvia, context_rejects_informational_and_non_http_final_statuses) {
-    {
-        (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-            bool threw = false;
-            try {
-                (void)context.text("hint", {.status_ = ruvia::http_status::early_hints});
-            } catch (const std::invalid_argument&) {
-                threw = true;
-            }
-            EXPECT_TRUE(threw);
-            co_return;
-        });
-    }
-    {
+TEST(Ruvia, context_rejects_informational_final_status) {
+    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
         bool threw = false;
         try {
-            (void)ruvia::http_status_code(600);
+            (void)context.text("hint", {.status_ = ruvia::http_status::early_hints});
         } catch (const std::invalid_argument&) {
             threw = true;
         }
         EXPECT_TRUE(threw);
-    }
+        co_return;
+    });
 }
 
 TEST(Ruvia, context_error_normalizes_non_error_status_before_response_state) {

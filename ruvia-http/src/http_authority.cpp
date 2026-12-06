@@ -395,6 +395,9 @@ bool is_valid_http_ipv6_literal(std::string_view value) noexcept {
 }
 
 std::optional<http_authority_view> parse_http_authority(borrowed_text text, http_authority_policy policy) noexcept {
+    if (policy != http_authority_policy::rfc && policy != http_authority_policy::endpoint) {
+        return std::nullopt;
+    }
     const auto value = text.view();
     if (value.empty()) {
         return std::nullopt;

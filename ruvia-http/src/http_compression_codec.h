@@ -96,7 +96,7 @@ inline void zlib_refill_input(z_stream& stream, std::string_view input, std::siz
     if (stream.avail_in != 0 || supplied == input.size()) {
         return;
     }
-    const auto count = static_cast<uInt>(std::min<std::size_t>(input.size() - supplied, (std::numeric_limits<uInt>::max)()));
+    const auto count = static_cast<uInt>((std::min<std::size_t>)(input.size() - supplied, (std::numeric_limits<uInt>::max)()));
     stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data() + supplied));
     stream.avail_in = count;
     supplied += count;

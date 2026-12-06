@@ -308,17 +308,22 @@ private:
     };
 }
 
-[[nodiscard]] http_forwarded_header_kind resolve_header_kind(std::string_view name, http_forwarded_header_kind configured) noexcept {
-    if (configured != http_forwarded_header_kind::auto_detect) {
-        return configured;
+[[nodiscard]] http_forwarded_header_kind resolve_header_kind(std::string_view name, http_forwarded_header_kind configured) {
+    switch (configured) {
+        case http_forwarded_header_kind::auto_detect:
+            if (http_ascii_equals_ignore_case(name, "Forwarded")) {
+                return http_forwarded_header_kind::rfc7239_forwarded;
+            }
+            if (http_ascii_equals_ignore_case(name, "X-Forwarded-For")) {
+                return http_forwarded_header_kind::comma_separated_list;
+            }
+            return http_forwarded_header_kind::single_ip;
+        case http_forwarded_header_kind::rfc7239_forwarded:
+        case http_forwarded_header_kind::comma_separated_list:
+        case http_forwarded_header_kind::single_ip:
+            return configured;
     }
-    if (http_ascii_equals_ignore_case(name, "Forwarded")) {
-        return http_forwarded_header_kind::rfc7239_forwarded;
-    }
-    if (http_ascii_equals_ignore_case(name, "X-Forwarded-For")) {
-        return http_forwarded_header_kind::comma_separated_list;
-    }
-    return http_forwarded_header_kind::single_ip;
+    throw std::invalid_argument("invalid forwarding header kind");
 }
 }  // namespace
 

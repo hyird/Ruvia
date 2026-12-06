@@ -48,7 +48,7 @@ namespace {
                 return false;
             }
             scope_value = scope_value * 10 + static_cast<std::uint64_t>(ch - '0');
-            if (scope_value > std::numeric_limits<asio::ip::scope_id_type>::max()) {
+            if (scope_value > (std::numeric_limits<asio::ip::scope_id_type>::max)()) {
                 return false;
             }
         }

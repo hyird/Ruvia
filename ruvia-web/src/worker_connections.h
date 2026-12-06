@@ -299,12 +299,12 @@ private:
         std::size_t* count_{nullptr};
     };
     void accept_socket(std::size_t index, tcp_socket_type socket, adopt_options options = {});
-    task<void> prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, std::vector<std::byte> prefix, std::optional<ip_endpoint> remote);
-    void admit_socket(std::size_t index, tcp_socket_type socket, std::optional<ip_endpoint> remote, std::vector<std::byte> prefix, std::size_t bytes_read = 0);
+    task<void> prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, adopted_prefix prefix, std::optional<ip_endpoint> remote);
+    void admit_socket(std::size_t index, tcp_socket_type socket, std::optional<ip_endpoint> remote, adopted_prefix prefix, std::size_t bytes_read = 0);
     // `remote` is the peer accept_socket() read before the socket moved into
     // the lease; absent when the socket no longer knew its peer.
-    task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix);
-    task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, std::vector<std::byte> prefix);
+    task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix);
+    task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix);
     void report_session_failure(tcp_socket_type& socket, std::string_view remote_address, std::exception_ptr failure) noexcept;
     task<http_connection_close> run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, context_services services);
 #if defined(RUVIA_ENABLE_HTTP2)

@@ -100,10 +100,10 @@ public:
         for (;;) {
             socket_.bind({asio::ip::address_v4::loopback(), 0});
             const auto selected = socket_.local_endpoint();
-            wchar_t name[64];
-            std::swprintf(name, 64, L"Global\\Ruvia.Test.TcpPort.%u", static_cast<unsigned>(selected.port()));
+            std::array<wchar_t, 64> name{};
+            std::swprintf(name.data(), name.size(), L"Global\\Ruvia.Test.TcpPort.%u", static_cast<unsigned>(selected.port()));
             ::SetLastError(ERROR_SUCCESS);
-            port_lease candidate(::CreateEventW(nullptr, TRUE, FALSE, name));
+            port_lease candidate(::CreateEventW(nullptr, TRUE, FALSE, name.data()));
             const auto error = ::GetLastError();
             if (!candidate) {
                 throw std::system_error(static_cast<int>(error), asio::system_category(), "failed to reserve TCP test port lease");
@@ -198,10 +198,10 @@ public:
         for (;;) {
             socket_.bind({asio::ip::address_v4::loopback(), 0});
             const auto selected = socket_.local_endpoint();
-            wchar_t name[64];
-            std::swprintf(name, 64, L"Global\\Ruvia.Test.UdpPort.%u", static_cast<unsigned>(selected.port()));
+            std::array<wchar_t, 64> name{};
+            std::swprintf(name.data(), name.size(), L"Global\\Ruvia.Test.UdpPort.%u", static_cast<unsigned>(selected.port()));
             ::SetLastError(ERROR_SUCCESS);
-            port_lease candidate(::CreateEventW(nullptr, TRUE, FALSE, name));
+            port_lease candidate(::CreateEventW(nullptr, TRUE, FALSE, name.data()));
             const auto error = ::GetLastError();
             if (!candidate) {
                 throw std::system_error(static_cast<int>(error), asio::system_category(), "failed to reserve UDP test port lease");

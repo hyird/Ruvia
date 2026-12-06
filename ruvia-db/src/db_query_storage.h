@@ -29,7 +29,7 @@ namespace ruvia::detail {
     }
     return output;
 }
-constexpr std::size_t no_db_node = std::numeric_limits<std::size_t>::max();
+constexpr std::size_t no_db_node = (std::numeric_limits<std::size_t>::max)();
 
 enum class db_node_kind : std::uint8_t {
     sql,

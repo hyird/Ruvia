@@ -684,6 +684,8 @@ TEST(Ruvia, context_file_serves_borrowed_utf8_text_paths) {
     });
 }
 
+namespace {
+
 // static_file() borrows its root until the returned task completes, so a
 // temporary root is rejected at compile time.
 template <typename root_type>
@@ -691,6 +693,8 @@ concept static_file_accepts_root = requires(ruvia::context& context_value, root_
 static_assert(static_file_accepts_root<const ruvia::static_root&>);
 static_assert(!static_file_accepts_root<ruvia::static_root>);
 static_assert(!static_file_accepts_root<const ruvia::static_root>);
+
+}  // namespace
 
 // file() and static_file() own their options before returning: a stored task
 // awaited after its path, relative path and content type sources were

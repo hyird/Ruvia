@@ -829,7 +829,7 @@ bool timer_registration_rejects_reentrant_acquire() {
     return true;
 }
 
-TEST(Ruvia, TimerDurationConversionsPreserveIntegerTicksAndSaturate) {
+TEST(Ruvia, timer_duration_conversions_preserve_integer_ticks_and_saturate) {
     EXPECT_TRUE(timer_duration_conversions_preserve_integer_ticks_and_saturate());
 }
 
@@ -919,43 +919,43 @@ TEST(Ruvia, deadline_after_saturates_the_sum_not_the_positive_delay) {
     EXPECT_EQ(ruvia::deadline_after(start, duration{-1}), start);
 }
 
-TEST(Ruvia, TimerImmediateShutdownWorks) {
+TEST(Ruvia, timer_immediate_shutdown_works) {
     EXPECT_TRUE(timer_immediate_shutdown_works());
 }
-TEST(Ruvia, TimerOffWorkerCancellationCanRaceWithShutdown) {
+TEST(Ruvia, timer_off_worker_cancellation_can_race_with_shutdown) {
     EXPECT_TRUE(off_worker_cancellation_can_race_with_timer_shutdown());
 }
-TEST(Ruvia, TimerOffWorkerCancellationAfterContextStopDoesNotExpireLater) {
+TEST(Ruvia, timer_off_worker_cancellation_after_context_stop_does_not_expire_later) {
     EXPECT_TRUE(off_worker_cancellation_after_context_stop_does_not_expire_later());
 }
-TEST(Ruvia, TimerOffWorkerCancellationBeforeQueuedStopDoesNotInvokeCallback) {
+TEST(Ruvia, timer_off_worker_cancellation_before_queued_stop_does_not_invoke_callback) {
     EXPECT_TRUE(off_worker_cancellation_before_queued_stop_timers_does_not_invoke_callback());
 }
-TEST(Ruvia, TimerExplicitCancellationNotifiesAfterQuietDestruction) {
+TEST(Ruvia, timer_explicit_cancellation_notifies_after_quiet_destruction) {
     EXPECT_TRUE(explicit_timer_cancellation_notifies_after_quiet_destruction());
 }
-TEST(Ruvia, TimerOnWorkerTokenCancellationThenOwnerCancelWithdrawsCallback) {
+TEST(Ruvia, timer_on_worker_token_cancellation_then_owner_cancel_withdraws_callback) {
     EXPECT_TRUE(on_worker_token_cancellation_followed_by_owner_cancel_withdraws_callback());
 }
-TEST(Ruvia, TimerStoppableSleepWorks) {
+TEST(Ruvia, timer_stoppable_sleep_works) {
     EXPECT_TRUE(stoppable_sleep_works());
 }
-TEST(Ruvia, TimerTimedPrimitivesReportStop) {
+TEST(Ruvia, timer_timed_primitives_report_stop) {
     EXPECT_TRUE(timed_primitives_report_timer_stop());
 }
-TEST(Ruvia, TimerExpiredRegistrationReschedulesOnAnotherWorker) {
+TEST(Ruvia, timer_expired_registration_reschedules_on_another_worker) {
     EXPECT_TRUE(expired_registration_reschedules_on_another_worker());
 }
-TEST(Ruvia, TimerCallbackFailurePreservesRemainingOperations) {
+TEST(Ruvia, timer_callback_failure_preserves_remaining_operations) {
     EXPECT_TRUE(timer_callback_failure_preserves_remaining_operations());
 }
-TEST(Ruvia, TimerRegistrationSurvivesStopDuringCallbackMove) {
+TEST(Ruvia, timer_registration_survives_stop_during_callback_move) {
     EXPECT_TRUE(timer_registration_survives_stop_during_callback_move());
 }
-TEST(Ruvia, TimerRegistrationRejectsReentrantAcquire) {
+TEST(Ruvia, timer_registration_rejects_reentrant_acquire) {
     EXPECT_TRUE(timer_registration_rejects_reentrant_acquire());
 }
-TEST(Ruvia, TimerReentrantCancellationPreservesLaterExpiration) {
+TEST(Ruvia, timer_reentrant_cancellation_preserves_later_expiration) {
     struct cancel_on_move final {
         explicit cancel_on_move(ruvia::worker_timer_registration*& target) noexcept :
             target_(target) {}
@@ -1010,7 +1010,7 @@ TEST(Ruvia, TimerReentrantCancellationPreservesLaterExpiration) {
     attachment.run();
 }
 
-TEST(Ruvia, TimerExpirationReleasesRegistrationBeforeMovingCallback) {
+TEST(Ruvia, timer_expiration_releases_registration_before_moving_callback) {
     struct rearm_on_move final {
         ruvia::move_only_function<void()>& rearm_;
         std::optional<ruvia::worker_timer_status>& outcome_;
@@ -1061,14 +1061,14 @@ TEST(Ruvia, TimerExpirationReleasesRegistrationBeforeMovingCallback) {
     attachment.run();
 }
 
-TEST(Ruvia, TimerSelfReschedulingYieldsToOtherHandlers) {
+TEST(Ruvia, timer_self_rescheduling_yields_to_other_handlers) {
     EXPECT_TRUE(self_rescheduling_due_timer_yields_to_other_handlers());
 }
-TEST(Ruvia, TimerSelfReschedulingPreservesOtherExpirations) {
+TEST(Ruvia, timer_self_rescheduling_preserves_other_expirations) {
     EXPECT_TRUE(self_rescheduling_due_timer_preserves_other_expirations());
 }
 
-TEST(Ruvia, TimerRescheduledDeadlinesKeepTheirOrderAcrossTimerRounds) {
+TEST(Ruvia, timer_rescheduled_deadlines_keep_their_order_across_timer_rounds) {
     auto& context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
@@ -1333,7 +1333,7 @@ TEST(Ruvia, timer_past_deadlines_preserve_pending_timers_until_stop) {
     EXPECT_EQ(overdue_cancellations, 1);
 }
 
-TEST(Ruvia, TimerRetiredHandlesAndRearmAcrossClose) {
+TEST(Ruvia, timer_retired_handles_and_rearm_across_close) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
@@ -1441,7 +1441,7 @@ TEST(Ruvia, timer_cancel_notification_does_not_retire_replacement) {
     EXPECT_EQ(replacement_notifications, 1);
 }
 
-TEST(Ruvia, TimerExpirationRearmsRetiredPeerAndNotifiesDueSibling) {
+TEST(Ruvia, timer_expiration_rearms_retired_peer_and_notifies_due_sibling) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
@@ -1496,7 +1496,7 @@ TEST(Ruvia, TimerExpirationRearmsRetiredPeerAndNotifiesDueSibling) {
     EXPECT_EQ(notifications, 1);
 }
 
-TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
+TEST(Ruvia, timer_completion_destruction_cancels_owned_registration) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
@@ -1538,7 +1538,7 @@ TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
     EXPECT_EQ(order, "AB");
 }
 
-TEST(Ruvia, TimerCompletionTransfersOwnershipOfPendingPeer) {
+TEST(Ruvia, timer_completion_transfers_ownership_of_pending_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
@@ -1709,16 +1709,12 @@ TEST(Ruvia, operation_interrupt_rejects_rvalues_and_throws_off_worker_without_mu
     context.run();
 }
 
-}  // namespace worker_timer_tests
-
-namespace ruvia::test {
-
-task<void> verify_sleep_rounds_up(event_loop_attachment& attachment, const worker_ref& worker) {
+ruvia::task<void> verify_sleep_rounds_up(ruvia::event_loop_attachment& attachment, const ruvia::worker_ref& worker) {
     using namespace std::chrono;
     constexpr auto requested = microseconds(1500);
     constexpr auto rounded = milliseconds(2);
-    worker_timer_registration watchdog;
-    const auto stop = [&attachment](worker_timer_status) {
+    ruvia::worker_timer_registration watchdog;
+    const auto stop = [&attachment](ruvia::worker_timer_status) {
         attachment.request_stop();
     };
     if (!watchdog.schedule(worker, steady_clock::now() + seconds(5), stop)) {
@@ -1727,77 +1723,75 @@ task<void> verify_sleep_rounds_up(event_loop_attachment& attachment, const worke
     }
 
     constexpr auto origin = steady_clock::time_point{};
-    EXPECT_EQ(operation_timeout(requested).deadline_from(origin), origin + rounded);
+    EXPECT_EQ(ruvia::operation_timeout(requested).deadline_from(origin), origin + rounded);
 
     const auto started = steady_clock::now();
-    const auto status = co_await sleep_for(worker, requested);
+    const auto status = co_await ruvia::sleep_for(worker, requested);
     const auto elapsed = steady_clock::now() - started;
-    EXPECT_EQ(status, sleep_status::elapsed);
+    EXPECT_EQ(status, ruvia::sleep_status::elapsed);
     EXPECT_GE(elapsed, rounded);
 }
 
-task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker) {
-    auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
-    pool_lease_scheduler pool(1, worker);
+ruvia::task<void> wait_for_send_timeout(ruvia::channel_sender<int>& sender, ruvia::operation_options options, const bool& marker_ran) {
+    const auto result = co_await sender.send_wait(2, options);
+    EXPECT_EQ(result.status(), ruvia::channel_send_status::timed_out);
+    EXPECT_TRUE(marker_ran) << "channel send";
+}
+
+ruvia::task<void> wait_for_acquire_timeout(ruvia::pool_lease_scheduler& pool, ruvia::operation_options options, const bool& marker_ran) {
+    const auto result = co_await pool.acquire(options);
+    EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
+    EXPECT_TRUE(marker_ran) << "pool acquire";
+}
+
+ruvia::task<void> verify_wait_timeouts_resume_after_timer_turn(const ruvia::worker_ref& worker) {
+    auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 1});
+    ruvia::pool_lease_scheduler pool(1, worker);
     auto held = co_await pool.acquire();
     if (!sender.send(1).accepted() || !held.has_value()) {
         ADD_FAILURE() << "could not fill the channel and lease pool";
         co_return;
     }
-    auto [completion, one_shot] = make_one_shot<int>(worker);
+    auto [completion, one_shot] = ruvia::make_one_shot<int>(worker);
 
     bool marker_ran = false;
-    worker_timer_registration marker;
-    const auto deadline = deadline_after(std::chrono::milliseconds(100));
-    const operation_options options{.timeout_ = operation_timeout(deadline)};
+    ruvia::worker_timer_registration marker;
+    const auto deadline = ruvia::deadline_after(std::chrono::milliseconds(100));
+    const ruvia::operation_options options{.timeout_ = ruvia::operation_timeout(deadline)};
     // This timer is first at the shared deadline. Inline resumption would
     // observe its posted marker before the marker had a chance to run.
-    EXPECT_TRUE(marker.schedule(worker, deadline, [&](worker_timer_status outcome) {
-        EXPECT_EQ(outcome, worker_timer_status::expired);
+    EXPECT_TRUE(marker.schedule(worker, deadline, [&](ruvia::worker_timer_status outcome) {
+        EXPECT_EQ(outcome, ruvia::worker_timer_status::expired);
         EXPECT_TRUE(worker.defer_completion([&marker_ran] {
             marker_ran = true;
         }));
     }));
-    const auto send = [&]() -> task<void> {
-        const auto result = co_await sender.send_wait(2, options);
-        EXPECT_EQ(result.status(), channel_send_status::timed_out);
-        EXPECT_TRUE(marker_ran) << "channel send";
-    };
-    const auto acquire = [&]() -> task<void> {
-        const auto result = co_await pool.acquire(options);
-        EXPECT_EQ(result.status(), wait_status::timed_out);
-        EXPECT_TRUE(marker_ran) << "pool acquire";
-    };
-    task_scope scope(worker);
-    scope.spawn(send());
-    scope.spawn(acquire());
+    ruvia::task_scope scope(worker);
+    scope.spawn(wait_for_send_timeout(sender, options, marker_ran));
+    scope.spawn(wait_for_acquire_timeout(pool, options, marker_ran));
     const auto result = co_await one_shot.wait(options);
-    EXPECT_EQ(result.status(), wait_status::timed_out);
+    EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
     EXPECT_TRUE(marker_ran) << "one-shot receive";
     co_await scope.join();
     pool.release(held.value());
 }
 
-}  // namespace ruvia::test
-
-namespace worker_timer_tests {
-
 TEST(Ruvia, timer_sleep_rounds_fractional_milliseconds_up) {
     auto& context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::verify_sleep_rounds_up(attachment, loop.worker()));
+    ruvia::test::run_worker_tasks(attachment, verify_sleep_rounds_up(attachment, loop.worker()));
 }
 
-TEST(Ruvia, WaitTimeoutsResumeAfterTimerTurn) {
+TEST(Ruvia, wait_timeouts_resume_after_timer_turn) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::verify_wait_timeouts_resume_after_timer_turn(worker));
+    ruvia::test::run_worker_tasks(attachment, verify_wait_timeouts_resume_after_timer_turn(worker));
 }
 
-TEST(Ruvia, WorkerTimerLifecycle) {
+TEST(Ruvia, worker_timer_lifecycle) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop_for_worker_value = attachment.loop();
@@ -1888,11 +1882,11 @@ bool operation_deadline_uses_one_absolute_deadline() {
 
 }  // namespace
 
-TEST(Ruvia, DeadlineLifecycleTransitionsAreExclusive) {
+TEST(Ruvia, deadline_lifecycle_transitions_are_exclusive) {
     EXPECT_TRUE(deadline_lifecycle_transitions_are_exclusive());
 }
 
-TEST(Ruvia, OperationDeadlineUsesOneAbsoluteDeadline) {
+TEST(Ruvia, operation_deadline_uses_one_absolute_deadline) {
     EXPECT_TRUE(operation_deadline_uses_one_absolute_deadline());
 }
 
@@ -2073,7 +2067,7 @@ TEST(Ruvia, timer_conversions_do_not_narrow_before_saturation) {
     EXPECT_EQ(ruvia::ceil_milliseconds(std::chrono::nanoseconds(1)), std::chrono::milliseconds(1));
 }
 
-namespace ruvia::test::task_completion_tests {
+namespace worker_timer_cold_frame_tests {
 
 struct allocation_counts final {
     std::size_t allocations_{0};
@@ -2158,14 +2152,14 @@ bool check_cold_frame(bool cross_thread) {
     return !ran && counts.allocations_ == counts.deallocations_;
 }
 
-}  // namespace ruvia::test::task_completion_tests
+}  // namespace worker_timer_cold_frame_tests
 
-TEST(Ruvia, ColdTaskFrameSameThread) {
-    EXPECT_TRUE(ruvia::test::task_completion_tests::check_cold_frame<void>(false));
-    EXPECT_TRUE(ruvia::test::task_completion_tests::check_cold_frame<int>(false));
+TEST(Ruvia, cold_task_frame_same_thread) {
+    EXPECT_TRUE(worker_timer_cold_frame_tests::check_cold_frame<void>(false));
+    EXPECT_TRUE(worker_timer_cold_frame_tests::check_cold_frame<int>(false));
 }
 
-TEST(Ruvia, ColdTaskFrameCrossThread) {
-    EXPECT_TRUE(ruvia::test::task_completion_tests::check_cold_frame<void>(true));
-    EXPECT_TRUE(ruvia::test::task_completion_tests::check_cold_frame<int>(true));
+TEST(Ruvia, cold_task_frame_cross_thread) {
+    EXPECT_TRUE(worker_timer_cold_frame_tests::check_cold_frame<void>(true));
+    EXPECT_TRUE(worker_timer_cold_frame_tests::check_cold_frame<int>(true));
 }

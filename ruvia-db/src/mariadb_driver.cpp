@@ -50,6 +50,9 @@ public:
         }
     }
 
+    mysql_library_env(const mysql_library_env&) = delete;
+    mysql_library_env& operator=(const mysql_library_env&) = delete;
+
     ~mysql_library_env() {
         mysql_library_end();
     }
@@ -62,6 +65,9 @@ public:
             throw db_error(backend_error_code::connect_failed, db_driver::mariadb, "failed to initialize the MariaDB client thread");
         }
     }
+
+    mysql_thread_env(const mysql_thread_env&) = delete;
+    mysql_thread_env& operator=(const mysql_thread_env&) = delete;
 
     ~mysql_thread_env() {
         mysql_thread_end();
@@ -82,7 +88,7 @@ void ensure_mysql_thread_initialized() {
     unsigned int seconds = 0;
     if (timeout->value().count() > 0) {
         const auto rounded = std::chrono::ceil<std::chrono::seconds>(timeout->value()).count();
-        seconds = std::in_range<unsigned int>(rounded) ? static_cast<unsigned int>(rounded) : std::numeric_limits<unsigned int>::max();
+        seconds = std::in_range<unsigned int>(rounded) ? static_cast<unsigned int>(rounded) : (std::numeric_limits<unsigned int>::max)();
     }
     return mysql_optionsv(&connection, option, &seconds) == 0;
 }
@@ -500,7 +506,7 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
             record.flight_.sent_ = true;
             data.bytes_in_flight_ += record.flight_.size_;
             ++data.sent_;
-            const auto size_limit = std::numeric_limits<std::size_t>::max();
+            const auto size_limit = (std::numeric_limits<std::size_t>::max)();
             const auto amortized_bytes = record.flight_.size_ <= size_limit / 4 ? record.flight_.size_ * 4 : size_limit;
             http_clear_string_retaining_small(data.send_buffer_, (std::max)(mariadb_pipeline_send_budget, amortized_bytes));
             return;
@@ -1067,9 +1073,11 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
         throw std::bad_alloc();
     }
     struct stmt_guard final {
-        mariadb_statement_cache& cache_;
-        MYSQL_STMT* stmt_;
-        bool prepared_on_server_{false};
+        explicit stmt_guard(mariadb_statement_cache& cache, MYSQL_STMT* stmt) noexcept :
+            cache_(cache),
+            stmt_(stmt) {}
+        stmt_guard(const stmt_guard&) = delete;
+        stmt_guard& operator=(const stmt_guard&) = delete;
 
         ~stmt_guard() {
             if (stmt_ != nullptr) {
@@ -1080,6 +1088,10 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
                 }
             }
         }
+
+        mariadb_statement_cache& cache_;
+        MYSQL_STMT* stmt_;
+        bool prepared_on_server_{false};
     } guard{statements, raw_stmt};
 
     int failed = 0;

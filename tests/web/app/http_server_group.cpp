@@ -567,20 +567,20 @@ TEST(Ruvia, mixed_raw_connection_services_detect_transport_after_single_and_grou
     client.set_verify_mode(asio::ssl::verify_peer);
 
     ruvia::http_server single(runtime.loops_[0], {.connection_ = &raw_transport_answer});
-    const auto start_single = [&]() -> ruvia::task<void> {
-        co_await single.add_connection_service(config);
-        co_await single.start();
+    const auto start_single = [](ruvia::http_server& server_value, ruvia::listen_config listen_config) -> ruvia::task<void> {
+        co_await server_value.add_connection_service(listen_config);
+        co_await server_value.start();
     };
-    runtime.loops_[0].submit(start_single()).take_value().take_value();
+    runtime.loops_[0].submit(start_single(single, config)).take_value().take_value();
     for (const bool secured : {false, true}) {
         asio::ip::tcp::socket peer(io);
         peer.connect(acceptor.local_endpoint());
         auto accepted = acceptor.accept();
-        const auto adopt = [&]() -> ruvia::task<void> {
-            single.adopt(target, accepted.release());
+        const auto adopt_single = [](ruvia::http_server& server_value, ruvia::listener_endpoint endpoint_value, ruvia::native_socket socket_handle) -> ruvia::task<void> {
+            server_value.adopt(endpoint_value, socket_handle);
             co_return;
         };
-        runtime.loops_[0].submit(adopt()).take_value().take_value();
+        runtime.loops_[0].submit(adopt_single(single, target, accepted.release())).take_value().take_value();
         if (secured) {
             asio::ssl::stream<asio::ip::tcp::socket> stream(std::move(peer), client);
             stream.handshake(asio::ssl::stream_base::client);

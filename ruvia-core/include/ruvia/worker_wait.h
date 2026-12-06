@@ -172,14 +172,7 @@ public:
     worker_single_wait_awaiter& operator=(worker_single_wait_awaiter&&) = delete;
 
     ~worker_single_wait_awaiter() {
-        stop_registration_.reset();
-        if (completion_.unconsumed_after_suspend()) {
-            std::terminate();
-        }
-        if (state_) {
-            auto lock = state_->lock_state();
-            (void)state_->wait_slot().detach(this);
-        }
+        (void)detach_ready_before_suspend();
     }
 
     // The first step of every domain await_ready: a wait starts once, on the
@@ -272,6 +265,22 @@ public:
         return completion_.take_value();
     }
     wait_result<t_type> take_value() && = delete;
+
+    // Detaches cancellation/wait slot before suspend and surfaces any unconsumed
+    // pre-suspend outcome so owning awaiters can reclaim its payload or slot.
+    [[nodiscard]] std::optional<wait_result<t_type>> detach_ready_before_suspend() & noexcept {
+        stop_registration_.reset();
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+        if (!state_) {
+            return std::nullopt;
+        }
+        auto lock = state_->lock_state();
+        (void)state_->wait_slot().detach(this);
+        return completion_.take_ready_before_suspend();
+    }
+    std::optional<wait_result<t_type>> detach_ready_before_suspend() && = delete;
 
 private:
     friend class worker_wait_slot<t_type, state_type>;
