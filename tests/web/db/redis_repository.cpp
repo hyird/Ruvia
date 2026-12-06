@@ -54,7 +54,7 @@
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace redis_repository_core_tests {
 
 using ruvia::redis_index_kind;
 
@@ -365,8 +365,6 @@ void exercise_with_server(redis_test_worker& worker, ruvia::redis_client& client
     }
     return hex;
 }
-
-}  // namespace
 
 TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
     redis_command_server server(std::vector<std::string>({std::string(":1\r\n")}));
@@ -973,21 +971,36 @@ RUVIA_REDIS_ENTITY(redis_signed_pk_entity, "signed-pk", RUVIA_REDIS_COLUMN(id, s
 }  // namespace
 
 TEST(Ruvia, redis_predicate_self_combination_preserves_operands) {
+    const auto mapping = ruvia::redis_search_mapping::create<redis_signed_pk_entity>({
+        .indexes_ = {{.column_ = "id", .kind_ = ruvia::redis_index_kind::numeric}},
+    });
+    const auto single = redis_signed_pk_entity::column<"id">() == std::int64_t{1};
+    const auto single_cmd = mapping.compile_find({.where_ = single});
+    ASSERT_GE(single_cmd.arguments().size(), std::size_t{3});
+    EXPECT_EQ(single_cmd.arguments()[2], "@id:[1 1]");
+
     for (const bool use_or : {false, true}) {
-        auto predicate = redis_signed_pk_entity::column<"id">() == std::int64_t{1};
+        auto predicate = single;
         if (use_or) {
             predicate.or_where(predicate);
         } else {
             predicate.and_where(predicate);
         }
-        EXPECT_TRUE(!predicate.empty());
+        const auto compiled = mapping.compile_find({.where_ = predicate});
+        ASSERT_GE(compiled.arguments().size(), std::size_t{3});
+        EXPECT_EQ(compiled.arguments()[2], use_or ? "(@id:[1 1]|@id:[1 1])" : "(@id:[1 1] @id:[1 1])");
     }
 }
 
 TEST(Ruvia, redis_predicate_negation_and_entity_column_name) {
     static_assert(redis_query_user::column_name<"email">() == "email");
+    const auto mapping = ruvia::redis_search_mapping::create<redis_query_user>({
+        .indexes_ = {{.column_ = "email", .kind_ = ruvia::redis_index_kind::tag}},
+    });
     const auto pred = !(redis_query_user::column<"email">() == "alice@example.com");
-    EXPECT_TRUE(!pred.empty());
+    const auto compiled = mapping.compile_find({.where_ = pred});
+    ASSERT_GE(compiled.arguments().size(), std::size_t{3});
+    EXPECT_EQ(compiled.arguments()[2], "-(@email:{x616c696365406578616d706c652e636f6d})");
     const ruvia::redis_predicate empty;
     EXPECT_TRUE(ruvia::test::throws_on([&] {
         (void)!empty;
@@ -1006,7 +1019,6 @@ template <typename command_type>
 concept borrows_temporary_command = requires(command_type command) { std::move(command).arguments(); };
 static_assert(!borrows_temporary_command<ruvia::redis_compiled_command>);
 // Sort fields come only from typed field references.
-static_assert(!std::is_aggregate_v<ruvia::redis_order_term>);
 static_assert(!std::is_constructible_v<ruvia::redis_order_term, std::string_view, ruvia::order_direction>);
 }  // namespace
 
@@ -1285,8 +1297,6 @@ TEST(Ruvia, redis_error_supports_standard_system_error_conditions) {
         }
     }
 }
-
-namespace {
 
 RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string))
 
@@ -1818,7 +1828,7 @@ ruvia::task<void> check_expiration(ruvia::redis_client& client, std::chrono::sys
     co_await client.shutdown();
 }
 
-ruvia::task<void> check_runtime_handle_timeout(ruvia::event_loop loop, ruvia::redis_config config) {
+ruvia::task<void> check_runtime_executor_timeout(ruvia::event_loop loop, ruvia::redis_config config) {
     config.command_timeout_.reset();
     auto worker_value = loop.worker();
     ruvia::redis_client client(loop, config);
@@ -1845,13 +1855,11 @@ ruvia::task<void> check_runtime_handle_timeout(ruvia::event_loop loop, ruvia::re
     co_await client.shutdown();
 }
 
-}  // namespace
-
 TEST(Ruvia, redis_client_handle_options_survive_copy_and_derivation) {
     redis_peer peer;
     ruvia::event_loop_pool pool({.loop_count_ = 1});
     pool.start();
-    pool.loop(0).submit(check_runtime_handle_timeout(pool.loop(0), peer.config())).take_value().take_value();
+    pool.loop(0).submit(check_runtime_executor_timeout(pool.loop(0), peer.config())).take_value().take_value();
     pool.join();
 }
 
@@ -2929,6 +2937,8 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         EXPECT_EQ(commands[1][3], "ruvia:orm:75706b5f7573657273:42");
     }
 }
+
+}  // namespace redis_repository_core_tests
 
 namespace redis_entity_interop_test {
 

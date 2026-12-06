@@ -834,7 +834,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                         }
                         response = make_auto_https_redirect_response(parsed_value.request(), redirect->https_port_);
                         if (http_response_needs_not_acceptable(admission->tail().coding_policy(), parsed_value.request(), response)) {
-                            constexpr auto not_acceptable = http_not_acceptable_coding_error();
+                            static constexpr auto not_acceptable = http_not_acceptable_coding_error();
                             request_rejection = http_request_rejection::error(not_acceptable.status_, static_text{not_acceptable.code_.view()}, not_acceptable.message_.view());
                             break;
                         }

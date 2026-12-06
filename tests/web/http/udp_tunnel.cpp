@@ -25,7 +25,7 @@
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 namespace udp_tunnel_test {
-struct udp_tunnel_observation {
+struct udp_tunnel_observation final {
     std::atomic<bool> eof_{};
     std::atomic<bool> read_overlap_rejected_{};
     std::atomic<bool> write_overlap_rejected_{};
@@ -34,7 +34,7 @@ struct udp_tunnel_observation {
     std::atomic<bool> dynamic_invoked_{};
 };
 
-struct retained_tunnel_results {
+struct retained_tunnel_results final {
     std::optional<ruvia::http_capsule> capsule_;
     std::optional<ruvia::http_datagram> datagram_;
     bool cold_operations_expired_{};
@@ -213,7 +213,7 @@ class udp_tunnel_routes final {
     }
 };
 // A raw HTTP/1.1 peer: the response head and any input already read after it.
-struct upgraded_connection {
+struct upgraded_connection final {
     asio::ip::tcp::socket socket_;
     std::string head_{};
     std::string input_{};

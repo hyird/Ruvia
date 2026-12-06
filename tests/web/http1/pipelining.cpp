@@ -168,10 +168,6 @@ class pipelining_routes final {
     return count;
 }
 
-}  // namespace http1_pipelining_test
-
-using namespace http1_pipelining_test;
-
 TEST(Ruvia, pipelined_responses_of_every_kind_leave_in_request_order) {
     {
         std::ofstream output(pipelined_file_path(), std::ios::binary | std::ios::trunc);
@@ -341,3 +337,5 @@ TEST(Ruvia, a_stalled_reader_does_not_block_other_connections_on_its_worker) {
     stalled.close(ignored);
     server.finish();
 }
+
+}  // namespace http1_pipelining_test

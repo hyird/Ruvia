@@ -19,6 +19,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/fixed_string.h"
+#include "ruvia/lifetimebound.h"
 
 namespace ruvia {
 
@@ -1037,92 +1038,92 @@ public:
     // never snapshots retained after a source replacement or failed append.
     [[nodiscard]] bool has_writes() const;
     [[nodiscard]] bool has_grouping() const;
-    derived_type& cache(const db_cache_options& options = {});
+    derived_type& cache(const db_cache_options& options = {}) RUVIA_LIFETIMEBOUND;
 
     // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
     // the previous clause on validation or allocation failure.
-    derived_type& select(std::span<const db_selection> projections);
-    derived_type& select(std::initializer_list<db_selection> projections) {
+    derived_type& select(std::span<const db_selection> projections) RUVIA_LIFETIMEBOUND;
+    derived_type& select(std::initializer_list<db_selection> projections) RUVIA_LIFETIMEBOUND {
         return select(std::span<const db_selection>(projections.begin(), projections.size()));
     }
-    derived_type& select(const db_selection& projection) {
+    derived_type& select(const db_selection& projection) RUVIA_LIFETIMEBOUND {
         return select(std::span<const db_selection>(&projection, 1));
     }
-    derived_type& add_select(const db_selection& projection);
+    derived_type& add_select(const db_selection& projection) RUVIA_LIFETIMEBOUND;
     // FROM, JOIN, UPDATE/DELETE/INSERT target aliases and CTE names are single
     // unqualified identifiers: a dotted name could never be referenced.
-    derived_type& from(std::string_view table, std::string_view alias = {});
+    derived_type& from(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {});
+    derived_type& from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options = {});
-    derived_type& clear_source();
-    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {});
+    derived_type& from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND;
+    derived_type& clear_source() RUVIA_LIFETIMEBOUND;
+    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
+    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {});
-    derived_type& where(const db_expr& predicate);
-    derived_type& and_where(const db_expr& predicate);
-    derived_type& or_where(const db_expr& predicate);
-    derived_type& clear_where();
-    derived_type& group_by(argument_list<db_expr> expressions);
-    derived_type& add_group_by(const db_expr& expression);
-    derived_type& having(const db_expr& predicate);
-    derived_type& and_having(const db_expr& predicate);
-    derived_type& or_having(const db_expr& predicate);
-    derived_type& clear_having();
-    derived_type& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
-    derived_type& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_);
-    derived_type& clear_order();
-    derived_type& limit(std::optional<query_row_count> count);
+    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND;
+    derived_type& where(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& and_where(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& or_where(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& clear_where() RUVIA_LIFETIMEBOUND;
+    derived_type& group_by(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND;
+    derived_type& add_group_by(const db_expr& expression) RUVIA_LIFETIMEBOUND;
+    derived_type& having(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& and_having(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& or_having(const db_expr& predicate) RUVIA_LIFETIMEBOUND;
+    derived_type& clear_having() RUVIA_LIFETIMEBOUND;
+    derived_type& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND;
+    derived_type& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND;
+    derived_type& clear_order() RUVIA_LIFETIMEBOUND;
+    derived_type& limit(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND;
     template <std::integral integer_type>
         requires(!std::same_as<integer_type, bool>)
-    derived_type& limit(integer_type count);
-    derived_type& offset(std::optional<query_row_count> count);
+    derived_type& limit(integer_type count) RUVIA_LIFETIMEBOUND;
+    derived_type& offset(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND;
     template <std::integral integer_type>
         requires(!std::same_as<integer_type, bool>)
-    derived_type& offset(integer_type count);
-    derived_type& distinct(bool enabled = true);
-    derived_type& returning(argument_list<db_selection> expressions);
+    derived_type& offset(integer_type count) RUVIA_LIFETIMEBOUND;
+    derived_type& distinct(bool enabled = true) RUVIA_LIFETIMEBOUND;
+    derived_type& returning(argument_list<db_selection> expressions) RUVIA_LIFETIMEBOUND;
     // Existing positional rows cannot be reinterpreted with a different column
     // list. Use insert_rows() to append named rows and grow the column union.
     // insert_into(), update() and delete_from() switch the statement kind only
     // while the query holds no clause beyond WHERE and WITH: a retained FROM
     // would otherwise widen the target (use update_from / delete_using).
-    derived_type& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {});
-    derived_type& values(argument_list<db_expr> row);
+    derived_type& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}) RUVIA_LIFETIMEBOUND;
+    derived_type& values(argument_list<db_expr> row) RUVIA_LIFETIMEBOUND;
     // Appends a row-major batch to an INSERT, matching fields by column name.
     // Missing fields in old/new rows become DEFAULT. values.size() must equal
     // columns.size() * row_count. One explicit default-only row is supported;
     // multiple all-default rows require at least one named column. A rejected
     // batch preserves SQL semantics.
-    derived_type& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count);
+    derived_type& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& insert_from(const db_query_clauses<source_type>& query);
+    derived_type& insert_from(const db_query_clauses<source_type>& query) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& insert_from(db_query_clauses<source_type>&& query);
-    derived_type& update(std::string_view table, std::string_view alias = {});
-    derived_type& set(std::string_view column, const db_expr& value);
-    derived_type& set(const db_assignment& assignment);
+    derived_type& insert_from(db_query_clauses<source_type>&& query) RUVIA_LIFETIMEBOUND;
+    derived_type& update(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND;
+    derived_type& set(std::string_view column, const db_expr& value) RUVIA_LIFETIMEBOUND;
+    derived_type& set(const db_assignment& assignment) RUVIA_LIFETIMEBOUND;
     // A batch is published only after every assignment is prepared. Failure
     // preserves the previous assignments; duplicate columns use the last value.
-    derived_type& set(std::span<const db_assignment> assignments);
-    derived_type& set(std::initializer_list<db_assignment> assignments) {
+    derived_type& set(std::span<const db_assignment> assignments) RUVIA_LIFETIMEBOUND;
+    derived_type& set(std::initializer_list<db_assignment> assignments) RUVIA_LIFETIMEBOUND {
         return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
     }
-    derived_type& delete_from(std::string_view table, std::string_view alias = {});
+    derived_type& delete_from(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND;
     // Lock target names are the unqualified FROM names or aliases they lock.
-    derived_type& lock(const db_lock_options& options);
-    derived_type& clear_lock();
+    derived_type& lock(const db_lock_options& options) RUVIA_LIFETIMEBOUND;
+    derived_type& clear_lock() RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {});
+    derived_type& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {});
+    derived_type& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& combine(db_set_operation operation, const db_query_clauses<source_type>& query);
+    derived_type& combine(db_set_operation operation, const db_query_clauses<source_type>& query) RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type& combine(db_set_operation operation, db_query_clauses<source_type>&& query);
+    derived_type& combine(db_set_operation operation, db_query_clauses<source_type>&& query) RUVIA_LIFETIMEBOUND;
 
 protected:
     db_query_clauses() noexcept = default;
@@ -1173,7 +1174,7 @@ public:
     // Renders one expression with inline literals, never bound parameters.
     [[nodiscard]] static std::string render_expression(const db_expr& expression, db_driver driver);
 
-    db_query& on_conflict(const db_conflict_options& conflict);
+    db_query& on_conflict(const db_conflict_options& conflict) RUVIA_LIFETIMEBOUND;
 
     // PostgreSQL bound mode numbers each parameter node once and rejects a
     // statement needing more than 65535 parameters (the protocol's Int16

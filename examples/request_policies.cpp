@@ -18,7 +18,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
 #include "ruvia/security_middleware.h"
-namespace {
+namespace ruvia::examples::request_policies_example {
 
 struct request_label final {
     std::string_view name_;
@@ -82,7 +82,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::request_policies_example
 
 int main() {
     try {

@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -33,6 +32,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
@@ -42,7 +42,7 @@
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace worker_timer_tests {
 
 template <typename worker_type>
 concept can_start_wait_bounds = requires(ruvia::wait_bounds& bounds, worker_type&& worker) {
@@ -110,7 +110,7 @@ bool timer_immediate_shutdown_works() {
         std::promise<void> stopped;
         auto stopped_ready = stopped.get_future();
         asio::post(io_context, [&] {
-            registration.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [](ruvia::worker_timer_status) {});
+            EXPECT_TRUE(registration.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [](ruvia::worker_timer_status) {}));
             attachment.request_stop();
             asio::post(io_context, [&] {
                 stopped.set_value();
@@ -137,11 +137,11 @@ bool off_worker_cancellation_can_race_with_timer_shutdown() {
         std::atomic_int completions{0};
 
         asio::post(io_context, [&] {
-            registration.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&](ruvia::worker_timer_status outcome) {
+            EXPECT_TRUE(registration.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&](ruvia::worker_timer_status outcome) {
                 if (outcome == ruvia::worker_timer_status::cancelled) {
                     completions.fetch_add(1, std::memory_order_relaxed);
                 }
-            });
+            }));
             cancellation = registration.cancellation();
             start.arrive_and_wait();
             attachment.request_stop();
@@ -175,10 +175,10 @@ bool off_worker_cancellation_after_context_stop_does_not_expire_later() {
     bool cancelled = false;
 
     asio::post(io_context, [&] {
-        registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::milliseconds(1), [&](ruvia::worker_timer_status outcome) {
+        EXPECT_TRUE(registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::milliseconds(1), [&](ruvia::worker_timer_status outcome) {
             expired = outcome == ruvia::worker_timer_status::expired;
             cancelled = outcome == ruvia::worker_timer_status::cancelled;
-        });
+        }));
         io_context.stop();
     });
     attachment.run();
@@ -202,9 +202,9 @@ bool off_worker_cancellation_before_queued_stop_timers_does_not_invoke_callback(
     bool invoked = false;
 
     asio::post(io_context, [&] {
-        registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&invoked](ruvia::worker_timer_status) {
+        EXPECT_TRUE(registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&invoked](ruvia::worker_timer_status) {
             invoked = true;
-        });
+        }));
         io_context.stop();
     });
     attachment.run();
@@ -226,9 +226,9 @@ bool explicit_timer_cancellation_notifies_after_quiet_destruction() {
     bool cancelled = false;
 
     asio::post(io_context, [&] {
-        registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&cancelled](ruvia::worker_timer_status outcome) {
+        EXPECT_TRUE(registration->schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&cancelled](ruvia::worker_timer_status outcome) {
             cancelled = outcome == ruvia::worker_timer_status::cancelled;
-        });
+        }));
         registration->cancel_and_notify();
         registration.reset();
         io_context.stop();
@@ -283,19 +283,19 @@ ruvia::task<void> exercise(ruvia::event_loop_attachment& attachment, ruvia::work
     bool expired = false;
     bool cancelled = false;
     ruvia::worker_timer_registration expired_timer;
-    expired_timer.schedule(worker_value, std::chrono::steady_clock::now(), [&expired](ruvia::worker_timer_status outcome) {
+    const bool expired_scheduled = expired_timer.schedule(worker_value, std::chrono::steady_clock::now(), [&expired](ruvia::worker_timer_status outcome) {
         expired = outcome == ruvia::worker_timer_status::expired;
     });
     ruvia::worker_timer_registration cancelled_timer;
-    cancelled_timer.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&cancelled](ruvia::worker_timer_status outcome) {
+    const bool cancelled_scheduled = cancelled_timer.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&cancelled](ruvia::worker_timer_status outcome) {
         cancelled = outcome == ruvia::worker_timer_status::cancelled;
     });
     bool quiet_invoked = false;
     ruvia::worker_timer_registration quiet_timer;
-    quiet_timer.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&quiet_invoked](ruvia::worker_timer_status) {
+    const bool quiet_scheduled = quiet_timer.schedule(worker_value, std::chrono::steady_clock::now() + std::chrono::hours(1), [&quiet_invoked](ruvia::worker_timer_status) {
         quiet_invoked = true;
     });
-    if (!expired_timer.registered() || !cancelled_timer.registered() || !quiet_timer.registered()) {
+    if (!expired_scheduled || !cancelled_scheduled || !quiet_scheduled || !expired_timer.registered() || !cancelled_timer.registered() || !quiet_timer.registered()) {
         co_return;
     }
     cancelled_timer.cancel_and_notify();
@@ -313,8 +313,6 @@ ruvia::task<void> exercise(ruvia::event_loop_attachment& attachment, ruvia::work
     // reports not-elapsed so a periodic loop can stop instead of re-sleeping.
     success = expired && cancelled && !quiet_invoked && first_sleep_elapsed && cancelled_sleep_resumed && !cancelled_sleep_reported_elapsed;
 }
-
-}  // namespace
 
 // A framework-provided wait that ignores the caller's stop token is a hole in
 // every deadline built on that token. These pin that sleep_for's stoppable
@@ -641,7 +639,7 @@ bool self_rescheduling_due_timer_yields_to_other_handlers() {
     ruvia::worker_timer_registration timer;
     int rounds = 0;
     int rounds_before_handler = -1;
-    std::function<void(ruvia::worker_timer_status)> tick;
+    ruvia::move_only_function<void(ruvia::worker_timer_status)> tick;
     tick = [&](ruvia::worker_timer_status outcome) {
         if (outcome != ruvia::worker_timer_status::expired) {
             return;
@@ -680,7 +678,7 @@ bool self_rescheduling_due_timer_preserves_other_expirations() {
     const auto earlier = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     std::string order;
     int rounds = 0;
-    std::function<void(ruvia::worker_timer_status)> tick;
+    ruvia::move_only_function<void(ruvia::worker_timer_status)> tick;
     tick = [&](ruvia::worker_timer_status outcome) {
         if (outcome != ruvia::worker_timer_status::expired) {
             return;
@@ -1183,7 +1181,7 @@ TEST(Ruvia, timer_earlier_deadline_replaces_an_active_wait) {
                 EXPECT_EQ(status, status_type::expired);
                 EXPECT_TRUE(worker.is_current());
                 EXPECT_THROW(static_cast<void>(earlier.cancellation()), std::logic_error);
-                EXPECT_NO_THROW(static_cast<void>(later.cancellation()));
+                static_cast<void>(later.cancellation());
                 order += 'E';
             }));
             EXPECT_TRUE(order.empty());
@@ -1304,7 +1302,7 @@ TEST(Ruvia, timer_past_deadlines_preserve_pending_timers_until_stop) {
                 EXPECT_EQ(rearmed_status, status_type::expired);
                 order += 'C';
                 EXPECT_EQ(later_cancellations, 0);
-                EXPECT_NO_THROW(static_cast<void>(later.cancellation()));
+                static_cast<void>(later.cancellation());
 
                 // This deadline has passed, but its completion is pending in
                 // the next timer round when the queued stop takes effect.
@@ -1413,7 +1411,7 @@ TEST(Ruvia, timer_cancel_notification_does_not_retire_replacement) {
             EXPECT_EQ(++original_notifications, 1);
             EXPECT_TRUE(timer.registered());
             stale.cancel();
-            ASSERT_NO_THROW(timer.cancellation().cancel());
+            timer.cancellation().cancel();
             EXPECT_EQ(replacement_notifications, 0);
         }));
         stale = timer.cancellation();
@@ -1521,7 +1519,7 @@ TEST(Ruvia, TimerCompletionDestructionCancelsOwnedRegistration) {
         }));
         ASSERT_TRUE(owner.schedule(worker, due, [&, sibling = std::move(sibling)](status_type status) {
             EXPECT_EQ(status, status_type::expired);
-            EXPECT_NO_THROW(static_cast<void>(sibling->cancellation()));
+            static_cast<void>(sibling->cancellation());
             order += 'A';
         }));
         ASSERT_TRUE(survivor.schedule(worker, due + std::chrono::milliseconds(2), [&](status_type status) {
@@ -1598,7 +1596,7 @@ TEST(Ruvia, timer_due_callback_replaces_token_cancelled_peer) {
         ASSERT_TRUE(trigger.schedule(worker, due, [&, due](status_type status) {
             EXPECT_EQ(status, status_type::expired);
             order += 'A';
-            ASSERT_NO_THROW(replaced.cancellation().cancel());
+            replaced.cancellation().cancel();
             replaced.cancel();
             asio::post(context, [&] {
                 order += '|';
@@ -1690,6 +1688,29 @@ TEST(Ruvia, timer_shutdown_listener_can_quietly_retire_a_peer) {
     context.run();
 }
 
+TEST(Ruvia, operation_interrupt_rejects_rvalues_and_throws_off_worker_without_mutating_stop_source) {
+    static_assert(!std::is_constructible_v<ruvia::operation_interrupt, ruvia::operation_interrupt_source&&, const ruvia::worker_ref&, const ruvia::operation_options&, void*, ruvia::operation_interrupt::interrupt_type, const char*>);
+    static_assert(!std::is_constructible_v<ruvia::operation_interrupt, ruvia::operation_interrupt_source&, ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_interrupt::interrupt_type, const char*>);
+    static_assert(!std::is_constructible_v<ruvia::operation_interrupt, ruvia::operation_interrupt_source&, const ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_interrupt::interrupt_type, const char*>);
+
+    asio::io_context context;
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 4});
+    const auto loop = attachment.loop();
+    ruvia::operation_interrupt_source source;
+    ruvia::stop_source stop;
+    const ruvia::operation_options options{.stop_token_ = stop.token()};
+    const ruvia::operation_interrupt::interrupt_type noop_interrupt = [](void*) noexcept {};
+    EXPECT_THROW([&] {
+        const ruvia::operation_interrupt interrupt(source, loop.worker(), options, nullptr, noop_interrupt, "off_worker");
+        (void)interrupt;
+    }(), std::logic_error);
+    EXPECT_FALSE(stop.stop_requested());
+    attachment.request_stop();
+    context.run();
+}
+
+}  // namespace worker_timer_tests
+
 namespace ruvia::test {
 
 task<void> verify_sleep_rounds_up(event_loop_attachment& attachment, const worker_ref& worker) {
@@ -1759,6 +1780,8 @@ task<void> verify_wait_timeouts_resume_after_timer_turn(const worker_ref& worker
 
 }  // namespace ruvia::test
 
+namespace worker_timer_tests {
+
 TEST(Ruvia, timer_sleep_rounds_fractional_milliseconds_up) {
     auto& context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
@@ -1785,6 +1808,8 @@ TEST(Ruvia, WorkerTimerLifecycle) {
     attachment.request_stop();
     EXPECT_TRUE(success);
 }
+
+}  // namespace worker_timer_tests
 
 namespace {
 

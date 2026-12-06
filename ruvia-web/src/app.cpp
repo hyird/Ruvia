@@ -367,9 +367,37 @@ application& application::http_client(http_client_config config) & {
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
     std::optional<detail::http_client_definition_type> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&replacement, &retired](detail::app_state& state_value) {
-        upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
-    });
+    for (;;) {
+        bool committed = false;
+        std::size_t needed_capacity = 0;
+        detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&](detail::app_state& state_value) {
+            const std::string_view alias = replacement.alias_;
+            const bool replaces_existing = std::ranges::any_of(state_value.http_clients_, [alias](const detail::http_client_definition_type& current) noexcept {
+                return std::string_view(current.alias_) == alias;
+            });
+            if (replaces_existing || state_value.http_clients_.size() < state_value.http_clients_.capacity()) {
+                upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
+                committed = true;
+                return;
+            }
+            needed_capacity = (std::max)(state_value.http_clients_.capacity() * 2U, std::size_t{4});
+        });
+        if (committed) {
+            return *this;
+        }
+        std::vector<detail::http_client_definition_type> grown;
+        grown.reserve(needed_capacity);
+        std::vector<detail::http_client_definition_type> retired_clients;
+        detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&](detail::app_state& state_value) {
+            if (state_value.http_clients_.capacity() < grown.capacity()) {
+                for (auto& existing : state_value.http_clients_) {
+                    grown.push_back(std::move(existing));
+                }
+                retired_clients.swap(state_value.http_clients_);
+                state_value.http_clients_.swap(grown);
+            }
+        });
+    }
 }
 
 application& application::http_client(std::nullptr_t) & {

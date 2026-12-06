@@ -43,30 +43,26 @@ inline void append_http_text(std::string& output, std::string_view text) {
     if (text.empty()) {
         return;
     }
-    const auto begin = reinterpret_cast<std::uintptr_t>(output.data());
-    const auto source = reinterpret_cast<std::uintptr_t>(text.data());
-    const auto offset = source - begin;
-    if (source >= begin && offset <= output.size() && text.size() - 1 == output.size() - offset) {
-        if (text.size() > output.max_size() - output.size()) {
-            throw std::length_error("HTTP text capacity overflow");
+    if (!output.empty() && address_within_closed_range(text.data(), output.data(), output.size())) {
+        const auto offset = static_cast<std::size_t>(text.data() - output.data());
+        if (text.size() - 1 == output.size() - offset) {
+            if (text.size() > output.max_size() - output.size()) {
+                throw std::length_error("HTTP text capacity overflow");
+            }
+            reserve_geometric(output, output.size() + text.size());
+            output.append(output, offset, text.size() - 1);
+            output.push_back('\0');
+            return;
         }
-        reserve_geometric(output, output.size() + text.size());
-        output.append(output, static_cast<std::size_t>(offset), text.size() - 1);
-        output.push_back('\0');
-        return;
     }
     output.append(text);
 }
 
-// Address intervals compare as unsigned integers: views into unrelated buffers
-// are unrelated pointers, and subtraction avoids forming an overflowing end.
 [[nodiscard]] inline bool http_text_overlaps(std::string_view left, std::string_view right) noexcept {
     if (left.empty() || right.empty()) {
         return false;
     }
-    const auto left_address = reinterpret_cast<std::uintptr_t>(left.data());
-    const auto right_address = reinterpret_cast<std::uintptr_t>(right.data());
-    return left_address >= right_address ? left_address - right_address < right.size() : right_address - left_address < left.size();
+    return address_within_range(left.data(), right.data(), right.size()) || address_within_range(right.data(), left.data(), left.size());
 }
 
 // Whether `text` views bytes `storage` owns, its terminator included: growing or
@@ -139,7 +135,7 @@ private:
     static constexpr std::size_t inline_capacity = 32;
 
     void grow() {
-        constexpr auto maximum = std::numeric_limits<std::size_t>::max() / sizeof(field_type);
+        constexpr auto maximum = (std::numeric_limits<std::size_t>::max)() / sizeof(field_type);
         if (capacity_ >= maximum) {
             throw std::length_error("too many HTTP header descriptors");
         }
@@ -148,7 +144,7 @@ private:
     }
 
     void reallocate(std::size_t next_capacity) {
-        constexpr auto maximum = std::numeric_limits<std::size_t>::max() / sizeof(field_type);
+        constexpr auto maximum = (std::numeric_limits<std::size_t>::max)() / sizeof(field_type);
         if (next_capacity > maximum) {
             throw std::length_error("too many HTTP header descriptors");
         }
@@ -302,7 +298,7 @@ using http_status_code_token_type = std::array<char, http_status_code_token_size
     return {static_cast<char>('0' + value / 100), static_cast<char>('0' + (value / 10) % 10), static_cast<char>('0' + value % 10)};
 }
 
-[[nodiscard]] inline constexpr std::string_view http_status_code_token_view(const http_status_code_token_type& token) noexcept {
+[[nodiscard]] inline constexpr std::string_view http_status_code_token_view(const http_status_code_token_type& token RUVIA_LIFETIMEBOUND) noexcept {
     return std::string_view(token.data(), token.size());
 }
 

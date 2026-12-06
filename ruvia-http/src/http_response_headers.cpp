@@ -301,8 +301,11 @@ http_response_header http_response_headers::make_uninitialized_header(std::strin
     const auto total = name.size() + value_size;
     char* bytes_value = nullptr;
     if (total > 0) {
-        bytes_value = new char[total];
-        std::memcpy(bytes_value, name.data(), name.size());
+        auto owned = std::make_unique_for_overwrite<char[]>(total);
+        if (!name.empty()) {
+            std::memcpy(owned.get(), name.data(), name.size());
+        }
+        bytes_value = owned.release();
     }
     return detail::http_response_header_access::make(bytes_value, static_cast<std::uint32_t>(name.size()), static_cast<std::uint32_t>(value_size), known_bit, true);
 }
@@ -319,15 +322,15 @@ std::optional<http_response_header> http_response_headers::make_static_header(st
 }
 
 void http_response_headers::release_header(http_response_header& header_value) noexcept {
-    if (header_value.owned_ && header_value.bytes_ != nullptr) {
-        delete[] const_cast<char*>(header_value.bytes_);
-    }
-    header_value.bytes_ = nullptr;
+    const char* const bytes = std::exchange(header_value.bytes_, nullptr);
+    const bool owned = std::exchange(header_value.owned_, false);
     header_value.name_size_ = 0;
     header_value.value_size_ = 0;
     header_value.known_bit_ = 0;
-    header_value.owned_ = false;
     header_value.append_ = false;
+    if (owned && bytes != nullptr) {
+        const std::unique_ptr<const char[]> retired(bytes);
+    }
 }
 
 void http_response_headers::truncate(iterator new_end) noexcept {

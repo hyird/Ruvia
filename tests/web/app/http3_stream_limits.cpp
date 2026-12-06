@@ -344,10 +344,6 @@ template <typename predicate_type>
     return true;
 }
 
-}  // namespace http3_stream_limits_test
-
-using namespace http3_stream_limits_test;
-
 // AGENTS.md §4: request content past the connection's inbound buffer budget
 // is answered with 503, as for HTTP/1 and HTTP/2. The budget is also the
 // connection's QUIC receive window, so only a buffered body -- whose credit
@@ -678,3 +674,5 @@ TEST(Ruvia, http3_refused_connect_drops_optimistic_tunnel_bytes_and_answers) {
     }
     server.finish();
 }
+
+}  // namespace http3_stream_limits_test

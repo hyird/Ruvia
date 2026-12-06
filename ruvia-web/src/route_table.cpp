@@ -734,7 +734,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             std::optional<std::string> fallback_path_storage;
             const auto fallback_probe = resolution.rejected() != nullptr || document_root.root() == nullptr ? document_root_probe{} : probe_document_root_resource(document_root, request, decoded_fallback_path, fallback_path_storage);
             const auto method = request.known_method();
-            std::optional<scoped_route_context> unmatched_scoped;
+            std::optional<detail::scoped_route_context> unmatched_scoped;
             if (fallback_probe.entry_.has_value() && (method == http_known_method::get || method == http_known_method::head)) {
                 auto& context_value = unmatched_scoped.emplace(request, services).context_;
                 detail::context_access::services(context_value).bind_routes(*this);
@@ -955,7 +955,7 @@ task<http_response> detail::route_table::respond_error(const http_request& reque
         co_return response;
     }
 
-    scoped_route_context scoped(request, services);
+    detail::scoped_route_context scoped(request, services);
     auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     auto terminal = [error, error_handler](context& terminal_context) {
@@ -988,7 +988,7 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
         co_return std::move(answer.response_);
     }
 
-    scoped_route_context scoped(request, services);
+    detail::scoped_route_context scoped(request, services);
     auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     auto response = co_await respond_exception(context_value, exception, error_handler);
@@ -1002,7 +1002,7 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
         co_return make_route_not_found_response();
     }
 
-    scoped_route_context scoped(request, services);
+    detail::scoped_route_context scoped(request, services);
     auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
     // The handler's own failure keeps going through respond_exception, exactly as
@@ -1101,7 +1101,7 @@ private:
 
 task<std::optional<http_response>> detail::route_table::dispatch_stream_route(const http_request& request, const resolved_route& resolved, route_stream_handler handler, const context_services& services, response_stream_writer* response_stream) const {
     const auto& route = resolved.route();
-    scoped_route_context scoped(request, resolved, services);
+    detail::scoped_route_context scoped(request, resolved, services);
     auto& context_value = scoped.context_;
     auto& context_services_value = detail::context_access::services(context_value);
     context_services_value.bind_routes(*this);

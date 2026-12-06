@@ -67,18 +67,18 @@ using tls_certificate_id = std::uint64_t;
 // file access or borrowed application identity is needed.
 struct tls_certificate_selection final {
     std::uint64_t connection_id_{};
-    ip_address remote_address_;
+    ip_address remote_address_{};
     std::uint16_t remote_port_{};
-    std::string_view server_name_;
-    std::optional<ip_address> local_address_;
+    std::string_view server_name_{};
+    std::optional<ip_address> local_address_{};
     std::uint16_t local_port_{};
     bool quic_{};
     std::uint16_t legacy_version_{};
-    std::span<const std::uint16_t> cipher_suites_;
-    std::span<const std::uint16_t> signature_algorithms_;
-    std::span<const std::uint16_t> supported_versions_;
-    std::span<const std::uint16_t> supported_groups_;
-    std::span<const std::string_view> alpn_;
+    std::span<const std::uint16_t> cipher_suites_{};
+    std::span<const std::uint16_t> signature_algorithms_{};
+    std::span<const std::uint16_t> supported_versions_{};
+    std::span<const std::uint16_t> supported_groups_{};
+    std::span<const std::string_view> alpn_{};
 
     [[nodiscard]] bool offers_signature_algorithm(std::uint16_t algorithm) const noexcept;
 };
@@ -151,7 +151,7 @@ struct tls_fixed_identities final {
 // not be null and id_ not zero (std::invalid_argument). Updating the library
 // never rebuilds contexts, ticket keys or caches.
 struct tls_stored_identity final {
-    std::shared_ptr<tls_certificate_store> store_;
+    std::shared_ptr<tls_certificate_store> store_{};
     tls_certificate_id id_{};
 };
 
@@ -160,8 +160,8 @@ struct tls_stored_identity final {
 // (std::invalid_argument). Updating the library never rebuilds contexts,
 // ticket keys or caches.
 struct tls_selected_identities final {
-    std::shared_ptr<tls_certificate_store> store_;
-    std::shared_ptr<const tls_certificate_selector> select_;
+    std::shared_ptr<tls_certificate_store> store_{};
+    std::shared_ptr<const tls_certificate_selector> select_{};
 };
 
 // One HTTPS listener's TLS settings. The listener negotiates TLS 1.2 or 1.3;

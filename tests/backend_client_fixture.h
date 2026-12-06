@@ -75,17 +75,17 @@ public:
     struct postgres_reply final {
         std::string column_{"v"};
         std::uint32_t type_{25};
-        std::vector<std::string> rows_;
+        std::vector<std::string> rows_{};
         // Marks NULL fields in the single-column rows_ representation.
-        std::vector<bool> null_rows_;
+        std::vector<bool> null_rows_{};
         std::string command_{"SELECT 1"};
         char status_{'I'};
         bool deferred_{false};
         // Non-empty: ErrorResponse with this message, sql_state_ and routine_,
         // at Bind by default or at the phase selected below.
-        std::string error_;
+        std::string error_{};
         std::string sql_state_{"42601"};
-        std::string routine_;
+        std::string routine_{};
         // COPY keeps the connection in transfer state; no ReadyForQuery follows.
         postgres_copy_direction copy_{postgres_copy_direction::none};
         // Flights read before anything is written: this reply answers the
@@ -103,8 +103,8 @@ public:
         // Nonzero: held, like deferred_, until release_hold() names it.
         std::size_t hold_{0};
         // Non-empty: multi-column text metadata and row values replace column_/rows_.
-        std::vector<std::string> columns_;
-        std::vector<std::vector<std::string>> values_;
+        std::vector<std::string> columns_{};
+        std::vector<std::vector<std::string>> values_{};
         // Sends the first row before deferred_/hold_ gates the remaining rows.
         bool first_row_before_hold_{false};
         // The statement completes, but implicit commit fails at Sync.
@@ -142,12 +142,12 @@ public:
     // prepare_fails_: then it takes the reply and is refused with error_.
     struct maria_reply final {
         std::string column_{"v"};
-        std::vector<std::string> rows_;
-        std::vector<bool> null_rows_;
+        std::vector<std::string> rows_{};
+        std::vector<bool> null_rows_{};
         std::uint64_t affected_rows_{0};
         std::uint64_t insert_id_{0};
         std::uint16_t status_{2};
-        std::string error_;
+        std::string error_{};
         std::uint16_t code_{1064};
         std::string sql_state_{"42000"};
         // A procedure call: the row set ends flagged with more results, and a
@@ -164,8 +164,8 @@ public:
         bool close_after_{false};
         // Nonzero: held, like deferred_, until release_hold() names it.
         std::size_t hold_{0};
-        std::vector<maria_column> columns_;
-        std::vector<std::vector<std::optional<std::string>>> binary_rows_;
+        std::vector<maria_column> columns_{};
+        std::vector<std::vector<std::optional<std::string>>> binary_rows_{};
         bool prepare_fails_{false};
         // Nonzero: the commands this reply answers are not read until
         // release_hold() names it, so the client's writes back up.
@@ -174,18 +174,18 @@ public:
         // for this file, reads its content and answers OK; a packet out of
         // sequence, as a command sent behind the LOAD would be, is logged as
         // "desync" and closes the connection, as the server does.
-        std::string local_infile_;
+        std::string local_infile_{};
         // The row set ends with the ERR packet of error_ instead of its EOF,
         // as a statement failing while it produces rows (a DOUBLE out of
         // range) does.
         bool error_after_rows_{false};
         // System variables its OK packet reports as changed, as session
         // tracking does.
-        std::vector<std::pair<std::string, std::string>> tracked_;
+        std::vector<std::pair<std::string, std::string>> tracked_{};
         // Non-empty: the columns the COM_STMT_PREPARE answer describes in
         // place of columns_, as when a table was altered between the prepare
         // and the execution, or as a UNION of YEAR columns is described.
-        std::vector<maria_column> prepare_columns_;
+        std::vector<maria_column> prepare_columns_{};
         // Nonzero: send metadata and rows first, then hold the row-set EOF
         // until release_hold() names it. Packet sequence numbers stay intact.
         std::size_t row_end_hold_{0};
@@ -1549,9 +1549,9 @@ inline void record_failure(const ruvia::db_error& error, outcome& result) {
     result.sql_state_ = error.sql_state().value_or("");
 }
 
-inline ruvia::task<void> query(ruvia::db_executor handle, std::string_view sql, outcome& result) {
+inline ruvia::task<void> query(ruvia::db_executor executor, std::string_view sql, outcome& result) {
     try {
-        const ruvia::db_rows rows = co_await handle.query(sql);
+        const ruvia::db_rows rows = co_await executor.query(sql);
         result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
@@ -1560,18 +1560,18 @@ inline ruvia::task<void> query(ruvia::db_executor handle, std::string_view sql, 
     }
 }
 
-inline ruvia::task<void> query_id(ruvia::db_executor handle, std::string_view sql, std::int64_t id, outcome& result) {
+inline ruvia::task<void> query_id(ruvia::db_executor executor, std::string_view sql, std::int64_t id, outcome& result) {
     try {
-        const ruvia::db_rows rows = co_await handle.query(sql, id);
+        const ruvia::db_rows rows = co_await executor.query(sql, id);
         result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
     }
 }
 
-inline ruvia::task<void> execute(ruvia::db_executor handle, std::string_view sql, outcome& result) {
+inline ruvia::task<void> execute(ruvia::db_executor executor, std::string_view sql, outcome& result) {
     try {
-        const auto executed = co_await handle.execute(sql);
+        const auto executed = co_await executor.execute(sql);
         result.affected_rows_ = executed.affected_rows();
         result.insert_id_ = executed.last_insert_id();
     } catch (const ruvia::db_error& error) {
@@ -1581,9 +1581,9 @@ inline ruvia::task<void> execute(ruvia::db_executor handle, std::string_view sql
     }
 }
 
-inline ruvia::task<void> begin_and_commit(ruvia::db_executor handle, outcome& result) {
+inline ruvia::task<void> begin_and_commit(ruvia::db_executor executor, outcome& result) {
     try {
-        auto transaction = co_await handle.begin_transaction();
+        auto transaction = co_await executor.begin_transaction();
         co_await transaction.commit();
         result.value_ = "committed";
     } catch (const ruvia::db_error& error) {

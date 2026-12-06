@@ -103,9 +103,9 @@ void require(bool condition, const char* message) {
 
 #if defined(RUVIA_ENABLE_HTTP2)
 struct outbound_allocation_observation final {
-    std::size_t allocations{};
-    bool failed{};
-    bool terminal{};
+    std::size_t allocations_{};
+    bool failed_{};
+    bool terminal_{};
 };
 #endif
 
@@ -259,19 +259,19 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
                     const auto result = server.submit_response_head(head->stream_id(), response, plan);
                     committed = result.has_value();
                 } catch (const std::bad_alloc&) {
-                    observed.failed = true;
+                    observed.failed_ = true;
                 }
-                observed.allocations = allocation_index;
+                observed.allocations_ = allocation_index;
             } else {
                 const auto result = server.submit_response_head(head->stream_id(), response, plan);
                 committed = result.has_value();
             }
-            observed.terminal = server.connection_error().has_value();
-            if (observed.failed && observed.terminal) {
+            observed.terminal_ = server.connection_error().has_value();
+            if (observed.failed_ && observed.terminal_) {
                 const auto retry = server.submit_response_head(head->stream_id(), response, plan);
                 require(!retry && retry.error() == ruvia::http_response_head_error::closed, "fatal compression failure accepted another submission");
             } else {
-                if (observed.failed) {
+                if (observed.failed_) {
                     const auto retry = server.submit_response_head(head->stream_id(), response, plan);
                     committed = retry.has_value();
                 }
@@ -323,17 +323,17 @@ TEST(Ruvia, http1_response_head_move_publishes_before_retiring_heap_storage) {
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_memory) {
     const auto baseline = exercise_warmed_outbound_compression((std::numeric_limits<std::size_t>::max)());
-    ASSERT_FALSE(baseline.failed);
-    ASSERT_FALSE(baseline.terminal);
-    ASSERT_NE(baseline.allocations, 0U);
+    ASSERT_FALSE(baseline.failed_);
+    ASSERT_FALSE(baseline.terminal_);
+    ASSERT_NE(baseline.allocations_, 0U);
     std::size_t terminal = 0;
-    for (std::size_t index = 0; index != baseline.allocations; ++index) {
+    for (std::size_t index = 0; index != baseline.allocations_; ++index) {
         const auto observed = exercise_warmed_outbound_compression(index);
-        EXPECT_TRUE(observed.failed) << "allocation " << index;
-        terminal += observed.terminal;
+        EXPECT_TRUE(observed.failed_) << "allocation " << index;
+        terminal += observed.terminal_;
     }
     EXPECT_NE(terminal, 0U);
-    ::testing::Test::RecordProperty("allocation_failure_sites", std::to_string(baseline.allocations));
+    ::testing::Test::RecordProperty("allocation_failure_sites", std::to_string(baseline.allocations_));
     ::testing::Test::RecordProperty("terminal_failure_sites", std::to_string(terminal));
 }
 #endif
@@ -420,10 +420,10 @@ TEST(Ruvia, sse_append_reuses_storage_that_fits_the_normalized_data_lines) {
     expected.append(data_line);
     expected.push_back('\n');
 
-    ASSERT_NO_THROW({
+    {
         allocation_scope scope(0);
         ruvia::append_sse_message(output, {.data_ = data});
-    });
+    }
     EXPECT_EQ(output, expected);
 }
 
@@ -450,7 +450,7 @@ TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_ev
 TEST(Ruvia, sse_parser_transfers_large_ids_and_discards_unpublished_updates) {
     const std::string large_id(128 * 1024, 'x');
     const auto field = "id: " + large_id + '\n';
-    const auto oversized_data = "data: " + large_id + "x\n\n";
+    const auto oversized_payload = "data: " + large_id + "x\n\n";
     ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(large_id.size())});
     const auto empty = live_allocations.load();
 
@@ -479,7 +479,7 @@ TEST(Ruvia, sse_parser_transfers_large_ids_and_discards_unpublished_updates) {
     parser.reset();
     ASSERT_TRUE(parser.parse("id: previous\n\n").holds<ruvia::decode_need_input>());
     ASSERT_TRUE(parser.parse(field).holds<ruvia::decode_need_input>());
-    const auto failed = parser.parse(oversized_data);
+    const auto failed = parser.parse(oversized_payload);
     EXPECT_TRUE(failed.holds<ruvia::sse_parse_failure>());
     EXPECT_EQ(parser.last_event_id(), "previous");
     EXPECT_EQ(live_allocations.load(), empty);
@@ -487,7 +487,7 @@ TEST(Ruvia, sse_parser_transfers_large_ids_and_discards_unpublished_updates) {
 
 TEST(Ruvia, sse_parser_discards_unpublished_event_on_allocation_failure) {
     const auto pending_id = "id: " + std::string(128 * 1024, 'x') + '\n';
-    const auto data = "data: " + std::string(128 * 1024, 'y') + "\n\n";
+    const auto payload = "data: " + std::string(128 * 1024, 'y') + "\n\n";
     ruvia::sse_parser parser;
     ASSERT_TRUE(parser.parse("id: previous\n\n").holds<ruvia::decode_need_input>());
     const auto baseline = live_allocations.load();
@@ -495,7 +495,7 @@ TEST(Ruvia, sse_parser_discards_unpublished_event_on_allocation_failure) {
 
     ASSERT_THROW({
         allocation_scope scope(0);
-        (void)parser.parse(data);
+        (void)parser.parse(payload);
     },
         std::bad_alloc);
     const auto after_failure = live_allocations.load();

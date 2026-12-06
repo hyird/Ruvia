@@ -22,6 +22,7 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
+#include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -103,6 +104,7 @@ public:
                 std::terminate();
             }
         } catch (...) {
+            report_unhandled_failure("worker_dispatcher::defer_or_terminate", std::current_exception());
             std::terminate();
         }
     }
@@ -116,7 +118,7 @@ public:
     // Runs `callback` once the worker is idle, inline if it already is; false,
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
-    bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion);
+    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion);
     // From any thread. A notified cancellation of a still-live timer delivers
     // `cancelled` inline from the handler a foreign thread posts, or deferred
     // when the caller is already running on this worker.

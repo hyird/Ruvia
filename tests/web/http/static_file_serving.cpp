@@ -951,11 +951,11 @@ TEST(Ruvia, file_if_range_same_second_updates_require_an_etag) {
         const auto file = response.file_body();
         return file ? static_file_test::read_file_response_body(*file) : std::string(response.body());
     };
-    struct observation {
-        ruvia::http_status_code status{ruvia::http_status::internal_server_error};
-        std::string last_modified{};
-        std::string etag{};
-        std::string bytes{};
+    struct observation final {
+        ruvia::http_status_code status_{ruvia::http_status::internal_server_error};
+        std::string last_modified_{};
+        std::string etag_{};
+        std::string bytes_{};
     };
     for (const bool use_static : {false, true}) {
         std::optional<ruvia::static_root> root;
@@ -991,17 +991,17 @@ TEST(Ruvia, file_if_range_same_second_updates_require_an_etag) {
             root.emplace(dir);
         }
         const auto after = serve(false, std::nullopt);
-        EXPECT_EQ(before.status, ruvia::http_status::ok);
-        EXPECT_EQ(after.status, ruvia::http_status::ok);
-        EXPECT_EQ(before.last_modified, after.last_modified);
-        EXPECT_TRUE(before.etag != after.etag);
-        const auto date_range = serve(true, before.last_modified);
-        EXPECT_EQ(date_range.status, ruvia::http_status::ok);
-        EXPECT_EQ(date_range.bytes, std::string("0123456789"));
-        EXPECT_EQ(serve(true, before.etag).status, ruvia::http_status::ok);
-        const auto etag_range = serve(true, after.etag);
-        EXPECT_EQ(etag_range.status, ruvia::http_status::partial_content);
-        EXPECT_EQ(etag_range.bytes, std::string("45678"));
+        EXPECT_EQ(before.status_, ruvia::http_status::ok);
+        EXPECT_EQ(after.status_, ruvia::http_status::ok);
+        EXPECT_EQ(before.last_modified_, after.last_modified_);
+        EXPECT_TRUE(before.etag_ != after.etag_);
+        const auto date_range = serve(true, before.last_modified_);
+        EXPECT_EQ(date_range.status_, ruvia::http_status::ok);
+        EXPECT_EQ(date_range.bytes_, std::string("0123456789"));
+        EXPECT_EQ(serve(true, before.etag_).status_, ruvia::http_status::ok);
+        const auto etag_range = serve(true, after.etag_);
+        EXPECT_EQ(etag_range.status_, ruvia::http_status::partial_content);
+        EXPECT_EQ(etag_range.bytes_, std::string("45678"));
     }
 }
 
@@ -1017,12 +1017,12 @@ TEST(Ruvia, file_partial_responses_to_if_range_omit_repeated_representation_fiel
         std::ofstream output(path, std::ios::binary | std::ios::trunc);
         output << "0123456789";
     }
-    struct observation {
-        ruvia::http_status_code status{ruvia::http_status::internal_server_error};
-        std::optional<std::string> content_type;
-        std::optional<std::string> last_modified;
-        std::optional<std::string> etag;
-        std::optional<std::string> content_range;
+    struct observation final {
+        ruvia::http_status_code status_{ruvia::http_status::internal_server_error};
+        std::optional<std::string> content_type_{};
+        std::optional<std::string> last_modified_{};
+        std::optional<std::string> etag_{};
+        std::optional<std::string> content_range_{};
     };
     const auto copy = [](std::optional<std::string_view> value) {
         return value ? std::optional<std::string>(std::string(*value)) : std::nullopt;
@@ -1045,24 +1045,24 @@ TEST(Ruvia, file_partial_responses_to_if_range_omit_repeated_representation_fiel
             return result;
         };
         const auto plain = serve("bytes=4-8", std::nullopt);
-        EXPECT_EQ(plain.status, ruvia::http_status::partial_content);
-        EXPECT_TRUE(plain.content_type.has_value());
-        EXPECT_TRUE(plain.last_modified.has_value());
-        EXPECT_TRUE(plain.etag.has_value());
-        const auto etag = plain.etag ? std::string_view(*plain.etag) : std::string_view{};
+        EXPECT_EQ(plain.status_, ruvia::http_status::partial_content);
+        EXPECT_TRUE(plain.content_type_.has_value());
+        EXPECT_TRUE(plain.last_modified_.has_value());
+        EXPECT_TRUE(plain.etag_.has_value());
+        const auto etag = plain.etag_ ? std::string_view(*plain.etag_) : std::string_view{};
 
         const auto conditional = serve("bytes=4-8", etag);
-        EXPECT_EQ(conditional.status, ruvia::http_status::partial_content);
-        EXPECT_TRUE(!conditional.content_type.has_value());
-        EXPECT_TRUE(!conditional.last_modified.has_value());
-        EXPECT_TRUE(conditional.etag == std::optional<std::string_view>(etag));
-        EXPECT_TRUE(conditional.content_range == std::optional<std::string>(std::string("bytes 4-8/10")));
+        EXPECT_EQ(conditional.status_, ruvia::http_status::partial_content);
+        EXPECT_TRUE(!conditional.content_type_.has_value());
+        EXPECT_TRUE(!conditional.last_modified_.has_value());
+        EXPECT_TRUE(conditional.etag_ == std::optional<std::string_view>(etag));
+        EXPECT_TRUE(conditional.content_range_ == std::optional<std::string>(std::string("bytes 4-8/10")));
 
         const auto multipart = serve("bytes=0-1,4-5", etag);
-        EXPECT_EQ(multipart.status, ruvia::http_status::partial_content);
-        EXPECT_TRUE(multipart.content_type.has_value() && multipart.content_type->starts_with("multipart/byteranges; boundary="));
-        EXPECT_TRUE(!multipart.last_modified.has_value());
-        EXPECT_TRUE(multipart.etag == std::optional<std::string_view>(etag));
+        EXPECT_EQ(multipart.status_, ruvia::http_status::partial_content);
+        EXPECT_TRUE(multipart.content_type_.has_value() && multipart.content_type_->starts_with("multipart/byteranges; boundary="));
+        EXPECT_TRUE(!multipart.last_modified_.has_value());
+        EXPECT_TRUE(multipart.etag_ == std::optional<std::string_view>(etag));
     }
     root.reset();
 }
@@ -1349,7 +1349,7 @@ TEST(Ruvia, static_file_if_match_takes_precedence_over_if_unmodified_since) {
     options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
     static_root root(dir, std::move(options));
 
-    struct header {
+    struct header final {
         std::string_view name_;
         std::string_view value_;
     };

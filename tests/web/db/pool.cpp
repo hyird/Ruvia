@@ -925,7 +925,7 @@ TEST(Ruvia, database_config_rejects_non_host_dns_inputs) {
     }
 }
 
-namespace {
+namespace db_migration_live_tests {
 
 class migration_live_test : public ::testing::TestWithParam<ruvia::db_driver> {
 protected:
@@ -1207,13 +1207,13 @@ TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
     use_database(acquire_gate);
 }
 
-INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), [](const auto& info) {
-    return info.param == ruvia::db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), [](const auto& param_info) {
+    return param_info.param == ruvia::db_driver::postgresql ? "PostgreSQL" : "MariaDB";
 });
 
-}  // namespace
+}  // namespace db_migration_live_tests
 
-namespace {
+namespace db_statement_io_tests {
 
 enum class statement_kind : std::uint8_t { query,
     execute,
@@ -1268,8 +1268,6 @@ void check_session_ended_while_idle(ruvia::test::backend_startup_peer& peer, ruv
     EXPECT_TRUE(after == "after");
     EXPECT_EQ(peer.startups(), std::size_t{2});
 }
-
-}  // namespace
 
 // The peer drops the connection after the first row of a row set. Every
 // statement shape must report that as an I/O failure: neither as caller misuse
@@ -1496,8 +1494,10 @@ TEST(Ruvia, db_mariadb_statement_error_omits_server_text) {
 }
 #endif
 
+}  // namespace db_statement_io_tests
+
 #ifdef RUVIA_ENABLE_POSTGRESQL
-namespace {
+namespace db_pg_prepared_cache_tests {
 
 constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id = $1";
 
@@ -1508,8 +1508,6 @@ ruvia::task<std::string> first_value(ruvia::db_executor& executor, param_type pa
 }
 
 using parameter_values = std::vector<std::optional<std::string>>;
-
-}  // namespace
 
 // A statement runs unnamed on its first use, is parsed as a named statement on
 // its second, and is bound by name afterwards. The server fixes parameter
@@ -1639,6 +1637,8 @@ TEST(Ruvia, db_postgresql_stale_sql_state_raised_by_the_statement_is_not_retried
     EXPECT_TRUE(after == "c");
     EXPECT_EQ(peer.postgres_parses().size(), std::size_t{3});
 }
+
+}  // namespace db_pg_prepared_cache_tests
 #endif
 
 namespace database_tls_tests {
@@ -2184,6 +2184,40 @@ TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_
     EXPECT_EQ(q2.value_, "second");
     EXPECT_EQ(q3.value_, "third");
     EXPECT_EQ(peer.startups(), std::size_t{1});
+}
+
+TEST(Ruvia, db_query_stream_read_honors_host_stop_while_per_call_token_stays_live) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<peer_type::postgres_reply>({{.rows_ = {"first", "second"}, .command_ = "SELECT 2", .deferred_ = true, .first_row_before_hold_ = true}}));
+    auto config = peer.config();
+    config.read_timeout_.reset();
+    auto& io = test::new_test_io_context();
+    auto attachment = event_loop_attachment(io, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), config);
+    stop_source per_call_stop;
+    std::optional<std::error_code> failure;
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        auto stream = co_await connected.db().query_stream("SELECT v");
+        const auto first = co_await stream.read({.stop_token_ = per_call_stop.token()});
+        EXPECT_TRUE(first && first->find("v").value_->as<std::string_view>() == "first");
+        task_scope pending(connected.worker());
+        const auto stop_host = [&]() -> task<void> {
+            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(20));
+            connected.request_stop();
+        };
+        pending.spawn(stop_host());
+        try {
+            (void)co_await stream.read({.stop_token_ = per_call_stop.token()});
+        } catch (const db_error& error) {
+            failure = error.code();
+        }
+        co_await pending.join();
+    });
+    EXPECT_FALSE(per_call_stop.stop_requested());
+    EXPECT_TRUE(failure == backend_error_code::closing || failure == backend_error_code::cancelled);
+    peer.release_replies();
+    peer.wait_for_disconnects();
 }
 #endif
 

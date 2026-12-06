@@ -10,7 +10,7 @@
 
 // Each invalid or conflicting controller fails startup only for the test_app
 // that names it, so every case shares one executable that starts no application.
-namespace {
+namespace route_conflict_tests {
 
 class route_conflict_controller final {
 public:
@@ -91,8 +91,6 @@ private:
     return {};
 }
 
-}  // namespace
-
 TEST(Ruvia, route_conflict_rejects_equal_precedence_dynamic_routes_at_startup) {
     ruvia::test_app app;
     app.controllers<route_conflict_controller>();
@@ -104,13 +102,13 @@ TEST(Ruvia, route_conflict_rejects_equal_precedence_dynamic_routes_at_startup) {
 TEST(Ruvia, route_encoded_duplicate_rejects_equivalent_spellings_at_startup) {
     ruvia::test_app app;
     app.controllers<route_encoded_duplicate_controller>();
-    EXPECT_FALSE(startup_error(app, "/dup/admin").empty());
+    EXPECT_NE(startup_error(app, "/dup/admin").find("duplicate route registration"), std::string::npos);
 }
 
 TEST(Ruvia, route_protocol_rejects_invalid_connect_protocol_at_startup) {
     ruvia::test_app app;
     app.controllers<route_protocol_controller>();
-    EXPECT_FALSE(startup_error(app, "/foo/example.test/53").empty());
+    EXPECT_NE(startup_error(app, "/foo/example.test/53").find("CONNECT protocol must be an HTTP token"), std::string::npos);
 }
 
 TEST(Ruvia, route_dot_segment_pattern_is_rejected_at_startup) {
@@ -132,3 +130,5 @@ TEST(Ruvia, route_test_apps_serve_only_their_named_controllers) {
     EXPECT_EQ(named.dispatch(ruvia::test_request::get("/valid")).status(), ruvia::http_status::ok);
     EXPECT_EQ(unnamed.dispatch(ruvia::test_request::get("/valid")).status(), ruvia::http_status::not_found);
 }
+
+}  // namespace route_conflict_tests

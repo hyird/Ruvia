@@ -365,7 +365,7 @@ TEST(Ruvia, readded_http3_listener_serves_new_and_retired_connections_on_every_w
     const ruvia::listener_endpoint endpoint{.address_ = "127.0.0.1", .port_ = https.port()};
     control_loop().submit(app.remove_listener(control_loop().worker(), endpoint)).take_value().take_value();
     config.tls_ = tls_of(second);
-    ASSERT_NO_THROW(control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value());
+    control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value();
     std::vector<std::unique_ptr<ruvia::test::http3_test_client>> current;
     for (int attempt = 0; attempt < 4; ++attempt) {
         auto client = std::make_unique<ruvia::test::http3_test_client>(udp, second.ca_file_, "localhost", 5s);
@@ -430,7 +430,7 @@ TEST(Ruvia, readded_http3_listener_without_connections_releases_its_udp_sockets)
     ASSERT_TRUE(started().try_acquire_for(10s));
     wait_until_running(app);
     for (int attempt = 0; attempt < 4; ++attempt) {
-        ASSERT_NO_THROW(control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value());
+        control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value();
 #if !defined(_WIN32)
         // The wildcard reservation would itself prevent an exclusive bind.
         udp_reservation.reset();
@@ -504,10 +504,6 @@ int listening_socket(std::uint16_t port, bool group = true) {
     return ntohs(address.sin_port);
 }
 #endif
-
-}  // namespace listener_sockets_test
-
-using namespace listener_sockets_test;
 
 #if !defined(_WIN32)
 // listen() owns the sockets it is handed: the next run() serves on them
@@ -1036,7 +1032,7 @@ TEST(Ruvia, mixed_listener_shares_one_socket_group_and_preserves_transport_throu
         ruvia::test::app_run runner(app);
         ASSERT_TRUE(started().try_acquire_for(10s));
         wait_until_running(app);
-        ASSERT_NO_THROW(control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value());
+        control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value();
         std::thread plaintext([&] {
             asio::io_context peer_io;
             for (int attempt = 0; attempt < 12; ++attempt) {
@@ -1166,3 +1162,5 @@ TEST(Ruvia, mixed_listener_rejects_conflicting_inheritance_vectors_and_closes_ev
     EXPECT_TRUE(closed(https));
 }
 #endif
+
+}  // namespace listener_sockets_test

@@ -1086,6 +1086,8 @@ TEST(Ruvia, http_origin_authority_brackets_ipv6_and_omits_default_port) {
     EXPECT_EQ(authority_for(origin_for("example.com", 0)), std::string("example.com:0"));
 }
 
+namespace client_request_tests {
+
 using namespace ruvia::test;
 
 namespace {
@@ -1776,3 +1778,5 @@ TEST(Ruvia, http1_chunk_header_buffer_covers_size_t_max) {
     EXPECT_EQ(encoded.size(), sizeof(std::size_t) * 2 + 2);
     EXPECT_TRUE(encoded.ends_with("\r\n"));
 }
+
+}  // namespace client_request_tests

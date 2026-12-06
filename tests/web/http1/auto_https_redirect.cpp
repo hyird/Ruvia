@@ -41,10 +41,6 @@ ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_e
 
 using ruvia::test::exchange;
 
-}  // namespace auto_https_redirect_test
-
-using namespace auto_https_redirect_test;
-
 TEST(Ruvia, auto_https_redirect_points_cleartext_requests_at_the_https_service) {
     ruvia::test::tls_identity identity("localhost");
     const auto private_key = identity.private_key_file();
@@ -105,3 +101,5 @@ TEST(Ruvia, auto_https_redirect_points_cleartext_requests_at_the_https_service) 
     app.request_stop();
     runner.join();
 }
+
+}  // namespace auto_https_redirect_test

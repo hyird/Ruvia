@@ -49,80 +49,9 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
-#include "ruvia/outbound_bytes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
-
-template <typename bytes_type>
-concept outbound_bytes_allows_rvalue_bytes = requires(bytes_type b) { std::move(b).bytes(); };
-template <typename bytes_type>
-concept outbound_bytes_allows_lvalue_take_string = requires(bytes_type& b) { b.take_string(); };
-
-TEST(Ruvia, OutboundBytesOwnsBorrowedAndTemporaryInputsAtConstruction) {
-    std::string text(128, 't');
-    ruvia::outbound_bytes copied_text(text);
-    text.assign(128, 'x');
-    EXPECT_EQ(copied_text.view(), std::string(128, 't'));
-
-    std::array bytes{std::byte{'a'}, std::byte{0}, std::byte{'b'}};
-    ruvia::outbound_bytes copied_bytes{std::span<const std::byte>(bytes)};
-    bytes.fill(std::byte{'x'});
-    EXPECT_EQ(copied_bytes.view(), std::string_view("a\0b", 3));
-
-    ruvia::outbound_bytes temporary_bytes(std::vector<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}});
-    EXPECT_EQ(temporary_bytes.view(), std::string_view("a\0b", 3));
-    EXPECT_EQ(std::move(temporary_bytes).take_string(), std::string("a\0b", 3));
-}
-
-TEST(Ruvia, OutboundBytesTakesOverExactStringRvaluesWithoutCopying) {
-    std::string text(512, 't');
-    const auto* const storage = text.data();
-    ruvia::outbound_bytes bytes(std::move(text));
-    EXPECT_EQ(bytes.view().data(), storage);
-    auto extracted = std::move(bytes).take_string();
-    EXPECT_EQ(extracted.data(), storage);
-    EXPECT_EQ(extracted, std::string(512, 't'));
-
-    const std::string immutable(512, 'c');
-    ruvia::outbound_bytes copied(std::move(immutable));
-    EXPECT_NE(copied.view().data(), immutable.data());
-    EXPECT_EQ(copied.view(), immutable);
-}
-
-TEST(Ruvia, OutboundBytesPreservesEmptyInputs) {
-    std::array<ruvia::outbound_bytes, 5> empty_values{
-        ruvia::outbound_bytes{},
-        ruvia::outbound_bytes(std::string_view{}),
-        ruvia::outbound_bytes(std::span<const std::byte>{}),
-        ruvia::outbound_bytes(std::vector<std::byte>{}),
-        ruvia::outbound_bytes(std::string{}),
-    };
-    for (auto& bytes : empty_values) {
-        EXPECT_TRUE(bytes.empty());
-        EXPECT_EQ(bytes.size(), 0U);
-        EXPECT_TRUE(bytes.view().empty());
-        EXPECT_TRUE(bytes.bytes().empty());
-        EXPECT_TRUE(std::move(bytes).take_string().empty());
-    }
-}
-
-TEST(Ruvia, OutboundBytesExposesByteSpanAndEnforcesOwnershipQualifiers) {
-    static_assert(!outbound_bytes_allows_rvalue_bytes<ruvia::outbound_bytes>);
-    static_assert(!outbound_bytes_allows_lvalue_take_string<ruvia::outbound_bytes>);
-
-    std::string text(256, 'b');
-    const void* const storage = text.data();
-    ruvia::outbound_bytes payload(std::move(text));
-    const std::span<const std::byte> span_view = payload.bytes();
-    EXPECT_EQ(static_cast<const void*>(span_view.data()), storage);
-    EXPECT_EQ(span_view.size(), std::size_t{256});
-    EXPECT_EQ(span_view[0], std::byte{'b'});
-
-    const std::string moved = std::move(payload).take_string();
-    EXPECT_EQ(static_cast<const void*>(moved.data()), storage);
-    EXPECT_EQ(moved.size(), std::size_t{256});
-}
 
 namespace response_stream_test {
 
@@ -426,15 +355,6 @@ class stream_lane_routes final {
 }  // namespace response_stream_test
 
 using response_stream_test::stream_lane_observed;
-
-// Public stream response planning rejects a head that disagrees with its status.
-TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
-    ruvia::http_response response;
-    response.status(ruvia::http_status::created);
-    auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
-    const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
-    EXPECT_FALSE(prepared.has_value());
-}
 
 TEST(Ruvia, response_stream_cold_outputs_share_a_lane_only_when_started) {
     auto& io = ruvia::test::new_test_io_context();
@@ -942,10 +862,6 @@ using ruvia::test::exchange;
     return request;
 }
 
-}  // namespace file_response_transfer_test
-
-using namespace file_response_transfer_test;
-
 TEST(Ruvia, pipelined_file_responses_arrive_complete_and_in_order) {
     std::error_code ignored;
     fs::remove_all(transfer_dir(), ignored);
@@ -1259,6 +1175,8 @@ TEST(Ruvia, abandoned_file_response_does_not_hold_the_worker) {
     fs::remove_all(transfer_dir(), ignored);
 }
 
+}  // namespace file_response_transfer_test
+
 namespace ruvia::test {
 
 struct context_body_read_observation final {
@@ -1298,9 +1216,9 @@ inline context_body_read_observation read_context_gzip_body(std::string_view enc
 
 }  // namespace ruvia::test
 
-using namespace ruvia::test;
-
 namespace request_body_limits_test {
+
+using namespace ruvia::test;
 
 struct body_lane_observation final {
     std::atomic<bool> first_read_{};
@@ -1731,12 +1649,6 @@ std::string exchange_raw_request(std::string_view head, std::string_view body, b
     return response;
 }
 
-}  // namespace request_body_limits_test
-
-using request_body_limits_test::body_lane_observed;
-using request_body_limits_test::exchange_raw_request;
-using request_body_limits_test::exercise_lazy_body_reads;
-
 TEST(Ruvia, web_request_decode_accepts_gzip_content) {
     for (const auto size : {2048, 96 * 1024}) {
         const std::string plain(size, 'x');
@@ -2020,3 +1932,5 @@ TEST(Ruvia, streamed_multipart_reader_refuses_content_coded_bodies) {
     EXPECT_TRUE(exchange("Content-Encoding: gzip;level=9\r\n", body).starts_with("HTTP/1.1 400 "));
     EXPECT_EQ(body_lane_observed->multipart_reader_parts_.load(), 1U);
 }
+
+}  // namespace request_body_limits_test

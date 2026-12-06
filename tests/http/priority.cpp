@@ -110,7 +110,7 @@ TEST(Ruvia, http_priority_extension_keys_do_not_shadow_explicit_defaults) {
 }
 
 TEST(Ruvia, http_priority_later_field_can_explicitly_disable_incremental_at_low_urgency) {
-    struct priority_case {
+    struct priority_case final {
         std::string_view first_;
         std::string_view last_;
         std::optional<bool> incremental_;
@@ -136,7 +136,7 @@ TEST(Ruvia, http_priority_later_field_can_explicitly_disable_incremental_at_low_
 }
 
 TEST(Ruvia, http_priority_roundtrip_preserves_explicit_and_omitted_defaults) {
-    struct priority_case {
+    struct priority_case final {
         std::string_view input_;
         std::optional<std::uint8_t> urgency_;
         std::optional<bool> incremental_;

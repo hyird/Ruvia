@@ -97,10 +97,6 @@ ruvia::task<void> serve_request(ruvia::request_stream& request) {
     co_await request.stream().finish();
 }
 
-}  // namespace route_dispatch_isolation_test
-
-using namespace route_dispatch_isolation_test;
-
 TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middleware_constructors) {
     asio::io_context io;
     auto& app = ruvia::app();
@@ -167,3 +163,5 @@ TEST(Ruvia, adding_first_routed_listener_rejects_conflicts_without_interrupting_
     app.request_stop();
     run.join();
 }
+
+}  // namespace route_dispatch_isolation_test

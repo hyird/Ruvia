@@ -112,9 +112,6 @@ private:
     bool complete_{false};
 };
 
-}  // namespace connection_pool_test
-using namespace connection_pool_test;
-
 // A response on a connection that is not reused completes even when trailing
 // bytes arrive with it: they are discarded with the connection, not parsed.
 TEST(Ruvia, http1_response_on_a_closing_connection_discards_trailing_bytes) {
@@ -1271,3 +1268,5 @@ TEST(Ruvia, http_client_enforces_max_in_flight_bytes_across_retained_responses) 
     };
     run_operation(worker, io, operation);
 }
+
+}  // namespace connection_pool_test

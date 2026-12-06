@@ -242,7 +242,7 @@ struct http_structured_parser final {
 
     // Strings retain their backslash escapes; Display Strings retain decoded UTF-8.
     // Passing false validates and classifies without retaining text or bytes.
-    bool item(http_structured_item& value, bool retain_text = true) {
+    [[nodiscard]] bool item(http_structured_item& value, bool retain_text = true) {
         if (input_.empty()) {
             return false;
         }
@@ -434,7 +434,7 @@ struct http_structured_parser final {
         return true;
     }
 
-    bool parameters() {
+    [[nodiscard]] bool parameters() {
         while (consume(';')) {
             spaces();
             if (key().empty()) {
@@ -452,7 +452,7 @@ struct http_structured_parser final {
 
     template <typename visitor_type>
         requires std::invocable<visitor_type&, std::string_view, const http_structured_item&>
-    bool parameters(visitor_type&& visitor, bool retain_text = true) {
+    [[nodiscard]] bool parameters(visitor_type&& visitor, bool retain_text = true) {
         if (!consume(';')) {
             return true;
         }
@@ -502,18 +502,18 @@ struct http_structured_parser final {
 
     template <typename element_visitor_type, typename param_visitor_type>
         requires(std::invocable<element_visitor_type&, const http_structured_item&> || std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>) && std::invocable<param_visitor_type&, std::string_view, const http_structured_item&>
-    bool inner_list(element_visitor_type&& on_element, param_visitor_type&& on_list_param, bool retain_text = true) {
+    [[nodiscard]] bool inner_list(element_visitor_type&& on_element, param_visitor_type&& on_list_param, bool retain_text = true) {
         return inner_list_elements(std::forward<element_visitor_type>(on_element), retain_text) &&
             parameters(std::forward<param_visitor_type>(on_list_param), retain_text);
     }
 
     template <typename element_visitor_type>
         requires(std::invocable<element_visitor_type&, const http_structured_item&> || std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>)
-    bool inner_list(element_visitor_type&& on_element, bool retain_text = true) {
+    [[nodiscard]] bool inner_list(element_visitor_type&& on_element, bool retain_text = true) {
         return inner_list_elements(std::forward<element_visitor_type>(on_element), retain_text) && parameters();
     }
 
-    bool member(http_structured_item& value, bool retain_text = true) {
+    [[nodiscard]] bool member(http_structured_item& value, bool retain_text = true) {
         if (input_.empty() || input_.peek() != '(') {
             return item(value, retain_text) && parameters();
         }

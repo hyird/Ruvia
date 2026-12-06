@@ -202,10 +202,6 @@ template <typename fn_type>
     return ruvia::app().stats().document_root_refresh_failures_;
 }
 
-}  // namespace document_root_refresh_test
-
-using namespace document_root_refresh_test;
-
 TEST(Ruvia, document_root_refresh_updates_multi_worker_application) {
     static_cast<void>(configure_application());
     auto& io = ruvia::test::new_test_io_context();
@@ -625,3 +621,5 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     pool.request_stop();
     pool.join();
 }
+
+}  // namespace document_root_refresh_test

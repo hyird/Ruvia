@@ -18,7 +18,7 @@
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/middleware.h"
-namespace {
+namespace ruvia::examples::websocket_client_example {
 
 ruvia::task<void> exchange(ruvia::event_loop loop, ruvia::http_client_config config) {
     ruvia::http_client client(loop, config);
@@ -53,9 +53,10 @@ ruvia::task<void> exchange(ruvia::event_loop loop, ruvia::http_client_config con
     }
 }
 
-}  // namespace
+}  // namespace ruvia::examples::websocket_client_example
 
 int main(int argc, char** argv) {
+    using ruvia::examples::websocket_client_example::exchange;
     try {
         const std::string_view protocol = argc > 1 ? argv[1] : "1";
         if (protocol != "1" && protocol != "2") {

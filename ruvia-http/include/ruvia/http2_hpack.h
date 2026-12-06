@@ -31,9 +31,9 @@ struct hpack_table_size_policy final {
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "HPACK dynamic table size must be in 0..4294967295";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::in_range<std::uint32_t>(+value);
+        return std::in_range<std::uint32_t>(value);
     }
 };
 }  // namespace detail
@@ -108,11 +108,13 @@ public:
                 return std::invoke(*static_cast<invocation_type*>(target), name, value, never_index);
             });
             if (callback_failure) {
+                poison();
                 std::rethrow_exception(callback_failure);
             }
             return result_value;
         } catch (...) {
             if (callback_failure) {
+                poison();
                 std::rethrow_exception(callback_failure);
             }
             throw;
@@ -140,6 +142,7 @@ public:
 private:
     using header_callback_type = bool (*)(void*, std::string_view, std::string_view, bool);
     [[nodiscard]] hpack_decode_status decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback);
+    void poison() noexcept;
 
     std::unique_ptr<detail::hpack_decoder> impl_;
 };

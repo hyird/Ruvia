@@ -999,19 +999,19 @@ private:
             }
         } else if (const auto* goaway = event.goaway()) {
             goaway_ids_.push_back(goaway->id());
-        } else if (auto* data = event.data()) {
+        } else if (auto* body_event = event.data()) {
             // A released stream's late DATA returns its credit with the event.
-            const auto found = streams_.find(data->stream_id());
+            const auto found = streams_.find(body_event->stream_id());
             if (found == streams_.end()) {
                 return;
             }
             auto& stream = found->second;
             if (stream.consume_on_arrival_) {
-                stream.response_.body_.append(data->bytes());
+                stream.response_.body_.append(body_event->bytes());
                 return;
             }
-            stream.unread_body_.append(data->bytes());
-            if (auto credit = std::move(*data).take_credit(); credit.valid()) {
+            stream.unread_body_.append(body_event->bytes());
+            if (auto credit = std::move(*body_event).take_credit(); credit.valid()) {
                 if (stream.unread_credit_) {
                     stream.unread_credit_->merge(std::move(credit));
                 } else {
@@ -1327,10 +1327,10 @@ private:
         callbacks.acked_stream_data = nullptr;
         callbacks.recv_header = receive_header;
         callbacks.recv_trailer = receive_header;
-        callbacks.recv_data = [](nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void*) noexcept {
+        callbacks.recv_data = [](nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
             auto& client = self(user_data);
             if (stream_id == client.stream_id_) {
-                client.response_.body_.append(reinterpret_cast<const char*>(data), size);
+                client.response_.body_.append(reinterpret_cast<const char*>(bytes), size);
             }
             return 0;
         };
@@ -1396,9 +1396,9 @@ private:
         return 0;
     }
 
-    static int receive_stream_data(ngtcp2_conn* connection, std::uint32_t flags, std::int64_t stream_id, std::uint64_t, const std::uint8_t* data, std::size_t size, void* user_data, void*) noexcept {
+    static int receive_stream_data(ngtcp2_conn* connection, std::uint32_t flags, std::int64_t stream_id, std::uint64_t, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
         auto& client = self(user_data);
-        if (client.http3_ == nullptr || nghttp3_conn_read_stream2(client.http3_, stream_id, data, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection)) < 0) {
+        if (client.http3_ == nullptr || nghttp3_conn_read_stream2(client.http3_, stream_id, bytes, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection)) < 0) {
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         // Every received byte is consumed at once.

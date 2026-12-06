@@ -87,6 +87,11 @@ private:
 // message, and failure code live only on their corresponding alternatives.
 class websocket_inbound_result final {
 public:
+    websocket_inbound_result(const websocket_inbound_result&) noexcept = default;
+    websocket_inbound_result(websocket_inbound_result&&) noexcept = default;
+    websocket_inbound_result& operator=(const websocket_inbound_result&) = delete;
+    websocket_inbound_result& operator=(websocket_inbound_result&&) = delete;
+
     [[nodiscard]] constexpr const websocket_inbound_continue* continue_reading() const& noexcept {
         return std::get_if<websocket_inbound_continue>(&value_);
     }

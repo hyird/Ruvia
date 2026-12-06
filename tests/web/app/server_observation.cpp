@@ -37,12 +37,6 @@
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
-#if defined(RUVIA_ENABLE_HTTP2)
-
-#include "http_server_fixture.h"
-#include "ruvia/http2_connection.h"
-#endif
-
 #if defined(RUVIA_ENABLE_HTTP3)
 #include <asio/ip/udp.hpp>
 
@@ -286,10 +280,6 @@ std::uint64_t http3_connection_id(std::uint16_t port, const ruvia::test::tls_ide
 }
 #endif
 
-}  // namespace server_observation_test
-
-using namespace server_observation_test;
-
 // One application with cleartext, HTTPS and HTTP/3 services on two workers.
 // The first run observes: every ClientHello (TLS over TCP, including the
 // second one after a HelloRetryRequest, and QUIC) arrives as the exact bytes
@@ -411,6 +401,8 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
     EXPECT_EQ(records().counts(), observed);
 }
 
+}  // namespace server_observation_test
+
 namespace {
 
 template <typename address_type>
@@ -521,12 +513,12 @@ TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
 
 TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
     struct captured_access final {
-        std::string method_;
-        std::string path_;
-        std::string route_pattern_;
+        std::string method_{};
+        std::string path_{};
+        std::string route_pattern_{};
         ruvia::http_status_code status_{ruvia::http_status::ok};
         std::uint64_t bytes_sent_{0};
-        std::vector<std::pair<std::string, std::string>> attributes_;
+        std::vector<std::pair<std::string, std::string>> attributes_{};
     };
 
     std::mutex mutex;

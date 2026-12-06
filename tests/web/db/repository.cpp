@@ -396,8 +396,8 @@ constexpr db_driver live_drivers[]{
 #endif
 };
 INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(live_drivers),
-    [](const auto& info) {
-        return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+    [](const auto& param_info) {
+        return param_info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
     });
 
 TEST(Ruvia, db_repository_projects_computed_dto_and_owns_expression_sources) {

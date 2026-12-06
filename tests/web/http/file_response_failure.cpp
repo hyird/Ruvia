@@ -139,10 +139,6 @@ std::string get(std::string_view target) {
     return reader.get();
 }
 
-}  // namespace file_response_failure_test
-
-using namespace file_response_failure_test;
-
 TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_opens_time_out) {
     std::filesystem::create_directories(failure_dir() / "static");
     write_file(failure_dir() / "body.bin", std::string(4096, 'b'));
@@ -260,3 +256,5 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     app.blocking_pool(ruvia::blocking_pool_options{});
     static_files.reset();
 }
+
+}  // namespace file_response_failure_test

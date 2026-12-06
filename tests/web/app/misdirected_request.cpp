@@ -159,10 +159,6 @@ std::vector<unsigned> h2_cleartext(asio::io_context& io, const asio::ip::tcp::en
 }
 #endif
 
-}  // namespace misdirected_request_test
-
-using namespace misdirected_request_test;
-
 TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,DNS:*.wild.test,IP:127.0.0.1");
     const auto private_key = identity.private_key_file();
@@ -257,3 +253,5 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
     }
     app.trusted_proxies({});
 }
+
+}  // namespace misdirected_request_test

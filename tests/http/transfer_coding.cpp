@@ -19,6 +19,8 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_transfer_coding.h"
 
+namespace transfer_coding_tests {
+
 using namespace ruvia::test;
 
 TEST(RuviaHttpPublicApi, transfer_codec_stages_share_request_native_budget_and_unwind_failed_construction) {
@@ -112,7 +114,7 @@ TEST(Ruvia, transfer_coding_stack_rejects_overlapping_buffers_without_consuming_
     for (const std::size_t layers : {1U, 2U}) {
         SCOPED_TRACE(layers);
         const auto& wire = layers == 1 ? gzip_wire : stacked_wire;
-        ruvia::http_transfer_coding_stack_decoder stack(std::span(codings).first(layers), protocol_byte_limit::limited(1024));
+        ruvia::http_transfer_coding_stack_decoder stack(std::span<const http_content_coding>(codings).first(layers), protocol_byte_limit::limited(1024));
 
         auto aliased = wire;
         EXPECT_THROW((void)stack.decode(aliased, std::span<char>(aliased).subspan(1)), std::invalid_argument);
@@ -803,3 +805,5 @@ TEST(Ruvia, transfer_coding_decoder_reports_typed_wire_failures) {
         EXPECT_TRUE(failure->error() == http_content_decode_error::invalid_content);
     }
 }
+
+}  // namespace transfer_coding_tests

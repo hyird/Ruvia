@@ -340,7 +340,8 @@ public:
         return endpoint_;
     }
     const client_tcp_endpoint& endpoint() const&& = delete;
-    [[nodiscard]] task<client_transport_result> connect(operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> connect(operation_deadline timeout) &;
+    task<client_transport_result> connect(operation_deadline) && = delete;
     void offer_alpn(client_alpn alpn) noexcept {
         endpoint_.alpn_ = client_alpn_bytes(alpn);
     }
@@ -360,10 +361,14 @@ public:
     }
     [[nodiscard]] std::string_view alpn() & noexcept RUVIA_LIFETIMEBOUND;
     std::string_view alpn() && = delete;
-    [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout);
-    [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout);
-    [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout);
-    [[nodiscard]] task<client_transport_result> shutdown_send(operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout) &;
+    task<client_transport_result> read_some(std::span<char>, operation_deadline) && = delete;
+    [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout) &;
+    task<client_transport_result> write(std::string_view, operation_deadline) && = delete;
+    [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout) &;
+    task<client_transport_result> write(std::span<const asio::const_buffer>, operation_deadline) && = delete;
+    [[nodiscard]] task<client_transport_result> shutdown_send(operation_deadline timeout) &;
+    task<client_transport_result> shutdown_send(operation_deadline) && = delete;
 
     [[nodiscard]] client_abort_reason abort_reason() const noexcept {
         return abort_reason_;
@@ -374,11 +379,12 @@ public:
     void abort(client_abort_reason reason) noexcept;
     void close() noexcept;
     [[nodiscard]] client_idle_transport_status idle_status() noexcept;
-    [[nodiscard]] auto wait_readable() {
+    [[nodiscard]] auto wait_readable() & {
         return async_asio([this](auto handler) mutable {
             stream_->next_layer().socket().async_wait(asio::socket_base::wait_read, std::move(handler));
         });
     }
+    auto wait_readable() && = delete;
     void cancel_wait() noexcept;
 
     [[nodiscard]] asio::ssl::stream<client_tls_socket>& stream() & noexcept RUVIA_LIFETIMEBOUND {

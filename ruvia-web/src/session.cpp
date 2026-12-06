@@ -574,10 +574,10 @@ task<void> run_session(const session_cookie_policy& policy, function_ref<session
 }
 
 task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next_value) {
-    auto resolve_store = [&store](context&) noexcept -> session_store& {
-        return store;
-    };
-    co_await run_session(policy, resolve_store, c, next_value);
+    return run_session(policy, function_ref<session_store&(context&)>::from_raw(&store, [](void* raw, context&) noexcept -> session_store& {
+        return *static_cast<session_store*>(raw);
+    }),
+        c, next_value);
 }
 
 session_middleware::session_middleware(std::shared_ptr<session_store> store, const session_config& config) :

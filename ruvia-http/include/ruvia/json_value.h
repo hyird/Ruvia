@@ -145,10 +145,10 @@ template <typename t_type>
 inline constexpr bool is_ruvia_json_object = std::is_same_v<std::remove_cvref_t<t_type>, json_object>;
 
 template <typename t_type>
-struct tagged_variant_traits : std::false_type {};
+struct tagged_variant_traits final : std::false_type {};
 
 template <fixed_string discriminator, typename... case_types>
-struct tagged_variant_traits<tagged_variant<discriminator, case_types...>> : std::true_type {};
+struct tagged_variant_traits<tagged_variant<discriminator, case_types...>> final : std::true_type {};
 
 template <typename t_type>
 inline constexpr bool is_tagged_variant = tagged_variant_traits<std::remove_cvref_t<t_type>>::value;
@@ -369,7 +369,6 @@ private:
     const model::model_path* path_{&root_path_};
 };
 
-[[nodiscard]] bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object, std::size_t object_bytes, bool take_owned) noexcept;
 [[nodiscard]] unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field);
 
 class json_wire_sink final {
@@ -393,7 +392,7 @@ public:
             return;
         }
         if (!spilled_ && count <= inline_capacity - inline_size_) {
-            std::memcpy(inline_ + inline_size_, data, count);
+            std::memcpy(inline_.data() + inline_size_, data, count);
             inline_size_ += count;
             return;
         }
@@ -407,7 +406,7 @@ public:
     template <std::integral integer_type>
     void append_integer(integer_type value) {
         if (!spilled_ && inline_capacity - inline_size_ >= max_decimal_size) {
-            const auto formatted = format_decimal(std::span<char, max_decimal_size>(inline_ + inline_size_, max_decimal_size), value);
+            const auto formatted = format_decimal(std::span<char, max_decimal_size>(inline_.data() + inline_size_, max_decimal_size), value);
             inline_size_ += formatted.size();
             return;
         }
@@ -418,7 +417,7 @@ public:
     template <std::floating_point float_type>
     void append_floating(float_type value, const char* error_message) {
         if (!spilled_ && inline_capacity - inline_size_ >= 64) {
-            char* const start = inline_ + inline_size_;
+            char* const start = inline_.data() + inline_size_;
             const auto [ptr, ec] = std::to_chars(start, start + 64, value);
             if (ec != std::errc{}) {
                 throw std::logic_error(error_message);
@@ -452,7 +451,7 @@ private:
     void push_back_slow(char ch);
     void append_slow(const char* data, std::size_t count);
 
-    char inline_[inline_capacity];
+    std::array<char, inline_capacity> inline_;
     std::size_t inline_size_{0};
     std::string overflow_;
     bool spilled_{false};
@@ -590,17 +589,32 @@ protected:
     }
 
     template <typename body_type>
-    [[nodiscard]] static model_parse_result<derived_type> parse_token(body_type&& body, model_parse_options options, bool require_object, const char* error_message) {
-        if (!is_complete_json_value(body, options, require_object, sizeof(derived_type), std::same_as<body_type, std::string>)) {
-            return model_parse_result<derived_type>(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
+    [[nodiscard]] static model_parse_result<derived_type> parse_token(body_type&& body, model_parse_options options, bool require_object, const char* error_message, bool strip_whitespace = false) {
+        json_parse_budget budget(options);
+        const std::string_view full_view(body);
+        std::string_view remaining = full_view;
+        if (budget.consume_bytes(sizeof(derived_type))) {
+            const auto token = consume_json_view_token(remaining, 0, require_object, budget);
+            skip_json_whitespace(remaining);
+            if (token && remaining.empty()) {
+                if constexpr (std::same_as<body_type, std::string>) {
+                    const std::size_t charged_bytes = strip_whitespace ? token->size() : body.size();
+                    if (budget.consume_owned_text(charged_bytes)) {
+                        if (strip_whitespace) {
+                            const auto start = static_cast<std::size_t>(token->data() - body.data());
+                            body.resize(start + token->size());
+                            body.erase(0, start);
+                        }
+                        derived_type token_value;
+                        token_value.storage_.assign_owned(std::move(body));
+                        return model_parse_result<derived_type>(std::move(token_value));
+                    }
+                } else {
+                    return model_parse_result<derived_type>(derived_type(borrowed_model_token_tag{}, strip_whitespace ? *token : full_view));
+                }
+            }
         }
-        if constexpr (std::same_as<body_type, std::string>) {
-            derived_type token;
-            token.storage_.assign_owned(std::move(body));
-            return model_parse_result<derived_type>(std::move(token));
-        } else {
-            return model_parse_result<derived_type>(derived_type(borrowed_model_token_tag{}, body));
-        }
+        return model_parse_result<derived_type>(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
     }
 
     void assign_owned(std::string_view value) {
@@ -832,7 +846,7 @@ template <typename sequence_type>
 struct json_sequence_value_traits;
 
 template <typename element_type>
-struct json_sequence_value_traits<array<element_type>> {
+struct json_sequence_value_traits<array<element_type>> final {
     using value_type = element_type;
 
     static void emplace(array<element_type>& value, element_type&& element) {
@@ -841,7 +855,7 @@ struct json_sequence_value_traits<array<element_type>> {
 };
 
 template <typename element_type>
-struct json_sequence_value_traits<boxed_array<element_type>> {
+struct json_sequence_value_traits<boxed_array<element_type>> final {
     using value_type = element_type;
 
     static void emplace(boxed_array<element_type>& value, element_type&& element) {
@@ -1253,21 +1267,7 @@ namespace detail {
 struct owned_json_document_parser final {
     template <typename token_type>
     [[nodiscard]] static model_parse_result<token_type> parse(std::string&& body, model_parse_options options) {
-        json_parse_budget budget(options);
-        std::string_view remaining(body);
-        if (budget.consume_bytes(sizeof(token_type))) {
-            const auto token = consume_json_view_token(remaining, 0, is_ruvia_json_object<token_type>, budget);
-            skip_json_whitespace(remaining);
-            if (token && remaining.empty() && budget.consume_owned_text(token->size())) {
-                const auto start = static_cast<std::size_t>(token->data() - body.data());
-                body.resize(start + token->size());
-                body.erase(0, start);
-                token_type result;
-                result.storage_.assign_owned(std::move(body));
-                return model_parse_result<token_type>(std::move(result));
-            }
-        }
-        return model_parse_result<token_type>(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value"));
+        return token_type::parse_token(std::move(body), options, is_ruvia_json_object<token_type>, "invalid JSON value", true);
     }
 };
 

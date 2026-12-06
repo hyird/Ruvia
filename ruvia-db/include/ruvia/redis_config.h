@@ -18,8 +18,8 @@ struct redis_config final {
     std::string host_{"127.0.0.1"};
     // Checked before narrowing; must be non-zero.
     port_number port_{6379};
-    std::string username_;
-    std::string password_;
+    std::string username_{};
+    std::string password_{};
     client_tls_config tls_{};
     std::uint32_t database_{0};
     // Must be greater than zero. Each ordinary command or explicit pipeline/

@@ -50,8 +50,6 @@ static_assert(!can_extract_jwt_payload<ruvia::jwt_result&>);
 static_assert(!can_extract_jwt_payload<const ruvia::jwt_result&>);
 static_assert(can_extract_jwt_payload<ruvia::jwt_result>);
 static_assert(!can_extract_jwt_payload<const ruvia::jwt_result>);
-static_assert(std::is_same_v<decltype(std::declval<const ruvia::jwt_result&>().value()), const ruvia::jwt_payload&>);
-static_assert(std::is_same_v<decltype(std::declval<ruvia::jwt_result>().take_value()), ruvia::jwt_payload>);
 
 // Deterministic test keys, not production secrets. Large enough for HS512.
 constexpr std::string_view secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

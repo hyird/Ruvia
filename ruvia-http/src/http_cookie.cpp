@@ -181,7 +181,7 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
     }
 
     const auto add_size = [this](std::size_t amount) {
-        if (amount > std::numeric_limits<std::size_t>::max() - size_) {
+        if (amount > (std::numeric_limits<std::size_t>::max)() - size_) {
             throw std::length_error("Set-Cookie value is too large");
         }
         size_ += amount;
@@ -426,7 +426,7 @@ std::optional<std::int64_t> parse_max_age_seconds(std::string_view value) noexce
         return std::nullopt;
     }
     if (error == std::errc::result_out_of_range) {
-        return value.front() == '-' ? std::numeric_limits<std::int64_t>::min() : max_cookie_age_seconds;
+        return value.front() == '-' ? (std::numeric_limits<std::int64_t>::min)() : max_cookie_age_seconds;
     }
     if (error != std::errc{}) {
         return std::nullopt;

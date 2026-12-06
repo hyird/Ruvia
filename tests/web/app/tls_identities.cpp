@@ -8,7 +8,6 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -43,6 +42,7 @@
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http_server.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/tls_certificate_store.h"
@@ -474,7 +474,7 @@ std::exception_ptr queued_preparation(external_runtime& runtime, ruvia::task<voi
 }
 
 struct selector_retirement_action final {
-    std::function<void()> action_;
+    ruvia::move_only_function<void()> action_;
     std::exception_ptr& failure_;
 
     ~selector_retirement_action() {
@@ -486,16 +486,12 @@ struct selector_retirement_action final {
     }
 };
 
-std::shared_ptr<const ruvia::tls_certificate_selector> retiring_selector(std::function<void()> action, std::exception_ptr& failure) {
+std::shared_ptr<const ruvia::tls_certificate_selector> retiring_selector(ruvia::move_only_function<void()> action, std::exception_ptr& failure) {
     auto retirement = std::make_unique<selector_retirement_action>(std::move(action), failure);
     return std::make_shared<const ruvia::tls_certificate_selector>([retirement = std::move(retirement)](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_id> {
         return 1;
     });
 }
-
-}  // namespace tls_identities_test
-
-using namespace tls_identities_test;
 
 // One HTTPS listener on the wildcard address chooses each handshake's identity
 // by precedence: an exact SNI host, a wildcard SNI host covering exactly the
@@ -1145,3 +1141,5 @@ TEST(Ruvia, public_certificate_preparation_leaves_caller_worker_responsive_and_p
     caller.submit(group.shutdown(caller.worker())).take_value().take_value();
     caller.submit(single.shutdown()).take_value().take_value();
 }
+
+}  // namespace tls_identities_test

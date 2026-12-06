@@ -95,6 +95,9 @@ http_target_origin plan_http_target_origin(const http_request& request, http_tar
     }
     const bool https = scheme.empty() ? connection.secured_ : http_ascii_equals_ignore_case(scheme, "https");
     if (!https) {
+        if (!scheme.empty() && !http_ascii_equals_ignore_case(scheme, "http")) {
+            return http_target_origin::misdirected();
+        }
         return http_target_origin::accepted();
     }
     if (!connection.secured_) {

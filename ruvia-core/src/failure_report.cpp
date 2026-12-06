@@ -77,16 +77,21 @@ constexpr auto window = std::chrono::seconds(1);
 
 std::atomic<unhandled_failure_sink> g_unhandled_failure_sink{nullptr};
 
+[[nodiscard]] std::string_view exception_what_view(const std::exception& error) noexcept {
+    const char* const text = error.what();
+    return text != nullptr ? std::string_view(text) : std::string_view{};
+}
+
 void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
     if (occurrences > 1) {
-        char suffix[32] = "";
-        const int length = std::snprintf(suffix, sizeof(suffix), " (x%zu)", occurrences);
-        if (length > 0 && static_cast<std::size_t>(length) < sizeof(suffix)) {
+        std::array<char, 32> suffix{};
+        const int length = std::snprintf(suffix.data(), suffix.size(), " (x%zu)", occurrences);
+        if (length > 0 && static_cast<std::size_t>(length) < suffix.size()) {
             try {
                 std::string combined;
                 combined.reserve(detail.size() + static_cast<std::size_t>(length));
                 combined.append(detail);
-                combined.append(suffix, static_cast<std::size_t>(length));
+                combined.append(suffix.data(), static_cast<std::size_t>(length));
                 sink(context_value, combined);
                 return;
             } catch (...) {
@@ -109,10 +114,10 @@ void describe_failure(const std::exception_ptr& exception, deliver_type deliver)
         try {
             deliver(std::string_view(system_error_text(error)));
         } catch (...) {
-            deliver(std::string_view(error.what()));
+            deliver(exception_what_view(error));
         }
     } catch (const std::exception& error) {
-        deliver(std::string_view(error.what()));
+        deliver(exception_what_view(error));
     } catch (...) {
         deliver(std::string_view("unknown exception"));
     }
@@ -196,8 +201,8 @@ void write_diagnostic_field(std::string_view text) noexcept {
         if (start < index) {
             write_text(text.substr(start, index - start));
         }
-        const char escaped[] = {'\\', 'x', hex[byte >> 4], hex[byte & 0x0f]};
-        write_text({escaped, sizeof(escaped)});
+        const std::array<char, 4> escaped{'\\', 'x', hex[byte >> 4], hex[byte & 0x0f]};
+        write_text({escaped.data(), escaped.size()});
         start = index + 1;
     }
     if (start < text.size()) {
@@ -206,13 +211,13 @@ void write_diagnostic_field(std::string_view text) noexcept {
 }
 
 void write_line(std::string_view context_value, std::string_view what, std::size_t occurrences, std::size_t suppressed) noexcept {
-    char occurrences_text[32] = "";
+    std::array<char, 32> occurrences_text{};
     if (occurrences > 1) {
-        std::snprintf(occurrences_text, sizeof(occurrences_text), " (x%zu)", occurrences);
+        std::snprintf(occurrences_text.data(), occurrences_text.size(), " (x%zu)", occurrences);
     }
-    char suppressed_text[48] = "";
+    std::array<char, 48> suppressed_text{};
     if (suppressed != 0) {
-        std::snprintf(suppressed_text, sizeof(suppressed_text), " (+%zu suppressed)", suppressed);
+        std::snprintf(suppressed_text.data(), suppressed_text.size(), " (+%zu suppressed)", suppressed);
     }
     // Views are written by their exact length: they need not be NUL-terminated
     // and may be longer than printf's int precision can express.
@@ -221,8 +226,8 @@ void write_line(std::string_view context_value, std::string_view what, std::size
     write_diagnostic_field(context_value);
     write_text(" failed: ");
     write_diagnostic_field(what);
-    write_text(occurrences_text);
-    write_text(suppressed_text);
+    write_text(occurrences_text.data());
+    write_text(suppressed_text.data());
     write_text("\n");
 }
 
@@ -246,7 +251,7 @@ std::string error_code_text(const std::error_code& error) {
 std::string system_error_text(const std::system_error& error) {
 #ifdef _WIN32
     if (is_windows_system_category(error.code().category())) {
-        const std::string_view what(error.what());
+        const auto what = exception_what_view(error);
         const auto native = error.code().message();
         auto text = error_code_text(error.code());
         if (!what.ends_with(native)) {
@@ -303,7 +308,7 @@ bool equivalent_failures(const std::exception_ptr& left, const std::exception_pt
         try {
             std::rethrow_exception(right);
         } catch (const std::exception& right_error) {
-            equivalent = typeid(left_error) == typeid(right_error) && std::string_view(left_error.what()) == std::string_view(right_error.what());
+            equivalent = typeid(left_error) == typeid(right_error) && exception_what_view(left_error) == exception_what_view(right_error);
         } catch (...) {
         }
     } catch (...) {

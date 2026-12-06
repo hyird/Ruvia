@@ -150,8 +150,8 @@ using tls_file_name = std::u8string;
 const char* tls_file_name_c_str(tls_file_name&&) = delete;
 
 struct tls_identity_files final {
-    tls_file_name certificate_chain_file_;
-    tls_file_name private_key_file_;
+    tls_file_name certificate_chain_file_{};
+    tls_file_name private_key_file_{};
 };
 
 [[nodiscard]] inline tls_identity_files make_tls_identity_files(const tls_identity_config& identity) {

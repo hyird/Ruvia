@@ -29,7 +29,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
 
-namespace {
+namespace ruvia::examples::redis_example {
 
 void append_bool(std::string& output, bool value) {
     output.append(value ? "true" : "false");
@@ -419,7 +419,7 @@ public:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::redis_example
 
 int main() {
     try {

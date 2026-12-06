@@ -512,6 +512,21 @@ struct context_access final {
         return context_value.runtime_services();
     }
 
+    [[nodiscard]] static http_response& editor_target(context_response_editor& editor) {
+        return editor.target();
+    }
+
+    [[nodiscard]] static std::optional<http_status_code> editor_effective_status(const context_response_editor& editor) noexcept {
+        const auto& state = editor.owner_->response_state();
+        if (state.policy_status().has_value()) {
+            return state.policy_status();
+        }
+        if (const auto* selected = state.final()) {
+            return selected->status();
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] static context_response_state& response_state(context& context_value) noexcept {
         return context_value.response_state();
     }

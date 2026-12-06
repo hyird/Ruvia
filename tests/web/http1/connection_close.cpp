@@ -26,10 +26,6 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/streaming.h"
-#if defined(RUVIA_ENABLE_HTTP2)
-#include "http_server_fixture.h"
-#endif
-#include "http_server_fixture.h"
 // How the server ends connections it closes itself. A final response that
 // closes the connection must reach a peer that is still sending (RFC 9112
 // §9.6: lingering close instead of a reset). Over TLS, a close after an idle
@@ -253,9 +249,6 @@ void wss_truncated_peer_eof_omits_close_notify(asio::io_context& io, const asio:
     EXPECT_TRUE(rest.empty());
     EXPECT_TRUE(error == asio::ssl::error::stream_truncated);
 }
-}  // namespace connection_close_test
-
-using namespace connection_close_test;
 
 TEST(Ruvia, server_closes_connections_gracefully) {
     ruvia::test::tls_identity identity("localhost");
@@ -308,3 +301,5 @@ TEST(Ruvia, server_closes_connections_gracefully) {
     }
     runner.join();
 }
+
+}  // namespace connection_close_test

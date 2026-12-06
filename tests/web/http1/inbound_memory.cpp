@@ -37,7 +37,7 @@
 // Inbound buffer budgets on the streamed request body and CONNECT tunnel
 // paths. This executable owns its application with small inbound budgets.
 
-namespace {
+namespace inbound_memory_tests {
 
 constexpr auto scan_interval = std::chrono::milliseconds(10);
 // One tunnel read window fits the connection budget and two fit the worker
@@ -213,8 +213,6 @@ constexpr std::string_view connect_request = "CONNECT inbound-tunnel.test:443 HT
     const auto head = client.read_until("\r\n\r\n");
     return head && head->starts_with("HTTP/1.1 200 ");
 }
-
-}  // namespace
 
 // A rejection decided from the request head outlives the scope that decided
 // it: the error body must carry its own diagnostic text, not bytes of a stack
@@ -464,3 +462,5 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
     server.finish();
 }
 #endif
+
+}  // namespace inbound_memory_tests

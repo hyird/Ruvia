@@ -50,7 +50,6 @@
 #include "ruvia/http3_connection.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http_server_fixture.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #endif
@@ -782,10 +781,6 @@ ruvia::task<void> exercise_all(ruvia::event_loop loop, std::vector<client_target
     });
     return text;
 }
-
-}  // namespace request_stream_test
-
-using namespace request_stream_test;
 
 // A request stream listener needs http_server_callbacks::request_stream_ at run(); ALPN lists stay
 // reserved for connection listeners.
@@ -2776,3 +2771,5 @@ TEST(Ruvia, response_pipe_retains_blocked_body_when_upstream_pool_shuts_down) {
     }
 }
 #endif
+
+}  // namespace request_stream_test

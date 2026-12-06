@@ -8,7 +8,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
-#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -386,7 +385,7 @@ TEST(Ruvia, WorkerWaitResultFactoriesFixCategory) {
 namespace ruvia::test::one_shot_tests {
 
 struct payload_state final {
-    std::function<void()> reenter_;
+    ruvia::move_only_function<void()> reenter_;
     int destroyed_{};
     bool query_on_move_{};
     bool throw_on_move_{};
@@ -735,8 +734,8 @@ task<void> verify_close_preserves_ended_wait(const worker_ref& worker) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
         std::optional<wait_status> outcome;
         task_scope scope(worker);
-        scope.spawn([](one_shot_receiver<int>& rx, auto deadline, std::optional<wait_status>& status) -> task<void> {
-            status = (co_await rx.wait({.timeout_ = operation_timeout(deadline)})).status();
+        scope.spawn([](one_shot_receiver<int>& rx, auto expiry, std::optional<wait_status>& status) -> task<void> {
+            status = (co_await rx.wait({.timeout_ = operation_timeout(expiry)})).status();
         }(receiver, deadline, outcome));
 
         // Close on this worker after expiry, before its timer can run.
@@ -1346,7 +1345,7 @@ ruvia::task<void> exercise_saturated_acquire_timeout(ruvia::pool_lease_scheduler
     success = result_value.status() == ruvia::wait_status::closed;
 }
 
-ruvia::task<void> exercise_acquire_cancellation(ruvia::pool_lease_scheduler& scheduler, asio::io_context& io_context, const ruvia::worker_ref& worker_value, bool& success) {
+ruvia::task<void> exercise_acquire_cancellation(ruvia::pool_lease_scheduler& scheduler, asio::io_context& io_context, const ruvia::worker_ref&, bool& success) {
     ruvia::stop_source source;
     asio::post(io_context, [&scheduler, &source] {
         source.request_stop();

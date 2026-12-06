@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -600,13 +601,14 @@ public:
         }
         const auto size = name.size() + value.size();
         if (size != 0) {
-            bytes_ = new char[size];
+            auto owned = std::make_unique_for_overwrite<char[]>(size);
             if (!name.empty()) {
-                std::memcpy(bytes_, name.data(), name.size());
+                std::memcpy(owned.get(), name.data(), name.size());
             }
             if (!value.empty()) {
-                std::memcpy(bytes_ + name.size(), value.data(), value.size());
+                std::memcpy(owned.get() + name.size(), value.data(), value.size());
             }
+            bytes_ = owned.release();
         }
     }
 
@@ -618,8 +620,9 @@ public:
         if (owned_) {
             const auto size = name_size_ + value_size_;
             if (size != 0) {
-                bytes_ = new char[size];
-                std::memcpy(bytes_, other.bytes_, size);
+                auto owned = std::make_unique_for_overwrite<char[]>(size);
+                std::memcpy(owned.get(), other.bytes_, size);
+                bytes_ = owned.release();
             }
         }
     }
@@ -690,7 +693,7 @@ private:
         name_size_ = 0;
         value_size_ = 0;
         if (std::exchange(owned_, false) && bytes != nullptr) {
-            delete[] bytes;
+            const std::unique_ptr<char[]> retired(bytes);
         }
     }
 

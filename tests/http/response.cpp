@@ -23,6 +23,8 @@
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
+#include "ruvia/outbound_bytes.h"
 
 namespace {
 
@@ -1117,12 +1119,12 @@ TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_repla
 
 namespace {
 
-std::size_t released_response_file_handles = 0;
-ruvia::http_response_file_descriptor::native_type last_released_response_file_handle = 0;
+std::size_t released_response_file_descriptors = 0;
+ruvia::http_response_file_descriptor::native_type last_released_response_file_descriptor = 0;
 
-void release_counted_response_file_handle(ruvia::http_response_file_descriptor::native_type value) noexcept {
-    ++released_response_file_handles;
-    last_released_response_file_handle = value;
+void release_counted_response_file_descriptor(ruvia::http_response_file_descriptor::native_type value) noexcept {
+    ++released_response_file_descriptors;
+    last_released_response_file_descriptor = value;
 }
 
 struct reentrant_response_file_release final {
@@ -1150,12 +1152,12 @@ struct reentrant_response_file_release final {
 }  // namespace
 
 TEST(Ruvia, response_file_body_owns_its_opened_handle_until_replacement) {
-    released_response_file_handles = 0;
+    released_response_file_descriptors = 0;
     const auto path = std::filesystem::path("opened-response.bin");
     const auto identity = ruvia::http_response_file_identity::checked({1, 2, 3, 4});
     {
         http_response response;
-        response.file_body(path.native(), 16, 0, 16, identity, ruvia::http_response_file_descriptor(7, &release_counted_response_file_handle));
+        response.file_body(path.native(), 16, 0, 16, identity, ruvia::http_response_file_descriptor(7, &release_counted_response_file_descriptor));
         const auto file = response.file_body();
         EXPECT_TRUE(file.has_value());
         if (file) {
@@ -1168,19 +1170,19 @@ TEST(Ruvia, response_file_body_owns_its_opened_handle_until_replacement) {
         // Moving the response moves the handle; nothing is released.
         http_response target;
         target = std::move(response);
-        EXPECT_EQ(released_response_file_handles, std::size_t{0});
+        EXPECT_EQ(released_response_file_descriptors, std::size_t{0});
         EXPECT_TRUE(!response.file_body().has_value());
 
         // Replacing the body releases the handle exactly once.
         target.body("replaced");
-        EXPECT_EQ(released_response_file_handles, std::size_t{1});
-        EXPECT_EQ(last_released_response_file_handle, ruvia::http_response_file_descriptor::native_type{7});
+        EXPECT_EQ(released_response_file_descriptors, std::size_t{1});
+        EXPECT_EQ(last_released_response_file_descriptor, ruvia::http_response_file_descriptor::native_type{7});
 
         // A rejected setter releases the handle it was given and keeps the body.
         EXPECT_TRUE(throws_invalid_argument([&] {
-            target.file_body(path.native(), 10, 8, 3, identity, ruvia::http_response_file_descriptor(8, &release_counted_response_file_handle));
+            target.file_body(path.native(), 10, 8, 3, identity, ruvia::http_response_file_descriptor(8, &release_counted_response_file_descriptor));
         }));
-        EXPECT_EQ(released_response_file_handles, std::size_t{2});
+        EXPECT_EQ(released_response_file_descriptors, std::size_t{2});
         EXPECT_EQ(target.body(), std::string_view("replaced"));
 
         // A path-only file body exposes no opened handle.
@@ -1188,11 +1190,11 @@ TEST(Ruvia, response_file_body_owns_its_opened_handle_until_replacement) {
         const auto unopened = target.file_body();
         EXPECT_TRUE(unopened.has_value() && unopened->opened_file() == nullptr);
 
-        target.file_body(path.native(), 16, 0, 16, identity, ruvia::http_response_file_descriptor(9, &release_counted_response_file_handle));
+        target.file_body(path.native(), 16, 0, 16, identity, ruvia::http_response_file_descriptor(9, &release_counted_response_file_descriptor));
     }
     // Destroying the response releases the last handle.
-    EXPECT_EQ(released_response_file_handles, std::size_t{3});
-    EXPECT_EQ(last_released_response_file_handle, ruvia::http_response_file_descriptor::native_type{9});
+    EXPECT_EQ(released_response_file_descriptors, std::size_t{3});
+    EXPECT_EQ(last_released_response_file_descriptor, ruvia::http_response_file_descriptor::native_type{9});
 }
 
 TEST(Ruvia, response_file_handle_move_assignment_preserves_reentrant_replacement) {
@@ -1338,4 +1340,87 @@ TEST(Ruvia, empty_file_ranges_remain_segments_after_response_moves) {
             EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, target).content_length(), std::uint64_t{0});
         });
     }
+}
+
+namespace {
+
+template <typename bytes_type>
+concept outbound_bytes_allows_rvalue_bytes = requires(bytes_type b) { std::move(b).bytes(); };
+template <typename bytes_type>
+concept outbound_bytes_allows_lvalue_take_string = requires(bytes_type& b) { b.take_string(); };
+
+}  // namespace
+
+TEST(Ruvia, OutboundBytesOwnsBorrowedAndTemporaryInputsAtConstruction) {
+    std::string text(128, 't');
+    ruvia::outbound_bytes copied_text(text);
+    text.assign(128, 'x');
+    EXPECT_EQ(copied_text.view(), std::string(128, 't'));
+
+    std::array bytes{std::byte{'a'}, std::byte{0}, std::byte{'b'}};
+    ruvia::outbound_bytes copied_bytes{std::span<const std::byte>(bytes)};
+    bytes.fill(std::byte{'x'});
+    EXPECT_EQ(copied_bytes.view(), std::string_view("a\0b", 3));
+
+    ruvia::outbound_bytes temporary_bytes(std::vector<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}});
+    EXPECT_EQ(temporary_bytes.view(), std::string_view("a\0b", 3));
+    EXPECT_EQ(std::move(temporary_bytes).take_string(), std::string("a\0b", 3));
+}
+
+TEST(Ruvia, OutboundBytesTakesOverExactStringRvaluesWithoutCopying) {
+    std::string text(512, 't');
+    const auto* const storage = text.data();
+    ruvia::outbound_bytes bytes(std::move(text));
+    EXPECT_EQ(bytes.view().data(), storage);
+    auto extracted = std::move(bytes).take_string();
+    EXPECT_EQ(extracted.data(), storage);
+    EXPECT_EQ(extracted, std::string(512, 't'));
+
+    const std::string immutable(512, 'c');
+    ruvia::outbound_bytes copied(std::move(immutable));
+    EXPECT_NE(copied.view().data(), immutable.data());
+    EXPECT_EQ(copied.view(), immutable);
+}
+
+TEST(Ruvia, OutboundBytesPreservesEmptyInputs) {
+    std::array<ruvia::outbound_bytes, 5> empty_values{
+        ruvia::outbound_bytes{},
+        ruvia::outbound_bytes(std::string_view{}),
+        ruvia::outbound_bytes(std::span<const std::byte>{}),
+        ruvia::outbound_bytes(std::vector<std::byte>{}),
+        ruvia::outbound_bytes(std::string{}),
+    };
+    for (auto& bytes : empty_values) {
+        EXPECT_TRUE(bytes.empty());
+        EXPECT_EQ(bytes.size(), 0U);
+        EXPECT_TRUE(bytes.view().empty());
+        EXPECT_TRUE(bytes.bytes().empty());
+        EXPECT_TRUE(std::move(bytes).take_string().empty());
+    }
+}
+
+TEST(Ruvia, OutboundBytesExposesByteSpanAndEnforcesOwnershipQualifiers) {
+    static_assert(!outbound_bytes_allows_rvalue_bytes<ruvia::outbound_bytes>);
+    static_assert(!outbound_bytes_allows_lvalue_take_string<ruvia::outbound_bytes>);
+
+    std::string text(256, 'b');
+    const void* const storage = text.data();
+    ruvia::outbound_bytes payload(std::move(text));
+    const std::span<const std::byte> span_view = payload.bytes();
+    EXPECT_EQ(static_cast<const void*>(span_view.data()), storage);
+    EXPECT_EQ(span_view.size(), std::size_t{256});
+    EXPECT_EQ(span_view[0], std::byte{'b'});
+
+    const std::string moved = std::move(payload).take_string();
+    EXPECT_EQ(static_cast<const void*>(moved.data()), storage);
+    EXPECT_EQ(moved.size(), std::size_t{256});
+}
+
+// Public stream response planning rejects a head that disagrees with its status.
+TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
+    ruvia::http_response response;
+    response.status(ruvia::http_status::created);
+    auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
+    const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
+    EXPECT_FALSE(prepared.has_value());
 }

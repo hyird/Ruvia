@@ -6,8 +6,10 @@
 #include <fstream>
 #include <functional>
 #include <istream>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,7 +38,7 @@ struct env_variable final {
 };
 
 struct env_state final {
-    std::vector<env_variable> variables_;
+    std::shared_ptr<const std::vector<env_variable>> variables_{std::make_shared<const std::vector<env_variable>>()};
     bool loaded_{false};
 };
 
@@ -74,22 +76,40 @@ struct env_access final {
         return read_dotenv_entries(input, path);
     }
 
-    static void commit_dotenv(env& target, std::vector<env_variable>& entries, dotenv_options options, std::vector<std::string>& retired) {
-        auto& variables = target.state_->variables_;
-        for (auto& entry : entries) {
+    static void merge_dotenv_entries(std::vector<env_variable>& variables, std::span<const env_variable> entries, dotenv_options options) {
+        for (const auto& entry : entries) {
             auto it = std::ranges::lower_bound(variables, std::string_view(entry.name_), std::ranges::less{}, [](const env_variable& variable) noexcept {
                 return std::string_view(variable.name_);
             });
             if (it != variables.end() && std::string_view(it->name_) == std::string_view(entry.name_)) {
                 if (options.existing_variables_ == dotenv_existing_variable_policy::override) {
-                    retired.push_back(std::move(it->value_));
-                    it->value_ = std::move(entry.value_);
+                    it->value_ = entry.value_;
                 }
                 continue;
             }
-            variables.insert(it, std::move(entry));
+            variables.insert(it, entry);
         }
+    }
+
+    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> build_dotenv_snapshot(const std::vector<env_variable>& base, std::span<const env_variable> entries, dotenv_options options) {
+        auto replacement = std::make_shared<std::vector<env_variable>>();
+        replacement->reserve(base.size() + entries.size());
+        *replacement = base;
+        merge_dotenv_entries(*replacement, entries, options);
+        return replacement;
+    }
+
+    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> snapshot(const env& target) noexcept {
+        return target.state_->variables_;
+    }
+
+    [[nodiscard]] static bool try_commit_snapshot(env& target, const std::shared_ptr<const std::vector<env_variable>>& expected, std::shared_ptr<const std::vector<env_variable>>&& replacement, std::shared_ptr<const std::vector<env_variable>>& retired) noexcept {
+        if (target.state_->variables_ != expected) {
+            return false;
+        }
+        retired = std::exchange(target.state_->variables_, std::move(replacement));
         target.state_->loaded_ = true;
+        return true;
     }
 };
 
@@ -113,7 +133,7 @@ env::env() :
 env::~env() = default;
 
 std::optional<std::string_view> env::get(std::string_view name) const& noexcept {
-    const auto& variables = state_->variables_;
+    const auto& variables = *state_->variables_;
     const auto it = find_variable_slot(variables, name);
     if (it == variables.end() || std::string_view(it->name_) != name) {
         return std::nullopt;
@@ -148,7 +168,7 @@ bool env::loaded() const noexcept {
 }
 
 std::size_t env::size() const noexcept {
-    return state_->variables_.size();
+    return state_->variables_->size();
 }
 
 namespace detail {
@@ -202,9 +222,8 @@ env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options)
     if (!entries.has_value()) {
         return *this;
     }
-    std::vector<std::string> retired;
-    retired.reserve(entries->size());
-    detail::env_access::commit_dotenv(*this, *entries, options, retired);
+    state_->variables_ = detail::env_access::build_dotenv_snapshot(*state_->variables_, *entries, options);
+    state_->loaded_ = true;
     return *this;
 }
 
@@ -221,12 +240,22 @@ void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem:
         ensure_stopped();
         return;
     }
-    std::vector<std::string> retired;
-    retired.reserve(entries->size());
-    {
-        std::lock_guard lock(mutex);
-        ensure_stopped();
-        env_access::commit_dotenv(target, *entries, options, retired);
+    for (;;) {
+        std::shared_ptr<const std::vector<env_variable>> base;
+        {
+            std::lock_guard lock(mutex);
+            ensure_stopped();
+            base = env_access::snapshot(target);
+        }
+        auto replacement = env_access::build_dotenv_snapshot(*base, *entries, options);
+        std::shared_ptr<const std::vector<env_variable>> retired;
+        {
+            std::lock_guard lock(mutex);
+            ensure_stopped();
+            if (env_access::try_commit_snapshot(target, base, std::move(replacement), retired)) {
+                return;
+            }
+        }
     }
 }
 

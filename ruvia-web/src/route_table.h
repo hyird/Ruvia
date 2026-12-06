@@ -866,32 +866,24 @@ private:
     std::vector<route_middleware> middleware_frames_;
 };
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
 struct scoped_route_context final {
-    detail::context_request_storage storage_;
+    context_request_storage storage_;
     context context_;
 
-    scoped_route_context(const http_request& request, const detail::context_services& services) :
+    scoped_route_context(const http_request& request, const context_services& services) :
         storage_(services),
-        context_(detail::context_access::make_borrowed(request, storage_)) {}
+        context_(context_access::make_borrowed(request, storage_)) {}
 
-    scoped_route_context(const http_request& request, const detail::resolved_route& resolved, const detail::context_services& services) :
+    scoped_route_context(const http_request& request, const resolved_route& resolved, const context_services& services) :
         storage_(services),
-        context_(detail::context_access::make_borrowed(request, resolved.route().path(), resolved.route().param_names().data(), resolved.match().values().data(), resolved.match().values().size(), reinterpret_cast<std::uintptr_t>(&resolved.route()), storage_)) {}
+        context_(context_access::make_borrowed(request, resolved.route().path(), resolved.route().param_names().data(), resolved.match().values().data(), resolved.match().values().size(), reinterpret_cast<std::uintptr_t>(&resolved.route()), storage_)) {}
 
     scoped_route_context(const scoped_route_context&) = delete;
     scoped_route_context& operator=(const scoped_route_context&) = delete;
 };
 
-}  // namespace ruvia
-
-namespace ruvia::detail {
-
 struct resolved_route_invocation final {
-    ruvia::scoped_route_context scoped_;
+    scoped_route_context scoped_;
 
     resolved_route_invocation(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services) :
         scoped_(request, resolved, services) {

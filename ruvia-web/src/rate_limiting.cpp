@@ -445,13 +445,9 @@ std::string_view format_rate_limit_address_key(std::string_view address, std::sp
     return parsed ? detail::rate_limit_key_for(*parsed, buffer) : address;
 }
 
-// A refusal reports Remaining 0: the refusal itself shows the estimate has no
-// room. Retry-After names when the estimate admits the next request; Reset
-// names when it has drained to zero and the whole limit is available again.
-void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision) {
-    // RFC 6585 section 4 forbids storage of 429 responses. Do not let
-    // freshness directives from a custom error handler opt into storage.
-    const bool forbid_storage = !decision.allowed() && response.status() == http_status::too_many_requests;
+namespace {
+
+void write_rate_limit_headers(http_response& response, const rate_limit_decision& decision, bool forbid_storage) {
     response.reserve_headers(response.headers().size() + (decision.allowed() ? 3U : 4U) + (forbid_storage ? 1U : 0U));
     if (forbid_storage) {
         response.header("Cache-Control", "no-store");
@@ -464,14 +460,23 @@ void apply_rate_limit_headers(http_response& response, const rate_limit_decision
     detail::set_unsigned_header(response, "X-RateLimit-Reset", decision.reset_after_seconds());
 }
 
+}  // namespace
+
+// A refusal reports Remaining 0: the refusal itself shows the estimate has no
+// room. Retry-After names when the estimate admits the next request; Reset
+// names when it has drained to zero and the whole limit is available again.
+void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision) {
+    // RFC 6585 section 4 forbids storage of 429 responses. Do not let
+    // freshness directives from a custom error handler opt into storage.
+    const bool forbid_storage = !decision.allowed() && response.status() == http_status::too_many_requests;
+    write_rate_limit_headers(response, decision, forbid_storage);
+}
+
 void apply_rate_limit_headers(context_response_editor& response, const rate_limit_decision& decision) {
-    std::array<char, max_decimal_size> buffer;
-    if (!decision.allowed()) {
-        response.header("Retry-After", format_decimal(buffer, decision.retry_after_seconds()));
-    }
-    response.header("X-RateLimit-Limit", format_decimal(buffer, decision.limit()));
-    response.header("X-RateLimit-Remaining", format_decimal(buffer, decision.remaining()));
-    response.header("X-RateLimit-Reset", format_decimal(buffer, decision.reset_after_seconds()));
+    auto& target = detail::context_access::editor_target(response);
+    const auto effective_status = detail::context_access::editor_effective_status(response);
+    const bool forbid_storage = !decision.allowed() && effective_status.has_value() && *effective_status == http_status::too_many_requests;
+    write_rate_limit_headers(target, decision, forbid_storage);
 }
 
 struct sliding_window_rate_limiter::impl_type final {

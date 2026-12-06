@@ -147,7 +147,7 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_before_start) {
 
 // Own the suspended frame through join, even if its resumption is lost.
 struct runtime_stop_continuation final {
-    struct promise_type {
+    struct promise_type final {
         runtime_stop_continuation get_return_object() noexcept {
             return runtime_stop_continuation(std::coroutine_handle<promise_type>::from_promise(*this));
         }

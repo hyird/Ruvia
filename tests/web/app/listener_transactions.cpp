@@ -125,10 +125,6 @@ bool closed(ruvia::native_socket socket) {
 #endif
 }
 
-}  // namespace listener_transactions_test
-
-using namespace listener_transactions_test;
-
 TEST(Ruvia, adding_first_routed_listener_builds_controllers_and_route_rate_limits_for_the_existing_workers) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io);
@@ -380,3 +376,5 @@ TEST(Ruvia, application_cold_prepared_batch_owns_all_inherited_sockets_and_rejec
     EXPECT_THROW((void)ruvia::app().prepare_listeners(control_loop().worker(), duplicates), std::invalid_argument);
     EXPECT_TRUE(closed(repeated.inherited_sockets_->http_.front()));
 }
+
+}  // namespace listener_transactions_test

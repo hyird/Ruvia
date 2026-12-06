@@ -363,7 +363,7 @@ public:
     }
 
     // False when `waiter` was not queued.
-    bool remove(waiter_type& waiter) noexcept {
+    [[nodiscard]] bool remove(waiter_type& waiter) noexcept {
         if (!waiter.queued_) {
             return false;
         }

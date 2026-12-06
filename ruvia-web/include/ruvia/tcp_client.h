@@ -32,13 +32,13 @@ class tcp_client_state;
 struct tcp_client_config final {
     // An unbracketed IP literal or ASCII DNS name. DNS requires a blocking pool
     // on the bound event loop. Configuration is owned before construction returns.
-    std::string host_;
+    std::string host_{};
     port_number port_{};
     client_tls_config tls_{};
     client_tcp_config tcp_{};
     // RFC 7301 opaque protocol names, in preference order: 1..255 bytes each,
     // at most 65535 encoded bytes in total. Non-empty offers require TLS.
-    std::vector<std::string> alpn_;
+    std::vector<std::string> alpn_{};
     std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(30)};
     std::optional<timeout_duration> read_timeout_{};
     std::optional<timeout_duration> write_timeout_{};

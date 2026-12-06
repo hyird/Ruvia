@@ -532,6 +532,7 @@ public:
 
 private:
     friend class context;
+    friend struct detail::context_access;
     template <typename host_type>
     friend class request_exchange;
     enum class target_type : std::uint8_t { selected,

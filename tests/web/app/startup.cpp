@@ -28,6 +28,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 namespace startup_test {
 
 using namespace std::chrono_literals;
@@ -98,6 +99,17 @@ public:
         } catch (...) {
             state_value.websocket_failed_ = true;
         }
+    }
+};
+
+class trusted_proxy_client_controller final {
+public:
+    RUVIA_ROUTES_BEGIN(trusted_proxy_client_controller)
+    RUVIA_GET("/client-ip", client_ip);
+    RUVIA_ROUTES_END
+
+    ruvia::task<ruvia::http_response> client_ip(ruvia::context& context) {
+        co_return context.text(context.connection().client().address().to_string());
     }
 };
 
@@ -346,15 +358,35 @@ bool tls_websocket_truncation_ends_read(asio::io_context& io, const asio::ip::tc
     return state_value.websocket_message_.load() && state_value.websocket_end_.load() && !state_value.websocket_failed_.load();
 }
 
-}  // namespace startup_test
-
-using namespace startup_test;
-
 TEST(Ruvia, app_trusted_proxy_config_requires_network_addresses_and_valid_prefix_lengths) {
+    struct proxy_cidr_case final {
+        const char* cidr_;
+        const char* trusted_peer_;
+        const char* untrusted_peer_;
+    };
+    constexpr std::array cases{
+        proxy_cidr_case{"127.0.0.0/8", "127.0.0.1", "198.51.100.2"},
+        proxy_cidr_case{"::ffff:127.0.0.0/104", "::ffff:127.0.0.1", "198.51.100.2"},
+        proxy_cidr_case{"::ffff:127.0.0.1/128", "::ffff:127.0.0.1", "198.51.100.2"},
+        proxy_cidr_case{"::ffff:0.0.0.0/96", "::ffff:192.0.2.10", "2001:db8::1"},
+        proxy_cidr_case{"::/0", "2001:db8::1", nullptr},
+        proxy_cidr_case{"2001:db8::/32", "2001:db8::42", "::1"},
+    };
     auto& app = ruvia::app();
-    for (const auto cidr : {"127.0.0.0/8", "::ffff:127.0.0.0/104", "::ffff:127.0.0.1/128", "::ffff:0.0.0.0/96", "::/0", "2001:db8::/32"}) {
-        SCOPED_TRACE(cidr);
-        EXPECT_NO_THROW(app.trusted_proxies({.cidrs_ = {cidr}}));
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.cidr_);
+        app.trusted_proxies({.cidrs_ = {entry.cidr_}});
+        ruvia::test_app probe;
+        probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {entry.cidr_}});
+        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.trusted_peer_, 1234).header("X-Forwarded-For", "203.0.113.9"));
+        EXPECT_EQ(trusted.body(), "203.0.113.9");
+        if (entry.untrusted_peer_ != nullptr) {
+            const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.untrusted_peer_, 1234).header("X-Forwarded-For", "203.0.113.9"));
+            EXPECT_EQ(untrusted.body(), entry.untrusted_peer_);
+        } else {
+            const auto mapped_v4 = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).header("X-Forwarded-For", "203.0.113.9"));
+            EXPECT_EQ(mapped_v4.body(), "203.0.113.9");
+        }
     }
     for (const auto cidr : {"127.0.0.1/8", "::ffff:127.0.0.0/96", "::ffff:127.0.0.0/0", "fe80::%12/64", "127.0.0.0/33"}) {
         SCOPED_TRACE(cidr);
@@ -369,7 +401,13 @@ TEST(Ruvia, app_trusted_proxy_config_accepts_only_strict_ip_literals) {
     auto& app = ruvia::app();
     for (const auto* literal : {"192.0.2.1", "fe80::1", "::ffff:192.0.2.1"}) {
         SCOPED_TRACE(literal);
-        EXPECT_NO_THROW(app.trusted_proxies({.cidrs_ = {literal}}));
+        app.trusted_proxies({.cidrs_ = {literal}});
+        ruvia::test_app probe;
+        probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {literal}});
+        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(literal, 1234).header("X-Forwarded-For", "203.0.113.9"));
+        EXPECT_EQ(trusted.body(), "203.0.113.9");
+        const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).header("X-Forwarded-For", "203.0.113.9"));
+        EXPECT_EQ(untrusted.body(), "198.51.100.2");
     }
     for (const std::string_view literal : {std::string_view{}, std::string_view("not an address"), std::string_view("192.0.2.1\0suffix", 16), std::string_view("192.0.2.1:80"), std::string_view("[::1]"), std::string_view("01.2.3.4"), std::string_view("fe80::1%0")}) {
         SCOPED_TRACE(literal);
@@ -740,7 +778,7 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
         }
     });
 
-    EXPECT_NO_THROW(app.run());
+    app.run();
     app.on_start(nullptr);
     EXPECT_FALSE(ran.load());
     ASSERT_TRUE(cancelled && cancelled->ready());
@@ -751,3 +789,5 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
         EXPECT_EQ(error.code(), std::errc::operation_canceled);
     }
 }
+
+}  // namespace startup_test

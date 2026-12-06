@@ -93,7 +93,7 @@ target_link_libraries(ruvia-web
         # QUIC TLS crypto targets stay private implementation details.
         ${RUVIA_WEB_DEPENDENCIES}
 )
-target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+target_compile_definitions(ruvia-web PUBLIC ${RUVIA_OPENSSL_DEFINITIONS})
 
 ruvia_install_component(ruvia-web web)
 include("${PROJECT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake")

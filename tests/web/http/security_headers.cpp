@@ -539,7 +539,7 @@ TEST(Ruvia, csrf_rejection_reaches_the_error_handler) {
 // Every request pins its arrival at an exact offset from one origin, so the
 // window arithmetic includes sub-millisecond arrivals without reading a clock.
 
-namespace {
+namespace rate_limit_header_tests {
 
 class rate_limit_table_controller final {
 public:
@@ -586,8 +586,6 @@ void configure_saturating_limit(ruvia::test_app& app, ruvia::rate_limit_overflow
 void configure_window_limit(ruvia::test_app& app, std::size_t max_requests, std::chrono::milliseconds window, std::size_t capacity = ruvia::default_rate_limit_capacity_per_worker) {
     app.rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = max_requests, .window_ = window}, .capacity_per_worker_ = capacity});
 }
-
-}  // namespace
 
 TEST(Ruvia, rate_limit_saturated_table_denies_new_keys_and_keeps_counting_held_keys) {
     ruvia::test_app app;
@@ -773,6 +771,8 @@ TEST(Ruvia, route_rate_limit_counts_with_the_sliding_window_estimate) {
     EXPECT_TRUE(request_at(app, client, milliseconds(1000), target).status() == ruvia::http_status::too_many_requests);
     EXPECT_TRUE(request_at(app, client, milliseconds(1001), target).status() == ruvia::http_status::ok);
 }
+
+}  // namespace rate_limit_header_tests
 
 namespace static_files_test {
 

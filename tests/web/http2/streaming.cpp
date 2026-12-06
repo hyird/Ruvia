@@ -835,7 +835,7 @@ TEST(Ruvia, http2_head_stream_with_trailers_strips_trailer_header_and_stops_eof_
     server.finish();
 }
 
-namespace {
+namespace http2_push_tests {
 ruvia::task<std::string> collect_text(ruvia::http_client_response& response) {
     const auto bytes_value = co_await response.collect_body();
     const auto view = bytes_value.bytes();
@@ -913,8 +913,6 @@ public:
         co_await context_value.stream().finish();
     }
 };
-
-}  // namespace
 
 TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads_and_shutdown) {
     auto& io = ruvia::test::new_test_io_context();
@@ -1102,3 +1100,5 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
     attachment.run();
     std::move(root).take_value();
 }
+
+}  // namespace http2_push_tests

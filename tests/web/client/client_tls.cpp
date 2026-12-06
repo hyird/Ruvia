@@ -55,7 +55,7 @@
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace client_tls_reconnect_tests {
 using namespace ruvia::http_client_test;
 void exercise_tls_response_retirement(bool join_before_reuse) {
     auto& io = ruvia::test::new_test_io_context();
@@ -151,7 +151,6 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
     EXPECT_EQ(connections, 2U);
     EXPECT_EQ(requests, 3U);
 }
-}  // namespace
 
 TEST(Ruvia, http1_tls_partial_response_cancellation_retires_transport_and_preserves_healthy_reuse) {
     exercise_tls_response_retirement(true);
@@ -395,7 +394,13 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
     EXPECT_TRUE(closed_after_shutdown);
 }
 
+}  // namespace client_tls_reconnect_tests
+
 namespace tls_record_budget_tests {
+
+using client_tls_reconnect_tests::acceptor_closer;
+using client_tls_reconnect_tests::local_http_client_config;
+using client_tls_reconnect_tests::test_worker;
 
 struct tunnel_peer final {
     tunnel_peer(asio::io_context& io, const ruvia::worker_ref& worker, asio::ssl::context& tls) :
@@ -461,6 +466,8 @@ struct tunnel_peer final {
 };
 
 }  // namespace tls_record_budget_tests
+
+namespace client_tls_reconnect_tests {
 
 TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_bio) {
     for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
@@ -545,7 +552,12 @@ TEST(Ruvia, tcp_client_tls_constructor_defers_credential_io_until_connect) {
     });
 }
 
-namespace {
+}  // namespace client_tls_reconnect_tests
+
+namespace client_tls_admission_tests {
+using client_tls_reconnect_tests::acceptor_closer;
+using client_tls_reconnect_tests::local_http_client_config;
+using client_tls_reconnect_tests::test_worker;
 void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, bool invalid_ca = false) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::tls_identity identity("localhost");
@@ -649,7 +661,7 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
                 EXPECT_TRUE(bodies[index].empty());
             } else {
                 if (failures[index]) {
-                    EXPECT_NO_THROW(std::rethrow_exception(failures[index]));
+                    std::rethrow_exception(failures[index]);
                 }
                 EXPECT_EQ(bodies[index], "ok");
             }
@@ -676,7 +688,6 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
         std::rethrow_exception(failure);
     }
 }
-}  // namespace
 
 TEST(Ruvia, concurrent_initial_tls_requests_share_one_blocking_admission) {
     exercise_concurrent_tls_preparation(std::nullopt);
@@ -748,7 +759,12 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
     blocking.join();
 }
 
-namespace {
+}  // namespace client_tls_admission_tests
+
+namespace client_tls_preparation_tests {
+using client_tls_reconnect_tests::acceptor_closer;
+using client_tls_reconnect_tests::local_http_client_config;
+using client_tls_reconnect_tests::test_worker;
 enum class tls_startup_cancel : std::uint8_t { caller,
     timeout,
     shutdown };
@@ -830,7 +846,6 @@ void exercise_initial_tls_cancellation(bool raw_tcp, tls_startup_cancel mode) {
     ruvia::test::run_worker_tasks(attachment, run());
     blocking.join();
 }
-}  // namespace
 
 TEST(Ruvia, initial_tls_preparation_cancellation_joins_work_before_client_retirement) {
     for (const bool raw_tcp : {false, true}) {
@@ -1086,6 +1101,8 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
         EXPECT_EQ(connections, 2U);
     }
 }
+
+}  // namespace client_tls_preparation_tests
 
 namespace {
 

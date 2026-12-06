@@ -3,6 +3,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <variant>
 
 #include "ruvia/lifetimebound.h"
@@ -98,7 +99,7 @@ private:
     struct task_scope_joined_type final {};
 
     static void child_complete(void* raw) noexcept;
-    void finish(node_type* node) noexcept;
+    void finish(std::unique_ptr<node_type> node) noexcept;
     void resume_join_if_idle() noexcept;
 
     using lifecycle_type = std::variant<task_scope_open_type, task_scope_joining_type, task_scope_joined_type>;

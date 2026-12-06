@@ -17,9 +17,9 @@ struct http_content_length_policy final {
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "HTTP Content-Length must be in 0..18446744073709551615";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::in_range<std::uint64_t>(+value);
+        return std::in_range<std::uint64_t>(value);
     }
 };
 }  // namespace detail

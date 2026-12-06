@@ -243,7 +243,7 @@ public:
             return wait_.complete_or_publish("one-shot supports one pending receiver");
         }
 
-        bool await_suspend(std::coroutine_handle<> continuation) {
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             return wait_.suspend(continuation);
         }
 

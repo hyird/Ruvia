@@ -14,6 +14,13 @@
 #include <thread>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <asio/config.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -25,9 +32,6 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "worker_dispatcher.h"
-#if defined(_WIN32)
-#include <windows.h>
-#endif
 
 namespace ruvia {
 

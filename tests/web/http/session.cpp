@@ -18,7 +18,7 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/test_app.h"
 
-namespace {
+namespace session_tests {
 
 class forward_csrf final {
 public:
@@ -45,15 +45,15 @@ public:
     }
 };
 
-}  // namespace
+}  // namespace session_tests
 
 TEST(Ruvia, csrf_rejects_repeated_token_cookie_or_header) {
     const std::string token(48, 'a');
     const auto run = [](const ruvia::test_request& request) {
         ruvia::csrf_middleware csrf;
         ruvia::test_app app;
-        app.use<forward_csrf>(&csrf);
-        app.use<csrf_accepted>();
+        app.use<session_tests::forward_csrf>(&csrf);
+        app.use<session_tests::csrf_accepted>();
         return app.dispatch(request).status();
     };
 
@@ -83,12 +83,10 @@ concept session_allows_rvalue_payload = requires(session_type s) { std::move(s).
 template <typename session_type>
 concept session_allows_lvalue_set_owned = requires(session_type& s, std::string payload) { s.set(std::move(payload)); };
 
-}  // namespace
+static_assert(!session_allows_rvalue_payload<ruvia::session>);
+static_assert(session_allows_lvalue_set_owned<ruvia::session>);
 
-TEST(Ruvia, session_set_rvalue_string_and_rvalue_payload_borrow_guards) {
-    static_assert(!session_allows_rvalue_payload<ruvia::session>);
-    static_assert(session_allows_lvalue_set_owned<ruvia::session>);
-}
+}  // namespace
 
 namespace memory_session_test {
 

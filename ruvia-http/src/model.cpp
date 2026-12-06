@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -201,7 +202,7 @@ bool json_parse_budget::consume_owned_text(std::size_t bytes, std::size_t copies
 
 bool json_parse_budget::consume_owned_text_chunk(std::size_t bytes, std::size_t copies, bool first_chunk) noexcept {
     const auto string_bytes = first_chunk ? sizeof(std::string) : std::size_t{0};
-    if (bytes > (std::numeric_limits<std::size_t>::max() - string_bytes) / copies) {
+    if (bytes > ((std::numeric_limits<std::size_t>::max)() - string_bytes) / copies) {
         exhausted_ = true;
         return false;
     }
@@ -222,25 +223,6 @@ bool json_parse_budget::skip_value(std::string_view& input, std::size_t depth) n
         return consume_element();
     };
     return skip_json_value(input, depth, consume);
-}
-
-bool is_complete_json_value(std::string_view body, model_parse_options options, bool require_object, std::size_t object_bytes, bool take_owned) noexcept {
-    json_parse_budget budget(options);
-    if (!budget.consume_bytes(object_bytes)) {
-        return false;
-    }
-    if (take_owned && !budget.consume_owned_text(body.size())) {
-        return false;
-    }
-    skip_json_whitespace(body);
-    if (require_object && (body.empty() || body.front() != '{')) {
-        return false;
-    }
-    if (!budget.skip_value(body, 0)) {
-        return false;
-    }
-    skip_json_whitespace(body);
-    return body.empty();
 }
 
 unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field) {
@@ -316,12 +298,12 @@ std::string json_wire_sink::finish() && {
     if (spilled_) {
         return std::move(overflow_);
     }
-    return std::string(inline_, inline_size_);
+    return std::string(inline_.data(), inline_size_);
 }
 
 void json_wire_sink::spill(std::size_t extra) {
     overflow_.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
-    overflow_.assign(inline_, inline_size_);
+    overflow_.assign(inline_.data(), inline_size_);
     spilled_ = true;
 }
 
@@ -448,11 +430,23 @@ std::optional<std::string_view> json_value::find_pointer(std::string_view pointe
 }
 
 void append_json(std::string& output, const json_value& value) {
-    output.append(value.view());
+    const auto view = value.view();
+    if (!output.empty() && !view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
+        std::string staged(view);
+        output.append(staged);
+        return;
+    }
+    output.append(view);
 }
 
 void append_json(std::string& output, const json_object& value) {
-    output.append(value.view());
+    const auto view = value.view();
+    if (!output.empty() && !view.empty() && !std::less<const char*>{}(view.data(), output.data()) && std::less_equal<const char*>{}(view.data(), output.data() + output.size())) {
+        std::string staged(view);
+        output.append(staged);
+        return;
+    }
+    output.append(view);
 }
 
 std::string to_json(const json_value& value) {

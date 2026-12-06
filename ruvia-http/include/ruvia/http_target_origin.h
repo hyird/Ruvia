@@ -77,7 +77,7 @@ public:
         return http_target_origin(http_target_origin_action::misdirected);
     }
 
-    [[nodiscard]] static constexpr http_target_origin dns_name(borrowed_text host_text) noexcept {
+    [[nodiscard]] static constexpr http_target_origin dns_name(borrowed_text host_text RUVIA_LIFETIMEBOUND) noexcept {
         const auto host = host_text.view();
         if (host.empty() || host.size() > max_dns_name_size) {
             return misdirected();
@@ -139,6 +139,8 @@ private:
 //   implied for origin-form and asterisk-form (RFC 9112 §3.3): verify the
 //   target host (:authority, else Host) against the certificate. An
 //   IPvFuture host, which no certificate names, is misdirected;
+// - on non-gateway transports, any non-empty scheme other than "http" or
+//   "https" is misdirected;
 // - everything else accepts: "http" targets on either transport (RFC 9110
 //   imposes no certificate requirement on them), CONNECT tunnel targets
 //   (authority-form, or HTTP/2 CONNECT without :scheme), and targets with an

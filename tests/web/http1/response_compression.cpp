@@ -47,7 +47,7 @@
 // reused across responses. This executable owns its application, so the
 // app-wide compression policy cannot change the bodies of other suites.
 
-namespace {
+namespace response_compression_tests {
 
 // Every fixture passes the same configuration: whichever case runs first
 // fixes the shared application's server_config.
@@ -427,8 +427,6 @@ class response_compression_routes final {
 [[nodiscard]] std::string get_request(std::string_view target, std::string_view fields) {
     return "GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\n" + std::string(fields) + "Connection: close\r\n\r\n";
 }
-
-}  // namespace
 
 #if defined(RUVIA_ENABLE_HTTP2)
 // A WebSocket handshake that fails validation is answered with a generated
@@ -991,3 +989,5 @@ TEST(Ruvia, http1_head_fallback_on_empty_get_files_and_redirects_matches_get_hea
     resident_root.reset();
     fs::remove_all(file_dir(), ignored);
 }
+
+}  // namespace response_compression_tests

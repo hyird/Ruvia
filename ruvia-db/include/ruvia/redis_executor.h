@@ -1075,8 +1075,8 @@ public:
 
     // 非事务 pipeline 接受 WAIT/WAITAOF；其他阻塞命令以及事务内屏障均拒绝。
     // 屏障要求继承的 operation_options 有 timeout_ 或可取消的 stop_token_。
-    redis_batch& command(std::span<const std::string_view> args) &;
-    redis_batch&& command(std::span<const std::string_view> args) && {
+    redis_batch& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
+    redis_batch&& command(std::span<const std::string_view> args) && RUVIA_LIFETIMEBOUND {
         command(args);
         return std::move(*this);
     }
@@ -1086,14 +1086,14 @@ public:
     // Every command owns its arguments before this call returns.
     template <typename... args_type>
         requires detail::redis_argument_pack<args_type...>
-    redis_batch& command(args_type&&... args) & {
+    redis_batch& command(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const std::string_view views[]{std::string_view(args)...};
         return command(std::span<const std::string_view>(views));
     }
 
     template <typename... args_type>
         requires detail::redis_argument_pack<args_type...>
-    redis_batch&& command(args_type&&... args) && {
+    redis_batch&& command(args_type&&... args) && RUVIA_LIFETIMEBOUND {
         command(std::forward<args_type>(args)...);
         return std::move(*this);
     }
@@ -1517,7 +1517,9 @@ public:
     // (redis_search_mapping::create) and reuse it for every request. A mapping
     // created for another entity type throws std::invalid_argument.
     template <typename entity_type>
-    [[nodiscard]] redis_repository<entity_type> repository(const redis_search_mapping& mapping) const;
+    [[nodiscard]] redis_repository<entity_type> repository(const redis_search_mapping& mapping RUVIA_LIFETIMEBOUND) const;
+    template <typename entity_type>
+    redis_repository<entity_type> repository(redis_search_mapping&& mapping) const = delete;
     template <typename entity_type>
     redis_repository<entity_type> repository(const redis_search_mapping&& mapping) const = delete;
     // A repository over the entity's unindexed default mapping: key-addressed

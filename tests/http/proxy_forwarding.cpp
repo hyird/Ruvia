@@ -103,11 +103,11 @@ TEST(RuviaHttpPublicApi, proxy_target_and_max_forwards) {
 
 TEST(RuviaHttpPublicApi, max_forwards_decrements_before_capping_the_forwarded_count) {
     constexpr auto max = (std::numeric_limits<std::uint64_t>::max)();
-    struct hop_case {
-        std::string_view received;
-        std::uint64_t limit;
-        std::uint64_t current;
-        std::optional<std::uint64_t> forwarded;
+    struct hop_case final {
+        std::string_view received_{};
+        std::uint64_t limit_{};
+        std::uint64_t current_{};
+        std::optional<std::uint64_t> forwarded_{};
     };
     constexpr hop_case cases[]{
         {"8", 3, 3, 3},

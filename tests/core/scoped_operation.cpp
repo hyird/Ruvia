@@ -852,10 +852,10 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
         }(worker, stop.token(), frame_lease(lease_active), last_status)));
 
         scope.seal();
-        EXPECT_NO_THROW(capability.use());
+        capability.use();
         signal.notify();
         co_await first.join();
-        EXPECT_NO_THROW(capability.use());
+        capability.use();
 
         stop.request_stop();
         co_await last.join();
@@ -1174,7 +1174,7 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
             auto cold = capability.attach(cold_with_payload(tracked_payload(1024, 'c', &cold_resource)));
             auto produce = [&]() -> ruvia::task<std::unique_ptr<int>> {
                 co_await release_result.wait();
-                EXPECT_NO_THROW(capability.use());
+                capability.use();
                 co_return std::make_unique<int>(42);
             };
             children.spawn(consume(capability.attach(produce())));

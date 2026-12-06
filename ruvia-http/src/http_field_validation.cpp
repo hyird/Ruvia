@@ -348,9 +348,7 @@ bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexce
 
 namespace ruvia::detail {
 
-bool is_forbidden_http_binary_response_field(std::string_view name) noexcept {
-    return is_forbidden_http_binary_connection_field(name) || http_ascii_equals_ignore_case(name, "te");
-}
+namespace {
 
 [[nodiscard]] bool is_valid_http_response_trailer_field_value(std::string_view value, http_field_list_role role) noexcept {
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_response_trailer_field_name);
@@ -358,6 +356,12 @@ bool is_forbidden_http_binary_response_field(std::string_view name) noexcept {
 
 [[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value) noexcept {
     return is_valid_http_header_name(name) && !is_forbidden_http_response_trailer_field_name(name) && is_valid_http_header_value(value);
+}
+
+}  // namespace
+
+bool is_forbidden_http_binary_response_field(std::string_view name) noexcept {
+    return is_forbidden_http_binary_connection_field(name) || http_ascii_equals_ignore_case(name, "te");
 }
 
 response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept {

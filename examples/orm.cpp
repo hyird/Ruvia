@@ -31,7 +31,7 @@
 #include "ruvia/redis_executor.h"
 #endif
 
-namespace {
+namespace ruvia::examples::orm_example {
 using namespace ruvia;
 
 RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(revision, std::int64_t, db_column_options{.default_expression_ = fixed_string{"1"}}), RUVIA_DB_COLUMN(labels, std::vector<std::string>, db_column_options{.default_expression_ = fixed_string{"ARRAY[]::text[]"}}))
@@ -199,9 +199,11 @@ task<void> run(const db_config& settings, event_loop_attachment& attachment, con
 db_config config(const example::environment& env) {
     return example::database_config(env, db_driver::postgresql);
 }
-}  // namespace
+}  // namespace ruvia::examples::orm_example
 
 int main(int argc, char** argv) {
+    using namespace ruvia;
+    using namespace ruvia::examples::orm_example;
     try {
         bool migrate = false, execute = false;
         for (int i = 1; i < argc; ++i) {

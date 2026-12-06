@@ -32,6 +32,11 @@
 #endif
 
 namespace ruvia::detail {
+
+task<db_rows> db_cache_query::operator()(operation_options options) && {
+    return query_db_backend(backend_, std::move(sql_), std::move(params_), options);
+}
+
 namespace {
 void number(std::string& out, std::uint64_t value) {
     std::array<char, 8> encoded;
@@ -122,12 +127,6 @@ void digest_text(sha256& digest, std::string_view value) {
 void digest_bytes(sha256& digest, byte_view value) {
     digest.update_u64_le(value.size());
     digest.update(value);
-}
-
-}  // namespace
-
-task<db_rows> db_cache_query::operator()(operation_options options) && {
-    return query_db_backend(backend_, std::move(sql_), std::move(params_), options);
 }
 
 // Format: the entry magic, row count, column count, the column names once, then for
@@ -227,8 +226,6 @@ void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, s
         }
     }
 }
-
-namespace {
 
 [[nodiscard]] std::optional<db_field> read_cached_field(reader& reader_value) {
     const auto present = reader_value.byte();

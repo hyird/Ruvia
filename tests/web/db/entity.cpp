@@ -463,7 +463,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
 #endif
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
-namespace {
+namespace db_pg_entity_coro_tests {
 using namespace ruvia;
 RUVIA_DB_ENTITY(mapped_user, "users", db_column<"id", int>, db_column<"name", std::string>)
 
@@ -553,7 +553,7 @@ TEST(Ruvia, db_row_column_lookup_reports_absent_found_and_repeated) {
         EXPECT_TRUE(row.find("missing").status_ == unique_lookup_status::absent);
     });
 }
-}  // namespace
+}  // namespace db_pg_entity_coro_tests
 #endif
 
 #ifdef RUVIA_ENABLE_MARIADB
@@ -1968,7 +1968,7 @@ TEST(Ruvia, db_stream_held_idle_past_its_deadline_closes_the_session_and_fails_r
 
 #if defined(RUVIA_ENABLE_POSTGRESQL)
 
-namespace {
+namespace db_pg_connect_tests {
 
 ruvia::task<void> connect_until_stopped(ruvia::db_client& client, bool& cancelled) {
     try {
@@ -1992,8 +1992,6 @@ ruvia::task<bool> can_create_operation(ruvia::db_client& client) {
         co_return false;
     }
 }
-
-}  // namespace
 
 TEST(Ruvia, db_client_rejects_duplicate_connect_without_interrupting_startup) {
     ruvia::test::backend_startup_peer peer;
@@ -2148,6 +2146,8 @@ TEST(Ruvia, db_client_shutdown_waiters_join_pending_authentication) {
     EXPECT_TRUE(cancelled);
     EXPECT_TRUE(!std::move(ready).take_value());
 }
+
+}  // namespace db_pg_connect_tests
 
 #endif
 

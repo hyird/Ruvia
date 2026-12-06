@@ -2,16 +2,25 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <new>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
@@ -20,26 +29,17 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
-
-using namespace ruvia::test;
-
-using ruvia::http_content_encoder;
-
-#include <cmath>
-#include <cstddef>
-#include <initializer_list>
-#include <limits>
-#include <optional>
-#include <span>
-#include <vector>
-
-#include "ruvia/binary_text_encoding.h"
-#include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
+
+namespace content_coding_tests {
+
+using namespace ruvia::test;
+
+using ruvia::http_content_encoder;
 
 namespace {
 
@@ -1892,7 +1892,8 @@ TEST(Ruvia, hex_encode_accepts_output_overlapping_input) {
     for (std::size_t size = 0; size <= text.size(); ++size) {
         const auto input = text.substr(0, size);
         std::string expected(2 * size, '\0');
-        ruvia::encode_lower_hex(std::span<char>(expected), ruvia::as_bytes(input));
+        const auto expected_view = ruvia::encode_lower_hex(std::span<char>(expected), ruvia::as_bytes(input));
+        EXPECT_EQ(expected_view, expected);
         // Every output start from wholly before to wholly after the input,
         // including in place and starts inside it.
         for (auto output_start = input_start - expected.size(); output_start <= input_start + size; ++output_start) {
@@ -2001,7 +2002,8 @@ namespace {
 
 std::string encode(std::string_view input, ruvia::base64_padding padding = ruvia::base64_padding::required) {
     std::string output(ruvia::base64_encoded_size(input.size(), padding), '\0');
-    ruvia::base64_encode(std::span<char>(output), ruvia::as_bytes(input), ruvia::base64_charset::standard, padding);
+    const auto encoded = ruvia::base64_encode(std::span<char>(output), ruvia::as_bytes(input), ruvia::base64_charset::standard, padding);
+    EXPECT_EQ(encoded, output);
     return output;
 }
 
@@ -2028,7 +2030,8 @@ TEST(Ruvia, http_base64_encode_accepts_output_overlapping_input) {
             for (auto output_start = input_start - expected.size(); output_start <= input_start + size; ++output_start) {
                 std::array<char, 48> buffer{};
                 input.copy(buffer.data() + input_start, size);
-                ruvia::base64_encode(std::span<char>(buffer).subspan(output_start), ruvia::as_bytes(std::string_view(buffer.data() + input_start, size)), ruvia::base64_charset::standard, padding);
+                const auto encoded = ruvia::base64_encode(std::span<char>(buffer).subspan(output_start), ruvia::as_bytes(std::string_view(buffer.data() + input_start, size)), ruvia::base64_charset::standard, padding);
+                EXPECT_EQ(encoded, expected);
                 EXPECT_EQ(std::string(buffer.data() + output_start, expected.size()), expected);
             }
         }
@@ -2134,8 +2137,8 @@ TEST(Ruvia, http_base64_accepts_both_alphabets_and_optional_complete_padding) {
 TEST(Ruvia, http_base64_encoding_rejects_decode_only_options_before_writing) {
     std::array<char, 4> output{'k', 'e', 'e', 'p'};
     const std::array<std::byte, 1> input{std::byte{'f'}};
-    EXPECT_THROW(ruvia::base64_encode(output, input, ruvia::base64_charset::both), std::invalid_argument);
-    EXPECT_THROW(ruvia::base64_encode(output, input, ruvia::base64_charset::standard, ruvia::base64_padding::optional), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::base64_encode(output, input, ruvia::base64_charset::both), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::base64_encode(output, input, ruvia::base64_charset::standard, ruvia::base64_padding::optional), std::invalid_argument);
     EXPECT_THROW((void)ruvia::base64_encoded_size(0, ruvia::base64_padding::optional), std::invalid_argument);
     EXPECT_EQ(std::string_view(output.data(), output.size()), "keep");
 }
@@ -2323,3 +2326,5 @@ TEST(Ruvia, http_request_content_decode_errors_own_protocol_failure_status) {
     check_protocol_error(identity, "too large", 4, ruvia::http_status::content_too_large);
     check_protocol_error(invalid_coding, {}, 1024, ruvia::http_status::unsupported_media_type);
 }
+
+}  // namespace content_coding_tests

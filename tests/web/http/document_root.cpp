@@ -170,10 +170,6 @@ document_root_files::document_root_files() :
     return response.starts_with("HTTP/1.1 ") && response.substr(9).starts_with(status);
 }
 
-}  // namespace document_root_test
-
-using namespace document_root_test;
-
 TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
     auto& io = ruvia::test::new_test_io_context();
     auto server = document_root_server(io);
@@ -334,3 +330,5 @@ TEST(Ruvia, file_ranges_preserve_declared_content_coding) {
     EXPECT_TRUE(multiple.ends_with("\r\n\r\n" + gzip));
     server.finish();
 }
+
+}  // namespace document_root_test

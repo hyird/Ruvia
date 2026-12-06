@@ -839,15 +839,15 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     pool.require_connecting(index, deadline_value);
     {
         auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &mysql_close), input = startup_config, resolved_hosts = startup_hosts]() mutable {
-            const auto& config = *input;
+            const auto& step_config = *input;
             ensure_mysql_thread_initialized();
-            const bool use_tls = config.tls_.mode_ == client_tls_mode::verify_identity;
-            const auto flags = use_tls ? static_cast<unsigned long>(CLIENT_SSL) : 0UL;
-            MYSQL* connected = nullptr;
-            native_tls_context_scope tls_scope(use_tls ? config.host_ : std::string_view{}, config.tls_.max_outgoing_records_);
-            const auto status = mysql_real_connect_start(&connected, connection.get(), resolved_hosts->c_str(), config.username_.c_str(), config.password_.c_str(), config.database_.empty() ? nullptr : config.database_.c_str(), config.port_, nullptr, flags);
+            const bool step_use_tls = step_config.tls_.mode_ == client_tls_mode::verify_identity;
+            const auto flags = step_use_tls ? static_cast<unsigned long>(CLIENT_SSL) : 0UL;
+            MYSQL* step_connected = nullptr;
+            native_tls_context_scope tls_scope(step_use_tls ? step_config.host_ : std::string_view{}, step_config.tls_.max_outgoing_records_);
+            const auto step_status = mysql_real_connect_start(&step_connected, connection.get(), resolved_hosts->c_str(), step_config.username_.c_str(), step_config.password_.c_str(), step_config.database_.empty() ? nullptr : step_config.database_.c_str(), step_config.port_, nullptr, flags);
             tls_scope.rethrow_failure();
-            return std::tuple(std::move(connection), connected, status);
+            return std::tuple(std::move(connection), step_connected, step_status);
         });
         slot.connection_ = std::get<0>(step).release();
         connected = std::get<1>(step);
@@ -860,11 +860,11 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         {
             auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &mysql_close), host = std::string(use_tls ? config.host_ : std::string_view{}), limit = config.tls_.max_outgoing_records_, ready]() mutable {
                 ensure_mysql_thread_initialized();
-                MYSQL* connected = nullptr;
+                MYSQL* step_connected = nullptr;
                 native_tls_context_scope tls_scope(host, limit);
-                const auto status = mysql_real_connect_cont(&connected, connection.get(), ready);
+                const auto step_status = mysql_real_connect_cont(&step_connected, connection.get(), ready);
                 tls_scope.rethrow_failure();
-                return std::tuple(std::move(connection), connected, status);
+                return std::tuple(std::move(connection), step_connected, step_status);
             });
             slot.connection_ = std::get<0>(step).release();
             connected = std::get<1>(step);

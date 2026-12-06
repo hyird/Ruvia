@@ -38,11 +38,11 @@ protected:
     [[nodiscard]] static const http_received_data_target_ops& ops_for() noexcept {
         static constexpr http_received_data_target_ops table{
             .return_credit_ = [](http_received_data_target* target, http_stream_id stream_id, std::size_t bytes) noexcept {
-                static_cast<derived_type*>(target)->return_credit(stream_id, bytes);
-            },
+            static_cast<derived_type*>(target)->return_credit(stream_id, bytes);
+        },
             .destroy_ = [](http_received_data_target* target) noexcept {
-                delete static_cast<derived_type*>(target);
-            },
+            delete static_cast<derived_type*>(target);
+        },
         };
         return table;
     }

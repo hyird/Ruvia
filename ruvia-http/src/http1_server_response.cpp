@@ -96,11 +96,6 @@ void emit_response_trailer_fields(sink_type& sink, std::span<const http_header_v
 }
 
 // Consume aliased names, values and descriptors before append can reallocate.
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
 void append_response_trailer_snapshot(std::string& output, std::span<const http_header_view> fields, std::size_t bytes) {
     std::array<char, max_http_header_bytes> scratch;
     http_raw_wire_sink sink(scratch.data());
@@ -578,7 +573,7 @@ void http_response_head_buffer::reset() noexcept {
 }
 
 void http_response_head_buffer::spill_to_heap(std::size_t min_capacity) {
-    heap_.reserve(std::max(stack_.size() * 2, min_capacity));
+    heap_.reserve((std::max)(stack_.size() * 2, min_capacity));
     heap_.assign(stack_.data(), std::get<stack_state_type>(state_).used_);
     state_.emplace<heap_state_type>();
 }

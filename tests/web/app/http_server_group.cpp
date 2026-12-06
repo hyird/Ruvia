@@ -185,9 +185,6 @@ ruvia::task<void> raw_transport_answer(ruvia::server_connection& connection) {
     co_await connection.write(std::as_bytes(std::span(response.data(), response.size())));
     co_await connection.finish();
 }
-}  // namespace server_group_test
-
-using namespace server_group_test;
 
 TEST(Ruvia, independent_group_trusted_proxy_replacement_is_atomic_and_defaults_to_direct) {
     external_loops runtime;
@@ -1125,3 +1122,5 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
     }
     runtime.loops_[0].submit(group.shutdown(caller)).take_value().take_value();
 }
+
+}  // namespace server_group_test

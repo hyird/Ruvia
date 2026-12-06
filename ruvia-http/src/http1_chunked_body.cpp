@@ -119,7 +119,7 @@ std::optional<http_chunk_size_line> parse_http_chunk_size_line(std::string_view 
     std::size_t cursor_value = 0;
     std::size_t leading_zero_digits = 0;
     std::size_t parsed_value = 0;
-    constexpr auto max_before_shift = std::numeric_limits<std::size_t>::max() >> 4U;
+    constexpr auto max_before_shift = (std::numeric_limits<std::size_t>::max)() >> 4U;
     while (cursor_value < value.size()) {
         const int nibble = decode_hex_nibble(value[cursor_value]);
         if (nibble < 0) {

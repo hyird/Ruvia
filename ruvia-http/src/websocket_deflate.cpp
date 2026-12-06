@@ -3,6 +3,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -48,19 +49,19 @@ namespace {
     const auto start = out.size();
     stream.avail_in = 0;
     std::size_t supplied = 0;
-    char buffer[4096];
+    std::array<char, 4096> buffer;
     for (;;) {
         zlib_refill_input(stream, input, supplied);
         const auto before_input = stream.avail_in;
-        stream.next_out = reinterpret_cast<Bytef*>(buffer);
-        stream.avail_out = sizeof(buffer);
+        stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
+        stream.avail_out = static_cast<uInt>(buffer.size());
         const int status = deflate(&stream, supplied == input.size() ? Z_SYNC_FLUSH : Z_NO_FLUSH);
         if (status != Z_OK && status != Z_BUF_ERROR) {
             deflater.rethrow_allocation_failure();
             return false;
         }
-        const auto produced = sizeof(buffer) - stream.avail_out;
-        out.append(buffer, produced);
+        const auto produced = buffer.size() - stream.avail_out;
+        out.append(buffer.data(), produced);
         if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == input.size()) {
             break;
         }
@@ -87,25 +88,25 @@ namespace {
     const zlib_borrow_scope borrow(stream);
     stream.avail_in = 0;
     std::size_t supplied = 0;
-    char buffer[8192];
+    std::array<char, 8192> buffer;
     for (;;) {
         zlib_refill_input(stream, std::string_view(data, size), supplied);
         const auto before_input = stream.avail_in;
-        stream.next_out = reinterpret_cast<Bytef*>(buffer);
-        stream.avail_out = sizeof(buffer);
+        stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
+        stream.avail_out = static_cast<uInt>(buffer.size());
         const int status = inflate(&stream, Z_NO_FLUSH);
         if (status != Z_STREAM_END && status != Z_OK && status != Z_BUF_ERROR) {
             inflater.rethrow_allocation_failure();
             return websocket_inflate_status::error;
         }
-        const auto produced = sizeof(buffer) - stream.avail_out;
+        const auto produced = buffer.size() - stream.avail_out;
         if (message_limit.addition_exceeds(out.size() - start, produced)) {
             return websocket_inflate_status::too_large;
         }
         if (storage != nullptr && !storage->reserve(websocket_receive_storage::slot::inflate, out, out.size() + produced)) {
             return websocket_inflate_status::too_large;
         }
-        out.append(buffer, produced);
+        out.append(buffer.data(), produced);
         // RFC 7692 permits BFINAL=1 followed by another DEFLATE stream.
         // Preserve the LZ77 window across streams, including takeover
         // history, while discarding the terminated stream's padding bits.
@@ -127,7 +128,7 @@ namespace {
 // message limit across the appended bytes to defuse decompression bombs
 // (RFC 7692 §7.2.2).
 [[nodiscard]] inline websocket_inflate_status websocket_inflate_message(zlib_inflate_stream& inflater, std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage* storage) {
-    static constexpr unsigned char flush_marker[4] = {0x00, 0x00, 0xFF, 0xFF};
+    static constexpr std::array<unsigned char, 4> flush_marker{0x00, 0x00, 0xFF, 0xFF};
     std::optional<std::string> owned_input;
     if (http_text_aliases_string(input, out)) {
         input = owned_input.emplace(input);
@@ -136,7 +137,7 @@ namespace {
     if (const auto result_value = websocket_inflate_chunk(inflater, input.data(), input.size(), out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
         return result_value;
     }
-    if (const auto result_value = websocket_inflate_chunk(inflater, reinterpret_cast<const char*>(flush_marker), sizeof(flush_marker), out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
+    if (const auto result_value = websocket_inflate_chunk(inflater, reinterpret_cast<const char*>(flush_marker.data()), flush_marker.size(), out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
         return result_value;
     }
     // zlib reports bit 128 only at a complete DEFLATE block boundary.

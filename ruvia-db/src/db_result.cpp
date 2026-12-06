@@ -386,12 +386,12 @@ namespace ruvia::detail {
     throw conversion_error(conversion_error::code_type::invalid_format, "malformed one-dimensional PostgreSQL array");
 }
 
+namespace {
+
 struct postgresql_array_text_storage final {
     std::string_view contents_;
     std::optional<std::size_t> elements_;
 };
-
-namespace {
 
 [[nodiscard]] constexpr bool is_postgresql_array_space(char ch) noexcept {
     return ch == ' ' || (ch >= '\t' && ch <= '\r');

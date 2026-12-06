@@ -93,34 +93,34 @@ public:
         return test_request("OPTIONS", target);
     }
 
-    test_request& header(std::string_view name, std::string_view value) & {
+    test_request& header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         headers_.emplace_back(name, value);
         return *this;
     }
-    test_request&& header(std::string_view name, std::string_view value) && {
+    test_request&& header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(header(name, value));
     }
 
-    test_request& body(outbound_bytes bytes_value) & {
+    test_request& body(outbound_bytes bytes_value) & RUVIA_LIFETIMEBOUND {
         body_ = std::move(bytes_value).take_string();
         return *this;
     }
-    test_request&& body(outbound_bytes bytes_value) && {
+    test_request&& body(outbound_bytes bytes_value) && RUVIA_LIFETIMEBOUND {
         return std::move(body(std::move(bytes_value)));
     }
 
-    test_request& body(outbound_bytes bytes_value, std::string_view content_type_value) & {
+    test_request& body(outbound_bytes bytes_value, std::string_view content_type_value) & RUVIA_LIFETIMEBOUND {
         body_ = std::move(bytes_value).take_string();
         return header("Content-Type", content_type_value);
     }
-    test_request&& body(outbound_bytes bytes_value, std::string_view content_type_value) && {
+    test_request&& body(outbound_bytes bytes_value, std::string_view content_type_value) && RUVIA_LIFETIMEBOUND {
         return std::move(body(std::move(bytes_value), content_type_value));
     }
 
-    test_request& json(outbound_bytes json_text) & {
+    test_request& json(outbound_bytes json_text) & RUVIA_LIFETIMEBOUND {
         return body(std::move(json_text), "application/json");
     }
-    test_request&& json(outbound_bytes json_text) && {
+    test_request&& json(outbound_bytes json_text) && RUVIA_LIFETIMEBOUND {
         return std::move(json(std::move(json_text)));
     }
 
@@ -130,7 +130,7 @@ public:
         } || requires(const t_type& v) {
             { to_json(v) } -> std::same_as<std::string>;
         })
-    test_request& json(const t_type& value) & {
+    test_request& json(const t_type& value) & RUVIA_LIFETIMEBOUND {
         if constexpr (requires(const t_type& v) {
                           { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
                       }) {
@@ -146,20 +146,20 @@ public:
         } || requires(const t_type& v) {
             { to_json(v) } -> std::same_as<std::string>;
         })
-    test_request&& json(const t_type& value) && {
+    test_request&& json(const t_type& value) && RUVIA_LIFETIMEBOUND {
         return std::move(json(value));
     }
 
-    test_request& form(outbound_bytes url_encoded) & {
+    test_request& form(outbound_bytes url_encoded) & RUVIA_LIFETIMEBOUND {
         return body(std::move(url_encoded), "application/x-www-form-urlencoded");
     }
-    test_request&& form(outbound_bytes url_encoded) && {
+    test_request&& form(outbound_bytes url_encoded) && RUVIA_LIFETIMEBOUND {
         return std::move(form(std::move(url_encoded)));
     }
 
     // Appends one pair to the request's single Cookie header, building it the
     // way a browser would ("a=1; b=2").
-    test_request& cookie(std::string_view name, std::string_view value) & {
+    test_request& cookie(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         if (!cookies_.empty()) {
             cookies_.append("; ");
         }
@@ -168,23 +168,23 @@ public:
         cookies_.append(value);
         return *this;
     }
-    test_request&& cookie(std::string_view name, std::string_view value) && {
+    test_request&& cookie(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(cookie(name, value));
     }
 
-    test_request& remote(std::string_view address, std::uint16_t port = 0) & {
+    test_request& remote(std::string_view address, std::uint16_t port = 0) & RUVIA_LIFETIMEBOUND {
         remote_address_.assign(address);
         remote_port_ = port;
         return *this;
     }
-    test_request&& remote(std::string_view address, std::uint16_t port = 0) && {
+    test_request&& remote(std::string_view address, std::uint16_t port = 0) && RUVIA_LIFETIMEBOUND {
         return std::move(remote(address, port));
     }
 
-    test_request& remote(std::string_view address, port_number port) & {
+    test_request& remote(std::string_view address, port_number port) & RUVIA_LIFETIMEBOUND {
         return remote(address, port.value());
     }
-    test_request&& remote(std::string_view address, port_number port) && {
+    test_request&& remote(std::string_view address, port_number port) && RUVIA_LIFETIMEBOUND {
         return std::move(remote(address, port.value()));
     }
 
@@ -192,11 +192,11 @@ public:
     // and route rate limits, so a test places requests at exact window
     // offsets instead of sleeping. Unpinned requests read the steady clock,
     // as in a running server. Instants must not run backwards for one client.
-    test_request& arrival(std::chrono::steady_clock::time_point instant) & {
+    test_request& arrival(std::chrono::steady_clock::time_point instant) & RUVIA_LIFETIMEBOUND {
         arrival_ = instant;
         return *this;
     }
-    test_request&& arrival(std::chrono::steady_clock::time_point instant) && {
+    test_request&& arrival(std::chrono::steady_clock::time_point instant) && RUVIA_LIFETIMEBOUND {
         return std::move(arrival(instant));
     }
 

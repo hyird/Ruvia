@@ -93,7 +93,7 @@ public:
 private:
     static constexpr std::size_t inline_header_fields = 16;
     static constexpr std::size_t inline_header_storage_bytes = 512;
-    static constexpr std::size_t max_stored_header_view_size = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+    static constexpr std::size_t max_stored_header_view_size = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
 
     struct header_field_type final {
         std::uint32_t name_offset_{0};
@@ -403,14 +403,14 @@ public:
 
     [[nodiscard]] http2_remote_content_accounting_result account(std::size_t bytes_value) noexcept {
         if (auto* allowed = std::get_if<http2_remote_content_allowed_without_length>(&state_); allowed != nullptr) {
-            if (bytes_value > std::numeric_limits<std::size_t>::max() - allowed->received_bytes_) {
+            if (bytes_value > (std::numeric_limits<std::size_t>::max)() - allowed->received_bytes_) {
                 return http2_remote_content_accounting_result::counter_overflow;
             }
             allowed->received_bytes_ += bytes_value;
             return http2_remote_content_accounting_result::accepted;
         }
         if (auto* allowed = std::get_if<http2_remote_content_allowed_known_length>(&state_); allowed != nullptr) {
-            if (bytes_value > std::numeric_limits<std::size_t>::max() - allowed->received_bytes_) {
+            if (bytes_value > (std::numeric_limits<std::size_t>::max)() - allowed->received_bytes_) {
                 return http2_remote_content_accounting_result::counter_overflow;
             }
             if (allowed->received_bytes_ > allowed->declared_length_ || bytes_value > allowed->declared_length_ - allowed->received_bytes_) {

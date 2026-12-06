@@ -32,7 +32,6 @@
 #include "connection_scanner.h"
 #include "context_access.h"
 #include "http3_endpoint.h"
-#include "http_client_pool.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
 #include "multiplexed_session.h"

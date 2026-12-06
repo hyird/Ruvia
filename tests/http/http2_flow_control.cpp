@@ -2097,7 +2097,7 @@ TEST(Ruvia, http2_output_observer_can_submit_new_data_without_losing_it) {
     EXPECT_TRUE(client.submit_data(id, "first", ruvia::http2_end_stream::keep_open, 65535).status_ == ruvia::http_data_submit_status::complete);
     struct observation final {
         ruvia::http2_connection* client_;
-        std::optional<ruvia::http_data_submit_result> submitted_;
+        std::optional<ruvia::http_data_submit_result> submitted_{};
         bool failed_{};
     } observed{&client};
     std::string first;

@@ -36,6 +36,8 @@ public:
         inbound_(tunnel.inbound_),
         input_reservation_(inbound_),
         payload_reservation_(inbound_) {
+        read_scope_.bind_worker(worker_);
+        output_scope_.bind_worker(worker_);
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
         }
@@ -206,7 +208,7 @@ public:
     [[nodiscard]] task<void> finish_output(operation_options operation) {
         return tunnel_->finish_(tunnel_->target_, std::move(operation));
     }
-    const worker_ref& worker_;
+    worker_ref worker_;
     std::optional<http_client_response> memory_pin_;
     http_tunnel* tunnel_{};
     http_capsule_decoder decoder_;

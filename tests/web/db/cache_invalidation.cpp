@@ -39,6 +39,7 @@
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/redis_orm.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -48,7 +49,7 @@
 // cached under that id, so the next get_first/get_exists/get_count reads the
 // database again.
 
-namespace {
+namespace query_cache_test {
 
 RUVIA_DB_ENTITY(record, "records", ruvia::db_column<"v", std::string>)
 
@@ -104,7 +105,7 @@ public:
         result.get();
     }
 
-    void stall_next_read(std::function<void()> on_read) {
+    void stall_next_read(ruvia::move_only_function<void()> on_read) {
         std::promise<void> configured;
         auto ready = configured.get_future();
         asio::post(io_, [this, &configured, on_read = std::move(on_read)]() mutable {
@@ -229,7 +230,7 @@ private:
         return key.empty();
     }
 
-    struct entry {
+    struct entry final {
         std::string value_;
         std::optional<std::chrono::milliseconds> expires_;
     };
@@ -315,7 +316,7 @@ private:
     std::map<std::string, entry, std::less<>> store_{};
     std::chrono::milliseconds now_{};
     std::optional<std::string> poison_;
-    std::function<void()> on_read_;
+    ruvia::move_only_function<void()> on_read_;
     std::exception_ptr failure_;
     bool closing_{false};
     std::thread thread_;
@@ -350,10 +351,6 @@ ruvia::task<std::string> read_sql_cached(const ruvia::db_executor& executor, std
     const auto row = co_await query.get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
 }
-
-}  // namespace
-
-namespace query_cache_test {
 
 // What one concurrent cached read observed. Failures are recorded rather than
 // thrown so every reader in a scope finishes on its own.
@@ -435,8 +432,6 @@ void run_with_query_cache(redis_store_peer& redis_peer, const ruvia::db_config& 
     }
     ruvia::test::retire_backend_attachment(attachment);
 }
-
-}  // namespace query_cache_test
 
 TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
     redis_store_peer redis_peer;
@@ -941,8 +936,6 @@ TEST(Ruvia, db_query_result_cache_remove_detaches_inflight_fills) {
     EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
 }
 
-namespace query_cache_test {
-
 class memory_query_cache_store final : public ruvia::db_query_cache_store {
 public:
     explicit memory_query_cache_store(std::optional<std::size_t> max_entry_bytes = std::nullopt) noexcept :
@@ -998,7 +991,7 @@ public:
         max_entry_bytes_ = limit;
     }
 
-    std::function<ruvia::task<void>()> before_next_set_;
+    ruvia::move_only_function<ruvia::task<void>()> before_next_set_;
     std::map<std::string, std::string> entries_{};
     std::optional<std::size_t> max_entry_bytes_{};
     std::size_t get_count_{0};
@@ -1006,8 +999,6 @@ public:
     std::size_t remove_count_{0};
     std::size_t clear_count_{0};
 };
-
-}  // namespace query_cache_test
 
 TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
     using peer_type = ruvia::test::backend_startup_peer;
@@ -1188,3 +1179,5 @@ TEST(Ruvia, db_query_result_cache_custom_store_hit_honors_cancellation) {
         EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"first"}));
     });
 }
+
+}  // namespace query_cache_test

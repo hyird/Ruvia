@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -77,8 +78,8 @@ enum class url_decode_mode : std::uint8_t { percent,
 // Appends the canonical uppercase pct-encoded triplet for byte. Callers own the
 // policy deciding which bytes need escaping. Failure leaves output unchanged.
 inline void append_percent_byte(std::string& output, unsigned char byte) {
-    const char triplet[]{'%', upper_hex_digit(byte >> 4), upper_hex_digit(byte)};
-    output.append(triplet, sizeof(triplet));
+    const std::array<char, 3> triplet{'%', upper_hex_digit(byte >> 4), upper_hex_digit(byte)};
+    output.append(triplet.data(), triplet.size());
 }
 
 // Encodes one component: only RFC 3986 unreserved octets remain literal;

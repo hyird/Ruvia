@@ -18,7 +18,7 @@
 
 RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::string));
 
-namespace {
+namespace ruvia::examples::testing_example {
 
 struct note_counter final {
     int stored_{0};
@@ -79,9 +79,10 @@ void expect(bool condition, const char* what) {
     }
 }
 
-}  // namespace
+}  // namespace ruvia::examples::testing_example
 
 int main() {
+    using namespace ruvia::examples::testing_example;
     ruvia::test_app app;
     app.controllers<notes_controller>();
     app.use<audit_middleware>().on_not_found({.prefix_ = "/notes", .handler_ = &notes_missing});

@@ -449,7 +449,7 @@ private:
 };
 
 // One HTTP/1.1 request over TLS on TCP; returns the response head.
-std::string https_head(asio::io_context& io, std::uint16_t port, const std::filesystem::path& ca_file) {
+std::string https_head(asio::io_context& io, std::uint16_t port, const std::filesystem::path& ca_file, std::string_view path = "/hello") {
     asio::ssl::context client(asio::ssl::context::tls_client);
     client.load_verify_file(ca_file.string());
     client.set_verify_mode(asio::ssl::verify_peer);
@@ -463,7 +463,7 @@ std::string https_head(asio::io_context& io, std::uint16_t port, const std::file
     }
     stream.next_layer().connect({asio::ip::address_v4::loopback(), port});
     stream.handshake(asio::ssl::stream_base::client);
-    const std::string request("GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const std::string request("GET " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     asio::write(stream, asio::buffer(request));
     std::string response{};
     std::error_code error;
@@ -1265,10 +1265,6 @@ void run() {
 }
 }  // namespace retained_tunnel_budget
 
-}  // namespace http3_serving_test
-
-using namespace http3_serving_test;
-
 TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
     retained_tunnel_budget::run();
 }
@@ -1514,6 +1510,11 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     const auto https = https_head(io, port, identity.ca_file_);
     EXPECT_TRUE(https.starts_with("HTTP/1.1 200 OK"));
     EXPECT_TRUE(https.find("\r\nalt-svc: h3=\":" + std::string(std::to_string(port)) + "\"; ma=86400") != std::string::npos || https.find("\r\nAlt-Svc: h3=\":" + std::string(std::to_string(port)) + "\"; ma=86400") != std::string::npos);
+    for (const std::string_view streaming_path : {"/stream", "/events"}) {
+        const auto streamed_head = https_head(io, port, identity.ca_file_, streaming_path);
+        EXPECT_TRUE(streamed_head.starts_with("HTTP/1.1 200 OK")) << streaming_path;
+        EXPECT_TRUE(streamed_head.find("\r\nalt-svc: h3=\":" + std::string(std::to_string(port)) + "\"; ma=86400") != std::string::npos || streamed_head.find("\r\nAlt-Svc: h3=\":" + std::string(std::to_string(port)) + "\"; ma=86400") != std::string::npos) << streaming_path;
+    }
 
     // Fresh connections from fresh client ports: the kernel (POSIX) or the
     // acceptor (Windows) spreads them over the four workers, and each
@@ -1670,3 +1671,5 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     app.request_stop();
     resetting.join();
 }
+
+}  // namespace http3_serving_test

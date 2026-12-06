@@ -232,10 +232,10 @@ TEST(RuviaHttpModel, rfc9562_uuid_text_roundtrips_through_json_and_form) {
     using ruvia::test_model_ns::uuid_text_model;
 
     // RFC 9562 §§5.9–5.10 and Appendix A.6 (UUIDv7 test vector).
-    struct vector {
-        std::string_view input;
-        std::string_view canonical;
-        bool is_nil;
+    struct vector final {
+        std::string_view input_{};
+        std::string_view canonical_{};
+        bool is_nil_{};
     };
     constexpr vector vectors[] = {
         {"00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", true},
@@ -269,7 +269,7 @@ TEST(RuviaHttpModel, rfc9562_uuid_text_roundtrips_through_json_and_form) {
         EXPECT_EQ(form_again.value().get<"value">(), *value);
     }
 
-    const auto v7 = ruvia::uuid::try_parse(vectors[2].input);
+    const auto v7 = ruvia::uuid::try_parse(vectors[2].input_);
     ASSERT_TRUE(v7.has_value());
     EXPECT_EQ(v7->version(), 7);
 }

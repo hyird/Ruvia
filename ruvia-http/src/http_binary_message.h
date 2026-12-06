@@ -315,7 +315,7 @@ public:
         }
 
         const auto amount = static_cast<std::uint64_t>(bytes_value);
-        if (amount > std::numeric_limits<std::uint64_t>::max() - accepted_bytes_) {
+        if (amount > (std::numeric_limits<std::uint64_t>::max)() - accepted_bytes_) {
             return http_local_content_check::length_exceeded;
         }
         const auto* known_length_content = known_length();

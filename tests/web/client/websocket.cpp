@@ -64,7 +64,7 @@ ruvia::task<void> receive_payload(ruvia::task<std::optional<ruvia::websocket_mes
 
 }  // namespace websocket_client_test
 
-namespace {
+namespace websocket_client_session_tests {
 
 [[nodiscard]] std::string make_server_handshake_response(std::string_view request) {
     ruvia::http1_server_request_parser parsed;
@@ -293,8 +293,6 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
     EXPECT_TRUE(client_eof);
     EXPECT_EQ(completed_after_server_close, server_closes);
 }
-
-}  // namespace
 
 TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages) {
     auto& io = ruvia::test::new_test_io_context();
@@ -655,9 +653,9 @@ TEST(Ruvia, websocket_client_preserves_subprotocol_offer_order_and_optional_sele
 // empty agent sends none.
 TEST(Ruvia, websocket_client_handshake_sends_the_default_user_agent_unless_headers_supply_one) {
     struct case_type final {
-        std::span<const ruvia::http_header_view> headers_;
-        std::optional<std::string_view> user_agent_;
-        std::string_view expected_;
+        std::span<const ruvia::http_header_view> headers_{};
+        std::optional<std::string_view> user_agent_{};
+        std::string_view expected_{};
     };
     const ruvia::http_header_view custom[]{{"User-Agent", "custom/1"}};
     const case_type cases[]{
@@ -1128,7 +1126,11 @@ TEST(Ruvia, websocket_client_rejects_untrusted_tls_peer) {
     EXPECT_TRUE(handshake_rejected);
 }
 
-namespace {
+}  // namespace websocket_client_session_tests
+
+namespace websocket_client_heartbeat_tests {
+
+using websocket_client_session_tests::make_server_handshake_response;
 
 struct client_frame final {
     unsigned char opcode_;
@@ -1361,8 +1363,6 @@ void check_client_failure_termination(client_failure_scenario scenario) {
     }
 }
 
-}  // namespace
-
 TEST(Ruvia, websocket_client_active_receive_times_out_an_unanswered_heartbeat) {
     check_heartbeat_policy(true);
 }
@@ -1560,3 +1560,5 @@ TEST(Ruvia, websocket_client_handshake_rejection_records_upstream_http_status) {
     EXPECT_TRUE(error_code == ruvia::make_error_code(ruvia::http_client_errc::handshake_rejected));
     EXPECT_TRUE(status_code == ruvia::http_status::unauthorized);
 }
+
+}  // namespace websocket_client_heartbeat_tests

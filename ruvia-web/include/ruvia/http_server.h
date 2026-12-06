@@ -543,37 +543,37 @@ private:
 struct http_server_callbacks final {
     // Serves every listener_dispatch::request_stream listener (see
     // request_stream); a host with such a listener requires it.
-    request_stream_callback request_stream_;
+    request_stream_callback request_stream_{};
     // Serves every listener_dispatch::connection listener (see
     // server_connection); a host with such a listener requires it.
-    connection_callback connection_;
-    access_log_callback access_;
+    connection_callback connection_{};
+    access_log_callback access_{};
     // Connections lost to an exception that escaped their session -- the
     // failures on_error cannot answer because the response is already
     // committed or the error handler itself failed. Without a callback they
     // are reported to stderr. A peer reset or close, or I/O this server
     // cancelled (stop, timeouts), is a normal end: neither delivered nor counted.
-    connection_failure_callback connection_failure_;
+    connection_failure_callback connection_failure_{};
     // Every ClientHello a TLS listener receives, over TCP and for HTTP/3,
     // before certificate selection; a HelloRetryRequest yields a second record.
-    tls_client_hello_callback tls_client_hello_;
+    tls_client_hello_callback tls_client_hello_{};
     // The decrypted input of every HTTP/2 connection -- TLS with ALPN h2 and
     // cleartext prior knowledge alike -- once per read, before parsing.
-    http2_input_callback http2_input_;
+    http2_input_callback http2_input_{};
 #if defined(RUVIA_ENABLE_HTTP2)
     // Typed frame and HPACK facts from the protocol parser, in wire order.
-    http2_frame_callback http2_frame_;
-    http2_headers_callback http2_headers_;
+    http2_frame_callback http2_frame_{};
+    http2_headers_callback http2_headers_{};
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-    http3_frame_callback http3_frame_;
-    http3_field_callback http3_field_;
+    http3_frame_callback http3_frame_{};
+    http3_field_callback http3_field_{};
 #endif
     // Admission precedes TLS/HTTP processing. Open may return owned
     // per-connection state; close runs after retirement on the owning worker.
-    connection_admission_callback connection_admission_;
-    connection_open_callback connection_open_;
-    connection_close_callback connection_close_;
+    connection_admission_callback connection_admission_{};
+    connection_open_callback connection_open_{};
+    connection_close_callback connection_close_{};
 };
 
 // One inbound service host on a caller-owned event loop. No application,

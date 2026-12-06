@@ -19,7 +19,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
 
-namespace {
+namespace ruvia::examples::redis_streams_example {
 
 constexpr std::string_view stream_key = "ruvia:example:stream";
 constexpr std::string_view group_name = "example-readers";
@@ -81,7 +81,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::redis_streams_example
 
 int main() {
     try {

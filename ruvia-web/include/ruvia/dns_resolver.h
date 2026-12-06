@@ -21,6 +21,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -130,9 +131,10 @@ using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_
 // the late result safely.
 class dns_resolver final {
 public:
-    explicit dns_resolver(const worker_ref& worker) noexcept :
+    explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept :
         worker_(&worker) {}
     dns_resolver(worker_ref&&) = delete;
+    dns_resolver(const worker_ref&&) = delete;
     dns_resolver(const dns_resolver&) = delete;
     dns_resolver& operator=(const dns_resolver&) = delete;
     dns_resolver(dns_resolver&& other) noexcept;
@@ -140,7 +142,7 @@ public:
 
     template <typename host_type>
         requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
-    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, std::uint16_t port, const operation_deadline& timeout, stop_token stop = {}) {
+    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, std::uint16_t port, const operation_deadline& timeout, stop_token stop = {}) & {
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
@@ -149,6 +151,8 @@ public:
         }
         return resolve_query(std::string(std::forward<host_type>(host)), port, timeout, std::move(stop));
     }
+    template <typename host_type>
+    dns_resolve_operation resolve(host_type&&, std::uint16_t, const operation_deadline&, stop_token = {}) && = delete;
 
     void cancel() noexcept;
 
@@ -169,13 +173,14 @@ class address_family_interleaver final {
 public:
     using endpoint_type = std::remove_cvref_t<decltype(std::declval<const results_type&>().begin()->endpoint())>;
 
-    explicit address_family_interleaver(const results_type& addresses) :
+    explicit address_family_interleaver(const results_type& addresses RUVIA_LIFETIMEBOUND) :
         addresses_(addresses),
         first_(addresses.begin()),
         other_(addresses.begin()),
         first_is_v6_(!addresses.empty() && addresses.begin()->endpoint().address().is_v6()),
         pending_(advance()) {}
     address_family_interleaver(results_type&&) = delete;
+    address_family_interleaver(const results_type&&) = delete;
 
     [[nodiscard]] bool has_next() const noexcept {
         return pending_.has_value();

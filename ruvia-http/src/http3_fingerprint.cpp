@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string_view>
 
 #include "ruvia/decimal_text.h"
@@ -42,7 +43,7 @@ void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& fram
             control_frames_.push_back(':');
             append_decimal(control_frames_, frame.payload_length_);
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         phase_ = phase::failed;
     }
 }
@@ -126,7 +127,7 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 phase_ = phase::complete;
                 break;
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         phase_ = phase::failed;
     }
 }

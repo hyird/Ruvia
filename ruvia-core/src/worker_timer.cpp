@@ -318,6 +318,7 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
                     }
                 });
             } catch (...) {
+                report_unhandled_failure("worker_timer_cancellation", std::current_exception());
                 finish_defer();
                 std::terminate();
             }

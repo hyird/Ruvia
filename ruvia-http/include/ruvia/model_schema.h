@@ -1104,11 +1104,11 @@ struct model_validation_access final {
     }
 
     template <typename t_type>
-    struct ruvia_container_element_type {
+    struct ruvia_container_element_type final {
         using type = typename t_type::value_type;
     };
     template <typename v_type>
-    struct ruvia_container_element_type<map<v_type>> {
+    struct ruvia_container_element_type<map<v_type>> final {
         using type = v_type;
     };
 
@@ -1389,12 +1389,22 @@ public:
     }
 
     [[nodiscard]] static constexpr bool matches_alias(std::string_view key, bool case_insensitive = false) noexcept {
-        return (match_one_alias<option_types>(key, case_insensitive) || ... || false);
+        if constexpr (sizeof...(option_types) != 0) {
+            return (match_one_alias<option_types>(key, case_insensitive) || ...);
+        } else {
+            (void)key;
+            (void)case_insensitive;
+            return false;
+        }
     }
 
     template <typename visitor_type>
     static constexpr void for_each_alias(visitor_type&& visitor) {
-        (visit_one_alias<option_types>(visitor), ...);
+        if constexpr (sizeof...(option_types) != 0) {
+            (visit_one_alias<option_types>(visitor), ...);
+        } else {
+            (void)visitor;
+        }
     }
 
     template <typename consumer_type>
@@ -1824,7 +1834,7 @@ template <typename tuple_type>
 struct tuple_model_options;
 
 template <typename... ts_type>
-struct tuple_model_options<std::tuple<ts_type...>> {
+struct tuple_model_options<std::tuple<ts_type...>> final {
     using type = model_options<ts_type...>;
 };
 
@@ -1832,7 +1842,7 @@ template <typename tuple_type>
 struct tuple_rules;
 
 template <typename... ts_type>
-struct tuple_rules<std::tuple<ts_type...>> {
+struct tuple_rules<std::tuple<ts_type...>> final {
     using type = rules<ts_type...>;
 };
 
@@ -1898,15 +1908,15 @@ using model_validator_tuple_type = std::conditional_t<is_model_level_validate<it
 template <typename... item_types>
 struct extract_model_schema;
 
-template <typename... descriptor_types>
+template <typename tuple_type>
 struct tuple_to_model_schema;
 template <typename... descriptor_types>
-struct tuple_to_model_schema<std::tuple<descriptor_types...>> {
+struct tuple_to_model_schema<std::tuple<descriptor_types...>> final {
     using type = model_schema<descriptor_types...>;
 };
 
 template <typename... item_types>
-struct extract_model_schema {
+struct extract_model_schema final {
     static_assert(((is_field_descriptor<item_types>() || is_model_level_option<item_types>()) && ... && true),
         "RUVIA_MODEL arguments must be field descriptors, RUVIA_MODEL_NAMING, or RUVIA_MODEL_VALIDATE");
     static_assert(((is_model_level_naming<item_types>() ? 1 : 0) + ... + 0) <= 1, "RUVIA_MODEL accepts at most one RUVIA_MODEL_NAMING");
@@ -1934,7 +1944,7 @@ struct extract_model_schema {
 template <typename tuple_type, naming_convention naming>
 struct make_model_storage_from_tuple;
 template <naming_convention naming, typename... descriptor_types>
-struct make_model_storage_from_tuple<std::tuple<descriptor_types...>, naming> {
+struct make_model_storage_from_tuple<std::tuple<descriptor_types...>, naming> final {
     using type = model_storage<naming, descriptor_types...>;
 };
 

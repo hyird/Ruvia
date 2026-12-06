@@ -38,25 +38,25 @@ class http3_worker_directory;
 // binds it on adoption. Closes it unless released.
 class windows_accepted_socket final {
 public:
-    explicit windows_accepted_socket(SOCKET handle) noexcept :
-        handle_(handle) {}
+    explicit windows_accepted_socket(SOCKET socket) noexcept :
+        socket_(socket) {}
     windows_accepted_socket(windows_accepted_socket&& other) noexcept :
-        handle_(std::exchange(other.handle_, INVALID_SOCKET)) {}
+        socket_(std::exchange(other.socket_, INVALID_SOCKET)) {}
     windows_accepted_socket(const windows_accepted_socket&) = delete;
     windows_accepted_socket& operator=(const windows_accepted_socket&) = delete;
     windows_accepted_socket& operator=(windows_accepted_socket&&) = delete;
     ~windows_accepted_socket();
 
     [[nodiscard]] SOCKET get() const noexcept {
-        return handle_;
+        return socket_;
     }
     // The caller now owns the handle.
     SOCKET release() noexcept {
-        return std::exchange(handle_, INVALID_SOCKET);
+        return std::exchange(socket_, INVALID_SOCKET);
     }
 
 private:
-    SOCKET handle_;
+    SOCKET socket_;
 };
 
 // The application's dedicated Windows acceptor (AGENTS.md §5): a lightweight

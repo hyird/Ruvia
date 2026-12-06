@@ -239,7 +239,7 @@ public:
         const auto mask_size = masked ? mask.size() : std::size_t{0};
         std::size_t additional_size = 0;
         for (const auto size : {borrowed_output_.size(), header_size, mask_size, borrow ? 0 : payload_value.size()}) {
-            if (size > std::numeric_limits<std::size_t>::max() - additional_size) {
+            if (size > (std::numeric_limits<std::size_t>::max)() - additional_size) {
                 throw std::length_error("WebSocket output frame size overflow");
             }
             additional_size += size;

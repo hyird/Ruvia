@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http_header.h"
 
 namespace ruvia {
@@ -70,16 +71,11 @@ void append_cookie_request_pair(string& header_value, std::string_view name, std
     if (remaining < separator_bytes + 1 || name.size() > remaining - separator_bytes - 1 || value.size() > remaining - separator_bytes - 1 - name.size()) {
         throw std::length_error("cookie request header length is not representable");
     }
-    const auto borrowed_offset = [&](std::string_view input) -> std::optional<std::size_t> {
-        if (input.empty()) {
+    const auto borrowed_offset = [&](std::string_view input) noexcept -> std::optional<std::size_t> {
+        if (input.empty() || !detail::address_within_closed_range(input.data(), header_value.data(), start)) {
             return std::nullopt;
         }
-        const auto first = reinterpret_cast<std::uintptr_t>(header_value.data());
-        const auto input_address = reinterpret_cast<std::uintptr_t>(input.data());
-        if (input_address < first || input_address - first > start) {
-            return std::nullopt;
-        }
-        return static_cast<std::size_t>(input_address - first);
+        return static_cast<std::size_t>(input.data() - header_value.data());
     };
     const auto name_offset = borrowed_offset(name);
     const auto value_offset = borrowed_offset(value);

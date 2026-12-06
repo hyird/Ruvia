@@ -19,6 +19,7 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"
 #include "ruvia/entity_storage.h"
+#include "ruvia/lifetimebound.h"
 
 namespace ruvia {
 
@@ -405,34 +406,34 @@ public:
         return std::move(query_);
     }
 
-    pg_query& from_function(const db_expr& function, std::string_view alias, const db_source_options& options = {}) {
+    pg_query& from_function(const db_expr& function, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::from_function(query_, function, alias, options);
         return *this;
     }
-    pg_query& join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options = {}) {
+    pg_query& join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::join_function(query_, type, function, on, alias, options);
         return *this;
     }
-    pg_query& distinct_on(argument_list<db_expr> expressions) {
+    pg_query& distinct_on(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::distinct_on(query_, expressions.span());
         return *this;
     }
-    pg_query& on_conflict(const pg_conflict_options& conflict);
-    pg_query& update_from(std::string_view table, std::string_view alias = {}) {
+    pg_query& on_conflict(const pg_conflict_options& conflict) RUVIA_LIFETIMEBOUND;
+    pg_query& update_from(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::update_from(query_, table, alias);
         return *this;
     }
     template <typename source_type>
-    pg_query& update_from(const db_query_clauses<source_type>& query, std::string_view alias) {
+    pg_query& update_from(const db_query_clauses<source_type>& query, std::string_view alias) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::update_from(query_, detail::db_dialect_access::query_of(query), alias);
         return *this;
     }
-    pg_query& delete_using(std::string_view table, std::string_view alias = {}) {
+    pg_query& delete_using(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::delete_using(query_, table, alias);
         return *this;
     }
     template <typename source_type>
-    pg_query& delete_using(const db_query_clauses<source_type>& query, std::string_view alias) {
+    pg_query& delete_using(const db_query_clauses<source_type>& query, std::string_view alias) RUVIA_LIFETIMEBOUND {
         detail::db_dialect_access::delete_using(query_, detail::db_dialect_access::query_of(query), alias);
         return *this;
     }
@@ -516,7 +517,7 @@ private:
 // TimescaleDB schema operations composed over a host pg_schema.
 class pg_timescale final {
 public:
-    explicit pg_timescale(pg_schema& schema) noexcept :
+    explicit pg_timescale(pg_schema& schema RUVIA_LIFETIMEBOUND) noexcept :
         schema_(&schema) {}
     pg_timescale(pg_schema&&) = delete;
     pg_timescale(const pg_schema&&) = delete;

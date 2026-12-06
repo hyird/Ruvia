@@ -59,10 +59,10 @@ struct db_config final {
     // are checked before narrowing and must be non-zero. Unlike redis_config
     // there is no tcp_ policy: the driver library opens the socket itself.
     std::optional<port_number> port_{};
-    std::string username_;
-    std::string password_;
+    std::string username_{};
+    std::string password_{};
     client_tls_config tls_{};
-    std::string database_;
+    std::string database_{};
     // Opened at startup; must be positive. Total application connections per
     // alias are worker_count * pool_size_per_worker. A transaction or streaming
     // result holds its connection until completed or released.

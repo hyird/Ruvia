@@ -38,7 +38,7 @@
 // and CONNECT/WebSocket handshakes. This executable owns its application, so
 // the app-wide CORS policy and access-log hook cannot leak into other suites.
 
-namespace {
+namespace response_policy_tests {
 
 struct access_entry final {
     std::string method_{};
@@ -324,14 +324,12 @@ class response_policy_routes final {
     return head;
 }
 
-}  // namespace
-
 TEST(Ruvia, http1_response_stream_head_carries_the_application_cors_policy) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
     for (const bool valid : {true, false}) {
         const auto origin = valid ? "https://client.test" : "https://client.test/path";
-        const auto response = ::exchange(server.endpoint(), std::string("GET /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + origin + "\r\nConnection: close\r\n\r\n");
+        const auto response = response_policy_tests::exchange(server.endpoint(), std::string("GET /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + origin + "\r\nConnection: close\r\n\r\n");
         ASSERT_TRUE(response.has_value());
         EXPECT_TRUE(response->starts_with("HTTP/1.1 200 "));
         const auto head = lower_head(*response);
@@ -345,7 +343,7 @@ TEST(Ruvia, http1_cors_requires_options_origin_and_requested_method_for_prefligh
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
     for (const auto& [method, fields] : {std::array<std::string_view, 2>{"OPTIONS", "Origin: https://client.test\r\n"}, {"OPTIONS", "Access-Control-Request-Method: GET\r\n"}, {"GET", "Origin: https://client.test\r\nAccess-Control-Request-Method: GET\r\n"}}) {
-        const auto response = ::exchange(server.endpoint(), std::string(method) + " /policy-stream HTTP/1.1\r\nHost: localhost\r\n" + std::string(fields) + "Access-Control-Request-Headers: x-token\r\nConnection: close\r\n\r\n");
+        const auto response = response_policy_tests::exchange(server.endpoint(), std::string(method) + " /policy-stream HTTP/1.1\r\nHost: localhost\r\n" + std::string(fields) + "Access-Control-Request-Headers: x-token\r\nConnection: close\r\n\r\n");
         ASSERT_TRUE(response.has_value());
         const auto& output = *response;
         EXPECT_TRUE(output.starts_with(method == "OPTIONS" ? "HTTP/1.1 204 " : "HTTP/1.1 200 "));
@@ -362,8 +360,8 @@ TEST(Ruvia, http1_cors_requires_options_origin_and_requested_method_for_prefligh
 TEST(Ruvia, http1_response_stream_discards_trailers_it_cannot_frame) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto http10 = exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.0\r\nHost: localhost\r\n\r\n");
-    const auto http11 = exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto http10 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.0\r\nHost: localhost\r\n\r\n");
+    const auto http11 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     EXPECT_TRUE(http10.has_value());
     const auto http10_output = (http10 ? std::string_view(*http10) : std::string_view{});
@@ -382,11 +380,11 @@ TEST(Ruvia, http1_response_stream_discards_trailers_it_cannot_frame) {
 TEST(Ruvia, http1_head_falls_back_to_response_stream_get_routes) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto pipelined = exchange(server.endpoint(),
+    const auto pipelined = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.test\r\n\r\n"
         "HEAD /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    const auto websocket = exchange(server.endpoint(), "HEAD /policy-websocket HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto websocket = response_policy_tests::exchange(server.endpoint(), "HEAD /policy-websocket HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
 
     EXPECT_TRUE(pipelined.has_value());
@@ -411,7 +409,7 @@ TEST(Ruvia, http1_head_falls_back_to_response_stream_get_routes) {
 TEST(Ruvia, http1_head_only_stream_completes_without_cancellation) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto output = exchange(server.endpoint(),
+    const auto output = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-head-loop HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
@@ -432,7 +430,7 @@ TEST(Ruvia, http1_head_only_stream_completes_without_cancellation) {
 TEST(Ruvia, http1_not_modified_stream_commit_completes_without_abort) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto output = exchange(server.endpoint(), "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     EXPECT_TRUE(output.has_value());
     EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).starts_with("HTTP/1.1 304 "));
@@ -446,7 +444,7 @@ TEST(Ruvia, http1_security_policy_covers_stream_head_and_precommit_error) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
     for (const auto request : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
-        const auto output = exchange(server.endpoint(), request);
+        const auto output = response_policy_tests::exchange(server.endpoint(), request);
         EXPECT_TRUE(output.has_value());
         EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).find("X-Frame-Options: DENY\r\n") != std::string::npos);
         EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).find("Content-Range:") == std::string::npos);
@@ -516,7 +514,7 @@ TEST(Ruvia, http1_head_only_producer_finishes_at_commit) {
 TEST(Ruvia, http1_head_only_stream_is_a_success_for_error_converting_middleware) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto output = exchange(server.endpoint(),
+    const auto output = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-head-convert HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
@@ -532,7 +530,7 @@ TEST(Ruvia, http1_head_only_stream_is_a_success_for_error_converting_middleware)
 TEST(Ruvia, http1_stream_failure_after_commit_is_not_converted_to_buffered_response_by_middleware) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto output = exchange(server.endpoint(), "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     EXPECT_TRUE(output.has_value());
     const auto text = (output ? std::string_view(*output) : std::string_view{});
@@ -548,7 +546,7 @@ TEST(Ruvia, http1_failed_connect_closes_instead_of_parsing_tunnel_bytes) {
     ruvia::test::http_server_fixture server(io, cors_server());
     for (const std::string_view authority : {"unrouted-target.test:443", "denied-target.test:443"}) {
         const std::string request(std::string("CONNECT ") + std::string(authority) + " HTTP/1.1\r\nHost: " + std::string(authority) + "\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: smuggled\r\n\r\n");
-        const auto output = ::exchange(server.endpoint(), request);
+        const auto output = response_policy_tests::exchange(server.endpoint(), request);
         EXPECT_TRUE(output.has_value());
         const auto text = (output ? std::string_view(*output) : std::string_view{});
         EXPECT_TRUE(!text.starts_with("HTTP/1.1 2"));
@@ -563,11 +561,11 @@ TEST(Ruvia, http1_successful_upgrades_are_access_logged_once_with_their_handshak
     ruvia::test::http_server_fixture server(io, cors_server());
     static_cast<void>(take_access_entries());
 
-    const auto tunnel = exchange(server.endpoint(), "CONNECT policy-target.test:443 HTTP/1.1\r\nHost: policy-target.test:443\r\n\r\n");
+    const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT policy-target.test:443 HTTP/1.1\r\nHost: policy-target.test:443\r\n\r\n");
     EXPECT_TRUE(tunnel.has_value());
     EXPECT_TRUE((tunnel ? std::string_view(*tunnel) : std::string_view{}).starts_with("HTTP/1.1 200 "));
 
-    const auto websocket = exchange(server.endpoint(),
+    const auto websocket = response_policy_tests::exchange(server.endpoint(),
         "GET /policy-websocket HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: Upgrade\r\n"
@@ -597,7 +595,7 @@ TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
     ruvia::test::http_server_fixture server(io, cors_server());
     static_cast<void>(take_access_entries());
 
-    const auto output = exchange(server.endpoint(),
+    const auto output = response_policy_tests::exchange(server.endpoint(),
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "HEAD /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -628,7 +626,7 @@ TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
 TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, cors_server());
-    const auto tunnel = exchange(server.endpoint(), "CONNECT session-target.test:443 HTTP/1.1\r\nHost: session-target.test:443\r\n\r\n");
+    const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT session-target.test:443 HTTP/1.1\r\nHost: session-target.test:443\r\n\r\n");
     server.finish();
     EXPECT_TRUE(tunnel.has_value());
     const auto output = (tunnel ? std::string_view(*tunnel) : std::string_view{});
@@ -636,3 +634,5 @@ TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
     // The cleared session's expiring cookie is part of the tunnel's only head.
     EXPECT_TRUE(lower_head(output).find("\r\nset-cookie: sid=;") != std::string::npos);
 }
+
+}  // namespace response_policy_tests

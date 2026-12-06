@@ -293,9 +293,7 @@ public:
     void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
-#endif
     [[nodiscard]] static task<void> migrate_http3(std::shared_ptr<http_client_pool> self, std::string local_address, std::uint16_t port, operation_options options, stop_token host_stop);
-#ifdef RUVIA_ENABLE_HTTP3
     // `operation` follows the client's per-operation contract: an interrupted
     // read keeps queued input, an interrupted send abandons the tunnel.
     [[nodiscard]] task<std::optional<http_tunnel_input>> read_http3_tunnel_input(http_client_response_state& state, operation_options operation);

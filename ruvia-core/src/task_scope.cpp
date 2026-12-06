@@ -31,6 +31,9 @@ struct task_scope::retiring_guard final {
         scope.retiring_ = this;
     }
 
+    retiring_guard(const retiring_guard&) = delete;
+    retiring_guard& operator=(const retiring_guard&) = delete;
+
     ~retiring_guard() {
         if (!destroyed_) {
             scope_->retiring_ = previous_;
@@ -167,13 +170,15 @@ void task_scope::resume_join_if_idle() noexcept {
 }
 
 void task_scope::child_complete(void* raw) noexcept {
-    auto* node_value = static_cast<node_type*>(raw);
-    detail::worker_ref_access::defer_or_terminate(node_value->scope_.worker_, [node_value] {
-        node_value->scope_.finish(node_value);
+    std::unique_ptr<node_type> node_owner(static_cast<node_type*>(raw));
+    auto& worker_value = node_owner->scope_.worker_;
+    detail::worker_ref_access::defer_or_terminate(worker_value, [node_owner = std::move(node_owner)]() mutable {
+        auto& scope = node_owner->scope_;
+        scope.finish(std::move(node_owner));
     });
 }
 
-void task_scope::finish(node_type* node_value) noexcept {
+void task_scope::finish(std::unique_ptr<node_type> node_value) noexcept {
     bool notify_stop = false;
     node_value->task_.prepare_direct_completion();
     try {
@@ -194,7 +199,7 @@ void task_scope::finish(node_type* node_value) noexcept {
     {
         retiring_guard retiring(*this);
         task<void> retired_task(std::move(node_value->task_));
-        delete node_value;
+        node_value.reset();
         retired_task.finish_direct_completion();
         if (retiring.destroyed_) {
             return;

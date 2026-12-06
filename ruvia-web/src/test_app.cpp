@@ -24,6 +24,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/env.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -97,25 +98,57 @@ struct test_app::impl_type final {
     }
 
     ~impl_type() {
-        if (lifecycle_ == lifecycle_type::ready) {
-            stop_source_.request_stop();
-            try {
-                auto stopped = event_loop_.submit(capabilities_->stop());
-                if (!stopped.accepted()) {
+        if (capabilities_.has_value()) {
+            const bool stop_started = lifecycle_ == lifecycle_type::ready;
+            if (stop_started) {
+                stop_source_.request_stop();
+            }
+            if (worker_.is_current()) {
+                capabilities_->close_now();
+                capabilities_.reset();
+            } else {
+                try {
+                    auto stopped = event_loop_.submit(stop_capabilities_on_worker(*this, stop_started));
+                    if (stopped.accepted()) {
+                        std::move(stopped).take_value().take_value();
+                    } else if (!owned_runtime_.has_value()) {
+                        capabilities_->close_now();
+                        capabilities_.reset();
+                    } else {
+                        std::terminate();
+                    }
+                } catch (...) {
                     std::terminate();
                 }
-                std::move(stopped).take_value().take_value();
-            } catch (...) {
-                std::terminate();
             }
         }
-        capabilities_.reset();
         if (owned_runtime_.has_value()) {
             owned_runtime_->blocking_pool_.request_stop();
             owned_runtime_->event_loop_pool_.request_stop();
             owned_runtime_->event_loop_pool_.join();
             owned_runtime_->blocking_pool_.join();
         }
+    }
+
+    [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions, detail::worker_capability_options capability_options) {
+        self.capabilities_.emplace(asio_context(self.event_loop_), self.worker_, definitions, std::move(capability_options));
+        try {
+            co_await self.capabilities_->start();
+        } catch (...) {
+            self.capabilities_.reset();
+            throw;
+        }
+    }
+
+    [[nodiscard]] static task<void> stop_capabilities_on_worker(impl_type& self, bool stop_started) noexcept {
+        if (stop_started) {
+            try {
+                co_await self.capabilities_->stop();
+            } catch (...) {
+                report_unhandled_failure("test_app shutdown", std::current_exception());
+            }
+        }
+        self.capabilities_.reset();
     }
 
     void require_configurable(const char* message = "test_app must be configured before its first dispatch()") const {
@@ -140,31 +173,30 @@ struct test_app::impl_type final {
             controllers_ = detail::controller_store(registrars_);
             route_plan_ = detail::compile_route_plan(registrars_, controllers_, configuration_);
             routes_.emplace(*route_plan_, controllers_);
-
-            const auto& host_rate_limit = configuration_.rate_limit();
-            capabilities_.emplace(asio_context(event_loop_), worker_,
-                detail::worker_capability_definitions{
-                    .extensions_ = std::span<const worker_capability_extension>(capability_extensions_),
-                    .worker_states_ = configuration_.worker_states(),
-                    .http_clients_ = std::span<const detail::http_client_definition_type>(http_clients_),
-                },
-                detail::worker_capability_options{
-                    .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
-                    .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
-                    .rate_limit_capacity_ = host_rate_limit ? host_rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker,
-                    .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
-                    .request_target_policy_ = options_.server_.request_target_policy_,
-                    .http_client_worker_ = options_.server_.http_client_worker_,
-                    .env_ = &env_,
-                    .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,
-                    .precompressed_static_files_ = options_.compression_.has_value(),
-                    .file_io_timeout_ = options_.server_.write_timeout_,
-                    .connection_failure_ = &options_.connection_failure_,
-                });
             if (owned_runtime_.has_value()) {
                 owned_runtime_->event_loop_pool_.start();
             }
-            auto started = event_loop_.submit(capabilities_->start());
+
+            const auto& host_rate_limit = configuration_.rate_limit();
+            const detail::worker_capability_definitions definitions{
+                .extensions_ = std::span<const worker_capability_extension>(capability_extensions_),
+                .worker_states_ = configuration_.worker_states(),
+                .http_clients_ = std::span<const detail::http_client_definition_type>(http_clients_),
+            };
+            detail::worker_capability_options capability_options{
+                .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
+                .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
+                .rate_limit_capacity_ = host_rate_limit ? host_rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker,
+                .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
+                .request_target_policy_ = options_.server_.request_target_policy_,
+                .http_client_worker_ = options_.server_.http_client_worker_,
+                .env_ = &env_,
+                .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,
+                .precompressed_static_files_ = options_.compression_.has_value(),
+                .file_io_timeout_ = options_.server_.write_timeout_,
+                .connection_failure_ = &options_.connection_failure_,
+            };
+            auto started = event_loop_.submit(start_capabilities_on_worker(*this, definitions, std::move(capability_options)));
             if (!started.accepted()) {
                 throw std::logic_error("test_app event loop is not accepting work");
             }

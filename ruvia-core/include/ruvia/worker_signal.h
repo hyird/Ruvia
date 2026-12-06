@@ -58,7 +58,7 @@ public:
             signal_->pending_ = false;
             return true;
         }
-        bool await_suspend(std::coroutine_handle<> value) noexcept {
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> value) noexcept {
             continuation_ = value;
             next_ = signal_->waiters_;
             state_ = await_state_type::linked;

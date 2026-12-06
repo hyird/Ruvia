@@ -590,7 +590,7 @@ tl::expected<http1_request_content_writer::chunk, error_type> http1_request_cont
     if (writing_ || finishing_) {
         return tl::unexpected(error_type::write_pending);
     }
-    if (payload_value.size() > std::numeric_limits<std::uint64_t>::max() - committed_) {
+    if (payload_value.size() > (std::numeric_limits<std::uint64_t>::max)() - committed_) {
         return tl::unexpected(error_type::length_overflow);
     }
     if (length_ && payload_value.size() > *length_ - committed_) {

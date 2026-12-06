@@ -21,6 +21,10 @@ namespace ruvia {
 
 class http_response;
 
+namespace detail {
+struct targeted_cache_control_access;
+}  // namespace detail
+
 enum class cache_control_directive : std::uint16_t {
     no_store = 1U << 0,
     no_cache = 1U << 1,
@@ -133,9 +137,8 @@ public:
 
 private:
     friend class cache_control_field_parser;
+    friend struct detail::targeted_cache_control_access;
     friend std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept;
-    template <typename input_type>
-    friend std::optional<cache_control> parse_targeted_cache_control_from_input(input_type input);
 
     static constexpr std::size_t max_nominated_fields = 16;
     static constexpr std::size_t max_nominated_field_bytes = 256;

@@ -103,20 +103,6 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
 }
 
-// Classifies a raw pooled command before it is encoded. Connection-stateful
-// commands are rejected; WAIT/WAITAOF are accepted only where a barrier is
-// allowed. Returns whether the command needs the blocking pool; a blocking
-// command throws when `allow_blocking` is false. An XREAD/XREADGROUP option
-// this classifier does not know throws instead of being guessed non-blocking.
-[[nodiscard]] bool validate_redis_pooled_command(std::span<const std::string_view> args, bool allow_blocking, bool allow_barrier = false);
-
-// A wait the server may hold open indefinitely (a blocking command, a barrier,
-// a subscription) must be bounded by its owner: a stop token or a finite
-// operation timeout. Throws std::invalid_argument with `message` otherwise.
-void require_bounded_redis_wait(const operation_options& options, const char* message);
-
-namespace {
-
 task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_metrics, redis_command_payload payload) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const linked_operation_options linked(payload.options_, payload.request_stop_);
@@ -133,6 +119,8 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
     }
     co_return std::move(redis_types_access::elements(exec_reply));
 }
+
+namespace {
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
     return http_ascii_equals_ignore_case(value, token);
@@ -185,9 +173,12 @@ enum class redis_stream_read_kind : bool { read,
     throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
 }
 
-}  // namespace
-
-bool validate_redis_pooled_command(std::span<const std::string_view> args, bool allow_blocking, bool allow_barrier) {
+// Classifies a raw pooled command before it is encoded. Connection-stateful
+// commands are rejected; WAIT/WAITAOF are accepted only where a barrier is
+// allowed. Returns whether the command needs the blocking pool; a blocking
+// command throws when `allow_blocking` is false. An XREAD/XREADGROUP option
+// this classifier does not know throws instead of being guessed non-blocking.
+[[nodiscard]] bool validate_redis_pooled_command(std::span<const std::string_view> args, bool allow_blocking, bool allow_barrier = false) {
     if (args.empty() || args.front().empty()) {
         throw std::invalid_argument("redis command requires a command name");
     }
@@ -276,6 +267,8 @@ void require_bounded_redis_wait(const operation_options& options, const char* me
         throw std::invalid_argument(message);
     }
 }
+
+}  // namespace
 
 }  // namespace ruvia::detail
 

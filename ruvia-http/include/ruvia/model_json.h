@@ -830,10 +830,17 @@ namespace ruvia {
 template <typename t_type>
     requires detail::is_model_json_value<t_type>
 inline void append_json(std::string& output, const t_type& value) {
-    if constexpr (!detail::is_model_scalar<t_type>) {
-        output.reserve(output.size() + detail::json_size_hint_value(value) + 1);
+    if constexpr (detail::is_model_scalar<t_type>) {
+        detail::append_json_value(output, value);
+    } else if (!output.empty()) {
+        // Materialize first when appending to non-empty storage, because reallocation
+        // of `output` would invalidate strings/tokens borrowed from `output`.
+        std::string staged = to_json(value);
+        output.append(staged);
+    } else {
+        output.reserve(detail::json_size_hint_value(value) + 1);
+        detail::append_json_value(output, value);
     }
-    detail::append_json_value(output, value);
 }
 
 template <typename t_type>

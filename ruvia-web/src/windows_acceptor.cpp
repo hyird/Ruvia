@@ -191,8 +191,8 @@ struct udp_packet_destination final {
 }  // namespace
 
 windows_accepted_socket::~windows_accepted_socket() {
-    if (handle_ != INVALID_SOCKET) {
-        (void)::closesocket(handle_);
+    if (socket_ != INVALID_SOCKET) {
+        (void)::closesocket(socket_);
     }
 }
 

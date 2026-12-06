@@ -39,9 +39,10 @@ enum class happy_eyeballs_launch_status : std::uint8_t {
 // endpoints without heap allocation.
 class happy_eyeballs_endpoint_sequence final {
 public:
-    explicit happy_eyeballs_endpoint_sequence(const asio::ip::tcp::resolver::results_type& addresses);
+    explicit happy_eyeballs_endpoint_sequence(const asio::ip::tcp::resolver::results_type& addresses RUVIA_LIFETIMEBOUND);
     explicit happy_eyeballs_endpoint_sequence(const asio::ip::tcp::endpoint& literal) noexcept;
     happy_eyeballs_endpoint_sequence(asio::ip::tcp::resolver::results_type&&) = delete;
+    happy_eyeballs_endpoint_sequence(const asio::ip::tcp::resolver::results_type&&) = delete;
     happy_eyeballs_endpoint_sequence(const happy_eyeballs_endpoint_sequence&) = delete;
     happy_eyeballs_endpoint_sequence& operator=(const happy_eyeballs_endpoint_sequence&) = delete;
 

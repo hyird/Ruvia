@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <coroutine>
-#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -31,7 +30,7 @@
 namespace ruvia::test::channel_tests {
 
 struct rejection_move_state final {
-    std::function<void()> close_;
+    ruvia::move_only_function<void()> close_;
     std::binary_semaphore close_requested_{0};
     std::binary_semaphore close_completed_{0};
     bool observe_move_{true};
@@ -543,7 +542,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
 
 class bounded_reentrant_close final {
 public:
-    explicit bounded_reentrant_close(std::function<void()> close) :
+    explicit bounded_reentrant_close(ruvia::move_only_function<void()> close) :
         close_(std::move(close)),
         closer_([this] {
             requested_.acquire();
@@ -572,7 +571,7 @@ public:
     }
 
 private:
-    std::function<void()> close_;
+    ruvia::move_only_function<void()> close_;
     std::binary_semaphore requested_{0};
     std::binary_semaphore completed_{0};
     bool requested_callback_{false};
@@ -582,10 +581,10 @@ private:
 
 struct reentrant_payload final {
     int value_;
-    std::function<void()>* on_move_;
-    std::function<void()>* on_destroy_;
+    ruvia::move_only_function<void()>* on_move_;
+    ruvia::move_only_function<void()>* on_destroy_;
 
-    reentrant_payload(int value, std::function<void()>& on_move, std::function<void()>& on_destroy) :
+    reentrant_payload(int value, ruvia::move_only_function<void()>& on_move, ruvia::move_only_function<void()>& on_destroy) :
         value_(value),
         on_move_(&on_move),
         on_destroy_(&on_destroy) {}
@@ -626,10 +625,10 @@ bool test_reentrant_payload_moves_and_destruction() {
         bounded_reentrant_close move_close([&] {
             sender.close();
         });
-        std::function<void()> on_move = [&] {
+        ruvia::move_only_function<void()> on_move = [&] {
             move_close.invoke();
         };
-        std::function<void()> on_destroy;
+        ruvia::move_only_function<void()> on_destroy;
         const auto result = sender.send(reentrant_payload(42, on_move, on_destroy));
         success = result.status() == ruvia::channel_send_status::closed && result.rejected() != nullptr && result.rejected()->value_ == 42 && move_close.completed_during_callback();
         receiver.close();
@@ -643,8 +642,8 @@ bool test_reentrant_payload_moves_and_destruction() {
         bounded_reentrant_close destroy_close([&] {
             sender.close();
         });
-        std::function<void()> on_move;
-        std::function<void()> on_destroy;
+        ruvia::move_only_function<void()> on_move;
+        ruvia::move_only_function<void()> on_destroy;
         success = sender.send(reentrant_payload(1, on_move, on_destroy)).accepted() && success;
         success = sender.send(reentrant_payload(2, on_move, on_destroy)).accepted() && success;
         on_move = [&] {
@@ -674,12 +673,12 @@ bool test_send_reservation_does_not_block_other_producers() {
     std::binary_semaphore entered{0};
     std::binary_semaphore proceed{0};
     std::binary_semaphore second_completed{0};
-    std::function<void()> first_move = [&] {
+    ruvia::move_only_function<void()> first_move = [&] {
         entered.release();
         proceed.acquire();
     };
-    std::function<void()> no_move;
-    std::function<void()> no_destroy;
+    ruvia::move_only_function<void()> no_move;
+    ruvia::move_only_function<void()> no_destroy;
     bool first_sent = false;
     std::thread producer([&] {
         first_sent = sender.send(reentrant_payload(1, first_move, no_destroy)).accepted();
@@ -744,8 +743,8 @@ ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_re
     std::optional<ruvia::wait_result<value_type>> handed_off;
     std::optional<ruvia::channel_send_result<value_type>> rejected;
     ruvia::task_scope scope(worker_value);
-    scope.spawn([](auto& rx, auto bounds, auto& result) -> ruvia::task<void> {
-        result.emplace(co_await rx.receive(bounds));
+    scope.spawn([](auto& rx, auto options, auto& result) -> ruvia::task<void> {
+        result.emplace(co_await rx.receive(options));
     }(receiver, bounds, handed_off));
 
     // The first send claims the suspended receiver; the next two fill the
@@ -753,8 +752,8 @@ ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_re
     EXPECT_TRUE(sender.send(std::move(first)).accepted());
     EXPECT_TRUE(sender.send(std::move(second)).accepted());
     EXPECT_TRUE(sender.send(std::move(third)).accepted());
-    scope.spawn([](const auto& tx, auto value, auto bounds, auto& result) -> ruvia::task<void> {
-        result.emplace(co_await tx.send_wait(std::move(value), bounds));
+    scope.spawn([](const auto& tx, auto value, auto options, auto& result) -> ruvia::task<void> {
+        result.emplace(co_await tx.send_wait(std::move(value), options));
     }(sender, std::move(fourth), bounds, rejected));
     EXPECT_FALSE(handed_off.has_value());
     EXPECT_FALSE(rejected.has_value());
@@ -792,9 +791,9 @@ ruvia::task<void> verify_close_or_release_with_pending_receive(ruvia::worker_ref
     bool waiting = false;
     std::optional<ruvia::wait_status> status;
     ruvia::task_scope scope(worker_value);
-    scope.spawn([](auto& rx, auto token, bool& waiting, auto& status) -> ruvia::task<void> {
-        waiting = true;
-        status = (co_await rx.receive({.timeout_ = std::chrono::seconds(1), .stop_token_ = std::move(token)})).status();
+    scope.spawn([](auto& rx, auto token, bool& is_waiting, auto& received_status) -> ruvia::task<void> {
+        is_waiting = true;
+        received_status = (co_await rx.receive({.timeout_ = std::chrono::seconds(1), .stop_token_ = std::move(token)})).status();
     }(receiver, scope.token(), waiting, status));
     EXPECT_TRUE(waiting);
     EXPECT_FALSE(status.has_value());
@@ -1270,7 +1269,7 @@ TEST(Ruvia, ChannelSendPinsStateDuringReentrantRebinding) {
         std::optional<ruvia::channel_receiver<reentrant_payload>> owner(std::move(receiver));
         owner->close();
         bool state_pinned = false;
-        std::function<void()> on_move = [&] {
+        ruvia::move_only_function<void()> on_move = [&] {
             owner.reset();
             sender = {};
             state_pinned = !owner.has_value() && !sender.valid();
@@ -1278,7 +1277,7 @@ TEST(Ruvia, ChannelSendPinsStateDuringReentrantRebinding) {
                 throw std::runtime_error("requested move failure");
             }
         };
-        std::function<void()> on_destroy;
+        ruvia::move_only_function<void()> on_destroy;
 
         if (fail_move) {
             EXPECT_THROW(static_cast<void>(sender.send(reentrant_payload(42, on_move, on_destroy))), std::runtime_error);

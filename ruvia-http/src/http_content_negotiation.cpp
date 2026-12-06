@@ -278,9 +278,9 @@ struct http_charset_entry final {
     bool parameter_only_{false};
 };
 
-constexpr http_charset_entry http_charset_registry[] = {
+constexpr auto http_charset_registry = std::to_array<http_charset_entry>({
 #include "http_charset_registry.inc"
-};
+});
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
     const auto folded_less = [](std::string_view left, std::string_view right) noexcept {
@@ -360,7 +360,7 @@ void http_accumulate_token_acceptance(std::string_view accept, std::string_view 
         if (match == http_accept_token_match::none) {
             return true;
         }
-        const auto specificity = mode == http_accept_token_match_mode::language_prefix && match != http_accept_token_match::wildcard ? static_cast<int>(std::min(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
+        const auto specificity = mode == http_accept_token_match_mode::language_prefix && match != http_accept_token_match::wildcard ? static_cast<int>((std::min)(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
         const auto quality = http_weight_parameter(item);
         if (specificity > best_specificity || (specificity == best_specificity && quality > best_quality)) {
             best_specificity = specificity;

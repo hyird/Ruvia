@@ -70,6 +70,7 @@ template <typename check_live_type, typename submit_head_type>
         if (cors != nullptr) {
             (void)cors->apply_response_headers(request, response);
         }
+        apply_alternative_service(response, context_access::services(context_value).alternative_service());
         compression.prepare(request, response);
         const auto commit_plan = submit_head(std::move(response));
         if (interim_output != nullptr) {

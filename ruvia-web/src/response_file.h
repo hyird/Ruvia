@@ -386,8 +386,8 @@ using native_file_type = HANDLE;
 
 class native_file_descriptor final {
 public:
-    explicit native_file_descriptor(HANDLE handle = INVALID_HANDLE_VALUE) noexcept :
-        handle_(handle) {}
+    explicit native_file_descriptor(HANDLE descriptor = INVALID_HANDLE_VALUE) noexcept :
+        descriptor_(descriptor) {}
 
     ~native_file_descriptor() {
         reset();
@@ -397,37 +397,37 @@ public:
     native_file_descriptor& operator=(const native_file_descriptor&) = delete;
 
     native_file_descriptor(native_file_descriptor&& other) noexcept :
-        handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)) {}
+        descriptor_(std::exchange(other.descriptor_, INVALID_HANDLE_VALUE)) {}
 
     native_file_descriptor& operator=(native_file_descriptor&& other) noexcept {
         if (this != &other) {
             reset();
-            handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+            descriptor_ = std::exchange(other.descriptor_, INVALID_HANDLE_VALUE);
         }
         return *this;
     }
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return handle_ != INVALID_HANDLE_VALUE;
+        return descriptor_ != INVALID_HANDLE_VALUE;
     }
 
     [[nodiscard]] HANDLE get() const noexcept {
-        return handle_;
+        return descriptor_;
     }
 
     [[nodiscard]] HANDLE release() noexcept {
-        return std::exchange(handle_, INVALID_HANDLE_VALUE);
+        return std::exchange(descriptor_, INVALID_HANDLE_VALUE);
     }
 
     void reset() noexcept {
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            ::CloseHandle(handle_);
+        if (descriptor_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(descriptor_);
         }
-        handle_ = INVALID_HANDLE_VALUE;
+        descriptor_ = INVALID_HANDLE_VALUE;
     }
 
 private:
-    HANDLE handle_;
+    HANDLE descriptor_;
 };
 
 [[nodiscard]] inline std::error_code last_native_file_error() noexcept {
@@ -506,14 +506,14 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 // OVERLAPPED offset and completes inline, so ranges sharing a handle need no
 // seek. A file that ends early is shorter than the snapshot it was framed
 // from: it changed.
-[[nodiscard]] inline std::error_code read_native_file_at(HANDLE handle, std::uint64_t offset, char* output, std::size_t size) noexcept {
+[[nodiscard]] inline std::error_code read_native_file_at(HANDLE descriptor, std::uint64_t offset, char* output, std::size_t size) noexcept {
     while (size != 0) {
         OVERLAPPED position{};
         position.Offset = static_cast<DWORD>(offset & UINT64_C(0xffffffff));
         position.OffsetHigh = static_cast<DWORD>(offset >> 32);
         const auto requested = static_cast<DWORD>(std::min<std::size_t>(size, static_cast<std::size_t>(UINT32_C(0x7fffffff))));
         DWORD count = 0;
-        if (::ReadFile(handle, output, requested, &count, &position) == 0) {
+        if (::ReadFile(descriptor, output, requested, &count, &position) == 0) {
             const auto error = ::GetLastError();
             return error == ERROR_HANDLE_EOF ? std::make_error_code(std::errc::state_not_recoverable) : std::error_code(static_cast<int>(error), std::system_category());
         }
@@ -720,11 +720,7 @@ private:
         void reset() noexcept;
 
     private:
-        struct buffer_deleter final {
-            void operator()(char* bytes) const noexcept;
-        };
-
-        std::unique_ptr<char, buffer_deleter> data_;
+        std::unique_ptr<char[]> buffer_;
     };
 
     struct read_state final {

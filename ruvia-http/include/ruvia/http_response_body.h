@@ -150,7 +150,7 @@ public:
         return native_path_;
     }
     [[nodiscard]] std::filesystem::path to_path() const {
-        return std::filesystem::path(native_path_);
+        return native_path_ != nullptr ? std::filesystem::path(native_path_) : std::filesystem::path{};
     }
     [[nodiscard]] constexpr std::uint64_t size() const noexcept {
         return size_;

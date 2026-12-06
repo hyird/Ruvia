@@ -58,10 +58,10 @@ enum class http_client_received_cookie_policy : std::uint8_t {
 // Unset fields inherit the origin's limit. Positive supplied values can only
 // tighten it; disabling a phase requires changing the origin configuration.
 struct http_client_phase_timeouts final {
-    std::optional<timeout_duration> connect_;
-    std::optional<timeout_duration> read_;
-    std::optional<timeout_duration> write_;
-    std::optional<timeout_duration> acquire_;
+    std::optional<timeout_duration> connect_{};
+    std::optional<timeout_duration> read_{};
+    std::optional<timeout_duration> write_{};
+    std::optional<timeout_duration> acquire_{};
 };
 
 // 按线序 await；字段借用只持续到回调完成。回调应响应 stop，不得等待本次
@@ -75,27 +75,27 @@ using http_client_address_validator = move_only_function<bool(const ip_address&,
 // Move-only: it owns the request's informational callback.
 struct http_client_request_options final {
     // nullopt 继承 origin 默认；false 为保留编码字段的原样流。
-    std::optional<bool> decode_content_;
+    std::optional<bool> decode_content_{};
     http_request_field_source field_source_{http_request_field_source::generated};
     // 独立物理连接，既不借业务连接，也不归还业务复用池。
     bool fresh_connection_{false};
-    http_client_phase_timeouts timeouts_;
-    http_client_informational_callback informational_;
+    http_client_phase_timeouts timeouts_{};
+    http_client_informational_callback informational_{};
     // 请求级路由覆盖；未设字段继承 alias，scheme 始终来自 alias 的 base_url_。
     // authority_：逻辑 Host / :authority（host[:port]，无 userinfo）。不同于
     // alias authority 时 Cookie jar 不参与，跨 origin 重定向丢弃全部覆盖；
     // Alt-Svc 按实际路由（拨号 host、拨号端口、server name）记录与使用。
-    std::optional<std::string> authority_;
+    std::optional<std::string> authority_{};
     // 物理拨号目标；域名只在新建连接时解析，并经 address_validator_ 校验。
-    std::optional<std::string> dial_host_;
-    std::optional<port_number> dial_port_;
+    std::optional<std::string> dial_host_{};
+    std::optional<port_number> dial_port_{};
     // TLS SNI 与证书校验名，默认取有效 authority 的 host（IP 字面量不发 SNI，
     // 按 IP SAN 校验）。连接按 (拨号 host, 拨号端口, server name, ALPN) 复用，
     // Host / :authority 不入键：HTTP/2/3 连接上发送其他 authority 时，调用方
     // 负责该证书覆盖它（RFC 9113 §9.1.1、RFC 9114 §3.3）。
-    std::optional<std::string> server_name_;
+    std::optional<std::string> server_name_{};
     // Replaces the alias's versions_ for this request; part of its connection key.
-    std::optional<http_client_versions> versions_;
+    std::optional<http_client_versions> versions_{};
 };
 
 enum class http_client_response_framing : std::uint8_t { none,
@@ -297,7 +297,7 @@ struct http_client_connection_limits final {
     // idle ones (like Go's MaxConnsPerHost). At the limit, the least recently
     // used idle connection is closed for a new dial; without one, requests wait
     // within acquire_timeout_. nullopt leaves the count unbounded.
-    std::optional<std::size_t> max_open_;
+    std::optional<std::size_t> max_open_{};
     // Idle connections retained across all routes; beyond these, the least
     // recently used idle connection of that kind closes at once.
     std::size_t max_idle_http1_{64};
@@ -312,16 +312,16 @@ struct http_client_config final {
     borrowed_text base_url_{};
     // 仅控制物理拨号；逻辑 origin、默认 SNI 和证书验证名来自 base_url_，
     // 请求可经 http_client_request_options 逐请求覆盖。
-    std::optional<borrowed_text> dial_host_;
-    std::optional<port_number> dial_port_;
+    std::optional<borrowed_text> dial_host_{};
+    std::optional<port_number> dial_port_{};
     // 接收已经解析的数值地址；拒绝的候选绝不交给 connect。配置可复制并由
     // 多个 worker 共享，故共享同一目标。
-    std::shared_ptr<const http_client_address_validator> address_validator_;
+    std::shared_ptr<const http_client_address_validator> address_validator_{};
     // Each period looks up again only the DNS dial targets that still have a
     // live connection (the alias's and request dial_host_ overrides), within
     // http_client_worker_config::max_concurrent_dns_refreshes_, and retires
     // connections to addresses an answer no longer contains.
-    std::optional<timeout_duration> dns_refresh_interval_;
+    std::optional<timeout_duration> dns_refresh_interval_{};
     bool decode_content_{true};
     http_client_connection_limits connection_limits_{};
     std::size_t max_concurrent_http2_streams_per_connection_{100};
@@ -384,7 +384,7 @@ struct http_client_config final {
     // entry replaces an earlier one of the same name; max_cookies_ and
     // max_cookie_bytes_ bound the result. Explicit caller Cookie fields are
     // combined independently of the stored jar.
-    std::vector<http_header> cookies_;
+    std::vector<http_header> cookies_{};
 };
 
 // Protocol and connection-pool failures of the HTTP client. An operation's

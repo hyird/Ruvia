@@ -43,9 +43,9 @@ public:
 
     // Validate the original integer before converting to the stored size.
     // Negative inputs must not become effectively unbounded positive ceilings.
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static protocol_byte_limit limited(integer_type bytes_value) {
-        if (!std::in_range<std::size_t>(+bytes_value) || +bytes_value == 0) {
+        if (!std::in_range<std::size_t>(bytes_value) || bytes_value == 0) {
             throw std::invalid_argument("protocol byte limit must be positive and representable");
         }
         return protocol_byte_limit(static_cast<std::size_t>(bytes_value));

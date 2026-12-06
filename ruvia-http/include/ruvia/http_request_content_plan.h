@@ -93,10 +93,10 @@ public:
     // Borrowed content with its exact length. `bytes("")` differs from `none()`:
     // it asks for an explicit Content-Length: 0. The bytes must remain alive
     // and unchanged until sent; owning temporaries are rejected.
-    [[nodiscard]] static constexpr http_request_content_plan bytes(borrowed_text value) noexcept {
+    [[nodiscard]] static constexpr http_request_content_plan bytes(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept {
         return http_request_content_plan(http_known_length_request_content(http_content_length(value.size()), value.view()));
     }
-    [[nodiscard]] static http_request_content_plan bytes(std::span<const std::byte> value) noexcept {
+    [[nodiscard]] static http_request_content_plan bytes(std::span<const std::byte> value RUVIA_LIFETIMEBOUND) noexcept {
         return bytes(std::string_view(reinterpret_cast<const char*>(value.data()), value.size()));
     }
     template <detail::temporary_owning_contiguous_range<std::byte> range_type>

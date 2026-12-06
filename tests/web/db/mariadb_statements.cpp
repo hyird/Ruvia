@@ -878,7 +878,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
                 .limit(5);
             return page;
         };
-        struct ranked_row {
+        struct ranked_row final {
             int id_;
             std::optional<int> bucket_;
             std::optional<int> score_;
@@ -1190,7 +1190,7 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
             "amount DECIMAL(30, 10), flags BIT(64), marker BINARY(4))");
         constexpr auto signed_max = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
         constexpr auto unsigned_max = (std::numeric_limits<std::uint64_t>::max)();
-        struct expected_row {
+        struct expected_row final {
             std::uint64_t id_;
             std::string_view id_text_;
             std::optional<std::string_view> amount_;

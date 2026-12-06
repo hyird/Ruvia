@@ -1857,10 +1857,7 @@ task<bool> http_client_pool::send_http3_datagram(http_client_response_state& sta
         throw;
     }
 }
-#endif
-
 task<void> http_client_pool::migrate_http3(std::shared_ptr<http_client_pool> self, std::string local_address, std::uint16_t port, operation_options options, stop_token host_stop) {
-#ifdef RUVIA_ENABLE_HTTP3
     self->require_accepting();
     if (self->closing_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
@@ -1889,16 +1886,8 @@ task<void> http_client_pool::migrate_http3(std::shared_ptr<http_client_pool> sel
     if (!migrated) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "no active HTTP/3 connection to migrate");
     }
-#else
-    (void)self;
-    (void)local_address;
-    (void)port;
-    (void)options;
-    (void)host_stop;
-    throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 is disabled");
-    co_return;
-#endif
 }
+#endif
 
 http_client_worker_limits::http_client_worker_limits(const http_client_worker_config& config) :
     max_idle_http1_(config.max_idle_http1_),

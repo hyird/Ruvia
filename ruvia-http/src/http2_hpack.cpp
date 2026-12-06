@@ -30,6 +30,12 @@ public:
     hpack_decoder(const hpack_decoder&) = delete;
     hpack_decoder& operator=(const hpack_decoder&) = delete;
 
+    void poison() noexcept {
+        poisoned_ = true;
+        in_fragment_sequence_ = false;
+        current_block_rejected_ = false;
+    }
+
     void reset() {
         if (decoding_) {
             throw std::logic_error("HPACK decoder cannot reset during decoding");
@@ -311,6 +317,12 @@ void hpack_decoder::set_max_dynamic_table_size(hpack_table_size bytes_value) {
 
 hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback_value) {
     return impl_->decode(fragment, end_headers, target, callback_value);
+}
+
+void hpack_decoder::poison() noexcept {
+    if (impl_) {
+        impl_->poison();
+    }
 }
 
 hpack_encoder::hpack_encoder(hpack_table_size max_dynamic_table_bytes) :

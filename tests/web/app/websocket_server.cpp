@@ -35,7 +35,6 @@
 #include "ruvia/websocket_connection.h"
 #include "ruvia/websocket_handshake.h"
 #if defined(RUVIA_ENABLE_HTTP2)
-#include "http_server_fixture.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #endif

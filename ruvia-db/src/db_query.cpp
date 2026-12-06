@@ -106,7 +106,6 @@ db_stored_cte prepare_cte(db_query_storage& s, std::string_view name, bool recur
     reserve_append(s.ctes_, 1);
     return prepared;
 }
-}  // namespace
 
 struct node_index_map final {
     static constexpr std::size_t inline_capacity = 16;
@@ -265,6 +264,8 @@ private:
     node_index_map queries_;
     std::vector<std::size_t> pending_;
 };
+
+}  // namespace
 
 struct qualified_expression_importer final {
     const std::vector<db_query_node>& source_nodes_;

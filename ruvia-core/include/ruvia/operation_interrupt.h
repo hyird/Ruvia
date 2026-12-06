@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -144,11 +145,14 @@ class operation_interrupt final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
-    operation_interrupt(operation_interrupt_source& source, const worker_ref& worker_value, const operation_options& options, void* target, interrupt_type interrupt, const char* operation_name) :
+    operation_interrupt(operation_interrupt_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target, interrupt_type interrupt, const char* operation_name) :
         source_(source),
         target_(target),
         interrupt_(interrupt),
         operation_name_(operation_name) {
+        if (!worker_value.is_current()) {
+            throw std::logic_error("operation interrupt must be armed on its worker");
+        }
         if (options.stop_token_.stop_requested()) {
             throw_cause(operation_interrupt_cause::cancelled, operation_name_);
         }
@@ -186,6 +190,9 @@ public:
         }
     }
 
+    operation_interrupt(operation_interrupt_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_interrupt(operation_interrupt_source&, worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_interrupt(operation_interrupt_source&, const worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
     operation_interrupt(const operation_interrupt&) = delete;
     operation_interrupt& operator=(const operation_interrupt&) = delete;
 

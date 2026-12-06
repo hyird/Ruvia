@@ -68,7 +68,7 @@ int main() {
 
 ## 示例导航与文档
 
-- 基础与 Web 服务：从 [basic_http.cpp](examples/basic_http.cpp) 开始，进阶用法见 [api_surface.cpp](examples/api_surface.cpp)、[models_validation.cpp](examples/models_validation.cpp)、[middleware_next.cpp](examples/middleware_next.cpp)、[files_static.cpp](examples/files_static.cpp)、[runtime_config.cpp](examples/runtime_config.cpp)、[ops.cpp](examples/ops.cpp)、[workers_blocking.cpp](examples/workers_blocking.cpp)、[request_policies.cpp](examples/request_policies.cpp)、[auth_jwt.cpp](examples/auth_jwt.cpp) 与 [testing.cpp](examples/testing.cpp)。
+- 基础与 Web 服务：从 [basic_http.cpp](examples/basic_http.cpp) 开始，进阶用法见 [api_surface.cpp](examples/api_surface.cpp)、[models_validation.cpp](examples/models_validation.cpp)、[model_values.cpp](examples/model_values.cpp)、[middleware_next.cpp](examples/middleware_next.cpp)、[files_static.cpp](examples/files_static.cpp)、[runtime_config.cpp](examples/runtime_config.cpp)、[ops.cpp](examples/ops.cpp)、[workers_blocking.cpp](examples/workers_blocking.cpp)、[request_policies.cpp](examples/request_policies.cpp)、[auth_jwt.cpp](examples/auth_jwt.cpp) 与 [testing.cpp](examples/testing.cpp)。
 - 流式、HTTP/2、WebSocket 与隧道：见 [streaming.cpp](examples/streaming.cpp)、[http_features.cpp](examples/http_features.cpp)、[websocket.cpp](examples/websocket.cpp) 与 [tunnels.cpp](examples/tunnels.cpp)。
 - 独立入站与原始出站 TCP/TLS：见 [`http_server` 手册](doc/ruvia-web.md#api-http-server-h) 与 [`tcp_client` 手册](doc/ruvia-web.md#api-tcp-client-h)。
 - 出站 HTTP、WebSocket 与隧道：见 [客户端手册](doc/ruvia-web.md#api-http-client-h)、[http_client.cpp](examples/http_client.cpp)、[http_client_advanced.cpp](examples/http_client_advanced.cpp) 与 [websocket_client.cpp](examples/websocket_client.cpp)。

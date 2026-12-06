@@ -615,8 +615,8 @@ public:
     redis_predicate& operator=(redis_predicate&&) noexcept = default;
     ~redis_predicate() = default;
     [[nodiscard]] bool empty() const noexcept;
-    redis_predicate& and_where(const redis_predicate& other);
-    redis_predicate& or_where(const redis_predicate& other);
+    redis_predicate& and_where(const redis_predicate& other) RUVIA_LIFETIMEBOUND;
+    redis_predicate& or_where(const redis_predicate& other) RUVIA_LIFETIMEBOUND;
     friend redis_predicate operator&&(redis_predicate left, const redis_predicate& right);
     friend redis_predicate operator||(redis_predicate left, const redis_predicate& right);
     [[nodiscard]] redis_predicate operator!() const;
@@ -856,7 +856,7 @@ struct redis_index_config final {
 
 // RediSearch index settings. The key prefix comes only from redis_entity_base.
 struct redis_repository_config final {
-    std::vector<redis_index_config> indexes_;
+    std::vector<redis_index_config> indexes_{};
 };
 
 enum class redis_search_mode : std::uint8_t {
@@ -1208,7 +1208,7 @@ private:
 };
 
 template <typename entity_type>
-redis_repository<entity_type> redis_executor::repository(const redis_search_mapping& mapping_value) const {
+redis_repository<entity_type> redis_executor::repository(const redis_search_mapping& mapping_value RUVIA_LIFETIMEBOUND) const {
     registration_.require_active();
     return redis_repository<entity_type>(*this, mapping_value);
 }

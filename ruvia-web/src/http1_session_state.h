@@ -144,7 +144,7 @@ public:
 
     connection_gather_write(const connection_gather_write&) = delete;
     connection_gather_write& operator=(const connection_gather_write&) = delete;
-    connection_gather_write* operator&() = delete;
+    void operator&() const = delete;
     [[nodiscard]] bool await_ready() noexcept {
         if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, inbound_socket_stream>) {
             if constexpr (buffer_count == 1) {
@@ -157,8 +157,8 @@ public:
         }
     }
 
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
-        return remainder_.emplace(remainder_initiation{*this}).await_suspend(handle);
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        return remainder_.emplace(remainder_initiation{*this}).await_suspend(continuation);
     }
 
     [[nodiscard]] connection_write_outcome await_resume() {

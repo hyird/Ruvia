@@ -21,7 +21,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/redis_orm.h"
 
-namespace {
+namespace ruvia::examples::event_loop_backends_example {
 using namespace ruvia;
 
 RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string))
@@ -79,9 +79,11 @@ struct loop_backends final {
     redis_client redis_;
 };
 
-}  // namespace
+}  // namespace ruvia::examples::event_loop_backends_example
 
 int main(int argc, char** argv) {
+    using namespace ruvia;
+    using namespace ruvia::examples::event_loop_backends_example;
     if (argc != 2 || std::string_view(argv[1]) != "--run") {
         std::cout << "Use --run after creating orm_demo_device with the orm example.\n"
                      "Configure RUVIA_DB_HOST/USER/PASSWORD/DATABASE and RUVIA_REDIS_HOST.\n";

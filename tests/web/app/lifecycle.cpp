@@ -197,10 +197,6 @@ void send_websocket_upgrade(asio::ip::tcp::socket& socket, std::string_view path
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
 }
 
-}  // namespace lifecycle_test
-
-using namespace lifecycle_test;
-
 TEST(Ruvia, app_multi_worker_restarts_after_idle_connections_and_pending_accepts) {
     install_hooks();
     auto& app = ruvia::app();
@@ -607,3 +603,5 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     ruvia::use_redis(app, nullptr);
 }
 #endif
+
+}  // namespace lifecycle_test

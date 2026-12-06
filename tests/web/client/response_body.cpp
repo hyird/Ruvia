@@ -673,9 +673,6 @@ private:
     bool observed_client_close_{false};
 };
 
-}  // namespace response_body_test
-using namespace response_body_test;
-
 TEST(Ruvia, client_response_body_collectors_return_public_results) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
@@ -1439,7 +1436,7 @@ TEST(Ruvia, client_response_body_claims_its_shared_lane_only_when_started) {
     peer.wait();
 }
 
-namespace {
+namespace response_cookie_head_tests {
 void exercise_final_head_cookies(ruvia::http_client_versions protocol) {
     for (const auto policy : {ruvia::http_client_received_cookie_policy::retain_and_send, ruvia::http_client_received_cookie_policy::ignore}) {
         auto& io = ruvia::test::new_test_io_context();
@@ -1480,7 +1477,8 @@ void exercise_final_head_cookies(ruvia::http_client_versions protocol) {
         run_operation(worker, io, operation);
     }
 }
-}  // namespace
+}  // namespace response_cookie_head_tests
+using namespace response_cookie_head_tests;
 
 TEST(Ruvia, http_client_retains_final_head_cookies_before_body_completion_and_after_abandonment) {
     exercise_final_head_cookies(ruvia::http_client_versions{});
@@ -2904,7 +2902,7 @@ TEST(Ruvia, http_client_upload_exchange_preserves_early_final_response_and_stops
     run_operation(worker, io, operation);
 }
 
-namespace {
+namespace early_upload_response_tests {
 void exercise_early_response_during_upload(upload_peer::mode_type mode) {
     auto& io = ruvia::test::new_test_io_context();
     test_worker worker(io);
@@ -2954,7 +2952,8 @@ void exercise_early_response_during_upload(upload_peer::mode_type mode) {
     };
     run_operation(worker, io, operation);
 }
-}  // namespace
+}  // namespace early_upload_response_tests
+using namespace early_upload_response_tests;
 
 TEST(Ruvia, http_client_early_response_stops_upload_and_preserves_body) {
     exercise_early_response_during_upload(upload_peer::mode_type::early_final_orderly_while_uploading);
@@ -2965,3 +2964,5 @@ TEST(Ruvia, http_client_upload_write_failure_preserves_complete_early_response) 
     exercise_early_response_during_upload(upload_peer::mode_type::early_final_while_uploading);
 }
 #endif
+
+}  // namespace response_body_test

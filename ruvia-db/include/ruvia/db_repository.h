@@ -27,6 +27,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/entity_storage.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/model_value.h"
 #include "ruvia/task.h"
 
@@ -584,7 +585,7 @@ public:
     explicit db_values_builder(std::initializer_list<std::string_view> columns) :
         db_values_builder(std::span<const std::string_view>(columns.begin(), columns.size())) {}
 
-    db_values_builder& row(argument_list<db_expr> values) {
+    db_values_builder& row(argument_list<db_expr> values) RUVIA_LIFETIMEBOUND {
         if (values.span().size() != columns_.size()) {
             throw std::invalid_argument("db_values_builder row width differs from column count");
         }
@@ -935,7 +936,7 @@ public:
     db_query_builder(db_query_builder&&) noexcept = default;
     db_query_builder& operator=(db_query_builder&&) = delete;
 
-    db_query_builder& select(argument_list<db_selection> field_list) {
+    db_query_builder& select(argument_list<db_selection> field_list) RUVIA_LIFETIMEBOUND {
         const auto fields_value = field_list.span();
         require_plain_projection();
         for (const auto& field : fields_value) {
@@ -946,10 +947,10 @@ public:
         selected_ = detail::apply_projection(query_, fields_value, alias_, false, entity_type::table_name());
         return *this;
     }
-    db_query_builder& select(const db_expr& expression, borrowed_text alias_name) {
+    db_query_builder& select(const db_expr& expression, borrowed_text alias_name) RUVIA_LIFETIMEBOUND {
         return select({expression.as(alias_name)});
     }
-    db_query_builder& add_select(argument_list<db_selection> field_list) {
+    db_query_builder& add_select(argument_list<db_selection> field_list) RUVIA_LIFETIMEBOUND {
         const auto fields_value = field_list.span();
         require_plain_projection();
         if (fields_value.empty()) {
@@ -972,110 +973,110 @@ public:
         selected_ = detail::apply_projection(query_, fields_value, alias_, false, entity_type::table_name(), previous);
         return *this;
     }
-    db_query_builder& add_select(const db_expr& expression, borrowed_text alias_name) {
+    db_query_builder& add_select(const db_expr& expression, borrowed_text alias_name) RUVIA_LIFETIMEBOUND {
         return add_select({expression.as(alias_name)});
     }
-    db_query_builder& from_nothing() {
+    db_query_builder& from_nothing() RUVIA_LIFETIMEBOUND {
         require_plain_projection();
         query_.clear_source();
         return *this;
     }
     template <typename joined_type>
-    db_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) {
+    db_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
         query_.join(type, joined_type::table_name(), detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias), alias);
         return *this;
     }
     template <typename joined_type>
-    db_query_builder& join(db_join_type type, std::string_view alias, std::span<const std::string_view> using_columns) {
+    db_query_builder& join(db_join_type type, std::string_view alias, std::span<const std::string_view> using_columns) RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
         query_.join(type, joined_type::table_name(), {}, alias, using_columns);
         return *this;
     }
     template <typename joined_type>
-    db_query_builder& join(db_join_type type, std::string_view alias, std::initializer_list<std::string_view> using_columns) {
+    db_query_builder& join(db_join_type type, std::string_view alias, std::initializer_list<std::string_view> using_columns) RUVIA_LIFETIMEBOUND {
         return join<joined_type>(type, alias, std::span<const std::string_view>(using_columns.begin(), using_columns.size()));
     }
     template <typename source>
-    db_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
         query_.join(type, source_value.target(scratch), detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), alias, options);
         return *this;
     }
-    db_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.join(type, source_value, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
-    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) {
+    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         query_.join(type, name, on.expression(query_, entity_type::table_name(), alias_), alias);
         return *this;
     }
-    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) {
+    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) RUVIA_LIFETIMEBOUND {
         query_.join(type, name, {}, alias, using_columns);
         return *this;
     }
-    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::initializer_list<std::string_view> using_columns) {
+    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::initializer_list<std::string_view> using_columns) RUVIA_LIFETIMEBOUND {
         return join_cte(type, name, alias, std::span<const std::string_view>(using_columns.begin(), using_columns.size()));
     }
-    db_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
-    db_query_builder& left_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) {
+    db_query_builder& left_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) RUVIA_LIFETIMEBOUND {
         detail::db_relation_plan::template join_relation<entity_type>(query_, alias_, relation, alias, db_join_type::left, condition.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& inner_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) {
+    db_query_builder& inner_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) RUVIA_LIFETIMEBOUND {
         detail::db_relation_plan::template join_relation<entity_type>(query_, alias_, relation, alias, db_join_type::inner, condition.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
     template <typename joined_type>
-    db_query_builder& left_join(std::string_view alias, const db_predicate& on = {}) {
+    db_query_builder& left_join(std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         return join<joined_type>(db_join_type::left, alias, on);
     }
     template <typename joined_type>
-    db_query_builder& inner_join(std::string_view alias, const db_predicate& on = {}) {
+    db_query_builder& inner_join(std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         return join<joined_type>(db_join_type::inner, alias, on);
     }
     template <typename source>
-    db_query_builder& left_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& left_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         return join(db_join_type::left, source_value, alias, on, options);
     }
     template <typename source>
-    db_query_builder& inner_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& inner_join(const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         return join(db_join_type::inner, source_value, alias, on, options);
     }
-    db_query_builder& left_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& left_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         return join(db_join_type::left, source_value, alias, on, options);
     }
-    db_query_builder& inner_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_query_builder& inner_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         return join(db_join_type::inner, source_value, alias, on, options);
     }
     template <typename source_type>
         requires requires(const source_type& source) {
             { source.query() } -> std::same_as<const db_query&>;
         }
-    db_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {}) {
+    db_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND {
         return with(name, source.query(), options);
     }
-    db_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) {
+    db_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND {
         if (source_value.has_writes()) {
             require_plain_projection();
         }
         query_.with(name, source_value, options);
         return *this;
     }
-    db_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) {
+    db_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) RUVIA_LIFETIMEBOUND {
         query_.with_columns(name, values.query(), materialization, values.columns());
         return *this;
     }
-    db_query_builder& from_cte(std::string_view name) {
+    db_query_builder& from_cte(std::string_view name) RUVIA_LIFETIMEBOUND {
         require_plain_projection();
         query_.from(name, alias_);
         return *this;
     }
-    db_query_builder& from_function(const db_expr& function, std::string_view alias = {}, const db_source_options& options = {}) {
+    db_query_builder& from_function(const db_expr& function, std::string_view alias = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         require_plain_projection();
         query_.do_from_function(function, alias.empty() ? std::string_view(alias_) : alias, options);
         return *this;
@@ -1106,14 +1107,14 @@ public:
         return db_predicate::not_exists(target(scratch));
     }
     template <typename source>
-    db_query_builder& combine(db_set_operation operation, const db_query_builder<source>& source_value) {
+    db_query_builder& combine(db_set_operation operation, const db_query_builder<source>& source_value) RUVIA_LIFETIMEBOUND {
         require_plain_projection();
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
         query_.combine(operation, source_value.target(scratch));
         return *this;
     }
-    db_query_builder& group_by(argument_list<db_expr> expressions) {
+    db_query_builder& group_by(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND {
         detail::import_db_expressions(expressions.span(), [this](const db_expr& expression) {
             return db_expr(import_entity_expression(expression));
         }, [this](std::span<const db_expr> imported) {
@@ -1121,36 +1122,36 @@ public:
         });
         return *this;
     }
-    db_query_builder& add_group_by(argument_list<db_expr> expressions) {
+    db_query_builder& add_group_by(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND {
         for (const auto& expression : expressions.span()) {
             query_.add_group_by(import_entity_expression(expression));
         }
         return *this;
     }
-    db_query_builder& having(const db_predicate& predicate) {
+    db_query_builder& having(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.having(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& and_having(const db_predicate& predicate) {
+    db_query_builder& and_having(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.and_having(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& or_having(const db_predicate& predicate) {
+    db_query_builder& or_having(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.or_having(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) {
+    db_query_builder& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND {
         query_.order_by(expression.expression(query_, entity_type::table_name(), alias_), direction, nulls);
         return *this;
     }
-    db_query_builder& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) {
+    db_query_builder& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND {
         query_.add_order_by(expression.expression(query_, entity_type::table_name(), alias_), direction, nulls);
         return *this;
     }
-    db_query_builder& order_by(const db_order_term& term) {
+    db_query_builder& order_by(const db_order_term& term) RUVIA_LIFETIMEBOUND {
         return order_by(term.expression_, term.direction_, term.nulls_);
     }
-    db_query_builder& order_by(std::span<const db_order_term> terms) {
+    db_query_builder& order_by(std::span<const db_order_term> terms) RUVIA_LIFETIMEBOUND {
         for (const auto& term : terms) {
             if (term.expression_.empty()) {
                 throw std::invalid_argument("cannot evaluate an empty database expression");
@@ -1162,26 +1163,26 @@ public:
         }
         return *this;
     }
-    db_query_builder& order_by(std::initializer_list<db_order_term> terms) {
+    db_query_builder& order_by(std::initializer_list<db_order_term> terms) RUVIA_LIFETIMEBOUND {
         return order_by(std::span<const db_order_term>(terms.begin(), terms.size()));
     }
-    db_query_builder& add_order_by(const db_order_term& term) {
+    db_query_builder& add_order_by(const db_order_term& term) RUVIA_LIFETIMEBOUND {
         return add_order_by(term.expression_, term.direction_, term.nulls_);
     }
-    db_query_builder& add_order_by(std::span<const db_order_term> terms) {
+    db_query_builder& add_order_by(std::span<const db_order_term> terms) RUVIA_LIFETIMEBOUND {
         for (const auto& term : terms) {
             add_order_by(term);
         }
         return *this;
     }
-    db_query_builder& add_order_by(std::initializer_list<db_order_term> terms) {
+    db_query_builder& add_order_by(std::initializer_list<db_order_term> terms) RUVIA_LIFETIMEBOUND {
         return add_order_by(std::span<const db_order_term>(terms.begin(), terms.size()));
     }
-    db_query_builder& distinct(bool enabled = true) {
+    db_query_builder& distinct(bool enabled = true) RUVIA_LIFETIMEBOUND {
         query_.distinct(enabled);
         return *this;
     }
-    db_query_builder& distinct_on(argument_list<db_expr> expressions) {
+    db_query_builder& distinct_on(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND {
         detail::import_db_expressions(expressions.span(), [this](const db_expr& expression) {
             return db_expr(import_entity_expression(expression));
         }, [this](std::span<const db_expr> imported) {
@@ -1189,53 +1190,53 @@ public:
         });
         return *this;
     }
-    db_query_builder& where(const db_predicate& predicate) {
+    db_query_builder& where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& and_where(const db_predicate& predicate) {
+    db_query_builder& and_where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.and_where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& or_where(const db_predicate& predicate) {
+    db_query_builder& or_where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         query_.or_where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_query_builder& clear_where() {
+    db_query_builder& clear_where() RUVIA_LIFETIMEBOUND {
         query_.clear_where();
         return *this;
     }
-    db_query_builder& clear_order() {
+    db_query_builder& clear_order() RUVIA_LIFETIMEBOUND {
         query_.clear_order();
         return *this;
     }
-    db_query_builder& offset(std::optional<query_row_count> count) {
+    db_query_builder& offset(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND {
         query_.offset(count);
         return *this;
     }
-    db_query_builder& limit(std::optional<query_row_count> count) {
+    db_query_builder& limit(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND {
         query_.limit(count);
         return *this;
     }
-    db_query_builder& with_deleted(bool enabled = true) noexcept {
+    db_query_builder& with_deleted(bool enabled = true) noexcept RUVIA_LIFETIMEBOUND {
         with_deleted_ = enabled;
         return *this;
     }
-    db_query_builder& left_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) {
+    db_query_builder& left_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) RUVIA_LIFETIMEBOUND {
         return join_and_select(relation, alias, db_join_type::left, condition.expression(query_, entity_type::table_name(), alias_));
     }
-    db_query_builder& inner_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) {
+    db_query_builder& inner_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) RUVIA_LIFETIMEBOUND {
         return join_and_select(relation, alias, db_join_type::inner, condition.expression(query_, entity_type::table_name(), alias_));
     }
-    db_query_builder& cache(const db_cache_options& options = {}) {
+    db_query_builder& cache(const db_cache_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.cache(options);
         return *this;
     }
-    db_query_builder& lock(const db_lock_options& options) {
+    db_query_builder& lock(const db_lock_options& options) RUVIA_LIFETIMEBOUND {
         query_.lock(options);
         return *this;
     }
-    db_query_builder& clear_lock() {
+    db_query_builder& clear_lock() RUVIA_LIFETIMEBOUND {
         query_.clear_lock();
         return *this;
     }
@@ -1458,26 +1459,26 @@ public:
     db_write_query_builder(db_write_query_builder&&) noexcept = default;
     db_write_query_builder& operator=(db_write_query_builder&&) = delete;
 
-    db_write_query_builder& where(const db_predicate& predicate) {
+    db_write_query_builder& where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         require_condition(predicate);
         query_.where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_write_query_builder& and_where(const db_predicate& predicate) {
+    db_write_query_builder& and_where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         require_condition(predicate);
         query_.and_where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_write_query_builder& or_where(const db_predicate& predicate) {
+    db_write_query_builder& or_where(const db_predicate& predicate) RUVIA_LIFETIMEBOUND {
         require_condition(predicate);
         query_.or_where(predicate.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
-    db_write_query_builder& set(const db_assignment& assignment) {
+    db_write_query_builder& set(const db_assignment& assignment) RUVIA_LIFETIMEBOUND {
         query_.set(prepare_assignment(assignment));
         return *this;
     }
-    db_write_query_builder& set(std::span<const db_assignment> assignments) {
+    db_write_query_builder& set(std::span<const db_assignment> assignments) RUVIA_LIFETIMEBOUND {
         if (assignments.empty()) {
             throw std::invalid_argument("SET requires at least one writable column");
         }
@@ -1496,10 +1497,10 @@ public:
         query_.set(staged);
         return *this;
     }
-    db_write_query_builder& set(std::initializer_list<db_assignment> assignments) {
+    db_write_query_builder& set(std::initializer_list<db_assignment> assignments) RUVIA_LIFETIMEBOUND {
         return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
     }
-    db_write_query_builder& set(const entity_type& changes) {
+    db_write_query_builder& set(const entity_type& changes) RUVIA_LIFETIMEBOUND {
         std::array<db_assignment, column_capacity> staged{};
         std::size_t count = 0;
         detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
@@ -1516,71 +1517,71 @@ public:
         return *this;
     }
     template <typename source>
-    db_write_query_builder& update_from(std::string_view alias = {}) {
+    db_write_query_builder& update_from(std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<source>, "SQL update sources require a DB entity");
         query_.do_update_from(source::table_name(), alias);
         return *this;
     }
     template <typename source>
-    db_write_query_builder& update_from(const db_query_builder<source>& source_value, std::string_view alias) {
+    db_write_query_builder& update_from(const db_query_builder<source>& source_value, std::string_view alias) RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
         query_.do_update_from(source_value.target(scratch), alias);
         return *this;
     }
-    db_write_query_builder& update_from_cte(std::string_view name, std::string_view alias = {}) {
+    db_write_query_builder& update_from_cte(std::string_view name, std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         query_.do_update_from(name, alias);
         return *this;
     }
     template <typename source>
-    db_write_query_builder& delete_using(std::string_view alias = {}) {
+    db_write_query_builder& delete_using(std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<source>, "SQL delete sources require a DB entity");
         query_.do_delete_using(source::table_name(), alias);
         return *this;
     }
     template <typename source>
-    db_write_query_builder& delete_using(const db_query_builder<source>& source_value, std::string_view alias) {
+    db_write_query_builder& delete_using(const db_query_builder<source>& source_value, std::string_view alias) RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
         query_.do_delete_using(source_value.target(scratch), alias);
         return *this;
     }
-    db_write_query_builder& delete_using_cte(std::string_view name, std::string_view alias = {}) {
+    db_write_query_builder& delete_using_cte(std::string_view name, std::string_view alias = {}) RUVIA_LIFETIMEBOUND {
         query_.do_delete_using(name, alias);
         return *this;
     }
     template <typename joined_type>
-    db_write_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) {
+    db_write_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
         query_.join(type, joined_type::table_name(), detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias), alias);
         return *this;
     }
     template <typename source>
-    db_write_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_write_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
         query_.join(type, source_value.target(scratch), detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), alias, options);
         return *this;
     }
-    db_write_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_write_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.join(type, source_value, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
-    db_write_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) {
+    db_write_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) RUVIA_LIFETIMEBOUND {
         query_.join(type, name, on.expression(query_, entity_type::table_name(), alias_), alias);
         return *this;
     }
-    db_write_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) {
+    db_write_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
         return *this;
     }
-    db_write_query_builder& values(const entity_type& entity) {
+    db_write_query_builder& values(const entity_type& entity) RUVIA_LIFETIMEBOUND {
         return values(std::span<const entity_type>(&entity, 1));
     }
-    db_write_query_builder& values(std::initializer_list<entity_type> entities) {
+    db_write_query_builder& values(std::initializer_list<entity_type> entities) RUVIA_LIFETIMEBOUND {
         return values(std::span<const entity_type>(entities.begin(), entities.size()));
     }
-    db_write_query_builder& values(std::span<const entity_type> entities) {
+    db_write_query_builder& values(std::span<const entity_type> entities) RUVIA_LIFETIMEBOUND {
         if (!inserting_) {
             throw std::invalid_argument("values requires an insert builder");
         }
@@ -1591,7 +1592,7 @@ public:
         return *this;
     }
     template <typename source>
-    db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query_builder<source>& source_value) {
+    db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query_builder<source>& source_value) RUVIA_LIFETIMEBOUND {
         const auto columns = column_list.span();
         if (!inserting_) {
             throw std::invalid_argument("insert_from requires an insert builder");
@@ -1609,7 +1610,7 @@ public:
         record_inserted_columns(columns);
         return *this;
     }
-    db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query& source_value) {
+    db_write_query_builder& insert_from(argument_list<std::string_view> column_list, const db_query& source_value) RUVIA_LIFETIMEBOUND {
         const auto columns = column_list.span();
         if (!inserting_) {
             throw std::invalid_argument("insert_from requires an insert builder");
@@ -1621,7 +1622,7 @@ public:
         record_inserted_columns(columns);
         return *this;
     }
-    db_write_query_builder& on_conflict(const db_conflict_options& options) {
+    db_write_query_builder& on_conflict(const db_conflict_options& options) RUVIA_LIFETIMEBOUND {
         if (!inserting_) {
             throw std::invalid_argument("on_conflict requires an insert builder");
         }
@@ -1632,18 +1633,18 @@ public:
         requires requires(const source_type& source) {
             { source.query() } -> std::same_as<const db_query&>;
         }
-    db_write_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {}) {
+    db_write_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND {
         return with(name, source.query(), options);
     }
-    db_write_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) {
+    db_write_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND {
         query_.with(name, source_value, options);
         return *this;
     }
-    db_write_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) {
+    db_write_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) RUVIA_LIFETIMEBOUND {
         query_.with_columns(name, values.query(), materialization, values.columns());
         return *this;
     }
-    db_write_query_builder& returning(argument_list<db_selection> field_list = {}) {
+    db_write_query_builder& returning(argument_list<db_selection> field_list = {}) RUVIA_LIFETIMEBOUND {
         const auto fields = field_list.span();
         if (fields.empty()) {
             std::array<db_selection, column_capacity> expressions{};
@@ -1923,11 +1924,11 @@ private:
             if (driver == db_driver::postgresql) {
                 constexpr auto& columns = detail::db_entity_columns<entity_type>;
                 constexpr auto keep = [] {
-                    const auto& columns = detail::db_entity_columns<entity_type>;
-                    const auto key = std::ranges::find_if(columns, [](const auto& column) {
+                    const auto& entity_columns = detail::db_entity_columns<entity_type>;
+                    const auto key = std::ranges::find_if(entity_columns, [](const auto& column) {
                         return column.primary_key_ && column.writable_;
                     });
-                    return key != columns.end() ? key : std::ranges::find(columns, true, &detail::db_column_info::writable_);
+                    return key != entity_columns.end() ? key : std::ranges::find(entity_columns, true, &detail::db_column_info::writable_);
                 }();
                 if constexpr (keep != columns.end()) {
                     const auto inserted = std::span(builder.inserted_columns_).first(builder.inserted_column_count_);

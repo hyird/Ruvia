@@ -222,10 +222,15 @@ private:
         if (state_.staged_listeners_) {
             auto input = std::move(state_.staged_listeners_);
             auto listeners = input->load();
-            state_.listeners_.swap(listeners);
+            std::vector<std::unique_ptr<detail::http_server_listener_definition>> stored;
+            stored.reserve(listeners.size());
+            for (auto& listener : listeners) {
+                stored.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(listener)));
+            }
+            state_.listeners_.swap(stored);
         }
         const bool routes_enabled = std::ranges::any_of(state_.listeners_, [](const auto& listener) {
-            return !listener.connection_.has_value() && !listener.request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener.transport_);
+            return !listener->connection_.has_value() && !listener->request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener->transport_);
         });
         std::vector<detail::controller_registrar> controller_registrars;
         if (routes_enabled) {
@@ -262,7 +267,12 @@ private:
             runtime->blocking_pool_ = std::make_unique<blocking_pool>(*state_.blocking_pool_);
         }
 
-        const auto validated_configuration = detail::validate_http_server_configuration(state_.listeners_, std::move(prepared_options));
+        std::vector<detail::http_server_listener_definition> configured_listeners;
+        configured_listeners.reserve(state_.listeners_.size());
+        for (const auto& listener : state_.listeners_) {
+            configured_listeners.push_back(listener->clone());
+        }
+        const auto validated_configuration = detail::validate_http_server_configuration(configured_listeners, std::move(prepared_options));
         // Workers number the listeners, and their HTTP/3 services, in this order.
         runtime->listener_slots_.reserve(validated_configuration.listeners().size());
         for (const auto& listener : validated_configuration.listeners()) {
@@ -349,7 +359,7 @@ private:
     // stopped nor running.
     void release_inherited_listener_sockets() noexcept {
         for (auto& listener : state_.listeners_) {
-            listener.inherited_sockets_.reset();
+            listener->inherited_sockets_.reset();
         }
     }
 

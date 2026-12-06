@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
@@ -40,6 +41,9 @@ public:
             waiter_state_->stopping_ = true;
         }
     }
+
+    impl_type(const impl_type&) = delete;
+    impl_type& operator=(const impl_type&) = delete;
 
     ~impl_type() {
         if (reserved_acquires_ != 0) {
@@ -98,6 +102,7 @@ public:
                     retained->stop_waiters();
                 });
             } catch (...) {
+                report_unhandled_failure("pool_lease_scheduler::worker_stopping", std::current_exception());
                 std::terminate();
             }
         }

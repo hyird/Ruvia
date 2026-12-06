@@ -135,10 +135,6 @@ void send_and_read_to_close(asio::io_context& io, const asio::ip::tcp::endpoint&
     (void)ruvia::test::exchange(io, endpoint, request);
 }
 
-}  // namespace peer_reset_test
-
-using namespace peer_reset_test;
-
 TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connection_end) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
@@ -183,3 +179,5 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
     runner.join();
     EXPECT_TRUE(runner.failure() == nullptr);
 }
+
+}  // namespace peer_reset_test

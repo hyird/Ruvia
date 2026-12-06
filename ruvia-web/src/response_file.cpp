@@ -59,18 +59,14 @@ std::exception_ptr response_file_failure::response_error() const {
 }
 
 char* response_file_source::read_buffer::data() & {
-    if (data_ == nullptr) {
-        data_.reset(static_cast<char*>(::operator new(response_file_read_ahead_bytes, std::align_val_t{alignof(std::max_align_t)})));
+    if (buffer_ == nullptr) {
+        buffer_ = std::make_unique_for_overwrite<char[]>(response_file_read_ahead_bytes);
     }
-    return data_.get();
+    return buffer_.get();
 }
 
 void response_file_source::read_buffer::reset() noexcept {
-    data_.reset();
-}
-
-void response_file_source::read_buffer::buffer_deleter::operator()(char* bytes) const noexcept {
-    ::operator delete(bytes, std::align_val_t{alignof(std::max_align_t)});
+    buffer_.reset();
 }
 
 // The path travels with the state to the pool thread, so it lives in the

@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "ruvia/delivery_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -703,7 +704,7 @@ public:
             return wait_.complete_or_publish("channel supports one pending receiver");
         }
 
-        bool await_suspend(std::coroutine_handle<> continuation) {
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             return wait_.suspend(continuation);
         }
 

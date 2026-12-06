@@ -1435,15 +1435,15 @@ TEST(Ruvia, http_client_non_destructive_dns_resolution_preserves_active_connecti
 
         // Non-destructive DNS resolution returns sorted, deduplicated addresses
         // without retiring the active 127.0.0.2 connection or changing dns_snapshot().
-        const auto resolved_handle = co_await origin_ref.resolve_dns();
-        EXPECT_FALSE(resolved_handle.empty());
-        EXPECT_TRUE(std::ranges::is_sorted(resolved_handle));
+        const auto resolved_task = co_await origin_ref.resolve_dns();
+        EXPECT_FALSE(resolved_task.empty());
+        EXPECT_TRUE(std::ranges::is_sorted(resolved_task));
 
         std::string host("localhost");
         auto resolving = ruvia::resolve_dns(worker, host);
         host.clear();
         const auto resolved_standalone = co_await std::move(resolving);
-        EXPECT_EQ(resolved_handle, resolved_standalone);
+        EXPECT_EQ(resolved_task, resolved_standalone);
 
         const auto resolved_loop = co_await ruvia::resolve_dns(attachment.loop(), "127.0.0.1");
         EXPECT_EQ(resolved_loop.size(), 1U);

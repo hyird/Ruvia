@@ -108,6 +108,7 @@ private:
     rate_limiter rate_limiter_;
     worker_capability_options options_;
     context_worker_services worker_services_;
+    bool stopped_{false};
 };
 
 }  // namespace ruvia::detail

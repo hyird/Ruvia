@@ -24,7 +24,7 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_timer.h"
 
-namespace {
+namespace ruvia::examples::orm_columns_example {
 using namespace ruvia;
 
 RUVIA_DB_ENTITY(line_item, "orm_column_line_item", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(quantity, std::int64_t), RUVIA_DB_COLUMN(unit_price, std::int64_t), RUVIA_DB_COLUMN(total, std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}))
@@ -168,9 +168,11 @@ db_config config() {
     app.load_dotenv();
     return example::database_config(example::environment(&app.env()), db_driver::postgresql);
 }
-}  // namespace
+}  // namespace ruvia::examples::orm_columns_example
 
 int main(int argc, char** argv) {
+    using namespace ruvia;
+    using namespace ruvia::examples::orm_columns_example;
     try {
         bool migrate = false, execute = false;
         for (int i = 1; i < argc; ++i) {

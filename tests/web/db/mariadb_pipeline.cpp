@@ -623,11 +623,11 @@ TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_re
             "FROM (SELECT 1 AS sample UNION ALL SELECT 2 UNION ALL SELECT 3) AS samples ORDER BY sample LIMIT ?";
         constexpr auto text_select = native_select.substr(0, native_select.rfind(" LIMIT ?"));
         static constexpr std::array<std::string_view, 2> names{"Signed Choice", "Unsigned Choice"};
-        struct expected_row {
-            std::optional<std::int64_t> signed_value_;
-            std::optional<std::uint64_t> unsigned_value_;
-            std::optional<std::string_view> signed_text_;
-            std::optional<std::string_view> unsigned_text_;
+        struct expected_row final {
+            std::optional<std::int64_t> signed_value_{};
+            std::optional<std::uint64_t> unsigned_value_{};
+            std::optional<std::string_view> signed_text_{};
+            std::optional<std::string_view> unsigned_text_{};
         };
         static constexpr std::array<expected_row, 3> expected{{
             {INT64_MIN, UINT64_MAX, "-9223372036854775808", "18446744073709551615"},
@@ -891,10 +891,10 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
         const auto prepared_select = std::string(text_select) + " WHERE id = ?";
         constexpr auto stored = sys_days{year{2024} / January / 2} + hours(1) + minutes(20) + seconds(30);
         constexpr std::string_view wall_text = "2024-01-02 01:20:30";
-        struct zone_case {
-            std::string_view set_zone;
-            minutes offset;
-            std::string_view timestamp_text;
+        struct zone_case final {
+            std::string_view set_zone_{};
+            minutes offset_{};
+            std::string_view timestamp_text_{};
         };
         constexpr std::array zones{
             zone_case{set_utc, minutes(0), wall_text},
@@ -902,21 +902,21 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
             zone_case{"SET SESSION time_zone = '+05:45'", minutes(345), "2024-01-02 07:05:30"},
         };
         for (const auto& zone : zones) {
-            SCOPED_TRACE(zone.set_zone);
-            (void)co_await db.execute(zone.set_zone);
+            SCOPED_TRACE(zone.set_zone_);
+            (void)co_await db.execute(zone.set_zone_);
             const auto check_row = [&](const db_row& row) {
                 const auto& timestamp = *row.find("ts").value_;
                 const auto& datetime = *row.find("dt").value_;
                 EXPECT_EQ(timestamp.value(), row.find("ts_text").value_->value());
                 EXPECT_EQ(datetime.value(), row.find("dt_text").value_->value());
-                EXPECT_EQ(timestamp.value(), zone.timestamp_text);
+                EXPECT_EQ(timestamp.value(), zone.timestamp_text_);
                 EXPECT_EQ(datetime.value(), wall_text);
                 // Neither wire representation carries an offset. as<utc_seconds>()
                 // interprets the displayed wall time as UTC, not the stored instant.
-                EXPECT_EQ(timestamp.as<ruvia::utc_seconds>(), stored + zone.offset);
+                EXPECT_EQ(timestamp.as<ruvia::utc_seconds>(), stored + zone.offset_);
                 EXPECT_EQ(datetime.as<ruvia::utc_seconds>(), stored);
                 EXPECT_EQ(row.find("ts_epoch").value_->as<std::int64_t>(), stored.time_since_epoch().count());
-                EXPECT_EQ(row.find("dt_epoch").value_->as<std::int64_t>(), (stored - zone.offset).time_since_epoch().count());
+                EXPECT_EQ(row.find("dt_epoch").value_->as<std::int64_t>(), (stored - zone.offset_).time_since_epoch().count());
             };
             const auto check_buffered = [&](const db_rows& rows) {
                 ASSERT_EQ(rows.size(), 1U);
@@ -1022,7 +1022,7 @@ TEST(Ruvia, db_mariadb_live_nullable_date_and_time_aliases_keep_native_result_me
         const auto text_select = std::string(select) + "1 ORDER BY id";
         const auto native_select = std::string(select) + "? ORDER BY id";
         static constexpr std::array<std::string_view, 3> names{"Finish Date", "Elapsed Time", "Day of Month"};
-        struct expected_row {
+        struct expected_row final {
             std::optional<civil_date> date_;
             std::optional<std::string_view> elapsed_;
         };
@@ -1168,7 +1168,7 @@ TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_ty
             "FROM decimal_sign_samples ORDER BY id LIMIT ?";
         constexpr auto text_select = native_select.substr(0, native_select.rfind(" LIMIT ?"));
         static constexpr std::array<std::string_view, 2> names{"Amount Sign", "Exact Amount"};
-        struct expected_row {
+        struct expected_row final {
             std::optional<std::int64_t> sign_;
             std::optional<std::string_view> amount_;
         };
@@ -1240,7 +1240,7 @@ TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_a
             "SELECT MOD(amount, 3) AS `Decimal Remainder`, MOD(units, 3) AS `Integer Remainder` "
             "FROM modulo_samples WHERE id >= ? ORDER BY id";
         static constexpr std::array<std::string_view, 2> names{"Decimal Remainder", "Integer Remainder"};
-        struct expected_row {
+        struct expected_row final {
             std::optional<std::string_view> decimal_;
             std::optional<std::int64_t> integer_;
         };

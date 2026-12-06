@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -14,9 +15,6 @@
 // sections 5.1 and 5.3): which characters form a token, what a field name, field
 // body, parameter and media type may contain, and the duplicate-parameter guard
 // a media type needs.
-
-#include <string>
-
 #include "http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_server_response.h"
@@ -712,7 +710,7 @@ std::string_view multipart_parser::buffer_view() const noexcept {
 
 void multipart_parser::consume(std::size_t bytes_value) noexcept {
     if (auto* borrowed = std::get_if<std::string_view>(&input_)) {
-        borrowed->remove_prefix(std::min(bytes_value, borrowed->size()));
+        borrowed->remove_prefix((std::min)(bytes_value, borrowed->size()));
     } else {
         std::get<http_io_buffer>(input_).consume(bytes_value);
     }

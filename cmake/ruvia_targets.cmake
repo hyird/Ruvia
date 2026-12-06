@@ -46,7 +46,6 @@ function(ruvia_install_component target component)
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT ${component}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT ${component} NAMELINK_COMPONENT ${component}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT ${component}
-        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(
         EXPORT ruvia_${component}_targets

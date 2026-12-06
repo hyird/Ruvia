@@ -107,7 +107,7 @@ TEST(Ruvia, app_server_rejects_non_positive_header_completion_timeout) {
     }));
 }
 
-namespace {
+namespace config_validation_retained_tests {
 
 class testing_memory_controller final {
 public:
@@ -150,8 +150,6 @@ private:
     }
 };
 
-}  // namespace
-
 TEST(Ruvia, testing_facade_retains_owned_response_memory_across_app_lifetime) {
     std::optional<ruvia::dispatch_response> retained;
     {
@@ -176,6 +174,8 @@ TEST(Ruvia, testing_facade_retains_owned_response_memory_across_app_lifetime) {
     EXPECT_TRUE(retained->body().front() == 'm');
     EXPECT_EQ(retained->headers().header("x-owned"), std::string(512, 'h'));
 }
+
+}  // namespace config_validation_retained_tests
 
 namespace {
 
@@ -426,7 +426,7 @@ TEST(Ruvia, independent_dotenv_instances_keep_values_and_policies_isolated) {
 // path-scoped middleware follows the request path the router matched rather
 // than the route pattern. Public API only.
 
-namespace {
+namespace config_validation_route_shape_tests {
 
 // Stamps a header so a response shows whether this middleware ran at all.
 class route_shapes_scope final {
@@ -689,8 +689,6 @@ private:
 ruvia::task<ruvia::http_response> route_shapes_api_miss(ruvia::context& c) {
     co_return c.body("api-miss", {.status_ = ruvia::http_status::not_found});
 }
-
-}  // namespace
 
 TEST(Ruvia, route_shapes_static_side_wins_over_parameter_pair) {
     // "/shapes/a/*" and "/shapes/b/:z" both overlap "/shapes/:x/:y"; the literal
@@ -980,6 +978,8 @@ TEST(Ruvia, extension_route_allow_groups_only_canonical_equivalent_paths) {
     EXPECT_EQ(plain.status(), ruvia::http_status::no_content);
     EXPECT_EQ(allow_methods(plain.header("Allow").value_or("")), (std::multiset<std::string_view>{"OPTIONS", "A-INDEX"}));
 }
+
+}  // namespace config_validation_route_shape_tests
 
 namespace proxy_listener_test {
 using namespace std::chrono_literals;

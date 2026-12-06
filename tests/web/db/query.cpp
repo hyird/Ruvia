@@ -861,7 +861,7 @@ TEST_P(pg_query_live_test, pages_left_join_groups_by_filtered_aggregate_alias) {
             .order_by(db_expr::column("score"), order_direction::desc, db_nulls_order::last)
             .add_order_by(db_expr::column("row_id"), order_direction::desc);
 
-        struct expected_group {
+        struct expected_group final {
             std::int64_t id_;
             std::int64_t matched_;
             std::int64_t accepted_;
@@ -1157,8 +1157,8 @@ constexpr db_driver live_drivers[]{
 #endif
 };
 INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(live_drivers),
-    [](const auto& info) {
-        return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+    [](const auto& param_info) {
+        return param_info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
     });
 
 }  // namespace db_query_test

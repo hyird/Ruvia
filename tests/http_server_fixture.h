@@ -159,12 +159,12 @@ public:
 private:
 #if defined(_WIN32)
     struct close_lease final {
-        void operator()(void* handle) const noexcept {
-            ::CloseHandle(handle);
+        void operator()(void* descriptor) const noexcept {
+            ::CloseHandle(descriptor);
         }
     };
     using port_lease = std::unique_ptr<void, close_lease>;
-    // The named object survives until the last handle closes, including when
+    // The named object survives until the last lease closes, including when
     // a process exits without running destructors.
     port_lease lease_;
 #endif
@@ -257,12 +257,12 @@ public:
 private:
 #if defined(_WIN32)
     struct close_lease final {
-        void operator()(void* handle) const noexcept {
-            ::CloseHandle(handle);
+        void operator()(void* descriptor) const noexcept {
+            ::CloseHandle(descriptor);
         }
     };
     using port_lease = std::unique_ptr<void, close_lease>;
-    // The named object survives until the last handle closes, including when
+    // The named object survives until the last lease closes, including when
     // a process exits without running destructors.
     port_lease lease_;
 #endif
@@ -835,7 +835,7 @@ public:
 };
 
 template <typename operation_type>
-[[nodiscard]] ruvia::task<std::optional<std::error_code>> failure_of(operation_type operation) {
+[[nodiscard]] inline ruvia::task<std::optional<std::error_code>> failure_of(operation_type operation) {
     try {
         (void)co_await std::move(operation);
     } catch (const ruvia::http_client_error& error) {

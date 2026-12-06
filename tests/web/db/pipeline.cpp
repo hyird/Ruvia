@@ -1842,10 +1842,10 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view text = " \xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\n\\x00 ";
     constexpr std::string_view json = "{ \"word\" : \"\xc3\xa9 e\\u0301 \\uD83D\\uDE00\" }";
-    constexpr std::string_view jsonb = "{\"word\": \"\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\"}";
+    static constexpr std::string_view jsonb = "{\"word\": \"\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\"}";
     constexpr std::string_view empty_json = "\"\"";
     constexpr std::string_view json_string = "\"caf\xc3\xa9 e\\u0301 \\uD83D\\uDE00 \\\"ok\\\"\"";
-    constexpr std::string_view jsonb_string = "\"caf\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80 \\\"ok\\\"\"";
+    static constexpr std::string_view jsonb_string = "\"caf\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80 \\\"ok\\\"\"";
     std::array<std::byte, 258> payload{std::byte{0x5c}, std::byte{0x78}};
     for (std::size_t index = 0; index < 256; ++index) {
         payload[index + 2] = static_cast<std::byte>(index);

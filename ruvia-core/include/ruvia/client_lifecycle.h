@@ -125,6 +125,7 @@ public:
                 std::terminate();
             }
         } catch (...) {
+            report_unhandled_failure("client_lifecycle::request_close", std::current_exception());
             if (phase_.load(std::memory_order_acquire) != client_phase::closed) {
                 std::terminate();
             }
@@ -238,6 +239,7 @@ private:
                 state->lifecycle_.finish_close(std::move(failure));
             }));
         } catch (...) {
+            report_unhandled_failure("client_lifecycle::start_close", std::current_exception());
             std::terminate();
         }
     }
@@ -292,10 +294,10 @@ private:
     std::exception_ptr close_failure_;
     std::atomic<client_phase> phase_;
     bool connecting_{};
-    // Unlink stop callback before invalidating cold operations and retiring.
-    event_loop_stop_registration stop_registration_;
-    // Last: invalidate cold operations before backend and allocator retirement.
+    // Destroy stop registration first to unlink callbacks before invalidating
+    // cold operations in operations_.
     ::ruvia::operation_scope operations_;
+    event_loop_stop_registration stop_registration_;
 };
 
 }  // namespace ruvia

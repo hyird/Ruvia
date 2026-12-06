@@ -11,6 +11,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_uri.h"
 
@@ -175,8 +176,8 @@ TEST(RuviaHttp, public_host_port_split_preserves_text_without_validating_compone
 
 TEST(RuviaHttp, authority_host_kinds_and_raw_ports_preserve_rfc_receiver_syntax) {
     struct authority_case final {
-        std::string_view text;
-        ruvia::http_host_kind kind;
+        std::string_view text_{};
+        ruvia::http_host_kind kind_{};
     };
     for (const auto& entry : std::array{
              authority_case{"example.test", ruvia::http_host_kind::reg_name},
@@ -185,9 +186,9 @@ TEST(RuviaHttp, authority_host_kinds_and_raw_ports_preserve_rfc_receiver_syntax)
              authority_case{"[2001:db8::1]", ruvia::http_host_kind::ipv6},
              authority_case{"[v1.a:b]", ruvia::http_host_kind::ipv_future}
          }) {
-        const auto parsed = ruvia::parse_http_authority(entry.text);
-        ASSERT_TRUE(parsed) << entry.text;
-        EXPECT_EQ(parsed->host_kind(), entry.kind);
+        const auto parsed = ruvia::parse_http_authority(entry.text_);
+        ASSERT_TRUE(parsed) << entry.text_;
+        EXPECT_EQ(parsed->host_kind(), entry.kind_);
     }
     constexpr std::string_view input = "[::1]:00443";
     const auto authority = ruvia::parse_http_authority(input);
@@ -298,4 +299,51 @@ TEST(RuviaHttp, full_url_proxy_preserve_utf8_allows_visible_ascii_and_valid_utf8
                                            23),
         proxy_options));
     EXPECT_FALSE(ruvia::parse_http_url("https://example.test/ok", ruvia::http_url_parse_options{.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}));
+}
+
+namespace {
+
+template <typename value_type>
+concept can_construct_port_number = std::is_constructible_v<ruvia::port_number, value_type>;
+
+template <typename value_type>
+concept can_try_from_port_number = requires(value_type value) { ruvia::port_number::try_from_value(value); };
+
+template <typename value_type>
+concept can_construct_content_length = std::is_constructible_v<ruvia::http_content_length, value_type>;
+
+template <typename value_type>
+concept can_try_from_content_length = requires(value_type value) { ruvia::http_content_length::try_from_value(value); };
+
+static_assert(can_try_from_port_number<std::uint16_t>);
+static_assert(can_try_from_port_number<int>);
+static_assert(!can_construct_port_number<bool>);
+static_assert(!can_try_from_port_number<bool>);
+static_assert(!can_construct_port_number<char>);
+static_assert(!can_try_from_port_number<char>);
+static_assert(!can_try_from_port_number<wchar_t>);
+static_assert(!can_try_from_port_number<char8_t>);
+static_assert(!can_try_from_port_number<char16_t>);
+static_assert(!can_try_from_port_number<char32_t>);
+
+static_assert(can_try_from_content_length<std::uint64_t>);
+static_assert(can_try_from_content_length<int>);
+static_assert(!can_construct_content_length<bool>);
+static_assert(!can_try_from_content_length<bool>);
+static_assert(!can_construct_content_length<char>);
+static_assert(!can_try_from_content_length<char>);
+static_assert(!can_try_from_content_length<wchar_t>);
+static_assert(!can_try_from_content_length<char8_t>);
+static_assert(!can_try_from_content_length<char16_t>);
+static_assert(!can_try_from_content_length<char32_t>);
+
+}  // namespace
+
+TEST(Ruvia, checked_integer_scalars_reject_out_of_domain_inputs) {
+    EXPECT_FALSE(ruvia::port_number::try_from_value(-1).has_value());
+    EXPECT_FALSE(ruvia::port_number::try_from_value(65536).has_value());
+    EXPECT_EQ(ruvia::port_number::try_from_value(0).value().value(), std::uint16_t{0});
+    EXPECT_EQ(ruvia::port_number::try_from_value(443).value().value(), std::uint16_t{443});
+    EXPECT_FALSE(ruvia::http_content_length::try_from_value(-1).has_value());
+    EXPECT_EQ(ruvia::http_content_length::try_from_value(std::uint64_t{42}).value().value(), std::uint64_t{42});
 }

@@ -32,14 +32,14 @@ TEST(RuviaHttp, ip_address_owns_network_order_bytes_and_endpoint_values) {
 
 TEST(RuviaHttp, ip_address_formats_rfc5952_and_round_trips) {
     struct example final {
-        std::string_view input;
-        std::string_view canonical;
+        std::string_view input_{};
+        std::string_view canonical_{};
     };
     for (const auto& entry : std::array{example{"0.0.0.0", "0.0.0.0"}, example{"255.255.255.255", "255.255.255.255"}, example{"0:0:0:0:0:0:0:0", "::"}, example{"0:0:0:0:0:0:0:1", "::1"}, example{"2001:0DB8:0000:0000:0001:0000:0000:0001", "2001:db8::1:0:0:1"}, example{"2001:db8:1:2:3:4:0:0", "2001:db8:1:2:3:4::"}, example{"2001:db8:0:1:2:3:4:5", "2001:db8:0:1:2:3:4:5"}, example{"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295"}, example{"::ffff:c000:201", "::ffff:192.0.2.1"}, example{"fe80::1%12", "fe80::1%12"}}) {
-        SCOPED_TRACE(entry.input);
-        const auto address = ruvia::ip_address::try_parse(entry.input);
+        SCOPED_TRACE(entry.input_);
+        const auto address = ruvia::ip_address::try_parse(entry.input_);
         ASSERT_TRUE(address.has_value());
-        EXPECT_EQ(address->to_string(), entry.canonical);
+        EXPECT_EQ(address->to_string(), entry.canonical_);
         EXPECT_EQ(ruvia::ip_address::try_parse(address->to_string()), address);
     }
 }
@@ -85,11 +85,11 @@ TEST(RuviaHttp, ip_address_classifies_native_and_mapped_addresses) {
     EXPECT_FALSE(mapped->ipv4_uint32());
     EXPECT_EQ(mapped->normalized_ipv4().ipv4_uint32(), v4->ipv4_uint32());
     struct classification final {
-        std::string_view text;
-        bool loopback;
-        bool multicast;
-        bool link_local;
-        bool public_unicast;
+        std::string_view text_{};
+        bool loopback_{};
+        bool multicast_{};
+        bool link_local_{};
+        bool public_unicast_{};
     };
     for (const auto& entry : std::array{
              classification{"127.255.255.255", true, false, false, false},
@@ -108,13 +108,13 @@ TEST(RuviaHttp, ip_address_classifies_native_and_mapped_addresses) {
              classification{"2001:4860:4860::8888", false, false, false, true},
              classification{"2001:4860::1%2", false, false, false, false}
          }) {
-        SCOPED_TRACE(entry.text);
-        const auto address = ruvia::ip_address::try_parse(entry.text);
+        SCOPED_TRACE(entry.text_);
+        const auto address = ruvia::ip_address::try_parse(entry.text_);
         ASSERT_TRUE(address);
-        EXPECT_EQ(address->is_loopback(), entry.loopback);
-        EXPECT_EQ(address->is_multicast(), entry.multicast);
-        EXPECT_EQ(address->is_link_local(), entry.link_local);
-        EXPECT_EQ(address->is_public_unicast(), entry.public_unicast);
+        EXPECT_EQ(address->is_loopback(), entry.loopback_);
+        EXPECT_EQ(address->is_multicast(), entry.multicast_);
+        EXPECT_EQ(address->is_link_local(), entry.link_local_);
+        EXPECT_EQ(address->is_public_unicast(), entry.public_unicast_);
     }
 }
 
@@ -135,10 +135,10 @@ TEST(RuviaHttp, ip_address_public_unicast_excludes_special_purpose_space) {
 
 TEST(RuviaHttp, ip_cidr_preserves_family_prefix_and_inclusive_endpoints) {
     struct block final {
-        std::string_view text;
-        std::string_view first;
-        std::string_view last;
-        unsigned bits;
+        std::string_view text_{};
+        std::string_view first_{};
+        std::string_view last_{};
+        unsigned bits_{};
     };
     for (const auto& entry : std::array{
              block{"0.0.0.0/0", "0.0.0.0", "255.255.255.255", 0},
@@ -153,13 +153,13 @@ TEST(RuviaHttp, ip_cidr_preserves_family_prefix_and_inclusive_endpoints) {
              block{"::1/128", "::1", "::1", 128},
              block{"::ffff:192.0.2.0/120", "::ffff:192.0.2.0", "::ffff:192.0.2.255", 120}
          }) {
-        SCOPED_TRACE(entry.text);
-        const auto cidr = ruvia::ip_cidr::try_parse(entry.text);
+        SCOPED_TRACE(entry.text_);
+        const auto cidr = ruvia::ip_cidr::try_parse(entry.text_);
         ASSERT_TRUE(cidr);
-        EXPECT_EQ(cidr->prefix_bits(), entry.bits);
-        EXPECT_EQ(cidr->network(), ruvia::ip_address::try_parse(entry.first));
-        EXPECT_EQ(cidr->first_address(), ruvia::ip_address::try_parse(entry.first));
-        EXPECT_EQ(cidr->last_address(), ruvia::ip_address::try_parse(entry.last));
+        EXPECT_EQ(cidr->prefix_bits(), entry.bits_);
+        EXPECT_EQ(cidr->network(), ruvia::ip_address::try_parse(entry.first_));
+        EXPECT_EQ(cidr->first_address(), ruvia::ip_address::try_parse(entry.first_));
+        EXPECT_EQ(cidr->last_address(), ruvia::ip_address::try_parse(entry.last_));
         EXPECT_TRUE(cidr->contains(cidr->first_address()));
         EXPECT_TRUE(cidr->contains(cidr->last_address()));
     }

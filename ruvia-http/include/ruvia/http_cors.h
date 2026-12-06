@@ -24,17 +24,17 @@ struct http_cors_policy_options final {
     bool allow_any_origin_{false};
     // Exact WHATWG serialized origins ("https://example.com", "null"), "*", or
     // suffix domain patterns starting with "." or "*." (e.g. ".example.com").
-    std::vector<std::string> allowed_origins_;
+    std::vector<std::string> allowed_origins_{};
     // Domain suffixes matched on a label boundary (".example.com", "example.com",
     // "*.example.com", or scheme-qualified "https://.example.com").
-    std::vector<std::string> allowed_origin_suffixes_;
+    std::vector<std::string> allowed_origin_suffixes_{};
     // Allowed preflight methods (e.g. "GET", "POST", "OPTIONS"). A "*" entry
     // selects any valid method token instead of a fixed response list.
-    std::vector<std::string> allowed_methods_;
+    std::vector<std::string> allowed_methods_{};
     // Allowed request header names, or "*" to reflect Access-Control-Request-Headers.
-    std::vector<std::string> allowed_headers_;
+    std::vector<std::string> allowed_headers_{};
     bool reflect_request_headers_{false};
-    std::vector<std::string> expose_headers_;
+    std::vector<std::string> expose_headers_{};
     // Requires explicit origins or suffixes; with any origin the policy
     // constructor throws std::invalid_argument.
     bool allow_credentials_{false};

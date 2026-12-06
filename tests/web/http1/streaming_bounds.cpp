@@ -28,7 +28,7 @@
 // inbound budget over WebSocket message reassembly. This executable owns its
 // application with a short scan interval and small inbound budgets.
 
-namespace {
+namespace streaming_bounds_tests {
 
 using namespace std::chrono_literals;
 
@@ -244,8 +244,6 @@ constexpr unsigned close_opcode = 0x8;
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
 }
 
-}  // namespace
-
 TEST(Ruvia, tunnel_idle_timeout_aborts_a_tunnel_without_traffic) {
     auto& io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server(io, streaming_bounds_config());
@@ -349,3 +347,5 @@ TEST(Ruvia, websocket_reassembly_counts_against_the_connection_inbound_budget) {
     client.close();
     server.finish();
 }
+
+}  // namespace streaming_bounds_tests

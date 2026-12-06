@@ -17,6 +17,7 @@
 #include "route_table.h"
 #include "ruvia/context.h"
 #include "ruvia/env.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/http_client.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
@@ -123,6 +124,7 @@ worker_capabilities::~worker_capabilities() {
 
 task<void> worker_capabilities::start() {
     worker_states_.initialize();
+    std::exception_ptr failure;
     try {
         for (auto& slot : extensions_) {
             if (!slot.registry_.empty()) {
@@ -130,9 +132,15 @@ task<void> worker_capabilities::start() {
             }
         }
     } catch (...) {
-        close_now();
-        worker_states_.shutdown();
-        throw;
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        try {
+            co_await stop();
+        } catch (...) {
+            report_unhandled_failure("worker capability teardown", std::current_exception());
+        }
+        std::rethrow_exception(failure);
     }
     co_return;
 }
@@ -146,6 +154,9 @@ void worker_capabilities::close_now() noexcept {
 
 task<void> worker_capabilities::stop() {
     close_now();
+    if (std::exchange(stopped_, true)) {
+        co_return;
+    }
     std::exception_ptr failure;
     try {
         co_await http_clients_.join();

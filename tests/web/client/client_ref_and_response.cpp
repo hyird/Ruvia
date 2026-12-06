@@ -40,7 +40,7 @@
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace client_ref_core_tests {
 
 template <typename callback_type>
 [[nodiscard]] bool throws_logic_error(callback_type&& callback) {
@@ -181,8 +181,6 @@ void exercise_legacy_http_peer(int version, ruvia::http_client_versions protocol
     EXPECT_EQ(failure_code, ruvia::make_error_code(ruvia::http_client_errc::tls_failed));
     EXPECT_TRUE(peer.request_.empty());
 }
-
-}  // namespace
 
 // RFC 8996 §2-3: a peer offering only TLS 1.0 or 1.1 never receives a request.
 TEST(Ruvia, http_client_rejects_tls10_and_tls11_without_request_bytes) {
@@ -463,6 +461,8 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
         std::rethrow_exception(peer_failure);
     }
 }
+
+}  // namespace client_ref_core_tests
 
 RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, ruvia::string, RUVIA_MIN_BYTES(5, "body too short")));
 RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, ruvia::string));
@@ -1540,6 +1540,7 @@ TEST(Ruvia, http_client_unconsumed_builders_outlive_shutdown_and_client_storage)
             co_await client.shutdown();
         }
         try {
+            using client_ref_core_tests::throws_logic_error;
             EXPECT_TRUE(throws_logic_error([&] {
                 (void)std::move(*request).send();
             }));

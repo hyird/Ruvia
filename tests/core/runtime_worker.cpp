@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
-#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -179,7 +178,7 @@ TEST(Ruvia, WorkerRootThrowingExtractionReleasesCompletedResult) {
 }
 
 struct root_assignment_result final {
-    explicit root_assignment_result(int value, std::function<void()>* on_retire = nullptr, std::unique_ptr<root_task<root_assignment_result>> child = {}) noexcept :
+    explicit root_assignment_result(int value, ruvia::move_only_function<void()>* on_retire = nullptr, std::unique_ptr<root_task<root_assignment_result>> child = {}) noexcept :
         value_(value),
         on_retire_(on_retire),
         child_(std::move(child)) {}
@@ -198,7 +197,7 @@ struct root_assignment_result final {
     }
 
     int value_;
-    std::function<void()>* on_retire_;
+    ruvia::move_only_function<void()>* on_retire_;
     std::unique_ptr<root_task<root_assignment_result>> child_;
 };
 
@@ -210,7 +209,7 @@ task<root_assignment_result> make_root_assignment_result(root_assignment_result 
 }
 
 TEST(Ruvia, WorkerRootMoveAssignmentCapturesSourceBeforeRetiringOldResult) {
-    std::function<void()> retirement;
+    ruvia::move_only_function<void()> retirement;
     event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
     auto source = loop.submit(make_root_assignment_result(root_assignment_result(42))).take_value();
@@ -238,7 +237,7 @@ TEST(Ruvia, WorkerRootMoveAssignmentCapturesSourceBeforeRetiringOldResult) {
 TEST(Ruvia, WorkerRootMoveAssignmentCanTakeSourceOwnedByOldResult) {
     for (const bool fail : {false, true}) {
         SCOPED_TRACE(fail);
-        std::function<void()> retirement;
+        ruvia::move_only_function<void()> retirement;
         event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
         const auto loop = loops.loop(0);
         auto child = std::make_unique<root_task<root_assignment_result>>(loop.submit(make_root_assignment_result(root_assignment_result(42), fail)).take_value());
@@ -330,7 +329,7 @@ TEST(Ruvia, WorkerPoolDrainsStartedRootResumptionAfterAdmissionCloses) {
     EXPECT_EQ(std::move(root).take_value(), 42);
 }
 
-task<root_assignment_result> signal_root_result(worker_signal& signal, bool& started, std::function<void()>& retirement) {
+task<root_assignment_result> signal_root_result(worker_signal& signal, bool& started, ruvia::move_only_function<void()>& retirement) {
     started = true;
     co_await signal.wait();
     EXPECT_TRUE(signal.worker().is_current());
@@ -353,7 +352,7 @@ TEST(Ruvia, WorkerAttachmentRetiresAbandonedRootResultBeforeClosingCleanupAdmiss
     event_loop_attachment attachment(context, {.blocking_pool_ = nullptr, .failure_ = receive_failure});
     const auto loop = attachment.loop();
     worker_signal signal(loop.worker());
-    std::function<void()> retirement = [&] {
+    ruvia::move_only_function<void()> retirement = [&] {
         EXPECT_TRUE(loop.worker().is_current());
         ++retirements;
         const bool scheduled = loop.defer_cleanup([&] {
@@ -3081,10 +3080,10 @@ TEST(Ruvia, WorkerAttachmentCanReattachBeforePreviousRunReturns) {
         EXPECT_EQ(ruvia::worker_ref::current().id(), replacement_worker.id());
 
         bool scheduled = false;
-        EXPECT_NO_THROW(scheduled = timer.schedule(replacement_worker, std::chrono::steady_clock::now(), [&](ruvia::worker_timer_status status) {
+        scheduled = timer.schedule(replacement_worker, std::chrono::steady_clock::now(), [&](ruvia::worker_timer_status status) {
             timer_expired = status == ruvia::worker_timer_status::expired;
             replacement->request_stop();
-        }));
+        });
         if (!scheduled) {
             replacement->request_stop();
         }

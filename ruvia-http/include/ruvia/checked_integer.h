@@ -4,8 +4,14 @@
 #include <concepts>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ruvia {
+
+namespace detail {
+template <typename integer_type>
+concept standard_integer = std::integral<integer_type> && !std::same_as<std::remove_cv_t<integer_type>, bool> && !std::same_as<std::remove_cv_t<integer_type>, char> && !std::same_as<std::remove_cv_t<integer_type>, wchar_t> && !std::same_as<std::remove_cv_t<integer_type>, char8_t> && !std::same_as<std::remove_cv_t<integer_type>, char16_t> && !std::same_as<std::remove_cv_t<integer_type>, char32_t>;
+}  // namespace detail
 
 // The single checked-integer mechanism behind this library's strong integer
 // types (port_number, http_status_code, websocket_close_code, ...). A boundary
@@ -15,7 +21,7 @@ namespace ruvia {
 // value() only at a native or formatting boundary.
 //
 // policy_type states the accepted values and the conversion contract:
-//   template <std::integral integer_type>
+//   template <detail::standard_integer integer_type>
 //   static constexpr bool is_valid_value(integer_type value) noexcept;
 //   static constexpr const char* invalid_value_message;  // thrown by the constructor
 //   static constexpr bool implicit_conversion;           // integer -> type without a cast
@@ -36,17 +42,17 @@ public:
         value_(policy_type::default_value) {}
 
     // Local strict entry: a rejected value throws std::invalid_argument.
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     explicit(!policy_type::implicit_conversion) constexpr checked_integer(integer_type value) :
         value_(policy_type::is_valid_value(value) ? static_cast<representation_type>(value) : throw std::invalid_argument(policy_type::invalid_value_message)) {}
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
         return policy_type::is_valid_value(value);
     }
 
     // Wire-tolerant entry: a rejected value is std::nullopt.
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr std::optional<derived_type> try_from_value(integer_type value) noexcept {
         if (!policy_type::is_valid_value(value)) {
             return std::nullopt;

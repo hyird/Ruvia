@@ -1,31 +1,27 @@
 #include <gtest/gtest.h>
 
-#include <initializer_list>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <type_traits>
-#include <utility>
-#include <vector>
-
-#include "http_server_fixture.h"
-#include "ruvia/http_header.h"
-using ruvia::http_header_view;
-
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
 #include <iterator>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <asio.hpp>
 #include <asio/io_context.hpp>
 
+#include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
@@ -41,7 +37,11 @@ using ruvia::http_header_view;
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace context_request_lookups_tests {
+
+using ruvia::default_error_code;
+using ruvia::http_error;
+using ruvia::http_header_view;
 
 template <typename offer_type>
 concept negotiates_braced_offer = requires(const ruvia::context_request& request, offer_type&& offer) {
@@ -82,8 +82,6 @@ std::optional<std::string_view> negotiate_encoding(std::initializer_list<http_he
     });
     return chosen;
 }
-
-}  // namespace
 
 TEST(Ruvia, context_negotiate_borrows_the_selected_offer_after_dispatch) {
     const std::string selected_offer = "application/problem+json";
@@ -1292,13 +1290,6 @@ TEST(Ruvia, readiness_response_rejects_invalid_state) {
     });
 }
 
-namespace {
-
-using ruvia::default_error_code;
-using ruvia::http_error;
-
-}  // namespace
-
 TEST(Ruvia, default_error_code_mapping) {
     EXPECT_EQ(default_error_code(ruvia::http_status::bad_request), std::string_view("bad_request"));
     EXPECT_EQ(default_error_code(ruvia::http_status::not_found), std::string_view("not_found"));
@@ -1362,6 +1353,8 @@ TEST(Ruvia, web_exception_types_are_nothrow_copyable_and_movable) {
     EXPECT_STREQ(copied.what(), "invalid input");
 }
 
+}  // namespace context_request_lookups_tests
+
 namespace final_response_commit_test {
 
 class invalid_final_response_routes final {
@@ -1376,6 +1369,8 @@ class invalid_final_response_routes final {
 };
 
 }  // namespace final_response_commit_test
+
+namespace context_request_lookups_tests {
 
 TEST(Ruvia, server_answers_an_uncommittable_route_response_with_a_closing_error) {
     auto& io = ruvia::test::new_test_io_context();
@@ -1453,3 +1448,5 @@ TEST(Ruvia, context_request_header_fields_work_with_conditional_request_evaluati
     });
     EXPECT_EQ(response.status(), ruvia::http_status::ok);
 }
+
+}  // namespace context_request_lookups_tests

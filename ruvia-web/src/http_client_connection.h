@@ -52,6 +52,7 @@ public:
             signal_(worker_value),
             state_(&state_value) {}
         http2_stream(worker_ref&&, http_client_response_state&) = delete;
+        http2_stream(const worker_ref&&, http_client_response_state&) = delete;
 
         worker_signal signal_;
         http_client_response_state* state_;

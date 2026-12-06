@@ -73,6 +73,11 @@ private:
 
 class http_transfer_encoding_value final {
 public:
+    http_transfer_encoding_value(const http_transfer_encoding_value&) = default;
+    http_transfer_encoding_value(http_transfer_encoding_value&&) noexcept = default;
+    http_transfer_encoding_value& operator=(const http_transfer_encoding_value&) = delete;
+    http_transfer_encoding_value& operator=(http_transfer_encoding_value&&) = delete;
+
     [[nodiscard]] const http_non_chunked_transfer_encoding* non_chunked() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_non_chunked_transfer_encoding>(&value_);
     }

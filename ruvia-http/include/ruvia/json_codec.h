@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -164,6 +165,15 @@ constexpr void append_json_escape(output_type& output, unsigned char byte) {
 // each maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
 template <typename string_t_type>
 inline void append_json_string(string_t_type& output, std::string_view value) {
+    if constexpr (std::same_as<string_t_type, std::string>) {
+        if (!output.empty() && !value.empty() && !std::less<const char*>{}(value.data(), output.data()) && std::less_equal<const char*>{}(value.data(), output.data() + output.size())) {
+            std::string staged;
+            staged.reserve(value.size() + 2);
+            append_json_string(staged, value);
+            output.append(staged);
+            return;
+        }
+    }
     constexpr std::string_view replacement_character = "\xEF\xBF\xBD";
     output.push_back('"');
     std::size_t chunk_begin = 0;

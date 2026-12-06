@@ -30,7 +30,7 @@ struct http_field_definition final {
 
 // One spelling authority for both directions. Length-indexed ranges keep
 // classification bounded to the names of the same size without allocation.
-constexpr http_field_definition http_field_definitions[] = {
+constexpr auto http_field_definitions = std::to_array<http_field_definition>({
     {"te", http_field_kind::te, 0},
     {"date", http_field_kind::other, response_header_date},
     {"etag", http_field_kind::other, response_header_etag},
@@ -82,7 +82,7 @@ constexpr http_field_definition http_field_definitions[] = {
     {"access-control-request-method", http_field_kind::access_control_request_method, 0},
     {"access-control-request-headers", http_field_kind::access_control_request_headers, 0},
     {"access-control-allow-credentials", http_field_kind::other, response_header_access_control_allow_credentials},
-};
+});
 
 static_assert([] {
     for (std::size_t i = 1; i < std::size(http_field_definitions); ++i) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <exception>
@@ -70,7 +71,7 @@ public:
             }
         }
         if constexpr (detail::move_only_function_fits_inline<stored_type>) {
-            object_ = ::new (storage_) stored_type(std::forward<fn_type>(fn));
+            object_ = ::new (storage_.data()) stored_type(std::forward<fn_type>(fn));
             operations_ = &inline_operations<stored_type>;
         } else {
             object_ = new stored_type(std::forward<fn_type>(fn));
@@ -190,11 +191,11 @@ private:
         if (operations_value == nullptr) {
             return;
         }
-        object_ = operations_value->move_ ? operations_value->move_(object_value, storage_) : object_value;
+        object_ = operations_value->move_ ? operations_value->move_(object_value, storage_.data()) : object_value;
         operations_ = operations_value;
     }
 
-    alignas(detail::move_only_function_inline_alignment) std::byte storage_[detail::move_only_function_inline_size];
+    alignas(detail::move_only_function_inline_alignment) std::array<std::byte, detail::move_only_function_inline_size> storage_;
     void* object_{nullptr};
     const operations* operations_{nullptr};
 };

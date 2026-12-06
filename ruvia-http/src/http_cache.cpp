@@ -288,173 +288,179 @@ bool cache_control::has_no_cache_field(std::string_view field_name) const noexce
     return !is_unqualified_no_cache() && no_cache_fields_.contains(field_name);
 }
 
-template <typename input_type>
-std::optional<cache_control> parse_targeted_cache_control_from_input(input_type input) {
-    http_structured_parser<input_type> parser{std::move(input)};
-    parser.ows();
-    if (parser.empty()) {
-        return std::nullopt;
-    }
-    cache_control result;
-    bool saw_member = false;
-    while (!parser.empty()) {
-        const auto key = parser.key();
-        if (key.empty()) {
+namespace detail {
+
+struct targeted_cache_control_access final {
+    template <typename input_type>
+    [[nodiscard]] static std::optional<cache_control> parse(input_type input) {
+        http_structured_parser<input_type> parser{std::move(input)};
+        parser.ows();
+        if (parser.empty()) {
             return std::nullopt;
         }
-        saw_member = true;
-        http_structured_item item{
-            .kind_ = http_structured_item::kind_type::boolean,
-            .boolean_ = true,
-        };
-        if (parser.consume('=')) {
-            item = {};
-            const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.input_.peek() != ':' && parser.input_.peek() != '%';
-            if (!parser.member(item, retain_text)) {
+        cache_control result;
+        bool saw_member = false;
+        while (!parser.empty()) {
+            const auto key = parser.key();
+            if (key.empty()) {
                 return std::nullopt;
             }
-        } else if (!parser.parameters()) {
-            return std::nullopt;
-        }
+            saw_member = true;
+            http_structured_item item{
+                .kind_ = http_structured_item::kind_type::boolean,
+                .boolean_ = true,
+            };
+            if (parser.consume('=')) {
+                item = {};
+                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.input_.peek() != ':' && parser.input_.peek() != '%';
+                if (!parser.member(item, retain_text)) {
+                    return std::nullopt;
+                }
+            } else if (!parser.parameters()) {
+                return std::nullopt;
+            }
 
-        const auto apply_bool_directive = [&](cache_control_directive dir) noexcept {
-            if (item.kind_ == http_structured_item::kind_type::boolean) {
-                if (item.boolean_) {
-                    result.set(dir);
+            const auto apply_bool_directive = [&](cache_control_directive dir) noexcept {
+                if (item.kind_ == http_structured_item::kind_type::boolean) {
+                    if (item.boolean_) {
+                        result.set(dir);
+                    } else {
+                        result.clear_directive(dir);
+                    }
                 } else {
                     result.clear_directive(dir);
                 }
-            } else {
-                result.clear_directive(dir);
-            }
-        };
-        const auto apply_delta_directive = [&](std::optional<std::uint64_t>& target) noexcept {
-            if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
-                target = static_cast<std::uint64_t>(item.integer_);
-            } else {
-                target.reset();
-            }
-        };
-        const auto apply_qualified_directive = [&](cache_control_directive flag_dir, cache_control_directive unqual_dir, cache_control::nominated_field_set& fields) noexcept {
-            if (item.kind_ == http_structured_item::kind_type::boolean) {
-                fields.clear();
-                if (item.boolean_) {
-                    result.set(flag_dir);
-                    result.set(unqual_dir);
+            };
+            const auto apply_delta_directive = [&](std::optional<std::uint64_t>& target) noexcept {
+                if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
+                    target = static_cast<std::uint64_t>(item.integer_);
                 } else {
+                    target.reset();
+                }
+            };
+            const auto apply_qualified_directive = [&](cache_control_directive flag_dir, cache_control_directive unqual_dir, cache_control::nominated_field_set& fields) noexcept {
+                if (item.kind_ == http_structured_item::kind_type::boolean) {
+                    fields.clear();
+                    if (item.boolean_) {
+                        result.set(flag_dir);
+                        result.set(unqual_dir);
+                    } else {
+                        result.clear_directive(flag_dir);
+                        result.clear_directive(unqual_dir);
+                    }
+                } else if (item.kind_ == http_structured_item::kind_type::string || item.kind_ == http_structured_item::kind_type::token) {
+                    fields.clear();
+                    result.clear_directive(unqual_dir);
+                    result.set(flag_dir);
+                    std::array<char, 256> unescaped{};
+                    std::string_view list_text = item.text();
+                    if (item.kind_ == http_structured_item::kind_type::string && item.has_escapes_) {
+                        std::size_t out_len = 0;
+                        for (std::size_t i = 0; i < item.text().size(); ++i) {
+                            if (item.text()[i] == '\\' && i + 1U < item.text().size()) {
+                                ++i;
+                            }
+                            if (out_len >= unescaped.size()) {
+                                result.set(unqual_dir);
+                                fields.clear();
+                                return;
+                            }
+                            unescaped[out_len++] = item.text()[i];
+                        }
+                        list_text = std::string_view(unescaped.data(), out_len);
+                    }
+                    http_field_name_list names(list_text);
+                    bool saw_name = false;
+                    bool ok = true;
+                    while (const auto field_name = names.next()) {
+                        saw_name = true;
+                        if (!fields.add_lowercase(*field_name)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!saw_name || !names.valid() || !ok) {
+                        result.set(unqual_dir);
+                        fields.clear();
+                    }
+                } else {
+                    fields.clear();
                     result.clear_directive(flag_dir);
                     result.clear_directive(unqual_dir);
                 }
-            } else if (item.kind_ == http_structured_item::kind_type::string || item.kind_ == http_structured_item::kind_type::token) {
-                fields.clear();
-                result.clear_directive(unqual_dir);
-                result.set(flag_dir);
-                std::array<char, 256> unescaped{};
-                std::string_view list_text = item.text();
-                if (item.kind_ == http_structured_item::kind_type::string && item.has_escapes_) {
-                    std::size_t out_len = 0;
-                    for (std::size_t i = 0; i < item.text().size(); ++i) {
-                        if (item.text()[i] == '\\' && i + 1U < item.text().size()) {
-                            ++i;
-                        }
-                        if (out_len >= unescaped.size()) {
-                            result.set(unqual_dir);
-                            fields.clear();
-                            return;
-                        }
-                        unescaped[out_len++] = item.text()[i];
-                    }
-                    list_text = std::string_view(unescaped.data(), out_len);
-                }
-                http_field_name_list names(list_text);
-                bool saw_name = false;
-                bool ok = true;
-                while (const auto field_name = names.next()) {
-                    saw_name = true;
-                    if (!fields.add_lowercase(*field_name)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!saw_name || !names.valid() || !ok) {
-                    result.set(unqual_dir);
-                    fields.clear();
-                }
-            } else {
-                fields.clear();
-                result.clear_directive(flag_dir);
-                result.clear_directive(unqual_dir);
-            }
-        };
+            };
 
-        if (key == "no-store") {
-            apply_bool_directive(cache_control_directive::no_store);
-        } else if (key == "no-transform") {
-            apply_bool_directive(cache_control_directive::no_transform);
-        } else if (key == "must-revalidate") {
-            apply_bool_directive(cache_control_directive::must_revalidate);
-        } else if (key == "proxy-revalidate") {
-            apply_bool_directive(cache_control_directive::proxy_revalidate);
-        } else if (key == "public") {
-            apply_bool_directive(cache_control_directive::public_);
-        } else if (key == "immutable") {
-            apply_bool_directive(cache_control_directive::immutable);
-        } else if (key == "only-if-cached") {
-            apply_bool_directive(cache_control_directive::only_if_cached);
-        } else if (key == "private") {
-            apply_qualified_directive(cache_control_directive::private_, cache_control_directive::private_unqualified, result.private_fields_);
-        } else if (key == "no-cache") {
-            apply_qualified_directive(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, result.no_cache_fields_);
-        } else if (key == "max-age") {
-            apply_delta_directive(result.max_age_);
-        } else if (key == "s-maxage") {
-            apply_delta_directive(result.s_max_age_);
-        } else if (key == "stale-while-revalidate") {
-            apply_delta_directive(result.stale_while_revalidate_);
-        } else if (key == "stale-if-error") {
-            apply_delta_directive(result.stale_if_error_);
-        } else if (key == "min-fresh") {
-            apply_delta_directive(result.min_fresh_);
-        } else if (key == "max-stale") {
-            if (item.kind_ == http_structured_item::kind_type::boolean && item.boolean_) {
-                result.set(cache_control_directive::max_stale_any);
-                result.max_stale_.reset();
-            } else if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
-                result.clear_directive(cache_control_directive::max_stale_any);
-                result.max_stale_ = static_cast<std::uint64_t>(item.integer_);
-            } else {
-                result.clear_directive(cache_control_directive::max_stale_any);
-                result.max_stale_.reset();
+            if (key == "no-store") {
+                apply_bool_directive(cache_control_directive::no_store);
+            } else if (key == "no-transform") {
+                apply_bool_directive(cache_control_directive::no_transform);
+            } else if (key == "must-revalidate") {
+                apply_bool_directive(cache_control_directive::must_revalidate);
+            } else if (key == "proxy-revalidate") {
+                apply_bool_directive(cache_control_directive::proxy_revalidate);
+            } else if (key == "public") {
+                apply_bool_directive(cache_control_directive::public_);
+            } else if (key == "immutable") {
+                apply_bool_directive(cache_control_directive::immutable);
+            } else if (key == "only-if-cached") {
+                apply_bool_directive(cache_control_directive::only_if_cached);
+            } else if (key == "private") {
+                apply_qualified_directive(cache_control_directive::private_, cache_control_directive::private_unqualified, result.private_fields_);
+            } else if (key == "no-cache") {
+                apply_qualified_directive(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, result.no_cache_fields_);
+            } else if (key == "max-age") {
+                apply_delta_directive(result.max_age_);
+            } else if (key == "s-maxage") {
+                apply_delta_directive(result.s_max_age_);
+            } else if (key == "stale-while-revalidate") {
+                apply_delta_directive(result.stale_while_revalidate_);
+            } else if (key == "stale-if-error") {
+                apply_delta_directive(result.stale_if_error_);
+            } else if (key == "min-fresh") {
+                apply_delta_directive(result.min_fresh_);
+            } else if (key == "max-stale") {
+                if (item.kind_ == http_structured_item::kind_type::boolean && item.boolean_) {
+                    result.set(cache_control_directive::max_stale_any);
+                    result.max_stale_.reset();
+                } else if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
+                    result.clear_directive(cache_control_directive::max_stale_any);
+                    result.max_stale_ = static_cast<std::uint64_t>(item.integer_);
+                } else {
+                    result.clear_directive(cache_control_directive::max_stale_any);
+                    result.max_stale_.reset();
+                }
+            }
+
+            parser.ows();
+            if (parser.empty()) {
+                break;
+            }
+            if (!parser.consume(',')) {
+                return std::nullopt;
+            }
+            parser.ows();
+            if (parser.empty()) {
+                return std::nullopt;
             }
         }
+        if (!saw_member) {
+            return std::nullopt;
+        }
+        return result;
+    }
+};
 
-        parser.ows();
-        if (parser.empty()) {
-            break;
-        }
-        if (!parser.consume(',')) {
-            return std::nullopt;
-        }
-        parser.ows();
-        if (parser.empty()) {
-            return std::nullopt;
-        }
-    }
-    if (!saw_member) {
-        return std::nullopt;
-    }
-    return result;
-}
+}  // namespace detail
 
 std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept {
-    return parse_targeted_cache_control_from_input(http_structured_text_input{value});
+    return detail::targeted_cache_control_access::parse(http_structured_text_input{value});
 }
 
 std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name) {
     if (header_name.empty()) {
         return std::nullopt;
     }
-    return parse_targeted_cache_control_from_input(http_structured_header_input{headers.begin(), headers.end(), header_name});
+    return detail::targeted_cache_control_access::parse(http_structured_header_input{headers.begin(), headers.end(), header_name});
 }
 
 targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers) {
@@ -1185,12 +1191,6 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
         struct owned_304_line final {
             http_header header_;
             bool repeated_{false};
-            [[nodiscard]] std::string_view name_() const& noexcept {
-                return header_.name();
-            }
-            [[nodiscard]] std::string_view value_() const& noexcept {
-                return header_.value();
-            }
         };
         std::vector<owned_304_line> owned_lines;
         owned_lines.reserve(planned.size());

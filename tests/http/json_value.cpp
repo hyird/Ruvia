@@ -179,4 +179,13 @@ TEST(Ruvia, json_value_parse_enforces_representation_byte_quota) {
     const auto bounded = ruvia::json_value::parse(std::string(wire), {.max_representation_bytes_ = sizeof(ruvia::json_value) + wire.size() + 64U});
     ASSERT_TRUE(bounded.has_value());
     EXPECT_EQ(bounded.value().view(), wire);
+
+    constexpr std::string_view object_wire = R"({"key":"value","list":[1,2,3]})";
+    EXPECT_FALSE(ruvia::json_object::parse(std::string(object_wire) + "   ", {.max_representation_bytes_ = 0}).has_value());
+    EXPECT_FALSE(ruvia::json_object::parse(std::string(object_wire) + "   ", {.max_representation_bytes_ = object_wire.size()}).has_value());
+    const auto bounded_object = ruvia::json_object::parse(std::string(object_wire) + "   ", {.max_representation_bytes_ = 4096U});
+    ASSERT_TRUE(bounded_object.has_value());
+    const auto key_value = bounded_object.value().get<ruvia::string>("key").take_value();
+    ASSERT_TRUE(key_value.has_value());
+    EXPECT_EQ(key_value->view(), std::string_view("value"));
 }

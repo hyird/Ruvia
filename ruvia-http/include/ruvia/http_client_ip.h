@@ -28,7 +28,7 @@ struct http_forwarded_header_spec final {
         kind_(kind) {}
 
     http_forwarded_header_spec(const char* name, http_forwarded_header_kind kind = http_forwarded_header_kind::auto_detect) :
-        http_forwarded_header_spec(std::string_view(name), kind) {}
+        http_forwarded_header_spec(name != nullptr ? std::string_view(name) : std::string_view{}, kind) {}
 
     http_forwarded_header_spec(const std::string& name, http_forwarded_header_kind kind = http_forwarded_header_kind::auto_detect) :
         name_(name),

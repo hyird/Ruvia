@@ -60,7 +60,7 @@ static_assert(!ruvia::parse_integer<int>(std::string_view("1\0", 2)));
 
 namespace {
 
-struct overloaded_field_predicate {
+struct overloaded_field_predicate final {
     template <typename argument_type>
     bool operator()(argument_type&) & {
         throw std::runtime_error("mutable member");
@@ -72,7 +72,7 @@ struct overloaded_field_predicate {
 };
 
 template <bool can_throw>
-struct field_predicate_result {
+struct field_predicate_result final {
     bool accepted_;
     explicit operator bool() const noexcept(!can_throw) {
         if constexpr (can_throw) {
@@ -353,10 +353,10 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
 
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_integer_decimal_and_date_boundaries) {
     using kind = ruvia::http_structured_item::kind_type;
-    struct number_vector {
-        std::string_view wire;
-        kind type;
-        std::int64_t value;
+    struct number_vector final {
+        std::string_view wire_{};
+        kind type_{};
+        std::int64_t value_{};
     };
     constexpr number_vector vectors[]{
         {"-999999999999999", kind::integer, -999999999999999},

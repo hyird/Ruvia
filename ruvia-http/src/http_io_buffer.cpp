@@ -81,13 +81,16 @@ void http_io_buffer::append(std::string_view bytes) {
         return;
     }
 
-    const auto source = reinterpret_cast<std::uintptr_t>(bytes.data());
-    const auto window = reinterpret_cast<std::uintptr_t>(data());
     const auto live = size();
-    const auto offset = source - window;
-    if (source >= window && offset <= live && bytes.size() <= live - offset) {
-        // Compaction preserves the readable bytes at the same relative offset.
-        bytes = std::string_view(storage_ + offset, bytes.size());
+    if (detail::address_within_closed_range(bytes.data(), data(), live)) {
+        const auto offset = static_cast<std::size_t>(bytes.data() - data());
+        if (bytes.size() <= live - offset) {
+            // Compaction preserves the readable bytes at the same relative offset.
+            bytes = std::string_view(storage_ + offset, bytes.size());
+        } else if (detail::http_text_overlaps(bytes, std::string_view(storage_, capacity_))) {
+            reallocate(capacity, bytes);
+            return;
+        }
     } else if (detail::http_text_overlaps(bytes, std::string_view(storage_, capacity_))) {
         // Compaction could overwrite an aliased source outside the window.
         reallocate(capacity, bytes);

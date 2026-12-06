@@ -37,8 +37,8 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
-namespace {
-struct tunnel_observation {
+namespace client_tunnel_stream_tests {
+struct tunnel_observation final {
     std::mutex mutex_;
     std::string bytes_{};
     std::atomic<bool> finish_first_{};
@@ -98,7 +98,6 @@ ruvia::task<void> client_tunnel_routes::echo(ruvia::context& c) {
     observation_value.eof_ = true;
     co_await tunnel.finish();
 }
-}  // namespace
 TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblings) {
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
@@ -213,7 +212,6 @@ TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblin
     }
 }
 
-namespace {
 ruvia::task<void> client_tunnel_routes::capsules(ruvia::context& c) {
     auto stream = c.tunnel().capsules();
     while (auto capsule = co_await stream.read()) {
@@ -246,7 +244,6 @@ ruvia::task<void> client_tunnel_routes::no_datagrams(ruvia::context& c) {
     co_await tunnel.write(rejected == 3 ? std::string_view("rejected") : std::string_view("accepted"));
     co_await tunnel.finish();
 }
-}  // namespace
 TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_after_shutdown) {
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
@@ -711,7 +708,9 @@ TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected
     EXPECT_EQ(second_conn_rst_code, std::uint32_t{0});
 }
 
-namespace {
+}  // namespace client_tunnel_stream_tests
+
+namespace client_tunnel_budget_tests {
 struct held_tunnel_read final {
     std::size_t bytes_{};
     bool limited_{};
@@ -915,7 +914,6 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
     attachment.run();
     std::move(root).take_value();
 }
-}  // namespace
 
 TEST(Ruvia, http2_tunnel_held_read_views_count_against_connection_inbound_budget) {
     exercise_http2_held_tunnel_budget(false);
@@ -924,3 +922,5 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_connection_inbound_budget
 TEST(Ruvia, http2_tunnel_held_read_views_count_against_worker_inbound_budget) {
     exercise_http2_held_tunnel_budget(true);
 }
+
+}  // namespace client_tunnel_budget_tests

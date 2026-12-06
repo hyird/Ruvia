@@ -215,9 +215,6 @@ private:
 }
 
 }  // namespace http2_liveness_test
-using namespace http2_liveness_test;
-
-using namespace ruvia::http_client_test;
 
 namespace ruvia::http_client_test::http_client_pool_test {
 namespace session_pool_test {
@@ -398,6 +395,11 @@ using tcp_origin_connection = http2_origin_connection<asio::ip::tcp::socket>;
 }  // namespace session_pool_test
 using namespace session_pool_test;
 }  // namespace ruvia::http_client_test::http_client_pool_test
+
+namespace http2_client_session_tests {
+
+using namespace http2_liveness_test;
+using namespace ruvia::http_client_test;
 
 TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
     auto& io = ruvia::test::new_test_io_context();
@@ -1005,6 +1007,8 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
     });
 }
 
+}  // namespace http2_client_session_tests
+
 namespace ruvia::http_client_test::http_client_pool_test {
 
 void expect_continue_upload(bool accept_upload) {
@@ -1107,6 +1111,8 @@ void expect_continue_upload(bool accept_upload) {
 }
 
 }  // namespace ruvia::http_client_test::http_client_pool_test
+
+namespace http2_client_session_tests {
 
 TEST(Ruvia, http2_client_releases_streaming_upload_on_100_after_early_hints) {
     http_client_pool_test::expect_continue_upload(true);
@@ -1920,3 +1926,5 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
     SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
     EXPECT_TRUE(offered_h2 == std::vector<bool>({true, false}));
 }
+
+}  // namespace http2_client_session_tests

@@ -294,7 +294,7 @@ inline http_response_coding_selection http_response_coding_selection::from_quali
 }
 
 constexpr http_response_coding_selection http_response_coding_selection::rank(scores_type scores, http_response_coding_candidates candidates, bool explicit_identity) noexcept {
-    constexpr http_content_coding preference[] = {
+    constexpr std::array<http_content_coding, 5> preference{
         http_content_coding::brotli,
         http_content_coding::zstd,
         http_content_coding::gzip,

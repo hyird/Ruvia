@@ -1,12 +1,17 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
@@ -15,17 +20,13 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http_client_response_head.h"
-#include "ruvia/http_request_head_view.h"
-using namespace ruvia::test;
-
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <optional>
-#include <vector>
-
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_request_head_view.h"
+
+namespace client_response_tests {
+
+using namespace ruvia::test;
 
 namespace {
 
@@ -661,11 +662,7 @@ TEST(Ruvia, response_body_decode_preserves_incomplete_eof_after_output) {
     EXPECT_EQ(replay.consumed_bytes(), std::size_t{0});
 }
 
-using namespace ruvia::test;
-
 // HTTP/1 client responses: what the head says about the body.
-
-namespace {}  // namespace
 
 TEST(Ruvia, http_client_response_plan_alternatives_are_exclusive) {
     const ruvia::http_header_view upgrade_headers[] = {
@@ -1286,8 +1283,6 @@ TEST(Ruvia, http_client_head_method_is_case_sensitive) {
     EXPECT_TRUE(has_framing(lowercase.plan(), ruvia::http1_framing_kind::close_delimited));
 }
 
-using namespace ruvia::test;
-
 // HTTP/1 client responses: the exchange around it: interim responses, Expect, upgrades and tunnels.
 
 TEST(Ruvia, http_client_informational_chain_preserves_final_head_metadata_and_next_response) {
@@ -1894,8 +1889,6 @@ TEST(Ruvia, http1_client_exchange_state_owns_every_long_lived_response_fact) {
     EXPECT_TRUE(upgrade_result.get_if<http1_parsed_client_response_head>()->plan().protocol_upgrade());
 }
 
-using namespace ruvia::test;
-
 // HTTP/1 client responses: Content-Encoding and decoding the body.
 
 // RFC 9110 sections 8.4, 14.1.2 and 15.3.7: byte ranges address the
@@ -1972,8 +1965,6 @@ TEST(Ruvia, http_client_coding_metadata_preserves_framing_without_decoder_fallba
     }
 }
 
-using namespace ruvia::test;
-
 // HTTP/1 client responses: reading a response head off the wire.
 
 namespace {
@@ -2040,3 +2031,5 @@ TEST(Ruvia, http_client_upgrade_after_many_response_fields_validates_offered_pro
         EXPECT_TRUE(failure->error() == http1_client_response_parse_error::invalid_protocol_switch);
     }
 }
+
+}  // namespace client_response_tests

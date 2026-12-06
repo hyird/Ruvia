@@ -532,6 +532,11 @@ TEST(Ruvia, target_origin_decision_follows_scheme_transport_and_gateway_trust) {
     EXPECT_TRUE(decide("GET", "/x", "a.example", cleartext).action() == http_target_origin_action::accept);
     EXPECT_TRUE(decide("GET", "http://a.example/x", "x", secured).action() == http_target_origin_action::accept);
     EXPECT_TRUE(decide("CONNECT", "a.example:443", "a.example:443", secured).action() == http_target_origin_action::accept);
+
+    const auto ftp_request = ruvia::make_http_request({.method_ = "GET", .target_ = "/x", .protocol_version_ = ruvia::http_protocol_version::http2, .scheme_ = "ftp", .authority_ = "a.example"}).value();
+    EXPECT_TRUE(ruvia::plan_http_target_origin(ftp_request, cleartext).action() == http_target_origin_action::misdirected);
+    EXPECT_TRUE(ruvia::plan_http_target_origin(ftp_request, secured).action() == http_target_origin_action::misdirected);
+    EXPECT_TRUE(ruvia::plan_http_target_origin(ftp_request, {.trusted_gateway_ = true}).action() == http_target_origin_action::accept);
     // RFC 9112 §3.3: an empty authority takes the configured default.
     EXPECT_TRUE(decide("GET", "/x", "", secured).action() == http_target_origin_action::accept);
 

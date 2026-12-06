@@ -151,11 +151,6 @@ inline void check_http_wire_end(const char* end, const char* expected) noexcept 
 
 // Keep the bounded stack snapshot off the ordinary non-overlapping call path.
 template <typename encode_type>
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
 void write_http_wire_snapshot(std::span<char> output, const encode_type& encode) noexcept {
     std::array<char, max_http_header_bytes> scratch;
     check_http_wire_end(encode(scratch.data()), scratch.data() + output.size());

@@ -24,7 +24,7 @@
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
-namespace {
+namespace ruvia::examples::http_client_advanced_example {
 
 ruvia::task<void> follow_redirect(const ruvia::http_client_ref& origin) {
     std::string target("/features/redirect");
@@ -135,9 +135,10 @@ ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop loop, 
     co_return std::move(*retained);
 }
 
-}  // namespace
+}  // namespace ruvia::examples::http_client_advanced_example
 
 int main(int argc, char** argv) {
+    using ruvia::examples::http_client_advanced_example::exercise;
     try {
         std::cout << std::unitbuf;
         const std::string_view protocol = argc > 1 ? argv[1] : "1";

@@ -646,36 +646,36 @@ public:
     http_client_request(http_client_request&&) noexcept = default;
     http_client_request& operator=(http_client_request&&) = delete;
     http_client_request& header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& header(std::string_view name, std::string_view value) && {
+    http_client_request&& header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(header(name, value));
     }
     http_client_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& headers(argument_list<http_header_view> fields) && {
+    http_client_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND {
         return std::move(headers(fields.span()));
     }
     http_client_request& query(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& query(std::string_view name, std::string_view value) && {
+    http_client_request&& query(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(query(name, value));
     }
     // Owns `bytes`; exact std::string rvalues move without copying.
     http_client_request& body(outbound_bytes bytes) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& body(outbound_bytes bytes) && {
+    http_client_request&& body(outbound_bytes bytes) && RUVIA_LIFETIMEBOUND {
         return std::move(body(std::move(bytes)));
     }
     // Replaces every per-request option, including the informational callback.
     http_client_request& configure(http_client_request_options options) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& configure(http_client_request_options options) && {
+    http_client_request&& configure(http_client_request_options options) && RUVIA_LIFETIMEBOUND {
         return std::move(configure(std::move(options)));
     }
     // Per-hop redirect observation and control callback invoked on every
     // redirect hop (same-origin and cross-origin alike) before following it.
     // Returning false stops following and returns the redirect response.
     http_client_request& on_redirect(http_client_redirect_observer observer) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& on_redirect(http_client_redirect_observer observer) && {
+    http_client_request&& on_redirect(http_client_redirect_observer observer) && RUVIA_LIFETIMEBOUND {
         return std::move(on_redirect(std::move(observer)));
     }
     http_client_request& on_redirect(http_client_async_redirect_observer observer) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& on_redirect(http_client_async_redirect_observer observer) && {
+    http_client_request&& on_redirect(http_client_async_redirect_observer observer) && RUVIA_LIFETIMEBOUND {
         return std::move(on_redirect(std::move(observer)));
     }
     template <typename value_type>
@@ -705,11 +705,11 @@ public:
         } || requires(const value_type& value) {
             { to_json(value) } -> std::same_as<std::string>;
         }
-    http_client_request&& json(const value_type& value) && {
+    http_client_request&& json(const value_type& value) && RUVIA_LIFETIMEBOUND {
         return std::move(json(value));
     }
     http_client_request& redirects(std::size_t maximum) & RUVIA_LIFETIMEBOUND;
-    http_client_request&& redirects(std::size_t maximum) && {
+    http_client_request&& redirects(std::size_t maximum) && RUVIA_LIFETIMEBOUND {
         return std::move(redirects(maximum));
     }
     [[nodiscard]] task<http_client_response> send() &&;
@@ -750,23 +750,23 @@ public:
     http_client_connect_request(http_client_connect_request&&) noexcept = default;
     http_client_connect_request& operator=(http_client_connect_request&&) = delete;
     http_client_connect_request& header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_connect_request&& header(std::string_view name, std::string_view value) && {
+    http_client_connect_request&& header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(header(name, value));
     }
     http_client_connect_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND;
-    http_client_connect_request&& headers(argument_list<http_header_view> fields) && {
+    http_client_connect_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND {
         return std::move(headers(fields.span()));
     }
     http_client_connect_request& configure(http_client_request_options options) & RUVIA_LIFETIMEBOUND;
-    http_client_connect_request&& configure(http_client_request_options options) && {
+    http_client_connect_request&& configure(http_client_request_options options) && RUVIA_LIFETIMEBOUND {
         return std::move(configure(std::move(options)));
     }
     http_client_connect_request& protocol(std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_connect_request&& protocol(std::string_view value) && {
+    http_client_connect_request&& protocol(std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(protocol(value));
     }
     http_client_connect_request& target(std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_connect_request&& target(std::string_view value) && {
+    http_client_connect_request&& target(std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(target(value));
     }
     [[nodiscard]] task<http_client_tunnel_result> open(http_client_tunnel_config config = {}) &&;
@@ -849,34 +849,34 @@ public:
     http_client_websocket_request(http_client_websocket_request&&) noexcept = default;
     http_client_websocket_request& operator=(http_client_websocket_request&&) = delete;
     http_client_websocket_request& headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& headers(argument_list<http_header_view> fields) && {
+    http_client_websocket_request&& headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND {
         return std::move(headers(fields.span()));
     }
     http_client_websocket_request& header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& header(std::string_view name, std::string_view value) && {
+    http_client_websocket_request&& header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(header(name, value));
     }
     http_client_websocket_request& configure(http_client_request_options options) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& configure(http_client_request_options options) && {
+    http_client_websocket_request&& configure(http_client_request_options options) && RUVIA_LIFETIMEBOUND {
         return std::move(configure(std::move(options)));
     }
     http_client_websocket_request& subprotocol(std::string_view value) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& subprotocol(std::string_view value) && {
+    http_client_websocket_request&& subprotocol(std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(subprotocol(value));
     }
     http_client_websocket_request& deflate(websocket_client_deflate_offer offer) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& deflate(websocket_client_deflate_offer offer) && {
+    http_client_websocket_request&& deflate(websocket_client_deflate_offer offer) && RUVIA_LIFETIMEBOUND {
         return std::move(deflate(offer));
     }
     // Pong expiry runs only while receive can observe it; blocked writes retain
     // their independent liveness bound. An absent ping interval disables probing.
     http_client_websocket_request& lifecycle(websocket_lifecycle_options options) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& lifecycle(websocket_lifecycle_options options) && {
+    http_client_websocket_request&& lifecycle(websocket_lifecycle_options options) && RUVIA_LIFETIMEBOUND {
         return std::move(lifecycle(options));
     }
     // Applies to incoming messages and submitted application frames; zero is invalid.
     http_client_websocket_request& max_message_bytes(std::size_t limit) & RUVIA_LIFETIMEBOUND;
-    http_client_websocket_request&& max_message_bytes(std::size_t limit) && {
+    http_client_websocket_request&& max_message_bytes(std::size_t limit) && RUVIA_LIFETIMEBOUND {
         return std::move(max_message_bytes(limit));
     }
     // Connect and request deadlines bound opening only, not the session lifetime.

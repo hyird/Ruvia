@@ -832,10 +832,10 @@ TEST(Ruvia, public_router_binds_http_clients_by_its_own_unique_aliases) {
         });
         routes.add("GET", "/relay", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             auto one = co_await context.http_client("one").get("/one").send();
-            const auto first = co_await one.collect_body();
+            const auto first_body = co_await one.collect_body();
             auto two = co_await context.http_client("two").get("/two").send();
-            const auto second = co_await two.collect_body();
-            co_return context.text(std::string(first.text()) + ":" + std::string(second.text()));
+            const auto second_body = co_await two.collect_body();
+            co_return context.text(std::string(first_body.text()) + ":" + std::string(second_body.text()));
         });
         routes.freeze();
         ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
@@ -1074,11 +1074,11 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
             co_await upstream_client.shutdown();
             co_return text;
         };
-        auto task_handle = app.loop().submit(check_macro_on_router()).take_value();
-        while (!task_handle.ready()) {
+        auto submitted_task = app.loop().submit(check_macro_on_router()).take_value();
+        while (!submitted_task.ready()) {
             (void)app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
         }
-        EXPECT_EQ(std::move(task_handle).take_value(), "standalone-pong");
+        EXPECT_EQ(std::move(submitted_task).take_value(), "standalone-pong");
     }
 
     auto teardown = [&]() -> ruvia::task<void> {

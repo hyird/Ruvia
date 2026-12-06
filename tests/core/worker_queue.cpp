@@ -224,9 +224,9 @@ TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
             asio::post(context, [&attachment] {
                 attachment.request_stop();
             });
-            EXPECT_NO_THROW(attachment.run());
+            attachment.run();
         } else {
-            EXPECT_NO_THROW(context.poll());
+            context.poll();
         }
         EXPECT_EQ((std::vector<std::string_view>{"completion", "unrelated Asio work"}), calls);
         EXPECT_EQ(reports, 1u);
@@ -282,9 +282,9 @@ TEST(Ruvia, worker_queue_failure_reaches_attached_loop_and_retires_remaining_wor
             unrelated_ran = true;
         });
         if (run_with_attachment) {
-            ASSERT_NO_THROW(attachment.run());
+            attachment.run();
         } else {
-            ASSERT_NO_THROW(context.run());
+            context.run();
         }
 
         EXPECT_EQ((std::array<unsigned, 4>{1, 1, 0, 0}), calls);

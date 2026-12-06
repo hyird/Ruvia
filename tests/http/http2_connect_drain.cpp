@@ -1294,6 +1294,17 @@ TEST(Ruvia, hpack_public_callback_exception_propagates_across_remaining_fields) 
         saw_original = std::string_view(error.what()) == "original callback failure";
     }
     EXPECT_TRUE(saw_original);
+    EXPECT_TRUE(decoder_is_poisoned(decoder));
+    decoder.reset();
+    std::size_t decoded_after_reset = 0;
+    EXPECT_EQ(decoder.decode(std::string_view("\x82", 1), [&](std::string_view name, std::string_view value) {
+        ++decoded_after_reset;
+        EXPECT_EQ(name, ":method");
+        EXPECT_EQ(value, "GET");
+        return true;
+    }),
+        ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(decoded_after_reset, std::size_t{1});
 }
 #endif
 
@@ -1365,12 +1376,10 @@ TEST(Ruvia, hpack_public_callback_state_error_is_rethrown_after_the_block) {
             }
             EXPECT_TRUE(state_error);
             EXPECT_EQ(callbacks, std::size_t{1});
-            if (malformed) {
-                EXPECT_TRUE(decoder_is_poisoned(decoder));
-            } else {
-                check_newest(decoder, 62, "c", "d");
-                check_newest(decoder, 63, "a", "b");
-            }
+            EXPECT_TRUE(decoder_is_poisoned(decoder));
+            decoder.reset();
+            EXPECT_EQ(decoder.decode(indexed_literal("s", "t"), accept), ruvia::hpack_decode_status::accepted);
+            check_newest(decoder, 62, "s", "t");
         }
     }
 }
@@ -1434,9 +1443,6 @@ void append_body(std::string& wire, std::size_t bytes) {
         bytes -= count;
     }
 }
-
-}  // namespace http2_receive_credit_test
-using namespace http2_receive_credit_test;
 
 // Acknowledging a credit for the whole advertised receive window restores
 // exactly one window on the connection and on the stream.
@@ -1505,6 +1511,8 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     EXPECT_TRUE(client.connection_error() == ruvia::http2_error_code::flow_control_error);
 }
 
+}  // namespace http2_receive_credit_test
+
 namespace http2_request_pseudo_headers_test {
 
 using pseudo_header = ruvia::http2_request_pseudo_header;
@@ -1532,9 +1540,6 @@ void encode_pseudo_header(std::string& block, pseudo_header header) {
 bool same_order(std::span<const pseudo_header> actual, std::span<const pseudo_header> expected) {
     return std::equal(actual.begin(), actual.end(), expected.begin(), expected.end());
 }
-
-}  // namespace http2_request_pseudo_headers_test
-using namespace http2_request_pseudo_headers_test;
 
 TEST(Ruvia, http2_request_pseudo_headers_preserve_every_regular_order) {
     std::array order{pseudo_header::method, pseudo_header::scheme, pseudo_header::authority, pseudo_header::path};
@@ -1805,6 +1810,8 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
     EXPECT_THROW((void)ruvia::http2_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
 }
 
+}  // namespace http2_request_pseudo_headers_test
+
 namespace http2_receive_metadata_test {
 
 template <typename value_type>
@@ -1932,9 +1939,6 @@ std::string server_preface() {
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
     return wire;
 }
-
-}  // namespace http2_receive_metadata_test
-using namespace http2_receive_metadata_test;
 
 TEST(Ruvia, http2_receive_frame_metadata_off_produces_no_metadata_events) {
     for (const auto role : {ruvia::http_connection_role::server, ruvia::http_connection_role::client}) {
@@ -2186,7 +2190,6 @@ TEST(Ruvia, http2_receive_window_overflow_does_not_publish_rejected_credit) {
     EXPECT_TRUE(server.connection_error() == ruvia::http2_error_code::flow_control_error);
 }
 
-namespace http2_receive_metadata_test {
 struct wire_observation_log final {
     std::vector<ruvia::http2_frame_metadata> frames_;
     struct field final {
@@ -2218,8 +2221,6 @@ struct wire_observation_log final {
         }
     }
 };
-}  // namespace http2_receive_metadata_test
-using namespace http2_receive_metadata_test;
 
 TEST(Ruvia, http2_wire_observers_preserve_raw_settings_priority_and_fragmented_hpack) {
     for (const auto fragment : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
@@ -2517,3 +2518,5 @@ TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_i
     EXPECT_FALSE(take_request_head(server).has_value());
     EXPECT_TRUE(server.stream_aborted(1));
 }
+
+}  // namespace http2_receive_metadata_test

@@ -1095,7 +1095,7 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
             return;
         }
     }
-    http_client_response_bytes result_value(std::span(buffered), std::span(pending), std::move(*reservation));
+    http_client_response_bytes result_value{std::span(buffered), std::span(pending), std::move(*reservation)};
     consume();
     if constexpr (std::is_void_v<result_type>) {
         parse(result_value.text());

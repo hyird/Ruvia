@@ -12,6 +12,7 @@
 namespace ruvia {
 
 template <std::size_t n>
+    requires(n > 0)
 struct fixed_string final {
     char value_[n]{};
 

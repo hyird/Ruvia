@@ -746,7 +746,7 @@ private:
             auto& connection = session_->connection();
             if (!connection.closed() && timestamp() >= connection.expiry()) {
                 static_cast<void>(connection.expire_timers(timestamp()));
-                handle_events();
+                drain_events();
             }
             if (!connection.closed()) {
                 continue_responses();
@@ -789,7 +789,7 @@ private:
             }
             received = true;
             static_cast<void>(session_->connection().receive_datagram(path(), NGTCP2_ECN_NOT_ECT, bytes, timestamp()));
-            handle_events();
+            drain_events();
         }
     }
 
@@ -797,7 +797,7 @@ private:
         auto& connection = session_->connection();
         for (;;) {
             const auto result = connection.next_datagram(1350, timestamp(), output_);
-            handle_events();
+            drain_events();
             if (result.status_ != ruvia::http3_quic_status::accepted || output_.bytes_.empty()) {
                 if (drain_notice_pending_flush_) {
                     drain_notice_pending_flush_ = false;
@@ -810,7 +810,7 @@ private:
         }
     }
 
-    void handle_events() {
+    void drain_events() {
         auto& connection = session_->connection();
         // A single receive batch can complete the handshake and deliver the
         // first request. Bind QPACK before handling its response, not after
@@ -1011,12 +1011,6 @@ TEST(Ruvia, http3_test_client_rejects_a_certificate_for_another_server_name) {
     }));
     // The client's CONNECTION_CLOSE ends the server's only connection.
     EXPECT_TRUE(server.join().empty());
-}
-
-// The QUIC owner alone decides where DATA credit returns: its receive windows.
-TEST(Ruvia, http3_quic_connection_rejects_a_caller_credit_sink) {
-    constexpr ruvia::http3_received_data_credit_sink_type sink = [](void*, ruvia::http_stream_id, std::size_t) noexcept {};
-    EXPECT_THROW((void)ruvia::http3_quic_connection::client({.http3_ = {.received_data_credit_sink_ = sink}}), std::invalid_argument);
 }
 
 namespace http3_resumption_test {

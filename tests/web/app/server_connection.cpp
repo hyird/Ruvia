@@ -231,10 +231,6 @@ ruvia::task<void> fail_after_first_read(ruvia::server_connection& connection) {
     };
 }
 
-}  // namespace server_connection_test
-
-using namespace server_connection_test;
-
 // One application serves byte streams on a cleartext and a TLS connection
 // listener beside an ordinary HTTP listener. The server parses nothing on the
 // connection listeners: an HTTP request is echoed back verbatim. The handler
@@ -949,3 +945,5 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
     EXPECT_EQ(results->write_cancellations_.load(), 2U);
     EXPECT_EQ(results->aborted_after_write_.load(), 4U);
 }
+
+}  // namespace server_connection_test

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -170,8 +171,8 @@ public:
         } else if (const auto* head = event.response_head()) {
             record_response_head(head->stream_id(), head->head(), head->stream_ended());
             content_lengths_.emplace_back(head->stream_id(), head->head().content_length());
-        } else if (const auto* data = event.data()) {
-            data_.emplace_back(data->stream_id(), std::string(data->bytes()));
+        } else if (const auto* body_event = event.data()) {
+            body_.emplace_back(body_event->stream_id(), std::string(body_event->bytes()));
             if (sequence_.empty() || sequence_.back() != 'D') {
                 sequence_.push_back('D');
             }
@@ -239,7 +240,7 @@ public:
 
     [[nodiscard]] std::string data(http_stream_id stream_id) const {
         std::string bytes;
-        for (const auto& [id, chunk] : data_) {
+        for (const auto& [id, chunk] : body_) {
             if (id == stream_id) {
                 bytes += chunk;
             }
@@ -266,7 +267,7 @@ public:
                    [&](const auto& record) {
             return record.stream_id_ == stream_id;
         }) ||
-            std::ranges::any_of(data_,
+            std::ranges::any_of(body_,
                 [&](const auto& chunk) {
             return chunk.first == stream_id;
         }) ||
@@ -278,7 +279,7 @@ public:
     }
 
     std::vector<http3_headers_record> headers_;
-    std::vector<std::pair<http_stream_id, std::string>> data_;
+    std::vector<std::pair<http_stream_id, std::string>> body_;
     std::vector<std::pair<http_stream_id, std::optional<std::uint64_t>>> content_lengths_;
     std::vector<http3_message_end_record> ends_;
     std::vector<http_stream_closed_event> closes_;
@@ -1648,8 +1649,8 @@ TEST(Ruvia, http3_priority_updates_reschedule_queued_response_data) {
             client_log(event);
         };
         ASSERT_TRUE(ruvia::test::relay_http3(peers.server_, peers.client_, consume, peers.timestamp_, nullptr, 1024));
-        ASSERT_FALSE(client_log.data_.empty());
-        EXPECT_EQ(client_log.data_.front().first, test.first_stream_);
+        ASSERT_FALSE(client_log.body_.empty());
+        EXPECT_EQ(client_log.body_.front().first, test.first_stream_);
         EXPECT_EQ(interleaved, test.interleaved_);
         EXPECT_EQ(client_log.data(0), first_body);
         EXPECT_EQ(client_log.data(4), second_body);
@@ -2761,7 +2762,7 @@ TEST(Ruvia, http3_bodyless_responses_end_while_another_response_is_open) {
     const auto empty = std::ranges::find(bodyless.headers_, 8, &ruvia::test::http3_headers_record::stream_id_);
     ASSERT_NE(empty, bodyless.headers_.end());
     EXPECT_FALSE(empty->field("content-length").has_value());
-    EXPECT_TRUE(bodyless.data_.empty());
+    EXPECT_TRUE(bodyless.body_.empty());
     EXPECT_EQ(bodyless.ends_.size(), 2u);
     EXPECT_TRUE(bodyless.ended(4));
     EXPECT_TRUE(bodyless.ended(8));
@@ -3669,4 +3670,10 @@ TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stre
     ASSERT_EQ(ruvia::test::receive_http3_wire(peers.client_, 0, response_wire, true, peers.timestamp_, client_log).status_, ruvia::http3_transport_status::accepted);
     EXPECT_TRUE(client_log.data(0).empty());
     EXPECT_TRUE(client_log.ended(0));
+}
+
+// The QUIC owner alone decides where DATA credit returns: its receive windows.
+TEST(Ruvia, http3_quic_connection_rejects_a_caller_credit_sink) {
+    constexpr ruvia::http3_received_data_credit_sink_type sink = [](void*, ruvia::http_stream_id, std::size_t) noexcept {};
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client({.http3_ = {.received_data_credit_sink_ = sink}}), std::invalid_argument);
 }

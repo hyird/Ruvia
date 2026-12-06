@@ -1,14 +1,19 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <asio.hpp>
 
@@ -23,33 +28,15 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_server.h"
 #include "ruvia/router.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
+#include "worker_task_fixture.h"
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #endif
-
-#include <algorithm>
-#include <cstdint>
-#include <span>
-#include <stdexcept>
-#include <vector>
-
-#include <asio/buffer.hpp>
-#include <asio/co_spawn.hpp>
-#include <asio/error.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/read_until.hpp>
-#include <asio/redirect_error.hpp>
-#include <asio/socket_base.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/use_awaitable.hpp>
-#include <asio/write.hpp>
-
-#include "ruvia/stop_token.h"
-#include "ruvia/worker_signal.h"
-#include "ruvia/worker_timer.h"
-#include "worker_task_fixture.h"
 
 namespace http_client_request_controls_test {
 

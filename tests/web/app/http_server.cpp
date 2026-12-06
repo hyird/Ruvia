@@ -31,7 +31,6 @@
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
-#include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
@@ -97,9 +96,6 @@ ruvia::task<void> echo(ruvia::server_connection& connection) {
     }
     co_await connection.finish();
 }
-}  // namespace standalone_server_test
-
-using namespace standalone_server_test;
 
 TEST(Ruvia, independent_servers_share_an_external_loop_without_routes_or_shared_shutdown) {
     asio::io_context io;
@@ -124,7 +120,7 @@ TEST(Ruvia, independent_servers_share_an_external_loop_without_routes_or_shared_
         try {
             co_await server.start();
             co_await other.start();
-            struct target {
+            struct target final {
                 std::string origin_;
                 ruvia::http_client_versions versions_;
                 ruvia::http_protocol_version version_;
@@ -502,7 +498,7 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
     asio::ip::tcp::acceptor released(io);
     released.open(asio::ip::tcp::v6());
     released.set_option(asio::ip::v6_only(true));
-    EXPECT_NO_THROW(released.bind({asio::ip::address_v6::loopback(), port}));
+    released.bind({asio::ip::address_v6::loopback(), port});
     const auto run = [&]() -> ruvia::task<void> {
         co_await server.start();
         bool rejected = false;
@@ -560,7 +556,7 @@ TEST(Ruvia, independent_server_ipv6_only_validates_inherited_quic_socket_before_
         EXPECT_TRUE(rejected);
         asio::ip::udp::socket replacement(io);
         replacement.open(asio::ip::udp::v6());
-        EXPECT_NO_THROW(replacement.bind(endpoint));
+        replacement.bind(endpoint);
         co_await server.shutdown();
         attachment.request_stop();
         if (failure) {
@@ -572,6 +568,8 @@ TEST(Ruvia, independent_server_ipv6_only_validates_inherited_quic_socket_before_
     std::move(root).take_value();
 }
 #endif
+
+}  // namespace standalone_server_test
 
 namespace request_stream_files_test {
 using namespace std::chrono_literals;
@@ -690,10 +688,6 @@ ruvia::task<void> expect_file_responses(ruvia::http_client& client, std::string_
 
 // A default-status head must not replace the file factory's 206 or 304.
 const std::array<ruvia::http_header_view, 2> metadata_headers{{{"x-file", "retained"}, {"set-cookie", "file=retained; Path=/"}}};
-
-}  // namespace request_stream_files_test
-
-using namespace request_stream_files_test;
 
 TEST(Ruvia, independent_request_stream_submits_complete_file_and_multipart_responses) {
     const ruvia::test::scoped_temp_directory directory("ruvia-request-stream-file");
@@ -974,6 +968,8 @@ TEST(Ruvia, independent_request_stream_retires_unstarted_file_and_accept_tasks_w
     });
 }
 
+}  // namespace request_stream_files_test
+
 #ifndef _WIN32
 namespace request_stream_files_test {
 int releases{};
@@ -982,7 +978,7 @@ void release_counted_file(ruvia::http_response_file_descriptor::native_type nati
     ::close(static_cast<int>(native));
 }
 
-ruvia::http_response counted_file(ruvia::request_stream& stream, const fs::path& path) {
+ruvia::http_response counted_file(ruvia::request_stream&, const fs::path& path) {
     const auto native = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (native < 0) {
         throw std::runtime_error("cannot open counted response file");
@@ -992,7 +988,6 @@ ruvia::http_response counted_file(ruvia::request_stream& stream, const fs::path&
     response.file_body(path.native(), ruvia::http_content_length(4), ruvia::http_content_length(0), ruvia::http_content_length(4), ruvia::http_response_file_identity::unchecked(), std::move(opened));
     return response;
 }
-}  // namespace request_stream_files_test
 
 TEST(Ruvia, independent_request_stream_releases_selected_file_exactly_once_on_error_and_shutdown) {
     const ruvia::test::scoped_temp_directory directory("ruvia-request-stream-release");
@@ -1058,6 +1053,8 @@ TEST(Ruvia, independent_request_stream_releases_selected_file_exactly_once_on_er
     std::move(root).take_value();
     EXPECT_EQ(releases, 2);
 }
+
+}  // namespace request_stream_files_test
 #endif
 
 namespace {

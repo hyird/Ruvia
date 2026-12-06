@@ -2157,7 +2157,7 @@ app.on_error({.prefix_ = "/api", .handler_ = &api_error});
 
 ## 8. 中间件、安全、限流与会话
 
-本章覆盖中间件协议（`middleware` 概念与单次 `next`）、路由策略、内置安全中间件、滑动窗口限流与 Redis 会话。注册入口（`use` / `use_at` / 路由修饰列表）见 [`dispatch_configuration`](#api-controller-h) 与 [控制器宏](#api-controller-h)；模型校验中间件见 [`model_binding.h`](#api-model-binding-h)；`stream_body` 见 [`streaming.h`](#api-streaming-h)。
+本章覆盖中间件协议（`middleware` 概念与单次 `next`）、路由策略、内置安全中间件、滑动窗口限流与可插拔会话（`session_store`；Redis 存储见 `ruvia-db`）。注册入口（`use` / `use_at` / 路由修饰列表）见 [`dispatch_configuration`](#api-controller-h) 与 [控制器宏](#api-controller-h)；模型校验中间件见 [`model_binding.h`](#api-model-binding-h)；`stream_body` 见 [`streaming.h`](#api-streaming-h)。
 
 <a id="api-middleware-h"></a>
 
@@ -2217,7 +2217,7 @@ public:
 | `template <typename policy_type> concept route_policy` | `final` 类、不满足 `middleware`，且声明 `ruvia_request_body_limit_bytes`（可转 `std::size_t`）或 `ruvia_stream_request_body`（可转 `bool`）；只在路由声明时生效，不作为中间件执行 |
 | `template <typename modifier_type> concept route_modifier` | `middleware<modifier_type> \|\| route_policy<modifier_type>`；控制器宏 `...` 与 `router::add<...>` 等接受的类型 |
 | `template <std::size_t max_bytes> class body_limit final` | 路由策略：`static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes`；`max_bytes > 0`（`static_assert`）；只用于控制器、组或路由列表，`use()` / `use_at()` 拒绝 |
-| `struct middleware_scope_options` | `use_at` 的作用域，字段见下表 |
+| `struct middleware_scope_options final` | `use_at` 的作用域，字段见下表 |
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -4233,9 +4233,9 @@ co_await client.shutdown();
 | `[[nodiscard]] constexpr bool is_valid_dns_host(std::string_view host) noexcept` | 校验 ASCII 传输主机名（允许尾随根点 `.`），词法拒绝四段全数字 IPv4 字面量 |
 | `struct dns_resolve_result final` | `addresses_`（`asio::ip::tcp::resolver::results_type`）、`literal_`（`std::optional<asio::ip::tcp::endpoint>`）、`error_`（`std::error_code`） |
 | `using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>` | 字面量/已取消同步结果或异步阻塞池查询任务 |
-| `class dns_resolver final` | `explicit dns_resolver(const worker_ref& worker) noexcept`（拒绝临时 `worker_ref&&`，可移动不可复制）；`resolve(host, port, timeout, stop = {})` 返回 `dns_resolve_operation`；`cancel() noexcept` 取消在途查询 |
+| `class dns_resolver final` | `explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept`（拒绝临时 `worker_ref&&`，可移动不可复制）；`resolve(host, port, timeout, stop = {})` 返回 `dns_resolve_operation`；`cancel() noexcept` 取消在途查询 |
 | `inline constexpr std::chrono::milliseconds happy_eyeballs_attempt_delay{250}` | RFC 8305 连接尝试交错延迟 |
-| `template <typename results_type> class address_family_interleaver final` | `explicit address_family_interleaver(const results_type& addresses)`（拒绝右值临时结果集）；`has_next() const noexcept`、`next()` 逐个产出交替地址族且去重后的端点 |
+| `template <typename results_type> class address_family_interleaver final` | `explicit address_family_interleaver(const results_type& addresses RUVIA_LIFETIMEBOUND)`（拒绝右值临时结果集）；`has_next() const noexcept`、`next()` 逐个产出交替地址族且去重后的端点 |
 | `struct happy_eyeballs_result final` | `socket_`（`std::optional<asio::ip::tcp::socket>`）与 `error_`（`std::error_code`） |
 | `class happy_eyeballs_dialer final` | `happy_eyeballs_dialer(const worker_ref& worker, const asio::ip::tcp::socket::executor_type& executor, const asio::ip::tcp::resolver::results_type& addresses)`（地址固定，不可复制或移动）；`task<happy_eyeballs_result> connect() &`（`&& = delete`）；`void cancel() noexcept` |
 

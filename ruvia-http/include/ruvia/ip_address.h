@@ -24,9 +24,9 @@ struct port_number_policy final {
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "port number must be in 0..65535";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::in_range<std::uint16_t>(+value);
+        return std::in_range<std::uint16_t>(value);
     }
 };
 }  // namespace detail
@@ -232,20 +232,20 @@ public:
     explicit ip_prefix(std::string_view text);
 
     [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept;
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
+    template <detail::standard_integer integer_type>
+        requires(!std::same_as<integer_type, std::uint8_t>)
     [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, integer_type prefix_length) noexcept {
-        if (!std::in_range<std::uint8_t>(+prefix_length)) {
+        if (!std::in_range<std::uint8_t>(prefix_length)) {
             return std::nullopt;
         }
         return try_from_value(address, static_cast<std::uint8_t>(prefix_length));
     }
 
     ip_prefix(const ip_address& address, std::uint8_t prefix_length);
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool> && !std::same_as<integer_type, std::uint8_t>)
+    template <detail::standard_integer integer_type>
+        requires(!std::same_as<integer_type, std::uint8_t>)
     ip_prefix(const ip_address& address, integer_type prefix_length) {
-        if (!std::in_range<std::uint8_t>(+prefix_length)) {
+        if (!std::in_range<std::uint8_t>(prefix_length)) {
             throw std::invalid_argument("invalid IP prefix");
         }
         *this = ip_prefix(address, static_cast<std::uint8_t>(prefix_length));

@@ -431,6 +431,17 @@ public:
         std::ranges::copy(octets, bytes_.begin());
     }
 
+    template <std::convertible_to<byte_view> bytes_type>
+        requires(!std::convertible_to<bytes_type&&, std::span<const std::byte, byte_size>>)
+    explicit constexpr uuid(bytes_type&& octets) {
+        const byte_view view(std::forward<bytes_type>(octets));
+        const auto parsed = try_from_value(view);
+        if (!parsed) {
+            throw std::invalid_argument("uuid requires 16 octets");
+        }
+        *this = *parsed;
+    }
+
     explicit constexpr uuid(std::string_view text) {
         const auto parsed = try_parse(text);
         if (!parsed) {
@@ -1629,30 +1640,30 @@ template <typename t_type>
 inline constexpr bool is_ruvia_decimal = std::is_same_v<std::remove_cvref_t<t_type>, decimal>;
 
 template <typename t_type>
-struct ruvia_array_traits : std::false_type {};
+struct ruvia_array_traits final : std::false_type {};
 
 template <typename element_type>
-struct ruvia_array_traits<array<element_type>> : std::true_type {
+struct ruvia_array_traits<array<element_type>> final : std::true_type {
     using value_type = element_type;
 };
 template <typename t_type>
 inline constexpr bool is_ruvia_array = ruvia_array_traits<std::remove_cvref_t<t_type>>::value;
 
 template <typename t_type>
-struct ruvia_boxed_array_traits : std::false_type {};
+struct ruvia_boxed_array_traits final : std::false_type {};
 
 template <typename element_type>
-struct ruvia_boxed_array_traits<boxed_array<element_type>> : std::true_type {
+struct ruvia_boxed_array_traits<boxed_array<element_type>> final : std::true_type {
     using value_type = element_type;
 };
 template <typename t_type>
 inline constexpr bool is_ruvia_boxed_array = ruvia_boxed_array_traits<std::remove_cvref_t<t_type>>::value;
 
 template <typename t_type>
-struct ruvia_map_traits : std::false_type {};
+struct ruvia_map_traits final : std::false_type {};
 
 template <typename mapped_type>
-struct ruvia_map_traits<map<mapped_type>> : std::true_type {
+struct ruvia_map_traits<map<mapped_type>> final : std::true_type {
     using value_type = mapped_type;
 };
 template <typename t_type>

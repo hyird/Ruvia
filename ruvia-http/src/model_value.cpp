@@ -107,14 +107,16 @@ void append_model_binary(std::string& output, byte_view value, bytes_encoding en
             const auto encoded_size = base64_encoded_size(value.size(), base64_padding::required);
             const auto start = output.size();
             output.resize(start + encoded_size);
-            base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::standard, base64_padding::required);
+            const auto written = base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::standard, base64_padding::required);
+            output.resize(start + written.size());
             break;
         }
         case bytes_encoding::base64url: {
             const auto encoded_size = base64_encoded_size(value.size(), base64_padding::forbidden);
             const auto start = output.size();
             output.resize(start + encoded_size);
-            base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::url_safe, base64_padding::forbidden);
+            const auto written = base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::url_safe, base64_padding::forbidden);
+            output.resize(start + written.size());
             break;
         }
         case bytes_encoding::hex:

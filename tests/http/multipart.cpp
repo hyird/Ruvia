@@ -261,10 +261,10 @@ TEST(Ruvia, multipart_utf8_text_fields_preserve_interleaved_duplicate_names) {
         "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n"
         "再见 🌍\r\n"
         "--feedback--\r\n";
-    struct expected_field {
-        std::string_view name;
-        std::string_view content_type;
-        std::string_view body;
+    struct expected_field final {
+        std::string_view name_{};
+        std::string_view content_type_{};
+        std::string_view body_{};
     };
     constexpr std::array fields{
         expected_field{"留言", "text/plain; charset=UTF-8", "你好，世界"},
@@ -272,10 +272,10 @@ TEST(Ruvia, multipart_utf8_text_fields_preserve_interleaved_duplicate_names) {
         expected_field{"留言", "text/plain; charset=\"utf-8\"", "再见 🌍"},
     };
     const auto check_part = [](const auto& part, const expected_field& expected) {
-        EXPECT_EQ(part.name(), expected.name);
+        EXPECT_EQ(part.name(), expected.name_);
         EXPECT_FALSE(part.has_filename());
-        EXPECT_EQ(part.content_type(), expected.content_type);
-        EXPECT_EQ(part.body(), expected.body);
+        EXPECT_EQ(part.content_type(), expected.content_type_);
+        EXPECT_EQ(part.body(), expected.body_);
     };
 
     const auto boundary = ruvia::test::make_multipart_boundary("feedback");
@@ -1366,12 +1366,12 @@ using ruvia::make_http_protocol_error;
 template <typename value_type>
 constexpr bool can_construct_received_status = requires(value_type value) { ruvia::http_received_status::try_from_value(value); };
 
-enum received_status_enum : unsigned { received_ok = 200 };
+enum class received_status_enum : unsigned { received_ok = 200 };
 
 static_assert(can_construct_received_status<std::int64_t>);
 static_assert(can_construct_received_status<std::uint64_t>);
-static_assert(can_construct_received_status<char>);
-static_assert(can_construct_received_status<bool>);
+static_assert(!can_construct_received_status<char>);
+static_assert(!can_construct_received_status<bool>);
 static_assert(!can_construct_received_status<float>);
 static_assert(!can_construct_received_status<double>);
 static_assert(!can_construct_received_status<long double>);
@@ -1838,7 +1838,7 @@ TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
 }
 
 namespace {
-struct capture {
+struct capture final {
     std::string body_;
     std::uint64_t type_{0};
     std::size_t ends_{0};

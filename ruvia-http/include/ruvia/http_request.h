@@ -264,7 +264,7 @@ private:
 // 8441 section 4 and RFC 9220 section 3 register the lowercase "websocket"
 // :protocol token. Any spelling of websocket maps to that token; other
 // protocols are returned as is, borrowing `protocol`.
-[[nodiscard]] constexpr std::string_view http_canonical_extended_connect_protocol(borrowed_text protocol) noexcept {
+[[nodiscard]] constexpr std::string_view http_canonical_extended_connect_protocol(borrowed_text protocol RUVIA_LIFETIMEBOUND) noexcept {
     return http_ascii_equals_ignore_case(protocol.view(), "websocket") ? std::string_view("websocket") : protocol.view();
 }
 

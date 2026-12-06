@@ -1052,6 +1052,8 @@ private:
 
 }  // namespace ruvia::test::raw_tcp
 
+namespace dynamic_origins_raw_tcp_tests {
+
 using namespace ruvia::test::raw_tcp;
 
 TEST(Ruvia, tcp_client_exchanges_owned_bytes_with_concurrent_read_and_eof) {
@@ -1403,6 +1405,8 @@ TEST(Ruvia, ip_address_parsing_rejects_invalid_ipv6_zone_identifiers) {
         EXPECT_TRUE(!ruvia::try_parse_asio_ip_address(text).has_value());
     }
 }
+
+}  // namespace dynamic_origins_raw_tcp_tests
 
 namespace happy_eyeballs_tests {
 
@@ -1892,7 +1896,7 @@ TEST(Ruvia, host_lookup_timeout_cancel_and_shutdown_retire_before_system_work_fi
     }
 }
 
-namespace {
+namespace client_tunnel_half_close_tests {
 
 ruvia::task<std::string> read_to_end(asio::ip::tcp::socket& stream) {
     std::array<char, 4096> bytes_value{};
@@ -2066,15 +2070,17 @@ void exercise_client_connect(unsigned mode) {
     }
 }
 
-}  // namespace
-
 TEST(Ruvia, http1_client_tunnel_and_rejections_preserve_ownership_and_tcp_half_close) {
     for (unsigned mode = 0; mode != 4; ++mode) {
         exercise_client_connect(mode);
     }
 }
 
-namespace {
+}  // namespace client_tunnel_half_close_tests
+
+namespace rejected_connect_tests {
+
+using client_tunnel_half_close_tests::read_to_end;
 
 ruvia::task<std::string> read_head(asio::ip::tcp::socket& stream) {
     std::string head{};
@@ -2099,8 +2105,6 @@ ruvia::task<void> write_all(asio::ip::tcp::socket& stream, std::string_view byte
         throw std::system_error(written.code());
     }
 }
-
-}  // namespace
 
 // A proxy that rejects CONNECT without Connection: close may follow the
 // rejection with bytes of unknown ownership. The client delivers the rejection
@@ -2195,6 +2199,8 @@ TEST(Ruvia, http1_client_rejected_keep_alive_connect_retires_the_proxy_connectio
     EXPECT_EQ(accepted, 2U);
     EXPECT_TRUE(after_rejection.empty());
 }
+
+}  // namespace rejected_connect_tests
 
 namespace ruvia::test::dynamic_origin_tests {
 

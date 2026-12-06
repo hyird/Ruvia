@@ -38,7 +38,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/tls_certificate_store.h"
-namespace {
+namespace server_options_callback_tests {
 
 template <typename fn_type>
 bool throws_invalid(fn_type&& fn) {
@@ -118,8 +118,6 @@ public:
 private:
     int* destroyed_;
 };
-
-}  // namespace
 
 TEST(Ruvia, application_callback_replacement_retires_targets_outside_configuration_lock) {
     int access_destroyed = 0;
@@ -473,6 +471,8 @@ TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
     app.on_not_found(nullptr);
 }
 
+}  // namespace server_options_callback_tests
+
 // Route and controller middleware lists name types, so an entry there is
 // default constructed. That does NOT mean such a middleware cannot be
 // configured: the configuration travels as template parameters, which keeps it
@@ -615,9 +615,6 @@ private:
         co_return c.text("limited");
     }
 };
-}  // namespace route_middleware_config_test
-
-using namespace route_middleware_config_test;  // NOLINT(google-build-using-namespace)
 
 TEST(Ruvia, route_middleware_carries_its_configuration_in_the_type) {
     ruvia::test_app app;
@@ -839,6 +836,8 @@ TEST(Ruvia, app_wide_route_declarations_are_rejected_instead_of_ignored) {
     const auto response = app.dispatch(ruvia::test_request::post("/route-config/default").body(std::string(64, 'x')));
     EXPECT_EQ(response.status(), ruvia::http_status::ok);
 }
+
+}  // namespace route_middleware_config_test
 
 namespace ocsp_test {
 

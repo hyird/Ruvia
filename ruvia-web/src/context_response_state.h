@@ -82,6 +82,9 @@ public:
     void policy_status(http_status_code status) {
         policy_status_ = status;
     }
+    [[nodiscard]] std::optional<http_status_code> policy_status() const noexcept {
+        return policy_status_;
+    }
     void omit_strict_transport_security() noexcept {
         omit_strict_transport_security_ = true;
     }

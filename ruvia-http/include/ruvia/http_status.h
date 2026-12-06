@@ -16,10 +16,9 @@ struct http_status_code_policy final {
     static constexpr bool implicit_conversion = false;
     static constexpr const char* invalid_value_message = "HTTP status code must be in 100..599";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        const auto integer_value = +value;
-        return integer_value >= 100 && integer_value <= 599;
+        return std::cmp_greater_equal(value, 100) && std::cmp_less_equal(value, 599);
     }
 };
 }  // namespace detail
@@ -144,9 +143,9 @@ inline constexpr auto network_authentication_required = http_status_code(511);
 class http_received_status final {
 public:
     // Validate the original integer before narrowing the three-digit code.
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr std::optional<http_received_status> try_from_value(integer_type value) noexcept {
-        if (std::cmp_less(+value, 0) || std::cmp_greater(+value, 999)) {
+        if (std::cmp_less(value, 0) || std::cmp_greater(value, 999)) {
             return std::nullopt;
         }
         const auto wire_value = static_cast<std::uint16_t>(value);

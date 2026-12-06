@@ -33,7 +33,7 @@
 #include "worker_task_fixture.h"
 
 namespace http1_websocket_test {
-struct websocket_eof_observation {
+struct websocket_eof_observation final {
     std::atomic<bool> first_message_{};
     std::atomic<bool> eof_{};
     std::atomic<bool> read_overlap_rejected_{};
@@ -1141,8 +1141,8 @@ TEST(Ruvia, websocket_route_receive_limit_rejects_before_payload) {
     server.finish();
 }
 
-namespace {
-struct observation {
+namespace http1_connect_websocket_tests {
+struct observation final {
     std::mutex mutex_;
     std::string bytes_{};
     std::atomic<bool> finish_first_{};
@@ -1389,7 +1389,6 @@ std::string exchange_closing_request(std::string_view request) {
     }
     return received;
 }
-}  // namespace
 
 TEST(Ruvia, http1_connect_routes_transfer_buffered_bytes_and_keep_receive_direction_after_send_fin) {
     exercise_connect(false);
@@ -1420,3 +1419,5 @@ TEST(Ruvia, http1_unstarted_interim_responses_do_not_block_the_final_response) {
     EXPECT_TRUE(response.find(" 102 ") == std::string::npos);
     EXPECT_TRUE(response.find("cold-final") != std::string::npos);
 }
+
+}  // namespace http1_connect_websocket_tests

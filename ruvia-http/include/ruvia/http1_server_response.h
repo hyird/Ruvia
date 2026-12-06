@@ -90,13 +90,10 @@ public:
         if (stack_state == nullptr) {
             throw std::logic_error("HTTP response head no longer uses inline storage");
         }
-        const auto begin_address = reinterpret_cast<std::uintptr_t>(stack_.data());
-        const auto end_address = reinterpret_cast<std::uintptr_t>(end);
-        const auto offset = end_address - begin_address;
-        if (end == nullptr || end_address < begin_address || offset > stack_.size()) {
+        if (!detail::address_within_closed_range(end, stack_.data(), stack_.size())) {
             throw std::invalid_argument("HTTP response head endpoint is outside its inline storage");
         }
-        stack_state->used_ = static_cast<std::size_t>(offset);
+        stack_state->used_ = static_cast<std::size_t>(end - stack_.data());
     }
 
 private:

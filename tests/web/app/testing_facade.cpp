@@ -27,16 +27,18 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/rate_limiting.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
+#include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::string));
 
 RUVIA_MODEL(testing_facade_report, RUVIA_REQUIRED_FIELD(path, ruvia::string), RUVIA_REQUIRED_FIELD(count, std::uint64_t), RUVIA_REQUIRED_FIELD(tags, ruvia::array<ruvia::string>));
 
-namespace {
+namespace testing_facade_core_tests {
 
 struct testing_facade_counter final {
     int count_{0};
@@ -612,8 +614,6 @@ ruvia::task<ruvia::http_response> api_scoped_miss(ruvia::context& c) {
 ruvia::task<ruvia::http_response> facade_error(ruvia::context& c, ruvia::http_error_info error) {
     co_return c.body("custom-error", {.status_ = error.status()});
 }
-
-}  // namespace
 
 TEST(Ruvia, testing_facade_multi_route_paths_are_evaluated_once_per_registration) {
     const auto all_before = all_path_evaluations;
@@ -1343,8 +1343,6 @@ TEST(Ruvia, testing_facade_security_headers_own_configured_policy) {
     EXPECT_EQ(response.header("X-Custom-Security"), std::string_view(expected_custom_value));
 }
 
-namespace {
-
 class testing_facade_noop_session_store final : public ruvia::session_store {
 public:
     ruvia::task<std::optional<std::string>> load(std::string, ruvia::operation_options) override {
@@ -1360,8 +1358,6 @@ public:
         co_return true;
     }
 };
-
-}  // namespace
 
 // Session Cookie 是显式请求级响应策略；外层替换或错误不会丢失已经持久化的 Cookie，
 // 也不依赖 Cookie 在 next() 前还是后发布。
@@ -1660,7 +1656,9 @@ TEST(Ruvia, testing_facade_reuses_external_event_loop_and_pool) {
     pool.join();
 }
 
-namespace {
+}  // namespace testing_facade_core_tests
+
+namespace testing_facade_extension_tests {
 
 struct custom_extension_events final {
     std::vector<std::string> log_{};
@@ -1710,8 +1708,6 @@ constexpr ruvia::erased_capability_ops custom_extension_ops{
 },
 };
 
-}  // namespace
-
 TEST(Ruvia, testing_facade_supports_install_and_custom_worker_capability_extension) {
     auto shared_events = std::make_shared<custom_extension_events>();
     shared_events->prefix_ = "plugin";
@@ -1744,3 +1740,171 @@ TEST(Ruvia, testing_facade_supports_install_and_custom_worker_capability_extensi
     const std::vector<std::string> expected{"create", "connect", "request", "close_now", "join", "destroy"};
     EXPECT_EQ(shared_events->log_, expected);
 }
+
+TEST(Ruvia, testing_facade_rolls_back_connected_extensions_when_later_connect_throws) {
+    struct rollback_events final {
+        std::vector<std::string> log_{};
+    };
+    struct first_instance final {
+        rollback_events* events_{nullptr};
+        ruvia::worker_ref worker_{};
+    };
+    struct second_instance final {
+        rollback_events* events_{nullptr};
+    };
+    struct first_tag final {};
+    struct second_tag final {};
+
+    constexpr ruvia::erased_capability_ops first_ops{
+        .destroy_ = [](void* raw) noexcept {
+        auto* const instance = static_cast<first_instance*>(raw);
+        instance->events_->log_.emplace_back("destroy-1");
+        delete instance;
+    },
+        .empty_ = [](const void*) noexcept {
+        return false;
+    },
+        .connect_ = [](void* raw) -> ruvia::task<void> {
+        static_cast<first_instance*>(raw)->events_->log_.emplace_back("connect-1");
+        co_return;
+    },
+        .close_now_ = [](void* raw) noexcept {
+        static_cast<first_instance*>(raw)->events_->log_.emplace_back("close-1");
+    },
+        .join_ = [](void* raw) -> ruvia::task<void> {
+        auto* const instance = static_cast<first_instance*>(raw);
+        (void)co_await ruvia::sleep_for(instance->worker_, std::chrono::milliseconds(5));
+        instance->events_->log_.emplace_back("join-1");
+    },
+    };
+
+    constexpr ruvia::erased_capability_ops second_ops{
+        .destroy_ = [](void* raw) noexcept {
+        auto* const instance = static_cast<second_instance*>(raw);
+        instance->events_->log_.emplace_back("destroy-2");
+        delete instance;
+    },
+        .empty_ = [](const void*) noexcept {
+        return false;
+    },
+        .connect_ = [](void* raw) -> ruvia::task<void> {
+        static_cast<second_instance*>(raw)->events_->log_.emplace_back("connect-2");
+        throw std::runtime_error("cap2 connect failed");
+    },
+        .close_now_ = [](void* raw) noexcept {
+        static_cast<second_instance*>(raw)->events_->log_.emplace_back("close-2");
+    },
+        .join_ = [](void* raw) -> ruvia::task<void> {
+        static_cast<second_instance*>(raw)->events_->log_.emplace_back("join-2");
+        co_return;
+    },
+    };
+
+    auto events = std::make_shared<rollback_events>();
+    ruvia::test_app app;
+    app.controllers<testing_facade_extension_controller>().edit_capability_extension([&events, first_ops, second_ops](std::vector<ruvia::worker_capability_extension>& extensions) {
+        extensions.push_back(ruvia::worker_capability_extension{
+            .key_ = ruvia::type_key<second_tag>(),
+            .start_order_ = 2,
+            .app_config_ = events,
+            .create_ = [](asio::io_context&, const ruvia::worker_ref&, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
+            auto* const out = const_cast<rollback_events*>(static_cast<const rollback_events*>(config));
+            out->log_.emplace_back("create-2");
+            return new second_instance{out};
+        },
+            .ops_ = second_ops,
+        });
+        extensions.push_back(ruvia::worker_capability_extension{
+            .key_ = ruvia::type_key<first_tag>(),
+            .start_order_ = 1,
+            .app_config_ = events,
+            .create_ = [](asio::io_context&, const ruvia::worker_ref& worker_value, const void* config, ruvia::worker_capability_extension::peer_lookup_type, void*) -> void* {
+            auto* const out = const_cast<rollback_events*>(static_cast<const rollback_events*>(config));
+            out->log_.emplace_back("create-1");
+            return new first_instance{out, worker_value};
+        },
+            .ops_ = first_ops,
+        });
+    });
+
+    EXPECT_THROW((void)app.dispatch(ruvia::test_request::get("/t-ext/ping")), std::runtime_error);
+    const std::vector<std::string> expected{"create-1", "create-2", "connect-1", "connect-2", "close-2", "close-1", "join-2", "join-1", "destroy-2", "destroy-1"};
+    EXPECT_EQ(events->log_, expected);
+}
+
+class apply_rate_limit_headers_middleware final {
+public:
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+        co_await next();
+        auto editor = c.edit_response();
+        ruvia::apply_rate_limit_headers(editor, {.allowed_ = false, .limit_ = 10, .remaining_ = 0, .retry_after_ms_ = 1000, .reset_after_ms_ = 2000});
+    }
+};
+
+class nested_group_ws_connect_and_rate_limit_controller final {
+public:
+    using single_request_limit = ruvia::rate_limit<1, 60000>;
+
+    RUVIA_ROUTES_BEGIN(nested_group_ws_connect_and_rate_limit_controller)
+    RUVIA_GROUP_BEGIN("/g1")
+    RUVIA_GROUP_BEGIN("/g2")
+    RUVIA_GET_WS("/ws", ws_handler, single_request_limit);
+    RUVIA_GET_WS("/ws-cfg", ws_handler, (ruvia::websocket_route_config{}), single_request_limit);
+    RUVIA_CONNECT("nested-tunnel.test:443", connect_handler, single_request_limit);
+    RUVIA_GET("/limited", limited_handler, single_request_limit);
+    RUVIA_GET("/headers", limit_headers, apply_rate_limit_headers_middleware);
+    RUVIA_GROUP_END
+    RUVIA_GROUP_END
+    RUVIA_ROUTES_END
+
+    ruvia::task<void> ws_handler(ruvia::context&) {
+        co_return;
+    }
+
+    ruvia::task<void> connect_handler(ruvia::context&) {
+        co_return;
+    }
+
+    ruvia::task<ruvia::http_response> limited_handler(ruvia::context& c) {
+        co_return c.text("ok");
+    }
+
+    ruvia::task<ruvia::http_response> limit_headers(ruvia::context& c) {
+        const auto status = c.request().query("status").value_or("429") == "200" ? ruvia::http_status::ok : ruvia::http_status::too_many_requests;
+        co_return c.text("rate-check", {.status_ = status});
+    }
+};
+
+TEST(Ruvia, nested_groups_rate_limit_ws_connect_and_editor_429_cache_control) {
+    ruvia::test_app app;
+    app.controllers<nested_group_ws_connect_and_rate_limit_controller>();
+
+    // Nested RUVIA_GROUP_BEGIN enforces rate_limit across buffered routes and
+    // registers upgrade routes (non-buffered, so test_app resolves them instead of 404).
+    const auto first_limited = app.dispatch(ruvia::test_request::get("/g1/g2/limited"));
+    EXPECT_EQ(first_limited.status(), ruvia::http_status::ok);
+    const auto second_limited = app.dispatch(ruvia::test_request::get("/g1/g2/limited"));
+    EXPECT_EQ(second_limited.status(), ruvia::http_status::too_many_requests);
+    EXPECT_EQ(second_limited.header("Cache-Control"), std::string_view("no-store"));
+
+    const auto ws_match = app.dispatch(ruvia::test_request::get("/g1/g2/ws"));
+    EXPECT_EQ(ws_match.status(), ruvia::http_status::internal_server_error);
+    const auto ws_cfg_match = app.dispatch(ruvia::test_request::get("/g1/g2/ws-cfg"));
+    EXPECT_EQ(ws_cfg_match.status(), ruvia::http_status::internal_server_error);
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/g1/g2/missing")).status(), ruvia::http_status::not_found);
+
+    const auto limited_429 = app.dispatch(ruvia::test_request::get("/g1/g2/headers?status=429"));
+    EXPECT_EQ(limited_429.status(), ruvia::http_status::too_many_requests);
+    EXPECT_EQ(limited_429.header("Cache-Control"), std::string_view("no-store"));
+    EXPECT_EQ(limited_429.header("Retry-After"), std::string_view("1"));
+    EXPECT_EQ(limited_429.header("X-RateLimit-Limit"), std::string_view("10"));
+    EXPECT_EQ(limited_429.header("X-RateLimit-Remaining"), std::string_view("0"));
+    EXPECT_EQ(limited_429.header("X-RateLimit-Reset"), std::string_view("2"));
+
+    const auto ok_200 = app.dispatch(ruvia::test_request::get("/g1/g2/headers?status=200"));
+    EXPECT_EQ(ok_200.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(ok_200.header("Cache-Control").has_value());
+    EXPECT_EQ(ok_200.header("Retry-After"), std::string_view("1"));
+}
+
+}  // namespace testing_facade_extension_tests

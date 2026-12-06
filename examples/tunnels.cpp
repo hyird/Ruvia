@@ -15,7 +15,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
-namespace {
+namespace ruvia::examples::tunnels_example {
 
 class tunnel_controller final {
 public:
@@ -56,7 +56,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::tunnels_example
 
 int main() {
     try {

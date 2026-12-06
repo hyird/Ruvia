@@ -2368,7 +2368,7 @@ TEST(Ruvia, redis_resp_values_preserve_mixed_nested_array_across_reads) {
 
 }  // namespace redis_client_test
 
-namespace {
+namespace redis_subscription_tests {
 
 [[nodiscard]] std::string bulk(std::string_view value) {
     return "$" + std::string(std::to_string(value.size())) + "\r\n" + std::string(value) + "\r\n";
@@ -3060,8 +3060,6 @@ ruvia::task<void> expect_subscription_message(ruvia::redis_subscription& subscri
     }
 }
 
-}  // namespace
-
 TEST(Ruvia, redis_subscription_delivers_confirmations_and_messages_in_wire_order) {
     pubsub_peer peer;
     ruvia::event_loop_pool pool({.loop_count_ = 1});
@@ -3360,6 +3358,8 @@ TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
         co_await client.shutdown();
     }());
 }
+
+}  // namespace redis_subscription_tests
 
 namespace {
 
@@ -3663,12 +3663,12 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
                                                                                                });
         EXPECT_FALSE(blocking_nil.has_value());
 
-        const auto blocking_data = co_await redis.with_options({.timeout_ = 2s}).xread(streams, {
-                                                                                                    .block_ = ruvia::redis_block_wait::indefinitely(),
-                                                                                                });
-        EXPECT_TRUE(blocking_data.has_value());
-        if (blocking_data.has_value()) {
-            EXPECT_EQ(blocking_data->size(), std::size_t{2});
+        const auto blocking_payload = co_await redis.with_options({.timeout_ = 2s}).xread(streams, {
+                                                                                                       .block_ = ruvia::redis_block_wait::indefinitely(),
+                                                                                                   });
+        EXPECT_TRUE(blocking_payload.has_value());
+        if (blocking_payload.has_value()) {
+            EXPECT_EQ(blocking_payload->size(), std::size_t{2});
         }
 
         // INFO without and with a section, plus inside a pipeline (regular pool, connection 0).
@@ -3815,13 +3815,13 @@ TEST(Ruvia, redis_pool_shared_auto_pipelining_coalesces_concurrent_commands_and_
             });
         }
 
-        static ruvia::task<void> run_live_get(ruvia::redis_executor redis_handle, std::string key, std::optional<std::string>& out) {
-            out = co_await redis_handle.get(key);
+        static ruvia::task<void> run_live_get(ruvia::redis_executor executor, std::string key, std::optional<std::string>& out) {
+            out = co_await executor.get(key);
         }
 
-        static ruvia::task<void> run_cancellable_get(ruvia::redis_executor redis_handle, std::string key, std::optional<std::string>& out, std::optional<std::error_code>& err_out) {
+        static ruvia::task<void> run_cancellable_get(ruvia::redis_executor executor, std::string key, std::optional<std::string>& out, std::optional<std::error_code>& err_out) {
             try {
-                out = co_await redis_handle.get(key);
+                out = co_await executor.get(key);
             } catch (const ruvia::redis_error& err) {
                 err_out = err.code();
             }
@@ -3973,8 +3973,8 @@ TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_
         try {
             (void)co_await std::move(short_tx).exec_each<ruvia::redis_value>();
             ADD_FAILURE() << "accepted an EXEC array shorter than the queued commands";
-        } catch (const ruvia::redis_error& error) {
-            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+        } catch (const ruvia::redis_error& exec_error) {
+            EXPECT_EQ(exec_error.code(), ruvia::backend_error_code::protocol_error);
         }
     });
 }

@@ -47,12 +47,6 @@ namespace ruvia::detail {
 
 using http2_field_list = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NONE>;
 
-// SETTINGS_MAX_HEADER_LIST_SIZE limits the decoded field section, not the
-// serialized HPACK block. Huffman coding can spend up to 30 bits per decoded
-// octet, so four encoded bytes per decoded-budget byte bound a valid block while
-// keeping a hard memory limit for incomplete CONTINUATION sequences.
-inline constexpr std::size_t max_http2_encoded_header_block_bytes = 4 * max_http_header_bytes;
-
 // Request TE values are validated with the other request-field semantics
 // (validate_request_field: only "trailers", RFC 9113 Section 8.2.2).
 [[nodiscard]] inline bool http2_is_valid_regular_header(std::string_view name, std::string_view value) noexcept {

@@ -754,7 +754,7 @@ application& stage_application_listeners(application& app_value, detail::app_sta
     if (replacement->configs_.empty()) {
         throw std::invalid_argument("listen config list must not be empty");
     }
-    std::vector<detail::http_server_listener_definition> retired;
+    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired;
     detail::mutate_stopped_app(app_value, state, "cannot change listeners while app is running", [&replacement, &retired](detail::app_state& state_value) {
         state_value.staged_listeners_.swap(replacement);
         retired.swap(state_value.listeners_);

@@ -415,7 +415,7 @@ private:
         co_return c.text(std::move(body), {.cookies_ = cookies_value});
     }
 
-    ruvia::task<ruvia::http_response> manual_body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> manual_body(ruvia::context&) {
         ruvia::http_response response;
         response.status(ruvia::http_status::accepted);
         response.header("Content-Type", "text/plain; charset=UTF-8");

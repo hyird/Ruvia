@@ -502,7 +502,7 @@ public:
     explicit client_handshake(std::span<const ruvia::http_header_view> headers = {}, std::span<const std::string_view> protocols = {}, ruvia::websocket_client_deflate_offer deflate = {}) :
         negotiation_({.subprotocols_ = protocols, .deflate_ = deflate}) {
         ruvia::validate_websocket_client_handshake_headers(headers);
-        ruvia::base64_encode(key_, ruvia::as_bytes(nonce));
+        (void)ruvia::base64_encode(key_, ruvia::as_bytes(nonce));
         for (const auto header : headers) {
             headers_.emplace_back(header.name(), header.value());
         }
@@ -972,7 +972,7 @@ struct server_endpoint final {
 // it borrows the shared codecs or owns a per-connection codec, and with the
 // shared codecs the connection's resource never holds codec state.
 
-struct mask_source {
+struct mask_source final {
     unsigned calls_{0};
     bool fail_{false};
     static bool generate(void* context_value, websocket_mask_key_type& key) noexcept {

@@ -20,7 +20,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
-namespace {
+namespace ruvia::examples::http_features_example {
 
 class feature_controller final {
 public:
@@ -120,7 +120,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::http_features_example
 
 int main() {
     try {

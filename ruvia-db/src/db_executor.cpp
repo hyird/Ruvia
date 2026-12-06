@@ -185,7 +185,7 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     auto result_value = co_await detail::visit_db_pool(client, [&](auto& pool) {
         return pool.stream(std::move(sql), std::move(params), std::move(stream_options));
     });
-    result_value.bind_operation_scope(operation_scope, io_metrics, std::move(request_link));
+    result_value.bind_operation_scope(operation_scope, io_metrics, std::move(request_link), std::move(request_stop));
     co_return result_value;
 }
 

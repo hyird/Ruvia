@@ -24,7 +24,7 @@
 #include "ruvia/redis_executor.h"
 #include "ruvia/streaming.h"
 
-namespace {
+namespace ruvia::examples::redis_pubsub_example {
 
 constexpr std::string_view channel_name = "ruvia:example:channel";
 constexpr std::string_view channel_pattern = "ruvia:example:*";
@@ -82,7 +82,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::redis_pubsub_example
 
 int main() {
     try {

@@ -20,7 +20,7 @@ template <typename member_type>
 struct capability_owner;
 
 template <typename owner_type>
-struct capability_owner<void (owner_type::*)() noexcept> {
+struct capability_owner<void (owner_type::*)() noexcept> final {
     using type = owner_type;
 };
 
@@ -62,7 +62,7 @@ public:
         void operator&() const = delete;
 
         [[nodiscard]] bool await_ready();
-        bool await_suspend(std::coroutine_handle<> continuation) noexcept;
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
         void await_resume() const noexcept {}
 
     private:

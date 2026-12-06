@@ -44,10 +44,9 @@ struct websocket_close_code_policy final {
     static constexpr bool implicit_conversion = false;
     static constexpr const char* invalid_value_message = "invalid WebSocket Close status code";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        const auto integer_value = +value;
-        return (integer_value >= 1000 && integer_value <= 1003) || (integer_value >= 1007 && integer_value <= 1014) || (integer_value >= 3000 && integer_value <= 4999);
+        return (std::cmp_greater_equal(value, 1000) && std::cmp_less_equal(value, 1003)) || (std::cmp_greater_equal(value, 1007) && std::cmp_less_equal(value, 1014)) || (std::cmp_greater_equal(value, 3000) && std::cmp_less_equal(value, 4999));
     }
 };
 }  // namespace detail
@@ -136,13 +135,13 @@ public:
     // Construct a zero-copy message over caller-owned payload storage, rejecting
     // direct owning temporaries. Keep that storage alive and unchanged until the
     // view, or a send operation borrowing it, is no longer in use.
-    [[nodiscard]] static constexpr websocket_message borrow(websocket_opcode opcode, borrowed_text payload_value) noexcept {
+    [[nodiscard]] static constexpr websocket_message borrow(websocket_opcode opcode, borrowed_text payload_value RUVIA_LIFETIMEBOUND) noexcept {
         return websocket_message(opcode, payload_value.view());
     }
 
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
-    [[nodiscard]] static websocket_message borrow(websocket_opcode opcode, bytes_type&& payload_value) noexcept {
+    [[nodiscard]] static websocket_message borrow(websocket_opcode opcode, bytes_type&& payload_value RUVIA_LIFETIMEBOUND) noexcept {
         const borrowed_bytes borrowed(std::forward<bytes_type>(payload_value));
         return websocket_message(opcode, as_chars(borrowed.view()));
     }
@@ -487,12 +486,12 @@ struct websocket_frame_options final {
 // bytes would expire before the transport writes them.
 class websocket_borrowed_payload final {
 public:
-    explicit constexpr websocket_borrowed_payload(borrowed_text bytes) noexcept :
+    explicit constexpr websocket_borrowed_payload(borrowed_text bytes RUVIA_LIFETIMEBOUND) noexcept :
         bytes_(bytes.view()) {}
 
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
-    explicit websocket_borrowed_payload(bytes_type&& bytes) noexcept :
+    explicit websocket_borrowed_payload(bytes_type&& bytes RUVIA_LIFETIMEBOUND) noexcept :
         bytes_(as_chars(borrowed_bytes(std::forward<bytes_type>(bytes)).view())) {}
 
     template <detail::temporary_owning_contiguous_range<std::byte> range_type>

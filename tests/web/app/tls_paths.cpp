@@ -505,10 +505,6 @@ bool resumes_with_fresh_tls13_tickets(asio::io_context& io, const asio::ip::tcp:
     return next && SSL_SESSION_is_resumable(next.get()) == 1;
 }
 
-}  // namespace tls_paths_test
-
-using namespace tls_paths_test;
-
 // Every TLS file (certificate chain, encrypted private key, client CA bundle
 // and the SNI identity) lives under a path that no ANSI code page can encode.
 // Startup prepares the staged credentials off-worker and cleanses its password
@@ -717,3 +713,5 @@ TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
     }
     app.on_start(nullptr);
 }
+
+}  // namespace tls_paths_test

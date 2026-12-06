@@ -70,14 +70,14 @@ using ruvia::protocol_byte_limit;
 
 inline constexpr std::size_t decoded_body_limit = 16 * 1024 * 1024;
 
-inline std::string zlib_deflate_compress(std::string_view data) {
+inline std::string zlib_deflate_compress(std::string_view wire_bytes) {
     z_stream stream{};
     if (deflateInit(&stream, Z_BEST_COMPRESSION) != Z_OK) {
         return {};
     }
-    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
-    stream.avail_in = static_cast<uInt>(data.size());
-    std::string output(data.size() + 256, '\0');
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire_bytes.data()));
+    stream.avail_in = static_cast<uInt>(wire_bytes.size());
+    std::string output(wire_bytes.size() + 256, '\0');
     stream.next_out = reinterpret_cast<Bytef*>(output.data());
     stream.avail_out = static_cast<uInt>(output.size());
     const int status = deflate(&stream, Z_FINISH);
@@ -90,13 +90,13 @@ inline std::string zlib_deflate_compress(std::string_view data) {
     return output;
 }
 
-inline std::string gzip_compress(std::string_view data) {
+inline std::string gzip_compress(std::string_view wire_bytes) {
     z_stream stream{};
     if (deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         return {};
     }
-    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
-    stream.avail_in = static_cast<uInt>(data.size());
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire_bytes.data()));
+    stream.avail_in = static_cast<uInt>(wire_bytes.size());
     std::string out;
     char buffer[16384];
     int status = Z_OK;
@@ -131,24 +131,24 @@ inline transfer_decode_observation append_transfer_decoded(http_transfer_coding_
     }
 }
 
-inline std::string brotli_compress(std::string_view data) {
-    std::size_t bound = BrotliEncoderMaxCompressedSize(data.size());
+inline std::string brotli_compress(std::string_view wire_bytes) {
+    std::size_t bound = BrotliEncoderMaxCompressedSize(wire_bytes.size());
     if (bound == 0) {
-        bound = data.size() + 1024;
+        bound = wire_bytes.size() + 1024;
     }
     std::string out(bound, '\0');
     std::size_t out_size = bound;
-    if (BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_DEFAULT_MODE, data.size(), reinterpret_cast<const std::uint8_t*>(data.data()), &out_size, reinterpret_cast<std::uint8_t*>(out.data())) != BROTLI_TRUE) {
+    if (BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_DEFAULT_MODE, wire_bytes.size(), reinterpret_cast<const std::uint8_t*>(wire_bytes.data()), &out_size, reinterpret_cast<std::uint8_t*>(out.data())) != BROTLI_TRUE) {
         return {};
     }
     out.resize(out_size);
     return out;
 }
 
-inline std::string zstd_compress(std::string_view data) {
-    const std::size_t bound = ZSTD_compressBound(data.size());
+inline std::string zstd_compress(std::string_view wire_bytes) {
+    const std::size_t bound = ZSTD_compressBound(wire_bytes.size());
     std::string out(bound, '\0');
-    const std::size_t size = ZSTD_compress(out.data(), bound, data.data(), data.size(), 3);
+    const std::size_t size = ZSTD_compress(out.data(), bound, wire_bytes.data(), wire_bytes.size(), 3);
     if (ZSTD_isError(size)) {
         return {};
     }
@@ -156,7 +156,7 @@ inline std::string zstd_compress(std::string_view data) {
     return out;
 }
 
-inline std::string zstd_compress_with_window(std::string_view data, int window_log) {
+inline std::string zstd_compress_with_window(std::string_view wire_bytes, int window_log) {
     auto* context_value = ZSTD_createCCtx();
     if (context_value == nullptr) {
         return {};
@@ -170,8 +170,8 @@ inline std::string zstd_compress_with_window(std::string_view data, int window_l
     if (ZSTD_isError(ZSTD_CCtx_setParameter(context_value, ZSTD_c_windowLog, window_log)) != 0 || ZSTD_isError(ZSTD_CCtx_setParameter(context_value, ZSTD_c_contentSizeFlag, 0)) != 0) {
         return {};
     }
-    std::string output(ZSTD_compressBound(data.size()), '\0');
-    const auto size = ZSTD_compress2(context_value, output.data(), output.size(), data.data(), data.size());
+    std::string output(ZSTD_compressBound(wire_bytes.size()), '\0');
+    const auto size = ZSTD_compress2(context_value, output.data(), output.size(), wire_bytes.data(), wire_bytes.size());
     if (ZSTD_isError(size) != 0) {
         return {};
     }

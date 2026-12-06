@@ -10,7 +10,7 @@ function(ruvia_apply_test_warnings name)
             target_link_options(${name} PRIVATE "$<$<CONFIG:Release>:/LTCG>")
         endif()
     else()
-        target_compile_options(${name} PRIVATE -Wall)
+        target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
             target_compile_options(${name} PRIVATE -Wshadow=local -Wno-psabi)
         endif()
@@ -108,6 +108,7 @@ if(RUVIA_BUILD_HTTP)
         http/ip_address.cpp
         http/json_value.cpp
         http/model.cpp
+        http/model_json.cpp
         http/model_values.cpp
         http/multipart.cpp
         http/port_number.cpp
@@ -301,7 +302,7 @@ if(RUVIA_BUILD_WEB)
         web/http/context_request_lookups.cpp
         web/http/crypto.cpp
         web/http/jwt.cpp
-        web/http/model_json.cpp
+        web/http/model_binding.cpp
         web/http/response_stream.cpp
         web/http/security_headers.cpp
         web/http/session.cpp

@@ -142,7 +142,7 @@ http1_body_decode_result http1_body_decoder::run(std::string_view available, std
     }
     eof_ = eof_ || eof;
     try {
-        return step(available, scratch.first(std::min(scratch.size(), max_output_bytes)), max_output_bytes, eof_);
+        return step(available, scratch.first((std::min)(scratch.size(), max_output_bytes)), max_output_bytes, eof_);
     } catch (...) {
         // Transfer faults cannot report wire progress. A trailer allocation
         // failure instead leaves the chunk decoder ready to retry.

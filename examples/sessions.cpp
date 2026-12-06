@@ -22,7 +22,7 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 
-namespace {
+namespace ruvia::examples::sessions_example {
 
 class session_controller final {
 public:
@@ -64,7 +64,7 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace ruvia::examples::sessions_example
 
 int main() {
     try {

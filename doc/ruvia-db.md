@@ -1285,40 +1285,40 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `bool has_where() const` | 是否有 `WHERE` |
 | `bool has_writes() const` | 当前语句及其有效 CTE / 集合操作图是否含写入；不计被替换或失败追加的快照 |
 | `bool has_grouping() const` | 是否有分组 |
-| `db_query& cache(const db_cache_options& options = {})` | 设置结果缓存（需别名注册自定义 `db_query_cache_store` 或启用 Redis 缓存） |
+| `db_query& cache(const db_cache_options& options = {}) RUVIA_LIFETIMEBOUND` | 设置结果缓存（需别名注册自定义 `db_query_cache_store` 或启用 Redis 缓存） |
 | `static std::string render_expression(const db_expr& expression, db_driver driver)` | 以内联字面量渲染单个表达式 |
-| `db_query& select(std::span<const db_selection> projections)` / `db_query& select(std::initializer_list<db_selection> projections)` / `db_query& select(const db_selection& projection)` | 替换投影 |
-| `db_query& add_select(const db_selection& projection)` | 追加投影 |
-| `db_query& from(std::string_view table, std::string_view alias = {})` | 表来源 |
-| `db_query& from(const db_query& query, std::string_view alias, const db_source_options& options = {})` / `db_query& from(db_query&& query, std::string_view alias, const db_source_options& options = {})` | 子查询来源（复制 / 接管） |
-| `db_query& clear_source()` | 清除来源 |
-| `db_query& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {})` | 表连接（`ON` 或 `USING`） |
-| `db_query& join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options = {})` / `db_query& join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {})` | 子查询连接 |
-| `db_query& where(const db_expr& predicate)` / `and_where(const db_expr& predicate)` / `or_where(const db_expr& predicate)` / `clear_where()` | `WHERE` |
-| `db_query& group_by(argument_list<db_expr> expressions)` / `add_group_by(const db_expr& expression)` | `GROUP BY` |
-| `db_query& having(const db_expr& predicate)` / `and_having(const db_expr& predicate)` / `or_having(const db_expr& predicate)` / `clear_having()` | `HAVING` |
-| `db_query& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_)` | 替换排序 |
-| `db_query& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_)` | 追加排序 |
-| `db_query& clear_order()` | 清除排序 |
-| `db_query& limit(std::optional<query_row_count> count)` | `LIMIT`；`std::nullopt` 清除 |
-| `template <std::integral integer_type> requires (!std::same_as<integer_type, bool>) db_query& limit(integer_type count)` | 整数 `LIMIT`；负数抛 `std::invalid_argument` |
-| `db_query& offset(std::optional<query_row_count> count)` | `OFFSET` |
-| `template <std::integral integer_type> requires (!std::same_as<integer_type, bool>) db_query& offset(integer_type count)` | 整数 `OFFSET`；负数抛 `std::invalid_argument` |
-| `db_query& distinct(bool enabled = true)` | `DISTINCT` |
-| `db_query& returning(argument_list<db_selection> expressions)` | `RETURNING` |
-| `db_query& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {})` | 切换为 `INSERT`；已有位置行不能换列表重解释 |
-| `db_query& values(argument_list<db_expr> row)` | 追加一行 `VALUES` |
-| `db_query& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count)` | 按列名追加行优先批次，扩展列并集；缺失字段为 `DEFAULT`；`values.size() == columns.size() * row_count`；只支持一行显式全默认行，多行全默认需至少一个具名列；拒绝的批次保持原语义 |
-| `db_query& insert_from(const db_query& query)` / `db_query& insert_from(db_query&& query)` | `INSERT ... SELECT` |
-| `db_query& on_conflict(const db_conflict_options& conflict)` | 可移植 Upsert |
-| `db_query& update(std::string_view table, std::string_view alias = {})` | 切换为 `UPDATE` |
-| `db_query& set(std::string_view column, const db_expr& value)` / `db_query& set(const db_assignment& assignment)` | 单项赋值 |
-| `db_query& set(std::span<const db_assignment> assignments)` / `db_query& set(std::initializer_list<db_assignment> assignments)` | 批量赋值；全部准备好才发布，失败保留旧赋值，重复列取最后一个 |
-| `db_query& delete_from(std::string_view table, std::string_view alias = {})` | 切换为 `DELETE` |
-| `db_query& lock(const db_lock_options& options)` | 行锁子句；完整构造后才替换旧锁 |
-| `db_query& clear_lock()` | 清除锁 |
-| `db_query& with(std::string_view name, const db_query& query, const db_cte_options& options = {})` / `db_query& with(std::string_view name, db_query&& query, const db_cte_options& options = {})` | CTE；写入 CTE 应留在顶层 |
-| `db_query& combine(db_set_operation operation, const db_query& query)` / `db_query& combine(db_set_operation operation, db_query&& query)` | `UNION` / `INTERSECT` / `EXCEPT`；含写入 CTE 的集合操作不能作为只读来源 |
+| `db_query& select(std::span<const db_selection> projections) RUVIA_LIFETIMEBOUND` / `db_query& select(std::initializer_list<db_selection> projections) RUVIA_LIFETIMEBOUND` / `db_query& select(const db_selection& projection) RUVIA_LIFETIMEBOUND` | 替换投影 |
+| `db_query& add_select(const db_selection& projection) RUVIA_LIFETIMEBOUND` | 追加投影 |
+| `db_query& from(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND` | 表来源 |
+| `db_query& from(const db_query& query, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND` / `db_query& from(db_query&& query, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND` | 子查询来源（复制 / 接管） |
+| `db_query& clear_source() RUVIA_LIFETIMEBOUND` | 清除来源 |
+| `db_query& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {}) RUVIA_LIFETIMEBOUND` | 表连接（`ON` 或 `USING`） |
+| `db_query& join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND` / `db_query& join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) RUVIA_LIFETIMEBOUND` | 子查询连接 |
+| `db_query& where(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `and_where(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `or_where(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `clear_where() RUVIA_LIFETIMEBOUND` | `WHERE` |
+| `db_query& group_by(argument_list<db_expr> expressions) RUVIA_LIFETIMEBOUND` / `add_group_by(const db_expr& expression) RUVIA_LIFETIMEBOUND` | `GROUP BY` |
+| `db_query& having(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `and_having(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `or_having(const db_expr& predicate) RUVIA_LIFETIMEBOUND` / `clear_having() RUVIA_LIFETIMEBOUND` | `HAVING` |
+| `db_query& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND` | 替换排序 |
+| `db_query& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) RUVIA_LIFETIMEBOUND` | 追加排序 |
+| `db_query& clear_order() RUVIA_LIFETIMEBOUND` | 清除排序 |
+| `db_query& limit(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND` | `LIMIT`；`std::nullopt` 清除 |
+| `template <std::integral integer_type> requires (!std::same_as<integer_type, bool>) db_query& limit(integer_type count) RUVIA_LIFETIMEBOUND` | 整数 `LIMIT`；负数抛 `std::invalid_argument` |
+| `db_query& offset(std::optional<query_row_count> count) RUVIA_LIFETIMEBOUND` | `OFFSET` |
+| `template <std::integral integer_type> requires (!std::same_as<integer_type, bool>) db_query& offset(integer_type count) RUVIA_LIFETIMEBOUND` | 整数 `OFFSET`；负数抛 `std::invalid_argument` |
+| `db_query& distinct(bool enabled = true) RUVIA_LIFETIMEBOUND` | `DISTINCT` |
+| `db_query& returning(argument_list<db_selection> expressions) RUVIA_LIFETIMEBOUND` | `RETURNING` |
+| `db_query& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}) RUVIA_LIFETIMEBOUND` | 切换为 `INSERT`；已有位置行不能换列表重解释 |
+| `db_query& values(argument_list<db_expr> row) RUVIA_LIFETIMEBOUND` | 追加一行 `VALUES` |
+| `db_query& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) RUVIA_LIFETIMEBOUND` | 按列名追加行优先批次，扩展列并集；缺失字段为 `DEFAULT`；`values.size() == columns.size() * row_count`；只支持一行显式全默认行，多行全默认需至少一个具名列；拒绝的批次保持原语义 |
+| `db_query& insert_from(const db_query& query) RUVIA_LIFETIMEBOUND` / `db_query& insert_from(db_query&& query) RUVIA_LIFETIMEBOUND` | `INSERT ... SELECT` |
+| `db_query& on_conflict(const db_conflict_options& conflict) RUVIA_LIFETIMEBOUND` | 可移植 Upsert |
+| `db_query& update(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND` | 切换为 `UPDATE` |
+| `db_query& set(std::string_view column, const db_expr& value) RUVIA_LIFETIMEBOUND` / `db_query& set(const db_assignment& assignment) RUVIA_LIFETIMEBOUND` | 单项赋值 |
+| `db_query& set(std::span<const db_assignment> assignments) RUVIA_LIFETIMEBOUND` / `db_query& set(std::initializer_list<db_assignment> assignments) RUVIA_LIFETIMEBOUND` | 批量赋值；全部准备好才发布，失败保留旧赋值，重复列取最后一个 |
+| `db_query& delete_from(std::string_view table, std::string_view alias = {}) RUVIA_LIFETIMEBOUND` | 切换为 `DELETE` |
+| `db_query& lock(const db_lock_options& options) RUVIA_LIFETIMEBOUND` | 行锁子句；完整构造后才替换旧锁 |
+| `db_query& clear_lock() RUVIA_LIFETIMEBOUND` | 清除锁 |
+| `db_query& with(std::string_view name, const db_query& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND` / `db_query& with(std::string_view name, db_query&& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND` | CTE；写入 CTE 应留在顶层 |
+| `db_query& combine(db_set_operation operation, const db_query& query) RUVIA_LIFETIMEBOUND` / `db_query& combine(db_set_operation operation, db_query&& query) RUVIA_LIFETIMEBOUND` | `UNION` / `INTERSECT` / `EXCEPT`；含写入 CTE 的集合操作不能作为只读来源 |
 | `db_statement compile(db_driver driver, db_parameter_mode mode = db_parameter_mode::bound) const` | 生成目标方言语句；限制见 [4.4.1](#api-db-query-h) |
 
 <a id="api-db-schema-h"></a>
@@ -3038,8 +3038,8 @@ for (;;) {
 | `redis_pipeline pipeline() const` | 新建 pipeline，继承本句柄选项 |
 | `redis_transaction transaction() const` | 新建事务 batch |
 | `redis_subscription subscription() const` | 新建独占 Pub/Sub 连接（首次订阅时打开），绑定本句柄作用域、令牌与超时；无可停止令牌且无有限超时抛 `std::invalid_argument` |
-| `template <typename entity_type> redis_repository<entity_type> repository(const redis_search_mapping& mapping) const` | 借用 `mapping` 的 ORM repository（见 [6.2](#api-redis-orm-h)）；mapping 须活过 repository；为其他实体创建的 mapping 抛 `std::invalid_argument` |
-| `template <typename entity_type> redis_repository<entity_type> repository(const redis_search_mapping&& mapping) const = delete` | 拒绝临时 mapping，防止悬空借用 |
+| `template <typename entity_type> redis_repository<entity_type> repository(const redis_search_mapping& mapping RUVIA_LIFETIMEBOUND) const` | 借用 `mapping` 的 ORM repository（见 [6.2](#api-redis-orm-h)）；mapping 须活过 repository；为其他实体创建的 mapping 抛 `std::invalid_argument` |
+| `template <typename entity_type> redis_repository<entity_type> repository(redis_search_mapping&& mapping) const = delete` / `repository(const redis_search_mapping&& mapping) const = delete` | 拒绝临时 mapping，防止悬空借用 |
 | `template <typename entity_type> redis_repository<entity_type> repository() const` | 使用实体的无索引共享默认映射，只适合按主键读写 |
 
 #### 6.1.9 Pub/Sub 类型
@@ -3308,8 +3308,8 @@ auto reply = co_await redis.command(std::move(command));
 | `redis_predicate(redis_predicate&&) noexcept = default` | 移动构造 |
 | `redis_predicate& operator=(redis_predicate&&) noexcept = default` | 移动赋值 |
 | `bool empty() const noexcept` | 是否为空 |
-| `redis_predicate& and_where(const redis_predicate& other)` | 与 `other` 取 AND；自身为空时变为 `other` 的拷贝；`other` 为空抛 `std::invalid_argument` |
-| `redis_predicate& or_where(const redis_predicate& other)` | 取 OR；空值规则同上 |
+| `redis_predicate& and_where(const redis_predicate& other) RUVIA_LIFETIMEBOUND` | 与 `other` 取 AND；自身为空时变为 `other` 的拷贝；`other` 为空抛 `std::invalid_argument` |
+| `redis_predicate& or_where(const redis_predicate& other) RUVIA_LIFETIMEBOUND` | 取 OR；空值规则同上 |
 | `friend redis_predicate operator&&(redis_predicate left, const redis_predicate& right)` | AND；任一侧为空抛 `std::invalid_argument` |
 | `friend redis_predicate operator\|\|(redis_predicate left, const redis_predicate& right)` | OR；任一侧为空抛 `std::invalid_argument` |
 | `redis_predicate operator!() const` | 取反；空谓词抛 `std::invalid_argument` |

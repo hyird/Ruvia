@@ -17,14 +17,12 @@ namespace ruvia {
 
 namespace detail {
 
-[[nodiscard]] inline std::size_t forward_encoded_groups(const void* output, const void* input, std::size_t groups) noexcept {
-    const auto output_address = reinterpret_cast<std::uintptr_t>(output);
-    const auto input_address = reinterpret_cast<std::uintptr_t>(input);
-    if (output_address >= input_address) {
+[[nodiscard]] inline std::size_t forward_encoded_groups(const void* output, const void* input, std::size_t encoded_bytes, std::size_t groups) noexcept {
+    if (!address_within_range(input, output, encoded_bytes)) {
         return 0;
     }
-    const auto distance = input_address - output_address;
-    return distance < groups ? static_cast<std::size_t>(distance) : groups;
+    const auto distance = static_cast<std::size_t>(static_cast<const std::byte*>(input) - static_cast<const std::byte*>(output));
+    return distance < groups ? distance : groups;
 }
 
 }  // namespace detail
@@ -108,7 +106,7 @@ constexpr std::string_view encode_hex_into(std::span<char> output RUVIA_LIFETIME
     };
     auto forward_bytes = bytes.size();
     if (!std::is_constant_evaluated()) {
-        forward_bytes = forward_encoded_groups(dst, bytes.data(), bytes.size());
+        forward_bytes = forward_encoded_groups(dst, bytes.data(), 2 * bytes.size(), bytes.size());
     }
     for (auto index = bytes.size(); index != forward_bytes;) {
         encode_byte(--index);
@@ -126,7 +124,7 @@ inline void append_hex(std::string& output, byte_view bytes) {
         throw std::length_error("hex output length is not representable");
     }
     const bool aliased = !bytes.empty() && address_within_closed_range(bytes.data(), output.data(), start);
-    const auto offset = aliased ? static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(bytes.data()) - reinterpret_cast<std::uintptr_t>(output.data())) : 0;
+    const auto offset = aliased ? static_cast<std::size_t>(static_cast<const char*>(static_cast<const void*>(bytes.data())) - output.data()) : 0;
     output.resize(start + bytes.size() * 2);
     // An aliased source ends at the latest at the old terminating NUL, index
     // start, which resize rewrote with the same NUL.
@@ -139,19 +137,19 @@ inline void append_hex(std::string& output, byte_view bytes) {
 // Writes 2 * bytes.size() digits at the start of `output` and returns that
 // prefix. Output may overlap input anywhere, including in place. Throws
 // std::invalid_argument before writing when `output` is too small.
-constexpr std::string_view encode_lower_hex(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view bytes) {
+[[nodiscard]] constexpr std::string_view encode_lower_hex(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view bytes) {
     return detail::encode_hex_into<false>(output, bytes);
 }
 
-constexpr std::string_view encode_upper_hex(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view bytes) {
+[[nodiscard]] constexpr std::string_view encode_upper_hex(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view bytes) {
     return detail::encode_hex_into<true>(output, bytes);
 }
 
-inline std::string_view encode_lower_hex(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view bytes) {
+[[nodiscard]] inline std::string_view encode_lower_hex(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view bytes) {
     return encode_lower_hex(output, as_bytes(bytes));
 }
 
-inline std::string_view encode_upper_hex(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view bytes) {
+[[nodiscard]] inline std::string_view encode_upper_hex(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view bytes) {
     return encode_upper_hex(output, as_bytes(bytes));
 }
 
@@ -228,7 +226,7 @@ enum class base64_padding : std::uint8_t {
 // base64_encoded_size(input.size(), padding) characters and may overlap
 // `input` anywhere, including in place. Decode-only, invalid options or an
 // undersized `output` throw std::invalid_argument before any output is written.
-constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
+[[nodiscard]] constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
     if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
         throw std::invalid_argument("base64 decode-only options cannot encode");
     }
@@ -266,7 +264,7 @@ constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBO
     const auto groups = input.size() / 3 + (input.size() % 3 == 0 ? 0 : 1);
     auto forward_groups = groups;
     if (!std::is_constant_evaluated()) {
-        forward_groups = detail::forward_encoded_groups(dst, input.data(), groups);
+        forward_groups = detail::forward_encoded_groups(dst, input.data(), encoded_size, groups);
     }
     for (auto group = groups; group != forward_groups;) {
         encode_group(--group);
@@ -277,7 +275,7 @@ constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBO
     return {dst, encoded_size};
 }
 
-inline std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
+[[nodiscard]] inline std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, std::string_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
     return base64_encode(output, as_bytes(input), charset, padding);
 }
 

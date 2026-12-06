@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string_view>
 
 #include "ruvia/decimal_text.h"
@@ -88,7 +89,7 @@ void http2_fingerprint_collector::observe_frame(const http2_frame_metadata& fram
             default:
                 break;
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         phase_ = phase::failed;
     }
 }
@@ -180,7 +181,7 @@ void http2_fingerprint_collector::observe_header(const http2_header_metadata& he
                 phase_ = phase::complete;
                 break;
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         phase_ = phase::failed;
     }
 }

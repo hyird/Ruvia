@@ -443,6 +443,7 @@ public:
         output_(worker_value),
         config_(config) {}
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
+    http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
     http_client_output_queue output_;
     http_client_upload_config config_;
     std::vector<http_header> trailers_;

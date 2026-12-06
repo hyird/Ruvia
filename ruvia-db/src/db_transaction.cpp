@@ -508,8 +508,9 @@ std::span<const std::string> db_stream_result::column_names() const& {
     return state_ != nullptr ? std::span<const std::string>(state_->column_names_) : std::span<const std::string>{};
 }
 
-void db_stream_result::bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link) {
+void db_stream_result::bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
     request_link_ = std::move(request_link);
+    request_stop_ = std::move(request_stop);
     io_metrics_ = io_metrics;
     registration_.bind(scope, *this);
 }
@@ -520,14 +521,14 @@ void db_stream_result::expire_capability() noexcept {
 
 task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(read_task(io_metrics_, operation_guard_type(state_->operation_), state_->column_names_, std::move(operation)));
+    return registration_.attach(read_task(io_metrics_, operation_guard_type(state_->operation_), state_->column_names_, std::move(operation), request_stop_));
 }
 
-task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_metrics, operation_guard_type pending, std::vector<std::string>& column_names, operation_options operation_value) {
+task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_metrics, operation_guard_type pending, std::vector<std::string>& column_names, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto effective = admit_db_operation(operation, std::move(operation_value));
+    auto effective = admit_db_operation(operation, std::move(operation_value), request_stop);
     auto& lease_value = operation.lease();
     auto read_op = [&] {
         try {
@@ -550,17 +551,17 @@ task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_m
 
 task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(close_task(io_metrics_, operation_guard_type(state_->operation_), std::move(operation)));
+    return registration_.attach(close_task(io_metrics_, operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options operation_value) {
+task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     if (operation.finished()) {
         co_return;
     }
     operation.start();
-    auto effective = admit_db_operation(operation, std::move(operation_value));
+    auto effective = admit_db_operation(operation, std::move(operation_value), request_stop);
     auto& lease_value = operation.lease();
     auto close_op = [&] {
         try {
@@ -580,6 +581,7 @@ void db_stream_result::reset() noexcept {
     if (state_ != nullptr) {
         state_->operation_.reset();
     }
+    request_stop_ = {};
 }
 
 }  // namespace ruvia

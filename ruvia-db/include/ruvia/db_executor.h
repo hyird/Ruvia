@@ -1009,13 +1009,14 @@ private:
     // `io_metrics` is the request's counter block, or null outside a request;
     // `request_link` owns the user/request cancellation link of this stream, or
     // is null when one token alone already cancels it.
-    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link);
+    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
-    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, operation_guard_type operation, std::vector<std::string>& column_names, operation_options operation_value);
-    static task<void> close_task(request_io_metrics* io_metrics, operation_guard_type operation, operation_options operation_value);
+    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, operation_guard_type operation, std::vector<std::string>& column_names, operation_options operation_value, stop_token request_stop);
+    static task<void> close_task(request_io_metrics* io_metrics, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
 
     // Declared before state_: the lease token links through it until state_ dies.
     std::unique_ptr<const linked_operation_options> request_link_;
+    stop_token request_stop_{};
     state_owner_type state_;
     request_io_metrics* io_metrics_{nullptr};
     ::ruvia::capability_registration<&db_stream_result::expire_capability> registration_;
@@ -1973,8 +1974,9 @@ private:
 class db_statement_runner final {
 public:
     explicit db_statement_runner(const db_executor& executor) noexcept;
-    explicit db_statement_runner(db_transaction& transaction) noexcept;
+    explicit db_statement_runner(db_transaction& transaction RUVIA_LIFETIMEBOUND) noexcept;
     db_statement_runner(db_transaction&&) = delete;
+    db_statement_runner(const db_transaction&&) = delete;
     explicit db_statement_runner(const db_transaction_operations& transaction) noexcept;
     db_statement_runner(const db_statement_runner&) noexcept = default;
     db_statement_runner& operator=(const db_statement_runner&) = delete;

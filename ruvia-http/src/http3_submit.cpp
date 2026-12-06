@@ -187,7 +187,8 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
             if (parsed->incremental_) {
                 priority.inc = *parsed->incremental_ ? 1 : 0;
             }
-            (void)nghttp3_conn_set_server_stream_priority(connection_.get(), stream_id, &priority);
+            const int priority_result = nghttp3_conn_set_server_stream_priority(connection_.get(), stream_id, &priority);
+            throw_if_no_memory(priority_result);
         }
     }
     return std::nullopt;
@@ -242,14 +243,14 @@ int http3_connection::impl::resume_body_stream(std::int64_t stream_id, const str
 
 http_finish_status http3_connection::impl::submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count) {
     const int result = nghttp3_conn_submit_trailers(connection_.get(), stream_id, nv, count);
+    throw_if_no_memory(result);
     if (result != 0) {
-        throw_if_no_memory(result);
         return finish_status_from(result);
     }
     stream.send_phase_ = send_phase::trailers_ended;
     const int resume_result = resume_body_stream(stream_id, stream);
+    throw_if_no_memory(resume_result);
     if (resume_result != 0) {
-        throw_if_no_memory(resume_result);
         return finish_status_from(resume_result);
     }
     return http_finish_status::accepted;
@@ -448,6 +449,7 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
         (void)impl_->transport_status_from(result);
         return {.status_ = http_data_submit_status::closed};
     }
+    impl_->throw_if_no_memory(result);
     stream->local_content_.commit(accepted);
     return {.consumed_bytes_ = accepted, .status_ = accepted == bytes.size() ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
@@ -524,6 +526,7 @@ http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {
         impl_->throw_if_no_memory(result);
         return impl_->finish_status_from(result);
     }
+    impl_->throw_if_no_memory(result);
     return http_finish_status::accepted;
 }
 

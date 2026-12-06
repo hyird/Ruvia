@@ -158,10 +158,6 @@ std::string exchange_tls(asio::io_context& io, const asio::ip::tcp::endpoint& en
     return response;
 }
 
-}  // namespace interim_phase_timeout_test
-
-using namespace interim_phase_timeout_test;
-
 TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) {
     ruvia::test::tls_identity identity("localhost");
     const auto private_key = identity.private_key_file();
@@ -305,3 +301,5 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
     EXPECT_LT(body_bytes, completion_body_bytes);
     EXPECT_LT(elapsed, patient_write_timeout);
 }
+
+}  // namespace interim_phase_timeout_test

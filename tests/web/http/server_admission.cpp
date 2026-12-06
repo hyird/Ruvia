@@ -32,7 +32,7 @@
 // This executable owns its application, so its rate limit and short request
 // phase timeouts cannot leak into other suites.
 
-namespace {
+namespace server_admission_tests {
 
 constexpr std::size_t admitted_requests = 4;
 constexpr auto phase_timeout = std::chrono::milliseconds(200);
@@ -145,8 +145,6 @@ std::string status_codes(std::string_view output) {
     }
     return codes;
 }
-
-}  // namespace
 
 TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
     auto& io = ruvia::test::new_test_io_context();
@@ -341,3 +339,5 @@ TEST(Ruvia, http1_unread_buffered_body_keeps_the_connection) {
     EXPECT_TRUE(limited_partial.find("Connection: close\r\n") != std::string::npos);
     server.finish();
 }
+
+}  // namespace server_admission_tests

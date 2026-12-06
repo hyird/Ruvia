@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <ranges>
 #include <span>
@@ -35,17 +36,23 @@ namespace detail {
 template <typename range_type, typename element_type>
 concept temporary_owning_contiguous_range = !std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && !std::ranges::borrowed_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>;
 
-// Unsigned integer range checks avoid pointer-ordering UB across distinct objects.
+// Total pointer order ([comparisons.general]) avoids UB and casts across objects.
 [[nodiscard]] inline bool address_within_range(const void* ptr, const void* begin, std::size_t size) noexcept {
-    const auto value = reinterpret_cast<std::uintptr_t>(ptr);
-    const auto first = reinterpret_cast<std::uintptr_t>(begin);
-    return value >= first && value - first < size;
+    if (size == 0 || ptr == nullptr || begin == nullptr) {
+        return false;
+    }
+    const auto* const byte_ptr = static_cast<const std::byte*>(ptr);
+    const auto* const byte_begin = static_cast<const std::byte*>(begin);
+    return !std::less<const std::byte*>{}(byte_ptr, byte_begin) && std::less<const std::byte*>{}(byte_ptr, byte_begin + size);
 }
 
 [[nodiscard]] inline bool address_within_closed_range(const void* ptr, const void* begin, std::size_t size) noexcept {
-    const auto value = reinterpret_cast<std::uintptr_t>(ptr);
-    const auto first = reinterpret_cast<std::uintptr_t>(begin);
-    return value >= first && value - first <= size;
+    if (ptr == nullptr || begin == nullptr) {
+        return false;
+    }
+    const auto* const byte_ptr = static_cast<const std::byte*>(ptr);
+    const auto* const byte_begin = static_cast<const std::byte*>(begin);
+    return !std::less<const std::byte*>{}(byte_ptr, byte_begin) && std::less_equal<const std::byte*>{}(byte_ptr, byte_begin + size);
 }
 
 }  // namespace detail

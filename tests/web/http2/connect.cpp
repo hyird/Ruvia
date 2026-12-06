@@ -34,8 +34,8 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
-namespace {
-struct connect_observation {
+namespace http2_connect_tests {
+struct connect_observation final {
     std::mutex mutex_;
     std::string received_{};
     std::atomic<bool> saw_eof_{};
@@ -204,7 +204,6 @@ ruvia::task<void> flush_peer(asio::ip::tcp::socket& socket, ruvia::http2_connect
         }
     }
 }
-}  // namespace
 TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_requests_available) {
     auto& io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
@@ -1116,3 +1115,5 @@ TEST(Ruvia, http2_web_idle_priority_update_and_buffered_push_stream_limit_cancel
     sock.close();
     server.finish();
 }
+
+}  // namespace http2_connect_tests

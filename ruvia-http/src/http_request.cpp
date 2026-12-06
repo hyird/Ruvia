@@ -127,12 +127,16 @@ template <typename field_type>
         if (fields.empty() || retained.empty()) {
             return std::nullopt;
         }
-        const auto first = reinterpret_cast<std::uintptr_t>(fields.data());
-        const auto last = reinterpret_cast<std::uintptr_t>(fields.data() + fields.size());
-        const auto begin = reinterpret_cast<std::uintptr_t>(retained.data());
-        const auto end = reinterpret_cast<std::uintptr_t>(retained.data() + retained.size());
-        if (first < end && begin < last && first >= begin && last <= end && ((first - begin) % sizeof(http_header)) == 0) {
-            return (first - begin) / sizeof(http_header);
+        if (!detail::address_within_range(fields.data(), retained.data(), retained.size() * sizeof(http_header))) {
+            return std::nullopt;
+        }
+        const auto byte_offset = static_cast<std::size_t>(reinterpret_cast<const std::byte*>(fields.data()) - reinterpret_cast<const std::byte*>(retained.data()));
+        if ((byte_offset % sizeof(http_header)) != 0) {
+            return std::nullopt;
+        }
+        const auto index_offset = byte_offset / sizeof(http_header);
+        if (fields.size() <= retained.size() - index_offset) {
+            return index_offset;
         }
         return std::nullopt;
     }

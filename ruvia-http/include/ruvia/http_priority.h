@@ -23,9 +23,9 @@ struct http_priority_urgency_policy final {
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "HTTP priority urgency must be between 0 and 7";
 
-    template <std::integral integer_type>
+    template <detail::standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::cmp_greater_equal(+value, 0) && std::cmp_less_equal(+value, 7);
+        return std::cmp_greater_equal(value, 0) && std::cmp_less_equal(value, 7);
     }
 };
 }  // namespace detail

@@ -34,10 +34,6 @@
 #include "ruvia/http2_hpack.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
-#if defined(RUVIA_ENABLE_HTTP2)
-#include "http_server_fixture.h"
-#endif
-#include "http_server_fixture.h"
 namespace stream_disconnect_test {
 using namespace std::chrono_literals;
 using clock_type = std::chrono::steady_clock;
@@ -548,9 +544,6 @@ std::size_t fd_count() {
     return 0;
 #endif
 }
-}  // namespace stream_disconnect_test
-
-using namespace stream_disconnect_test;
 
 TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     ruvia::test::tls_identity identity("localhost");
@@ -818,3 +811,5 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
         std::rethrow_exception(client_failure);
     }
 }
+
+}  // namespace stream_disconnect_test
