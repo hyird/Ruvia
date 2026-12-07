@@ -827,8 +827,8 @@ private:
     [[nodiscard]] static bool supports_head_fallback(const route_entry& route) noexcept;
     [[nodiscard]] static std::uint64_t path_hash(std::string_view path) noexcept;
     [[nodiscard]] static std::uint64_t route_hash(http_known_method method, std::uint64_t hash) noexcept;
-    [[nodiscard]] static std::size_t find_dynamic_node(const dynamic_node_type& node, std::string_view path, route_match& match) noexcept;
-    [[nodiscard]] static std::size_t find_dynamic_node_no_params(const dynamic_node_type& node, std::string_view path) noexcept;
+    // A null capture buffer probes for Allow without storing parameter values.
+    [[nodiscard]] static std::size_t find_dynamic_node(const dynamic_node_type& node, std::string_view path, route_match* captures) noexcept;
     [[nodiscard]] static const dynamic_static_child_type* find_dynamic_static_child(const dynamic_node_type& node, std::string_view segment) noexcept;
 
     [[nodiscard]] const route_entry* find_static_route(http_known_method method, std::string_view path, std::uint64_t hash) const noexcept;

@@ -708,7 +708,14 @@ TEST(Ruvia, route_shapes_parameter_wins_over_sibling_wildcard) {
     ruvia::test_app app;
     app.controllers<route_shapes_controller>();
     EXPECT_EQ(body_of(app, "/shapes/w/1"), std::string("w-param:1"));
+    EXPECT_EQ(body_of(app, "/shapes/w"), "w-wild:");
     EXPECT_EQ(body_of(app, "/shapes/w/1/2"), std::string("w-wild:1/2"));
+    for (const std::string_view path : {"/shapes/w", "/shapes/w/1", "/shapes/w/1/2"}) {
+        SCOPED_TRACE(path);
+        const auto response = app.dispatch(ruvia::test_request::post(path));
+        EXPECT_EQ(response.status(), ruvia::http_status::method_not_allowed);
+        EXPECT_EQ(response.header("Allow"), "GET, HEAD, OPTIONS");
+    }
 }
 
 TEST(Ruvia, route_shapes_scoped_middleware_follows_the_request_path) {

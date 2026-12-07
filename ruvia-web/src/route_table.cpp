@@ -384,7 +384,7 @@ detail::route_resolution detail::route_table::resolve_connect(std::string_view p
                 continue;
             }
             route_match match;
-            const auto found = find_dynamic_node(index.root_, target, match);
+            const auto found = find_dynamic_node(index.root_, target, &match);
             if (found != no_route_index) {
                 return resolved(plan_->routes_[found], match);
             }
@@ -570,7 +570,7 @@ std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::u
         // was cleared from the candidate mask above.
         const bool has_static_routes = (plan_->static_method_mask_ & method_bit) != 0;
         const auto* const static_route = has_static_routes ? find_static_route(method, path, hash) : nullptr;
-        const auto dynamic_route_index = static_route == nullptr && (plan_->dynamic_method_mask_ & method_bit) != 0 ? find_dynamic_node_no_params(plan_->dynamic_roots_[i], path) : no_route_index;
+        const auto dynamic_route_index = static_route == nullptr && (plan_->dynamic_method_mask_ & method_bit) != 0 ? find_dynamic_node(plan_->dynamic_roots_[i], path, nullptr) : no_route_index;
         const auto* route = static_route != nullptr ? static_route : (dynamic_route_index != no_route_index ? &plan_->routes_[dynamic_route_index] : nullptr);
         if (route != nullptr) {
             mask |= 1U << i;
@@ -582,68 +582,48 @@ std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::u
     return mask;
 }
 
-std::size_t detail::route_table::find_dynamic_node(const dynamic_node_type& node_value, std::string_view path, route_match& match) noexcept {
+std::size_t detail::route_table::find_dynamic_node(const dynamic_node_type& node_value, std::string_view path, route_match* captures) noexcept {
     std::string_view segment;
     std::string_view rest;
     if (!split_path_segment(path, segment, rest)) {
         if (node_value.route_index_ != no_route_index) {
             return node_value.route_index_;
         }
-        if (node_value.wildcard_route_index_ != no_route_index && match.add({})) {
+        if (node_value.wildcard_route_index_ != no_route_index && (captures == nullptr || captures->add({}))) {
             return node_value.wildcard_route_index_;
         }
         return no_route_index;
     }
 
-    const auto original_param_count = match.size();
     if (const auto* static_child = find_dynamic_static_child(node_value, segment); static_child != nullptr) {
-        if (const auto route_index = find_dynamic_node(*static_child->node_, rest, match); route_index != no_route_index) {
-            return route_index;
-        }
-        match.truncate(original_param_count);
-    }
-
-    if (node_value.param_child_ && !segment.empty() && match.add(segment)) {
-        if (const auto route_index = find_dynamic_node(*node_value.param_child_, rest, match); route_index != no_route_index) {
-            return route_index;
-        }
-        match.truncate(original_param_count);
-    }
-
-    if (node_value.wildcard_route_index_ != no_route_index) {
-        auto capture_value = path;
-        if (capture_value.starts_with('/')) {
-            capture_value.remove_prefix(1);
-        }
-        if (match.add(capture_value)) {
-            return node_value.wildcard_route_index_;
-        }
-        match.truncate(original_param_count);
-    }
-
-    return no_route_index;
-}
-
-std::size_t detail::route_table::find_dynamic_node_no_params(const dynamic_node_type& node_value, std::string_view path) noexcept {
-    std::string_view segment;
-    std::string_view rest;
-    if (!split_path_segment(path, segment, rest)) {
-        return node_value.route_index_ != no_route_index ? node_value.route_index_ : node_value.wildcard_route_index_;
-    }
-
-    if (const auto* static_child = find_dynamic_static_child(node_value, segment); static_child != nullptr) {
-        if (const auto route_index = find_dynamic_node_no_params(*static_child->node_, rest); route_index != no_route_index) {
+        if (const auto route_index = find_dynamic_node(*static_child->node_, rest, captures); route_index != no_route_index) {
             return route_index;
         }
     }
 
-    if (node_value.param_child_ != nullptr && !segment.empty()) {
-        if (const auto route_index = find_dynamic_node_no_params(*node_value.param_child_, rest); route_index != no_route_index) {
-            return route_index;
+    if (node_value.param_child_ && !segment.empty()) {
+        const auto previous_count = captures != nullptr ? captures->size() : 0U;
+        if (captures == nullptr || captures->add(segment)) {
+            if (const auto route_index = find_dynamic_node(*node_value.param_child_, rest, captures); route_index != no_route_index) {
+                return route_index;
+            }
+            // Descendants already restored their captures on a miss.
+            if (captures != nullptr) {
+                captures->truncate(previous_count);
+            }
         }
     }
 
-    return node_value.wildcard_route_index_;
+    const auto wildcard = node_value.wildcard_route_index_;
+    if (wildcard == no_route_index || captures == nullptr) {
+        return wildcard;
+    }
+
+    auto capture = path;
+    if (capture.starts_with('/')) {
+        capture.remove_prefix(1);
+    }
+    return captures->add(capture) ? wildcard : no_route_index;
 }
 
 const detail::route_table::dynamic_static_child_type* detail::route_table::find_dynamic_static_child(const dynamic_node_type& node_value, std::string_view segment) noexcept {
@@ -678,7 +658,7 @@ const detail::route_entry* detail::route_table::find_dynamic_route(http_known_me
     if ((plan_->dynamic_method_mask_ & method_bit) == 0) {
         return nullptr;
     }
-    const auto route_index = find_dynamic_node(plan_->dynamic_roots_[method_index(method)], path, match);
+    const auto route_index = find_dynamic_node(plan_->dynamic_roots_[method_index(method)], path, &match);
     if (route_index == no_route_index || match.size() != plan_->routes_[route_index].param_names().size()) {
         match.clear();
         return nullptr;
