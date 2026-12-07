@@ -7,16 +7,20 @@
 #include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
-// Splits origin-form = absolute-path [ "?" query ] and validates both parts.
-bool split_origin_form_target(borrowed_text target_text, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
-    const auto target = target_text.view();
-    if (target.empty() || target.front() != '/') {
-        return false;
-    }
+namespace {
+
+[[nodiscard]] bool split_request_path(std::string_view target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
     const auto separator = target.find('?');
     path = separator == std::string_view::npos ? target : target.substr(0, separator);
     query = separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
     return is_valid_uri_component(path, true, false, true, policy) && is_valid_uri_component(query, true, true, false, policy);
+}
+
+}  // namespace
+
+bool split_origin_form_target(borrowed_text target_text, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
+    const auto target = target_text.view();
+    return target.starts_with('/') && split_request_path(target, path, query, policy);
 }
 
 bool is_valid_request_target_bytes(std::string_view target) noexcept {
@@ -52,13 +56,9 @@ bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::stri
 }
 
 bool is_valid_binary_request_path_components(std::string_view target, http_request_target_policy policy) noexcept {
-    if (target.empty() || !is_valid_http_request_target_policy(policy)) {
-        return false;
-    }
-    const auto separator = target.find('?');
-    const auto path = separator == std::string_view::npos ? target : target.substr(0, separator);
-    const auto query = separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
-    return is_valid_uri_component(path, true, false, true, policy) && is_valid_uri_component(query, true, true, false, policy);
+    std::string_view path;
+    std::string_view query;
+    return !target.empty() && is_valid_http_request_target_policy(policy) && split_request_path(target, path, query, policy);
 }
 
 namespace {

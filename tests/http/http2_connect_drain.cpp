@@ -1785,11 +1785,12 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
     };
 
     // Strict RFC 3986: rejects malformed :path and non-origin-form on http(s).
-    for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/[v1]", "/\xE4\xB8\xAD\xE6\x96\x87", "*"}) {
+    for (const std::string_view bad : {"", "?q=value", "relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/[v1]", "/\xE4\xB8\xAD\xE6\x96\x87", "*"}) {
         EXPECT_FALSE(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "GET", "https", bad).has_value()) << bad;
     }
     EXPECT_EQ(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "OPTIONS", "https", "*"), std::optional<std::string>("*"));
     EXPECT_FALSE(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "GET", "custom", "bad path").has_value());
+    EXPECT_EQ(feed_request(ruvia::http_request_target_policy::strict_rfc3986, "GET", "custom", "?q=value"), std::optional<std::string>("?q=value"));
 
     // proxy_preserve_utf8: allows visible ASCII and valid UTF-8, still rejects unsafe bytes & non-origin-form on https.
     constexpr std::string_view utf8_path = "/\xE6\x96\x87\xE6\xA1\xA3/[v1]?k=\xE5\x80\xBC|2";

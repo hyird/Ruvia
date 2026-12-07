@@ -346,21 +346,9 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
     if (!stream.has_method()) {
         return false;
     }
-    if (stream.has_protocol()) {
-        // RFC 8441 §4: Extended CONNECT requires our SETTINGS_ENABLE_CONNECT_PROTOCOL.
-        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_http_origin_form_target(stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
-        if (local_settings_.enable_connect_protocol_ == 0 || !peer_settings_.has_value() || stream.request_known_method() != http_known_method::connect || !stream.has_scheme() || !stream.has_path() || !stream.has_authority() || !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority()) || !valid_path || !http2_connect_content_length_acceptable(stream)) {
-            return false;
-        }
-        // RFC 8441 defines websocket extended CONNECT only for HTTP(S) URI
-        // schemes. Other extended protocols retain the full RFC 3986 space.
-        if (!is_valid_extended_connect_scheme(stream.request_protocol(), stream.request_scheme())) {
-            return false;
-        }
-        if (!stream.begin_extended_connect()) {
-            return false;
-        }
-    } else if (stream.request_known_method() == http_known_method::connect) {
+    const auto method = stream.request_known_method();
+    const bool extended = stream.has_protocol();
+    if (method == http_known_method::connect && !extended) {
         if (!stream.has_authority() || stream.has_scheme() || stream.has_path() || !http2_connect_content_length_acceptable(stream) || !is_valid_http_connect_authority(stream.request_authority())) {
             return false;
         }
@@ -370,11 +358,26 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
     } else {
         const auto scheme = stream.request_scheme();
         const auto path = stream.request_path();
-        const bool valid_path = is_http_request_scheme(scheme) ? is_valid_origin_or_asterisk_form_target(stream.request_known_method(), path, request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), scheme, path);
-        // Host syntax was checked during field decoding; an empty Host cannot supply :authority.
-        const bool has_authority_or_host = stream.has_authority() || (stream.has_host() && !stream.remote_header_at(stream.host_header_index()).value_.empty());
-        if (!stream.has_scheme() || !stream.has_path() || (stream.has_authority() && !is_valid_binary_request_authority(scheme, stream.request_authority())) || !valid_path || !binary_request_has_required_authority(scheme, path, has_authority_or_host)) {
+        // Decoding already checked the path and query bytes.
+        if (!stream.has_scheme() || !stream.has_path() || !http_binary_request_path_matches_method_and_scheme(method, scheme, path) ||
+            (stream.has_authority() && !is_valid_binary_request_authority(scheme, stream.request_authority()))) {
             return false;
+        }
+        if (extended) {
+            // RFC 8441 §4: Extended CONNECT requires our SETTINGS_ENABLE_CONNECT_PROTOCOL.
+            if (local_settings_.enable_connect_protocol_ == 0 || !peer_settings_.has_value() || method != http_known_method::connect || !stream.has_authority() || !http2_connect_content_length_acceptable(stream)) {
+                return false;
+            }
+            // WebSocket requires HTTP(S); other extended protocols retain RFC 3986 schemes.
+            if (!is_valid_extended_connect_scheme(stream.request_protocol(), scheme) || !stream.begin_extended_connect()) {
+                return false;
+            }
+        } else {
+            // Host syntax was checked during decoding; an empty Host cannot supply :authority.
+            const bool has_authority_or_host = stream.has_authority() || (stream.has_host() && !stream.remote_header_at(stream.host_header_index()).value_.empty());
+            if (!binary_request_has_required_authority(scheme, path, has_authority_or_host)) {
+                return false;
+            }
         }
     }
     const bool remote_head_finalized = stream.tunnel().pending() != nullptr ? stream.finalize_remote_connect_head() : stream.finalize_remote_content_head();

@@ -409,10 +409,10 @@ private:
 // Cross-field constraints only. Decoded :path syntax is already checked;
 // senders combine this predicate with the origin-form grammar below.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
-    if (path.empty()) {
-        return !is_http_request_scheme(scheme);
+    if (path == "*") {
+        return method == http_known_method::options;
     }
-    return path != "*" || method == http_known_method::options;
+    return path.starts_with('/') || !is_http_request_scheme(scheme);
 }
 
 [[nodiscard]] inline bool http_binary_is_valid_regular_request_path(http_known_method method, std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {

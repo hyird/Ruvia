@@ -112,7 +112,7 @@ struct http2_header_decode_context final {
             return true;
         }
         if (name == ":path") {
-            // The completed head checks whether its scheme permits an empty path.
+            // Only syntax can be checked here; :method and :scheme may follow.
             if (stream.has_path() || (!value.empty() && value != "*" && !is_valid_binary_request_path_components(value, target_policy))) {
                 return false;
             }
