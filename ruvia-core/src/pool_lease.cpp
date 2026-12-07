@@ -78,10 +78,10 @@ public:
             while (auto* waiter = waiters_.front()) {
                 // A release can run after the deadline but before its timer callback.
                 if (waiter->bounds_.deadline_passed()) {
-                    complete(*waiter, acquire_result_type::from_status(wait_status::timed_out));
+                    waiter->resolve(acquire_result_type::from_status(wait_status::timed_out));
                     continue;
                 }
-                complete(*waiter, acquire_result_type::from_value(index));
+                waiter->resolve(acquire_result_type::from_value(index));
                 return true;
             }
             return false;
@@ -89,7 +89,7 @@ public:
 
         void complete_all(wait_status status) noexcept {
             while (auto* waiter = waiters_.front()) {
-                complete(*waiter, acquire_result_type::from_status(status));
+                waiter->resolve(acquire_result_type::from_status(status));
             }
         }
 
@@ -116,24 +116,17 @@ public:
         void cancel_operation_by_id(std::uint64_t waiter_id) noexcept {
             for (auto* waiter = waiters_.front(); waiter != nullptr; waiter = waiter->next_) {
                 if (waiter->waiter_id_ == waiter_id) {
-                    complete(*waiter, acquire_result_type::from_status(wait_status::cancelled));
+                    waiter->resolve(acquire_result_type::from_status(wait_status::cancelled));
                     return;
                 }
-            }
-        }
-
-    private:
-        void complete(pool_lease_acquire_operation& waiter, acquire_result_type result) noexcept {
-            if (auto continuation = waiter.resolve(std::move(result))) {
-                worker_.defer_resume(continuation);
             }
         }
     };
 
     using cancellation_target_type = worker_cancellation_target<waiter_state_type>;
 
-    [[nodiscard]] std::optional<std::size_t> try_acquire_immediate() noexcept {
-        if (closing_ || free_head_ == no_free_slot) {
+    [[nodiscard]] std::optional<std::size_t> take_free_slot() noexcept {
+        if (free_head_ == no_free_slot) {
             return std::nullopt;
         }
         const auto slot = free_head_;
@@ -148,11 +141,11 @@ public:
         if (bounds.stop_requested()) {
             return acquire_result_type::from_status(wait_status::cancelled);
         }
-        if (const auto slot = try_acquire_immediate()) {
+        if (const auto slot = take_free_slot()) {
             return acquire_result_type::from_value(*slot);
         }
-        const auto* const dispatcher = detail::worker_dispatcher::of(worker_);
-        if (waiter_state_->stopping_ || !worker_.accepting() || dispatcher == nullptr || dispatcher->timers_stopping()) {
+        const auto& dispatcher = *detail::worker_dispatcher::of(worker_);
+        if (waiter_state_->stopping_ || !dispatcher.accepting() || dispatcher.timers_stopping()) {
             return acquire_result_type::from_status(wait_status::worker_stopping);
         }
         if (bounds.deadline_passed()) {
@@ -203,7 +196,7 @@ pool_lease_acquire_operation pool_lease_scheduler::acquire(operation_options opt
 }
 
 std::optional<std::size_t> pool_lease_scheduler::try_acquire() noexcept {
-    return impl_->try_acquire_immediate();
+    return impl_->closing_ ? std::nullopt : impl_->take_free_slot();
 }
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler::impl_type& owner_value, operation_options options) noexcept :
@@ -255,18 +248,19 @@ void pool_lease_acquire_operation::notify_leave() noexcept {
     }
 }
 
-std::coroutine_handle<> pool_lease_acquire_operation::resolve(wait_result<std::size_t> result_value) noexcept {
+void pool_lease_acquire_operation::resolve(wait_result<std::size_t> result_value) noexcept {
+    const auto& worker = owner_->worker_;
     cancel_registrations();
     const auto continuation = completion_.complete(std::move(result_value)) ? completion_.continuation() : std::coroutine_handle<>{};
     notify_leave();
-    return continuation;
+    if (continuation) {
+        worker.defer_resume(continuation);
+    }
 }
 
 void pool_lease_acquire_operation::on_end(wait_status status) noexcept {
     if (queued_) {
-        if (auto continuation = resolve(wait_result<std::size_t>::from_status(status))) {
-            owner_->worker_.defer_resume(continuation);
-        }
+        resolve(wait_result<std::size_t>::from_status(status));
     }
 }
 
@@ -298,7 +292,7 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
         throw;
     }
     if (!armed) {
-        (void)resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
+        resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
     } else if (bounds_.token().stoppable()) {
         using target_type = pool_lease_scheduler::impl_type::cancellation_target_type;
         static_assert(worker_cancellation_post_is_inline<target_type>);
