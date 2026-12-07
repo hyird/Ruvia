@@ -792,6 +792,21 @@ ruvia::task<void> exercise_connection_controls(ruvia::event_loop loop, std::uint
             co_await exercise_independent_informational(loop, client);
         }
         if (protocol == ruvia::http_client_versions{.http1_ = false, .http2_ = false, .http3_ = true}) {
+            {
+                stage = "buffered-upload-continue";
+                auto upload = co_await client.post("/echo").upload({.content_length_ = ruvia::http_content_length(4), .expectation_ = ruvia::http_client_request_expectation::continue_});
+                co_await upload.body().write("echo");
+                co_await upload.body().finish();
+                auto response = co_await upload.response();
+                EXPECT_TRUE(response.ok());
+                const auto interim = response.informational_responses();
+                EXPECT_EQ(interim.size(), 1U);
+                if (!interim.empty()) {
+                    EXPECT_EQ(interim.front().status(), ruvia::http_status::continue_);
+                }
+                const auto text = co_await response.collect_body();
+                EXPECT_EQ(text.text(), "echo");
+            }
             // The peer can finish both halves before the UDP send completion
             // resumes the producer that is awaiting its submitted trailers/FIN.
             for (int attempt = 0; attempt != 4; ++attempt) {

@@ -655,17 +655,22 @@ void http3_session::start_application() {
         if (stream.aborted()) {
             return;
         }
-        if (stream.take_continue_pending() && !stream.request_ended() && !stream.body_failure().has_value()) {
-            if (codec().submit_interim_response_head(stream_id, http_interim_response_head(ruvia::http_status::continue_)) != http_submit_status::accepted) {
-                reset_stream(stream_id, http3_error_code::internal_error);
-                return;
-            }
-            wake_writer();
+        if (stream.take_continue_pending() && !stream.request_ended() && !stream.body_failure().has_value() && !send_continue_or_reset(stream_id)) {
+            return;
         }
         if (stream.dispatch_pending() && !admit_stream(stream_id)) {
             reset_stream(stream_id, http3_error_code::internal_error);
         }
     });
+}
+
+bool http3_session::send_continue_or_reset(http_stream_id stream_id) {
+    if (codec().submit_interim_response_head(stream_id, http_interim_response_head(http_status::continue_)) != http_submit_status::accepted) {
+        reset_stream(stream_id, http3_error_code::internal_error);
+        return false;
+    }
+    wake_writer();
+    return true;
 }
 
 void http3_session::on_request_head(http3_request_head_event& event) {
@@ -703,12 +708,8 @@ void http3_session::on_request_head(http3_request_head_event& event) {
     if (plan.send_continue_) {
         if (!base_services_.has_value()) {
             stream.defer_continue();
-        } else {
-            if (codec().submit_interim_response_head(stream_id, http_interim_response_head(ruvia::http_status::continue_)) != http_submit_status::accepted) {
-                reset_stream(stream_id, http3_error_code::internal_error);
-                return;
-            }
-            wake_writer();
+        } else if (!send_continue_or_reset(stream_id)) {
+            return;
         }
     }
     if (plan.admit_ && !admit_stream(stream_id)) {

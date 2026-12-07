@@ -425,6 +425,7 @@ private:
     void wake_output_waiters() noexcept;
 
     // Requests.
+    [[nodiscard]] bool send_continue_or_reset(http_stream_id stream_id);
     [[nodiscard]] bool admit_stream(http_stream_id stream_id);
     [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
     void finish_stream_handler(http_stream_id stream_id) noexcept;
