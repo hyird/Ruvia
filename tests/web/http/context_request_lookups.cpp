@@ -256,6 +256,23 @@ TEST(Ruvia, context_request_query_list_uses_first_duplicate_like_single_lookup) 
     });
 }
 
+TEST(Ruvia, context_request_scalar_query_matches_decoded_names_in_wire_order) {
+    const auto request = make_request("/?a+b=first&plain=raw&%61%20b=second&a%2Bb=plus&%2520=percent&%00=nul&encoded=v+1");
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        EXPECT_EQ(query.query("plain"), "raw");
+        EXPECT_EQ(query.query("a b"), "first");
+        EXPECT_EQ(query.unique_query("a b").status_, ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(query.unique_query("a+b").value_, "plus");
+        EXPECT_EQ(query.query("%20"), "percent");
+        EXPECT_FALSE(query.query(" ").has_value());
+        EXPECT_EQ(query.query(std::string_view("\0", 1)), "nul");
+        EXPECT_EQ(query.query("encoded"), "v 1");
+        EXPECT_EQ(query.query("a b"), "first");
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_queries_use_empty_span_only_for_missing_name) {
     auto request = make_request("/?empty=&flag&value=x");
 

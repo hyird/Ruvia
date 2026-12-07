@@ -134,26 +134,35 @@ template <typename visitor_type>
 
 namespace detail {
 
+// Consumes one byte from nonempty input, or reports a rejected escape.
+[[nodiscard]] constexpr std::optional<char> consume_url_decoded_byte(std::string_view& input, url_decode_mode mode) noexcept {
+    const char byte = input.front();
+    if (byte == '%') {
+        if (const auto decoded = decode_percent_byte(input, 0)) {
+            if (mode == url_decode_mode::path && (*decoded == '/' || *decoded == '\\')) {
+                return std::nullopt;
+            }
+            input.remove_prefix(3);
+            return static_cast<char>(*decoded);
+        }
+        if (mode != url_decode_mode::form) {
+            return std::nullopt;
+        }
+    }
+    input.remove_prefix(1);
+    return byte == '+' && (mode == url_decode_mode::form || mode == url_decode_mode::strict_form) ? ' ' : byte;
+}
+
 // The cursor never writes ahead of what it has read. An overlapping
 // destination can start at or before the beginning of the source.
 [[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes_forward(std::string_view input, char* output, url_decode_mode mode) noexcept {
     std::size_t size = 0;
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        char c = input[i];
-        if ((mode == url_decode_mode::form || mode == url_decode_mode::strict_form) && c == '+') {
-            c = ' ';
-        } else if (c == '%') {
-            if (const auto byte = decode_percent_byte(input, i)) {
-                if (mode == url_decode_mode::path && (*byte == '/' || *byte == '\\')) {
-                    return std::nullopt;
-                }
-                c = static_cast<char>(*byte);
-                i += 2;
-            } else if (mode != url_decode_mode::form) {
-                return std::nullopt;
-            }
+    while (!input.empty()) {
+        const auto byte = consume_url_decoded_byte(input, mode);
+        if (!byte) {
+            return std::nullopt;
         }
-        output[size++] = c;
+        output[size++] = *byte;
     }
     return size;
 }

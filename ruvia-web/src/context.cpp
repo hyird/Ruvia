@@ -998,17 +998,28 @@ void ensure_request_query(const http_request& request, detail::context_request_s
     rollback.slot_ = nullptr;
 }
 
-// Visits the raw values of `name` while `visit` returns true. False when an
-// encoded name or value of interest requires the decoded query cache instead.
-template <typename visitor_type>
-[[nodiscard]] bool visit_unencoded_query_values(std::string_view raw_query, std::string_view name, const visitor_type& visit) {
-    bool unencoded = true;
-    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
-        if (has_url_encoding(key, url_decode_mode::form)) {
-            unencoded = false;
+[[nodiscard]] bool form_query_name_matches(std::string_view raw_name, std::string_view name) noexcept {
+    if (raw_name.size() < name.size()) {
+        return false;
+    }
+    if (!has_url_encoding(raw_name, url_decode_mode::form)) {
+        return raw_name == name;
+    }
+    for (const char byte : name) {
+        if (raw_name.empty() || *detail::consume_url_decoded_byte(raw_name, url_decode_mode::form) != byte) {
             return false;
         }
-        if (key != name) {
+    }
+    return raw_name.empty();
+}
+
+// Visits matching values in wire order without materializing unrelated fields.
+// Only a matching value that needs decoding requires the decoded query cache.
+template <typename visitor_type>
+[[nodiscard]] bool visit_borrowable_query_values(std::string_view raw_query, std::string_view name, const visitor_type& visit) {
+    bool unencoded = true;
+    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) noexcept {
+        if (!form_query_name_matches(key, name)) {
             return true;
         }
         if (has_url_encoding(value, url_decode_mode::form)) {
@@ -1397,7 +1408,7 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
         return storage.query_->fields().get(name);
     }
     std::optional<std::string_view> matched;
-    if (visit_unencoded_query_values(raw_query, name, [&](std::string_view value) noexcept {
+    if (visit_borrowable_query_values(raw_query, name, [&](std::string_view value) noexcept {
         matched = value;
         return false;
     })) {
@@ -1426,7 +1437,7 @@ http_unique_field_lookup context_request::unique_query(std::string_view name) co
         return storage.query_->fields().unique(name);
     }
     http_unique_field_lookup result;
-    if (visit_unencoded_query_values(raw_query, name, [&](std::string_view value) noexcept {
+    if (visit_borrowable_query_values(raw_query, name, [&](std::string_view value) noexcept {
         result.add_occurrence(value);
         return result.status_ != unique_lookup_status::repeated;
     })) {
