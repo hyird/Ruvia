@@ -325,6 +325,7 @@ TEST(Ruvia, model_string_move_assignment_preserves_values_and_reclaims_storage) 
 namespace {
 RUVIA_MODEL(binary_model, RUVIA_REQUIRED_FIELD(bytes, ruvia::bytes), RUVIA_OPTIONAL_FIELD(optional, ruvia::bytes, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(empty, ruvia::bytes, RUVIA_OMIT_EMPTY));
 RUVIA_MODEL(binary_array_model, RUVIA_REQUIRED_FIELD(items, ruvia::array<ruvia::bytes>), RUVIA_REQUIRED_FIELD(boxed, ruvia::boxed_array<ruvia::bytes>));
+RUVIA_MODEL(url_binary_model, RUVIA_REQUIRED_FIELD(value, ruvia::bytes, RUVIA_BYTES_BASE64URL));
 }  // namespace
 
 TEST(Ruvia, model_json_bytes_roundtrip_empty_and_all_octets) {
@@ -358,6 +359,15 @@ TEST(Ruvia, model_json_bytes_accepts_padding_and_rejects_noncanonical_inputs) {
             ASSERT_FALSE(result.has_value());
             EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
         }
+    }
+
+    const auto url = ruvia::parse_json<url_binary_model>(R"({"value":"-_8="})");
+    ASSERT_TRUE(url.has_value());
+    EXPECT_EQ(std::string_view(ruvia::to_json(url.value())), R"({"value":"-_8"})");
+    for (const auto input : {R"({"value":"+/8="})", R"({"value":"-_9="})", R"({"value":"-_8=="})"}) {
+        const auto result = ruvia::parse_json<url_binary_model>(input);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
     }
 }
 

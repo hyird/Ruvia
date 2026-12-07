@@ -103,20 +103,18 @@ void throw_model_move_source_owns_destination() {
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
     output.push_back('"');
     switch (encoding) {
-        case bytes_encoding::base64: {
-            const auto encoded_size = base64_encoded_size(value.size(), base64_padding::required);
-            const auto start = output.size();
-            output.resize(start + encoded_size);
-            const auto written = base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::standard, base64_padding::required);
-            output.resize(start + written.size());
-            break;
-        }
+        case bytes_encoding::base64:
         case bytes_encoding::base64url: {
-            const auto encoded_size = base64_encoded_size(value.size(), base64_padding::forbidden);
+            const bool url_safe = encoding == bytes_encoding::base64url;
+            const auto padding = url_safe ? base64_padding::forbidden : base64_padding::required;
+            const auto charset = url_safe ? base64_charset::url_safe : base64_charset::standard;
+            const auto encoded_size = base64_encoded_size(value.size(), padding);
             const auto start = output.size();
+            if (encoded_size >= output.max_size() - start) {
+                throw std::length_error("Model binary value exceeds JSON output capacity");
+            }
             output.resize(start + encoded_size);
-            const auto written = base64_encode(std::span<char>(output.data() + start, encoded_size), value, base64_charset::url_safe, base64_padding::forbidden);
-            output.resize(start + written.size());
+            (void)base64_encode(std::span<char>(output.data() + start, encoded_size), value, charset, padding);
             break;
         }
         case bytes_encoding::hex:
@@ -131,21 +129,16 @@ std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encodin
         return bytes();
     }
     switch (encoding) {
-        case bytes_encoding::base64: {
-            if (encoded.size() % 4 != 0) {
-                return std::nullopt;
-            }
-            std::vector<std::byte> decoded(base64_decoded_size_bound(encoded.size()));
-            const auto decoded_size = base64_decode(encoded, decoded, base64_charset::standard, base64_padding::required);
-            if (!decoded_size) {
-                return std::nullopt;
-            }
-            decoded.resize(*decoded_size);
-            return bytes(std::move(decoded));
-        }
+        case bytes_encoding::base64:
         case bytes_encoding::base64url: {
+            const bool url_safe = encoding == bytes_encoding::base64url;
+            if (!url_safe && encoded.size() % 4 != 0) {
+                return std::nullopt;
+            }
+            const auto charset = url_safe ? base64_charset::url_safe : base64_charset::standard;
+            const auto padding = url_safe ? base64_padding::optional : base64_padding::required;
             std::vector<std::byte> decoded(base64_decoded_size_bound(encoded.size()));
-            const auto decoded_size = base64_decode(encoded, decoded, base64_charset::url_safe, base64_padding::optional);
+            const auto decoded_size = base64_decode(encoded, decoded, charset, padding);
             if (!decoded_size) {
                 return std::nullopt;
             }
