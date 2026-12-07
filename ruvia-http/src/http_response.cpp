@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,7 +42,7 @@ public:
         }
     }
 
-    // Each staged field must be distinct.
+    // Each staged field must be a distinct known header.
     void stage(std::string_view name, std::string_view value, std::uint32_t known_bit) {
         const auto builtin = make_static_header(name, value, known_bit);
         prepared_[count_] = builtin ? *builtin : owner_.make_owned_header(name, value, known_bit);
@@ -57,23 +58,23 @@ public:
         prepared_[count_++] = prepared;
     }
 
-    // Reserve a table slot for every staged field the block lacks, so publish
-    // cannot allocate. Removing fields before publish keeps the reservation valid.
-    void reserve() {
-        std::size_t missing_headers = 0;
+    // Every known field to be removed frees at least one slot if present.
+    // Staged fields survive the removal or are appended into the reserved table.
+    void reserve_after_removal(std::uint32_t removed_bits) {
+        std::uint32_t staged_bits = 0;
         for (std::size_t slot = 0; slot < count_; ++slot) {
-            const auto& prepared = prepared_[slot];
-            if (!owner_.find_header_index(prepared.name(), detail::http_response_header_access::known_bit(prepared))) {
-                ++missing_headers;
-            }
+            staged_bits |= detail::http_response_header_access::known_bit(prepared_[slot]);
         }
-        owner_.reserve(owner_.size() + missing_headers);
+        const auto removed_count = static_cast<std::size_t>(std::popcount(owner_.known_header_bits_ & removed_bits));
+        const auto retained_bits = owner_.known_header_bits_ & ~removed_bits;
+        const auto added_count = static_cast<std::size_t>(std::popcount(staged_bits & ~retained_bits));
+        owner_.reserve(owner_.size() - removed_count + added_count);
     }
 
     // Replace each field in place, collapsing earlier appended lines, or append it.
     void publish() noexcept {
         for (std::size_t slot = 0; slot < count_; ++slot) {
-            // reserve() made room for every appended field, so this cannot throw.
+            // The prepared header table has room for each staged field.
             owner_.publish_header(prepared_[slot]);
         }
         count_ = 0;
@@ -299,24 +300,25 @@ void http_response::apply_encoded_representation(std::string_view content_encodi
     if (body != nullptr) {
         update.stage("Content-Length", format_decimal(length_digits, body->size()), detail::response_header_content_length);
     }
-    update.reserve();
+    // Byte ranges of the identity representation do not address the coded
+    // one, and the framework never serves ranges of a body it encoded
+    // (RFC 9110 §14.3).
+    auto removed_bits = detail::response_header_accept_ranges;
+    if (body == nullptr) {
+        removed_bits |= detail::response_header_content_length;
+    }
+    if (!etag_well_formed) {
+        removed_bits |= detail::response_header_etag;
+    }
+    update.reserve_after_removal(removed_bits);
     // Every descriptor and table slot exists before the body changes. set_owned
     // has a strong failure guarantee; everything after it is no-throw publication.
     if (body != nullptr) {
         body_.set_owned(std::move(*body));
-    } else {
-        if (body_.size() == 0 && !body_.file_representation()) {
-            mark_head_metadata_only();
-        }
-        (void)headers_.remove_header_validated("Content-Length", detail::response_header_content_length);
+    } else if (body_.size() == 0 && !body_.file_representation()) {
+        mark_head_metadata_only();
     }
-    if (!etag_well_formed) {
-        (void)headers_.remove_header_validated("ETag", detail::response_header_etag);
-    }
-    // Byte ranges of the identity representation do not address the coded
-    // one, and the framework never serves ranges of a body it encoded
-    // (RFC 9110 §14.3).
-    (void)headers_.remove_header_validated("Accept-Ranges", detail::response_header_accept_ranges);
+    (void)headers_.remove_known_headers(removed_bits);
     update.publish();
 }
 

@@ -429,6 +429,30 @@ TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
     EXPECT_EQ(result.error(), ruvia::http_connect_udp_error::invalid_target);
 }
 
+TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
+    ruvia::http_response response;
+    constexpr std::array<std::string_view, 4> other_fields{"X-First", "X-Second", "X-Third", "X-Fourth"};
+    for (const auto name : other_fields) {
+        response.header(name, "preserved");
+    }
+    response.header("Vary", "Origin");
+    response.header("Content-Length", "1024");
+    response.header("Accept-Ranges", "bytes");
+    response.header("ETag", "malformed");
+    {
+        const allocation_scope scope(0);
+        response.apply_content_encoding("gzip");
+    }
+    EXPECT_EQ(response.header("Content-Encoding"), "gzip");
+    EXPECT_EQ(response.header("Vary"), "Origin");
+    EXPECT_FALSE(response.header("Content-Length").has_value());
+    EXPECT_FALSE(response.header("Accept-Ranges").has_value());
+    EXPECT_FALSE(response.header("ETag").has_value());
+    for (const auto name : other_fields) {
+        EXPECT_EQ(response.header(name), "preserved");
+    }
+}
+
 TEST(Ruvia, io_buffer_compacts_without_allocating_when_a_consumed_slice_avoids_the_relocated_window) {
     ruvia::http_io_buffer buffer;
     buffer.reserve(10);

@@ -1071,12 +1071,12 @@ http_response_header& http_response_headers::collapse_response_headers(http_resp
 }
 
 bool http_response_headers::remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept {
-    if (known_bit != 0 && (known_header_bits_ & known_bit) == 0) {
-        return false;
+    if (known_bit != 0) {
+        return remove_known_headers(known_bit);
     }
     http_response_header retired_key_header;
-    const bool removed = erase_headers_if(mutable_begin(), [&key, known_bit, &retired_key_header](http_response_header& header) noexcept {
-        if (!detail::response_header_matches(header, key, known_bit)) {
+    const bool removed = erase_headers_if(mutable_begin(), [&key, &retired_key_header](http_response_header& header) noexcept {
+        if (!http_ascii_equals_ignore_case(header.name(), key)) {
             return false;
         }
         if (retired_key_header.bytes_ == nullptr) {
@@ -1091,6 +1091,12 @@ bool http_response_headers::remove_header_validated(std::string_view key, std::u
         release_header(retired_key_header);
     }
     return removed;
+}
+
+bool http_response_headers::remove_known_headers(std::uint32_t bits) noexcept {
+    return (known_header_bits_ & bits) != 0 && erase_headers_if(mutable_begin(), [bits](const http_response_header& header) noexcept {
+        return (header.known_bit_ & bits) != 0;
+    });
 }
 
 void http_response_headers::remove_headers_if(bool (*matches)(std::string_view name) noexcept) noexcept {
