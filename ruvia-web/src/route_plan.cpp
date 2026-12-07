@@ -200,7 +200,6 @@ detail::compiled_route_plan_ptr_type detail::router::compile() {
         }
     }
     build_extension_index();
-    build_static_method_mask();
     build_static_index();
     build_dynamic_routes();
     build_url_patterns();
@@ -285,21 +284,13 @@ void detail::router::build_static_index() {
         if (!is_indexed(route)) {
             continue;
         }
-        const auto hash = route_table::route_hash(route.method(), route_table::path_hash(route.path()));
+        const auto hash = route_hashes_[route.index()];
         auto slot_index = static_cast<std::size_t>(hash) & plan.static_slot_mask_;
         while (plan.static_slots_[slot_index].route_index_ != compiled_route_plan::no_route_index) {
             slot_index = (slot_index + 1) & plan.static_slot_mask_;
         }
         plan.static_slots_[slot_index] = {hash, route.index()};
-    }
-}
-
-void detail::router::build_static_method_mask() {
-    auto& plan = *plan_;
-    for (const auto& route : plan.routes_) {
-        if (route_table::is_routable_method(route.method()) && !route.dynamic()) {
-            plan.static_method_mask_ |= 1U << route_table::method_index(route.method());
-        }
+        plan.static_method_mask_ |= 1U << route_table::method_index(route.method());
     }
 }
 

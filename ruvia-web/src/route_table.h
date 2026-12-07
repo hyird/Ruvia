@@ -1145,7 +1145,6 @@ private:
     [[nodiscard]] std::size_t append_route_middlewares(route_endpoint& endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
     void build_middleware_frames();
     void build_static_index();
-    void build_static_method_mask();
     void build_extension_index();
     void build_dynamic_routes();
     void append_dynamic_param_name(route_entry& route, std::string_view name);
@@ -1155,6 +1154,7 @@ private:
     [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
 
     compiled_route_plan_ptr_type plan_;
+    // Indexed by registration order; ordinary static routes reuse their hash when sealing.
     std::vector<std::uint64_t> route_hashes_;
     std::vector<controller_middleware_descriptor> route_middleware_descriptors_;
     std::vector<route_middleware_range_type> route_middleware_ranges_;
