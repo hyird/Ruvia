@@ -587,8 +587,7 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 // before anything is yielded, so a transport can answer a failure with an
 // error response while its head is still unsent.
 
-// Bytes read per blocking round trip. Kept within the process resource's
-// pooled block range, so the buffer is recycled across responses.
+// Maximum bytes read per blocking round trip.
 inline constexpr std::size_t response_file_read_ahead_bytes = 64 * 1024;
 
 // Where a file body's blocking reads run -- the worker's blocking pool -- and
@@ -717,12 +716,16 @@ private:
     public:
         read_buffer() noexcept = default;
 
-        [[nodiscard]] char* data() & RUVIA_LIFETIMEBOUND;
-        char* data() && = delete;
+        [[nodiscard]] char* prepare(std::size_t bytes) & RUVIA_LIFETIMEBOUND;
+        [[nodiscard]] const char* data() const& noexcept RUVIA_LIFETIMEBOUND {
+            return buffer_.get();
+        }
+        const char* data() const&& = delete;
         void reset() noexcept;
 
     private:
         std::unique_ptr<char[]> buffer_;
+        std::size_t capacity_{0};
     };
 
     struct read_state final {

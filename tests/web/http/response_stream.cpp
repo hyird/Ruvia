@@ -887,7 +887,7 @@ TEST(Ruvia, pipelined_file_responses_arrive_complete_and_in_order) {
     requests += get("/file-transfer/medium");
     requests += get("/file-transfer/large", "Range: bytes=10-19\r\n");
     requests += get("/file-transfer/large", "Range: bytes=100000-299999\r\n");
-    requests += get("/file-transfer/medium", "Range: bytes=0-4,10-14\r\n");
+    requests += get("/file-transfer/medium", "Range: bytes=0-4,4096-8191\r\n");
     requests += "HEAD /file-transfer/large HTTP/1.1\r\nHost: localhost\r\n\r\n";
     requests += get("/file-transfer/indexed-small");
     requests += get("/file-transfer/indexed-large", "Connection: close\r\n");
@@ -908,8 +908,9 @@ TEST(Ruvia, pipelined_file_responses_arrive_complete_and_in_order) {
         EXPECT_TRUE(responses[5].body_ == std::string_view(large_bytes).substr(100000, 200000));
         EXPECT_EQ(responses[6].status_, std::string("206"));
         EXPECT_TRUE(responses[6].head_.find("multipart/byteranges") != std::string::npos);
-        EXPECT_TRUE(responses[6].body_.find(std::string_view(medium_bytes).substr(0, 5)) != std::string::npos);
-        EXPECT_TRUE(responses[6].body_.find(std::string_view(medium_bytes).substr(10, 5)) != std::string::npos);
+        const auto total = std::to_string(medium_bytes.size());
+        EXPECT_NE(responses[6].body_.find("Content-Range: bytes 0-4/" + total + "\r\n\r\n" + medium_bytes.substr(0, 5) + "\r\n"), std::string::npos);
+        EXPECT_NE(responses[6].body_.find("Content-Range: bytes 4096-8191/" + total + "\r\n\r\n" + medium_bytes.substr(4096, 4096) + "\r\n"), std::string::npos);
         EXPECT_EQ(responses[7].status_, std::string("200"));
         EXPECT_EQ(content_length(responses[7].head_), std::optional<std::size_t>(large_size));
         EXPECT_TRUE(responses[8].body_ == small_bytes);

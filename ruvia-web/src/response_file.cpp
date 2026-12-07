@@ -58,15 +58,17 @@ std::exception_ptr response_file_failure::response_error() const {
     return std::make_exception_ptr(http_error({.status_ = ruvia::http_status::internal_server_error, .code_ = "file_read_failed", .message_ = "file could not be read"}));
 }
 
-char* response_file_source::read_buffer::data() & {
-    if (buffer_ == nullptr) {
-        buffer_ = std::make_unique_for_overwrite<char[]>(response_file_read_ahead_bytes);
+char* response_file_source::read_buffer::prepare(std::size_t bytes) & {
+    if (buffer_ == nullptr || bytes > capacity_) {
+        buffer_ = std::make_unique_for_overwrite<char[]>(bytes);
+        capacity_ = bytes;
     }
     return buffer_.get();
 }
 
 void response_file_source::read_buffer::reset() noexcept {
     buffer_.reset();
+    capacity_ = 0;
 }
 
 // The path travels with the state to the pool thread, so it lives in the
@@ -119,7 +121,7 @@ void response_file_source::read_ahead(read_state& state, std::size_t bytes, bool
     }
     const auto remaining = bytes - state.filled_;
     if (remaining != 0) {
-        state.error_ = read_native_file_at(state.input_.get(), state.position_, state.buffer_.data() + state.filled_, remaining);
+        state.error_ = read_native_file_at(state.input_.get(), state.position_, state.buffer_.prepare(bytes) + state.filled_, remaining);
         if (state.error_) {
             return;
         }
@@ -147,7 +149,7 @@ std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, boo
     // A validated handle first takes what the page cache already holds; only
     // a remainder waits on the pool.
     if (bytes != 0 && state_.validated_) {
-        state_.filled_ = read_native_file_cached(state_.input_.get(), state_.position_, state_.buffer_.data(), bytes, state_.cached_read_supported_);
+        state_.filled_ = read_native_file_cached(state_.input_.get(), state_.position_, state_.buffer_.prepare(bytes), bytes, state_.cached_read_supported_);
         state_.position_ += state_.filled_;
         if (state_.filled_ == bytes) {
             if (completes_range) {
