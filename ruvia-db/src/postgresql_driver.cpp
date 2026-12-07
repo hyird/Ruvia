@@ -53,6 +53,10 @@ void validate_postgresql_bytes_param(byte_view value) {
     }
 }
 
+[[nodiscard]] bool is_postgresql_text_bytea(const PGresult& result, int field_index) noexcept {
+    return PQftype(&result, field_index) == postgresql_bytea_oid && PQfformat(&result, field_index) == 0;
+}
+
 [[nodiscard]] bytes decode_postgresql_bytea_field(std::string_view raw) {
     if (raw.starts_with("\\x")) {
         const auto hex = raw.substr(2);
@@ -108,23 +112,24 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
     auto& column_names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
     populate_postgresql_column_names(column_names, result_value, field_count);
+    constexpr std::size_t mask_word_bits = std::numeric_limits<std::uint64_t>::digits;
     std::uint64_t inline_bytea_mask = 0;
-    std::vector<std::uint8_t> spilled_bytea_flags;
-    if (row_count != 0 && field_count != 0) {
-        if (field_count <= 64) {
-            for (std::size_t field = 0; field < field_count; ++field) {
-                const auto field_index = static_cast<int>(field);
-                if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
-                    inline_bytea_mask |= std::uint64_t{1} << field;
-                }
+    // Wide text-only results still need no out-of-line type flags.
+    std::vector<std::uint64_t> tail_bytea_masks;
+    if (row_count != 0) {
+        for (std::size_t field = 0; field < field_count; ++field) {
+            if (!is_postgresql_text_bytea(result_value, static_cast<int>(field))) {
+                continue;
             }
-        } else {
-            spilled_bytea_flags.resize(field_count, 0);
-            for (std::size_t field = 0; field < field_count; ++field) {
-                const auto field_index = static_cast<int>(field);
-                if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
-                    spilled_bytea_flags[field] = 1;
+            const auto word = field / mask_word_bits;
+            const auto flag = std::uint64_t{1} << (field % mask_word_bits);
+            if (word == 0) {
+                inline_bytea_mask |= flag;
+            } else {
+                if (tail_bytea_masks.empty()) {
+                    tail_bytea_masks.resize((field_count - 1) / mask_word_bits);
                 }
+                tail_bytea_masks[word - 1] |= flag;
             }
         }
     }
@@ -143,8 +148,9 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
                 throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative field length");
             }
             const std::string_view raw(raw_ptr, static_cast<std::size_t>(raw_length));
-            const bool is_text_bytea = field_count <= 64 ? ((inline_bytea_mask >> field) & 1U) != 0 : spilled_bytea_flags[field] != 0;
-            if (is_text_bytea) {
+            const auto word = field / mask_word_bits;
+            const auto mask = word == 0 ? inline_bytea_mask : (tail_bytea_masks.empty() ? std::uint64_t{0} : tail_bytea_masks[word - 1]);
+            if ((mask & (std::uint64_t{1} << (field % mask_word_bits))) != 0) {
                 fields_value.push_back(db_result_access::bytes_field(decode_postgresql_bytea_field(raw)));
             } else {
                 fields_value.push_back(db_result_access::borrowed_field(raw));
@@ -183,7 +189,7 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
             throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row reported negative field length");
         }
         const std::string_view raw(raw_ptr, static_cast<std::size_t>(raw_length));
-        if (PQftype(&result_value, field_index) == postgresql_bytea_oid && PQfformat(&result_value, field_index) == 0) {
+        if (is_postgresql_text_bytea(result_value, field_index)) {
             fields_value[field] = db_result_access::bytes_field(decode_postgresql_bytea_field(raw));
         } else {
             db_result_access::assign_stream_field(fields_value[field], raw);

@@ -1962,6 +1962,29 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
             EXPECT_TRUE(owned_bytes && std::ranges::equal(owned_bytes->view(), payload));
         }
 
+        for (const bool spill : {false, true}) {
+            SCOPED_TRACE(spill);
+            constexpr std::size_t column_count = 130;
+            const auto bytea_column = [spill](std::size_t column) {
+                return column == 63 || (spill && (column == 64 || column == 129));
+            };
+            std::string wide_query = "SELECT chr(92) || 'x00ff'";
+            for (std::size_t column = 1; column < column_count; ++column) {
+                wide_query.append(bytea_column(column) ? ", decode('00ff', 'hex')" : ", chr(92) || 'x00ff'");
+            }
+            wide_query.append(" FROM generate_series(1, 2)");
+            const auto rows = co_await db.query(wide_query);
+            EXPECT_EQ(rows.size(), 2U);
+            for (const auto& row : rows) {
+                EXPECT_EQ(row.size(), column_count);
+                for (std::size_t column = 0; column < row.size(); ++column) {
+                    SCOPED_TRACE(column);
+                    EXPECT_EQ(row[column].type(), bytea_column(column) ? db_value_type::bytes : db_value_type::string);
+                    EXPECT_EQ(row[column].value(), bytea_column(column) ? std::string_view("\x00\xff", 2) : std::string_view("\\x00ff"));
+                }
+            }
+        }
+
         const auto empty = co_await db.query(select, 6);
         EXPECT_TRUE(empty.empty());
         EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
