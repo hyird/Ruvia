@@ -1143,18 +1143,43 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
 
 using request_decode_result = tl::expected<std::string, http_content_decode_error>;
 
-// An absent result leaves decoding to the blocking pool.
-[[nodiscard]] std::optional<request_decode_result> try_decode_request_body_inline(std::span<const http_content_coding> codings, std::string_view raw, const detail::context_services& services) {
+[[nodiscard]] std::string_view publish_decoded_request_body(const context& context_value, request_decode_result&& decoded) {
+    if (!decoded) {
+        throw make_http_protocol_error(decoded.error(), http_coding_field::content_encoding);
+    }
+    return detail::context_access::store_decoded_body(context_value, std::move(*decoded));
+}
+
+// Called with the buffered-body lane held. An absent result leaves the
+// validated coding stack in request storage for the blocking-pool path.
+[[nodiscard]] std::optional<std::string_view> try_decode_buffered_request_body(const context& context_value, std::string_view raw, const operation_deadline& deadline, const stop_token& stop) {
+    if (detail::context_access::body_identity(context_value)) {
+        return raw;
+    }
+    auto& offload_coding = detail::context_access::body_offload_coding(context_value);
+    if (offload_coding) {
+        return std::nullopt;
+    }
+    auto parsed_coding = require_decodable_request_coding(detail::context_access::request(context_value), detail::unsupported_request_content_coding::read_type::decoded);
+    const auto codings = parsed_coding.codings();
+    if (codings.empty()) {
+        detail::context_access::mark_body_identity(context_value);
+        return raw;
+    }
+    const auto& services = detail::context_access::services(context_value);
     const auto limit = services.max_decoded_request_body_bytes();
     const bool can_offload = services.worker().blocking_pool() != nullptr && limit > inline_request_decode_bytes;
     if (can_offload && raw.size() > inline_request_decode_bytes) {
+        offload_coding.emplace(std::move(parsed_coding));
         return std::nullopt;
     }
     auto decoded = decode_http_content(codings, raw, {.max_decoded_bytes_ = can_offload ? inline_request_decode_bytes : limit});
     if (can_offload && !decoded && decoded.error() == http_content_decode_error::decoded_size_exceeded) {
+        offload_coding.emplace(std::move(parsed_coding));
         return std::nullopt;
     }
-    return decoded;
+    require_request_body_read(deadline, stop);
+    return publish_decoded_request_body(context_value, std::move(decoded));
 }
 
 [[nodiscard]] std::optional<std::string_view> try_read_buffered_request_body_sync(const context& context_value, const operation_deadline& deadline, const stop_token& stop) {
@@ -1172,32 +1197,8 @@ using request_decode_result = tl::expected<std::string, http_content_decode_erro
     if (body_source.streaming() != nullptr) {
         throw std::logic_error("streaming request body cannot be buffered");
     }
-    const auto& request = detail::context_access::request(context_value);
-    const auto raw = lazy != nullptr ? lazy->loader().read_sync() : as_chars(request.body_bytes());
-    if (detail::context_access::body_identity(context_value)) {
-        return raw;
-    }
-    auto& offload_coding = detail::context_access::body_offload_coding(context_value);
-    if (offload_coding) {
-        return std::nullopt;
-    }
-    const auto& services = detail::context_access::services(context_value);
-    auto parsed_coding = require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
-    const auto codings = parsed_coding.codings();
-    if (codings.empty()) {
-        detail::context_access::mark_body_identity(context_value);
-        return raw;
-    }
-    auto decoded = try_decode_request_body_inline(codings, raw, services);
-    if (!decoded) {
-        offload_coding.emplace(std::move(parsed_coding));
-        return std::nullopt;
-    }
-    require_request_body_read(deadline, stop);
-    if (!*decoded) {
-        throw make_http_protocol_error(decoded->error(), http_coding_field::content_encoding);
-    }
-    return detail::context_access::store_decoded_body(context_value, std::move(**decoded));
+    const auto raw = lazy != nullptr ? lazy->loader().read_sync() : as_chars(detail::context_access::request(context_value).body_bytes());
+    return try_decode_buffered_request_body(context_value, raw, deadline, stop);
 }
 
 template <typename result_type>
@@ -1217,7 +1218,6 @@ task<result_type> read_request_body(const context& context_value, operation_opti
     const auto lane = detail::context_access::claim_buffered_body(context_value);
 
     const auto& body_source = detail::context_access::request_body_source(context_value);
-    const auto& request = detail::context_access::request(context_value);
     std::string_view raw;
     if (const auto* lazy = body_source.lazy()) {
         auto& loader = lazy->loader();
@@ -1230,47 +1230,29 @@ task<result_type> read_request_body(const context& context_value, operation_opti
     } else if (body_source.streaming() != nullptr) {
         throw std::logic_error("streaming request body cannot be buffered");
     } else {
-        raw = as_chars(request.body_bytes());
+        raw = as_chars(detail::context_access::request(context_value).body_bytes());
     }
-    if (detail::context_access::body_identity(context_value)) {
-        co_return as_result(raw);
+    if (const auto body = try_decode_buffered_request_body(context_value, raw, deadline, operation.stop_token_)) {
+        co_return as_result(*body);
     }
 
-    // Transparently decode a request body whose Content-Encoding we understand,
-    // so handlers always see the decoded representation (RFC 9110 §8.4).
+    // The job owns the validated coding stack and the bytes; cancellation may
+    // retire the request while decoding is still running.
+    require_request_body_read(deadline, operation.stop_token_);
+    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_}, context_value.stop_token());
     const auto& services = detail::context_access::services(context_value);
-    const auto& offload_coding = detail::context_access::body_offload_coding(context_value);
-    const auto parsed_coding = offload_coding ? *offload_coding : require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
-    const auto codings = parsed_coding.codings();
-    if (codings.empty()) {
-        detail::context_access::mark_body_identity(context_value);
-        co_return as_result(raw);
+    std::string owned_raw(raw);
+    auto decoded = co_await run_blocking(services.worker(), [coding = *detail::context_access::body_offload_coding(context_value), owned_raw = std::move(owned_raw), limit = services.max_decoded_request_body_bytes()] {
+        return decode_http_content(coding.codings(), owned_raw, {.max_decoded_bytes_ = limit});
+    }, linked.options());
+    if (decoded.status() == blocking_status::timed_out) {
+        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
     }
-    auto decode_result = offload_coding ? std::nullopt : try_decode_request_body_inline(codings, raw, services);
-    if (!decode_result) {
-        // The job owns the parsed stack and the bytes; cancellation may retire
-        // the request while decoding is still running.
-        require_request_body_read(deadline, operation.stop_token_);
-        const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_}, context_value.stop_token());
-        std::string owned_raw(raw);
-        auto decoded = co_await run_blocking(services.worker(), [parsed_coding, owned_raw = std::move(owned_raw), limit = services.max_decoded_request_body_bytes()] {
-            return decode_http_content(parsed_coding.codings(), owned_raw, {.max_decoded_bytes_ = limit});
-        }, linked.options());
-        if (decoded.status() == blocking_status::timed_out) {
-            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
-        }
-        if (decoded.status() == blocking_status::cancelled) {
-            ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
-        }
-        require_request_body_read(deadline, linked.options().stop_token_);
-        decode_result.emplace(std::move(decoded).take_value());
-    } else {
-        require_request_body_read(deadline, operation.stop_token_);
+    if (decoded.status() == blocking_status::cancelled) {
+        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
     }
-    if (!*decode_result) {
-        throw make_http_protocol_error(decode_result->error(), http_coding_field::content_encoding);
-    }
-    co_return as_result(detail::context_access::store_decoded_body(context_value, std::move(**decode_result)));
+    require_request_body_read(deadline, linked.options().stop_token_);
+    co_return as_result(publish_decoded_request_body(context_value, std::move(decoded).take_value()));
 }
 
 task<std::vector<multipart_part>> read_request_multipart(const context& context_value, operation_options operation) {
