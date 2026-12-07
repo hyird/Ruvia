@@ -341,6 +341,28 @@ void http_response_headers::truncate(iterator new_end) noexcept {
     size_ = static_cast<std::size_t>(new_end - inline_.data());
 }
 
+template <typename predicate_type>
+bool http_response_headers::erase_headers_if(iterator first, predicate_type matches) noexcept {
+    auto* const last = mutable_end();
+    auto* write = first;
+    for (auto* read = first; read != last; ++read) {
+        if (matches(*read)) {
+            release_header(*read);
+            continue;
+        }
+        if (write != read) {
+            *write = *read;
+        }
+        ++write;
+    }
+    if (write == last) {
+        return false;
+    }
+    truncate(write);
+    rebuild_known_header_index();
+    return true;
+}
+
 http_response_header& http_response_headers::append_header(http_response_header header_value) {
     // `header` may own a separately allocated name/value block.  The vector
     // stores the small descriptor by value, so an exception while spilling or
@@ -636,22 +658,9 @@ http_response_header* http_response_headers::find_set_cookie_header(std::string_
 }
 
 void http_response_headers::erase_later_set_cookie_headers(http_response_header& retained, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept {
-    auto* const end_value = mutable_end();
-    auto* write = &retained + 1;
-    for (auto* read = write; read != end_value; ++read) {
-        if (detail::http_response_header_access::known_bit(*read) == detail::response_header_set_cookie && set_cookie_value_matches_storage_key(read->value(), {}, cookie_name, has_path, path, domain, partitioned)) {
-            release_header(*read);
-            continue;
-        }
-        if (write != read) {
-            *write = *read;
-        }
-        ++write;
-    }
-    if (write != end_value) {
-        truncate(write);
-        rebuild_known_header_index();
-    }
+    erase_headers_if(&retained + 1, [=](const http_response_header& header) noexcept {
+        return detail::http_response_header_access::known_bit(header) == detail::response_header_set_cookie && set_cookie_value_matches_storage_key(header.value(), {}, cookie_name, has_path, path, domain, partitioned);
+    });
 }
 
 namespace {
@@ -1054,66 +1063,40 @@ http_response_header& http_response_headers::append_header_uninitialized_value(s
 
 http_response_header& http_response_headers::collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept {
     const auto key = retained.name();
-    auto* const first = data();
-    auto* const last = first + size();
-    auto* const retained_address = &retained;
-    auto* collapsed_retained = retained_address;
-    auto* write = first;
-    for (auto* read = first; read != last; ++read) {
-        if (read != retained_address && detail::response_header_matches(*read, key, known_bit)) {
-            release_header(*read);
-            continue;
-        }
-        if (read == retained_address) {
-            collapsed_retained = write;
-        }
-        if (write != read) {
-            *write = *read;
-        }
-        ++write;
-    }
-    if (write != last) {
-        truncate(write);
-    }
-    rebuild_known_header_index();
-    return *collapsed_retained;
+    // Upsert always retains the first matching line.
+    erase_headers_if(&retained + 1, [key, known_bit](const http_response_header& header) noexcept {
+        return detail::response_header_matches(header, key, known_bit);
+    });
+    return retained;
 }
 
 bool http_response_headers::remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept {
     if (known_bit != 0 && (known_header_bits_ & known_bit) == 0) {
         return false;
     }
-    auto* const first = data();
-    auto* const last = first + size();
-    auto* write = first;
-    bool removed = false;
     http_response_header retired_key_header;
-
-    for (auto* read = first; read != last; ++read) {
-        if (detail::response_header_matches(*read, key, known_bit)) {
-            if (!removed) {
-                retired_key_header = std::exchange(*read, http_response_header{});
-                key = retired_key_header.name();
-            } else {
-                release_header(*read);
-            }
-            removed = true;
-            continue;
+    const bool removed = erase_headers_if(mutable_begin(), [&key, known_bit, &retired_key_header](http_response_header& header) noexcept {
+        if (!detail::response_header_matches(header, key, known_bit)) {
+            return false;
         }
-        if (write != read) {
-            *write = *read;
+        if (retired_key_header.bytes_ == nullptr) {
+            // Keep the first matching name alive even if key borrowed a line
+            // that will be removed or moved during compaction.
+            retired_key_header = std::exchange(header, http_response_header{});
+            key = retired_key_header.name();
         }
-        ++write;
+        return true;
+    });
+    if (removed) {
+        release_header(retired_key_header);
     }
+    return removed;
+}
 
-    if (!removed) {
-        return false;
-    }
-
-    truncate(write);
-    rebuild_known_header_index();
-    release_header(retired_key_header);
-    return true;
+void http_response_headers::remove_headers_if(bool (*matches)(std::string_view name) noexcept) noexcept {
+    erase_headers_if(mutable_begin(), [matches](const http_response_header& header) noexcept {
+        return matches(header.name());
+    });
 }
 
 void http_response_headers::add_vary_token(std::string_view token) {

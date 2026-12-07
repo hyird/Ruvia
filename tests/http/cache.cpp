@@ -542,8 +542,11 @@ TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_pla
     response.header("Cache-Control", "public, s-maxage=300, max-age=120");
     response.header("Expires", "Wed, 21 Oct 2015 07:28:00 GMT");
     response.header("Content-Type", "text/plain");
+    response.header("Content-Encoding", "gzip");
     response.header("X-User-Secret", "top-secret");
     response.header("ETag", "\"v2\"");
+    response.header("content-encoding", "br", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Content-Language", "fr");
 
     ruvia::rewrite_http_response_cache_max_age(response, 45);
     EXPECT_EQ(response.header("Cache-Control"), std::optional<std::string_view>("public, s-maxage=300, max-age=45"));
@@ -556,7 +559,10 @@ TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_pla
     auto staged = response.headers().clone();
     ruvia::sanitize_http_304_response_headers(staged);
     EXPECT_FALSE(staged.header("Content-Type").has_value());
+    EXPECT_FALSE(staged.header("Content-Encoding").has_value());
+    EXPECT_FALSE(staged.header("Content-Language").has_value());
     EXPECT_TRUE(staged.header("Cache-Control").has_value());
+    EXPECT_EQ(staged.header("ETag"), "\"v2\"");
     EXPECT_TRUE(response.header("Content-Type").has_value());
 
     const std::array<ruvia::http_header_view, 2> not_modified{{
@@ -566,6 +572,12 @@ TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_pla
     EXPECT_TRUE(ruvia::merge_http_304_response_headers(response, not_modified));
     EXPECT_EQ(response.header("ETag"), std::optional<std::string_view>("\"v2\""));
     EXPECT_EQ(response.header("Content-Type"), std::optional<std::string_view>("text/plain"));
+
+    ruvia::sanitize_http_304_response_headers(response);
+    EXPECT_FALSE(response.header("Content-Type").has_value());
+    EXPECT_FALSE(response.header("Content-Encoding").has_value());
+    EXPECT_FALSE(response.header("Content-Language").has_value());
+    EXPECT_EQ(response.header("ETag"), "\"v2\"");
 }
 
 TEST(RuviaHttpPublicApi, cache_freshening_updates_content_language_without_changing_body) {

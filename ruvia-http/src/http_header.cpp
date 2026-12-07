@@ -241,9 +241,16 @@ void editable_http_headers::remove_if(bool (*matches)(std::string_view field_nam
         });
         return;
     }
-    // A response block removes by name and tolerates a name borrowed from one
-    // of its own lines. Each removal invalidates the view, so the scan
-    // restarts until no line matches.
+    if (auto* const block = std::get_if<http_response_headers*>(&target_)) {
+        (*block)->remove_headers_if(matches);
+        return;
+    }
+    if (auto* const response = std::get_if<http_response*>(&target_)) {
+        (*response)->headers_.remove_headers_if(matches);
+        return;
+    }
+    // A custom target only provides removal by name. Refresh its view after
+    // each removal.
     for (bool removed = true; removed;) {
         removed = false;
         for (const auto field : headers()) {
