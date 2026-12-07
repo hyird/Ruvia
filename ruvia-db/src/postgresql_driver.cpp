@@ -26,6 +26,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 
 namespace ruvia::detail {
@@ -708,17 +709,8 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
 }
 
 std::uint64_t postgresql_affected_rows(const pg_result& result_value) noexcept {
-    const auto* text = PQcmdTuples(const_cast<PGresult*>(&result_value));
-    if (text == nullptr || text[0] == '\0') {
-        return 0;
-    }
-    std::uint64_t value = 0;
-    const auto* end = text;
-    while (*end >= '0' && *end <= '9') {
-        ++end;
-    }
-    const auto parsed_value = std::from_chars(text, end, value);
-    return parsed_value.ec == std::errc{} && parsed_value.ptr == end ? value : 0;
+    const std::string_view count = PQcmdTuples(const_cast<PGresult*>(&result_value));
+    return parse_integer<std::uint64_t>(count).value_or(0);
 }
 
 postgresql_pipeline_io::statement_type postgresql_pipeline_io::prepare(std::string_view sql, std::span<const db_value> params) {

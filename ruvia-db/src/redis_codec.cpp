@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -14,7 +13,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -401,15 +399,14 @@ void redis_reply_builder::free_object(void* reply) noexcept {
 namespace {
 
 [[nodiscard]] std::optional<redis_scan_cursor> decode_redis_cursor(std::string_view value) {
-    std::uint64_t cursor_value = 0;
-    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), cursor_value);
-    if (ec != std::errc{} || ptr != value.data() + value.size()) {
+    const auto cursor_value = parse_integer<std::uint64_t>(value);
+    if (!cursor_value) {
         throw redis_error(backend_error_code::protocol_error, "invalid redis scan cursor");
     }
-    if (cursor_value == 0) {
+    if (*cursor_value == 0) {
         return std::nullopt;
     }
-    return redis_types_access::scan_cursor(cursor_value);
+    return redis_types_access::scan_cursor(*cursor_value);
 }
 
 void throw_if_redis_error(const redis_value& value) {
