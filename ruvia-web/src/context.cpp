@@ -1165,8 +1165,12 @@ using request_decode_result = tl::expected<std::string, http_content_decode_erro
     if (detail::context_access::body_identity(context_value)) {
         return raw;
     }
+    auto& offload_coding = detail::context_access::body_offload_coding(context_value);
+    if (offload_coding) {
+        return std::nullopt;
+    }
     const auto& services = detail::context_access::services(context_value);
-    const auto parsed_coding = require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
+    auto parsed_coding = require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
     const auto codings = parsed_coding.codings();
     if (codings.empty()) {
         detail::context_access::mark_body_identity(context_value);
@@ -1174,6 +1178,7 @@ using request_decode_result = tl::expected<std::string, http_content_decode_erro
     }
     auto decoded = try_decode_request_body_inline(codings, raw, services);
     if (!decoded) {
+        offload_coding.emplace(std::move(parsed_coding));
         return std::nullopt;
     }
     require_request_body_read(deadline, stop);
@@ -1222,13 +1227,14 @@ task<result_type> read_request_body(const context& context_value, operation_opti
     // Transparently decode a request body whose Content-Encoding we understand,
     // so handlers always see the decoded representation (RFC 9110 §8.4).
     const auto& services = detail::context_access::services(context_value);
-    const auto parsed_coding = require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
+    const auto& offload_coding = detail::context_access::body_offload_coding(context_value);
+    const auto parsed_coding = offload_coding ? *offload_coding : require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::decoded);
     const auto codings = parsed_coding.codings();
     if (codings.empty()) {
         detail::context_access::mark_body_identity(context_value);
         co_return as_result(raw);
     }
-    auto decode_result = try_decode_request_body_inline(codings, raw, services);
+    auto decode_result = offload_coding ? std::nullopt : try_decode_request_body_inline(codings, raw, services);
     if (!decode_result) {
         // The job owns the parsed stack and the bytes; cancellation may retire
         // the request while decoding is still running.

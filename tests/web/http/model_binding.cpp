@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/controller.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_error.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_json.h"
@@ -148,6 +149,18 @@ TEST(Ruvia, request_binding_serializes_the_validated_model_without_copying_field
         const auto rejected = app.dispatch(ruvia::test_request::post("/request-binding-echo").json(body));
         EXPECT_TRUE(rejected.status() == ruvia::http_status::bad_request);
     }
+}
+
+TEST(Ruvia, request_binding_decodes_a_compressed_model_above_the_inline_limit) {
+    const std::string json = R"({"name":")" + std::string(96 * 1024, 'x') + R"("})";
+    const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, json, {.max_encoded_bytes_ = json.size()});
+    ASSERT_TRUE(encoded.has_value());
+
+    ruvia::test_app app;
+    app.controllers<request_binding_controller>();
+    const auto response = app.dispatch(ruvia::test_request::post("/request-binding-echo").header("Content-Encoding", "gzip").body(*encoded, "application/json"));
+    ASSERT_EQ(response.status(), ruvia::http_status::ok);
+    EXPECT_EQ(response.body(), json);
 }
 
 TEST(Ruvia, json_body_strict_mode_rejects_unknown_fields_without_affecting_other_sources) {

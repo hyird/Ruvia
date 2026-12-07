@@ -386,6 +386,8 @@ public:
     std::optional<std::string> decoded_body_;
     inbound_buffer_reservation decoded_body_reservation_;
     bool buffered_body_active_{false};
+    // A completed read whose valid coding stack requires blocking-pool decoding.
+    std::optional<http_content_coding_field_result> body_offload_coding_;
     std::optional<request_name_value_list> headers_;
     std::optional<request_query_cache> query_;
     std::optional<request_name_value_list> cookies_;
@@ -556,6 +558,10 @@ struct context_access final {
 
     static void mark_body_identity(const context& context_value) noexcept {
         context_value.body_identity_ = true;
+    }
+
+    [[nodiscard]] static std::optional<http_content_coding_field_result>& body_offload_coding(const context& context_value) noexcept {
+        return context_value.request_storage().body_offload_coding_;
     }
 
     [[nodiscard]] static std::string_view store_decoded_body(const context& context_value, std::string&& decoded_content) {
