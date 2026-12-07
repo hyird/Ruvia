@@ -95,9 +95,11 @@ TEST(RuviaHttpPublicApi, proxy_target_and_max_forwards) {
 
     const std::array<ruvia::http_header_view, 2> mf_dup{{
         {"Max-Forwards", "5"},
-        {"Max-Forwards", "4"},
+        {"mAx-fOrWaRdS", "4"},
     }};
     EXPECT_TRUE(ruvia::parse_http_max_forwards(mf_dup).is_invalid());
+    const std::array unrelated{ruvia::http_header_view{"X-Other", "5"}};
+    EXPECT_TRUE(ruvia::parse_http_max_forwards(unrelated).is_absent());
     EXPECT_TRUE(ruvia::parse_http_max_forwards("5, 4").is_invalid());
 }
 
@@ -172,6 +174,8 @@ TEST(RuviaHttpPublicApi, proxy_preserves_path_and_query_delimiters_when_forwardi
     };
     for (const auto& [received, expected] : cases) {
         SCOPED_TRACE(received);
+        std::string in_place(received);
+        EXPECT_EQ(ruvia::normalize_http_proxy_request_target("GET", in_place, in_place), expected);
         std::string wire("GET ");
         wire.append(received).append(" HTTP/1.1\r\nHost: example.test:8080\r\n\r\n");
         ruvia::http1_server_request_parser proxy;

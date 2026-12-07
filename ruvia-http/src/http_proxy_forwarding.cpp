@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "http_field_text.h"
@@ -19,6 +20,29 @@
 #include "ruvia/http_request.h"
 
 namespace ruvia {
+namespace {
+
+[[nodiscard]] std::string_view compose_proxy_target_with_query(std::string_view path, std::string_view query, std::string& storage) {
+    const auto compose = [path, query](std::string& output) {
+        output.clear();
+        output.reserve(path.size() + 1U + query.size());
+        output.append(path);
+        output.push_back('?');
+        if (!query.empty()) {
+            output.append(query);
+        }
+    };
+    if (detail::http_text_aliases_string(path, storage) || detail::http_text_aliases_string(query, storage)) {
+        std::string result;
+        compose(result);
+        storage = std::move(result);
+    } else {
+        compose(storage);
+    }
+    return storage;
+}
+
+}  // namespace
 
 std::string_view normalize_http_proxy_request_target(http_known_method method, borrowed_text target_text, std::string& storage) {
     const auto target = target_text.view();
@@ -30,34 +54,17 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
         return target;
     }
     const auto remainder = target.substr(scheme_sep + 3U);
-    const auto query_pos = remainder.find('?');
-    const auto authority_and_path = query_pos == std::string_view::npos ? remainder : remainder.substr(0, query_pos);
-    const auto query_suffix = query_pos == std::string_view::npos ? std::string_view{} : remainder.substr(query_pos);
-    const auto slash_pos = authority_and_path.find('/');
-    const auto authority = slash_pos == std::string_view::npos ? authority_and_path : authority_and_path.substr(0, slash_pos);
-    const auto path = slash_pos == std::string_view::npos ? std::string_view{} : authority_and_path.substr(slash_pos);
-    if (authority.empty()) {
+    const auto path_or_query = remainder.find_first_of("/?");
+    if (remainder.empty() || path_or_query == 0) {
         return target;
     }
-    if (path.empty()) {
-        if (query_suffix.empty()) {
-            return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
-        }
-        if (detail::http_text_aliases_string(query_suffix, storage)) {
-            std::string aliased_copy;
-            aliased_copy.reserve(1U + query_suffix.size());
-            aliased_copy.push_back('/');
-            aliased_copy.append(query_suffix);
-            storage = std::move(aliased_copy);
-            return storage;
-        }
-        storage.clear();
-        storage.reserve(1U + query_suffix.size());
-        storage.push_back('/');
-        storage.append(query_suffix);
-        return storage;
+    if (path_or_query == std::string_view::npos) {
+        return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
     }
-    return remainder.substr(slash_pos);
+    if (remainder[path_or_query] == '/') {
+        return remainder.substr(path_or_query);
+    }
+    return compose_proxy_target_with_query("/", remainder.substr(path_or_query + 1), storage);
 }
 
 std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
@@ -78,21 +85,7 @@ std::string_view normalize_http_proxy_request_target(const http_request& request
         target.ends_with(query)) {
         return target;
     }
-    if (detail::http_text_aliases_string(path, storage) || detail::http_text_aliases_string(query, storage)) {
-        std::string aliased_copy;
-        aliased_copy.reserve(path.size() + 1U + query.size());
-        aliased_copy.append(path);
-        aliased_copy.push_back('?');
-        aliased_copy.append(query);
-        storage = std::move(aliased_copy);
-        return storage;
-    }
-    storage.clear();
-    storage.reserve(path.size() + 1U + query.size());
-    storage.append(path);
-    storage.push_back('?');
-    storage.append(query);
-    return storage;
+    return compose_proxy_target_with_query(path, query, storage);
 }
 
 std::string_view normalize_http_proxy_request_target(std::string_view method, borrowed_text target, std::string& storage) {
@@ -153,21 +146,14 @@ http_max_forwards_result parse_http_max_forwards(std::string_view field_value, s
 }
 
 http_max_forwards_result parse_http_max_forwards(const http_header_range_view& headers, std::uint64_t max_saturation) noexcept {
-    std::string_view found_value{};
-    std::size_t count = 0;
-    for (const auto field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "Max-Forwards")) {
-            found_value = field.value();
-            ++count;
-        }
-    }
-    if (count == 0) {
+    const auto field = find_unique_http_header(headers, "Max-Forwards");
+    if (field.status_ == unique_lookup_status::absent) {
         return http_max_forwards_result::absent();
     }
-    if (count > 1) {
+    if (field.status_ == unique_lookup_status::repeated) {
         return http_max_forwards_result::invalid();
     }
-    return parse_http_max_forwards(found_value, max_saturation);
+    return parse_http_max_forwards(field.value_, max_saturation);
 }
 
 bool is_http_hop_by_hop_field_name(std::string_view field_name) noexcept {
