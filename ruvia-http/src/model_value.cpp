@@ -307,46 +307,33 @@ decimal::decimal(std::string_view text) {
 }
 
 void decimal::append_to(std::string& output) const {
-    if (negative_) {
-        output.push_back('-');
-    }
-    std::array<char, 40> digits{};
-    std::size_t count = 0;
+    // At most max_digits digits plus a sign, a decimal point and a leading zero.
+    std::array<char, max_digits + 3U> buffer;
+    char* const end = buffer.data() + buffer.size();
+    char* first = end;
     auto hi = hi_;
     auto lo = lo_;
-    if (hi == 0 && lo == 0) {
-        digits[count++] = '0';
-    } else {
-        while (hi != 0 || lo != 0) {
-            digits[count++] = static_cast<char>('0' + divide_10(hi, lo));
+    if (scale_ != 0) {
+        auto remaining = scale_;
+        while (remaining != 0 && (hi != 0 || lo != 0)) {
+            *--first = static_cast<char>('0' + divide_10(hi, lo));
+            --remaining;
         }
+        first -= remaining;
+        std::fill_n(first, remaining, '0');
+        *--first = '.';
     }
-    if (scale_ == 0) {
-        for (std::size_t i = count; i > 0; --i) {
-            output.push_back(digits[i - 1]);
-        }
-        return;
+    do {
+        *--first = static_cast<char>('0' + divide_10(hi, lo));
+    } while (hi != 0 || lo != 0);
+    if (negative_) {
+        *--first = '-';
     }
-    if (count <= scale_) {
-        output.append("0.");
-        output.append(scale_ - count, '0');
-        for (std::size_t i = count; i > 0; --i) {
-            output.push_back(digits[i - 1]);
-        }
-        return;
-    }
-    for (std::size_t i = count; i > scale_; --i) {
-        output.push_back(digits[i - 1]);
-    }
-    output.push_back('.');
-    for (std::size_t i = scale_; i > 0; --i) {
-        output.push_back(digits[i - 1]);
-    }
+    output.append(first, static_cast<std::size_t>(end - first));
 }
 
 std::string decimal::to_string() const {
     std::string result;
-    result.reserve(32);
     append_to(result);
     return result;
 }

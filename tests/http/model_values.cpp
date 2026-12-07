@@ -35,6 +35,18 @@ TEST(Ruvia, scaled_decimal_checks_both_inputs_before_narrowing) {
     EXPECT_THROW((void)ruvia::decimal::from_scaled((std::numeric_limits<std::uint64_t>::max)()), std::out_of_range);
 }
 
+TEST(Ruvia, decimal_formatting_preserves_sign_width_and_scale) {
+    for (const std::string_view text : {"0", "-7", "12.3400", "0.000", "-0.0000000000000000000000000001", "-9999999999999999999999999999"}) {
+        SCOPED_TRACE(text);
+        const ruvia::decimal value(text);
+        EXPECT_EQ(value.to_string(), text);
+        std::string output = "amount=";
+        value.append_to(output);
+        EXPECT_EQ(output, std::string("amount=").append(text));
+    }
+    EXPECT_EQ(ruvia::decimal("-0.00").to_string(), "0.00");
+}
+
 TEST(Ruvia, model_narrow_value_types_preserve_boundaries) {
     narrow_values boundary;
     boundary.set<"i8">(-128).set<"u8">(255).set<"i16">(-32768).set<"u16">(65535).set<"real">(1.0);
