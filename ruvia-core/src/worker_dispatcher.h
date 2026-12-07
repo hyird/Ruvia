@@ -172,6 +172,11 @@ private:
     using waiter_list_type = intrusive_fifo<waiter_node_type>;
     using node_type = dispatcher_node;
 
+    struct node_chain final {
+        std::size_t head_{no_node};
+        std::size_t tail_{no_node};
+    };
+
     [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity);
 
     // True only inside this worker's run_context(), where the io_context is
@@ -201,7 +206,9 @@ private:
     [[nodiscard]] bool remove_ready_node_locked(std::size_t target) noexcept;
     // Detaches the first count ready nodes; count is zero only for an empty
     // chain. The caller accounts for the detached nodes as active or pending.
-    [[nodiscard]] std::size_t take_ready_prefix_locked(std::size_t count) noexcept;
+    [[nodiscard]] node_chain take_ready_prefix_locked(std::size_t count) noexcept;
+    // The nonempty chain's payloads have already been removed.
+    void prepend_free_nodes_locked(node_chain chain) noexcept;
     void publish(std::size_t index);
     void release_abandoned_node(std::size_t index) noexcept;
     void release_abandoned_chain(std::size_t index) noexcept;

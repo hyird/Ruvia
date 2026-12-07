@@ -265,21 +265,26 @@ bool worker_dispatcher::remove_ready_node_locked(std::size_t target) noexcept {
     return false;
 }
 
-std::size_t worker_dispatcher::take_ready_prefix_locked(std::size_t count) noexcept {
-    const auto head = ready_head_;
+worker_dispatcher::node_chain worker_dispatcher::take_ready_prefix_locked(std::size_t count) noexcept {
+    node_chain taken{.head_ = ready_head_, .tail_ = ready_tail_};
     if (count == ready_count_) {
         ready_head_ = no_node;
         ready_tail_ = no_node;
     } else {
-        auto tail = head;
-        for (std::size_t taken = 1; taken < count; ++taken) {
-            tail = nodes_[tail].next_;
+        taken.tail_ = taken.head_;
+        for (std::size_t remaining = count - 1; remaining != 0; --remaining) {
+            taken.tail_ = nodes_[taken.tail_].next_;
         }
-        ready_head_ = nodes_[tail].next_;
-        nodes_[tail].next_ = no_node;
+        ready_head_ = nodes_[taken.tail_].next_;
+        nodes_[taken.tail_].next_ = no_node;
     }
     ready_count_ -= count;
-    return head;
+    return taken;
+}
+
+void worker_dispatcher::prepend_free_nodes_locked(node_chain chain) noexcept {
+    nodes_[chain.tail_].next_ = free_head_;
+    free_head_ = chain.head_;
 }
 
 post_status worker_dispatcher::reserve(std::size_t& index) noexcept {
@@ -359,8 +364,7 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     bool all_pending_released = false;
     {
         std::lock_guard lock(mutex_);
-        nodes_[index].next_ = free_head_;
-        free_head_ = index;
+        prepend_free_nodes_locked({.head_ = index, .tail_ = index});
         all_pending_released = (--pending_count_ == 0);
         callbacks = take_idle_callbacks_locked();
     }
@@ -760,7 +764,7 @@ void worker_dispatcher::abandon_queued() noexcept {
     std::size_t index = no_node;
     {
         std::lock_guard lock(mutex_);
-        index = take_ready_prefix_locked(ready_count_);
+        index = take_ready_prefix_locked(ready_count_).head_;
     }
     release_abandoned_chain(index);
 }
@@ -793,7 +797,7 @@ void worker_dispatcher::drain() {
     // a freshly posted handler, so I/O completions, timers, and deferred
     // continuations interleave with a busy queue instead of starving behind it.
     constexpr std::size_t max_drain_batch = 128;
-    std::size_t batch_head = no_node;
+    node_chain batch;
     std::size_t batch_count = 0;
     bool abandon = false;
     waiter_node_type* callbacks = nullptr;
@@ -806,26 +810,23 @@ void worker_dispatcher::drain() {
             drain_scheduled_ = false;
         } else {
             batch_count = (std::min)(ready_count_, max_drain_batch);
-            batch_head = take_ready_prefix_locked(batch_count);
+            batch = take_ready_prefix_locked(batch_count);
             pending_count_ -= batch_count;
             active_count_ += batch_count;
         }
-        if (abandon || batch_count == 0) {
+        if (batch_count == 0) {
             callbacks = take_idle_callbacks_locked();
         }
     }
-    if (abandon) {
-        notify_waiters(callbacks);
-        abandon_queued();
-        return;
-    }
     if (batch_count == 0) {
         notify_waiters(callbacks);
+        if (abandon) {
+            abandon_queued();
+        }
         return;
     }
 
-    std::size_t index = batch_head;
-    std::size_t batch_tail = no_node;
+    std::size_t index = batch.head_;
     std::size_t completed = 0;
     while (index != no_node) {
         auto& node = nodes_[index];
@@ -842,8 +843,7 @@ void worker_dispatcher::drain() {
                 // push pending past capacity, so admission closes in this
                 // same critical section before any reservation observes it.
                 std::lock_guard lock(mutex_);
-                node.next_ = free_head_;
-                free_head_ = batch_head;
+                prepend_free_nodes_locked({.head_ = batch.head_, .tail_ = index});
                 active_count_ -= batch_count;
                 pending_count_ += batch_count - completed - 1;
                 batch_active = begin_stopping_locked(true);
@@ -868,7 +868,6 @@ void worker_dispatcher::drain() {
         }
         node.task_ = nullptr;
         ++completed;
-        batch_tail = index;
         index = next;
     }
 
@@ -879,8 +878,7 @@ void worker_dispatcher::drain() {
         // drain unscheduled and escapes as a worker failure, whose handling
         // abandons the ready list.
         std::lock_guard lock(mutex_);
-        nodes_[batch_tail].next_ = free_head_;
-        free_head_ = batch_head;
+        prepend_free_nodes_locked(batch);
         active_count_ -= batch_count;
         abandon = abandon_drain_;
         if (!abandon && context_attached_ && ready_count_ != 0) {
