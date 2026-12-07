@@ -28,6 +28,11 @@ namespace ruvia {
 
 namespace {
 
+[[nodiscard]] std::string_view exception_what_view(const std::exception& error) noexcept {
+    const char* const text = error.what();
+    return text != nullptr ? std::string_view(text) : std::string_view{};
+}
+
 #ifdef _WIN32
 // Asio reports socket and resolver errors in its own system category, whose
 // message() formats Win32 codes in the ANSI code page like std::system_category().
@@ -61,6 +66,28 @@ namespace {
     }
     return text;
 }
+
+[[nodiscard]] std::string windows_error_code_text(const std::error_code& error) {
+    auto text = windows_system_message(error.value());
+    if (text.empty()) {
+        std::array<char, std::numeric_limits<int>::digits10 + 3> digits;
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), error.value()).ptr;
+        text.assign(error.category().name()).append(":").append(digits.data(), end);
+    }
+    return text;
+}
+
+[[nodiscard]] std::string windows_system_error_text(const std::system_error& error) {
+    const auto what = exception_what_view(error);
+    const auto native = error.code().message();
+    auto text = windows_error_code_text(error.code());
+    if (!what.ends_with(native)) {
+        return text;
+    }
+    std::string result(what.substr(0, what.size() - native.size()));
+    result.append(text);
+    return result;
+}
 #endif
 
 // Reporting is loudest exactly when the process is least able to afford it: an
@@ -76,11 +103,6 @@ constexpr std::size_t burst = 20;
 constexpr auto window = std::chrono::seconds(1);
 
 std::atomic<unhandled_failure_sink> g_unhandled_failure_sink{nullptr};
-
-[[nodiscard]] std::string_view exception_what_view(const std::exception& error) noexcept {
-    const char* const text = error.what();
-    return text != nullptr ? std::string_view(text) : std::string_view{};
-}
 
 void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
     if (occurrences > 1) {
@@ -102,20 +124,24 @@ void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, st
     sink(context_value, detail);
 }
 
-// Rethrowing is the only way to read the exception's message. A
-// std::system_error is described by system_error_text, so the text stays UTF-8
-// on Windows; if formatting it fails to allocate, its native what() still
-// reports it. `deliver` must not throw.
+// Borrow what() while its exception is caught. Only Windows system-category
+// messages need conversion; if it fails, deliver the original text.
 template <typename deliver_type>
 void describe_failure(const std::exception_ptr& exception, deliver_type deliver) noexcept {
     try {
         std::rethrow_exception(exception);
+#ifdef _WIN32
     } catch (const std::system_error& error) {
-        try {
-            deliver(std::string_view(system_error_text(error)));
-        } catch (...) {
-            deliver(exception_what_view(error));
+        if (is_windows_system_category(error.code().category())) {
+            try {
+                deliver(std::string_view(windows_system_error_text(error)));
+                return;
+            } catch (...) {
+                // Keep the original diagnostic if conversion cannot allocate.
+            }
         }
+        deliver(exception_what_view(error));
+#endif
     } catch (const std::exception& error) {
         deliver(exception_what_view(error));
     } catch (...) {
@@ -236,13 +262,7 @@ void write_line(std::string_view context_value, std::string_view what, std::size
 std::string error_code_text(const std::error_code& error) {
 #ifdef _WIN32
     if (is_windows_system_category(error.category())) {
-        auto text = windows_system_message(error.value());
-        if (text.empty()) {
-            std::array<char, std::numeric_limits<int>::digits10 + 3> digits;
-            const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), error.value()).ptr;
-            text.assign(error.category().name()).append(":").append(digits.data(), end);
-        }
-        return text;
+        return windows_error_code_text(error);
     }
 #endif
     return error.message();
@@ -251,15 +271,7 @@ std::string error_code_text(const std::error_code& error) {
 std::string system_error_text(const std::system_error& error) {
 #ifdef _WIN32
     if (is_windows_system_category(error.code().category())) {
-        const auto what = exception_what_view(error);
-        const auto native = error.code().message();
-        auto text = error_code_text(error.code());
-        if (!what.ends_with(native)) {
-            return text;
-        }
-        std::string result(what.substr(0, what.size() - native.size()));
-        result.append(text);
-        return result;
+        return windows_system_error_text(error);
     }
 #endif
     return error.what();

@@ -1049,6 +1049,10 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
         ruvia::report_unhandled_failure("ctx-unknown", std::make_exception_ptr(42));
         ruvia::report_unhandled_failure("ctx-null", nullptr);
         ruvia::report_unhandled_failure("ctx-zero", std::make_exception_ptr(std::runtime_error("ignored")), 0);
+        const std::system_error portable(std::make_error_code(std::errc::timed_out), "portable failure detail longer than inline string storage");
+        const std::system_error native(std::error_code(1, std::system_category()), "native system error");
+        ruvia::report_unhandled_failure("ctx-portable", std::make_exception_ptr(portable));
+        ruvia::report_unhandled_failure("ctx-native", std::make_exception_ptr(native));
 
         // Custom sink bypasses the built-in stderr rate limiter (burst = 20).
         for (int index = 0; index < 25; ++index) {
@@ -1056,15 +1060,19 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
         }
 
         const std::lock_guard lock(captured_failures_mutex());
-        ASSERT_EQ(captured_failures().size(), 28U);
+        ASSERT_EQ(captured_failures().size(), 30U);
         EXPECT_EQ(captured_failures()[0].context_, "ctx-std");
         EXPECT_EQ(captured_failures()[0].detail_, "boom");
         EXPECT_EQ(captured_failures()[1].context_, "ctx-multi");
         EXPECT_EQ(captured_failures()[1].detail_, "dup (x3)");
         EXPECT_EQ(captured_failures()[2].context_, "ctx-unknown");
         EXPECT_EQ(captured_failures()[2].detail_, "unknown exception");
-        EXPECT_EQ(captured_failures()[27].context_, "ctx-burst");
-        EXPECT_EQ(captured_failures()[27].detail_, "burst");
+        EXPECT_EQ(captured_failures()[3].context_, "ctx-portable");
+        EXPECT_EQ(captured_failures()[3].detail_, portable.what());
+        EXPECT_EQ(captured_failures()[4].context_, "ctx-native");
+        EXPECT_EQ(captured_failures()[4].detail_, ruvia::system_error_text(native));
+        EXPECT_EQ(captured_failures().back().context_, "ctx-burst");
+        EXPECT_EQ(captured_failures().back().detail_, "burst");
     }
 
     EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
