@@ -1,6 +1,7 @@
 #include "ruvia/db_repository.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/entity_storage.h"
 
 namespace ruvia::detail {
@@ -231,13 +233,16 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     auto window = ranked.make_node(db_node_kind::window);
     window.left_ = ranked.require_expression(ranked.call("row_number"));
     window.args_.reserve(primary_key.size());
-    std::vector<std::string> key_names;
-    key_names.reserve(primary_key.size());
+    constexpr std::string_view key_prefix = "__ruvia_page_key_";
+    constexpr std::string_view order_prefix = "__ruvia_page_order_";
+    std::array<char, order_prefix.size() + max_decimal_size> alias_buffer;
+    const auto alias_name = [&alias_buffer](std::string_view prefix, std::size_t index) noexcept -> std::string_view {
+        auto* const digits = std::ranges::copy(prefix, alias_buffer.data()).out;
+        const auto suffix = format_decimal(std::span<char, max_decimal_size>(digits, max_decimal_size), index);
+        return {alias_buffer.data(), prefix.size() + suffix.size()};
+    };
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
-        auto& name = key_names.emplace_back();
-        name.reserve(32);
-        name.append("__ruvia_page_key_");
-        append_db_number(name, static_cast<std::uint64_t>(i));
+        const auto name = alias_name(key_prefix, i);
         const auto key = ranked.column(primary_key[i], root_alias);
         window.args_.push_back(ranked.require_expression(key));
         ranked.add_select(db_expr(ranked.alias(key, name)));
@@ -252,41 +257,41 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     for (const auto key : primary_key) {
         result_value.add_order_by(result_value.column(key, root_alias));
     }
-    std::vector<std::string> order_names;
-    order_names.reserve(orders.size());
     for (std::size_t i = 0; i < orders.size(); ++i) {
-        auto& name = order_names.emplace_back();
-        name.reserve(32);
-        name.append("__ruvia_page_order_");
-        append_db_number(name, static_cast<std::uint64_t>(i));
+        const auto name = alias_name(order_prefix, i);
         ranked.add_select(db_expr(ranked.alias(db_expression(&rank_storage, orders[i].expression_), name)));
     }
     window.orders_ = std::move(orders);
     const auto window_expr = ranked.push_node(std::move(window));
     ranked.add_select(db_expr(ranked.alias(window_expr, "__ruvia_page_rank")));
 
+    // The ranked projections already own the aliases, keys first, then ordering.
+    const auto ranked_name = [&rank_storage](std::size_t projection) noexcept -> std::string_view {
+        return rank_storage.nodes_[rank_storage.projections_[projection]].text_;
+    };
+
     db_query page;
-    for (const auto& key : key_names) {
-        page.add_select(db_expr(page.column(key, "__ruvia_ranked")));
+    for (std::size_t i = 0; i < primary_key.size(); ++i) {
+        page.add_select(db_expr(page.column(ranked_name(i), "__ruvia_ranked")));
     }
-    // Read the window ordering before the ranked query is moved into the page.
     const auto& window_orders = rank_storage.nodes_[ranked.require_expression(window_expr)].orders_;
-    for (std::size_t i = 0; i < order_names.size(); ++i) {
-        page.add_order_by(page.column(order_names[i], "__ruvia_ranked"), window_orders[i].direction_, window_orders[i].nulls_);
+    for (std::size_t i = 0; i < window_orders.size(); ++i) {
+        page.add_order_by(page.column(ranked_name(primary_key.size() + i), "__ruvia_ranked"), window_orders[i].direction_, window_orders[i].nulls_);
     }
-    page.from(std::move(ranked), "__ruvia_ranked");
     page.where(page.binary(page.column("__ruvia_page_rank", "__ruvia_ranked"), db_binary_operator::equal, page.value(1)));
     // Break ordering ties using the complete primary key, including composite keys.
-    for (const auto& key : key_names) {
-        page.add_order_by(page.column(key, "__ruvia_ranked"));
+    for (std::size_t i = 0; i < primary_key.size(); ++i) {
+        page.add_order_by(page.column(ranked_name(i), "__ruvia_ranked"));
     }
     page.limit(s.limit_ ? std::optional<query_row_count>(*s.limit_) : std::nullopt).offset(s.offset_ ? std::optional<query_row_count>(*s.offset_) : std::nullopt);
     db_query included;
     const auto page_alias = root_alias == "__ruvia_page" ? "__ruvia_page_1" : "__ruvia_page";
-    included.select(db_expr(included.value(1))).from(std::move(page), page_alias);
+    included.select(db_expr(included.value(1)));
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
-        included.and_where(included.binary(included.column(key_names[i], page_alias), db_binary_operator::equal, included.column(primary_key[i], root_alias)));
+        included.and_where(included.binary(included.column(ranked_name(i), page_alias), db_binary_operator::equal, included.column(primary_key[i], root_alias)));
     }
+    page.from(std::move(ranked), "__ruvia_ranked");
+    included.from(std::move(page), page_alias);
     result_value.limit(std::nullopt).offset(std::nullopt);
     result_value.and_where(result_value.exists(std::move(included)));
     return result_value;

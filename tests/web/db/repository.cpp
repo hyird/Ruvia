@@ -232,6 +232,20 @@ TEST_P(repository_live_test, page_orders_by_unqualified_root_output_column) {
     });
 }
 
+TEST_P(repository_live_test, unordered_relation_page_uses_the_complete_primary_key) {
+    exercise([](db_client& client) -> task<void> {
+        auto page = client.db().repository<live_basket>().query_builder("b");
+        page.left_join_and_select("entries", "e").offset(2).limit(1);
+        const auto baskets = co_await page.get_many();
+        EXPECT_EQ(baskets.size(), 1u);
+        if (!baskets.empty()) {
+            EXPECT_EQ(baskets[0].get<"tenant">(), 2);
+            EXPECT_EQ(baskets[0].get<"id">(), 1);
+            EXPECT_EQ(baskets[0].get<"entries">().size(), 2u);
+        }
+    });
+}
+
 TEST_P(repository_live_test, first_and_scalar_respect_page_bounds) {
     exercise([](db_client& client) -> task<void> {
         auto baskets = client.db().repository<live_basket>();
