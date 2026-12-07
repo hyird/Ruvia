@@ -810,6 +810,25 @@ void add(std::vector<ruvia::http_header>& head, std::string_view name, std::stri
 
 }  // namespace
 
+TEST(Ruvia, websocket_client_negotiation_owns_a_long_subprotocol_offer) {
+    const auto negotiation = [] {
+        const std::string first(180, 'a');
+        const std::string second(120, 'b');
+        const std::array protocols{std::string_view(first), std::string_view(second)};
+        return ruvia::websocket_client_negotiation({.subprotocols_ = protocols});
+    }();
+
+    const auto offered = ruvia::find_first_http_header(negotiation.request_fields(), "sec-websocket-protocol");
+    ASSERT_TRUE(offered.has_value());
+    EXPECT_EQ(*offered, std::string(180, 'a') + ", " + std::string(120, 'b'));
+
+    const std::string selected(120, 'b');
+    const std::array response{ruvia::http_header("sec-websocket-protocol", selected)};
+    const auto result = negotiation.validate_fields(response);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->selected_subprotocol_, selected);
+}
+
 TEST(Ruvia, websocket_client_negotiation_rejects_duplicate_unknown_or_unoffered_selection) {
     ruvia::websocket_client_negotiation client({.deflate_ = {.compression_ = {.enabled_ = true, .server_max_window_bits_ = 10}, .offer_client_max_window_bits_ = false}});
     for (auto extension : std::array{"permessage-deflate", "permessage-deflate; server_no_context_takeover; server_max_window_bits=11", "permessage-deflate; server_no_context_takeover; server_max_window_bits=10; client_max_window_bits=9", "permessage-deflate; server_no_context_takeover; server_max_window_bits=10; unknown", "permessage-deflate; server_no_context_takeover; server_max_window_bits=10; server_max_window_bits=10"}) {

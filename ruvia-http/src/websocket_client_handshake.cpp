@@ -6,8 +6,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include "http1_client_request_fields.h"
@@ -217,35 +217,6 @@ struct client_offer_plan final {
     return plan;
 }
 
-[[nodiscard]] http_header make_subprotocol_field(std::span<const std::string_view> subprotocols, std::size_t joined_bytes) {
-    if (subprotocols.size() == 1U) {
-        return http_header(protocol_header_name, subprotocols.front());
-    }
-    static constexpr std::size_t inline_joined_capacity = 256;
-    if (joined_bytes <= inline_joined_capacity) {
-        std::array<char, inline_joined_capacity> joined_buffer;
-        std::size_t offset = 0;
-        for (const auto protocol_view : subprotocols) {
-            if (offset != 0) {
-                joined_buffer[offset++] = ',';
-                joined_buffer[offset++] = ' ';
-            }
-            std::memcpy(joined_buffer.data() + offset, protocol_view.data(), protocol_view.size());
-            offset += protocol_view.size();
-        }
-        return http_header(protocol_header_name, std::string_view(joined_buffer.data(), offset));
-    }
-    std::string joined;
-    joined.reserve(joined_bytes);
-    for (const auto protocol_view : subprotocols) {
-        if (!joined.empty()) {
-            joined.append(", ");
-        }
-        joined.append(protocol_view);
-    }
-    return http_header(protocol_header_name, joined);
-}
-
 // The static offer (a private, storage-borrowing http_header) is built by the
 // constructor; this handles the encoded offers that need owned storage.
 [[nodiscard]] http_header make_extension_field(const client_offer_plan& plan) {
@@ -267,7 +238,18 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
     const auto plan = make_client_offer_plan(config);
     fields_[field_count_++] = http_header(version_storage.data(), version_header_name.size(), 2);
     if (plan.subprotocol_bytes_ != 0) {
-        fields_[field_count_] = make_subprotocol_field(config.subprotocols_.view(), plan.subprotocol_bytes_);
+        http_header field(http_header::uninitialized_value_t{}, protocol_header_name, plan.subprotocol_bytes_);
+        auto* const start = field.bytes_ + field.name_size_;
+        auto* output = start;
+        for (const auto protocol : config.subprotocols_) {
+            if (output != start) {
+                *output++ = ',';
+                *output++ = ' ';
+            }
+            std::memcpy(output, protocol.data(), protocol.size());
+            output += protocol.size();
+        }
+        fields_[field_count_] = std::move(field);
         offered_subprotocols_ = fields_[field_count_++].value();
     }
     if (config.deflate_.compression_.enabled_) {

@@ -593,22 +593,9 @@ namespace ruvia {
 class http_header final {
 public:
     http_header(std::string_view name, std::string_view value) :
-        name_size_(name.size()),
-        value_size_(value.size()),
-        owned_(true) {
-        if (value.size() > (std::numeric_limits<std::size_t>::max)() - name.size()) {
-            throw std::length_error("HTTP header storage size overflows size_t");
-        }
-        const auto size = name.size() + value.size();
-        if (size != 0) {
-            auto owned = std::make_unique_for_overwrite<char[]>(size);
-            if (!name.empty()) {
-                std::memcpy(owned.get(), name.data(), name.size());
-            }
-            if (!value.empty()) {
-                std::memcpy(owned.get() + name.size(), value.data(), value.size());
-            }
-            bytes_ = owned.release();
+        http_header(uninitialized_value_t{}, name, value.size()) {
+        if (!value.empty()) {
+            std::memcpy(bytes_ + name_size_, value.data(), value_size_);
         }
     }
 
@@ -687,6 +674,26 @@ private:
         name_size_(name_size),
         value_size_(value_size),
         owned_(false) {}
+
+    // The caller fills the owned value before publishing the field.
+    struct uninitialized_value_t final {};
+
+    http_header(uninitialized_value_t, std::string_view name, std::size_t value_size) :
+        name_size_(name.size()),
+        value_size_(value_size),
+        owned_(true) {
+        if (value_size_ > (std::numeric_limits<std::size_t>::max)() - name_size_) {
+            throw std::length_error("HTTP header storage size overflows size_t");
+        }
+        const auto size = name_size_ + value_size_;
+        if (size != 0) {
+            auto owned = std::make_unique_for_overwrite<char[]>(size);
+            if (!name.empty()) {
+                std::memcpy(owned.get(), name.data(), name_size_);
+            }
+            bytes_ = owned.release();
+        }
+    }
 
     void release() noexcept {
         auto* const bytes = std::exchange(bytes_, nullptr);
