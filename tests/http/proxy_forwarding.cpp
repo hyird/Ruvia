@@ -233,6 +233,17 @@ TEST(RuviaHttpPublicApi, connection_nominations_borrow_original_bytes_and_report
     EXPECT_EQ(ruvia::parse_http_connection_nominated_fields("\"unclosed, close, X-Custom-Hop").status(), ruvia::http_connection_fields_status::invalid);
 }
 
+TEST(RuviaHttpPublicApi, connection_nomination_counts_trailing_empty_members_toward_the_budget) {
+    const std::string field = std::string(31, ',') + " close,\t ";
+    const auto accepted = ruvia::parse_http_connection_nominated_fields(field);
+    EXPECT_EQ(accepted.status(), ruvia::http_connection_fields_status::valid);
+    EXPECT_TRUE(accepted.has_close());
+
+    const auto over_budget = ',' + field;
+    const auto rejected = ruvia::parse_http_connection_nominated_fields(over_budget);
+    EXPECT_EQ(rejected.status(), ruvia::http_connection_fields_status::budget_exceeded);
+}
+
 TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pairs) {
     ruvia::http_client_ip_options config;
     config.trusted_proxies_.emplace_back("127.0.0.1");

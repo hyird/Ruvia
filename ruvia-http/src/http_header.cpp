@@ -155,29 +155,18 @@ namespace ruvia {
 
 std::optional<std::string_view> http_field_name_list::next() noexcept {
     while (!finished_) {
-        const auto separator = remaining_.find(',');
-        const auto member = remaining_.substr(0, separator);
-        if (separator == std::string_view::npos) {
+        const auto member = detail::read_http_field_name_member(remaining_);
+        if (!member.name_) {
             finished_ = true;
-        } else {
-            remaining_.remove_prefix(separator + 1);
-        }
-        const auto name = http_trim_ows(member);
-        if (name.empty()) {
-            if (finished_) {
-                valid_ = true;
-            }
-            continue;
-        }
-        if (!is_valid_http_header_name(name)) {
-            finished_ = true;
-            valid_ = false;
             return std::nullopt;
         }
-        if (finished_) {
+        if (!member.has_more_) {
+            finished_ = true;
             valid_ = true;
         }
-        return name;
+        if (!member.name_->empty()) {
+            return member.name_;
+        }
     }
     return std::nullopt;
 }

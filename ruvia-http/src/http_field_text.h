@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,33 @@
 #include "ruvia/http_status.h"
 
 namespace ruvia::detail {
+
+struct http_field_name_member final {
+    std::optional<std::string_view> name_;
+    bool has_more_{false};
+};
+
+// An engaged empty name denotes an empty member; nullopt denotes bad syntax.
+// Leave the empty member after a trailing comma for the next call.
+[[nodiscard]] inline http_field_name_member read_http_field_name_member(std::string_view& remaining) noexcept {
+    const auto skip_ows = [&remaining]() noexcept {
+        while (!remaining.empty() && is_http_ows_char(remaining.front())) {
+            remaining.remove_prefix(1);
+        }
+    };
+    skip_ows();
+    const auto name = remaining.substr(0, http_token_prefix_size(remaining));
+    remaining.remove_prefix(name.size());
+    skip_ows();
+    if (remaining.empty()) {
+        return {name, false};
+    }
+    if (remaining.front() != ',') {
+        return {};
+    }
+    remaining.remove_prefix(1);
+    return {name, true};
+}
 
 // Ensures capacity for `required` elements before a mutation that must not
 // reallocate. Growth at least doubles the current capacity because an exact

@@ -196,25 +196,23 @@ void http_connection_nominated_fields::update(borrowed_text connection_field_val
     input_bytes_ += remaining.size();
     std::size_t empty_members = 0;
     while (true) {
-        const auto comma = remaining.find(',');
-        const auto token = http_trim_ows(remaining.substr(0, comma));
+        const auto member = detail::read_http_field_name_member(remaining);
+        if (!member.name_) {
+            status_ = http_connection_fields_status::invalid;
+            return;
+        }
+        const auto token = *member.name_;
         if (token.empty()) {
             if (++empty_members > 32) {
                 status_ = http_connection_fields_status::budget_exceeded;
                 return;
             }
-        } else {
-            if (!is_valid_http_header_name(token)) {
-                status_ = http_connection_fields_status::invalid;
+        } else if (!contains(token)) {
+            if (count_ == capacity) {
+                status_ = http_connection_fields_status::budget_exceeded;
                 return;
             }
-            if (!contains(token)) {
-                if (count_ == capacity) {
-                    status_ = http_connection_fields_status::budget_exceeded;
-                    return;
-                }
-                tokens_[count_++] = token;
-            }
+            tokens_[count_++] = token;
             if (http_ascii_equals_ignore_case(token, "close")) {
                 has_close_ = true;
             } else if (http_ascii_equals_ignore_case(token, "keep-alive")) {
@@ -225,10 +223,9 @@ void http_connection_nominated_fields::update(borrowed_text connection_field_val
                 has_te_ = true;
             }
         }
-        if (comma == std::string_view::npos) {
+        if (!member.has_more_) {
             return;
         }
-        remaining.remove_prefix(comma + 1);
     }
 }
 
