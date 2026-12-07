@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <span>
+#include <string>
 #include <utility>
 #include <variant>
 
@@ -21,8 +23,9 @@ namespace ruvia {
 
 class http_response_trailer_section;
 
-// Borrowed proof that the complete terminal section passed the shared response-
-// trailer rules. The source span must outlive its synchronous consumption.
+// Borrowed proof that the complete terminal section passed the shared response
+// trailer rules. The descriptors and referenced bytes must stay valid and
+// unchanged until the protocol consumes the proof.
 class http_response_trailer_section final {
 public:
     constexpr http_response_trailer_section() noexcept = default;
@@ -37,14 +40,19 @@ public:
 
 private:
     friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
-    explicit http_response_trailer_section(std::span<const http_header_view> fields_value) noexcept :
-        fields_(fields_value) {}
+    friend void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
+    friend void append_http1_final_chunk(std::string& output, const http_response_trailer_section& trailers);
+
+    explicit http_response_trailer_section(std::span<const http_header_view> fields_value, std::size_t http1_field_bytes) noexcept :
+        fields_(fields_value),
+        http1_field_bytes_(http1_field_bytes) {}
 
     std::span<const http_header_view> fields_;
+    std::size_t http1_field_bytes_{0};
 };
 
 // Validate a complete response trailer section and return a borrowed proof for
-// synchronous protocol submission. The input storage must outlive its use.
+// synchronous protocol submission.
 [[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
 
 template <detail::temporary_owning_contiguous_range<http_header_view> headers_type>

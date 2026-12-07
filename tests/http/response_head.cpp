@@ -236,6 +236,27 @@ TEST(Ruvia, http1_response_trailers_preserve_fields_borrowed_from_output) {
     }
 }
 
+TEST(Ruvia, http1_response_trailers_fit_the_exact_section_budget) {
+    constexpr std::string_view name = "X-Tail";
+    constexpr std::string_view opening = "0\r\n";
+    constexpr std::string_view closing = "\r\n";
+    constexpr auto value_size = ruvia::max_http_header_bytes - name.size() - std::string_view(": \r\n").size() - closing.size();
+    const std::string value(value_size + 1, 'v');
+    const std::array over_budget{ruvia::http_header_view{name, value}};
+    EXPECT_THROW((void)ruvia::validate_http_response_trailers(over_budget), std::invalid_argument);
+
+    const auto exact = std::string_view(value).substr(0, value_size);
+    const std::array within_budget{ruvia::http_header_view{name, exact}};
+    const auto section = ruvia::validate_http_response_trailers(within_budget);
+    const auto expected_fields = std::string(name) + ": " + std::string(exact) + "\r\n";
+    std::string fields;
+    ruvia::append_http1_response_trailers(fields, section);
+    EXPECT_EQ(fields, expected_fields);
+    std::string chunk;
+    ruvia::append_http1_final_chunk(chunk, section);
+    EXPECT_EQ(chunk, std::string(opening) + expected_fields + std::string(closing));
+}
+
 TEST(Ruvia, http1_buffered_response_head_plan_owns_request_version_and_length) {
     using ruvia::plan_buffered_http_response_write;
     using ruvia::test::parse_http1_request_message;

@@ -405,12 +405,13 @@ bool is_valid_http_response_field(std::string_view name, std::string_view value)
 
 http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {
     auto section_size = http_trailer_section_budget();
+    const auto empty_section_bytes = section_size.bytes();
     for (const auto& trailer : trailers) {
         if (!detail::response_trailer_field_valid(trailer.name(), trailer.value()) || !section_size.add_field(trailer.name(), trailer.value())) {
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
     }
-    return http_response_trailer_section(trailers);
+    return http_response_trailer_section(trailers, section_size.bytes() - empty_section_bytes);
 }
 
 }  // namespace ruvia

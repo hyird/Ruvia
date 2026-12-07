@@ -3177,7 +3177,7 @@ http_response_trailer_section validate_http_response_trailers(headers_type&&) = 
 http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>) = delete;
 ```
 
-`validate_http_response_trailers` 按共享的响应 Trailer 规则校验一个完整的终止字段段，成功时返回借用凭证 `http_response_trailer_section`（不能由用户直接构造），不合法时抛 `std::invalid_argument`。凭证只借用输入 span：输入存储须存活到同步的协议提交消费完毕。两个 `= delete` 重载在编译期拒绝拥有元素的右值临时容器（如临时 `std::vector<http_header_view>`）与 `initializer_list`，因为它们会在凭证使用前销毁。`fields()` 返回校验过的字段，`empty()` 表示零字段。
+`validate_http_response_trailers` 按共享的响应 Trailer 规则校验一个完整的终止字段段，成功时返回借用凭证 `http_response_trailer_section`（不能直接构造非空凭证），不合法时抛 `std::invalid_argument`。字段描述符及其引用的名字和值须保持有效且不变，直到协议消费完毕。两个 `= delete` 重载在编译期拒绝拥有元素的右值临时容器（如临时 `std::vector<http_header_view>`）与 `initializer_list`，因为它们会在凭证使用前销毁。`fields()` 返回校验过的字段，`empty()` 表示零字段。
 
 #### 6.4.2 分帧、Trailer 意图与头后阶段
 

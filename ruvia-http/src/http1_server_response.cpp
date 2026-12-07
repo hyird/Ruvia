@@ -207,13 +207,7 @@ void append_http1_response_trailers(std::string& output, const http_response_tra
     if (fields.empty()) {
         return;
     }
-    auto budget = http_trailer_section_budget();
-    for (const auto& field : fields) {
-        if (!budget.add_field(field.name(), field.value())) {
-            throw std::length_error("HTTP response trailers are too large");
-        }
-    }
-    const auto bytes = budget.bytes() - std::string_view("\r\n").size();
+    const auto bytes = trailers.http1_field_bytes_;
     if (bytes > output.max_size() - output.size()) {
         throw std::length_error("HTTP response trailers are too large");
     }
@@ -270,17 +264,11 @@ void append_http1_final_chunk(std::string& output, const http_response_trailer_s
         output.append(empty_final_chunk);
         return;
     }
-    auto budget = http_trailer_section_budget();
-    for (const auto& field : fields) {
-        if (!budget.add_field(field.name(), field.value())) {
-            throw std::length_error("HTTP response trailers are too large");
-        }
-    }
-    const auto total_bytes = http1_last_chunk_prefix.size() + budget.bytes();
+    const auto trailer_field_bytes = trailers.http1_field_bytes_;
+    const auto total_bytes = http1_last_chunk_prefix.size() + trailer_field_bytes + http1_trailer_section_terminator.size();
     if (total_bytes > output.max_size() - output.size()) {
         throw std::length_error("HTTP/1 final chunk exceeds string capacity");
     }
-    const auto trailer_field_bytes = budget.bytes() - http1_trailer_section_terminator.size();
     if (detail::http_wire_inputs_overlap(output, fields)) {
         std::array<char, max_http_header_bytes> scratch;
         detail::http_raw_wire_sink sink(scratch.data());
