@@ -15,11 +15,13 @@ namespace ruvia {
 
 namespace {
 
+constexpr auto invalid_native_content = std::optional{http_content_decode_error::invalid_content};
+
 struct native_decode_step final {
     std::size_t consumed_;
     std::size_t produced_;
     bool complete_;
-    bool invalid_;
+    std::optional<http_content_decode_error> failure_;
 };
 
 [[nodiscard]] native_decode_step decode_native(detail::zlib_inflate_stream& decoder, std::string_view input, std::span<char> output) {
@@ -36,7 +38,8 @@ struct native_decode_step final {
     if (status != Z_OK && status != Z_BUF_ERROR && status != Z_STREAM_END && status != Z_DATA_ERROR && status != Z_NEED_DICT) {
         throw http_content_codec_error("zlib content decoding failed");
     }
-    return {input_bytes - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, status == Z_DATA_ERROR || status == Z_NEED_DICT};
+    const auto failure = status == Z_DATA_ERROR || status == Z_NEED_DICT ? invalid_native_content : std::nullopt;
+    return {input_bytes - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::brotli_decoder_stream& decoder, std::string_view input, std::span<char> output) {
@@ -48,7 +51,11 @@ struct native_decode_step final {
     // Custom allocator exceptions take precedence over the protective native
     // ring-buffer cap, and never escape through the C ABI.
     decoder.rethrow_allocation_failure();
-    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, status == BROTLI_DECODER_RESULT_ERROR};
+    auto failure = status == BROTLI_DECODER_RESULT_ERROR ? invalid_native_content : std::nullopt;
+    if (decoder.native_budget_exceeded()) {
+        failure = http_content_decode_error::decoded_size_exceeded;
+    }
+    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::zstd_decoder_stream& decoder, std::string_view input, std::span<char> output) {
@@ -56,10 +63,12 @@ struct native_decode_step final {
     ZSTD_outBuffer out{output.data(), output.size(), 0};
     const auto status = ZSTD_decompressStream(decoder.native(), &out, &in);
     decoder.rethrow_allocation_failure();
-    if (ZSTD_isError(status) != 0 && ZSTD_getErrorCode(status) == ZSTD_error_memory_allocation) {
+    const bool invalid = ZSTD_isError(status) != 0;
+    if (invalid && ZSTD_getErrorCode(status) == ZSTD_error_memory_allocation) {
         throw http_content_codec_error(ZSTD_getErrorName(status));
     }
-    return {in.pos, out.pos, status == 0, ZSTD_isError(status) != 0};
+    const auto failure = invalid ? invalid_native_content : std::nullopt;
+    return {in.pos, out.pos, status == 0, failure};
 }
 
 }  // namespace
@@ -121,10 +130,11 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
         }
         return {0, decode_need_input{}};
     }
+    const bool concatenated = coding_ == http_content_coding::gzip || coding_ == http_content_coding::zstd;
     std::size_t consumed = 0;
     for (;;) {
         if (boundary_) {
-            if (coding_ != http_content_coding::gzip && coding_ != http_content_coding::zstd) {
+            if (!concatenated) {
                 if (consumed != input.size()) {
                     return fail(consumed, http_content_decode_error::invalid_content);
                 }
@@ -158,27 +168,22 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
         if (probing && step.produced_ != 0) {
             return fail(consumed, http_content_decode_error::decoded_size_exceeded);
         }
-        bool invalid = step.invalid_;
-        if (boundary_ && coding_ != http_content_coding::gzip && coding_ != http_content_coding::zstd && consumed != input.size()) {
-            invalid = true;
-        }
-        auto error = http_content_decode_error::invalid_content;
-        if (const auto* brotli = std::get_if<detail::brotli_decoder_stream>(&*stream_); brotli != nullptr && brotli->native_budget_exceeded()) {
-            error = http_content_decode_error::decoded_size_exceeded;
-            invalid = true;
+        auto failure = step.failure_;
+        if (!failure && boundary_ && !concatenated && consumed != input.size()) {
+            failure = http_content_decode_error::invalid_content;
         }
         decoded_bytes_ += step.produced_;
-        if (invalid) {
+        if (failure) {
             // Preserve valid output and exact input progress even when the
             // native library reports an error in the same call.
             phase_ = decoder_state::failed;
-            failure_ = error;
+            failure_ = *failure;
         }
         if (step.produced_ != 0) {
             return {consumed, decode_output(std::string_view(output.data(), step.produced_))};
         }
-        if (invalid) {
-            return fail(consumed, error);
+        if (failure) {
+            return {consumed, http_content_decode_failure(*failure)};
         }
         if (boundary_) {
             continue;

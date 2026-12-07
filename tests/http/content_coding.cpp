@@ -884,7 +884,23 @@ TEST(Ruvia, http_brotli_decode_checks_limits_and_complete_stream_after_output_bl
     }
     EXPECT_EQ(decoded(http_content_coding::brotli, encoded, input.size()), input);
     EXPECT_EQ(decode_error(http_content_coding::brotli, std::string_view(encoded).substr(0, encoded.size() - 1), input.size()), http_content_decode_error::invalid_content);
-    EXPECT_EQ(decode_error(http_content_coding::brotli, encoded + "trailing", input.size()), http_content_decode_error::invalid_content);
+
+    // A codec step may finish producing the body before the wrapper rejects
+    // trailing input. Deliver that body once, then replay the terminal error.
+    const auto with_trailing = encoded + "trailing";
+    ruvia::http_content_decoder decoder(http_content_coding::brotli, {.max_decoded_bytes_ = input.size()});
+    std::vector<char> scratch(input.size());
+    const auto step = decoder.decode(with_trailing, scratch);
+    const auto* bytes = step.get_if<ruvia::decode_output>();
+    ASSERT_NE(bytes, nullptr);
+    EXPECT_EQ(bytes->bytes(), input);
+    EXPECT_EQ(step.consumed_bytes(), encoded.size());
+    EXPECT_EQ(decoder.state(), ruvia::decoder_state::failed);
+    const auto end = decoder.finish_input();
+    const auto* failure = end.get_if<ruvia::http_content_decode_failure>();
+    ASSERT_NE(failure, nullptr);
+    EXPECT_EQ(failure->error(), http_content_decode_error::invalid_content);
+    EXPECT_EQ(end.consumed_bytes(), 0U);
 }
 
 TEST(Ruvia, http_content_decode_accepts_empty_encoded_input_as_empty_content) {

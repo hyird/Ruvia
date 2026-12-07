@@ -32,21 +32,20 @@ inline constexpr std::size_t brotli_decoder_table_allowance = 3U * 1024U * 1024U
 // fits `max_decoded_bytes` therefore never needs more than three times that
 // cap (1 KiB floor) plus write-ahead slack; a larger ring can only serve
 // content the cap rejects anyway.
-[[nodiscard]] std::size_t brotli_decoder_native_budget(std::size_t max_decoded_bytes) noexcept {
+[[nodiscard]] http_c_library_memory make_brotli_decoder_memory(std::size_t max_decoded_bytes, std::size_t max_memory_bytes, http_codec_memory* memory) noexcept {
     constexpr auto unlimited = (std::numeric_limits<std::size_t>::max)();
     constexpr std::size_t ring_floor = 1024;
     constexpr std::size_t ring_slack = 2 * 1024;
     const auto ring_bytes = (std::max)(max_decoded_bytes, ring_floor);
-    if (ring_bytes > (unlimited - ring_slack - brotli_decoder_table_allowance) / 3) {
-        return unlimited;
-    }
-    return 3 * ring_bytes + ring_slack + brotli_decoder_table_allowance;
+    constexpr auto fixed_cost = ring_slack + brotli_decoder_table_allowance;
+    const auto native_budget = ring_bytes > (unlimited - fixed_cost) / 3 ? unlimited : 3 * ring_bytes + fixed_cost;
+    return http_c_library_memory((std::min)(native_budget, max_memory_bytes), max_memory_bytes < native_budget, memory);
 }
 
 }  // namespace
 
 brotli_decoder_stream::brotli_decoder_stream(std::size_t max_decoded_bytes, std::size_t max_memory_bytes, http_codec_memory* memory) :
-    allocation_((std::min)(brotli_decoder_native_budget(max_decoded_bytes), max_memory_bytes), max_memory_bytes < brotli_decoder_native_budget(max_decoded_bytes), memory),
+    allocation_(make_brotli_decoder_memory(max_decoded_bytes, max_memory_bytes, memory)),
     state_(BrotliDecoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_)) {
     if (state_ == nullptr) {
         allocation_.rethrow_if_failed();
