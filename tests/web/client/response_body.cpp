@@ -1670,8 +1670,15 @@ TEST(Ruvia, http_client_strips_decoded_content_encoding_and_rejects_overdeep_kno
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const auto gz_hello = *ruvia::encode_http_content(ruvia::http_content_coding::gzip, "hello", {.max_encoded_bytes_ = 1024});
+    // Split the encoded content across HTTP chunks, independent of TCP reads.
+    std::string chunked = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    for (const char byte : gz_hello) {
+        chunked.append("1\r\n").push_back(byte);
+        chunked.append("\r\n");
+    }
+    chunked.append("0\r\n\r\n");
     scripted_head_peer peer(io, worker.worker_,
-        {std::move(std::string("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ").append(std::to_string(gz_hello.size()))) + "\r\nConnection: close\r\n\r\n" + std::string(gz_hello),
+        {std::move(chunked),
             std::move(std::string("HTTP/1.1 200 OK\r\nContent-Encoding: identity, identity, identity, identity, identity, "
                                   "identity, identity, identity, gzip\r\nContent-Length: ")
                     .append(std::to_string(gz_hello.size()))) +

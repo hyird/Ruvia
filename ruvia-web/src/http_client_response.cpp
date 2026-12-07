@@ -365,41 +365,15 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
         if (parsed_coding.invalid() != nullptr || parsed_coding.unsupported() != nullptr) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
         }
-        // Encoded bytes are never exposed, so the unread part of buffered_ and
-        // pending_ together are the whole body. Decode in place when one holds it.
-        const auto buffered_bytes = state_value.buffered_.size() - state_value.offset_;
-        std::string_view encoded;
-        if (state_value.pending_.empty()) {
-            encoded = std::string_view(state_value.buffered_).substr(state_value.offset_);
-        } else if (buffered_bytes == 0) {
-            encoded = state_value.pending_;
-        } else {
-            if (state_value.pending_.size() > (std::numeric_limits<std::size_t>::max)() - buffered_bytes) {
-                throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
-            }
-            // Encoded bytes have no outstanding consumer borrow, and the
-            // catch path discards them on failure: reuse their owned storage.
-            state_value.buffered_.erase(0, state_value.offset_);
-            state_value.offset_ = 0;
-            state_value.body_reservation_.resize_to(saturating_add(http_client_response_state::string_heap_bytes(state_value.pending_), state_value.buffered_.size() + state_value.pending_.size()));
-            state_value.buffered_.append(state_value.pending_);
-            state_value.body_reservation_.resize_to(saturating_add(http_client_response_state::string_heap_bytes(state_value.buffered_), http_client_response_state::string_heap_bytes(state_value.pending_)));
-            encoded = state_value.buffered_;
-        }
-
+        // await_head withholds the response until decoding finishes. With no
+        // consumer yet, the transport has stored all encoded bytes in pending_.
         const auto decoded_limit = (std::min)(max_decoded_bytes, state_value.buffered_limit_);
-        auto decoded = decode_http_content(parsed_coding.codings(), encoded, {.max_decoded_bytes_ = decoded_limit});
+        auto decoded = decode_http_content(parsed_coding.codings(), state_value.pending_, {.max_decoded_bytes_ = decoded_limit});
         if (decoded) {
-            {
-                std::string empty_buffered;
-                std::string empty_pending;
-                state_value.buffered_.swap(empty_buffered);
-                state_value.pending_.swap(empty_pending);
-            }
+            std::string{}.swap(state_value.pending_);
             state_value.body_reservation_.clear();
             state_value.body_reservation_.resize_to(http_client_response_state::string_heap_bytes(*decoded));
             state_value.buffered_.swap(*decoded);
-            state_value.offset_ = 0;
             state_value.body_decode_required_ = false;
             state_value.body_decoded_ = true;
             state_value.content_coding_.reset();
