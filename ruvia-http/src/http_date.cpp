@@ -8,11 +8,13 @@
 #include <cstring>
 #include <ctime>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
 #include "http_date_parts.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 
 namespace ruvia::detail {
@@ -232,8 +234,8 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 
     std::size_t i = 0;
     const auto put2 = [out, &i](int field) noexcept {
-        out[i++] = static_cast<char>('0' + (field / 10) % 10);
-        out[i++] = static_cast<char>('0' + field % 10);
+        detail::write_padded_decimal(std::span(out + i, 2), static_cast<unsigned>(field));
+        i += 2;
     };
     const auto put3 = [out, &i](std::string_view name) noexcept {
         out[i++] = name[0];
@@ -248,10 +250,8 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     out[i++] = ' ';
     put3(detail::http_month_names[static_cast<std::size_t>(utc->tm_mon)]);
     out[i++] = ' ';
-    out[i++] = static_cast<char>('0' + static_cast<int>((year / 1000) % 10));
-    out[i++] = static_cast<char>('0' + static_cast<int>((year / 100) % 10));
-    out[i++] = static_cast<char>('0' + static_cast<int>((year / 10) % 10));
-    out[i++] = static_cast<char>('0' + static_cast<int>(year % 10));
+    detail::write_padded_decimal(std::span(out + i, 4), static_cast<unsigned>(year));
+    i += 4;
     out[i++] = ' ';
     put2(utc->tm_hour);
     out[i++] = ':';
@@ -284,17 +284,6 @@ std::optional<std::time_t> parse_http_date(std::string_view value, std::optional
 std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
     return parse_http_date_impl(value, true, rfc850_reference);
 }
-
-namespace {
-
-inline void write_padded_digits(char* out, unsigned value, std::size_t width) noexcept {
-    for (std::size_t i = width; i > 0; --i) {
-        out[i - 1] = static_cast<char>('0' + (value % 10U));
-        value /= 10U;
-    }
-}
-
-}  // namespace
 
 std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept {
     // Minimum "YYYY-MM-DDTHH:MM:SSZ" is 20 bytes.
@@ -377,36 +366,31 @@ std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std:
     const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
 
-    char* const out = output.data();
-    std::size_t pos = 0;
-    write_padded_digits(out + pos, static_cast<unsigned>(static_cast<int>(ymd.year())), 4);
-    pos += 4;
-    out[pos++] = '-';
-    write_padded_digits(out + pos, static_cast<unsigned>(ymd.month()), 2);
-    pos += 2;
-    out[pos++] = '-';
-    write_padded_digits(out + pos, static_cast<unsigned>(ymd.day()), 2);
-    pos += 2;
-    out[pos++] = 'T';
-    write_padded_digits(out + pos, static_cast<unsigned>(hh.count()), 2);
-    pos += 2;
-    out[pos++] = ':';
-    write_padded_digits(out + pos, static_cast<unsigned>(mm.count()), 2);
-    pos += 2;
-    out[pos++] = ':';
-    write_padded_digits(out + pos, static_cast<unsigned>(ss.count()), 2);
-    pos += 2;
+    auto* out = output.data();
+    const auto put_digits = [&out](unsigned number, std::size_t width) noexcept {
+        detail::write_padded_decimal(std::span(out, width), number);
+        out += width;
+    };
+    put_digits(static_cast<unsigned>(static_cast<int>(ymd.year())), 4);
+    *out++ = '-';
+    put_digits(static_cast<unsigned>(ymd.month()), 2);
+    *out++ = '-';
+    put_digits(static_cast<unsigned>(ymd.day()), 2);
+    *out++ = 'T';
+    put_digits(static_cast<unsigned>(hh.count()), 2);
+    *out++ = ':';
+    put_digits(static_cast<unsigned>(mm.count()), 2);
+    *out++ = ':';
+    put_digits(static_cast<unsigned>(ss.count()), 2);
     if (precision == rfc3339_subsecond_precision::milliseconds) {
-        out[pos++] = '.';
-        write_padded_digits(out + pos, static_cast<unsigned>(us.count() / 1000), 3);
-        pos += 3;
+        *out++ = '.';
+        put_digits(static_cast<unsigned>(us.count() / 1000), 3);
     } else if (precision == rfc3339_subsecond_precision::microseconds) {
-        out[pos++] = '.';
-        write_padded_digits(out + pos, static_cast<unsigned>(us.count()), 6);
-        pos += 6;
+        *out++ = '.';
+        put_digits(static_cast<unsigned>(us.count()), 6);
     }
-    out[pos++] = 'Z';
-    return std::string_view(out, pos);
+    *out++ = 'Z';
+    return std::string_view(output.data(), static_cast<std::size_t>(out - output.data()));
 }
 
 std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision) {

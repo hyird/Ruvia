@@ -25,6 +25,7 @@
 
 #include "mariadb_driver.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 
@@ -116,11 +117,8 @@ enum class mariadb_temporal_kind : std::uint8_t {
         decimals = value.microsecond_ != 0 ? 6 : 0;
     }
     char* out = buffer.data();
-    const auto put_number = [&out](unsigned long number, int width) {
-        for (int index = width - 1; index >= 0; --index) {
-            out[index] = static_cast<char>('0' + number % 10);
-            number /= 10;
-        }
+    const auto put_number = [&out](std::uint64_t number, unsigned width) noexcept {
+        write_padded_decimal(std::span(out, width), number);
         out += width;
     };
     if (kind != mariadb_temporal_kind::time) {
@@ -150,7 +148,7 @@ enum class mariadb_temporal_kind : std::uint8_t {
         for (unsigned int drop = 6; drop > decimals; --drop) {
             fraction /= 10;
         }
-        put_number(fraction, static_cast<int>(decimals));
+        put_number(fraction, decimals);
     }
     return static_cast<std::size_t>(out - buffer.data());
 }

@@ -150,6 +150,7 @@ TEST(RuviaHttpModel, rfc3339_checks_year_range_before_scaling_to_microseconds) {
     constexpr auto first = sys_days{year{0} / January / 1};
     constexpr auto end = sys_days{year{10000} / January / 1};
     EXPECT_EQ(ruvia::to_json(ruvia::utc_seconds{first}), R"("0000-01-01T00:00:00Z")");
+    EXPECT_EQ(ruvia::to_json(ruvia::civil_date{year{9} / January / 2}), R"("0009-01-02")");
     EXPECT_EQ(ruvia::to_json(end - milliseconds{1}), R"("9999-12-31T23:59:59.999Z")");
     EXPECT_THROW((void)ruvia::to_json(first - seconds{1}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds{end}), std::invalid_argument);

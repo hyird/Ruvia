@@ -15,23 +15,11 @@
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_date.h"
 #include "ruvia/outbound_bytes.h"
 
 namespace ruvia::detail {
-
-namespace {
-
-void append_padded_uint(std::string& out, unsigned value, std::size_t width) {
-    std::array<char, 8> buf{};
-    for (std::size_t i = width; i > 0; --i) {
-        buf[i - 1] = static_cast<char>('0' + (value % 10U));
-        value /= 10U;
-    }
-    out.append(buf.data(), width);
-}
-
-}  // namespace
 
 model_text_storage::model_text_storage(model_text_storage&& other) noexcept :
     value_(std::move(other.value_)) {
@@ -164,11 +152,14 @@ void append_civil_date(std::string& out, civil_date ymd) {
     if (!ymd.ok() || y < 0 || y > 9999) {
         throw std::invalid_argument("civil_date must be a valid date in years 0000..9999");
     }
-    append_padded_uint(out, static_cast<unsigned>(y), 4);
-    out.push_back('-');
-    append_padded_uint(out, static_cast<unsigned>(ymd.month()), 2);
-    out.push_back('-');
-    append_padded_uint(out, static_cast<unsigned>(ymd.day()), 2);
+    std::array<char, 10> formatted;
+    const auto date = std::span(formatted);
+    write_padded_decimal(date.first<4>(), static_cast<unsigned>(y));
+    date[4] = '-';
+    write_padded_decimal(date.subspan<5, 2>(), static_cast<unsigned>(ymd.month()));
+    date[7] = '-';
+    write_padded_decimal(date.last<2>(), static_cast<unsigned>(ymd.day()));
+    out.append(date.data(), date.size());
 }
 
 void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision) {

@@ -23,6 +23,14 @@ namespace ruvia {
 namespace detail {
 template <typename t_type>
 concept parsed_integer = std::integral<t_type> && !std::same_as<std::remove_cv_t<t_type>, bool> && !std::same_as<std::remove_cv_t<t_type>, char> && !std::same_as<std::remove_cv_t<t_type>, wchar_t> && !std::same_as<std::remove_cv_t<t_type>, char8_t> && !std::same_as<std::remove_cv_t<t_type>, char16_t> && !std::same_as<std::remove_cv_t<t_type>, char32_t>;
+
+// Writes exactly the requested number of low decimal digits, including leading zeros.
+inline void write_padded_decimal(std::span<char> output, std::uint64_t value) noexcept {
+    for (auto i = output.size(); i != 0; --i) {
+        output[i - 1] = static_cast<char>('0' + value % 10U);
+        value /= 10U;
+    }
+}
 }  // namespace detail
 
 // The single strict decimal integer parser: no value for empty input,
