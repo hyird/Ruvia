@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,8 +37,11 @@ struct env_variable final {
     std::string value_;
 };
 
+using env_snapshot = std::shared_ptr<const std::vector<env_variable>>;
+
 struct env_state final {
-    std::shared_ptr<const std::vector<env_variable>> variables_{std::make_shared<const std::vector<env_variable>>()};
+    // A null snapshot represents no entries, even after a successful empty load.
+    env_snapshot variables_;
     bool loaded_{false};
 };
 
@@ -81,7 +85,11 @@ struct env_access final {
         return read_dotenv_entries(input, path);
     }
 
-    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> build_dotenv_snapshot(const std::vector<env_variable>& base, const dotenv_entries& entries, dotenv_options options) {
+    [[nodiscard]] static env_snapshot build_dotenv_snapshot(const env_snapshot& current, const dotenv_entries& entries, dotenv_options options) {
+        if (entries.by_name_.empty()) {
+            return current;
+        }
+        const auto base = current ? std::span<const env_variable>(*current) : std::span<const env_variable>{};
         auto replacement = std::make_shared<std::vector<env_variable>>();
         replacement->reserve(base.size() + entries.values_.size());
         const bool override_existing = options.existing_variables_ == dotenv_existing_variable_policy::override;
@@ -108,11 +116,11 @@ struct env_access final {
         return replacement;
     }
 
-    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> snapshot(const env& target) noexcept {
+    [[nodiscard]] static env_snapshot snapshot(const env& target) noexcept {
         return target.state_->variables_;
     }
 
-    [[nodiscard]] static bool try_commit_snapshot(env& target, const std::shared_ptr<const std::vector<env_variable>>& expected, std::shared_ptr<const std::vector<env_variable>>&& replacement, std::shared_ptr<const std::vector<env_variable>>& retired) noexcept {
+    [[nodiscard]] static bool try_commit_snapshot(env& target, const env_snapshot& expected, env_snapshot&& replacement, env_snapshot& retired) noexcept {
         if (target.state_->variables_ != expected) {
             return false;
         }
@@ -125,16 +133,6 @@ struct env_access final {
 }  // namespace ruvia::detail
 
 namespace ruvia {
-namespace {
-
-template <typename variables_type>
-[[nodiscard]] auto find_variable_slot(variables_type& variables, std::string_view name) noexcept {
-    return std::ranges::lower_bound(variables, name, std::ranges::less{}, [](const detail::env_variable& variable) noexcept {
-        return std::string_view(variable.name_);
-    });
-}
-
-}  // namespace
 
 env::env() :
     state_(std::make_unique<detail::env_state>()) {}
@@ -142,9 +140,14 @@ env::env() :
 env::~env() = default;
 
 std::optional<std::string_view> env::get(std::string_view name) const& noexcept {
-    const auto& variables = *state_->variables_;
-    const auto it = find_variable_slot(variables, name);
-    if (it == variables.end() || std::string_view(it->name_) != name) {
+    const auto* variables = state_->variables_.get();
+    if (variables == nullptr) {
+        return std::nullopt;
+    }
+    const auto it = std::ranges::lower_bound(*variables, name, std::ranges::less{}, [](const detail::env_variable& variable) noexcept {
+        return std::string_view(variable.name_);
+    });
+    if (it == variables->end() || std::string_view(it->name_) != name) {
         return std::nullopt;
     }
 
@@ -177,7 +180,7 @@ bool env::loaded() const noexcept {
 }
 
 std::size_t env::size() const noexcept {
-    return state_->variables_->size();
+    return state_->variables_ ? state_->variables_->size() : 0;
 }
 
 namespace detail {
@@ -231,7 +234,7 @@ env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options)
     if (!entries.has_value()) {
         return *this;
     }
-    state_->variables_ = detail::env_access::build_dotenv_snapshot(*state_->variables_, *entries, options);
+    state_->variables_ = detail::env_access::build_dotenv_snapshot(state_->variables_, *entries, options);
     state_->loaded_ = true;
     return *this;
 }
@@ -250,14 +253,14 @@ void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem:
         return;
     }
     for (;;) {
-        std::shared_ptr<const std::vector<env_variable>> base;
+        env_snapshot base;
         {
             std::lock_guard lock(mutex);
             ensure_stopped();
             base = env_access::snapshot(target);
         }
-        auto replacement = env_access::build_dotenv_snapshot(*base, *entries, options);
-        std::shared_ptr<const std::vector<env_variable>> retired;
+        auto replacement = env_access::build_dotenv_snapshot(base, *entries, options);
+        env_snapshot retired;
         {
             std::lock_guard lock(mutex);
             ensure_stopped();

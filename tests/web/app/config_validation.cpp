@@ -235,9 +235,20 @@ TEST(Ruvia, dotenv_options_use_explicit_policies) {
     const ruvia::test::scoped_temp_directory directory("ruvia_dotenv_policy");
     const auto first = write_temp_env(directory.path(), "ruvia_dotenv_policy_first.env", "Z_OLD=old\nKEY=first\nB_OLD=kept\n");
     const auto second = write_temp_env(directory.path(), "ruvia_dotenv_policy_second.env", "ZZ_NEW=last\nKEY=second\nNEW=value\nA_NEW=first\n");
+    const auto empty = write_temp_env(directory.path(), "empty.env", "# No assignments\n");
     const auto missing = directory.path() / "ruvia_dotenv_policy_missing.env";
 
     ruvia::env env;
+    env.load_dotenv(missing);
+    EXPECT_FALSE(env.loaded());
+    EXPECT_TRUE(env.empty());
+    EXPECT_EQ(env.get("KEY"), std::nullopt);
+
+    env.load_dotenv(empty);
+    EXPECT_TRUE(env.loaded());
+    EXPECT_TRUE(env.empty());
+    EXPECT_EQ(env.get("KEY"), std::nullopt);
+
     env.load_dotenv(first);
     EXPECT_EQ(env.get("KEY").value_or(""), std::string_view("first"));
 
@@ -255,7 +266,9 @@ TEST(Ruvia, dotenv_options_use_explicit_policies) {
     EXPECT_EQ(env.get("Z_OLD"), "old");
     EXPECT_EQ(env.size(), 6U);
 
-    env.load_dotenv(missing);
+    env.load_dotenv(empty, {.existing_variables_ = ruvia::dotenv_existing_variable_policy::override});
+    EXPECT_EQ(env.get("KEY"), "second");
+    EXPECT_EQ(env.size(), 6U);
 
     bool required_missing_threw = false;
     try {
