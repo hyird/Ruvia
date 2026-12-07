@@ -966,9 +966,19 @@ TEST(RuviaHttpPublicApi, cookie_jar_uses_the_path_of_an_absolute_request_target)
     EXPECT_TRUE(jar.format_cookie_header("/cartoon", true, now).empty());
     EXPECT_TRUE(jar.format_cookie_header("/orders/view", true, now).empty());
 
+    const std::array batch{
+        ruvia::http_header_view{"Set-Cookie", "mode=explicit; Path=/orders"},
+        ruvia::http_header_view{"Set-Cookie", "sid=batch; Path=/; Path=relative"},
+        ruvia::http_header_view{"Set-Cookie", "screen=compact"},
+    };
+    jar.apply_response_cookies("https://shop.example.test/cart/checkout?next=/orders/view", batch, now);
+    EXPECT_EQ(jar.format_cookie_header("/cart", true, now), "sid=batch; screen=compact");
+    EXPECT_EQ(jar.format_cookie_header("/orders/view", true, now), "mode=explicit");
+    EXPECT_TRUE(jar.format_cookie_header("/cartoon", true, now).empty());
+
     ASSERT_TRUE(jar.apply_set_cookie("https://shop.example.test?next=/cart/checkout", "theme=light", now));
     EXPECT_EQ(jar.format_cookie_header("https://shop.example.test?next=/cart/checkout", true, now), "theme=light");
-    EXPECT_EQ(jar.format_cookie_header("/orders/view", true, now), "theme=light");
+    EXPECT_EQ(jar.format_cookie_header("/orders/view", true, now), "mode=explicit; theme=light");
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_uses_last_valid_expiry_attributes_regardless_of_case) {

@@ -201,7 +201,7 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
     cookie_bytes_ = saturating_add(cookie_bytes_, replacement_bytes);
 }
 
-std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cookie_view(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const {
+std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const {
     const auto parsed = parse_set_cookie(set_cookie_value);
     if (!parsed.has_value()) {
         return std::nullopt;
@@ -215,7 +215,7 @@ std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cook
     received_cookie cookie{
         .name_ = parsed->name(),
         .value_ = parsed->value(),
-        .path_ = parsed->path().empty() ? default_cookie_path(request_target) : parsed->path(),
+        .path_ = parsed->path(),
         .domain_ = parsed->domain(),
         .expires_ = std::nullopt,
         .secure_ = secure,
@@ -337,15 +337,19 @@ bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::str
     if (!cookies_.empty() && next_expiry_.has_value() && now >= *next_expiry_) {
         discard_expired(now);
     }
-    const auto accepted = accept_set_cookie_view(request_target, set_cookie_value, now);
+    auto accepted = accept_set_cookie_view(set_cookie_value, now);
     if (!accepted.has_value()) {
         return false;
+    }
+    if (accepted->path_.empty()) {
+        accepted->path_ = default_cookie_path(request_target);
     }
     return store_received_cookie(*accepted, now);
 }
 
 void http_cookie_jar::apply_response_cookies(std::string_view request_target, const http_header_range_view& headers, std::chrono::system_clock::time_point now) {
     bool discarded_expired = cookies_.empty();
+    std::string_view default_path;
     for (const auto header : headers) {
         if (!http_ascii_equals_ignore_case(header.name(), "set-cookie")) {
             continue;
@@ -356,7 +360,13 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
                 discard_expired(now);
             }
         }
-        if (const auto accepted = accept_set_cookie_view(request_target, header.value(), now)) {
+        if (auto accepted = accept_set_cookie_view(header.value(), now)) {
+            if (accepted->path_.empty()) {
+                if (default_path.empty()) {
+                    default_path = default_cookie_path(request_target);
+                }
+                accepted->path_ = default_path;
+            }
             (void)store_received_cookie(*accepted, now);
         }
     }
