@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -420,23 +419,21 @@ std::optional<set_cookie_member> scan_set_cookie_member(std::string_view& remain
 }
 
 std::optional<std::int64_t> parse_max_age_seconds(std::string_view value) noexcept {
-    if (value.empty()) {
+    const bool negative = value.starts_with('-');
+    if (negative) {
+        value.remove_prefix(1);
+    }
+    constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
+    constexpr auto negative_limit = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) + 1;
+    const auto magnitude = parse_saturating_decimal(value, negative ? negative_limit : static_cast<std::uint64_t>(max_cookie_age_seconds));
+    if (!magnitude) {
         return std::nullopt;
     }
-
-    std::int64_t seconds = 0;
-    const auto [parsed_value, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
-    // Even overflow must consume the complete attribute before saturation.
-    if (parsed_value != value.data() + value.size()) {
-        return std::nullopt;
+    if (*magnitude == negative_limit) {
+        return minimum;
     }
-    if (error == std::errc::result_out_of_range) {
-        return value.front() == '-' ? (std::numeric_limits<std::int64_t>::min)() : max_cookie_age_seconds;
-    }
-    if (error != std::errc{}) {
-        return std::nullopt;
-    }
-    return seconds > max_cookie_age_seconds ? max_cookie_age_seconds : seconds;
+    const auto seconds = static_cast<std::int64_t>(*magnitude);
+    return negative ? -seconds : seconds;
 }
 
 bool is_cookie_date_delimiter(unsigned char byte) noexcept {

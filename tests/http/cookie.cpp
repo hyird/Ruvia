@@ -814,6 +814,13 @@ TEST(Ruvia, set_cookie_parser_saturates_max_age_overflow) {
     const auto negative = ruvia::parse_set_cookie("sid=abc; Max-Age=-999999999999999999999999999999999999");
     EXPECT_TRUE(negative.has_value());
     EXPECT_TRUE(negative->max_age_seconds() == std::numeric_limits<std::int64_t>::min());
+
+    const auto exact = ruvia::parse_set_cookie("sid=abc; Max-Age=-9223372036854775808");
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(exact->max_age_seconds(), (std::numeric_limits<std::int64_t>::min)());
+    const auto above = ruvia::parse_set_cookie("sid=abc; Max-Age=-9223372036854775807");
+    ASSERT_TRUE(above);
+    EXPECT_EQ(above->max_age_seconds(), -(std::numeric_limits<std::int64_t>::max)());
 }
 
 TEST(Ruvia, set_cookie_parser_ignores_overflowing_max_age_with_trailing_bytes) {

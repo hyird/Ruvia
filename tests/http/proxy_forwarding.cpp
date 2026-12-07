@@ -130,6 +130,7 @@ TEST(RuviaHttpPublicApi, max_forwards_decrements_before_capping_the_forwarded_co
         EXPECT_EQ(result.decremented(), forwarded);
         EXPECT_EQ(result.format_decremented(), forwarded ? std::to_string(*forwarded) : std::string{});
     }
+    EXPECT_TRUE(ruvia::parse_http_max_forwards("18446744073709551616suffix", max).is_invalid());
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_from_request_preserves_empty_query) {

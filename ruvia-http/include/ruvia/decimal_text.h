@@ -92,10 +92,38 @@ template <std::unsigned_integral value_type>
     return digit > maximum || value > (maximum - digit) / 10 ? maximum : value * 10 + digit;
 }
 
+namespace detail {
+
+struct bounded_decimal final {
+    std::uint64_t value_;
+    bool saturated_;
+};
+
+// An exact maximum is not saturation, even at UINT64_MAX.
+[[nodiscard]] inline std::optional<bounded_decimal> parse_bounded_decimal(std::string_view digits, std::uint64_t maximum) noexcept {
+    if (digits.empty()) {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    const auto* last = digits.data() + digits.size();
+    const auto [end, error] = std::from_chars(digits.data(), last, value);
+    if (end != last || (error != std::errc{} && error != std::errc::result_out_of_range)) {
+        return std::nullopt;
+    }
+    const bool saturated = error == std::errc::result_out_of_range || value > maximum;
+    return bounded_decimal{.value_ = saturated ? maximum : value, .saturated_ = saturated};
+}
+
+}  // namespace detail
+
 // The single parser for 1*DIGIT fields whose overflow clamps to a bound
 // (delta-seconds, byte-range positions): no value for empty
 // input or any non-digit byte, otherwise the number saturated at `maximum`.
 [[nodiscard]] constexpr std::optional<std::uint64_t> parse_saturating_decimal(std::string_view digits, std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)()) noexcept {
+    if (!std::is_constant_evaluated()) {
+        const auto parsed = detail::parse_bounded_decimal(digits, maximum);
+        return parsed ? std::optional(parsed->value_) : std::nullopt;
+    }
     if (digits.empty()) {
         return std::nullopt;
     }
