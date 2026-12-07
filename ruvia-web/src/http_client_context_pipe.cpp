@@ -9,10 +9,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "context_access.h"
 #include "http_client_response_state.h"
+#include "inline_storage.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
@@ -207,10 +207,13 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     head.commit_headers(std::move(staged));
 }
 
-// Keep borrowed nomination storage out of the forwarding coroutine frame.
-std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::http_client_response_state& state, forwarded_body_change change, std::string& weak_etag) {
-    std::vector<http_header_view> trailers;
-    trailers.reserve(state.trailers_.size());
+// finish() copies the selected fields before returning its cold task.
+task<void> finish_forwarded_response(response_stream_writer& writer, const detail::http_client_response_state& state, forwarded_body_change change, const operation_steps& steps) {
+    if (state.trailers_.empty()) {
+        return writer.finish({}, state.downstream_step(steps));
+    }
+    detail::inline_http_header_views trailers(state.trailers_.size());
+    std::string weak_etag;
     const auto nominated = parse_http_connection_nominated_fields(state.headers_);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
@@ -228,13 +231,13 @@ std::vector<http_header_view> prepare_forwarded_response_trailers(const detail::
             }
             if (is_strong_http_entity_tag(http_trim_ows(field.value()))) {
                 weak_etag = weaken_http_etag(field.value());
-                trailers.emplace_back(field.name(), weak_etag);
+                trailers.push_back({field.name(), weak_etag});
                 continue;
             }
         }
-        trailers.emplace_back(field.name(), field.value());
+        trailers.push_back({field.name(), field.value()});
     }
-    return trailers;
+    return writer.finish(trailers.view(), state.downstream_step(steps));
 }
 
 // Each frame binds one scope. The destination frame also pins response storage
@@ -290,10 +293,8 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
             }
             state_value.discard_response_body();
             if (output.forwarded_) {
-                std::string weak_etag;
-                const auto trailers = state_value.trailers_.empty() ? std::vector<http_header_view>{} : prepare_forwarded_response_trailers(state_value, change, weak_etag);
                 try {
-                    co_await output.writer_.finish(trailers, state_value.downstream_step(steps));
+                    co_await finish_forwarded_response(output.writer_, state_value, change, steps);
                 } catch (...) {
                     state_value.rethrow_downstream_failure(steps);
                 }
