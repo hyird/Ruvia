@@ -23,7 +23,7 @@ jobs:
   style:
     name: clang-format
     needs: [resolve_toolchain, ubuntu_build, windows_build]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       actions: write
@@ -48,7 +48,7 @@ jobs:
           printf '%s\0' "${files[@]}" | xargs -0 -n 80 clang-format --dry-run --Werror
 
       - name: Clean old CI history
-        if: ${{ always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         uses: actions/github-script@v9.0.0
         with:
           script: |
