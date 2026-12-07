@@ -337,6 +337,9 @@ public:
     [[nodiscard]] decoder_state state() const noexcept {
         return phase_;
     }
+    [[nodiscard]] bool received_input() const noexcept {
+        return received_input_;
+    }
     void reset();
 
 private:

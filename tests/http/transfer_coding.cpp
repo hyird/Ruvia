@@ -223,11 +223,11 @@ TEST(Ruvia, transfer_coding_stack_owns_sequence_and_decodes_one_deflate_stage) {
 }
 
 TEST(Ruvia, transfer_coding_stack_reports_state_and_decodes_again_after_reset) {
-    http_transfer_coding_stack_decoder decoder(std::array{http_content_coding::gzip}, protocol_byte_limit::limited(1024));
+    http_transfer_coding_stack_decoder decoder(std::array{http_content_coding::gzip, http_content_coding::deflate}, protocol_byte_limit::limited(1024));
     EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
     for (const std::string_view plain : {std::string_view("first body"), std::string_view("second body")}) {
         std::string output;
-        EXPECT_TRUE(!append_transfer_decoded(decoder, gzip_compress(plain), output).failed_);
+        EXPECT_TRUE(!append_transfer_decoded(decoder, zlib_deflate_compress(gzip_compress(plain)), output).failed_);
         const auto finish_value = decoder.finish_input();
         EXPECT_TRUE(finish_value.holds<ruvia::decode_complete>());
         EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
@@ -237,11 +237,13 @@ TEST(Ruvia, transfer_coding_stack_reports_state_and_decodes_again_after_reset) {
     }
 
     std::array<char, 64> scratch{};
-    const auto invalid = decoder.decode("not-gzip", scratch);
+    const auto invalid = decoder.decode("not-deflate", scratch);
     EXPECT_TRUE(invalid.holds<ruvia::http_transfer_coding_decode_failure>());
     EXPECT_EQ(decoder.state(), ruvia::decoder_state::failed);
     decoder.reset();
     EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+    EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
+    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
 }
 
 TEST(Ruvia, transfer_coding_stack_finished_replays_its_end_without_consuming_input) {
