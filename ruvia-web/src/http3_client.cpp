@@ -478,8 +478,9 @@ public:
             }
         }
     }
-    template <typename prepared_type>
-    void submit_request_head(stream& item, const http_client_request_storage& request, const prepared_type& prepared) {
+    void submit_request_head(stream& item, const http_client_request_storage& request, std::string_view alt_used) {
+        client_prepared_request_scratch scratch;
+        const auto prepared = pool_.policy().prepare_request(request, scratch, alt_used);
         const borrowed_http_headers headers = prepared.headers_;
         auto& connection = quic_->http3();
         if (request.is_tunnel()) {
@@ -1867,10 +1868,8 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             const bool reused = self.requests_++ != 0;
             self.capture_connection_info(response, reused);
             item.early_ = !self.quic_->handshake_completed();
-            client_prepared_request_scratch scratch;
-            const auto prepared = self.pool_.policy().prepare_request(request, scratch, alt_used);
             try {
-                self.submit_request_head(item, request, prepared);
+                self.submit_request_head(item, request, alt_used);
                 response.request_written_ = true;
                 response.note_alt_svc_request_start();
                 co_await self.flush_stream(item);

@@ -1057,77 +1057,79 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         cancellation.arm(stop_token_value);
 
         auto& connection = http2_.connection();
-        // Prepared once per attempt: a wait for stream capacity resubmits the
-        // same head instead of rescanning the jar on every session wake.
-        client_prepared_request_scratch scratch;
-        const auto source_value = pool_.policy().prepare_request(request, scratch);
-        const auto headers = static_cast<std::span<const http_header_view>>(source_value.headers_);
-        // Whether another request already used this session when this head
-        // was accepted.
-        bool reused_session = false;
-        for (;;) {
-            if (stream.failed()) {
-                break;
-            }
-            if (attempt_acquire.expired()) {
-                stream.error_ = std::make_error_code(std::errc::timed_out);
-                break;
-            }
-            const auto submitted = request.websocket() != nullptr
-                ? connection.submit_websocket_request_head(request.websocket()->negotiation_, scheme, request.tunnel_authority(), source_value.target_.view(), headers, request.options_.field_source_)
-                : !request.is_tunnel()
-                ? connection.submit_request_head(::ruvia::http_request_head_view{.method_ = source_value.method_, .scheme_ = scheme, .authority_ = borrowed_text(request.route().authority_), .target_ = source_value.target_, .headers_ = headers, .content_ = source_value.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_})
-                : request.tunnel_protocol().empty()
-                ? connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_})
-                : connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .protocol_ = borrowed_text(request.tunnel_protocol()), .scheme_ = scheme, .authority_ = borrowed_text(request.tunnel_authority()), .target_ = source_value.target_, .headers_ = headers, .field_source_ = request.options_.field_source_});
-            if (submitted) {
-                state_value.request_written_ = true;
-#ifdef RUVIA_ENABLE_HTTP3
-                state_value.note_alt_svc_request_start();
-#endif
-                stream.stream_id_ = *submitted;
-                stream.input_mark_ = http2_.input_reads();
-                state_value.stream_id_ = stream.stream_id_;
-                reused_session = http2_session_requests_ != 0;
-                capture_connection_info(state_value, reused_session);
-                ++http2_session_requests_;
-                stream.timeout_ = &timeout;
-                schedule_http2_stream_timer(stream);
-                worker_timer_registration head_write_timer;
-                arm_http2_write_timer(head_write_timer, stream);
-                if (request.has_body() && !request.body().empty()) {
-                    stream.request_body_pending_ = true;
-                    (void)co_await send_http2_request_data(stream, request.body(), http2_end_stream::end_stream);
-                    stream.request_body_pending_ = false;
-                } else {
-                    http2_.wake_writer();
-                    co_await http2_.wait_output_flushed([&stream]() noexcept {
-                        return stream.failed() || stream.retryable_;
-                    });
+        {
+            // Retain the same head across admission waits, but not across
+            // writes or response waits once the codec owns the head.
+            client_prepared_request_scratch scratch;
+            const auto source_value = pool_.policy().prepare_request(request, scratch);
+            const auto headers = static_cast<std::span<const http_header_view>>(source_value.headers_);
+            for (;;) {
+                if (stream.failed()) {
+                    break;
                 }
-                // The response read starts once the buffered request is sent.
-                restart_http2_stream_read(stream);
+                if (attempt_acquire.expired()) {
+                    stream.error_ = std::make_error_code(std::errc::timed_out);
+                    break;
+                }
+                const auto submitted = request.websocket() != nullptr
+                    ? connection.submit_websocket_request_head(request.websocket()->negotiation_, scheme, request.tunnel_authority(), source_value.target_.view(), headers, request.options_.field_source_)
+                    : !request.is_tunnel()
+                    ? connection.submit_request_head(::ruvia::http_request_head_view{.method_ = source_value.method_, .scheme_ = scheme, .authority_ = borrowed_text(request.route().authority_), .target_ = source_value.target_, .headers_ = headers, .content_ = source_value.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_})
+                    : request.tunnel_protocol().empty()
+                    ? connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_})
+                    : connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .protocol_ = borrowed_text(request.tunnel_protocol()), .scheme_ = scheme, .authority_ = borrowed_text(request.tunnel_authority()), .target_ = source_value.target_, .headers_ = headers, .field_source_ = request.options_.field_source_});
+                if (submitted) {
+                    stream.stream_id_ = *submitted;
+                    break;
+                }
+                const auto error = submitted.error();
+                if (error == http_submit_status::peer_stream_limit_reached || error == http_submit_status::local_stream_capacity_reached) {
+                    // Outer admission counts the local stream limit; a lower peer
+                    // limit parks here until a stream closes or the peer raises
+                    // it, within the attempt's acquisition bound.
+                    co_await http2_.capacity_signal().wait();
+                    continue;
+                }
+                if (error == http_submit_status::closed) {
+                    // GOAWAY may have been consumed during the preface, or local
+                    // stream IDs may be exhausted (no GOAWAY at all). Either way this
+                    // session admits no new streams: drain it so the retry opens a
+                    // new connection (RFC 9113 §5.1.1, §6.8).
+                    stream.retryable_ = true;
+                    http2_.mark_draining();
+                } else {
+                    stream.error_ = make_error_code(http_client_errc::invalid_request);
+                }
                 break;
             }
-            const auto error = submitted.error();
-            if (error == http_submit_status::peer_stream_limit_reached || error == http_submit_status::local_stream_capacity_reached) {
-                // Outer admission counts the local stream limit; a lower peer
-                // limit parks here until a stream closes or the peer raises
-                // it, within the attempt's acquisition bound.
-                co_await http2_.capacity_signal().wait();
-                continue;
-            }
-            if (error == http_submit_status::closed) {
-                // GOAWAY may have been consumed during the preface, or local
-                // stream IDs may be exhausted (no GOAWAY at all). Either way this
-                // session admits no new streams: drain it so the retry opens a
-                // new connection (RFC 9113 §5.1.1, §6.8).
-                stream.retryable_ = true;
-                http2_.mark_draining();
+        }
+
+        const bool reused_session = stream.stream_id_ != 0 && http2_session_requests_ != 0;
+        if (stream.stream_id_ != 0) {
+            state_value.request_written_ = true;
+#ifdef RUVIA_ENABLE_HTTP3
+            state_value.note_alt_svc_request_start();
+#endif
+            stream.input_mark_ = http2_.input_reads();
+            state_value.stream_id_ = stream.stream_id_;
+            capture_connection_info(state_value, reused_session);
+            ++http2_session_requests_;
+            stream.timeout_ = &timeout;
+            schedule_http2_stream_timer(stream);
+            worker_timer_registration head_write_timer;
+            arm_http2_write_timer(head_write_timer, stream);
+            if (request.has_body() && !request.body().empty()) {
+                stream.request_body_pending_ = true;
+                (void)co_await send_http2_request_data(stream, request.body(), http2_end_stream::end_stream);
+                stream.request_body_pending_ = false;
             } else {
-                stream.error_ = make_error_code(http_client_errc::invalid_request);
+                http2_.wake_writer();
+                co_await http2_.wait_output_flushed([&stream]() noexcept {
+                    return stream.failed() || stream.retryable_;
+                });
             }
-            break;
+            // The response read starts once the buffered request is sent.
+            restart_http2_stream_read(stream);
         }
 
         if (auto* upload = request.output(); upload != nullptr && stream.stream_id_ != 0 && !stream.failed() && !stream.retryable_) {
