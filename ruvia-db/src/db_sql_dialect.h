@@ -173,8 +173,7 @@ inline void append_db_qualified_identifier(std::string& output, std::string_view
     append_db_qualified_identifier(output, name, sql_dialect_policy(driver));
 }
 
-inline void append_db_string_literal(std::string& output, std::string_view value, db_driver driver) {
-    const auto& policy = sql_dialect_policy(driver);
+inline void append_db_string_literal(std::string& output, std::string_view value, const db_dialect_policy& policy) {
     if (value.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("database text cannot contain NUL");
     }
@@ -204,8 +203,7 @@ inline void append_db_string_literal(std::string& output, std::string_view value
 // cast of a quoted constant (valid in DEFAULT, CHECK, generated columns and
 // views, and immune to a preceding '-' forming a comment); MariaDB reads any
 // literal with an exponent as DOUBLE.
-inline void append_db_double_literal(std::string& output, double value, db_driver driver) {
-    const auto& policy = sql_dialect_policy(driver);
+inline void append_db_double_literal(std::string& output, double value, const db_dialect_policy& policy) {
     if (policy.supports_pg_extensions_) {
         output += "CAST('";
         append_db_number(output, value);
@@ -219,14 +217,13 @@ inline void append_db_double_literal(std::string& output, double value, db_drive
     }
 }
 
-inline void append_db_literal(std::string& output, const db_value& value, db_driver driver) {
-    const auto& policy = sql_dialect_policy(driver);
+inline void append_db_literal(std::string& output, const db_value& value, const db_dialect_policy& policy) {
     switch (value.type()) {
         case db_value_type::null:
             output += "NULL";
             return;
         case db_value_type::string:
-            append_db_string_literal(output, policy.supports_pg_extensions_ ? value.text() : db_value_access::mariadb_text(value), driver);
+            append_db_string_literal(output, policy.supports_pg_extensions_ ? value.text() : db_value_access::mariadb_text(value), policy);
             return;
         case db_value_type::signed_value:
             append_db_number(output, value.signed_value());
@@ -235,7 +232,7 @@ inline void append_db_literal(std::string& output, const db_value& value, db_dri
             append_db_number(output, value.unsigned_value());
             return;
         case db_value_type::double_:
-            append_db_double_literal(output, value.double_value(), driver);
+            append_db_double_literal(output, value.double_value(), policy);
             return;
         case db_value_type::bool_:
             output += value.bool_value() ? "TRUE" : "FALSE";
@@ -267,8 +264,7 @@ enum class db_sql_type_usage : std::uint8_t { column,
 
 void append_db_expression(std::string& output, const db_expr& expression, db_driver driver);
 
-inline void append_db_type_name(std::string& output, db_data_type type, std::string_view custom_name, std::size_t length, unsigned precision, unsigned scale, bool array_value, db_driver driver, db_sql_type_usage usage = db_sql_type_usage::column) {
-    const auto& policy = sql_dialect_policy(driver);
+inline void append_db_type_name(std::string& output, db_data_type type, std::string_view custom_name, std::size_t length, unsigned precision, unsigned scale, bool array_value, const db_dialect_policy& policy, db_sql_type_usage usage = db_sql_type_usage::column) {
     if ((array_value || !custom_name.empty()) && !policy.supports_pg_extensions_) {
         throw std::invalid_argument("array and named database types require PostgreSQL");
     }

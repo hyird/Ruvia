@@ -587,7 +587,7 @@ public:
     }
 
     void type(const db_stored_type& value) {
-        append_db_type_name(sql_, value.data_type_, value.custom_name_, value.length_, value.precision_, value.scale_, value.array_, driver(), db_sql_type_usage::cast);
+        append_db_type_name(sql_, value.data_type_, value.custom_name_, value.length_, value.precision_, value.scale_, value.array_, policy(), db_sql_type_usage::cast);
     }
 
 private:
@@ -601,7 +601,7 @@ private:
             if (bitwise_integer || decimal) {
                 sql_ += '(';
             }
-            append_db_literal(sql_, value, driver());
+            append_db_literal(sql_, value, policy());
             if (bitwise_integer || decimal) {
                 // Cast the whole literal, including a possible minus.
                 sql_ += bitwise_integer ? ")::int8" : ")::numeric";
@@ -1694,7 +1694,7 @@ private:
                 if (typed) {
                     output_.sql_ += ' ';
                     const auto& t = column.type_;
-                    append_db_type_name(output_.sql_, t.data_type_, t.custom_name_, t.length_, t.precision_, t.scale_, t.array_, output_.driver());
+                    append_db_type_name(output_.sql_, t.data_type_, t.custom_name_, t.length_, t.precision_, t.scale_, t.array_, output_.policy());
                 }
             });
             output_.sql_ += ')';

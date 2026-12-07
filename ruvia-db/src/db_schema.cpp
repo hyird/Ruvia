@@ -64,6 +64,7 @@ using detail::append_db_identifier;
 using detail::append_db_qualified_identifier;
 using detail::append_db_string_literal;
 using detail::db_dialect_policy;
+using detail::postgresql_dialect_policy;
 using detail::sql_dialect_policy;
 
 constexpr auto pg_driver = db_driver::postgresql;
@@ -223,8 +224,8 @@ void append_required_expression(std::string& sql, const db_expr& expression, db_
     detail::append_db_expression(sql, expression, driver);
 }
 
-void append_column_type(std::string& sql, const db_type_definition& type, db_driver driver) {
-    detail::append_db_type_name(sql, type.data_type_, type.custom_name_, type.length_, type.precision_, type.scale_, type.array_, driver, detail::db_sql_type_usage::schema_column);
+void append_column_type(std::string& sql, const db_type_definition& type, const db_dialect_policy& policy) {
+    detail::append_db_type_name(sql, type.data_type_, type.custom_name_, type.length_, type.precision_, type.scale_, type.array_, policy, detail::db_sql_type_usage::schema_column);
 }
 
 void append_column_core(std::string& sql, std::string_view name, const db_type_definition& type, bool nullable, bool primary_key, bool unique, pg_identity identity, const db_expr& default_value, db_generated_type generated_type, const db_expr& as_expression, const db_dialect_policy& policy) {
@@ -242,7 +243,7 @@ void append_column_core(std::string& sql, std::string_view name, const db_type_d
     }
     append_db_identifier(sql, name, policy);
     sql += ' ';
-    append_column_type(sql, type, policy.driver_);
+    append_column_type(sql, type, policy);
     if (generated_type != db_generated_type::none) {
         if (as_expression.empty()) {
             throw std::invalid_argument("generated column expression is required");
@@ -363,7 +364,7 @@ std::string begin_timescale_perform(std::string_view function, std::string_view 
     sql += "PERFORM \"";
     sql += function;
     sql += "\"(";
-    append_db_string_literal(sql, name, pg_driver);
+    append_db_string_literal(sql, name, postgresql_dialect_policy);
     return sql;
 }
 
@@ -425,7 +426,7 @@ std::string make_create_function_sql(const pg_function_definition& function, pg_
             append_db_identifier(sql, param.name_, pg_driver);
             sql += ' ';
         }
-        append_column_type(sql, param.type_, pg_driver);
+        append_column_type(sql, param.type_, postgresql_dialect_policy);
         if (!param.default_value_.empty()) {
             sql += " DEFAULT ";
             detail::append_db_expression(sql, param.default_value_, pg_driver);
@@ -435,7 +436,7 @@ std::string make_create_function_sql(const pg_function_definition& function, pg_
     if (function.returns_set_) {
         sql += "SETOF ";
     }
-    append_column_type(sql, function.return_type_, pg_driver);
+    append_column_type(sql, function.return_type_, postgresql_dialect_policy);
     sql += " LANGUAGE ";
     sql += pg_function_language_name(language);
     sql += pg_function_volatility_clause(function.volatility_);
@@ -538,7 +539,7 @@ void db_schema::append_expression(std::string& sql, const db_expr& expression) c
 }
 
 void db_schema::append_type(std::string& sql, const db_type_definition& type) const {
-    append_column_type(sql, type, driver_);
+    append_column_type(sql, type, sql_dialect_policy(driver_));
 }
 
 void db_schema::append_column(std::string& sql, const db_schema_column& column) const {
@@ -909,7 +910,7 @@ void pg_schema::drop_column(std::string_view table, std::string_view column, pg_
 void pg_schema::alter_column_type(std::string_view table, std::string_view column, const db_type_definition& type, const db_expr& using_value) {
     auto sql = begin_alter_column(pg_driver, table, column, " ALTER COLUMN ", 64U);
     sql += " TYPE ";
-    append_column_type(sql, type, pg_driver);
+    append_column_type(sql, type, postgresql_dialect_policy);
     if (!using_value.empty()) {
         sql += " USING ";
         append_required_expression(sql, using_value, pg_driver);
@@ -1042,7 +1043,7 @@ void pg_schema::create_enum(std::string_view name, std::span<const std::string_v
         if (i != 0) {
             sql += ',';
         }
-        append_db_string_literal(sql, values[i], pg_driver);
+        append_db_string_literal(sql, values[i], postgresql_dialect_policy);
     }
     sql += ')';
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
@@ -1057,7 +1058,7 @@ void pg_schema::add_enum_value(std::string_view name, std::string_view value, bo
     if (if_not_exists) {
         sql += "IF NOT EXISTS ";
     }
-    append_db_string_literal(sql, value, pg_driver);
+    append_db_string_literal(sql, value, postgresql_dialect_policy);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql), db_migration_atomicity::unwrapped);
 }
 
@@ -1169,7 +1170,7 @@ void pg_schema::drop_function(std::string_view name, std::span<const db_type_def
         if (i != 0) {
             sql += ", ";
         }
-        append_column_type(sql, parameter_types[i], pg_driver);
+        append_column_type(sql, parameter_types[i], postgresql_dialect_policy);
     }
     sql += ')';
     append_drop_behavior(sql, behavior);
@@ -1270,7 +1271,7 @@ void pg_schema::create_trigger(const pg_trigger_definition& trigger) {
         if (i != 0) {
             sql += ", ";
         }
-        append_db_string_literal(sql, trigger.arguments_[i], pg_driver);
+        append_db_string_literal(sql, trigger.arguments_[i], postgresql_dialect_policy);
     }
     sql += ')';
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
@@ -1315,7 +1316,7 @@ void pg_schema::set_table_options(std::string_view table_value, std::span<const 
             } else if constexpr (std::is_same_v<t_type, std::int64_t>) {
                 detail::append_db_number(sql, value);
             } else {
-                append_db_string_literal(sql, value, pg_driver);
+                append_db_string_literal(sql, value, postgresql_dialect_policy);
             }
         }, options[i].value_);
     }
@@ -1331,7 +1332,7 @@ void pg_schema::set_database_option(std::string_view database_value, std::string
     sql += " SET ";
     append_db_qualified_identifier(sql, name, pg_driver);
     sql += " TO ";
-    append_db_string_literal(sql, value, pg_driver);
+    append_db_string_literal(sql, value, postgresql_dialect_policy);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
 
@@ -1340,9 +1341,9 @@ void pg_schema::set_database_option(std::string_view database_value, std::string
 void pg_timescale::create_hypertable(const pg_hypertable_options& options) {
     // Validate names separately from the SQL text values consumed by Timescale.
     auto sql = begin_timescale_perform("create_hypertable", options.table_, 160U + options.time_column_.size());
-    detail::validate_db_identifier(options.time_column_, detail::postgresql_dialect_policy);
+    detail::validate_db_identifier(options.time_column_, postgresql_dialect_policy);
     sql += ", \"by_range\"(";
-    append_db_string_literal(sql, options.time_column_, pg_driver);
+    append_db_string_literal(sql, options.time_column_, postgresql_dialect_policy);
     if (!options.chunk_interval_.empty()) {
         sql += ", ";
         append_required_expression(sql, options.chunk_interval_, pg_driver);
@@ -1440,7 +1441,7 @@ void pg_procedure::declare_variable(const pg_variable_definition& variable) {
     procedure_append_guard guard(declarations_, 32U + variable.name_.size());
     append_db_identifier(declarations_, variable.name_, pg_driver);
     declarations_ += ' ';
-    append_column_type(declarations_, variable.type_, pg_driver);
+    append_column_type(declarations_, variable.type_, postgresql_dialect_policy);
     if (!variable.default_value_.empty()) {
         declarations_ += " := ";
         append_expression(declarations_, variable.default_value_);
@@ -1583,7 +1584,7 @@ void pg_procedure::catch_sql_state(std::string_view state_value) {
     const std::string_view prefix = blocks_.back() == block_type::begin ? "EXCEPTION\nWHEN SQLSTATE " : "WHEN SQLSTATE ";
     procedure_append_guard guard(statements_, prefix.size() + 20U);
     statements_.append(prefix);
-    append_db_string_literal(statements_, state_value, pg_driver);
+    append_db_string_literal(statements_, state_value, postgresql_dialect_policy);
     statements_ += " THEN\nNULL;\n";
     blocks_.back() = block_type::exception;
     guard.commit();
@@ -1675,9 +1676,9 @@ void pg_procedure::raise_exception(std::string_view message, std::string_view sq
     require_sql_state(sql_state);
     procedure_append_guard guard(statements_, 56U + message.size() + sql_state.size());
     statements_ += "RAISE EXCEPTION USING MESSAGE = ";
-    append_db_string_literal(statements_, message, pg_driver);
+    append_db_string_literal(statements_, message, postgresql_dialect_policy);
     statements_ += ", ERRCODE = ";
-    append_db_string_literal(statements_, sql_state, pg_driver);
+    append_db_string_literal(statements_, sql_state, postgresql_dialect_policy);
     statements_ += ";\n";
     guard.commit();
 }
