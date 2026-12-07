@@ -14,6 +14,7 @@
 #include <utility>
 #include <variant>
 
+#include "connection_lifecycle.h"
 #include "context_access.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
@@ -262,13 +263,11 @@ struct file_validators final {
     std::string_view generated_last_modified_;
 };
 
-[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
+[[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::optional<std::time_t> clock_reference, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
     file_validators validators;
     // RFC 9110 §8.8.2.1: cap the advertised validator and the one used
     // for preconditions at the response's actual Date when supplied.
     std::optional<std::time_t> response_seconds;
-    const auto now = std::time(nullptr);
-    const std::optional<std::time_t> clock_reference = now != std::time_t{-1} ? std::optional<std::time_t>(now) : std::nullopt;
     if (const auto date = head.header("Date")) {
         response_seconds = parse_http_date(*date, clock_reference);
         // time_t maps a leap second to the following midnight. The previous
@@ -282,7 +281,7 @@ struct file_validators final {
     }
     const auto supplied_last_modified = head.header("Last-Modified");
     if (supplied_last_modified) {
-        validators.modified_seconds_ = parse_http_date(*supplied_last_modified, response_seconds ? response_seconds : clock_reference);
+        validators.modified_seconds_ = parse_http_date(*supplied_last_modified, response_seconds);
         if (validators.modified_seconds_ && response_seconds && *validators.modified_seconds_ > *response_seconds) {
             if (const auto date = format_http_date(*response_seconds)) {
                 head.header("Last-Modified", std::string_view(date->data(), date->size()));
@@ -322,7 +321,7 @@ struct file_validators final {
     return validators;
 }
 
-[[nodiscard]] http_representation_response_plan plan_file_representation(const context& context_value, const file_response_source& source_value, const file_validators& validators, const http_response& head) {
+[[nodiscard]] http_representation_response_plan plan_file_representation(const context& context_value, const file_response_source& source_value, const file_validators& validators, const http_response& head, std::optional<std::time_t> clock_reference) {
     bool content_coded = source_value.content_coding_ != http_content_coding::identity;
     if (!content_coded && head.header("Content-Encoding").has_value()) {
         const auto coding = parse_http_content_coding_headers(head.headers());
@@ -343,10 +342,7 @@ struct file_validators final {
         http_representation_response_options{
             .normal_status_ = head.status(),
             .range_policy_ = source_value.range_requests_ == static_range_request_policy::honor ? http_range_request_policy::honor_byte_ranges : http_range_request_policy::ignore,
-            .rfc850_date_reference_ = []() noexcept -> std::optional<std::time_t> {
-        const auto now = std::time(nullptr);
-        return now != std::time_t{-1} ? std::optional<std::time_t>(now) : std::nullopt;
-    }(),
+            .rfc850_date_reference_ = clock_reference,
         });
 }
 
@@ -356,9 +352,9 @@ struct file_validators final {
 // built.
 class file_response_plan final {
 public:
-    file_response_plan(const context& context_value, const file_response_source& source_value, http_response& head) :
-        validators_(compute_file_validators(source_value, head, etag_storage_, last_modified_storage_)),
-        representation_(plan_file_representation(context_value, source_value, validators_, head)),
+    file_response_plan(const context& context_value, const file_response_source& source_value, http_response& head, std::optional<std::time_t> clock_reference = detail::current_http_date_seconds()) :
+        validators_(compute_file_validators(source_value, head, clock_reference, etag_storage_, last_modified_storage_)),
+        representation_(plan_file_representation(context_value, source_value, validators_, head, clock_reference)),
         head_(detail::context_access::request(context_value).known_method() == http_known_method::head) {}
 
     file_response_plan(const file_response_plan&) = delete;
