@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,7 +42,13 @@ struct env_state final {
 };
 
 namespace {
-[[nodiscard]] std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
+struct dotenv_entries final {
+    std::vector<env_variable> values_;
+    // Indices sorted by name; vector growth cannot invalidate an index.
+    std::vector<std::size_t> by_name_;
+};
+
+[[nodiscard]] dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path dotenv_executable_directory();
 // prefix followed by path in UTF-8. path::string() narrows a Windows wide path
 // through the ANSI code page, which throws or yields non-UTF-8 error text.
@@ -51,11 +56,11 @@ namespace {
 }  // namespace
 
 struct env_access final {
-    [[nodiscard]] static std::optional<std::vector<env_variable>> parse_dotenv(dotenv_options options) {
+    [[nodiscard]] static std::optional<dotenv_entries> parse_dotenv(dotenv_options options) {
         return parse_dotenv(dotenv_executable_directory() / ".env", options);
     }
 
-    [[nodiscard]] static std::optional<std::vector<env_variable>> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
+    [[nodiscard]] static std::optional<dotenv_entries> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
         if (options.existing_variables_ != dotenv_existing_variable_policy::preserve && options.existing_variables_ != dotenv_existing_variable_policy::override) {
             throw std::invalid_argument("dotenv existing variable policy is invalid");
         }
@@ -76,26 +81,30 @@ struct env_access final {
         return read_dotenv_entries(input, path);
     }
 
-    static void merge_dotenv_entries(std::vector<env_variable>& variables, std::span<const env_variable> entries, dotenv_options options) {
-        for (const auto& entry : entries) {
-            auto it = std::ranges::lower_bound(variables, std::string_view(entry.name_), std::ranges::less{}, [](const env_variable& variable) noexcept {
-                return std::string_view(variable.name_);
-            });
-            if (it != variables.end() && std::string_view(it->name_) == std::string_view(entry.name_)) {
-                if (options.existing_variables_ == dotenv_existing_variable_policy::override) {
-                    it->value_ = entry.value_;
-                }
-                continue;
-            }
-            variables.insert(it, entry);
-        }
-    }
-
-    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> build_dotenv_snapshot(const std::vector<env_variable>& base, std::span<const env_variable> entries, dotenv_options options) {
+    [[nodiscard]] static std::shared_ptr<const std::vector<env_variable>> build_dotenv_snapshot(const std::vector<env_variable>& base, const dotenv_entries& entries, dotenv_options options) {
         auto replacement = std::make_shared<std::vector<env_variable>>();
-        replacement->reserve(base.size() + entries.size());
-        *replacement = base;
-        merge_dotenv_entries(*replacement, entries, options);
+        replacement->reserve(base.size() + entries.values_.size());
+        const bool override_existing = options.existing_variables_ == dotenv_existing_variable_policy::override;
+        auto existing = base.begin();
+        auto staged = entries.by_name_.begin();
+        while (existing != base.end() && staged != entries.by_name_.end()) {
+            const auto& incoming = entries.values_[*staged];
+            const auto order = existing->name_ <=> incoming.name_;
+            if (order < 0) {
+                replacement->push_back(*existing++);
+            } else if (order > 0) {
+                replacement->push_back(incoming);
+                ++staged;
+            } else {
+                replacement->push_back(override_existing ? incoming : *existing);
+                ++existing;
+                ++staged;
+            }
+        }
+        replacement->insert(replacement->end(), existing, base.end());
+        for (; staged != entries.by_name_.end(); ++staged) {
+            replacement->push_back(entries.values_[*staged]);
+        }
         return replacement;
     }
 
@@ -474,14 +483,10 @@ void strip_utf8_bom(std::string_view& line) noexcept {
     return entry;
 }
 
-std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
-    std::vector<env_variable> entries;
-    // Indices into entries ordered by name: duplicate detection stays
-    // O(log N) per line and never borrows a name that a reallocation of
-    // entries could move (small-string storage relocates with the element).
-    std::vector<std::size_t> entries_by_name;
+dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
+    dotenv_entries entries;
     const auto entry_name = [&entries](std::size_t index) noexcept {
-        return std::string_view(entries[index].name_);
+        return std::string_view(entries.values_[index].name_);
     };
     std::string line;
     std::size_t line_number = 0;
@@ -502,12 +507,12 @@ std::vector<env_variable> read_dotenv_entries(std::istream& input, const std::fi
         auto entry = parse_entry(view, path, line_number);
         // One file assigning a name twice is ambiguous configuration; the
         // existing-variable policy only arbitrates against other sources.
-        const auto slot = std::ranges::lower_bound(entries_by_name, std::string_view(entry.name_), std::ranges::less{}, entry_name);
-        if (slot != entries_by_name.end() && entry_name(*slot) == std::string_view(entry.name_)) {
+        const auto slot = std::ranges::lower_bound(entries.by_name_, std::string_view(entry.name_), std::ranges::less{}, entry_name);
+        if (slot != entries.by_name_.end() && entry_name(*slot) == std::string_view(entry.name_)) {
             throw std::invalid_argument(location_message(path, line_number, "duplicate variable name").c_str());
         }
-        entries_by_name.insert(slot, entries.size());
-        entries.push_back(std::move(entry));
+        entries.by_name_.insert(slot, entries.values_.size());
+        entries.values_.push_back(std::move(entry));
     }
 
     if (input.bad()) {

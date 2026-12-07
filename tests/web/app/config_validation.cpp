@@ -233,8 +233,8 @@ TEST(Ruvia, dotenv_typed_lookup_does_not_hide_invalid_values) {
 
 TEST(Ruvia, dotenv_options_use_explicit_policies) {
     const ruvia::test::scoped_temp_directory directory("ruvia_dotenv_policy");
-    const auto first = write_temp_env(directory.path(), "ruvia_dotenv_policy_first.env", "KEY=first\n");
-    const auto second = write_temp_env(directory.path(), "ruvia_dotenv_policy_second.env", "KEY=second\nNEW=value\n");
+    const auto first = write_temp_env(directory.path(), "ruvia_dotenv_policy_first.env", "Z_OLD=old\nKEY=first\nB_OLD=kept\n");
+    const auto second = write_temp_env(directory.path(), "ruvia_dotenv_policy_second.env", "ZZ_NEW=last\nKEY=second\nNEW=value\nA_NEW=first\n");
     const auto missing = directory.path() / "ruvia_dotenv_policy_missing.env";
 
     ruvia::env env;
@@ -244,9 +244,16 @@ TEST(Ruvia, dotenv_options_use_explicit_policies) {
     env.load_dotenv(second);
     EXPECT_EQ(env.get("KEY").value_or(""), std::string_view("first"));
     EXPECT_EQ(env.get("NEW").value_or(""), std::string_view("value"));
+    EXPECT_EQ(env.get("A_NEW"), "first");
+    EXPECT_EQ(env.get("B_OLD"), "kept");
+    EXPECT_EQ(env.get("Z_OLD"), "old");
+    EXPECT_EQ(env.get("ZZ_NEW"), "last");
+    EXPECT_EQ(env.size(), 6U);
 
     env.load_dotenv(second, {.existing_variables_ = ruvia::dotenv_existing_variable_policy::override});
     EXPECT_EQ(env.get("KEY").value_or(""), std::string_view("second"));
+    EXPECT_EQ(env.get("Z_OLD"), "old");
+    EXPECT_EQ(env.size(), 6U);
 
     env.load_dotenv(missing);
 
