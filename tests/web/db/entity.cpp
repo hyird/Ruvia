@@ -1222,6 +1222,7 @@ TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
         co_await transaction.advisory_lock(17, 1);
         co_await transaction.advisory_lock("resource-key", 99);
         EXPECT_TRUE(co_await transaction.try_advisory_lock(7001));
+        EXPECT_THROW((void)transaction.notify("", "ready"), std::invalid_argument);
         co_await transaction.notify("iot_outbox_pending", "ready");
 
         co_await transaction.declare_cursor("chunk_cursor", "SELECT \"v\" FROM \"records\"");

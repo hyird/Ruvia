@@ -207,7 +207,6 @@ task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_ba
 }
 
 task<void> db_executor::notify(std::string_view channel, std::string_view payload) const {
-    registration_.require_active();
     if (query_driver() != db_driver::postgresql) {
         throw std::invalid_argument("database notify requires PostgreSQL");
     }
@@ -369,7 +368,7 @@ prepared_db_statement prepare_db_notify(std::string_view channel, std::string_vi
         throw std::invalid_argument("database notify channel must not be empty");
     }
     const std::array<db_value, 2> params{db_value(channel), db_value(payload)};
-    return prepare_db_statement("SELECT \"pg_notify\"($1::text, $2::text)", params);
+    return prepared_db_statement{"SELECT \"pg_notify\"($1::text, $2::text)", detail::clone_db_values(params)};
 }
 
 namespace detail {

@@ -381,16 +381,10 @@ void db_transaction::require_postgresql_transaction(std::string_view feature) co
     }
 }
 
-task<void> db_transaction::query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
-    registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
-    return run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
-}
-
-task<bool> db_transaction::query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options) {
-    registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
-    return run_statement<bool, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
+template <typename result_type>
+task<result_type> db_transaction::run_advisory_lock(std::string_view sql, std::span<const db_value> params, operation_options options) {
+    require_postgresql_transaction(std::is_void_v<result_type> ? "advisory_lock" : "try_advisory_lock");
+    return run_statement<result_type, false>(std::string(sql), detail::clone_db_values(params), std::move(options));
 }
 
 task<void> db_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) & {
@@ -400,39 +394,33 @@ task<void> db_transaction::notify(std::string_view channel, std::string_view pay
 }
 
 task<void> db_transaction::advisory_lock(std::int64_t key, operation_options options) & {
-    require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
-    return query_void_prepared("SELECT \"pg_advisory_xact_lock\"($1::bigint)", params, std::move(options));
+    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"($1::bigint)", params, std::move(options));
 }
 
 task<void> db_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
-    require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return query_void_prepared("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
+    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
 }
 
 task<void> db_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
-    require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return query_void_prepared("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
+    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
 }
 
 task<bool> db_transaction::try_advisory_lock(std::int64_t key, operation_options options) & {
-    require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
-    return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", params, std::move(options));
+    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", params, std::move(options));
 }
 
 task<bool> db_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
-    require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
+    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
 }
 
 task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
-    require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return query_bool_prepared("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
+    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
 }
 
 task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {

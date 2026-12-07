@@ -2001,8 +2001,8 @@ private:
         std::rethrow_exception(failure);
     }
     void require_postgresql_transaction(std::string_view feature) const;
-    task<void> query_void_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
-    task<bool> query_bool_prepared(std::string_view sql, std::span<const db_value> params, operation_options options);
+    template <typename result_type>
+    task<result_type> run_advisory_lock(std::string_view sql, std::span<const db_value> params, operation_options options);
     void reset() noexcept;
     void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
