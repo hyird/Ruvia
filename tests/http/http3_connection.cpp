@@ -3202,9 +3202,26 @@ TEST(Ruvia, http3_websocket_extended_connect_commits_negotiated_200) {
     const auto request = head->build_request();
     const auto validation = peers.server_.validate_websocket_handshake(0, request);
     EXPECT_TRUE(validation.has_value());
-    EXPECT_TRUE(peers.server_.submit_websocket_handshake(0, request, validation).has_value());
-    EXPECT_TRUE(peers.to_client(client));
-    EXPECT_TRUE(client.headers_.size() == 1 && client.headers_[0].status_ && client.headers_[0].status_->value() == 200 && !client.headers_[0].field("content-length") && !client.headers_[0].field("sec-websocket-accept"));
+    // RFC 9114 §4.2.2 charges names and values plus 32 bytes per field,
+    // including :status, not the HTTP/1 status line and upgrade fields.
+    constexpr std::string_view name = "x-budget";
+    constexpr auto exact_size = ruvia::max_http_header_bytes - name.size() - std::string_view(":status").size() - std::string_view("200").size() - 2U * 32U;
+    const std::string value(exact_size + 1, 'a');
+    const std::array over_budget{ruvia::http_header_view{name, value}};
+    const auto rejected = peers.server_.submit_websocket_handshake(0, request, validation, {.response_headers_ = over_budget});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
+    const std::string_view exact(value.data(), exact_size);
+    const std::array fits{ruvia::http_header_view{name, exact}};
+    ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, request, validation, {.response_headers_ = fits}).has_value());
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), 1U);
+    const auto& response = client.headers_.front();
+    ASSERT_TRUE(response.status_.has_value());
+    EXPECT_EQ(response.status_->value(), 200);
+    EXPECT_FALSE(response.field("content-length"));
+    EXPECT_FALSE(response.field("sec-websocket-accept"));
+    EXPECT_EQ(response.field(name), exact);
 }
 
 TEST(Ruvia, http3_client_processes_600_to_999_statuses_as_server_errors) {

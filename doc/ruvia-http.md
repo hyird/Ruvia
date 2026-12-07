@@ -9602,7 +9602,7 @@ public:
 | `compression()` | 编码进本响应的确切 `permessage-deflate` 协商，用于配置随后的 `websocket_connection`，不要另行重算 |
 | `for_each_response_part(visitor)` | 依次以 `std::string_view` 调用 `visitor`，产出完整响应头：固定前缀 `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: `、accept 值、CRLF；有子协议时 `Sec-WebSocket-Protocol: ` 行；启用压缩时 `Sec-WebSocket-Extensions: ` 行（`permessage-deflate` 及 `server_no_context_takeover`、`client_no_context_takeover`、`server_max_window_bits=N`、`client_max_window_bits=N` 参数）；各附加字段 `name: value` 行；终止空行。各视图借用计划自身或静态存储，适合 scatter-gather 写入；计划须存活且不被移动，直到写入完成。右值重载删除 |
 
-HTTP/2 与 HTTP/3 的服务端握手（`validate_websocket_handshake` / `submit_websocket_handshake`）使用同一 `websocket_server_handshake_options` 与 `websocket_handshake_error`，签名与状态规则见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。
+HTTP/2 与 HTTP/3 的服务端握手使用同一 `websocket_server_handshake_options` 和 `websocket_handshake_error`。提交时按各版本的字段节预算计入 `:status`、协商字段和附加字段；超出预算返回 `http_response_head_error::invalid_message`，不提交握手。非法或握手专有的附加字段抛 `std::invalid_argument`。签名与状态规则见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。
 
 ```cpp
 // 解析器已给出 request 与 body_plan

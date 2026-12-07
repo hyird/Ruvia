@@ -648,7 +648,6 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     const auto subprotocol = detail::choose_websocket_subprotocol(request, options.supported_subprotocols_);
     const auto compression = detail::websocket_negotiate_permessage_deflate(request, options.deflate_);
     const detail::websocket_compression_extension extensions(compression);
-    detail::validate_websocket_response_headers(options.response_headers_, subprotocol, extensions.view());
     impl::field_release_guard guard{impl_->fields_};
     if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, subprotocol, extensions.view(), options.response_headers_, impl_->outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);

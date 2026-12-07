@@ -200,7 +200,18 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] std::vector<http_header> copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
-    validate_websocket_response_headers(headers, subprotocol, extension);
+    http_field_section_budget size;
+    (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n\r\n").size());
+    if ((!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
+        (!extension.empty() && !size.add_field("sec-websocket-extensions", extension))) {
+        throw std::length_error("WebSocket handshake response headers are too large");
+    }
+    for (const auto& header : headers) {
+        validate_websocket_response_header(header);
+        if (!size.add_field(header.name(), header.value())) {
+            throw std::length_error("WebSocket handshake response headers are too large");
+        }
+    }
     std::vector<http_header> result;
     result.reserve(headers.size());
     for (const auto& header : headers) {
@@ -378,35 +389,17 @@ websocket_server_negotiation::websocket_server_negotiation(std::string_view subp
     extensions_(compression),
     response_headers_(copy_websocket_response_headers(response_headers_value, subprotocol, extensions_.view())) {}
 
-void validate_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
-    // Account for the whole emitted head: the fixed 101 prefix, the accept
-    // key line, the negotiated and application fields, and the terminating
-    // empty line.
-    http_field_section_budget size;
-    (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n").size());
-    (void)size.add(std::string_view("\r\n").size());
-    if (!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) {
-        throw std::length_error("WebSocket handshake response headers are too large");
+void validate_websocket_response_header(const http_header_view& header) {
+    const auto name = header.name();
+    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(header.value())) {
+        throw std::invalid_argument("invalid WebSocket handshake response header");
     }
-    if (!extension.empty() && !size.add_field("sec-websocket-extensions", extension)) {
-        throw std::length_error("WebSocket handshake response headers are too large");
-    }
+    // Every Sec-WebSocket-* name is handshake-owned, even unknown ones.
     static constexpr std::string_view sec_websocket_prefix = "sec-websocket-";
-    for (const auto& header : headers) {
-        const auto name = header.name();
-        if (!is_valid_http_header_name(name) || !is_valid_http_header_value(header.value())) {
-            throw std::invalid_argument("invalid WebSocket handshake response header");
-        }
-        // Every Sec-WebSocket-* name is handshake-owned, including ones this
-        // implementation does not know yet.
-        const auto kind = classify_http_field(name);
-        const bool is_sec_websocket = name.size() >= sec_websocket_prefix.size() && http_ascii_equals_ignore_case(name.substr(0, sec_websocket_prefix.size()), sec_websocket_prefix);
-        if ((kind != http_field_kind::host && kind != http_field_kind::expect && is_protocol_managed_request_field(kind, name)) || is_sec_websocket) {
-            throw std::invalid_argument("WebSocket handshake controls this response header");
-        }
-        if (!size.add_field(name, header.value())) {
-            throw std::length_error("WebSocket handshake response headers are too large");
-        }
+    const auto kind = classify_http_field(name);
+    const bool is_sec_websocket = name.size() >= sec_websocket_prefix.size() && http_ascii_equals_ignore_case(name.substr(0, sec_websocket_prefix.size()), sec_websocket_prefix);
+    if ((kind != http_field_kind::host && kind != http_field_kind::expect && is_protocol_managed_request_field(kind, name)) || is_sec_websocket) {
+        throw std::invalid_argument("WebSocket handshake controls this response header");
     }
 }
 

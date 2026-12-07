@@ -214,8 +214,7 @@ struct http2_header_decode_context final {
     return stream.remote_content().allowed_without_length() != nullptr || (known != nullptr && known->declared_length() == 0);
 }
 
-// The stream state an RFC 8441 extended CONNECT must be in before its
-// WebSocket request fields are validated.
+// Stream readiness for both validation and submission of an RFC 8441 handshake.
 [[nodiscard]] inline bool http2_websocket_connect_ready(const http2_stream_state& stream) noexcept {
     return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream) && http2_websocket_connect_content_acceptable(stream);
 }

@@ -774,28 +774,37 @@ template <typename sink_type>
 
 template <typename sink_type>
 [[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, std::string_view subprotocol, std::string_view extensions, std::span<const http_header_view> response_fields, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
-    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
-    std::string_view date;
-    if (generated_date && std::ranges::none_of(response_fields, [](const http_header_view& field) {
-        return http_ascii_equals_ignore_case(field.name(), "date");
-    })) {
-        formatted_date = format_http_date(*generated_date);
-        if (formatted_date) {
-            date = std::string_view(formatted_date->data(), formatted_date->size());
-        }
-    }
     binary_field_section_size section_size(limit);
-    if (!section_size.add(":status", "200") || (!date.empty() && !section_size.add("date", date)) || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
+    if (response_fields.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
         return false;
     }
+    bool has_date = false;
     for (const auto& field : response_fields) {
+        validate_websocket_response_header(field);
         if (!section_size.add(field.name(), field.value())) {
             return false;
         }
+        has_date = has_date || (generated_date && http_ascii_equals_ignore_case(field.name(), "date"));
+    }
+
+    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
+    std::string_view date;
+    if (generated_date && !has_date) {
+        formatted_date = format_http_date(*generated_date);
+        if (formatted_date) {
+            date = std::string_view(formatted_date->data(), formatted_date->size());
+            if (!section_size.add("date", date)) {
+                return false;
+            }
+        }
+    }
+    const auto field_count = response_fields.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());
+    if (field_count > max_http_header_fields) {
+        return false;
     }
 
     fields.clear();
-    fields.reserve(response_fields.size() + 4);
+    fields.reserve(field_count + 1);
     fields.add(":status", "200");
     if (!date.empty()) {
         fields.add_owned_value("date", date);
