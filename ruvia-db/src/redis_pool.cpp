@@ -407,17 +407,14 @@ void redis_pool::prepare_write_buffer(std::string& write_buffer, redis_owned_com
     source.inline_size_ = 0;
 }
 
-std::string redis_pool::take_command_wire(redis_owned_command& source) {
-    const auto wire = source.view();
+redis_request_wire redis_pool::wire_for_send(redis_owned_command& source) noexcept {
     if (source.inline_size_ == 0) {
         return std::move(source.wire_);
     }
-    std::string out(wire.data(), wire.size());
-    source.inline_size_ = 0;
-    return out;
+    return borrowed_text(source.view());
 }
 
-std::string redis_pool::take_command_wire(std::vector<std::string>& source) {
+redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
     std::string out;
     append_resp_command(out, source);
     release_redis_source_storage(source);

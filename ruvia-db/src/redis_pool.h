@@ -269,8 +269,9 @@ private:
     class exclusive_wait;
     class exclusive_acquire;
 
-    [[nodiscard]] static std::string take_command_wire(redis_owned_command& source);
-    [[nodiscard]] static std::string take_command_wire(std::vector<std::string>& source);
+    // Borrows inline bytes from the caller's frame, or transfers heap storage.
+    [[nodiscard]] static redis_request_wire wire_for_send(redis_owned_command& source) noexcept;
+    [[nodiscard]] static redis_request_wire wire_for_send(std::vector<std::string>& source);
 
     task<redis_value> execute_exclusive_wire(redis_request_wire wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<redis_value> execute_shared_wire(redis_request_wire wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
@@ -334,7 +335,7 @@ template <typename result_type, typename source_type, typename decoder_type>
 task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
-    redis_value reply = co_await execute_wire(take_command_wire(source), deadline, std::move(options.stop_token_), reply_timeout);
+    redis_value reply = co_await execute_wire(wire_for_send(source), deadline, std::move(options.stop_token_), reply_timeout);
     if constexpr (std::is_void_v<result_type>) {
         decoder(std::move(reply));
     } else {
