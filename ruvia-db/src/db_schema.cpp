@@ -713,9 +713,8 @@ void db_schema::do_create_index(const db_index_definition& index) {
 
 void db_schema::do_create_view(std::string_view name, const db_query& query, bool replace) {
     query.require_select_query();
-    auto statement = query.compile(driver_, db_parameter_mode::literal);
     std::string sql;
-    sql.reserve(32U + name.size() + statement.sql().size());
+    sql.reserve(32U + name.size());
     sql += "CREATE ";
     if (replace) {
         sql += "OR REPLACE ";
@@ -723,7 +722,7 @@ void db_schema::do_create_view(std::string_view name, const db_query& query, boo
     sql += "VIEW ";
     append_db_qualified_identifier(sql, name, driver_);
     sql += " AS ";
-    sql += statement.sql();
+    detail::append_db_literal_query(sql, query, driver_);
     append(std::move(sql));
 }
 
@@ -735,8 +734,7 @@ void db_schema::do_execute(const db_query& query) {
     if (query.returns_rows()) {
         throw std::invalid_argument("schema execute requires a command without returned rows");
     }
-    auto statement = query.compile(driver_, db_parameter_mode::literal);
-    append(std::string(statement.sql()));
+    append(query.compile(driver_, db_parameter_mode::literal).take_sql());
 }
 
 std::vector<db_migration> db_schema::do_compile(std::string_view id) const {
@@ -1087,13 +1085,12 @@ void pg_schema::drop_view(std::string_view name, pg_drop_behavior behavior, bool
 
 void pg_schema::create_materialized_view(std::string_view name, const db_query& query) {
     detail::db_dialect_access::require_select_query(query);
-    auto statement = query.compile(pg_driver, db_parameter_mode::literal);
     std::string sql;
-    sql.reserve(32U + name.size() + statement.sql().size());
+    sql.reserve(32U + name.size());
     sql += "CREATE MATERIALIZED VIEW ";
     append_db_qualified_identifier(sql, name, pg_driver);
     sql += " AS ";
-    sql += statement.sql();
+    detail::append_db_literal_query(sql, query, pg_driver);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
 
@@ -1484,9 +1481,8 @@ void pg_procedure::select_into(const db_query& query, std::span<const std::strin
     if (targets.empty() || !query.returns_rows()) {
         throw std::invalid_argument("SELECT INTO requires returned rows and target variables");
     }
-    const auto statement = query.compile(pg_driver, db_parameter_mode::literal);
-    procedure_append_guard guard(statements_, statement.sql().size() + 16U + targets.size() * 16U);
-    statements_ += statement.sql();
+    procedure_append_guard guard(statements_, 0);
+    detail::append_db_literal_query(statements_, query, pg_driver);
     statements_ += strict ? " INTO STRICT " : " INTO ";
     bool first = true;
     for (const auto target : targets) {
@@ -1504,9 +1500,8 @@ void pg_procedure::execute(const db_query& query) {
     if (query.returns_rows()) {
         throw std::invalid_argument("procedure execute requires a command; consume returned rows with select_into");
     }
-    const auto statement = query.compile(pg_driver, db_parameter_mode::literal);
-    procedure_append_guard guard(statements_, statement.sql().size() + 2U);
-    statements_ += statement.sql();
+    procedure_append_guard guard(statements_, 0);
+    detail::append_db_literal_query(statements_, query, pg_driver);
     statements_ += ";\n";
     guard.commit();
 }
@@ -1602,12 +1597,11 @@ void pg_procedure::begin_for_query(std::string_view target, const db_query& quer
     if (!query.returns_rows()) {
         throw std::invalid_argument("FOR IN query loop requires a row-returning query");
     }
-    const auto statement = query.compile(pg_driver, db_parameter_mode::literal);
-    procedure_append_guard guard(statements_, 16U + target.size() + statement.sql().size());
+    procedure_append_guard guard(statements_, 0);
     statements_.append("FOR ");
     append_db_identifier(statements_, target, pg_driver);
     statements_.append(" IN ");
-    statements_.append(statement.sql());
+    detail::append_db_literal_query(statements_, query, pg_driver);
     statements_.append(" LOOP\n");
     blocks_.push_back(block_type::loop);
     guard.commit();

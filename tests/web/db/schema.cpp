@@ -1279,6 +1279,11 @@ TEST(Ruvia, db_schema_and_procedure_functions_loops_dynamic_sql_and_table_locks)
     proc.declare_record("rec");
     proc.declare_variable({.name_ = "op", .type_ = {.data_type_ = db_data_type::text}});
     proc.lock_table("versioned_articles", pg_table_lock_mode::share);
+    ruvia::db_query invalid_query;
+    invalid_query.select(db_expr::value("x").cast(ruvia::db_type_definition{.data_type_ = db_data_type::char_, .length_ = 10485761})).from("versioned_articles");
+    const auto before_invalid_loop = proc.body();
+    EXPECT_THROW(proc.begin_for_query("rec", invalid_query), std::invalid_argument);
+    EXPECT_EQ(proc.body(), before_invalid_loop);
     proc.begin_for_query("rec", loop_query);
     proc.begin_foreach("op", pg_expr::array({db_expr::value("INSERT"), db_expr::value("UPDATE")}));
     proc.execute_dynamic(db_expr::call("format", {db_expr::value("SELECT %L, %L"), db_expr::column("id", "rec"), db_expr::column("op")}));

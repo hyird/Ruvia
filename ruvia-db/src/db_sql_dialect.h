@@ -263,6 +263,7 @@ enum class db_sql_type_usage : std::uint8_t { column,
     schema_column };
 
 void append_db_expression(std::string& output, const db_expr& expression, db_driver driver);
+void append_db_literal_query(std::string& output, const db_query& query, db_driver driver);
 
 inline void append_db_type_name(std::string& output, db_data_type type, std::string_view custom_name, std::size_t length, unsigned precision, unsigned scale, bool array_value, const db_dialect_policy& policy, db_sql_type_usage usage = db_sql_type_usage::column) {
     if ((array_value || !custom_name.empty()) && !policy.supports_pg_extensions_) {

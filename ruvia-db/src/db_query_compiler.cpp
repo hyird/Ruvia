@@ -737,11 +737,16 @@ public:
         }
         expr(*value.owner_, value.node_, 0);
     }
+
+    void query(const db_query& value) {
+        query(value.storage());
+    }
+
     void query(const db_query_storage& s, std::size_t depth = 0) {
         require_depth(depth);
         validate_query_shape(s);
         if (depth == 0) {
-            output_.sql_.reserve(64U + s.nodes_.size() * 16U + s.projections_.size() * 12U + s.orders_.size() * 16U + s.joins_.size() * 32U + s.ctes_.size() * 48U);
+            output_.sql_.reserve(output_.sql_.size() + 64U + s.nodes_.size() * 16U + s.projections_.size() * 12U + s.orders_.size() * 16U + s.joins_.size() * 48U + s.ctes_.size() * 48U);
         }
         auto enclosing_groups = std::exchange(grouped_, bound_groups(s));
         if (!s.ctes_.empty()) {
@@ -1921,6 +1926,32 @@ private:
 
     grouped_bound_values grouped_;
 };
+
+namespace {
+
+template <typename render_type>
+void append_literal_sql(std::string& output, db_driver driver, render_type render) {
+    db_query_compiler compiler(driver, db_parameter_mode::literal);
+    const auto initial_size = output.size();
+    compiler.output_.sql_.swap(output);
+    try {
+        render(compiler);
+    } catch (...) {
+        compiler.output_.sql_.resize(initial_size);
+        compiler.output_.sql_.swap(output);
+        throw;
+    }
+    compiler.output_.sql_.swap(output);
+}
+
+}  // namespace
+
+void append_db_literal_query(std::string& output, const db_query& query, db_driver driver) {
+    append_literal_sql(output, driver, [&](db_query_compiler& compiler) {
+        compiler.query(query);
+    });
+}
+
 void append_db_expression(std::string& output, const db_expr& expression, db_driver driver) {
     if (expression.empty()) {
         throw std::invalid_argument("empty database expression");
@@ -1929,20 +1960,13 @@ void append_db_expression(std::string& output, const db_expr& expression, db_dri
     // into a scratch query first.
     db_query scratch;
     const auto bound = expression.owned().import_into(scratch);
-    db_query_compiler compiler(driver, db_parameter_mode::literal);
-    const auto initial_size = output.size();
-    compiler.output_.sql_ = std::move(output);
-    try {
-        if (compiler.output_.sql_.capacity() - initial_size < 32U) {
-            compiler.output_.sql_.reserve(initial_size + 64U);
+    append_literal_sql(output, driver, [&](db_query_compiler& compiler) {
+        auto& sql = compiler.output_.sql_;
+        if (sql.capacity() - sql.size() < 32U) {
+            sql.reserve(sql.size() + 64U);
         }
         compiler.expression(bound);
-        output = std::move(compiler.output_.sql_);
-    } catch (...) {
-        compiler.output_.sql_.resize(initial_size);
-        output = std::move(compiler.output_.sql_);
-        throw;
-    }
+    });
 }
 
 }  // namespace ruvia::detail
@@ -1951,7 +1975,7 @@ namespace ruvia {
 
 db_statement db_query::compile(db_driver driver, db_parameter_mode mode) const {
     detail::db_query_compiler compiler(driver, mode);
-    compiler.query(storage());
+    compiler.query(*this);
     return db_statement(std::move(compiler.output_.sql_), std::move(compiler.output_.params_), returns_rows());
 }
 
