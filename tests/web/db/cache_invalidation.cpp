@@ -1108,17 +1108,18 @@ TEST(Ruvia, db_query_result_cache_mixed_rows_honor_the_exact_store_limit) {
     db_client database(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1}, store, db_cache_config{});
     test::drive_backend_client(attachment, database, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        (void)co_await db.execute("CREATE TEMP TABLE cached_mixed AS SELECT 'warm'::text AS label, decode('00ff', 'hex') AS payload, NULL::text AS missing");
+        (void)co_await db.execute("CREATE TEMP TABLE cached_mixed AS SELECT decode('00ff', 'hex') AS payload, ''::text AS blank, 'warm'::text AS label, NULL::text AS missing");
         db_query query;
         query.select(db_selection::star()).from("cached_mixed").cache({.duration_ = cache_lifetime});
         const auto check_row = [](const db_rows& rows, std::string_view expected) {
             ASSERT_EQ(rows.size(), 1U);
-            ASSERT_EQ(rows[0].size(), 3U);
-            EXPECT_EQ(rows[0][0].value(), expected);
-            const auto payload = rows[0][1].bytes();
+            ASSERT_EQ(rows[0].size(), 4U);
+            const auto payload = rows[0][0].bytes();
             ASSERT_TRUE(payload.has_value());
             EXPECT_EQ(as_chars(*payload), std::string_view("\x00\xff", 2));
-            EXPECT_TRUE(rows[0][2].is_null());
+            EXPECT_EQ(rows[0][1].value(), "");
+            EXPECT_EQ(rows[0][2].value(), expected);
+            EXPECT_TRUE(rows[0][3].is_null());
         };
 
         check_row(co_await db.query(query), "warm");
@@ -1132,13 +1133,15 @@ TEST(Ruvia, db_query_result_cache_mixed_rows_honor_the_exact_store_limit) {
         (void)co_await db.execute("UPDATE cached_mixed SET label = 'fits'");
         check_row(co_await db.query(query), "fits");
         (void)co_await db.execute("UPDATE cached_mixed SET label = 'miss'");
-        check_row(co_await db.query(query), "fits");
+        const auto retained = co_await db.query(query);
+        check_row(retained, "fits");
 
         co_await db.query_result_cache().clear();
         store->set_max_entry_bytes(entry_size - 1);
         check_row(co_await db.query(query), "miss");
         (void)co_await db.execute("UPDATE cached_mixed SET label = 'live'");
         check_row(co_await db.query(query), "live");
+        check_row(retained, "fits");
     });
 }
 

@@ -22,6 +22,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -106,10 +107,16 @@ struct reader final {
         bytes_.remove_prefix(1);
         return value;
     }
-    std::optional<std::string_view> text() noexcept {
+    std::optional<std::string_view> text(function_ref<void(std::string_view&)> preserve = {}) {
         const auto size = number<std::uint64_t>();
         if (!size.has_value() || *size > bytes_.size()) {
             return std::nullopt;
+        }
+        if (*size == 0) {
+            return std::string_view("");
+        }
+        if (preserve) {
+            preserve(bytes_);
         }
         auto result_value = bytes_.substr(0, static_cast<std::size_t>(*size));
         bytes_.remove_prefix(static_cast<std::size_t>(*size));
@@ -233,7 +240,7 @@ void encode_db_cache_rows(const db_rows& rows, output_type& out) {
     }
 }
 
-[[nodiscard]] std::optional<db_field> read_cached_field(reader& reader_value) {
+[[nodiscard]] std::optional<db_field> read_cached_field(reader& reader_value, function_ref<void(std::string_view&)> preserve_text) {
     const auto present = reader_value.byte();
     if (!present.has_value()) {
         return std::nullopt;
@@ -242,7 +249,7 @@ void encode_db_cache_rows(const db_rows& rows, output_type& out) {
         case '\0':
             return db_result_access::null_field();
         case '\1':
-            if (const auto value = reader_value.text()) {
+            if (const auto value = reader_value.text(preserve_text)) {
                 return db_result_access::borrowed_field(*value);
             }
             break;
@@ -309,12 +316,15 @@ std::optional<db_rows> decode_db_cache_rows_impl(std::string_view raw_bytes, att
     if (*count > reader_value.bytes_.size() / (*columns + 1)) {
         return std::nullopt;
     }
-    // Only fields can borrow the encoded storage. Empty results and
-    // zero-column rows need no backing allocation after decoding.
-    if (*count != 0 && *columns != 0) {
-        const auto consumed = raw_bytes.size() - reader_value.bytes_.size();
-        reader_value.bytes_ = attach_storage(result_value, consumed);
-    }
+    // Column names, binary fields and scalars own their data. Transfer the
+    // backing store only once, before issuing the first nonempty text view.
+    function_ref<void(std::string_view&)> preserve_text;
+    const auto preserve = [raw_size = raw_bytes.size(), &result_value, &attach_storage, &preserve_text](std::string_view& unread) {
+        const auto consumed = raw_size - unread.size();
+        unread = attach_storage(result_value, consumed);
+        preserve_text = nullptr;
+    };
+    preserve_text = preserve;
     auto& fields_value = db_result_access::fields(result_value);
     auto& rows = db_result_access::rows(result_value);
     fields_value.reserve(static_cast<std::size_t>(*count * *columns));
@@ -325,7 +335,7 @@ std::optional<db_rows> decode_db_cache_rows_impl(std::string_view raw_bytes, att
         }
         const auto row_start = fields_value.size();
         for (std::uint64_t index = 0; index < *columns; ++index) {
-            auto field = read_cached_field(reader_value);
+            auto field = read_cached_field(reader_value, preserve_text);
             if (!field.has_value()) {
                 return std::nullopt;
             }
