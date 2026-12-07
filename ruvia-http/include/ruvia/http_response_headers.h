@@ -185,8 +185,7 @@ private:
     // Field rules and the known-header index.
     void record_known_header_index(std::uint32_t known_bit, std::size_t index) noexcept;
     void rebuild_known_header_index() noexcept;
-    [[nodiscard]] http_response_header* find_header_for_update(std::string_view key, std::uint32_t known_bit) noexcept;
-    [[nodiscard]] const http_response_header* find_header_for_read(std::string_view key, std::uint32_t known_bit) const noexcept;
+    [[nodiscard]] std::optional<std::size_t> find_header_index(std::string_view key, std::uint32_t known_bit) const noexcept;
     // Owns lookup, duplicate collapse, and index publication for every upsert.
     // Mutation receives the retained slot, or nullptr when it must append.
     template <typename mutation_type>

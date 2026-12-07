@@ -63,7 +63,7 @@ public:
         std::size_t missing_headers = 0;
         for (std::size_t slot = 0; slot < count_; ++slot) {
             const auto& prepared = prepared_[slot];
-            if (owner_.find_header_for_read(prepared.name(), detail::http_response_header_access::known_bit(prepared)) == nullptr) {
+            if (!owner_.find_header_index(prepared.name(), detail::http_response_header_access::known_bit(prepared))) {
                 ++missing_headers;
             }
         }

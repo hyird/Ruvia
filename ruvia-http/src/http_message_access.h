@@ -205,7 +205,8 @@ struct http_response_header_state_access final {
     }
 
     [[nodiscard]] static const http_response_header* known_header(const http_response_headers& headers, std::uint32_t bit) noexcept {
-        return headers.find_header_for_read({}, bit);
+        const auto index = headers.find_header_index({}, bit);
+        return index ? headers.data() + *index : nullptr;
     }
 
     [[nodiscard]] static std::string_view known_header_value(const http_response_headers& headers, std::uint32_t bit) noexcept {

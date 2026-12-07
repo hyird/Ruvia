@@ -524,11 +524,12 @@ void http_response_headers::allow_methods(std::uint32_t method_mask, std::span<c
         }
     }
     if (!extension_methods.empty()) {
-        if (auto* const retained = find_header_for_update("Allow", detail::response_header_allow)) {
+        if (const auto index = find_header_index("Allow", detail::response_header_allow)) {
+            auto& retained = data()[*index];
             bool borrows_allow = false;
             const auto overlaps_retained = [&](std::string_view token) noexcept {
-                if (!detail::http_response_header_access::append(*retained)) {
-                    return detail::response_header_storage_overlaps(*retained, token);
+                if (!detail::http_response_header_access::append(retained)) {
+                    return detail::response_header_storage_overlaps(retained, token);
                 }
                 for (const auto& existing : *this) {
                     if (detail::http_response_header_access::known_bit(existing) == detail::response_header_allow && detail::response_header_storage_overlaps(existing, token)) {
@@ -551,7 +552,7 @@ void http_response_headers::allow_methods(std::uint32_t method_mask, std::span<c
                     release_header(prepared);
                     throw;
                 }
-                (void)replace_header(*retained, prepared);
+                (void)replace_header(retained, prepared);
                 return;
             }
         }
@@ -765,7 +766,7 @@ bool http_response_headers::try_append_disjoint(const http_response_headers& sou
         if (skips(known_bit)) {
             continue;
         }
-        if (known_bit != 0 ? (known_header_bits_ & known_bit) != 0 : find_header_for_read(header_value.name(), 0) != nullptr) {
+        if (known_bit != 0 ? (known_header_bits_ & known_bit) != 0 : find_header_index(header_value.name(), 0).has_value()) {
             return false;
         }
     }
@@ -862,7 +863,7 @@ void http_response_headers::transfer_from(const http_response_headers& source, h
                 staged.append_header_validated(name, value, known_bit);
             }
         } else if (mode == http_response_header_transfer::merge) {
-            if (staged.find_header_for_read(name, known_bit) == nullptr) {
+            if (!staged.find_header_index(name, known_bit)) {
                 if (!header_value.owned_) {
                     staged.publish_header(header_value);
                 } else {
@@ -892,28 +893,26 @@ void http_response_headers::record_known_header_index(std::uint32_t known_bit, s
     known_header_indexes_[slot] = index < static_cast<std::size_t>((std::numeric_limits<std::int16_t>::max)()) ? static_cast<std::int16_t>(index + 1) : std::int16_t{-1};
 }
 
-http_response_header* http_response_headers::find_header_for_update(std::string_view key, std::uint32_t known_bit) noexcept {
-    return const_cast<http_response_header*>(std::as_const(*this).find_header_for_read(key, known_bit));
-}
-
-const http_response_header* http_response_headers::find_header_for_read(std::string_view key, std::uint32_t known_bit) const noexcept {
+std::optional<std::size_t> http_response_headers::find_header_index(std::string_view key, std::uint32_t known_bit) const noexcept {
     if (known_bit != 0 && (known_header_bits_ & known_bit) == 0) {
-        return nullptr;
+        return std::nullopt;
     }
     if (const auto slot = detail::response_known_header_slot(known_bit); slot < known_header_indexes_.size() && known_header_indexes_[slot] > 0) {
-        return begin() + (known_header_indexes_[slot] - 1);
+        return static_cast<std::size_t>(known_header_indexes_[slot] - 1);
     }
-    for (const auto& header_value : *this) {
-        if (detail::response_header_matches(header_value, key, known_bit)) {
-            return &header_value;
+    const auto* const items = data();
+    for (std::size_t index = 0, count = size(); index < count; ++index) {
+        if (detail::response_header_matches(items[index], key, known_bit)) {
+            return index;
         }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 template <typename mutation_type>
 http_response_header& http_response_headers::upsert_header(std::string_view key, std::uint32_t known_bit, mutation_type&& mutate) {
-    if (auto* const existing = find_header_for_update(key, known_bit)) {
+    if (const auto index = find_header_index(key, known_bit)) {
+        auto* const existing = data() + *index;
         const bool was_appended = detail::http_response_header_access::append(*existing);
         auto& header_value = mutate(existing);
         return was_appended ? collapse_response_headers(header_value, known_bit) : header_value;
@@ -931,8 +930,8 @@ http_response_header& http_response_headers::prepare_header_value_storage(std::s
 }
 
 std::optional<std::string_view> http_response_headers::header(std::string_view name) const& noexcept {
-    if (const auto* const found = find_header_for_read(name, detail::classify_response_header_name(name))) {
-        return found->value();
+    if (const auto index = find_header_index(name, detail::classify_response_header_name(name))) {
+        return data()[*index].value();
     }
     return std::nullopt;
 }
@@ -980,7 +979,7 @@ void detail::http_response_default_headers_access::set_plain_text(http_response&
         (void)headers.append_header(detail::content_type_headers[0]);
         headers.record_known_header_index(detail::response_header_content_type, index);
     }
-    if (headers.find_header_for_read("X-Content-Type-Options", 0) == nullptr) {
+    if (!headers.find_header_index("X-Content-Type-Options", 0)) {
         (void)headers.append_header(nosniff_header);
     }
 }
@@ -1057,8 +1056,7 @@ http_response_header& http_response_headers::append_header_uninitialized_value(s
     // not set it until the new descriptor has been published: the new header
     // owns bytes before it may allocate the backing table, and a failed append
     // must leave the existing block exactly as it was.
-    const auto* const existing = find_header_for_read(key, known_bit);
-    const auto existing_index = existing == nullptr ? std::optional<std::size_t>{} : std::optional{static_cast<std::size_t>(existing - data())};
+    const auto existing_index = find_header_index(key, known_bit);
     const auto index = size();
     auto& header_value = add_uninitialized_value(key, value_size, known_bit);
     if (existing_index) {
