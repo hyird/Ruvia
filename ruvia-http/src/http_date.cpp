@@ -123,7 +123,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    if (value.size() != http_imf_fixdate_size || !is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
+    if (!is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -139,7 +139,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    if (value.size() != 24 || value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
+    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
@@ -157,15 +157,17 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
-    if (!rfc850_reference.has_value()) {
+    constexpr std::string_view separator = ", ";
+    constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
+    if (!rfc850_reference || value.size() <= tail_size) {
         return std::nullopt;
     }
-    const auto comma = value.find(", ");
-    if (comma == std::string_view::npos || !is_long_weekday(value.substr(0, comma), ignore_case)) {
+    const auto weekday_size = value.size() - tail_size;
+    if (value.substr(weekday_size, separator.size()) != separator || !is_long_weekday(value.substr(0, weekday_size), ignore_case)) {
         return std::nullopt;
     }
-    const auto body = value.substr(comma + 2);
-    if (body.size() != 22 || body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || !http_date_text_equals(body.substr(19, 3), "GMT", ignore_case)) {
+    const auto body = value.substr(weekday_size + separator.size());
+    if (body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || !http_date_text_equals(body.substr(19, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -204,13 +206,16 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 
 [[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     value = http_trim_ows(value);
-    if (const auto imf = parse_imf_fixdate(value, ignore_case)) {
-        return imf;
+    // RFC 9110 §5.6.7: the full weekday makes RFC 850 dates longer
+    // than either fixed-width format.
+    switch (value.size()) {
+        case http_imf_fixdate_size:
+            return parse_imf_fixdate(value, ignore_case);
+        case 24:  // asctime-date, including its day padding.
+            return parse_asctime_date(value, ignore_case);
+        default:
+            return parse_rfc850_date(value, ignore_case, rfc850_reference);
     }
-    if (const auto rfc850 = parse_rfc850_date(value, ignore_case, rfc850_reference)) {
-        return rfc850;
-    }
-    return parse_asctime_date(value, ignore_case);
 }
 
 // Allocation-free wire value; an unrepresentable date must not be truncated or

@@ -2295,6 +2295,17 @@ TEST(Ruvia, parse_http_date_rfc850_uses_a_rolling_century) {
     }
 }
 
+TEST(Ruvia, parse_http_date_rfc850_preserves_weekday_and_separator_boundaries) {
+    constexpr std::time_t sunday{784111777};
+    constexpr std::time_t wednesday{784370977};
+    EXPECT_EQ(ruvia::parse_http_date(" \tSunday, 06-Nov-94 08:49:37 GMT\t ", sunday), sunday);
+    EXPECT_EQ(ruvia::parse_http_date("Wednesday, 09-Nov-94 08:49:37 GMT", sunday), wednesday);
+
+    for (const std::string_view wire : {"Sunday; 06-Nov-94 08:49:37 GMT", "Sunday,  06-Nov-94 08:49:37 GMT", ", 06-Nov-94 08:49:37 GMT"}) {
+        EXPECT_EQ(ruvia::parse_http_date(wire, sunday), std::nullopt) << wire;
+    }
+}
+
 TEST(Ruvia, obsolete_http_dates_keep_a_leap_second_before_midnight) {
     constexpr std::time_t midnight{1'483'228'800};
     for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
