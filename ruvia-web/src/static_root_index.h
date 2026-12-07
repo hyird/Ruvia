@@ -421,6 +421,8 @@ private:
     bool checked_;
 };
 
+struct static_file_version;
+
 class static_root_access final {
 public:
     [[nodiscard]] static std::unique_ptr<static_root> make(const std::filesystem::path& root, const static_root_config_storage& config);
@@ -430,7 +432,7 @@ public:
     [[nodiscard]] static bool has_directory_index(const static_root& root) noexcept;
     [[nodiscard]] static bool has_sidecars(const static_root& root) noexcept;
     [[nodiscard]] static std::optional<static_root_entry_view> find(const static_root& root, std::string_view relative_path) noexcept;
-    [[nodiscard]] static std::optional<static_root_entry_view> find_indexed(const static_root& root, std::string_view relative_path, std::string_view suffix = {}) noexcept;
+    [[nodiscard]] static std::optional<static_root_entry_view> find_fresh_sidecar(const static_root& root, std::string_view relative_path, static_file_version identity, std::string_view suffix) noexcept;
     [[nodiscard]] static bool is_indexed_directory(const static_root& root, std::string_view relative_path) noexcept;
     // Resolves a decoded relative file path the way a static file response
     // does: normalizes it, falls back to the directory index file, and leaves
@@ -451,6 +453,9 @@ public:
     // indexed identity and size, for a response that sends none of its bytes
     // and so is never checked by the transport.
     [[nodiscard]] static static_root_entry_open entry_open(const static_root& root, const static_root_entry_view& entry, bool checked);
+
+private:
+    [[nodiscard]] static static_root_entry_view entry_view(const static_root_state& state, const static_root_entry& entry) noexcept;
 };
 // Above this many entries an index lookup binary-searches instead of scanning.
 inline constexpr std::size_t static_root_linear_lookup_limit = 8;

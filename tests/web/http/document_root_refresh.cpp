@@ -590,6 +590,13 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
         std::ofstream output(asset, std::ios::binary | std::ios::trunc);
         output << initial_body;
     }
+    const auto sidecar = root / "asset.txt.gz";
+    const auto gzip = ruvia::encode_http_content(ruvia::http_content_coding::gzip, initial_body, {.max_encoded_bytes_ = initial_body.size()});
+    ASSERT_TRUE(gzip);
+    std::ofstream(sidecar, std::ios::binary).write(gzip->data(), static_cast<std::streamsize>(gzip->size()));
+    const auto initial_time = fs::last_write_time(asset) - std::chrono::hours(2);
+    fs::last_write_time(asset, initial_time);
+    fs::last_write_time(sidecar, initial_time + std::chrono::hours(1));
 
     ruvia::document_root_publisher_options options;
     options.refresh_interval_ = std::chrono::milliseconds{0};
@@ -645,6 +652,8 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
         std::ofstream output(staged, std::ios::binary | std::ios::trunc);
         output << updated_body;
         output.close();
+        // The published sidecar remains, but is older than the next identity.
+        fs::last_write_time(staged, initial_time + std::chrono::hours(2));
         fs::rename(staged, asset);
     }
     const auto before_refresh = exchange_asset("identity");

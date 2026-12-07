@@ -71,12 +71,9 @@ namespace {
     return left.relative_path_ == right.relative_path_ && left.file_path_ == right.file_path_ && left.content_type_ == right.content_type_ && left.size_ == right.size_ && left.identity_ == right.identity_ && left.modified_token_ == right.modified_token_ && left.modified_seconds_ == right.modified_seconds_ && left.etag_ == right.etag_ && left.last_modified_ == right.last_modified_ && left.directly_servable_ == right.directly_servable_;
 }
 
-[[nodiscard]] const detail::static_root_entry* find_fresh_sidecar_entry(const detail::static_root_state& state_value, const detail::static_root_entry& identity, std::string_view suffix) noexcept {
-    if (!state_value.has_sidecars_) {
-        return nullptr;
-    }
-    const auto* variant = find_static_root_entry(state_value.entries_, identity.relative_path_, suffix);
-    if (variant == nullptr || !static_root_entry_version(*variant).at_least_as_new_as(static_root_entry_version(identity))) {
+[[nodiscard]] const detail::static_root_entry* find_fresh_sidecar_entry(const detail::static_root_state& state, std::string_view relative_path, detail::static_file_version identity, std::string_view suffix) noexcept {
+    const auto* variant = find_static_root_entry(state.entries_, relative_path, suffix);
+    if (variant == nullptr || !static_root_entry_version(*variant).at_least_as_new_as(identity)) {
         return nullptr;
     }
     return variant;
@@ -212,21 +209,24 @@ bool detail::static_root_access::has_sidecars(const static_root& root) noexcept 
 }
 
 std::optional<detail::static_root_entry_view> detail::static_root_access::find(const static_root& root, std::string_view relative_path) noexcept {
-    auto entry_value = find_indexed(root, relative_path);
-    if (!entry_value.has_value() || !entry_value->directly_servable_) {
+    const auto& state = *root.state_;
+    const auto* entry = find_static_root_entry(state.entries_, relative_path);
+    if (entry == nullptr || !entry->directly_servable_) {
         return std::nullopt;
     }
-    return entry_value;
+    return entry_view(state, *entry);
 }
 
-std::optional<detail::static_root_entry_view> detail::static_root_access::find_indexed(const static_root& root, std::string_view relative_path, std::string_view suffix) noexcept {
-    const auto& state_value = *root.state_;
-    const auto& entries = state_value.entries_;
-    const auto* const entry_value = find_static_root_entry(entries, relative_path, suffix);
-    if (entry_value == nullptr) {
-        return std::nullopt;
+std::optional<detail::static_root_entry_view> detail::static_root_access::find_fresh_sidecar(const static_root& root, std::string_view relative_path, static_file_version identity, std::string_view suffix) noexcept {
+    const auto& state = *root.state_;
+    if (const auto* entry = find_fresh_sidecar_entry(state, relative_path, identity, suffix)) {
+        return entry_view(state, *entry);
     }
-    return detail::static_root_entry_view(entry_value->file_path_.c_str(), entry_value->content_type_, state_value.config_.cache_control_, entry_value->etag_, entry_value->last_modified_, entry_value->size_, entry_value->identity_, entry_value->modified_token_, entry_value->modified_seconds_, state_value.config_.range_requests_, state_value.config_.response_validators_, entry_value->directly_servable_, &entry_value->memory_variants_, entry_value->resident_bytes_ ? &entry_value->resident_bytes_ : nullptr);
+    return std::nullopt;
+}
+
+detail::static_root_entry_view detail::static_root_access::entry_view(const static_root_state& state, const static_root_entry& entry) noexcept {
+    return static_root_entry_view(entry.file_path_.c_str(), entry.content_type_, state.config_.cache_control_, entry.etag_, entry.last_modified_, entry.size_, entry.identity_, entry.modified_token_, entry.modified_seconds_, state.config_.range_requests_, state.config_.response_validators_, entry.directly_servable_, &entry.memory_variants_, entry.resident_bytes_ ? &entry.resident_bytes_ : nullptr);
 }
 
 bool detail::static_root_access::is_indexed_directory(const static_root& root, std::string_view relative_path) noexcept {
@@ -287,9 +287,10 @@ namespace {
 void install_entry_variants(const detail::static_root_state& state, detail::static_root_entry& entry, const detail::static_root_entry* previous, const detail::static_root_precompression_options& options, bool emit_response_validators) {
     std::optional<std::string> plain;
     const std::string* plain_bytes = entry.resident_bytes_.get();
+    const auto identity = static_root_entry_version(entry);
     for (const auto& sidecar : detail::static_precompression_sidecars) {
         const auto coding = sidecar.content_coding_;
-        if (!options.enabled(coding) || find_fresh_sidecar_entry(state, entry, sidecar.suffix_) != nullptr) {
+        if (!options.enabled(coding) || (state.has_sidecars_ && find_fresh_sidecar_entry(state, entry.relative_path_, identity, sidecar.suffix_) != nullptr)) {
             continue;
         }
         if (previous != nullptr) {
@@ -764,7 +765,7 @@ std::optional<static_file_representation> select_static_file_representation(cons
         }
         if (has_sidecars) {
             const auto suffix = static_precompression_sidecars[i].suffix_;
-            if (const auto entry_value = static_root_access::find_indexed(root, relative, suffix); entry_value.has_value() && static_file_version{entry_value->modified_seconds(), entry_value->modified_token()}.at_least_as_new_as(identity_version)) {
+            if (const auto entry_value = static_root_access::find_fresh_sidecar(root, relative, identity_version, suffix)) {
                 candidate.entry_ = *entry_value;
                 available.include(candidate.content_coding_);
                 continue;
