@@ -37,6 +37,7 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_response.h"
@@ -426,6 +427,19 @@ TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
     }();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ruvia::http_connect_udp_error::invalid_target);
+}
+
+TEST(Ruvia, io_buffer_compacts_without_allocating_when_a_consumed_slice_avoids_the_relocated_window) {
+    ruvia::http_io_buffer buffer;
+    buffer.reserve(10);
+    buffer.append("abcdefghij");
+    const auto consumed_slice = buffer.view().substr(4, 3);
+    buffer.consume(7);
+    {
+        const allocation_scope scope(0);
+        buffer.append(consumed_slice);
+    }
+    EXPECT_EQ(buffer.view(), "hijefg");
 }
 
 TEST(Ruvia, cookie_request_pair_with_one_short_aliased_input_needs_no_allocation) {

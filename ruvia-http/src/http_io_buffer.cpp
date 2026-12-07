@@ -67,37 +67,17 @@ void http_io_buffer::append(std::string_view bytes) {
     if (bytes.empty()) {
         return;
     }
-    if (capacity_ - end_ >= bytes.size()) {
-        // The source may be readable bytes of this buffer, which never
-        // overlap the writable space but may share its storage.
-        std::memmove(storage_ + end_, bytes.data(), bytes.size());
-        end_ += bytes.size();
-        return;
-    }
-    const auto capacity = room_capacity(bytes.size());
-    if (capacity > capacity_) {
-        // Publish the appended bytes together with the replacement storage.
-        reallocate(capacity, bytes);
-        return;
-    }
-
-    const auto live = size();
-    if (detail::address_within_closed_range(bytes.data(), data(), live)) {
-        const auto offset = static_cast<std::size_t>(bytes.data() - data());
-        if (bytes.size() <= live - offset) {
-            // Compaction preserves the readable bytes at the same relative offset.
-            bytes = std::string_view(storage_ + offset, bytes.size());
-        } else if (detail::http_text_overlaps(bytes, std::string_view(storage_, capacity_))) {
+    if (capacity_ - end_ < bytes.size()) {
+        const auto capacity = room_capacity(bytes.size());
+        // Compaction writes only the relocated window. The old live bytes
+        // and any alias outside that destination survive until the append.
+        if (capacity > capacity_ || detail::http_text_overlaps(bytes, std::string_view(storage_, size()))) {
             reallocate(capacity, bytes);
             return;
         }
-    } else if (detail::http_text_overlaps(bytes, std::string_view(storage_, capacity_))) {
-        // Compaction could overwrite an aliased source outside the window.
-        reallocate(capacity, bytes);
-        return;
+        move_window_to_front();
     }
-    move_window_to_front();
-    std::memcpy(storage_ + end_, bytes.data(), bytes.size());
+    std::memmove(storage_ + end_, bytes.data(), bytes.size());
     end_ += bytes.size();
 }
 
