@@ -358,20 +358,15 @@ private:
         auto handler = std::move(owner_value->handler_);
         owner_value->task_.prepare_direct_completion();
         auto result_value = [&owner_value]() -> task_completion_result<value_type> {
-            try {
-                const auto coroutine = owner_value->task_.coroutine();
-                if constexpr (std::is_void_v<value_type>) {
-                    coroutine.promise().result();
-                    return {};
-                } else {
-                    return task_completion_result<value_type>(std::in_place_index<0>, coroutine.promise().result());
+            auto& promise = owner_value->task_.coroutine().promise();
+            auto failure = promise.take_failure();
+            if constexpr (std::is_void_v<value_type>) {
+                return failure;
+            } else {
+                if (failure) {
+                    return task_completion_result<value_type>(std::in_place_index<1>, std::move(failure));
                 }
-            } catch (...) {
-                if constexpr (std::is_void_v<value_type>) {
-                    return std::current_exception();
-                } else {
-                    return task_completion_result<value_type>(std::in_place_index<1>, std::current_exception());
-                }
+                return task_completion_result<value_type>(std::in_place_index<0>, promise.take_value());
             }
         }();
         owner_value->task_.finish_direct_completion();

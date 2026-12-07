@@ -205,10 +205,6 @@ public:
         value_.emplace(std::forward<value_type>(value));
     }
 
-    void stage_value() noexcept
-        requires std::is_void_v<t_type>
-    {}
-
     void start(std::shared_ptr<root_task_state> self) noexcept {
         try {
             task_->prepare_direct_start();
@@ -263,15 +259,15 @@ private:
 
     void deliver_and_retire() noexcept {
         task_->prepare_direct_completion();
-        try {
-            if constexpr (std::is_void_v<t_type>) {
-                task_->coroutine().promise().result();
-                stage_value();
-            } else {
-                stage_value(task_->coroutine().promise().result());
+        auto& promise = task_->coroutine().promise();
+        if (auto failure = promise.take_failure()) {
+            completion_.stage_failure(std::move(failure));
+        } else if constexpr (!std::is_void_v<t_type>) {
+            try {
+                stage_value(promise.take_value());
+            } catch (...) {
+                completion_.stage_failure(std::current_exception());
             }
-        } catch (...) {
-            completion_.stage_failure(std::current_exception());
         }
         task_->finish_direct_completion();
         task_.reset();

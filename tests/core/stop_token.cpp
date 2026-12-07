@@ -1281,7 +1281,10 @@ ruvia::task<void> fail() {
     co_return;
 }
 
-ruvia::task<int> answer() {
+ruvia::task<int> answer(bool fail = false) {
+    if (fail) {
+        throw std::runtime_error("no answer");
+    }
     co_return 7;
 }
 
@@ -1393,6 +1396,7 @@ TEST(Ruvia, async_start_uses_handler_executor_and_allocator) {
     std::size_t allocations = 0;
     std::optional<int> delivered;
     bool failure_delivered = false;
+    std::exception_ptr value_failure;
     ruvia::async_start(stop_token_asio_task_tests::answer(), asio::bind_allocator(stop_token_asio_task_tests::counting_allocator<int>(allocations), asio::bind_executor(io_context.get_executor(), [&delivered](ruvia::task_completion_result<int>&& result_value) {
         if (result_value.index() == 0) {
             delivered = std::get<0>(result_value);
@@ -1401,12 +1405,19 @@ TEST(Ruvia, async_start_uses_handler_executor_and_allocator) {
     ruvia::async_start(stop_token_asio_task_tests::fail(), asio::bind_executor(io_context.get_executor(), [&failure_delivered](std::exception_ptr failure) {
         failure_delivered = failure != nullptr;
     }));
-    // Both tasks complete inline; delivery waits for the handler's executor.
+    ruvia::async_start(stop_token_asio_task_tests::answer(true), asio::bind_executor(io_context.get_executor(), [&value_failure](ruvia::task_completion_result<int>&& result_value) {
+        ASSERT_EQ(result_value.index(), 1U);
+        value_failure = std::move(std::get<1>(result_value));
+    }));
+    // These tasks complete inline; delivery waits for the handler's executor.
     EXPECT_FALSE(delivered.has_value());
     EXPECT_FALSE(failure_delivered);
+    EXPECT_EQ(value_failure, nullptr);
     io_context.run();
     EXPECT_EQ(delivered, 7);
     EXPECT_TRUE(failure_delivered);
+    ASSERT_NE(value_failure, nullptr);
+    EXPECT_THROW(std::rethrow_exception(value_failure), std::runtime_error);
     EXPECT_GT(allocations, 0U);
 }
 

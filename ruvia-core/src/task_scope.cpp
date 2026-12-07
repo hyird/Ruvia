@@ -181,14 +181,12 @@ void task_scope::child_complete(void* raw) noexcept {
 void task_scope::finish(std::unique_ptr<node_type> node_value) noexcept {
     bool notify_stop = false;
     node_value->task_.prepare_direct_completion();
-    try {
-        node_value->task_.coroutine().promise().result();
-    } catch (...) {
+    if (auto failure = node_value->task_.coroutine().promise().take_failure()) {
         if (failure_ == nullptr) {
-            failure_ = std::current_exception();
+            failure_ = std::move(failure);
             notify_stop = true;
-        } else if (!equivalent_failures(std::current_exception(), failure_)) {
-            report_unhandled_failure("additional task scope child", std::current_exception());
+        } else if (!equivalent_failures(failure, failure_)) {
+            report_unhandled_failure("additional task scope child", std::move(failure));
         }
     }
     if (notify_stop) {

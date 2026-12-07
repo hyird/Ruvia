@@ -226,10 +226,23 @@ public:
         state_.template emplace<task_promise_failure>(std::current_exception());
     }
 
+    // Direct delivery owners transfer failures without unwinding their own stack.
+    [[nodiscard]] std::exception_ptr take_failure() noexcept {
+        if (auto* failure = std::get_if<task_promise_failure>(&state_)) {
+            return std::move(failure->exception_);
+        }
+        assert(std::holds_alternative<completed_type>(state_));
+        return {};
+    }
+
     result_type result() {
         if (const auto* failure = std::get_if<task_promise_failure>(&state_)) [[unlikely]] {
             std::rethrow_exception(failure->exception_);
         }
+        return take_value();
+    }
+
+    result_type take_value() noexcept(std::is_void_v<result_type> || std::is_nothrow_move_constructible_v<result_type>) {
         if constexpr (std::is_void_v<result_type>) {
             assert(std::holds_alternative<completed_type>(state_));
         } else {
@@ -311,6 +324,14 @@ private:
     friend class root_task_state;
     friend class ruvia::task_scope;
     friend struct task_final_awaiter;
+
+    [[nodiscard]] std::exception_ptr take_failure() noexcept {
+        return this->state_.take_failure();
+    }
+
+    t_type take_value() noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
+        return this->state_.take_value();
+    }
 
     task_frame_control control_;
 };
