@@ -1158,6 +1158,25 @@ TEST(Ruvia, transfer_coding_scratch_storage_scales_with_stack_depth) {
     EXPECT_LT(layered, allocated(codings.size()));
 }
 
+TEST(Ruvia, buffered_content_decoder_does_not_reserve_output_for_empty_gzip_members) {
+    const auto empty_member = ruvia::encode_http_content(ruvia::http_content_coding::gzip, {}, {.max_encoded_bytes_ = 256});
+    ASSERT_TRUE(empty_member);
+    const auto wire = *empty_member + *empty_member;
+    const auto allocated = [&wire](std::size_t limit) {
+        std::size_t bytes_value = 0;
+        const auto decoded = [&] {
+            const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+            auto result = ruvia::decode_http_content(ruvia::http_content_coding::gzip, wire, {.max_decoded_bytes_ = limit});
+            bytes_value = default_aligned_allocation_bytes;
+            return result;
+        }();
+        EXPECT_TRUE(decoded && decoded->empty());
+        return bytes_value;
+    };
+    const auto with_no_output_budget = allocated(0);
+    EXPECT_EQ(allocated((std::numeric_limits<std::size_t>::max)()), with_no_output_budget);
+}
+
 TEST(Ruvia, identity_content_encoder_enters_failed_state_when_copying_output_throws) {
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug iterator proxies (_ITERATOR_DEBUG_LEVEL > 0) allocate inside noexcept container constructors";

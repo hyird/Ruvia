@@ -310,9 +310,6 @@ namespace {
     }
     detail::http_content_decoder_stream decoder(coding, options);
     std::string output;
-    if (options.max_decoded_bytes_ != 0) {
-        output.reserve((std::min)(options.max_decoded_bytes_, (std::min)(std::size_t{65536}, input.size() * 2)));
-    }
     std::array<char, 16384> scratch;
     for (;;) {
         const auto step = decoder.decode(input, scratch);
