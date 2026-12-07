@@ -82,6 +82,24 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     EXPECT_EQ(trailers.append("X-Last", std::string(ruvia::max_http_header_bytes - 68, 'z')), ruvia::http_request_trailer_status::accepted);
 }
 
+TEST(Ruvia, request_trailers_owned_section_keeps_order_across_discarded_fields) {
+    ruvia::http_request_trailers trailers;
+    for (const auto& [first, second] : {std::pair{"one", "two"}, std::pair{"three", "four"}}) {
+        std::vector<ruvia::http_header> received;
+        received.emplace_back("content-length", "3");
+        received.emplace_back("x-result", first);
+        received.emplace_back("cache-control", "no-cache");
+        received.emplace_back("x-result", second);
+        received.emplace_back("accept-ranges", "bytes");
+        ASSERT_EQ(trailers.append_received(std::move(received)), ruvia::http_request_trailer_status::accepted);
+    }
+    ASSERT_EQ(trailers.fields().size(), 4U);
+    EXPECT_EQ(trailers.fields()[0].value(), "one");
+    EXPECT_EQ(trailers.fields()[1].value(), "two");
+    EXPECT_EQ(trailers.fields()[2].value(), "three");
+    EXPECT_EQ(trailers.fields()[3].value(), "four");
+}
+
 TEST(Ruvia, request_trailers_cap_field_count) {
     for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {
         std::string block;
