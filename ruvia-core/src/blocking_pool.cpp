@@ -90,6 +90,12 @@ struct blocking_pool::impl_type final {
 
     using reserved_post_scope = detail::join_dependency<impl_type>;
 
+    enum class join_phase : std::uint8_t {
+        pending,
+        joining,
+        joined,
+    };
+
     explicit impl_type(const blocking_pool_options& options) :
         thread_count_(resolve_thread_count(options.thread_count_)),
         queue_capacity_(resolve_queue_capacity(options.queue_capacity_, thread_count_)) {
@@ -116,7 +122,7 @@ struct blocking_pool::impl_type final {
             // caller asked for. Unwind the ones that did start before the
             // exception leaves construction.
             request_stop();
-            join_threads();
+            join_threads(threads_);
             throw;
         }
     }
@@ -206,8 +212,8 @@ struct blocking_pool::impl_type final {
         condition_.notify_all();
     }
 
-    void join_threads() {
-        for (auto& thread : threads_) {
+    static void join_threads(std::vector<detail::runtime_thread>& threads) {
+        for (auto& thread : threads) {
             if (thread.joinable()) {
                 thread.join();
             }
@@ -230,55 +236,32 @@ struct blocking_pool::impl_type final {
         }
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
-        struct joining_guard final {
-            explicit joining_guard(impl_type& owner, std::vector<detail::runtime_thread>& threads) noexcept :
-                owner_(owner),
-                threads_(threads) {}
-            joining_guard(const joining_guard&) = delete;
-            joining_guard& operator=(const joining_guard&) = delete;
-            ~joining_guard() {
-                if (!active_) {
-                    return;
-                }
-                std::unique_lock lock(owner_.mutex_);
-                if (owner_.joining_) {
-                    owner_.threads_.swap(threads_);
-                    owner_.joining_ = false;
-                    owner_.condition_.notify_all();
-                }
-            }
-            impl_type& owner_;
-            std::vector<detail::runtime_thread>& threads_;
-            bool active_{false};
-        } guard{*this, joining_threads};
-        {
-            std::unique_lock lock(mutex_);
-            condition_.wait(lock, [this] {
-                return !joining_;
-            });
-            if (!joined_) {
-                joining_ = true;
-                joining_threads.swap(threads_);
-                guard.active_ = true;
-            }
-        }
-        for (auto& thread : joining_threads) {
-            if (thread.joinable()) {
-                thread.join();
-            }
-        }
-        {
-            std::unique_lock lock(mutex_);
-            if (joining_) {
-                joining_ = false;
-                joined_ = true;
-                guard.active_ = false;
+        std::unique_lock lock(mutex_);
+        condition_.wait(lock, [this] {
+            return join_phase_ != join_phase::joining;
+        });
+        if (join_phase_ == join_phase::pending) {
+            join_phase_ = join_phase::joining;
+            joining_threads.swap(threads_);
+            lock.unlock();
+            try {
+                join_threads(joining_threads);
+            } catch (...) {
+                // Return the thread handles so another caller can join those
+                // still joinable after partial progress.
+                lock.lock();
+                threads_.swap(joining_threads);
+                join_phase_ = join_phase::pending;
                 condition_.notify_all();
+                throw;
             }
-            condition_.wait(lock, [this] {
-                return (stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id()) && reserved_ == 0;
-            });
+            lock.lock();
+            join_phase_ = join_phase::joined;
+            condition_.notify_all();
         }
+        condition_.wait(lock, [this] {
+            return (stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id()) && reserved_ == 0;
+        });
     }
 
     // After the stop is published an idle thread can only leave its loop, so it
@@ -358,8 +341,7 @@ struct blocking_pool::impl_type final {
     bool stopping_{false};
     // A nonempty ID owns the stop drain, including destructor reentry.
     std::thread::id stop_drain_thread_{};
-    bool joining_{false};
-    bool joined_{false};
+    join_phase join_phase_{join_phase::pending};
 };
 
 blocking_pool::blocking_pool(blocking_pool_options options) :
