@@ -290,18 +290,7 @@ int http3_connection::impl::begin_trailers_callback(nghttp3_conn* connection, st
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream != nullptr && stream->read_aborted_) {
-        const auto name_view = rcbuf_view(name);
-        const auto value_view = rcbuf_view(value);
-        const auto field_index = stream->building_field_count_++;
-        self.observe_field(stream_id, *stream, http3_field_observation_phase::field, field_index, name_view, value_view);
-        if (!stream->building_header_size_.add(name_view, value_view)) {
-            self.connection_error_ = http3_error_code::excessive_load;
-            return NGHTTP3_ERR_CALLBACK_FAILURE;
-        }
-        return 0;
-    }
-    if (stream == nullptr || (!stream->building_fields_ && !stream->building_request_slices_)) {
+    if (stream == nullptr || (!stream->read_aborted_ && !stream->building_fields_ && !stream->building_request_slices_)) {
         self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
@@ -312,6 +301,11 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
     if (!stream->building_header_size_.add(name_view, value_view)) {
         self.connection_error_ = http3_error_code::excessive_load;
         return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    // QPACK can still deliver fields for an aborted read. Count and observe
+    // them above, but do not retain them.
+    if (stream->read_aborted_) {
+        return 0;
     }
     if (stream->building_request_slices_) {
         const auto& storage = stream->building_request_storage_;
