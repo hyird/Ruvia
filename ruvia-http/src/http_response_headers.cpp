@@ -216,14 +216,7 @@ void http_response_headers::reserve(std::size_t count) {
         spill(count);
         return;
     }
-    if (count <= heap_.capacity()) {
-        return;
-    }
-    // Only descriptors move; field bytes retain their existing ownership.
-    std::vector<http_response_header> replacement;
-    replacement.reserve(count);
-    replacement.insert(replacement.end(), heap_.begin(), heap_.end());
-    heap_.swap(replacement);
+    heap_.reserve(count);
 }
 
 http_response_header& http_response_headers::append_prepared_header(http_response_header header_value) noexcept {
@@ -365,25 +358,16 @@ bool http_response_headers::erase_headers_if(iterator first, predicate_type matc
 }
 
 http_response_header& http_response_headers::append_header(http_response_header header_value) {
-    // `header` may own a separately allocated name/value block.  The vector
-    // stores the small descriptor by value, so an exception while spilling or
-    // appending must release that block here; otherwise a failed heap
-    // allocation leaks the response header and leaves the next retry with a
-    // different ownership picture.
-    try {
-        if (!spilled_) {
-            if (size_ < inline_capacity) {
-                inline_[size_] = header_value;
-                return inline_[size_++];
-            }
-            spill(size_ + 1);
-        }
-        heap_.push_back(header_value);
-        return heap_.back();
-    } catch (...) {
-        release_header(header_value);
-        throw;
+    // Keep freshly allocated text owned until its descriptor is published.
+    std::unique_ptr<const char[]> pending(header_value.owned_ ? header_value.bytes_ : nullptr);
+    if (spilled_) {
+        detail::reserve_geometric(heap_, heap_.size() + 1);
+    } else if (size_ == inline_capacity) {
+        spill(size_ + 1);
     }
+    auto& appended = append_prepared_header(header_value);
+    (void)pending.release();
+    return appended;
 }
 
 http_response_header& http_response_headers::add(std::string_view name, std::string_view value, std::uint32_t known_bit) {

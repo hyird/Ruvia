@@ -587,6 +587,34 @@ TEST(Ruvia, response_header_assignment_does_not_reserve_for_source_content_type)
     }
 }
 
+TEST(Ruvia, response_header_growth_failure_releases_unpublished_text_and_allows_retry) {
+    ruvia::http_response response;
+    response.header("Content-Type", "application/vnd.ruvia+json");
+    const std::string value(320, 'x');
+    std::size_t failures = 0;
+    for (std::size_t index = 0; index < 40; ++index) {
+        const auto name = "X-Response-Field-" + std::to_string(index);
+        const auto before = live_allocations.load();
+        try {
+            // Let the new field own its text before injecting a growth failure.
+            const allocation_scope scope(1);
+            response.header(name, value);
+        } catch (const std::bad_alloc&) {
+            ++failures;
+            EXPECT_EQ(live_allocations.load(), before);
+            EXPECT_EQ(response.headers().size(), index + 1);
+            EXPECT_FALSE(response.header(name).has_value());
+            response.header(name, value);
+        }
+    }
+    ASSERT_GT(failures, 0U);
+    response.reserve_headers(128);
+    EXPECT_EQ(response.header("Content-Type"), "application/vnd.ruvia+json");
+    for (std::size_t index = 0; index < 40; ++index) {
+        EXPECT_EQ(response.header("X-Response-Field-" + std::to_string(index)), value);
+    }
+}
+
 TEST(Ruvia, response_coding_does_not_allocate_for_extensions_after_a_known_refusal) {
     const auto parsed = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: *, br;q=0\r\n\r\n");
     ASSERT_TRUE(parsed.complete());
