@@ -33,27 +33,17 @@ public:
         active_ = true;
     }
     void release(std::size_t bytes_value) noexcept {
-        require_current();
-        if (bytes_value > retained_bytes_ || references_ <= 1) {
+        if (bytes_value > retained_bytes_) {
             std::terminate();
         }
         retained_bytes_ -= bytes_value;
-        --references_;
-        if (retired_ && references_ == 1) {
-            destroy();
-        }
+        release_reference();
     }
     void retire() noexcept {
         if (active_) {
             require_current();
         }
-        if (retired_) {
-            std::terminate();
-        }
-        retired_ = true;
-        if (references_ == 1) {
-            destroy();
-        }
+        release_reference();
     }
     [[nodiscard]] std::size_t retained_bytes() const noexcept {
         return retained_bytes_;
@@ -65,17 +55,19 @@ public:
     }
 
 private:
-    void destroy() noexcept {
-        if (retained_bytes_ != 0 || references_ != 1) {
+    void release_reference() noexcept {
+        if (--references_ != 0) {
+            return;
+        }
+        if (retained_bytes_ != 0) {
             std::terminate();
         }
-        delete (this);
+        delete this;
     }
     worker_ref worker_;
     std::size_t references_{1};
     std::size_t retained_bytes_{};
     bool active_{};
-    bool retired_{};
 };
 
 struct http_client_advertisement_state final {
@@ -108,16 +100,21 @@ struct http_client_advertisement_state final {
 
 namespace {
 void release_advertisement(http_client_advertisement_state* state_value) noexcept {
-    if (state_value == nullptr) {
+    std::unique_ptr<http_client_advertisement_state> state(state_value);
+    if (!state) {
         return;
     }
-    auto& memory = state_value->memory_;
+    auto& memory = state->memory_;
     memory.require_current();
-    const auto bytes_value = state_value->bytes_;
-    delete (state_value);
+    const auto bytes_value = state->bytes_;
+    state.reset();
     memory.release(bytes_value);
 }
 }  // namespace
+
+void http_client_advertisement_queue::retire_memory::operator()(http_client_advertisement_memory* memory) const noexcept {
+    memory->retire();
+}
 
 http_client_advertisement_queue::http_client_advertisement_queue(const worker_ref& worker_value, http_client_advertisement_config config) :
     worker_(worker_value),
@@ -127,15 +124,10 @@ http_client_advertisement_queue::http_client_advertisement_queue(const worker_re
         throw std::invalid_argument("HTTP advertisement queue requires worker and positive bounds");
     }
     if (config.receive_origins_ || config.receive_alternative_services_) {
-        memory_ = new http_client_advertisement_memory(worker_value);
+        memory_.reset(std::make_unique<http_client_advertisement_memory>(worker_value).release());
     }
 }
-http_client_advertisement_queue::~http_client_advertisement_queue() {
-    pending_.clear();
-    if (memory_ != nullptr) {
-        memory_->retire();
-    }
-}
+http_client_advertisement_queue::~http_client_advertisement_queue() = default;
 void http_client_advertisement_queue::require_current() const noexcept {
     if (!worker_.is_current()) {
         std::terminate();
@@ -204,9 +196,7 @@ std::optional<http_client_advertisement> http_client_advertisement_queue::next()
 void http_client_advertisement_queue::retire() noexcept {
     require_current();
     pending_.clear();
-    if (auto* memory = std::exchange(memory_, nullptr)) {
-        memory->retire();
-    }
+    memory_.reset();
 }
 
 }  // namespace ruvia::detail
@@ -216,13 +206,13 @@ http_client_advertisement::http_client_advertisement(http_client_advertisement&&
     state_(std::exchange(other.state_, nullptr)) {}
 http_client_advertisement& http_client_advertisement::operator=(http_client_advertisement&& other) noexcept {
     if (this != &other) {
-        detail::release_advertisement(state_);
-        state_ = std::exchange(other.state_, nullptr);
+        auto* const replacement = std::exchange(other.state_, nullptr);
+        detail::release_advertisement(std::exchange(state_, replacement));
     }
     return *this;
 }
 http_client_advertisement::~http_client_advertisement() {
-    detail::release_advertisement(state_);
+    detail::release_advertisement(std::exchange(state_, nullptr));
 }
 http_protocol_version http_client_advertisement::protocol_version() const noexcept {
     return state_ == nullptr ? http_protocol_version::http11 : state_->protocol_;

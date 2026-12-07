@@ -1474,6 +1474,7 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
     config.advertisements_.receive_origins_ = true;
     ruvia::http_client owner(loop, config);
     ruvia::http_client retry_owner(loop, retry_config);
+    std::optional<ruvia::http_client_advertisement> advertisement;
     std::exception_ptr failure;
     try {
         auto client = owner.ref();
@@ -1483,20 +1484,7 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
             EXPECT_TRUE(response.ok());
             EXPECT_EQ(text.text(), "u=4,i=1");
             EXPECT_EQ(response.header("priority"), std::optional<std::string_view>("u=2, i"));
-            auto advertisement = client.next_advertisement();
-            EXPECT_TRUE(advertisement.has_value());
-            if (advertisement) {
-                EXPECT_TRUE(advertisement->protocol_version() == ruvia::http_protocol_version::http3);
-                const auto* origins = advertisement->origins();
-                EXPECT_TRUE(origins != nullptr);
-                if (origins != nullptr) {
-                    EXPECT_EQ(origins->origins_.size(), std::size_t{2});
-                    if (origins->origins_.size() == 2) {
-                        EXPECT_EQ(origins->origins_[0], "https://localhost:8443");
-                        EXPECT_EQ(origins->origins_[1], "https://api.localhost:8443");
-                    }
-                }
-            }
+            advertisement = client.next_advertisement();
         }
         {
             auto response = co_await client.get("/resumption/reprioritize").header("priority", "u=6").send();
@@ -1524,6 +1512,15 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
     co_await owner.shutdown();
     if (failure) {
         std::rethrow_exception(failure);
+    }
+    EXPECT_TRUE(advertisement.has_value());
+    if (advertisement) {
+        EXPECT_EQ(advertisement->protocol_version(), ruvia::http_protocol_version::http3);
+        const auto* origins = advertisement->origins();
+        EXPECT_NE(origins, nullptr);
+        if (origins != nullptr) {
+            EXPECT_EQ(origins->origins_, (std::vector<std::string>{"https://localhost:8443", "https://api.localhost:8443"}));
+        }
     }
 }
 

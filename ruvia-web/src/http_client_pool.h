@@ -222,11 +222,16 @@ public:
     }
 
 private:
+    struct retire_memory final {
+        void operator()(http_client_advertisement_memory* memory) const noexcept;
+    };
+
     void require_current() const noexcept;
     [[nodiscard]] bool admit(std::size_t bytes) noexcept;
     const worker_ref& worker_;
     http_client_advertisement_config config_;
-    http_client_advertisement_memory* memory_{};
+    // Pending observations release their references before the queue's root.
+    std::unique_ptr<http_client_advertisement_memory, retire_memory> memory_;
     std::deque<http_client_advertisement> pending_;
     std::size_t dropped_{};
 };
