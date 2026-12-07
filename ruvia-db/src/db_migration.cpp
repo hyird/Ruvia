@@ -237,7 +237,7 @@ void validate_db_migrator_options(const db_migrator_options& options, db_driver 
     if (!detail::is_valid_migration_table_name(options.table_)) {
         throw std::invalid_argument("database migration table has an invalid backend identifier");
     }
-    detail::validate_db_identifier(options.table_, driver);
+    detail::validate_db_identifier(options.table_, detail::sql_dialect_policy(driver));
     if (options.lock_timeout_.value().count() <= 0) {
         throw std::invalid_argument("database migration lock timeout must be greater than zero");
     }

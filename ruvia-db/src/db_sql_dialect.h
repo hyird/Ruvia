@@ -127,16 +127,14 @@ inline constexpr db_dialect_policy mariadb_dialect_policy{
     return characters <= db_identifier_length_limit(driver);
 }
 
-inline void validate_db_identifier(std::string_view name, db_driver driver) {
-    require_db_dialect(driver);
-    if (name.empty() || name.find('\0') != std::string_view::npos || !fits_db_identifier_limit(name, driver)) {
+inline void validate_db_identifier(std::string_view name, const db_dialect_policy& policy) {
+    if (name.empty() || name.find('\0') != std::string_view::npos || !fits_db_identifier_limit(name, policy.driver_)) {
         throw std::invalid_argument("invalid or overlong database identifier");
     }
 }
 
-inline void append_db_identifier(std::string& output, std::string_view name, db_driver driver) {
-    const auto& policy = sql_dialect_policy(driver);
-    validate_db_identifier(name, driver);
+// The name must already be valid for this dialect.
+inline void append_db_quoted_identifier(std::string& output, std::string_view name, const db_dialect_policy& policy) {
     const char quote = policy.identifier_quote_;
     output.push_back(quote);
     for (auto at = name.find(quote); at != std::string_view::npos; at = name.find(quote)) {
@@ -148,16 +146,29 @@ inline void append_db_identifier(std::string& output, std::string_view name, db_
     output.push_back(quote);
 }
 
-inline void append_db_qualified_identifier(std::string& output, std::string_view name, db_driver driver) {
+inline void append_db_identifier(std::string& output, std::string_view name, const db_dialect_policy& policy) {
+    validate_db_identifier(name, policy);
+    append_db_quoted_identifier(output, name, policy);
+}
+
+inline void append_db_identifier(std::string& output, std::string_view name, db_driver driver) {
+    append_db_identifier(output, name, sql_dialect_policy(driver));
+}
+
+inline void append_db_qualified_identifier(std::string& output, std::string_view name, const db_dialect_policy& policy) {
     while (true) {
         const auto dot = name.find('.');
-        append_db_identifier(output, name.substr(0, dot), driver);
+        append_db_identifier(output, name.substr(0, dot), policy);
         if (dot == std::string_view::npos) {
             return;
         }
         output.push_back('.');
         name.remove_prefix(dot + 1);
     }
+}
+
+inline void append_db_qualified_identifier(std::string& output, std::string_view name, db_driver driver) {
+    append_db_qualified_identifier(output, name, sql_dialect_policy(driver));
 }
 
 inline void append_db_string_literal(std::string& output, std::string_view value, db_driver driver) {
@@ -263,7 +274,7 @@ inline void append_db_type_name(std::string& output, db_data_type type, std::str
         if (type != db_data_type::inferred || length != 0 || precision != 0 || scale != 0) {
             throw std::invalid_argument("a named database type cannot also specify scalar type modifiers");
         }
-        append_db_qualified_identifier(output, custom_name, driver);
+        append_db_qualified_identifier(output, custom_name, policy);
         if (array_value) {
             output += "[]";
         }

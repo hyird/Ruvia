@@ -251,7 +251,7 @@ void append_column_core(std::string& sql, std::string_view name, const db_type_d
     if (generated_type != db_generated_type::none && (identity != pg_identity::none || !default_value.empty())) {
         throw std::invalid_argument("generated column conflicts with identity or default");
     }
-    append_db_identifier(sql, name, policy.driver_);
+    append_db_identifier(sql, name, policy);
     sql += ' ';
     append_column_type(sql, type, policy.driver_);
     if (generated_type != db_generated_type::none) {
@@ -1351,7 +1351,7 @@ void pg_schema::set_database_option(std::string_view database_value, std::string
 void pg_timescale::create_hypertable(const pg_hypertable_options& options) {
     // Validate names separately from the SQL text values consumed by Timescale.
     auto sql = begin_timescale_perform("create_hypertable", options.table_, 160U + options.time_column_.size());
-    detail::validate_db_identifier(options.time_column_, pg_driver);
+    detail::validate_db_identifier(options.time_column_, detail::postgresql_dialect_policy);
     sql += ", \"by_range\"(";
     append_db_string_literal(sql, options.time_column_, pg_driver);
     if (!options.chunk_interval_.empty()) {

@@ -365,12 +365,12 @@ task<void> db_transaction::release_savepoint(std::string_view name, operation_op
 task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op) {
     registration_.require_active();
     const auto& lease_value = state_->operation_.preparation_payload();
-    const auto driver = detail::db_pool_driver(lease_value.client_);
-    detail::validate_db_identifier(name, driver);
+    const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
+    detail::validate_db_identifier(name, policy);
     std::string sql;
     sql.reserve(prefix.size() + name.size() + 2);
     sql.append(prefix);
-    detail::append_db_identifier(sql, name, driver);
+    detail::append_db_quoted_identifier(sql, name, policy);
     auto sp_name = sp_op == savepoint_op::none ? std::string{} : std::string(name);
     return run_statement<void, true>(std::move(sql), std::vector<db_value>{}, std::move(options), sp_op, std::move(sp_name));
 }
@@ -438,12 +438,13 @@ task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t 
 task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {
     require_postgresql_transaction("declare_cursor");
     validate_db_sql_text(sql);
-    detail::validate_db_identifier(name, db_driver::postgresql);
+    constexpr const auto& policy = detail::postgresql_dialect_policy;
+    detail::validate_db_identifier(name, policy);
     const std::string_view mode = scroll ? " SCROLL CURSOR FOR " : " NO SCROLL CURSOR FOR ";
     std::string command;
     command.reserve(8 + name.size() + 2 + mode.size() + sql.size());
     command.append("DECLARE ");
-    detail::append_db_identifier(command, name, db_driver::postgresql);
+    detail::append_db_quoted_identifier(command, name, policy);
     command.append(mode);
     command.append(sql);
     auto owned_params = detail::clone_db_values(params);
@@ -456,13 +457,14 @@ task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::uint64_t 
     if (count > static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)())) {
         throw std::invalid_argument("cursor fetch count exceeds PostgreSQL's signed 32-bit range");
     }
-    detail::validate_db_identifier(name, db_driver::postgresql);
+    constexpr const auto& policy = detail::postgresql_dialect_policy;
+    detail::validate_db_identifier(name, policy);
     std::string sql;
     sql.reserve(14 + 20 + 6 + name.size() + 2);
     sql.append("FETCH FORWARD ");
     detail::append_db_number(sql, count);
     sql.append(" FROM ");
-    detail::append_db_identifier(sql, name, db_driver::postgresql);
+    detail::append_db_quoted_identifier(sql, name, policy);
     return run_statement<db_rows, false>(std::move(sql), std::vector<db_value>{}, std::move(options));
 }
 

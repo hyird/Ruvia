@@ -476,11 +476,11 @@ public:
     }
 
     void identifier(std::string_view name) {
-        append_db_identifier(sql_, name, driver());
+        append_db_identifier(sql_, name, policy());
     }
 
     void qualified(std::string_view name) {
-        append_db_qualified_identifier(sql_, name, driver());
+        append_db_qualified_identifier(sql_, name, policy());
     }
 
     void function_name(std::string_view name) {

@@ -943,11 +943,12 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
         EXPECT_TRUE(ruvia::test::throws_on([&] {
             (void)transaction.savepoint("");
         }));
-        co_await transaction.savepoint("stage_1");
+        constexpr std::string_view name = "stage.\"1";
+        co_await transaction.savepoint(name);
         EXPECT_TRUE(transaction.active());
-        co_await transaction.rollback_to_savepoint("stage_1");
+        co_await transaction.rollback_to_savepoint(name);
         EXPECT_TRUE(transaction.active());
-        co_await transaction.release_savepoint("stage_1");
+        co_await transaction.release_savepoint(name);
         EXPECT_TRUE(transaction.active());
         co_await transaction.commit();
         EXPECT_TRUE(!transaction.active());
@@ -955,9 +956,9 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     const auto statements = peer.postgres_parses();
     EXPECT_EQ(statements.size(), std::size_t{5});
     if (statements.size() == 5) {
-        EXPECT_EQ(statements[1].sql_, "SAVEPOINT \"stage_1\"");
-        EXPECT_EQ(statements[2].sql_, "ROLLBACK TO SAVEPOINT \"stage_1\"");
-        EXPECT_EQ(statements[3].sql_, "RELEASE SAVEPOINT \"stage_1\"");
+        EXPECT_EQ(statements[1].sql_, "SAVEPOINT \"stage.\"\"1\"");
+        EXPECT_EQ(statements[2].sql_, "ROLLBACK TO SAVEPOINT \"stage.\"\"1\"");
+        EXPECT_EQ(statements[3].sql_, "RELEASE SAVEPOINT \"stage.\"\"1\"");
     }
 }
 
