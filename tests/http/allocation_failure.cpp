@@ -358,6 +358,40 @@ TEST(Ruvia, http1_response_head_heap_self_append_reuses_reserved_storage) {
     }
 }
 
+TEST(Ruvia, http1_chunk_appends_an_aliased_suffix_including_the_old_terminator) {
+    constexpr std::size_t suffix_size = 64;
+    for (const bool reserved : {false, true}) {
+        std::string wire(128, 'x');
+        if (reserved) {
+            wire.reserve(1024);
+        } else {
+            wire.resize(wire.capacity(), 'x');
+        }
+        const auto original_size = wire.size();
+        auto expected = wire;
+        expected.append("41\r\n").append(suffix_size, 'x').push_back('\0');
+        expected.append("\r\n");
+        const auto append = [&wire] {
+            const std::string_view payload(wire.data() + wire.size() - suffix_size, suffix_size + 1);
+            ruvia::append_http1_chunk(wire, payload);
+        };
+        if (reserved) {
+            const allocation_scope scope(0);
+            append();
+        } else {
+            EXPECT_THROW(
+                {
+                    const allocation_scope scope(0);
+                    append();
+                },
+                std::bad_alloc);
+            EXPECT_EQ(wire, std::string_view(expected).substr(0, original_size));
+            append();
+        }
+        EXPECT_EQ(wire, expected);
+    }
+}
+
 TEST(Ruvia, http1_connect_udp_rejects_excess_fields_before_allocating) {
     std::array<ruvia::http_header_view, ruvia::max_http_header_fields - 1> fields;
     fields.fill(ruvia::http_header_view{"X-Test", "value"});

@@ -228,24 +228,26 @@ void append_http1_chunk(std::string& output, std::string_view payload) {
     if (payload.empty()) {
         return;
     }
-    const http1_chunk_header header(payload.size());
+    const auto payload_size = payload.size();
+    const http1_chunk_header header(payload_size);
     const auto prefix = header.view();
     const auto overhead = prefix.size() + http1_chunk_data_terminator.size();
-    if (payload.size() > output.max_size() - overhead || overhead + payload.size() > output.max_size() - output.size()) {
+    const auto start = output.size();
+    if (payload_size > output.max_size() - overhead || overhead + payload_size > output.max_size() - start) {
         throw std::length_error("HTTP/1 chunk exceeds string capacity");
     }
-    const auto frame_bytes = overhead + payload.size();
-    if (detail::http_text_aliases_string(payload, output)) {
-        const std::string owned_payload(payload);
-        detail::reserve_geometric(output, output.size() + frame_bytes);
+    const bool aliases_output = detail::address_within_closed_range(payload.data(), output.data(), start);
+    const auto offset = aliases_output ? static_cast<std::size_t>(payload.data() - output.data()) : 0;
+    detail::reserve_geometric(output, start + overhead + payload_size);
+    if (aliases_output) {
+        // Leave the old terminator as a NUL until the payload has been copied.
+        output.resize(start + prefix.size());
+        output.append(output, offset, payload_size);
+        std::memcpy(output.data() + start, prefix.data(), prefix.size());
+    } else {
         output.append(prefix);
-        output.append(owned_payload);
-        output.append(http1_chunk_data_terminator);
-        return;
+        output.append(payload);
     }
-    detail::reserve_geometric(output, output.size() + frame_bytes);
-    output.append(prefix);
-    output.append(payload);
     output.append(http1_chunk_data_terminator);
 }
 
