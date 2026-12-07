@@ -177,16 +177,10 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
     if (status != http_submit_status::accepted) {
         return head_error_from(status);
     }
-    const auto parsed = parse_http_priority(response.headers());
-    if (parsed && (parsed->urgency_ || parsed->incremental_)) {
+    if (const auto overrides = detail::parse_http_binary_response_priority(response.headers())) {
         nghttp3_pri priority{};
         if (nghttp3_conn_get_stream_priority2(connection_.get(), &priority, stream_id) == 0) {
-            if (parsed->urgency_) {
-                priority.urgency = parsed->urgency_->value();
-            }
-            if (parsed->incremental_) {
-                priority.inc = *parsed->incremental_ ? 1 : 0;
-            }
+            detail::apply_http_binary_response_priority(priority, *overrides);
             const int priority_result = nghttp3_conn_set_server_stream_priority(connection_.get(), stream_id, &priority);
             throw_if_no_memory(priority_result);
         }

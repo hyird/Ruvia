@@ -27,7 +27,6 @@
 #include "ruvia/http2_push.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
-#include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
@@ -49,21 +48,15 @@ namespace {
 }  // namespace
 
 void http2_engine::apply_response_priority(http2_stream_state& stream, const http_response_headers& headers) {
-    const auto parsed = parse_http_priority(headers);
-    if (!parsed || (!parsed->urgency_ && !parsed->incremental_)) {
+    const auto overrides = parse_http_binary_response_priority(headers);
+    if (!overrides) {
         return;
     }
     nghttp2_extpri priority{NGHTTP2_EXTPRI_DEFAULT_URGENCY, 0};
     if (nghttp2_session_get_extpri_stream_priority(session_.get(), &priority, static_cast<std::int32_t>(stream.id())) != 0) {
         return;
     }
-    // Response parameters override only their specified request parameters.
-    if (parsed->urgency_) {
-        priority.urgency = parsed->urgency_->value();
-    }
-    if (parsed->incremental_) {
-        priority.inc = *parsed->incremental_ ? 1 : 0;
-    }
+    apply_http_binary_response_priority(priority, *overrides);
     check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(stream.id()), &priority, 0));
 }
 

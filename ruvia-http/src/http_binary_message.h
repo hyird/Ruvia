@@ -26,6 +26,7 @@
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_content_plan.h"
@@ -757,6 +758,25 @@ template <typename sink_type>
         }
     }
     return true;
+}
+
+[[nodiscard]] inline std::optional<http_priority_fields> parse_http_binary_response_priority(const http_response_headers& headers) noexcept {
+    const auto parsed = parse_http_priority(headers);
+    if (!parsed || (!parsed->urgency_ && !parsed->incremental_)) {
+        return std::nullopt;
+    }
+    return *parsed;
+}
+
+// RFC 9218: response parameters override only the corresponding request parameters.
+template <typename native_priority_type>
+void apply_http_binary_response_priority(native_priority_type& priority, const http_priority_fields& overrides) noexcept {
+    if (overrides.urgency_) {
+        priority.urgency = overrides.urgency_->value();
+    }
+    if (overrides.incremental_) {
+        priority.inc = *overrides.incremental_;
+    }
 }
 
 [[nodiscard]] inline bool is_valid_http_binary_connect_response_head(const http_response& response) noexcept {

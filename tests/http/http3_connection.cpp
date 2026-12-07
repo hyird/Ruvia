@@ -1566,6 +1566,16 @@ TEST(Ruvia, http3_priority_headers_and_priority_update_frames_reprioritize_strea
     EXPECT_TRUE(peers.to_client(client_log));
     ASSERT_EQ(client_log.headers_.size(), std::size_t{1});
     EXPECT_EQ(client_log.headers_[0].field("priority"), "u=2");
+
+    ASSERT_EQ(peers.client_.submit_priority_update(4, {.urgency_ = 6, .incremental_ = true}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(server_log));
+    ruvia::http_response second_response;
+    second_response.header("Priority", "u=9, i=?0");
+    ASSERT_TRUE(peers.server_.submit_response_head(4, second_response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, second_response)).has_value());
+    const auto second_priority = peers.server_.stream_priority(4);
+    ASSERT_TRUE(second_priority);
+    EXPECT_EQ(second_priority->urgency_.value(), 6);
+    EXPECT_FALSE(second_priority->incremental_);
 }
 
 TEST(Ruvia, http3_priority_updates_reset_defaults_across_stream_id_varint_boundary) {
